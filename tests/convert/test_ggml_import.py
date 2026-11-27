@@ -148,42 +148,41 @@ def test_q8_0_rows_take_the_row_split_padding(tmp_path):
         assert len(encode_row_split(words.codes, words.scales, "q8_g32_fp16", (4, k))) == geometry.payload_bytes
 
 
-def test_plain_matrix_takes_the_engines_q8_rule(tmp_path):
-    """A plain matrix that must share a Q8_0 matrix's parent (Unsloth's hyper-connection inject rows beside
-    their Q8_0 down matrix) is quantized as the engine repacks a BF16 mixer: FP16 absmax / 127 group scales,
-    rounded codes, a zero group as code 0 at scale 0."""
+def test_plain_inject_beside_a_q8_0_down_is_stored_exactly(tmp_path):
+    """Unsloth's dynamic quants hold a hyper-connection down matrix as Q8_0 and its inject rows as F32: the
+    inject keeps the GGUF's values (exact BF16 values, no re-quantization) while down keeps its Q8_0
+    blocks, so the recipe stores them as two parents and the engine runs inject as its own projection."""
 
-    from tools.artifact.codecs.row_split import encode_row_split
-    from tools.artifact.layouts import row_split_geometry
-    from tools.convert.sources.gguf_logical import plain_as_q8
+    from tools.convert.model import Model
+    from tools.convert.qwen4_exp_gguf import _Builder
 
     rng = np.random.default_rng(9)
-    rows, k = 4, 256
-    values = torch.from_numpy(rng.normal(0, 0.02, size=(rows, k)).astype(np.float32)).to(torch.bfloat16).to(torch.float32).numpy()
-    values[2, 32:64] = 0
-    path = tmp_path / "plain.gguf"
+    streams, hidden, rank = 2, 64, 4
+    width = streams * hidden
+    codes = rng.integers(-127, 128, size=(rank, width // 32, 32), dtype=np.int8)
+    scales = rng.uniform(1e-3, 1.0, size=(rank, width // 32)).astype(np.float16)
+    down = np.concatenate([scales.view(np.uint8).reshape(rank, width // 32, 2), codes.view(np.uint8)], axis=2)
+    inject = _bf16_values(rng, streams, width)
+    path = tmp_path / "hc.gguf"
     writer = gguf.GGUFWriter(str(path), "test")
-    writer.add_tensor("w", values)
-    writer.add_tensor("narrow", np.ascontiguousarray(values[:, :64]))  # K = 64: not whole 128-element units
+    writer.add_tensor("blk.0.hc.norm.weight", _bf16_values(rng, width) + np.float32(1))
+    writer.add_tensor("blk.0.hc.down.weight", down.reshape(rank, width // 32 * 34),
+                      raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    writer.add_tensor("blk.0.hc.up.weight", _bf16_values(rng, width, rank))
+    writer.add_tensor("blk.0.hc.inject.weight", inject)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
     with GgufStore([path]) as store:
-        source = plain_as_q8(store, "w", (rows, k))
-        words = source.read_encoded(0, rows)
-        groups = values.reshape(rows, k // 32, 32)
-        scales = (np.abs(groups).max(axis=2) / np.float32(127)).astype(np.float16)
-        assert np.array_equal(words.scales.numpy(), scales)
-        assert np.abs(words.codes.numpy()).max() == 127 and not words.codes[2, 1].any() and words.scales[2, 1] == 0
-        decoded = source.rows(0, rows).numpy().reshape(rows, k // 32, 32)
-        assert np.array_equal(decoded, words.codes.numpy().astype(np.float64) * scales.astype(np.float64)[..., None])
-        assert (np.abs(decoded - groups) <= scales.astype(np.float64)[..., None] * 0.5000001).all()
-        assert np.array_equal(source.read_encoded(1, 3).codes.numpy(), words.codes.numpy()[1:3])
-        geometry = row_split_geometry("q8_g32_fp16", (rows, k))
-        assert len(encode_row_split(words.codes, words.scales, "q8_g32_fp16", (rows, k))) == geometry.payload_bytes
-        with pytest.raises(ValueError, match="128-element units"):
-            plain_as_q8(store, "narrow", (rows, 64))
+        model = Model(components={})
+        _Builder(model, store, {"hc_count": streams, "hidden_size": hidden, "hc_lowrank": rank}).hyper_connection(
+            "layer/hc/", "blk.0.hc.")
+        stored = model.parameters["layer/hc/inject"].source
+        assert stored.read_encoded is None, "the inject rows must be the GGUF's values, not re-encoded rows"
+        assert np.array_equal(stored.values().numpy().reshape(streams, width), inject.astype(np.float64))
+        assert model.parameters["layer/hc/down"].source.read_encoded(0, rank).format == "q8_g32_fp16"
+        assert ("layer/hc/down", "layer/hc/inject") in model.packing_groups
 
 
 def test_layout_geometry():

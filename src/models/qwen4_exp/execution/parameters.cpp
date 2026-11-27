@@ -138,6 +138,20 @@ public:
         return out;
     }
 
+    // Whether the parameters run as rows of one projection: GGUF blocks (of any parents and formats), or one native
+    // parent.
+    bool one_projection(std::initializer_list<WeightId> ids) const {
+        bool any = false, all = true;
+        for (const auto id : ids) {
+            for (const auto& part : model_.weight(id).view.parts) {
+                const bool g = is_ggml_matrix_layout(part.parent->geometry.layout);
+                any = any || g;
+                all = all && g;
+            }
+        }
+        return any ? all : one_parent(ids);
+    }
+
     bool one_parent(std::initializer_list<WeightId> ids) const {
         const void* parent = nullptr;
         for (const auto id : ids) {
@@ -170,7 +184,12 @@ public:
         HyperConnectionParameters out;
         out.norm    = tensor(w.norm);
         out.combine = w.inject.valid();
-        out.down    = out.combine ? linear({w.down, w.inject}) : linear({w.down});
+        if (out.combine && !one_projection({w.down, w.inject})) {
+            out.down   = linear({w.down});
+            out.inject = linear({w.inject});
+        } else {
+            out.down = out.combine ? linear({w.down, w.inject}) : linear({w.down});
+        }
         out.up      = linear({w.up});
         return out;
     }

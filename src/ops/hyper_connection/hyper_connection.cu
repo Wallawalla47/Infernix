@@ -114,6 +114,24 @@ __global__ void gates_kernel(const bf16* __restrict__ z, int rows, int rank, int
     }
 }
 
+// gates_kernel over z's rows from two projections: the rank mix rows from z_mix [rank, T], the S injection rows
+// from z_inject [S, T] (a hyper-connection whose injection rows are their own projection).
+__global__ void gates_split_kernel(const bf16* __restrict__ z_mix, const bf16* __restrict__ z_inject, int rank,
+                                   int streams, int columns, bf16* __restrict__ mix, float* __restrict__ inject) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rank + streams) { return; }
+    const float scale = 1.0F / static_cast<float>(streams);
+    for (int t = blockIdx.y; t < columns; t += gridDim.y) {
+        if (i < rank) {
+            const float v = __bfloat162float(z_mix[static_cast<std::size_t>(t) * rank + i]) * scale;
+            mix[static_cast<std::size_t>(t) * rank + i] = __float2bfloat16_rn(v * sigmoidf(v));
+        } else {
+            const float v = __bfloat162float(z_inject[static_cast<std::size_t>(t) * streams + (i - rank)]) * scale;
+            inject[static_cast<std::size_t>(t) * streams + (i - rank)] = 2.0F * sigmoidf(v);
+        }
+    }
+}
+
 __global__ void collapse_kernel(const bf16* __restrict__ logits, const bf16* __restrict__ normalized,
                                 int hidden, int streams, int columns, bf16* __restrict__ out) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -293,6 +311,21 @@ void hyper_connection_gates(const Tensor& z, std::int32_t rank, std::int32_t str
     check_launch("gates");
 }
 
+void hyper_connection_gates_split(const Tensor& z_mix, const Tensor& z_inject, std::int32_t rank, std::int32_t streams,
+                                  Tensor& mix, Tensor& inject, cudaStream_t stream) {
+    require(contiguous_2d(z_mix, DType::BF16) && contiguous_2d(z_inject, DType::BF16) && contiguous_2d(mix, DType::BF16) &&
+                contiguous_2d(inject, DType::FP32) && rank > 0 && streams > 0,
+            "split gates require contiguous BF16 rows and an FP32 inject output");
+    const int columns = z_mix.ne[1];
+    require(z_mix.ne[0] == rank && z_inject.ne[0] == streams && z_inject.ne[1] == columns && mix.ne[0] == rank &&
+                mix.ne[1] == columns && inject.ne[0] == streams && inject.ne[1] == columns && columns > 0,
+            "split gates shapes disagree");
+    gates_split_kernel<<<dim3((rank + streams + kThreads - 1) / kThreads, grid_rows(columns)), kThreads, 0, stream>>>(
+        static_cast<const bf16*>(z_mix.data), static_cast<const bf16*>(z_inject.data), rank, streams, columns,
+        static_cast<bf16*>(mix.data), static_cast<float*>(inject.data));
+    check_launch("split gates");
+}
+
 std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // The composed route's intermediates: Rn, z, m and u in BF16, then the projections' own workspace.
@@ -359,6 +392,25 @@ std::size_t decoded_bytes(const Weight& w) {
 
 } // namespace
 
+namespace {
+
+// The composed route's last steps from the gates' m: W_up m and the collapse into x, or the up + collapse route that
+// keeps u on chip where it serves the call.
+void compose_up(const Tensor& m, const Weight& up_bf16, const Tensor& normalized, LinearPolicy policy,
+                std::int32_t streams, Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
+    const std::int32_t T = m.ne[1], hidden = x.ne[0];
+    if (detail::hc_up_collapse_supported(up_bf16, hidden, streams, T)) {
+        // Q8 W_up beyond the fused decode route: u stays in the MMA tile (bit-identical, §19.3.23).
+        detail::hc_up_collapse(m, up_bf16, normalized, streams, x, stream);
+        return;
+    }
+    Tensor u = workspace.alloc(DType::BF16, {up_bf16.n, T});
+    linear(m, up_bf16, u, policy, workspace, stream);
+    detail::hc_collapse(u, normalized, streams, x, stream);
+}
+
+} // namespace
+
 void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                           const Weight& up, LinearPolicy policy, std::int32_t streams,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,
@@ -393,14 +445,38 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     linear(normalized, down_bf16, z, policy, workspace, stream);
     Tensor m = workspace.alloc(DType::BF16, {rank, T});
     hyper_connection_gates(z, rank, streams, m, inject, stream);
-    if (detail::hc_up_collapse_supported(up_bf16, hidden, streams, T)) {
-        // Q8 W_up beyond the fused decode route: u stays in the MMA tile (bit-identical, §19.3.23).
-        detail::hc_up_collapse(m, up_bf16, normalized, streams, x, stream);
-        return;
-    }
-    Tensor u = workspace.alloc(DType::BF16, {up.n, T});
-    linear(m, up_bf16, u, policy, workspace, stream);
-    detail::hc_collapse(u, normalized, streams, x, stream);
+    compose_up(m, up_bf16, normalized, policy, streams, x, workspace, stream);
+}
+
+void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
+                                const Weight& inject_rows, const Weight& up, LinearPolicy policy,
+                                LinearPolicy inject_policy, std::int32_t streams, std::int32_t rank, float eps,
+                                Tensor& x, Tensor& inject, WorkspaceArena& workspace, cudaStream_t stream) {
+    require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
+                (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && streams > 0 &&
+                rank > 0,
+            "split mix requires contiguous BF16 tensors and a BF16 or FP32 norm weight");
+    const std::int32_t T = residual.ne[1], hidden = x.ne[0];
+    require(T > 0 && x.ne[1] == T && residual.ne[0] == streams * hidden && norm_weight.ne[0] == residual.ne[0] &&
+                down.k == residual.ne[0] && inject_rows.k == residual.ne[0] && up.n == residual.ne[0] &&
+                up.k == rank && down.n == rank && inject_rows.n == streams,
+            "split mix shapes disagree");
+    require(contiguous_2d(inject, DType::FP32) && inject.ne[0] == streams && inject.ne[1] == T,
+            "split mix inject output must be FP32 [S, T]");
+    require(eps > 0, "split mix epsilon must be positive");
+    auto scope = workspace.scope();
+    const Weight down_bf16   = decoded_bf16(down, workspace, stream);
+    const Weight inject_bf16 = decoded_bf16(inject_rows, workspace, stream);
+    const Weight up_bf16     = decoded_bf16(up, workspace, stream);
+    Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
+    hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
+    Tensor z_mix    = workspace.alloc(DType::BF16, {rank, T});
+    Tensor z_inject = workspace.alloc(DType::BF16, {streams, T});
+    linear(normalized, down_bf16, z_mix, policy, workspace, stream);
+    linear(normalized, inject_bf16, z_inject, inject_policy, workspace, stream);
+    Tensor m = workspace.alloc(DType::BF16, {rank, T});
+    hyper_connection_gates_split(z_mix, z_inject, rank, streams, m, inject, stream);
+    compose_up(m, up_bf16, normalized, policy, streams, x, workspace, stream);
 }
 
 bool hyper_connection_mix_a8_encoded(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
@@ -446,6 +522,21 @@ std::size_t hyper_connection_mix_workspace_capacity_bytes(const Weight& down, co
         bytes = std::max(bytes, detail::hc_mix_fused_workspace_bytes(down.n, streams, T) + 256);
     }
     return bytes;
+}
+
+std::size_t hyper_connection_mix_split_workspace_capacity_bytes(const Weight& down, const Weight& inject_rows,
+                                                                const Weight& up, LinearPolicy policy,
+                                                                LinearPolicy inject_policy, std::int32_t streams,
+                                                                std::int32_t rank, std::int32_t max_tokens) {
+    require(max_tokens > 0 && streams > 0 && rank > 0, "split mix workspace needs positive T, streams and rank");
+    // hyper_connection_mix's over down alone (a call without injects runs it), then the injection rows' z, their
+    // linear's scratch and their decoded copy.
+    const auto format = [](const Weight& w) { return w.qtype == QType::BF16_P12 ? QType::BF16 : w.qtype; };
+    const auto T      = static_cast<std::size_t>(max_tokens);
+    return hyper_connection_mix_workspace_capacity_bytes(down, up, policy, streams, rank, max_tokens) +
+           align256(static_cast<std::size_t>(streams) * T * 2) + decoded_bytes(inject_rows) +
+           linear_workspace_capacity_bytes(format(inject_rows), inject_rows.n, inject_rows.k, inject_policy, 1,
+                                           max_tokens);
 }
 
 void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& residual,

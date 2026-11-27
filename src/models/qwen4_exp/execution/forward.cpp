@@ -402,6 +402,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     std::size_t bytes = 0;
     bytes += w * t * bf * 3;                                  // residual, normalized, mix logits
     bytes += (c.hc.rank + c.hc.streams) * t * (bf + 4) + c.hc.rank * t * bf;
+    bytes += 512; // a split mix's injection rows (ops::hyper_connection_mix_split): their z apart from down's
     // A packed mixer's matrices decoded for a call past its fused route (ops::hyper_connection_mix).
     if (columns > 16) { bytes += (2 * std::size_t(c.hc.rank) + c.hc.streams) * w * bf + 512; }
     bytes += h * t * bf * 4;                                  // x, y, embedding, final
@@ -764,7 +765,8 @@ template <class A>
 Tensor Forward::mix_mixer_input_impl(A& a, const BlockParameters& block, Tensor& residual, Tensor& inject, Tensor& x_a8) {
     const auto& p        = block.attn_hc;
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
-    if (scan_ == nullptr && !eager_chunk_) {
+    // The 8-bit copy rides on the fused route, which reads down and the injection rows as one matrix.
+    if (scan_ == nullptr && !eager_chunk_ && !p.inject) {
         if constexpr (kRuns<A>) {
             const std::vector<ops::GgmlSegment> segments = mixer_input_segments(block);
             if (!segments.empty() && ops::ggml_a8_takes_encoded(segments, H, T, dense_routes(), nullptr, 0)) {
@@ -1019,8 +1021,21 @@ Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor&
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
     Tensor x = into != nullptr ? *into : a.alloc(DType::BF16, {H, T});
     if constexpr (kRuns<A>) {
-        ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
-                                  config_.rms_norm_eps, x, p.combine ? inject : nullptr, a, device_.stream);
+        Tensor* injects = p.combine ? inject : nullptr;
+        if (p.inject && injects != nullptr) {
+            // Injection rows of their own (HyperConnectionParameters::inject): down holds the rank rows only.
+            ops::hyper_connection_mix_split(residual, p.norm, p.down.weight, p.inject->weight, p.up.weight,
+                                            p.down.policy, p.inject->policy, S, rank, config_.rms_norm_eps, x, *injects,
+                                            a, device_.stream);
+        } else {
+            ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
+                                      config_.rms_norm_eps, x, p.inject ? nullptr : injects, a, device_.stream);
+        }
+    } else if (p.inject) {
+        (void)inject;
+        plan_scratch(a, ops::hyper_connection_mix_split_workspace_capacity_bytes(p.down.weight, p.inject->weight,
+                                                                                 p.up.weight, p.down.policy,
+                                                                                 p.inject->policy, S, rank, T));
     } else {
         (void)inject;
         plan_scratch(a, ops::hyper_connection_mix_workspace_capacity_bytes(p.down.weight, p.up.weight, p.down.policy, S,
@@ -1691,6 +1706,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             }
         };
         add(next.attn_hc.down.weight.payload, next.attn_hc.down.weight.payload_bytes);
+        if (next.attn_hc.inject) { add(next.attn_hc.inject->weight.payload, next.attn_hc.inject->weight.payload_bytes); }
         add(next.attn_hc.up.weight.payload, next.attn_hc.up.weight.payload_bytes);
         const LinearParameters* input  = nullptr;
         const LinearParameters* output = nullptr;
@@ -1711,6 +1727,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             if (extra != nullptr) { add_linear(*extra, H, ~std::size_t{0}); }
             add_linear(*output, output_k, ~std::size_t{0});
             add(next.mlp_hc.down.weight.payload, next.mlp_hc.down.weight.payload_bytes);
+            if (next.mlp_hc.inject) { add(next.mlp_hc.inject->weight.payload, next.mlp_hc.inject->weight.payload_bytes); }
             add(next.mlp_hc.up.weight.payload, next.mlp_hc.up.weight.payload_bytes);
             add(next.moe.router.data, next.moe.router.bytes());
             if (next.moe.shared_bank != nullptr) {
