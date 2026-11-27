@@ -48,6 +48,7 @@ The GGUF (ggml) block formats store llama.cpp's blocks verbatim (Section 3.6):
 | Canonical name | ggml type | Block elements | Block bytes | Bits/weight |
 |---|---|---:|---:|---:|
 | `ggml_q2_0` | `Q2_0` (42) | 64 | 18 | 2.25 |
+| `ggml_q5_0` | `Q5_0` (6) | 32 | 22 | 5.50 |
 | `ggml_q4_k` | `Q4_K` (12) | 256 | 144 | 4.50 |
 | `ggml_q5_k` | `Q5_K` (13) | 256 | 176 | 5.50 |
 | `ggml_q6_k` | `Q6_K` (14) | 256 | 210 | 6.5625 |
@@ -59,9 +60,10 @@ The GGUF (ggml) block formats store llama.cpp's blocks verbatim (Section 3.6):
 | `ggml_iq4_xs` | `IQ4_XS` (23) | 256 | 136 | 4.25 |
 | `ggml_iq4_nl` | `IQ4_NL` (20) | 32 | 18 | 4.50 |
 
-`ggml_iq2_xxs` and `ggml_iq2_xs` (the GSQ-RCO IQ3_XXS imports' routed gate/up experts) are expert-bank
-formats only: the expert kernels decode them, no dense route does, so `ggml_rows_v1` and `ggml_tiles16_v1`
-refuse them.
+`ggml_iq2_xxs` and `ggml_iq2_xs` (the GSQ-RCO IQ3_XXS imports' routed gate/up experts) and `ggml_q5_0` (Unsloth's
+Dynamic GGUFs' routed down experts) are expert-bank formats only: the expert kernels decode them, no dense route
+does, so `ggml_rows_v1` and `ggml_tiles16_v1` refuse them. The lossless route has no arms for them yet, and
+`--lossless` refuses an artifact whose experts hold them at load.
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -357,10 +359,11 @@ multiple of the block size. Every element of every type decodes to
 W = kappa * (d * sub * code - dmin * min_sub)
 ```
 
-with an integer code (|code| <= 127; IQ2_S/IQ3_* codes come from the grid tables with their sign
-bits), an integer sub-scale, the block's binary16 `d` (and `dmin` with an integer `min_sub` for
-`Q4_K`/`Q5_K`; zero otherwise) and the power-of-two constant kappa: 1/8 for `IQ2_S`, 1/4 for
-`IQ3_XXS`, 1 for every other type. The products are exact in binary64.
+with an integer code (|code| <= 127; IQ2_*/IQ3_* codes come from the grid tables with their sign
+bits; a `Q5_0` code is its 5-bit value minus 16, the low nibble from `qs` and the fifth bit from `qh`), an
+integer sub-scale (1 where the type has none), the block's binary16 `d` (and `dmin` with an integer `min_sub`
+for `Q4_K`/`Q5_K`; zero otherwise) and the power-of-two constant kappa: 1/8 for `IQ2_XXS`, `IQ2_XS` and
+`IQ2_S`, 1/4 for `IQ3_XXS`, 1 for every other type. The products are exact in binary64.
 [`tools/artifact/codecs/ggml.py`](../../tools/artifact/codecs/ggml.py) holds the exact decoders
 (equal to gguf-py's dequantization for every type). Its grid tables are generated from
 llama.cpp's `ggml-common.h` by `tools/artifact/codecs/generate_ggml_tables.py`, which also
@@ -368,7 +371,7 @@ writes the C++ and CUDA copies under `src/ops/ggml/`.
 
 The only producers are `import_ggml_rows`, which copies the GGUF rows, and
 `import_ggml_expert_bank`. The layouts are `ggml_rows_v1` (verbatim rows) and the expert-bank
-records `ggml_expert_iq4_nl_v1` and `ggml_expert_q2_0_v1` ([storage layouts §7, §8](storage-layouts.md#7-ggml_rows_v1)).
+records `ggml_expert_iq4_nl_v1`, `ggml_expert_q2_0_v1` and `ggml_expert_q5_0_v1` ([storage layouts §7, §8](storage-layouts.md#7-ggml_rows_v1)).
 In these records the format names the gate/up type and the layout names the down type.
 Consumers compute with BF16 activations in the exact arithmetic of
 [`src/ops/ggml/ggml_exact.h`](../../src/ops/ggml/ggml_exact.h) (A16 activations, an exact int128

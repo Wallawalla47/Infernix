@@ -11330,10 +11330,19 @@ rotated; every kept variant exact on the Op tests and the teacher-forced identit
   - llama.cpp's export transforms are undone exactly and checked (`tools/convert/qwen4_exp_gguf.py`):
     the `+1` on zero-centred norm gammas (g − 1 must be a BF16 value), the GDN value heads in ggml's
     tiled order (rows permuted back: whole rows, exact), `A_log` stored as `−exp(A_log)` (kept as
-    FP32 A and used directly), the indexer's fused q/k projection (concatenated again). The output
-    projection's *columns* cannot be permuted back (its K-blocks span two heads), so `ssm_out`
-    stays in GGUF order, the config records `gdn_output_order: ggml_tiled`, and `ggml_linear` reads
-    its input blocks through that permutation.
+    FP32 A and used directly), the indexer's fused q/k projection (concatenated again). A GGUF block
+    `ssm_out`'s *columns* cannot be permuted back (its K-blocks span two heads), so it stays in GGUF
+    order, the config records `gdn_output_order: ggml_tiled`, and `ggml_linear` reads its input blocks
+    through that permutation. Every other `ssm_out` (Q8_0, F32, F16, BF16) is a native projection the
+    engine reads as stored, so the importer moves its columns to Hugging Face order (whole 32-column
+    blocks within a 128-column head, exact; `gdn_output`).
+  - The same recipe takes the GSQ-RCO IQ3_XXS imports (IQ2_XXS and IQ2_XS routed gate/up) and Unsloth's
+    Dynamic GGUFs (Q5_0 routed down in `ggml_expert_q5_0_v1`; every `ssm_out`, the hyper-connection down
+    matrices and dense Q8_0 rows of any K as `q8_g32_fp16` words, padded to whole 128-element units; a
+    Q6_K token embedding). Unsloth stores the hyper-connection inject rows as plain F32 (BF16 values) beside
+    a Q8_0 down: they are stored exactly as their own parent and the engine runs them as their own
+    projection on the mixer's composed route (`ops::hyper_connection_mix_split`). `--lossless` refuses
+    IQ2_XXS, IQ2_XS and Q5_0 expert records at load (no lossless arms yet).
   - The GGUF has no MTP head (llama.cpp's exporter drops it). `--model` names a Qwen checkpoint for
     the `mtp.*` tensors, config and tokenizer; `tools/convert/fetch_tensors.py` range-reads just those
     from Qwen/Qwen3.8-Flash-Next-FP8 at a pinned revision (~2.7 GB).
