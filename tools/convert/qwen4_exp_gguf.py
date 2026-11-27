@@ -9,9 +9,10 @@ checked (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25):
 * ``+1`` on the zero-centred RMSNorm gammas: g - 1 must be a BF16 value (checked per tensor);
 * the GDN value heads in ggml's tiled order: rows are permuted back (whole rows, exact); the
   output projection's *columns* cannot be (its K-blocks span two heads), so ``ssm_out`` stays in
-  GGUF order and the text config records ``gdn_output_order: ggml_tiled`` for the runtime (a Q8_0
-  ``ssm_out``, whose 32-column blocks are whole within a head, is moved to Hugging Face order
-  instead, and the runtime reads that native projection unpermuted);
+  GGUF order and the text config records ``gdn_output_order: ggml_tiled`` for the runtime, which
+  permutes the input of GGUF block rows only. Every other ``ssm_out`` (Q8_0 in Unsloth's dynamic
+  quants, or plain F32/F16/BF16 values) is a native projection read as stored, so its columns move
+  to Hugging Face order here: whole 32-column blocks within a head, exact (``gdn_output``);
 * ``A_log`` stored as ``-exp(A_log)``: kept as ``gdn/a`` (FP32 A), used directly by the runtime;
 * the indexer's fused q/k projection split in two: concatenated again as the index parent.
 
@@ -34,7 +35,8 @@ from typing import Mapping
 import numpy as np
 import torch
 
-from tools.artifact.codecs.ggml import BY_GGML_ID, GGML_TYPES, GGUF_Q8_0, require_finite_scales
+from tools.artifact.codecs.ggml import (BY_GGML_ID, GGML_TYPES, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q8_0,
+                                        require_finite_scales)
 from tools.artifact.layouts import ggml_expert_geometry
 from tools.flash_next.ngram import head_tables, layer_multipliers
 
@@ -167,6 +169,20 @@ def _metadata_checks(store: GgufStore, config: dict, rows: int) -> None:
         raise ValueError(f"{store.path}: the n-gram table has {rows} rows, the hash domain needs {padded}")
 
 
+def gdn_output(store: GgufStore, name: str, shape: tuple[int, int], heads: int, head_width: int,
+               key_heads: int):
+    """A GDN output projection (``ssm_out``), whose columns are value heads in ggml's tiled order. GGUF block
+    rows keep that order: the runtime reads them through its input permutation (``gdn_output_order``). Every
+    other format (Q8_0, F32, F16, BF16) is a native projection the runtime reads as stored, so its columns
+    move to Hugging Face order (value_head_columns: whole 32-column blocks, exact); a head that is not whole
+    blocks is refused rather than left in the tiled order."""
+
+    source = ggml_or_plain(store, name, shape)
+    if store.tensor(name).ggml_type in (GGUF_Q8_0, GGUF_F32, GGUF_F16, GGUF_BF16):
+        return value_head_columns(source, heads, head_width, key_heads)
+    return source
+
+
 class _Builder:
     def __init__(self, model: Model, store: GgufStore, config: dict):
         self.model = model
@@ -218,15 +234,10 @@ class _Builder:
              2 * kg + ((h_ % (nv // nk)) * nk + h_ // (nv // nk)) * dv + dv) for h_ in range(nv)))
         self.add(p + "convolution", transpose_source(conv, (1, 0), (taps, channels)))
         self.add(p + "norm", plain(self.store, blk + "ssm_norm.weight", (dv,)))
-        # GGUF block rows keep their columns in ggml's tiled value-head order (gdn_output_order; see the module
-        # docstring). A Q8_0 output (Unsloth's dynamic quants) is a native projection the runtime reads without
-        # that permutation: its 32-column blocks are whole within a value head, so they move to Hugging Face
-        # order exactly (value_head_columns).
-        if self.store.tensor(blk + "ssm_out.weight").ggml_type == GGUF_Q8_0:
-            self.add(p + "output", value_head_columns(ggml_or_plain(self.store, blk + "ssm_out.weight", (h, vg)), nv, dv, nk),
-                     inputs=(p + "gated_output",))
-        else:
-            self.matrix(p + "output", blk + "ssm_out.weight", (h, vg), inputs=(p + "gated_output",))
+        # GGUF block rows keep ggml's tiled value-head column order (gdn_output_order); every other output moves
+        # to Hugging Face order (gdn_output; see the module docstring).
+        self.add(p + "output", gdn_output(self.store, blk + "ssm_out.weight", (h, vg), nv, dv, nk),
+                 inputs=(p + "gated_output",))
         roles = [p + role for role in ("query", "key", "value", "z")]
         self.model.packing_groups.extend((tuple(roles), tuple(roles[:2]), tuple(roles[2:]),
                                           (p + "a_projection", p + "b_projection")))
