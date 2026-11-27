@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/execution/parameters.h"
 
+#include "core/ggml_format.h"
 #include "core/weight_view.h"
 #include "infernix/ops/hyper_connection.h"
 
@@ -357,6 +358,16 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
         for (std::size_t i = 0; i < banks.size(); ++i) {
             std::vector<ops::offloaded_moe::ExpertScales> scales(c.moe.experts + (shared_banks.empty() ? 0 : 1));
             const float* m = banks[i].planes.multipliers;
+            // The lossless expert pass has no arms for the expert-only GGUF formats yet (IQ2_XXS and IQ2_XS gate/up,
+            // Q5_0 down: GSQ-RCO IQ3_XXS and Unsloth's dynamic quants): refused here, not at the first forward.
+            const auto expert_only = [](const auto& planes) {
+                return is_ggml_expert_only(planes.gate_up_format) || is_ggml_expert_only(planes.down_format);
+            };
+            if (expert_only(banks[i].planes) || (!shared_banks.empty() && expert_only(shared_banks[i].planes))) {
+                throw std::invalid_argument("Qwen4Exp lossless: layer " + std::to_string(i) +
+                                            "'s expert records are IQ2_XXS, IQ2_XS or Q5_0, which the lossless route "
+                                            "does not take; serve this artifact without --lossless");
+            }
             if (banks[i].planes.gate_up_format == QType::NVFP4_MUL && m == nullptr) {
                 throw std::invalid_argument("Qwen4Exp lossless: an NVFP4 bank without its multipliers");
             }
