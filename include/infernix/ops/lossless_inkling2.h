@@ -152,7 +152,9 @@ void lossless_inkling2_combine(const Tensor& y, const Tensor& slot_column, int t
 [[nodiscard]] bool lossless_inkling2_take_undecided();
 void lossless_inkling2_force_exact_fallback(bool on);
 
-/** Inkling2LoopSoftcap on FP32 x: out = fp32(fp32(tanh(fp32(x / cap))) cap) (out may alias x). */
+/** Inkling2LoopSoftcap on FP32 x: out = fp32(fp32(tanh(fp32(x / cap))) cap) (out may alias x). A BF16 x (the head's
+ *  output under --logits-dtype bf16, each exact sum rounded once to BF16) is widened exactly: the FP32 softcap of it,
+ *  as Transformers' lm_head(x).float() feeds its softcap. */
 void lossless_inkling2_softcap(const Tensor& x, float cap, Tensor& out, cudaStream_t stream);
 
 /**

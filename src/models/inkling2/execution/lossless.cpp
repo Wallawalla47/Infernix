@@ -93,7 +93,8 @@ std::uint32_t float_bits(float f) {
 } // namespace
 
 // The scratch of one visit at call width T (bytes), with room for the projections' workspaces.
-std::size_t LosslessForward::device_bytes(const TextConfig& c, std::int32_t max_columns, std::int32_t max_keys) {
+std::size_t LosslessForward::device_bytes(const TextConfig& c, std::int32_t max_columns, std::int32_t max_keys,
+                                          bool bf16_logits) {
     const std::size_t T = static_cast<std::size_t>(round_up(max_columns, kTile)), H = c.hidden_size;
     // The key planes' columns (the cache form: the context) and the convolutions' history columns.
     const auto keys = round_up(max_keys > 0 ? max_keys : max_columns, kTile);
@@ -102,6 +103,8 @@ std::size_t LosslessForward::device_bytes(const TextConfig& c, std::int32_t max_
     const std::size_t Q = c.query_width(), K = c.key_width(), R = c.relative_width();
     const std::size_t I = c.intermediate, E = c.experts, k = c.top_k;
     std::size_t persistent = (9 + 3) * H * T * 2 + T * 8 + static_cast<std::size_t>(kHeadRows) * c.vocab_size * 4;
+    // --logits-dtype bf16: the head's BF16 rows before their softcap.
+    if (bf16_logits) { persistent += static_cast<std::size_t>(kHeadRows) * c.vocab_size * 2; }
     std::size_t visit = 0;
     visit += 3 * H * T * 4 + 4 * H * T * 4;        // the attention mixes, the messages
     visit += 2 * H * T * 2 + 64 * T * 2 + 2 * H * T * 4; // a message gate's scratch
@@ -153,9 +156,9 @@ std::size_t LosslessForward::lora_workspace_bytes(const TextConfig& c, std::int3
 }
 
 LosslessForward::LosslessForward(const Parameters& parameters, std::int32_t max_columns, bool reference,
-                                 std::int32_t max_keys)
+                                 std::int32_t max_keys, bool bf16_logits)
     : p_(parameters), c_(parameters.model.config().text), capacity_(round_up(max_columns, kTile)),
-      keys_(round_up(max_keys > 0 ? max_keys : max_columns, kTile)), reference_(reference) {
+      keys_(round_up(max_keys > 0 ? max_keys : max_columns, kTile)), reference_(reference), bf16_logits_(bf16_logits) {
     require(c_.heads % c_.kv_heads == 0 && c_.head_dim == 128 && c_.relative_dim <= 32, "the attention geometry");
     if (max_keys > 0) {
         // The cache form reads and writes the reproducible route's state layouts (forward.h, inkling2_attention.h).
@@ -423,8 +426,16 @@ void LosslessForward::head(std::int32_t first, std::int32_t count, cudaStream_t 
     const std::int32_t H = static_cast<std::int32_t>(c_.hidden_size), V = static_cast<std::int32_t>(c_.vocab_size);
     Tensor x = matrix(final_ + static_cast<std::size_t>(first) * H, DType::BF16, H, count);
     Tensor l = matrix(logits_, DType::FP32, V, count);
-    project(x, p_.head, 0, V, l, stream);
-    ops::lossless_inkling2_softcap(l, c_.final_logit_softcap, l, stream);
+    if (!bf16_logits_) {
+        project(x, p_.head, 0, V, l, stream);
+        ops::lossless_inkling2_softcap(l, c_.final_logit_softcap, l, stream);
+        return;
+    }
+    // --logits-dtype bf16: each exact sum rounded once to BF16 (as Transformers' BF16 head writes it), then the softcap.
+    auto scope = arena_->scope();
+    Tensor b   = arena_->alloc(DType::BF16, {V, count});
+    project(x, p_.head, 0, V, b, stream);
+    ops::lossless_inkling2_softcap(b, c_.final_logit_softcap, l, stream);
 }
 
 void LosslessForward::lora_term(const LosslessLoraTerm& term, const Tensor& x, Tensor& y, cudaStream_t stream) {

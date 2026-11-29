@@ -90,6 +90,7 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .causal_scoring  = options.purpose == EnginePurpose::CausalScoring,
             .lossless        = options.lossless,
             .reference       = options.reference,
+            .bf16_logits     = options.logits_dtype == LogitsDtype::BF16,
             .prefill_chunk   = options.prefill_chunk,
             .use_cuda_graph  = options.use_cuda_graph,
             .dspark            = options.speculative.backend == SpeculativeBackend::DSpark &&
@@ -361,7 +362,6 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                                 (packed ? "; a request with a row that has no packed form fails" : ""));
         }
     }
-    refuse(options.logits_dtype != LogitsDtype::FP32, "the logits are FP32");
     refuse(options.rope_yarn_factor != 1.0F, "--rope-yarn does not apply: the model has no RoPE (its relative attention "
                                              "and log-scaled scores reach 1,048,576 positions natively)");
     if (options.embedding_host) {

@@ -161,9 +161,11 @@ public:
     // weights it needs, take 8-bit activations (projections_mma's x8) in every call, prompt or decode; the message
     // gates and the router keep 16-bit ones (as Basalt runs them). `window_codec`: the sliding windows' storage
     // (StateView::window_codec; its layout()).
+    // `bf16_logits` (--logits-dtype bf16): the head's products rounded to BF16 before the softcap, as Transformers' BF16
+    // model writes its head's output (lm_head(x).float(), then the FP32 softcap); the logits stay FP32.
     Forward(const Parameters& parameters, std::int32_t max_lanes, std::int32_t capacity = kMaxForwardColumns,
             ops::w4a4_moe::ExpertActivation activation = ops::w4a4_moe::ExpertActivation::Checkpoint, bool a8 = false,
-            ops::inkling2::KvCodec window_codec = ops::inkling2::KvCodec::Bf16);
+            ops::inkling2::KvCodec window_codec = ops::inkling2::KvCodec::Bf16, bool bf16_logits = false);
 
     // Uploads the call's tokens and column map (synchronous copies) and fixes the call's width.
     void prepare(const CallPlan& call);
@@ -266,6 +268,7 @@ private:
     std::int32_t capacity_  = 0;
     ops::w4a4_moe::ExpertActivation activation_ = ops::w4a4_moe::ExpertActivation::Checkpoint;
     bool a8_                 = false;
+    bool bf16_logits_        = false;
     ops::inkling2::KvCodec window_codec_ = ops::inkling2::KvCodec::Bf16;
     std::int32_t max_groups_ = 0;
     std::int32_t staging_pages_ = 0;

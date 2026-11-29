@@ -48,7 +48,7 @@ constexpr std::array kRules = {
     Rule{"--use-original-nvfp4-prefill-kernel", kQwen35},
     // Numerics and routes.
     Rule{"--rope-yarn-factor", kQwen},      // Inkling has no RoPE and refuses it
-    Rule{"--logits-dtype", kQwen},          // Inkling's logits are FP32 and it refuses another
+    Rule{"--logits-dtype", kQwen | kInkling},
     Rule{"--fast-path", kQwen},             // Inkling registers no selectable fast path
     Rule{"--no-fast-path", kQwen},
     Rule{"--no-cuda-graph", kQwen35 | kInkling}, // Flash-Next does not read it

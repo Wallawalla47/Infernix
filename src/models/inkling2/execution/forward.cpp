@@ -215,9 +215,10 @@ std::int64_t window_side_bytes(const StateLayout& layout, ik::KvCodec window_cod
 }
 
 Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int32_t capacity,
-                 moe::ExpertActivation activation, bool a8, ik::KvCodec window_codec)
+                 moe::ExpertActivation activation, bool a8, ik::KvCodec window_codec, bool bf16_logits)
     : p_(parameters), c_(parameters.model.config().text), layout_(state_layout(c_, window_codec)), max_lanes_(max_lanes),
-      capacity_(capacity), activation_(activation), a8_(a8), max_groups_(max_groups(max_lanes, capacity)),
+      capacity_(capacity), activation_(activation), a8_(a8), bf16_logits_(bf16_logits),
+      max_groups_(max_groups(max_lanes, capacity)),
       staging_pages_(ik::staging_ring_pages(capacity)) {
     if (max_lanes <= 0 || max_lanes > ik::kMaxAttentionLanes) {
         throw std::invalid_argument("inkling2 forward: 1-8 lanes");
@@ -972,7 +973,8 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
     } else {
         project(x, p_.head, b_.logits, true, stream, 0, count);
     }
-    ik::softcap(b_.logits, static_cast<std::int64_t>(count) * c_.vocab_size, c_.final_logit_softcap, stream);
+    ik::softcap(b_.logits, static_cast<std::int64_t>(count) * c_.vocab_size, c_.final_logit_softcap, bf16_logits_,
+                stream);
     mark("head");
 }
 

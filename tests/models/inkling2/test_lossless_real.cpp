@@ -13,6 +13,11 @@
 //    tokens alone, two at once in reverse order, with chunks of 512 and resumed from the prefix cache.
 // 3. The prefix cache's lower tiers on this route: a snapshot pushed out to the SSD tier and read back, and one saved
 //    by --prefix-cache-file and restored by a new Engine, each resume giving the same sampled tokens.
+// 4. --logits-dtype bf16 (scoring 192 tokens: the logits of the last 32 scored positions, 159-190), on this route and on the default one:
+//    every logit is exactly the route's softcap of a BF16 value (lossless: fp32(fp32(tanh(fp32(b / 30))) 30), its tanh
+//    correctly rounded; default: canon::softcap_c, which the host computes bit for bit), searched among the BF16 values
+//    around its inverse, and that value is the FP32 run's head sum rounded to nearest-even BF16 (away from a midpoint
+//    the inverse cannot place): the head's sums rounded once to BF16 before the FP32 softcap, as Transformers computes it.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
@@ -24,16 +29,19 @@
 #include "models/inkling2/execution/lossless.h"
 #include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/load.h"
+#include "ops/common/canonical_math.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,8 +49,9 @@
 namespace {
 
 using namespace infernix;
-namespace ik = ops::inkling2;
-namespace m  = models::inkling2;
+namespace ik    = ops::inkling2;
+namespace m     = models::inkling2;
+namespace canon = ops::canon;
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -409,6 +418,97 @@ void generation(const char* artifact) {
     lower_tiers(artifact, prompts[0], solo[0]);
 }
 
+// ---------------------------------------------------------------------------- 4. BF16 logits
+
+// The lossless route's softcap of x: fp32(fp32(tanh(fp32(x / 30))) 30), tanh correctly rounded (from double: a
+// float tanh whose double value rounds the other way would have to sit within 2^-53 of a float midpoint).
+float lossless_softcap(float x) {
+    const float q = x / 30.0F;
+    const auto t  = static_cast<float>(std::tanh(static_cast<double>(q)));
+    return t * 30.0F;
+}
+
+// The default route's softcap (the kernel's canon::softcap_c, bit for bit on the host).
+float default_softcap(float x) { return canon::softcap_c(x, 30.0F); }
+
+float bf16_value(float x) { return canon::bf16_to_f32(canon::f32_to_bf16_rn(x)); }
+
+// Every |L| < 29 logit of the BF16 run is softcap(b) of a BF16 b near its inverse; where the FP32 run's logit has
+// |L| < 25 and its inverse lies clear of a BF16 midpoint, b is that inverse rounded to BF16.
+void check_bf16_logits(const std::string& label, const std::vector<float>& bf16, const std::vector<float>& fp32,
+                       float (*softcap)(float)) {
+    require(bf16.size() == fp32.size() && !bf16.empty(), label + ": the runs' logits differ in shape");
+    std::size_t checked = 0, unmatched = 0, compared = 0, mismatched = 0, differ = 0;
+    for (std::size_t i = 0; i < bf16.size(); ++i) {
+        const float L = bf16[i];
+        differ += std::memcmp(&L, &fp32[i], 4) != 0 ? 1 : 0;
+        if (!(std::fabs(L) < 29.0F)) { continue; }
+        ++checked;
+        const double z     = 30.0 * std::atanh(static_cast<double>(L) / 30.0);
+        const std::uint16_t center = canon::f32_to_bf16_rn(static_cast<float>(z));
+        std::optional<float> b;
+        for (int step = -3; step <= 3 && !b; ++step) {
+            const auto bits = static_cast<std::uint16_t>(static_cast<int>(center) + step);
+            const float candidate = canon::bf16_to_f32(bits);
+            const float out       = softcap(candidate);
+            if (std::memcmp(&out, &L, 4) == 0) { b = candidate; }
+        }
+        if (!b) {
+            ++unmatched;
+            continue;
+        }
+        const float L32 = fp32[i];
+        if (!(std::fabs(L32) < 25.0F)) { continue; }
+        const double z32 = 30.0 * std::atanh(static_cast<double>(L32) / 30.0);
+        // The inverse's error (the FP32 softcap's rounding, amplified at most 3.3x below |L| 25) is far below 2^-14 of
+        // |z|; within that of a BF16 midpoint the FP32 sum does not say which way the exact sum rounds.
+        const float rounded = bf16_value(static_cast<float>(z32));
+        const double below  = canon::bf16_to_f32(canon::f32_to_bf16_rn(static_cast<float>(z32)));
+        const double ulp    = std::ldexp(1.0, std::ilogb(std::max(std::fabs(z32), 1e-30)) - 7);
+        const double to_mid = std::fabs(std::fabs(z32 - below) - 0.5 * ulp);
+        if (to_mid < std::ldexp(std::fabs(z32), -14)) { continue; }
+        ++compared;
+        mismatched += std::memcmp(&rounded, &*b, 4) != 0 ? 1 : 0;
+    }
+    std::cout << label << ": " << checked << " logits the softcap of a BF16 value (" << unmatched << " not), " << compared
+              << " of them the FP32 run's sum rounded to BF16 (" << mismatched << " not), " << differ << " of "
+              << bf16.size() << " differ from the FP32 run\n";
+    require(unmatched == 0, label + ": a logit is not the softcap of a BF16 value");
+    require(mismatched == 0, label + ": a BF16 value is not the FP32 run's sum rounded to BF16");
+    require(compared > bf16.size() / 2 && differ > bf16.size() / 2, label + ": the BF16 rounding did not engage");
+}
+
+std::vector<float> scored_logits(EngineOptions options, LogitsDtype dtype, const std::vector<TokenId>& tokens,
+                                 const std::vector<std::uint32_t>& positions) {
+    options.purpose       = EnginePurpose::CausalScoring;
+    options.prefill_chunk = kContext;
+    options.logits_dtype  = dtype;
+    Engine engine(options);
+    ScoreOptions score_options;
+    score_options.logits_positions = positions;
+    return engine.score_tokens(tokens, 1, score_options).logits;
+}
+
+void bf16_logits(const char* artifact) {
+    std::vector<TokenId> tokens(192);
+    std::uint64_t x = 0x2545F4914F6CDD1DULL;
+    for (auto& t : tokens) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        t = 1000 + static_cast<TokenId>((x >> 33) % 60000U);
+    }
+    std::vector<std::uint32_t> positions;
+    for (std::uint32_t k = 159; k < 191; ++k) { positions.push_back(k); } // scored: positions 0 .. 190 predict tokens 1 .. 191
+    for (const bool lossless : {true, false}) {
+        EngineOptions options = engine_options(artifact);
+        options.lossless      = lossless;
+        options.fast_paths    = !lossless;
+        const std::vector<float> fp32 = scored_logits(options, LogitsDtype::FP32, tokens, positions);
+        const std::vector<float> bf16 = scored_logits(options, LogitsDtype::BF16, tokens, positions);
+        check_bf16_logits(lossless ? "bf16 logits, lossless route" : "bf16 logits, default route", bf16, fp32,
+                          lossless ? lossless_softcap : default_softcap);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -426,6 +526,7 @@ int main() {
             cache_against_window(parameters, model->config().text);
         }
         generation(artifact);
+        bf16_logits(artifact);
         std::cout << "OK Inkling 2 lossless\n";
         return 0;
     } catch (const std::exception& error) {

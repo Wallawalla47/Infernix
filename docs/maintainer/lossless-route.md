@@ -229,6 +229,8 @@ dequantized order (γ on y_e, `fp32(amax / den)`, FP32 index_add) is the alterna
 
 **Head.** `x = RMSNorm(mix_out([e, h6, h12^3, h18; h]))`; `ℓ = fp32(x W_head)` (each an exact sum rounded once to
 binary32, as for the Qwen families: owner 2026-10-21) over the 200,058 real rows; `L = fp32(fp32(tanh(fp32(ℓ / 30))) 30)`.
+`--logits-dtype bf16` (2026-11-29): `ℓ = bf16(x W_head)`, each exact sum correctly rounded once to BF16, and the same
+FP32 softcap of it, as Transformers' BF16 model computes `lm_head(x).float()` and its softcap; `L` stays binary32.
 
 ## 3. Kernels
 

@@ -131,7 +131,6 @@ once the model has loaded; `--plan` reports them without loading.
 | Sizing options that a start would not use: `--vram-headroom-mib` and `--vram-past-budget` without `--max-context auto` or `--kv-capacity auto`; `--ram-free-mib` without the automatic Host tier and without `--ram-resize auto`; `--vision-max-merged` without `--vision` | refused |
 | `--kv-capacity N` below `--max-context` | refused: the pool holds at least one request's whole context |
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |
-| `--logits-dtype bf16` | refused at startup: the logits are FP32 |
 | `--rope-yarn-factor` other than 1 | refused at startup: the model has no RoPE and reaches its full context natively |
 | `--expert-a4-activations` | refused at startup (it belongs to one Qwen3.8-Flash-Next artifact) |
 | `--cache-tool-hold-secs` | refused unless `0`: not built for this model |

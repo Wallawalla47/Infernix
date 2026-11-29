@@ -960,23 +960,27 @@ void softcap_case() {
     constexpr std::int64_t N = 200058 * 3 + 5;
     auto v = rng.f32(N, 20.0F);
     v[0] = 0.0F, v[1] = -0.0F, v[2] = 1e-30F, v[3] = 300.0F, v[4] = -1e6F;
-    auto* d = upload(v);
-    ik::softcap(d, N, 30.0F, nullptr);
-    cuda_check(cudaDeviceSynchronize(), "softcap");
-    const auto got = download(d, N);
     // Criterion 3 ulp: x / 30 rounds (a non-power-of-two cap: 0.5 ulp, damped by tanh), tanh_c adds its ~1.25 ulp and
     // the product 0.5 ulp, about 2.3 ulp in the result's binade and up to 3 where it sits just above a power of two.
-    Tally tally{"softcap 30"};
-    for (std::int64_t i = 0; i < N; ++i) {
-        const float want = canon::softcap_c(v[i], 30.0F);
-        tally.differ += std::memcmp(&want, &got[i], 4) != 0 ? 1 : 0;
-        const double r     = 30.0 * std::tanh(double{v[i]} / 30.0);
-        const double ratio = std::fabs(got[i] - r) / (3.0 * std::ldexp(1.0, std::ilogb(std::max(std::fabs(r), 1e-38)) - 23));
-        tally.worst        = std::max(tally.worst, ratio);
-        tally.bad += ratio > 1.0 ? 1 : 0;
+    // bf16_input (--logits-dtype bf16): the input rounded to BF16 first, an exact transform the oracle takes too.
+    for (const bool bf16_input : {false, true}) {
+        auto* d = upload(v);
+        ik::softcap(d, N, 30.0F, bf16_input, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "softcap");
+        const auto got = download(d, N);
+        Tally tally{bf16_input ? "softcap 30, BF16 input" : "softcap 30"};
+        for (std::int64_t i = 0; i < N; ++i) {
+            const float x    = bf16_input ? canon::bf16_to_f32(canon::f32_to_bf16_rn(v[i])) : v[i];
+            const float want = canon::softcap_c(x, 30.0F);
+            tally.differ += std::memcmp(&want, &got[i], 4) != 0 ? 1 : 0;
+            const double r     = 30.0 * std::tanh(double{x} / 30.0);
+            const double ratio = std::fabs(got[i] - r) / (3.0 * std::ldexp(1.0, std::ilogb(std::max(std::fabs(r), 1e-38)) - 23));
+            tally.worst        = std::max(tally.worst, ratio);
+            tally.bad += ratio > 1.0 ? 1 : 0;
+        }
+        tally.report();
+        cudaFree(d);
     }
-    tally.report();
-    cudaFree(d);
 }
 
 } // namespace

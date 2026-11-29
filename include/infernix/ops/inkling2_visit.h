@@ -216,7 +216,9 @@ void final_mix(const FinalArgs& args, cudaStream_t stream);
 // The same with the last visit's post-MLP conv output cut (its layer's mlp lane).
 void final_mix(const FinalArgs& args, const ResidualCut& tail_cut, cudaStream_t stream);
 
-// logits[i] = softcap_c(logits[i], cap) over `count` FP32 values, in place.
-void softcap(float* logits, std::int64_t count, float cap, cudaStream_t stream);
+// logits[i] = softcap_c(logits[i], cap) over `count` FP32 values, in place. `bf16_input` (--logits-dtype bf16): each
+// value rounded to nearest-even BF16 first, the head's output as Transformers' BF16 model writes it before its FP32
+// softcap: softcap_c(bf16_rn(logits[i]), cap).
+void softcap(float* logits, std::int64_t count, float cap, bool bf16_input, cudaStream_t stream);
 
 } // namespace infernix::ops::inkling2

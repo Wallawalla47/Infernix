@@ -47,11 +47,12 @@ public:
     // Calls of up to `max_columns` tokens. `max_keys`: the cache form's context (the keys a call's attention may
     // read; 0: the window form only, its keys the window's). `reference`: the design reference (lossless-route.md §3b)
     // with the bf16 KV profile, V stored as FP16 (lossless_round_fp16; the window form only), otherwise the lossless
-    // route.
+    // route. `bf16_logits` (--logits-dtype bf16): the head's exact sums correctly rounded once to BF16 (Transformers'
+    // own dtype), then the FP32 softcap; the logits stay FP32.
     LosslessForward(const Parameters& parameters, std::int32_t max_columns, bool reference = false,
-                    std::int32_t max_keys = 0);
+                    std::int32_t max_keys = 0, bool bf16_logits = false);
     [[nodiscard]] static std::size_t device_bytes(const TextConfig& config, std::int32_t max_columns,
-                                                  std::int32_t max_keys = 0);
+                                                  std::int32_t max_keys = 0, bool bf16_logits = false);
     // The scratch one LoRA term adds on top of device_bytes (--lora, an adapter of padded rank `rank`).
     [[nodiscard]] static std::size_t lora_workspace_bytes(const TextConfig& config, std::int32_t rank,
                                                           std::int32_t max_columns);
@@ -104,6 +105,7 @@ private:
     std::int32_t keys_     = 0; // the key planes' capacity (a multiple of 64)
     std::int32_t T_        = 0;
     bool reference_        = false;
+    bool bf16_logits_      = false;
     const LosslessLaneState* lane_ = nullptr; // the cache form's lane during run()
     std::int32_t history_          = 0;       // the conv history columns of the call (cache form: conv_kernel - 1)
     bool identity_positions_       = true;    // positions_ holds 0 .. capacity - 1

@@ -411,7 +411,7 @@ public:
         : p_(parameters), c_(parameters.model.config().text), device_(device), o_(std::move(options)),
           plan_(Program::plan_device(o_, parameters.model.config())),
           forward_(parameters, static_cast<std::int32_t>(o_.max_concurrency), forward_capacity(o_), expert_activation(o_),
-                   o_.a8, o_.window_codec),
+                   o_.a8, o_.window_codec, o_.bf16_logits),
           vocab_(static_cast<std::int32_t>(c_.vocab_size)), lanes_(o_.max_concurrency),
           sampling_(ops::sampling_workspace_capacity_bytes(vocab_, 1, static_cast<std::int32_t>(kMaximumConcurrency)) +
                     4096),
@@ -421,7 +421,8 @@ public:
         const StateLayout& layout = forward_.layout();
         const std::uint32_t pages = pages_per_lane(o_.max_context);
         if (o_.lossless) {
-            lossless_ = std::make_unique<LosslessForward>(p_, lossless_columns(o_), o_.reference, lossless_keys(o_));
+            lossless_ = std::make_unique<LosslessForward>(p_, lossless_columns(o_), o_.reference, lossless_keys(o_),
+                                                          o_.bf16_logits);
         } else if (o_.causal_scoring) { // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
             score_hidden_ = DeviceBuffer(static_cast<std::size_t>(c_.num_hidden_layers) * c_.hidden_size * 2);
         }
@@ -4559,7 +4560,8 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     }
     if (options.lossless) {
         out.workspace +=
-            LosslessForward::device_bytes(config.text, detail::lossless_columns(options), detail::lossless_keys(options));
+            LosslessForward::device_bytes(config.text, detail::lossless_columns(options), detail::lossless_keys(options),
+                                          options.bf16_logits);
         if (options.lora_rank != 0) {
             out.workspace += LosslessForward::lora_workspace_bytes(config.text, static_cast<std::int32_t>(options.lora_rank),
                                                                   detail::lossless_columns(options));

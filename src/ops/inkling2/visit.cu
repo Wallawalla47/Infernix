@@ -889,11 +889,12 @@ __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs 
     if (a.rows.rows != nullptr) { quantize_row(x, a.rows, t, s2); }
 }
 
-__global__ void softcap_kernel(float* logits, std::int64_t count, float cap) {
+__global__ void softcap_kernel(float* logits, std::int64_t count, float cap, bool bf16_input) {
     pdl::enter();
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
     for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
-        logits[i] = canon::softcap_c(logits[i], cap);
+        const float x = bf16_input ? canon::bf16_to_f32(canon::f32_to_bf16_rn(logits[i])) : logits[i];
+        logits[i]     = canon::softcap_c(x, cap);
     }
 }
 
@@ -1163,11 +1164,11 @@ void conv_history(const ConvHistoryArgs& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void softcap(float* logits, std::int64_t count, float cap, cudaStream_t stream) {
+void softcap(float* logits, std::int64_t count, float cap, bool bf16_input, cudaStream_t stream) {
     if (logits == nullptr || count <= 0) { throw std::invalid_argument("inkling2 softcap: logits are needed"); }
     const std::int64_t blocks = std::min<std::int64_t>((count + 255) / 256, 4 * 170);
     CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream}, softcap_kernel, logits,
-                                    count, cap));
+                                    count, cap, bf16_input));
 }
 
 } // namespace infernix::ops::inkling2

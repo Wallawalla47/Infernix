@@ -311,6 +311,10 @@ struct ProgramOptions {
     // (--reference: V stored as the bf16 profile's FP16).
     bool lossless  = false;
     bool reference = false;
+    // EngineOptions::logits_dtype BF16 (--logits-dtype bf16): the head's products rounded to BF16 before the FP32
+    // softcap, as Transformers' BF16 model computes them (lm_head(x).float(), then the softcap); on the lossless route
+    // each exact sum correctly rounded once to BF16. The logits (the softcap's output) stay FP32.
+    bool bf16_logits = false;
     // Columns a prefill call takes of one lane (1..kMaxPrefillChunk); the forward's call capacity follows it.
     std::uint32_t prefill_chunk = kDefaultPrefillChunk;
     bool use_cuda_graph         = true;

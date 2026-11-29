@@ -417,6 +417,14 @@ __global__ void softcap_kernel(const float* x, float cap, float* out, std::int64
     }
 }
 
+// The same on BF16 x, each widened exactly.
+__global__ void softcap_bf16_kernel(const std::uint16_t* x, float cap, float* out, std::int64_t count) {
+    for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < count;
+         i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        out[i] = __fmul_rn(lossless::cr_tanh(__fdiv_rn(bf16_bits_float(x[i]), cap)), cap);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- attention probs
 
 constexpr int kMaxRelative  = 32;
@@ -1171,13 +1179,19 @@ void lossless_inkling2_force_exact_fallback(bool on) {
 }
 
 void lossless_inkling2_softcap(const Tensor& x, float cap, Tensor& out, cudaStream_t stream) {
-    require(x.dtype == DType::FP32 && out.dtype == DType::FP32 && x.is_contiguous() && out.is_contiguous() &&
-                x.numel() == out.numel() && cap > 0.0F,
-            "softcap: FP32 operands of one shape and a positive cap");
+    require((x.dtype == DType::FP32 || x.dtype == DType::BF16) && out.dtype == DType::FP32 && x.is_contiguous() &&
+                out.is_contiguous() && x.numel() == out.numel() && cap > 0.0F &&
+                (x.dtype == DType::FP32 || x.data != out.data),
+            "softcap: FP32 or BF16 x (a BF16 x apart from out), FP32 out of one shape, and a positive cap");
     const std::int64_t n = x.numel();
     if (n == 0) { return; }
-    softcap_kernel<<<stride_grid(n), 256, 0, stream>>>(static_cast<const float*>(x.data), cap,
-                                                       static_cast<float*>(out.data), n);
+    if (x.dtype == DType::BF16) {
+        softcap_bf16_kernel<<<stride_grid(n), 256, 0, stream>>>(static_cast<const std::uint16_t*>(x.data), cap,
+                                                                static_cast<float*>(out.data), n);
+    } else {
+        softcap_kernel<<<stride_grid(n), 256, 0, stream>>>(static_cast<const float*>(x.data), cap,
+                                                           static_cast<float*>(out.data), n);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
