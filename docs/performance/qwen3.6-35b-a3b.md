@@ -14,7 +14,7 @@ points and 485 formal requests completed without request, CUDA, or out-of-memory
 
 **Not re-measured since:** later releases changed the 35B's decode route (among them the `adaptive-mtp`
 fast path behind `--draft-tokens auto` and the default `--spec auto`), so these figures describe that
-revision, not the current one. The [README](../../README.md) lists the current recommended settings.
+revision, not the current one. The [CLI guide](../cli.md#recommended-settings-per-model) lists the current recommended settings.
 
 | Setting | Value |
 |---|---|

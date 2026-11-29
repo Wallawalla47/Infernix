@@ -280,7 +280,7 @@ with an older server, which decodes plainly without the flag and refuses `off`, 
 next request loads it again); **Settings → Idle unload** is the default for configurations that do
 not set their own, and 0 keeps it loaded. The dashboard shows when the loaded model will unload.
 
-Defaults per family (README "Recommended settings per model"):
+Defaults per family ([recommended settings per model](cli.md#recommended-settings-per-model)):
 
 | Family | Default launch parameters |
 |---|---|

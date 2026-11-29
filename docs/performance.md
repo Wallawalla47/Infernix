@@ -25,11 +25,13 @@ Each page dates its runs (the Qwen3.6-35B-A3B page 2026-09-07, the Qwen3.8-27B p
 Qwen3.6-27B page per run); later releases changed these models' decode routes, so the figures describe those
 runs' builds, not the current one.
 
-Qwen3.8-Flash-Next has no row: its published figures are the README's
-comparisons with [Strata and Basalt](../README.md#qwen38-flash-next-nvfp4-infernix-vs-strata-and-basalt)
-and [Strata, Basalt and llama.cpp on IQ3_S](../README.md#qwen38-flash-next-iq3_s-infernix-vs-strata-basalt-and-llamacpp), measured with that
-section's client-side method rather than this page's, and its own guide's
-[performance notes](qwen3_8-flash-next.md#performance).
+Qwen3.8-Flash-Next has no row: its published figures are the
+[engine comparisons](performance/engine-comparison.md) with
+[Strata and Basalt](performance/engine-comparison.md#qwen38-flash-next-nvfp4-infernix-vs-strata-and-basalt)
+and [Strata, Basalt and llama.cpp on IQ3_S](performance/engine-comparison.md#qwen38-flash-next-iq3_s-infernix-vs-strata-basalt-and-llamacpp),
+measured with that page's client-side method rather than this page's, and its own guide's
+[performance notes](qwen3_8-flash-next.md#performance). The same page compares the Qwen3.8-27B with
+NInfer and Ignis, and the drafters.
 
 Qwen3.8 and Qwen3.6-35B-A3B C=1 corpus points also supply their single-request phase tables.
 The Qwen3.6-27B NVFP4 MTP3 phase table comes from a corpus C=1 point whose full makespan is

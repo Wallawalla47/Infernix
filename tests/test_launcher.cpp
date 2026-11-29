@@ -492,7 +492,7 @@ void test_library() {
     dense.quantization = "NVFP4 + FP8";
     dense.bytes        = 23719715844; // neroued/Qwen3.8-27B-nvfp4-NInfer
     const Args dense_args = default_args(scan, dense);
-    check(contains(dense_args, {"--ngram-draft-tokens", "auto"}), "Qwen3.8-27B defaults follow the README's recommended settings");
+    check(contains(dense_args, {"--ngram-draft-tokens", "auto"}), "Qwen3.8-27B defaults follow the recommended settings in docs/cli.md");
     // The NVFP4 27B's DFlash2 drafts from its screened full head; a 27B of other weights keeps the proposal head.
     check(!has_flag(dense_args, "--lm-head-draft") && !defaults_use_proposal_head(dense),
           "the NVFP4 27B leaves --lm-head-draft off");

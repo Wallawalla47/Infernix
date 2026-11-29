@@ -1,0 +1,471 @@
+# Engine comparisons on one RTX 5090
+
+[Performance index](../performance.md) · [Quality](../quality.md) · [README summary](../../README.md#benchmarks)
+
+Infernix against Strata, Basalt, llama.cpp, NInfer and Ignis on the same PC: the full tables, what each engine
+computes, the options that change Infernix's precision, and how the runs were made. The README shows excerpts.
+
+## Summary
+
+One RTX 5090 on PCIe Gen5 x8, 2026-11-27/28. Every engine ran its latest release, natively on Windows,
+with its own recommended settings and drafter and the same 84 GiB RAM budget; in the agentic replay every
+engine also had the same system RAM for itself and its prompt cache. **Context**: one request, ~8K to
+~250K tokens. **Replay**: an agentic coding workload, two requests at a time.
+
+**Speed without precision shortcuts.** Infernix keeps every activation at the precision the checkpoint
+specifies (16 bits where the others round to 8), runs every routed expert and computes every logit of the
+output head. On NVIDIA's NVFP4 weights it reaches the first token 1.2-1.5× sooner than Strata and Basalt and
+finishes the agentic workload 22 % sooner than Basalt and 57 % sooner than Strata, though Basalt decodes 16 %
+faster on short contexts. On the IQ3_S GGUF Basalt, which computes with fewer bits there (8-bit activations,
+an 8-bit copy of the hyper-connection matrices, logits from a 2-bit copy of the head), decodes 1.2-1.6× as
+fast, and Infernix takes 10 % longer over the replay on average while reaching its first tokens 43 % sooner.
+llama.cpp, on the same GGUF with its experts in RAM, takes 4.1-4.5 times as long as either. On the 27B
+Infernix finishes the agentic workload in half the time NInfer takes on the same artifact, and level with
+Ignis on its own conversion, whose shipped defaults compute the KV cache and prompt attention with fewer
+bits. Measured quality on IQ3_S, FP4-Local and the 27B, against the exact model: [Quality](../quality.md)
+(NVIDIA's NVFP4 weights not yet).
+
+| Infernix vs | First token | Decode | Replay: mean first token | Replay: wall time |
+|---|---|---|---|---|
+| **Qwen3.8-Flash-Next, NVIDIA's NVFP4 weights** | | | | |
+| [Strata](https://github.com/Niko1221/Strata) v0.2.22 | 1.3-1.5× sooner | +4-11 % | 2.6 s vs 12.6 s | 5.0 vs 11.6 min |
+| [Basalt](https://github.com/jesdga95/basalt) v0.5.7 | 1.2-1.4× sooner¹ | Basalt 16 % faster at 8K, level from 128K | 2.6 s vs 5.7 s | 5.0 vs 6.4 min |
+| **Qwen3.8-Flash-Next, ISTA-DASLab's IQ3_S GGUF** | | | | |
+| Strata v0.2.22 | 1.3× sooner at 8K, Strata 4-6 % sooner from 128K | −4 to +1 % | 2.4 s vs 10.1 s | 4.8 vs 9.1 min |
+| Basalt v0.5.7 | level at 8K, Basalt 1.25-1.3× sooner from 128K² | Basalt 1.2-1.6× faster² | 2.4 s vs 4.2 s | Basalt sooner: 4.4 vs 4.8 min² |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) b12810 | 5.5-6× sooner | 4.6-7× faster | 2.4 s vs 13.3 s | 4.8 vs 19.9 min |
+| **Qwen3.8-27B** | | | | |
+| [NInfer](https://github.com/Neroued/ninfer) `40dec5ff3` (the same NVFP4 artifact) | 13 % sooner at 8K, 1.8-2.5× from 128K | +14-48 % (own drafters), +1-2 % without | 1.7 s vs 4.6 s | 11.3 vs 22.5 min |
+| [Ignis](https://github.com/gpillon/ignis) v0.11.1 (its own NVFP4 conversion)³ | Ignis 8 % sooner at 8K, 1.3× from 128K | −3 % at 8K, +2-10 % from 128K | 1.7 s vs 2.4 s | level: 11.3 vs 11.4 min |
+
+1. Basalt reads its n-gram table from the SSD here (`ple-io direct`): in RAM it does not fit beside its
+   experts. With its experts at 8 bits as Strata and Basalt run them in decode (`--a8-activations`),
+   Infernix runs as many or more decode rounds a second as Basalt, but reads long prompts 33-34 % slower
+   than at its default: 5.5 min in the replay.
+2. All four hold the GGUF's weights as published, but Strata, Basalt and llama.cpp compute their matrix
+   multiplies with **8-bit activations**, and Basalt also reads the BF16 hyper-connection matrices from an
+   **8-bit copy** and takes its logits from a **2-bit copy** of the output head (the best 64 rescored
+   exactly); Infernix keeps 16-bit activations, the BF16 matrices and the GGUF's head. At 8 bits
+   (`--a8-activations`) Infernix reads prompts within 7 % of Basalt and finishes the replay in 4.1 min;
+   Basalt still decodes 1.2-1.5× as fast.
+3. Ignis reads only NInfer's older container format, so it ran its own conversion, at its shipped
+   defaults: an `hq-e8-2b` KV cache, FP8 weights outside the NVFP4 layers and FP8 attention in prompts,
+   where Infernix and NInfer keep INT8 KV and 16-bit attention. Its quality was not measured.
+
+## Activation precision
+
+Infernix computes each model at the activation precision its checkpoint specifies; options change
+it:
+
+| Weights | Default | Options |
+|---|---|---|
+| NVIDIA NVFP4 Flash-Next (Dense8 and the bit-exact conversion) | Routed experts **4-bit** (W4A4 with NVIDIA's calibrated scales), because NVIDIA's checkpoint specifies it; everything else 16-bit | `--a8-activations`: experts 8-bit. `--a16-activations`: experts 16-bit on the stored 4-bit weights |
+| NVIDIA FP4-Local Flash-Next (and Huihui's abliterated FP4-Local) | 16-bit, as NVIDIA serves it | `--expert-a4-activations`: experts 4-bit. `--a8-activations`: experts 8-bit |
+| NVIDIA NVFP4-QAD Flash-Next (Dense8 and the bit-exact conversion) | Routed and shared experts **4-bit** (W4A4 with NVIDIA's scales), as NVIDIA serves it; MXFP8 projections and everything else 16-bit | `--a16-activations`: experts 16-bit (perplexity 3.4138 against 3.4422, decode within 1 %). `--a8-activations`: experts 8-bit (3.4139 on the default route, with `expert-a4-residual`) |
+| Uncensored NVFP4 Flash-Next | 16-bit (weight-only NVFP4 experts) | `--a8-activations`: experts 8-bit |
+| IQ3_S GGUF Flash-Next | 16-bit everywhere | `--a8-activations`: dense projections and experts 8-bit, as Strata and Basalt |
+| Qwen3.8-27B NVFP4 | Prompts **4-bit** at the NVFP4 layers and **8-bit** at the FP8 ones, as the artifact specifies (NInfer the same); decode and verification 16-bit (wide rounds of several requests: the MLP two-term 4-bit residual, fast path batched-a4-residual-decode). NVIDIA's NVFP4-QAD bit-exact conversion: the same, with NVIDIA's calibrated input scales (W4A4 and static W8A8, as NVIDIA serves it) | `--a16-activations`: 16-bit everywhere. `--a8-activations`: every NVFP4 and FP8 projection 8-bit at every width, for precision comparisons. On the NVFP4-QAD conversion (RTX 5090, INT8 KV): prompts 3.9x slower than the default and 1.3x faster than `--a16-activations` (pp16384 15.5K / 3.96K / 3.0K tok/s, each with its fast paths), plain decode 5 % slower (85.7 against 90.2 tok/s) |
+| Inkling 2 Mini | Routed experts **4-bit** at the NVFP4 layers (the checkpoint's four-over-six rule) and **8-bit** at the MXFP8 layers, as the model was trained; everything else 16-bit | `--a16-activations`: experts 16-bit. `--a8-activations` (approximate, implies `--q8-weights`): the NVFP4 experts, attention projections and head 8-bit; the MXFP8 experts keep their 8-bit arithmetic, the message gates and router 16-bit |
+
+On NVIDIA's NVFP4 weights Strata and Basalt run the experts at 8 bits in decode, and Basalt every other
+quantized projection too ([what each engine computes](#qwen38-flash-next-nvfp4-infernix-vs-strata-and-basalt)).
+The options on Dense8 (RTX 5090, one request; 2026-11-27):
+
+| Experts' activations | First token at ~8K / ~128K / ~250K | Decode rounds a second | Agentic replay |
+|---|---|---|---|
+| 4-bit (default) | 1.9 / 12.2 / 24.5 s | 81 / 75 / 57 | 5.0 min |
+| 8-bit, `--a8-activations` | 5 % sooner / 34 % / 33 % later | 1-9 % more | decode level, uncached prompts 18 % slower: 5.5 min |
+| 16-bit, `--a16-activations` | level / 41 % / 40 % later | level to 8 % more | not run |
+
+Only the 4-bit route reads prompts on the RTX 5090's FP4 tensor cores, which makes it the fastest
+for agents. Both options change the output; their quality is not measured yet.
+
+## Test system
+
+RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5, Windows 11; Gen5 x16 reads
+Flash-Next's prompts up to twice as fast ([measured](#pcie-gen5-x8-against-x16)). TTFT: time to the
+first token; bold: best in its row. Methods and every engine's settings are at the end of each
+section and [below](#how-the-benchmarks-were-run).
+
+## Qwen3.8-Flash-Next NVFP4: Infernix vs Strata and Basalt
+
+Infernix runs the [Dense8 conversion](../../README.md#models) of NVIDIA's checkpoint with Inco AI's DFlash2 drafter;
+Strata and Basalt run NVIDIA's checkpoint as their own packs (Basalt's DQ8 pack: dense layers 8-bit,
+as in Dense8) with the model's MTP drafter.
+
+**Context length** (one request):
+
+| Context | TTFT: Infernix | Strata | Basalt | Decode tok/s: Infernix | Strata | Basalt |
+|---|---:|---:|---:|---:|---:|---:|
+| ~8K | **1.91 s** | 2.89 s | 2.68 s | 184 | 176 | **214** |
+| ~128K | **12.21 s** | 15.90 s | 15.40 s | 178 | 161 | **179** |
+| ~250K | **24.47 s** | 31.30 s | 29.97 s | **204** | 186 | 202 |
+
+Decode rounds a second (the engine's speed, whatever the drafts let through): Infernix 81 / 75 / 57,
+Strata 69 / 65 / 61, Basalt 65 / 75 / 57. At ~250K Strata runs the most rounds; Infernix's higher
+tok/s there comes from accepting more tokens a round.
+
+**Agentic replay** (two requests at a time, three seeds, the same system RAM for every engine):
+
+| Metric | Strata | Basalt | Infernix | Infernix 8-bit experts† | Infernix vs Strata | vs Basalt |
+|---|---:|---:|---:|---:|---:|---:|
+| Mean TTFT | 12.6 s (12.1-13.5) | 5.7 s (5.4-5.9) | **2.6 s** (2.3-2.8) | 3.1 s (3.0-3.2) | −80 % | −54 % |
+| Median TTFT | 8.58 s | 3.12 s | **1.58 s** | 1.82 s | −81 % | −49 % |
+| 90th-percentile TTFT | 27.2 s | 13.4 s | **6.8 s** | 8.3 s | −75 % | −49 % |
+| Mean TTFT, new long prompts | 11.9 s | 9.0 s | **6.0 s** | 7.7 s | −48 % | −31 % |
+| Prompt tokens from cache | 39.0 % | 83.5 % | **84.6 %** | 84.4 % | +45.6 pt | +1.2 pt |
+| Prefill tok/s, no cache hit | 5,274 | 6,330 | **8,085-8,213** | 6,594 | +56 % | +28 % |
+| Output tok/s, one request | 117 (113-120) | **187** (175-196) | 175 (167-180) | 178 (177-178) | +50 % | −6 % |
+| Output tok/s, batched | 67 | 142 | **169** (168-169) | 168 (160-174) | 2.5× | +19 % |
+| Decode rounds/s, one request | 52.3 | **75.6** | 65.6 | 68.8 | +26 % | −13 % |
+| Tokens per round | 2.24 | 2.47 | **2.68** | 2.59 | +20 % | +9 % |
+| Wall time | 11.6 min (11.0-12.4) | 6.4 min (5.9-7.0) | **5.0 min** (4.6-5.4) | 5.5 min (5.2-5.8) | −57 % | −22 % |
+
+Bold and the comparison columns are the engines' defaults. † `--a8-activations`: the routed experts at
+8 bits, as Strata and Basalt run them in decode (every other activation stays 16-bit). Against Basalt
+it reaches the first token 46 % sooner on average, decodes 5 % slower at one request and 18 % faster
+batched, and finishes 14 % sooner; against Infernix's default its uncached prompts read 18 % slower and
+it finishes 10 % later.
+
+- **First tokens**: the prefix cache reuses what the others re-read (whole prompts re-prefilled on
+  continuing turns per seed: Strata 14-21 of 41, Basalt 0, Infernix 0). Basalt reads its n-gram table
+  from the SSD here (`ple-io direct`: in RAM it does not fit beside its experts).
+- **Decode**: Basalt's engine runs 15 % more rounds a second at one request, where Infernix decodes 6 %
+  slower; Infernix accepts more drafts a round and leads by 19 % while two requests decode.
+
+**What each engine computes** (from each engine's documentation and source; not switchable unless noted):
+
+| | Infernix (Dense8) | Strata v0.2.22 | Basalt v0.5.7 (DQ8) |
+|---|---|---|---|
+| Routed experts' activations (4-bit in the checkpoint) | 4-bit with NVIDIA's calibrated scales, as the checkpoint specifies (8 or 16 by option) | 8-bit in decode; 4-bit in prompts (its default on an RTX 5090; `STRATA_PREFILL_NVFP4=w4a8` makes them 8-bit) | 8-bit in decode and prompt chunks under 1,024 tokens; 4-bit in longer chunks |
+| Other activations (BF16 in the checkpoint) | 16-bit | 16-bit for the routers, gates, indexer, n-gram and hyper-connection projections; 8-bit into its 8-bit dense projections (from its kernels; not documented) | **8-bit** into every quantized projection in decode; 16-bit in prompts |
+| Dense layers (BF16 in the checkpoint) | 8-bit (the bit-exact conversion keeps BF16) | 8-bit | 8-bit |
+| Hyper-connection mixers (BF16 in the checkpoint) | 8-bit weights, 16-bit activations (bit-exact: BF16) | BF16 | an **8-bit copy** |
+| Output head (BF16 in the checkpoint) | 8-bit, every logit computed | 8-bit, every logit computed | 8-bit, screened (exact by Basalt's proof) |
+| n-gram table (FP8 in the checkpoint) | FP8 | FP8 | re-rounded to 8-bit |
+
+None of these engines has a default here below the checkpoint's precision that could be turned off
+(Strata's 4-bit prompt experts are the checkpoint's own precision, as Infernix's are). Quality (KL
+divergence against an exact reference) is measured on IQ3_S, FP4-Local and the 27B in
+[Quality](../quality.md), not yet on these NVFP4 weights.
+
+**Context length with 8-bit or 16-bit expert activations** (options; the comparison above is the
+default):
+
+| Infernix | TTFT ~8K / ~128K / ~250K | Decode tok/s | Decode rounds/s |
+|---|---:|---:|---:|
+| 4-bit experts (default) | 1.91 / 12.21 / 24.47 s | 184 / 178 / 204 | 81 / 75 / 57 |
+| `--a8-activations` | 1.81 / 16.37 / 32.59 s | 191 / 186 / 261 | 87 / 76 / 63 |
+| `--a16-activations` | 1.89 / 17.20 / 34.15 s | 202 / 192 / 269 | 82 / 75 / 62 |
+| Basalt (as above) | 2.68 / 15.40 / 29.97 s | 214 / 179 / 202 | 65 / 75 / 57 |
+
+At 8 bits Infernix runs as many or more decode rounds a second as Basalt, but reads long prompts 33-34 %
+slower than at its default, later than Basalt from ~128K. Its tok/s at ~250K rises more than its rounds
+(261 against 204) because its text and drafts differ. The 4-bit default stays the faster choice for
+agents (replay 5.0 against 5.5 min).
+
+*Settings*: Infernix `--spec auto` (DFlash2 with the drafter), draft length auto, `--lm-head-draft`,
+`--vram-past-budget`. Strata: its setup's configuration for this PC (`--spec 4 --spec-min-p 0.5`, its
+MTP, `--kv-resident 32768`, `--pool-workers 15`, KV streaming) and `--batch-mtp` in the two-request
+replay. Basalt: its DQ8 pack, MTP windows of 8, n-gram table on the SSD. Basalt loads its model during
+its first request; every session starts with an uncounted warm-up.
+
+## Qwen3.8-Flash-Next IQ3_S: Infernix vs Strata, Basalt and llama.cpp
+
+All four run ISTA-DASLab's GSQ-RCO `IQ3_S` GGUF: Infernix its [bit-exact conversion](../../README.md#models) with the
+DFlash2 drafter, Strata and llama.cpp the GGUF itself, Basalt its IQ3_S pack.
+
+**Context length** (one request):
+
+| Context | TTFT: Infernix | Strata | Basalt | llama.cpp | Decode tok/s: Infernix | Strata | Basalt | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ~8K | 1.31 s | 1.67 s | **1.30 s** | 7.15 s | 226 | 224 | **362** | 46 |
+| ~128K | 17.86 s | 16.84 s | **13.74 s** | 107.50 s | 193 | 191 | **305** | 42 |
+| ~250K | 35.59 s | 34.16 s | **28.50 s** | 217.18 s | 263 | 273 | **326** | 37 |
+
+Decode rounds a second: Infernix 89 / 88 / 68, Strata 96 / 93 / 68, Basalt 130 / 123 / 103. Basalt
+decodes 1.2-1.6× as fast as Infernix and reads long prompts 1.25-1.3× as fast; Strata reads them 4-6 %
+faster than Infernix from ~128K. llama.cpp keeps the experts in RAM behind a 14 GiB MoE cache in VRAM
+and copies each miss over the link (its tuner put no share of them on the CPU): 5.5-6× slower to the
+first token and 4.6-7× slower to decode.
+
+**Agentic replay: Infernix, Basalt, llama.cpp and Strata on one GGUF** (two requests at a time, three seeds,
+the same system RAM for every engine):
+
+| Metric | Strata | Basalt | llama.cpp | Infernix | Infernix 8-bit† | vs Strata | vs Basalt | vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Mean TTFT | 10.1 s (9.3-11.6) | 4.2 s (3.6-4.5) | 13.3 s (12.6-14.2) | **2.4 s** (2.0-2.7) | 2.1 s (2.0-2.4) | −76 % | −43 % | −82 % |
+| Median TTFT | 8.46 s | 2.37 s | 5.99 s | **1.33 s** | 1.19 s | −83 % | −42 % | −78 % |
+| 90th-percentile TTFT | 22.2 s | 10.3 s | 37.1 s | **5.5 s** | 5.2 s | −75 % | −43 % | −85 % |
+| Mean TTFT, new long prompts | 12.4 s | 8.2 s | 48.7 s | **7.3 s** | 5.9 s | −37 % | −8 % | −85 % |
+| Prompt tokens from cache | 49.7 % | 76.7 % | 83.8 % | **84.4 %** | 84.7 % | +34.7 pt | +7.7 pt | +0.6 pt |
+| Prefill tok/s, no cache hit | 6,268 | **8,551-8,593** | 960 | 6,935-7,028 | 8,260 | +14 % | −19 % | 7.2× |
+| Output tok/s, one request | 171 (163-180) | **307** (302-310) | 48 (47-49) | 190 (183-194) | 214 (208-222) | +11 % | −38 % | 4.0× |
+| Output tok/s, batched | 97 | **239** | 41 | 185 (178-193) | 203 (191-212) | +91 % | −22 % | 4.5× |
+| Decode rounds/s, one request | 74.5 | **126.4** | 47.7 | 71.2 | 83.4 | −4 % | −44 % | +49 % |
+| Tokens per round | 2.30 | 2.43 | 1.01 | **2.67** | 2.58 | +16 % | +10 % | 2.6× |
+| Wall time | 9.1 min (8.8-9.4) | **4.4 min** (3.8-4.7) | 19.9 min (18.3-21.0) | 4.8 min (4.0-5.2) | 4.1 min (3.8-4.5) | −48 % | +10 % | −76 % |
+
+Bold and the comparison columns are the engines' defaults. † `--a8-activations`: every matrix multiply's
+activations at 8 bits, as the others compute them; against Basalt it reaches the first token 48 % sooner,
+decodes 30 % slower at one request and 15 % slower batched, and finishes 6 % sooner on average (−19 to +17 %
+by seed).
+
+- **First tokens**: Infernix's prefix cache served 84 % of the prompt tokens and re-read no whole prompt;
+  Basalt served 77 % (two of 41 main-session turns re-prefilled whole), Strata 50 % (ten). llama.cpp's prompt
+  cache served nearly as much as Infernix's, but it prefills the rest at about 960 tok/s with the experts
+  in RAM, so its new long prompts take 49 s on average.
+- **Decode**: Basalt's engine runs 1.8× Infernix's rounds a second with its 8-bit arithmetic; Infernix decodes
+  38 % slower at one request and 22 % slower batched, and takes 10 % longer over the workload on average. That
+  last moves with how much text each run sampled (seed 42: Basalt wrote 30K tokens, Infernix 42K; −15 to +35 %
+  by seed). llama.cpp's n-gram self-speculation accepted almost nothing here (1.01 tokens a round).
+- **Seeds**: Infernix's seed 42 ran on the release (`97c216b9`); on its candidate one request of that seed was
+  refused (HTTP 503, the KV pool defect the release fixes). Seeds 43 and 44 are the candidate's.
+
+**What each engine computes** (not switchable unless noted). All four hold the GGUF's weights as
+published (Basalt's pack copies them byte for byte); the differences are in what they compute:
+
+| | Infernix | Strata v0.2.22 | Basalt v0.5.7 | llama.cpp b12810 |
+|---|---|---|---|---|
+| Activations in matrix multiplies | 16-bit (8 by option) | **8-bit** | **8-bit** in decode; in prompts the experts 8-bit, dense 16-bit | **8-bit** (its quantized kernels round them to Q8_1) |
+| Hyper-connection matrices (BF16 in the GGUF) | BF16 | BF16 (8-bit by option) | an **8-bit copy** | BF16 |
+| Experts that run | every routed expert | every routed expert (route tail skip off by default since v0.2.17) | every routed expert | every routed expert |
+| Output head (Q6_K in the GGUF) | the GGUF's, every logit | the GGUF's, every logit | logits from a **2-bit copy**, the best 64 rescored exactly (+1.5 % KL divergence by Basalt's measure) | the GGUF's, every logit |
+
+The 8-bit activations of Strata, Basalt and llama.cpp cannot be turned off.
+
+**Infernix with 8-bit activations** (`--a8-activations`, the others' arithmetic; an option, not the
+comparison above):
+
+| | TTFT ~8K / ~128K / ~250K | Decode tok/s | Decode rounds/s |
+|---|---:|---:|---:|
+| Infernix (16-bit, default) | 1.31 / 17.86 / 35.59 s | 226 / 193 / 263 | 89 / 88 / 68 |
+| Infernix `--a8-activations` | 1.22 / 14.64 / 29.06 s | 248 / 233 / 263 | 100 / 101 / 79 |
+| Basalt (as above) | 1.30 / 13.74 / 28.50 s | 362 / 305 / 326 | 130 / 123 / 103 |
+
+At the same 8 bits Infernix reads prompts within 7 % of Basalt; Basalt still decodes 1.2-1.5× as fast.
+
+*Settings*: Infernix as on NVFP4, its IQ4_NL n-gram table on the SSD. Strata: its setup's
+`--spec 4 --spec-min-p 0.5 --pool-workers 15`, every expert in RAM, `--prefill auto`, and `--batch-mtp`
+in the replay. Basalt: n-gram table in RAM. llama.cpp: `llama-server` with the experts in RAM (`-cmoe`)
+behind a 14 GiB MoE cache in VRAM (`--moe-cache-mib 14336`, from its own MoE-cache tuner), Q8_0 KV,
+flash attention, `-b`/`-ub 4096` (its fastest prompt batch that fits: 8192 ran out of memory) and its
+n-gram self-speculation (`--spec-type ngram-mod`, n-match 24, drafts of 48-64: the GGUF has no MTP layer
+and Inco AI's DFlash2 drafter does not run on this model in llama.cpp yet); two slots sharing one
+262,144-token KV cache (`-np 2 -kvu`) in the replay.
+
+## Qwen3.8-Flash-Next: DFlash2 against MTP
+
+Decode tok/s at one request (two runs of each drafter in ABBA order; repeats within 4 %, 5 % for Dense8's greedy
+code with MTP, whose two runs wrote different texts, below):
+
+| Conversion | Text | Plain | MTP | **DFlash2** | DFlash2 vs MTP |
+|---|---|---:|---:|---:|---:|
+| NVIDIA Dense8 | code, greedy | 132 | 210 | **236** | +12 % |
+| NVIDIA Dense8 | code, sampled | | 190 | **216** | +14 % |
+| NVIDIA Dense8 | docs, greedy | 129 | 178 | **186** | +5 % |
+| NVIDIA Dense8 | docs, sampled | 128 | 161 | **176** | +9 % |
+| GSQ-RCO IQ3_S | code, greedy | 127 | 247 | **287** | +16 % |
+| GSQ-RCO IQ3_S | docs, greedy | | 196 | **216** | +10 % |
+| GSQ-RCO IQ3_S | docs, sampled | | 171 | **201** | +17 % |
+
+DFlash2 drafts seven tokens in one pass with a probability for each, and `auto` verifies only those
+worth their cost in expert misses. Its cache holds about as many experts as MTP's (Dense8 9,257 against
+9,166; IQ3_S 12,720 against 12,816). On IQ3_S greedy output is the same with either drafter. On Dense8 the
+default route's fast paths let the text move with the verify windows and timing: the two drafters' greedy
+texts differ, and so did the two MTP runs on code (3.48 and 3.41 tokens a round), so those rows compare
+somewhat different texts (`--reproducible` fixes the text). Sampling keeps its distribution.
+
+*Settings*: both `--draft-tokens auto --lm-head-draft`, with `--spec mtp` or `--spec dflash2
+--draft-model FILE`. 24 prompts of 1,280 tokens from Infernix's sources (code) and Markdown docs at
+`08dda308`, each continued for 384 tokens, greedy or sampled (temperature 1.0, top-k 20, top-p 0.95);
+INT8 KV; `infernix_decode_quality_gen` of the release (2026-11-28), every run from the same starting expert
+cache. Dense8's greedy code ran again after a discarded warm-up run: in the first session it ran while the
+previous runs' memory was still being freed (62-74 GiB free at its starts, 81-85 later), and both drafters ran
+6-8 % slower (MTP 197, DFlash2 218).
+
+## Qwen3.8-27B: Infernix vs NInfer and Ignis
+
+Infernix and NInfer serve NInfer's [Qwen3.8-27B-nvfp4-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer),
+so both compute the same arithmetic (4-bit activations at its NVFP4 layers in prompts, as the artifact
+specifies), each with its own recommended drafter. Ignis\* reads only NInfer's older container format, so it
+runs its own conversion ([gpillon/Qwen3.8-27B-nvfp4full-dflash2-NInfer](https://huggingface.co/gpillon/Qwen3.8-27B-nvfp4full-dflash2-NInfer))
+at its shipped defaults.
+
+**Context length** (one request):
+
+| Context | TTFT: Infernix | NInfer | Ignis\* | Drafting tok/s: Infernix | NInfer | Ignis\* | No drafting tok/s: Infernix | NInfer | Ignis\* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ~8K | 0.61 s | 0.70 s | **0.56 s** | 220 | 179 | **227** | 76 | 75 | **90** |
+| ~128K | 17.90 s | 31.76 s | **14.07 s** | **194** | 170 | 176 | 64 | 63 | **65** |
+| ~230K | 46.10 s | 114.52 s | **34.91 s** | **187** | 126 | 184 | **57** | 56 | 53 |
+
+Against NInfer on the same artifact Infernix reads long prompts 1.8-2.5× as fast and decodes 14-48 % faster
+with drafting (up to ~128K both engines run the same decode rounds a second, 63 and 53: the lead is its
+drafter; at ~230K 47 against 41); without drafting the two are within 2 %. Ignis reaches the first token
+sooner at every length (1.3× at ~128K and ~230K) and decodes 18 % faster without drafting at ~8K (7 % slower
+at ~230K); with drafting it is 3 % faster at ~8K and 2-9 % slower from ~128K.
+
+\* Ignis ran at its shipped defaults, which compute below the others: an `hq-e8-2b` KV cache (its formats are
+that and BF16; the others ran INT8), FP8 weights for the layers its conversion keeps out of NVFP4, and FP8
+attention in prompts. Its quality was not measured.
+
+**Agentic replay** (two requests at a time, five seeds, the same system RAM for every engine):
+
+| Metric | NInfer | Ignis\* | Infernix | Infernix 8-bit† | Infernix vs NInfer | vs Ignis |
+|---|---:|---:|---:|---:|---:|---:|
+| Mean TTFT | 4.6 s (4.2-5.2) | 2.4 s (1.7-3.3) | **1.7 s** (1.5-1.8) | 2.5 s (2.4-2.6) | −63 % | −26 % |
+| Median TTFT | 1.39 s | 0.96 s | **0.47 s** | 0.76 s | −66 % | −50 % |
+| 90th-percentile TTFT | 11.2 s | 5.5 s | **4.6 s** | 6.3 s | −58 % | −14 % |
+| Mean TTFT, continuing turns | 4.16 s | 2.30 s | **1.47 s** | 2.03 s | −64 % | −32 % |
+| Mean TTFT, new long prompts | 16.8 s | **6.0 s** | 6.4 s | 12.8 s | −62 % | +7 % |
+| Prompt tokens from cache | **91.0 %** | 86.4 % | **91.0 %** | 90.9 % | −0.0 pt | +4.6 pt |
+| Prefill tok/s, no cache hit | 5,997-6,146 | **11,622** | 9,411-9,450 | 4,378 | +54 % | −19 % |
+| Output tok/s, one request | 91 (83-104) | **196** (184-207) | 192 (187-194) | 192 (173-231) | 2.1× | −2 % |
+| Output tok/s, batched | 129 | 239 | **245** (229-253) | 209 | +92 % | +3 % |
+| Decode rounds/s, one request | 36.2 | **59.2** | 58.5 | 56.3 | +64 % | −1 % |
+| Tokens per round | 2.52 | **3.31** | 3.28 | 3.41 | +30 % | −1 % |
+| Wall time | 22.5 min (20.3-26.6) | 11.4 min (9.9-12.6) | **11.3 min** (10.4-12.2) | 14.7 min (13.6-17.0) | −50 % | −0.5 % |
+
+Bold and the comparison columns are the engines' defaults. † `--a8-activations`: its uncached prompts read at
+less than half the default's speed (4,378 against 9,450 tok/s) and it finishes 30 % later.
+
+- **Ignis** finishes level with Infernix (−17 to +11 % by seed) with the faster prompt path (23 % more tok/s on
+  uncached prompts; it computes their attention in FP8) and the same decode. Infernix's prefix cache serves
+  4.6 points more of the prompt tokens (Ignis prefilled 37 % more), so its first tokens come 26 % sooner on
+  average and in half the time at the median.
+- **NInfer** keeps as much in its cache as Infernix but decodes at half the rate here, and the gap grows with the
+  context: its server's own decode rates fall from about 150-170 tok/s early in a seed to 56-78 tok/s late (its
+  ~230K context row above: 126 tok/s; its `1882c6adb` decoded 169 there on this PC on 2026-10-31).
+
+**8-bit activations** (`--a8-activations`: every NVFP4 and FP8 projection at 8 bits at every width; an
+option, not the comparison above):
+
+| Infernix | TTFT ~8K / ~128K / ~230K | Drafting tok/s | Decode rounds/s | No drafting tok/s |
+|---|---:|---:|---:|---:|
+| Default (4-bit prompts) | 0.61 / 17.90 / 46.10 s | 220 / 194 / 187 | 63 / 53 / 47 | 76 / 64 / 57 |
+| `--a8-activations` | 1.57 / 33.78 / 75.03 s | 191 / 172 / 154 | 60 / 52 / 47 | 73 / 62 / 55 |
+
+At 8 bits prompts read 1.6-2.6× slower (they leave the RTX 5090's FP4 tensor cores) and decode rounds are
+up to 5 % slower; plain decode is 3-4 % slower.
+
+*Settings*: INT8 KV (Ignis `hq-e8-2b`), 240,000 tokens, two lanes. NInfer `master` at
+[`40dec5ff3`](https://github.com/Neroued/ninfer/commit/40dec5ff3) (2026-11-25) with a Windows port (Win32
+I/O, an IOCP read queue, MSVC fixes), run as its RTX 5090 example: MTP 3 with the optimized proposal head,
+automatic capacity, 256 MiB headroom, 1,024-token prefill chunks. Infernix: DFlash2 on its screened full
+head, draft length auto, n-gram drafts. Ignis v0.11.1: its RTX 5090 profile (DFlash2, 7 drafts) with
+thinking budget and loop guard off and the context pinned to 240,000. No engine caps thinking.
+
+## Qwen3.8-27B: DSpine against DFlash2
+
+Output tok/s over each whole run (wall clock, the prompts' prefill included), Tencent's DSpine drafter
+([`drafter/` of the QAD-Exact repo](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/tree/main/drafter))
+against each artifact's own DFlash2 drafter on its screened full head, the recommended setting (two passes in
+reverse order, each row's two arms in one session; passes within 4 % of each other, 5.6 % for QAD's four-request code
+with DSpine):
+
+| Artifact | Prompt | Requests | Code: DFlash2 | **DSpine** | Change | Docs, sampled: DFlash2 | **DSpine** | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| NVIDIA NVFP4 | 1,280 | 1 | 390.1 | **435.8** | +11.7 % | 185.4 | **193.0** | +4.1 % |
+| NVIDIA NVFP4 | 1,280 | 2 | 595.3 | **642.1** | +7.9 % | **340.1** | 336.2 | −1.2 % |
+| NVIDIA NVFP4 | 1,280 | 4 | 873.7 | **887.5** | +1.6 % | 516.5 | **527.5** | +2.1 % |
+| NVIDIA NVFP4 | 1,280 | 8 | 962.8 | **983.8** | +2.2 % | **743.5** | 729.6 | −1.9 % |
+| NVIDIA NVFP4-QAD | 1,280 | 1 | 396.3 | **462.5** | +16.7 % | 208.0 | 208.0 | 0.0 % |
+| NVIDIA NVFP4-QAD | 1,280 | 2 | 603.3 | **628.8** | +4.2 % | 324.9 | **342.3** | +5.4 % |
+| NVIDIA NVFP4-QAD | 1,280 | 4 | 810.3 | **844.7** | +4.2 % | 482.8 | **502.0** | +4.0 % |
+| NVIDIA NVFP4-QAD | 1,280 | 8 | 881.7 | **898.5** | +1.9 % | 681.4 | **685.4** | +0.6 % |
+
+Against DFlash2 with `--lm-head-draft`, the recommended setting until 2026-11-27, DSpine's lead was larger: at one
+request +11.8 % (NVIDIA) and +23.1 % (QAD) on code and +6.6 % and +6.5 % on sampled docs, at two to eight requests
++4.8 to +8.7 % on code and −1.5 to +7.7 % on sampled docs; the screened full head is what closed most of it
+([DFlash2](../maintainer/dflash.md)). At three, five and six requests on QAD-Exact DSpine led by +2.0 to +3.9 % on
+code and +1.4 to +9.5 % on sampled docs.
+
+In the agentic replay (NVIDIA NVFP4, 210K context, four lanes; seed 44 run in both orders; against DFlash2 with
+`--lm-head-draft`, which on this artifact decoded within 0.1 % of the screened full head at one request on code and
+2.5 % slower on sampled docs) DSpine decoded 12.9 %, 15.0 % and 14.2 % faster while one request decoded, and 13.1 %,
+0.1 % and 7.5 % faster at the run's own batching; its rounds took 0-3 % longer, and it accepted 13-18 % more tokens a
+round. Workload wall time moved −14.0 %, −10.2 % and +11.0 %, with how much text each arm happened to sample. On short
+chats it is slower: 24 thinking-on chat requests of about 20 tokens on the QAD artifact (400 tokens each, greedy, two
+passes) decoded 5.5 % slower (6.1 % on the reproducible route, where both decode the same text); against
+`--lm-head-draft` and before QAD's head was screened, 8.3-8.8 % with thinking off or on, greedy or sampled, and ten
+served chat requests 10 %. There DSpine accepts about what DFlash2 does at a slightly dearer round.
+
+DSpine conditions each draft on the one before it within the block, so more of a long block is accepted: at one
+request 32 % of its accepted code drafts lie past the seventh, against DFlash2's 24 %. Batched rounds verify at most
+seven drafts, where its acceptance on sampled prose matches DFlash2's, while its rounds still cost slightly more
+(its 8,192-position ring and the code bridge). It keeps the target's last 8,192 positions per layer (160 MiB a lane
+against DFlash2's 40 MiB): on the NVFP4 artifact at four lanes the KV cache holds 244,352 tokens against 253,504
+(−3.6 %), and on the QAD artifact about the same at two lanes (313,152 tokens against 314,688, −0.5 %: `--spec
+dspine` leaves the artifact's own DFlash2 drafter unloaded) but 8.9 % less at eight (244,544 against 268,480, which
+also caps `--max-context auto` there). Both screen the full head (357.6 MB). Prefill is 1 % slower.
+Greedy output is the same with either drafter; sampling keeps its distribution.
+
+*Settings*: DFlash2 `--draft-tokens auto --ngram-draft-tokens auto` (its screened full head, the recommended setting
+since 2026-11-27); DSpine `--spec dspine --draft-model FILE --draft-tokens auto --ngram-draft-tokens auto` (its NVFP4
+conversion: on identical text it is 0.9-2.2 % faster than the Q8 one, with 0.4-1.0 % fewer accepted drafts). 24
+prompts (48 at eight requests) from Infernix's sources and Markdown docs at `08dda308`, each continued for 384 tokens,
+greedy or sampled (temperature 1.0, top-k 20, top-p 0.95), N requests decoding at a time; INT8 KV;
+`infernix_decode_quality_gen`, 2026-11-27 (the full head screened in passes of up to 32 columns; QAD's one- and
+two-request rows ran on the build before them, whose kernels at those widths are the same: on the new build its
+one-request runs drafted the same tokens and ran 0.1-0.2 % faster). The two drafters' texts diverge (their
+verify widths change the target's arithmetic), which moves a cell of 24 prompts by about ±3 %, the size of most
+differences at two to eight requests. DSpine's own batch lengths and width costs were measured and none
+beat DFlash2's ([DSpine](../maintainer/dspine.md)).
+
+## PCIe Gen5 x8 against x16
+
+Measured by [siganos](https://github.com/Wallawalla47/Infernix/issues/45) with only the link width
+changed. Prompts gain the most; decode only 2-7 %.
+
+| Workload | Requests | x8 | x16 | x16 / x8 |
+|---|---:|---:|---:|---:|
+| Decode (`tg512`), plain | 1 | 112.8 | 115.2 | 1.02× |
+| Decode, MTP 4 drafts, `--lm-head-draft` | 1 | 158.9 | 170.1 | 1.07× |
+| Decode, DFlash2 `auto`, `--lm-head-draft` | 1 | 225.9 | 230.1 | 1.02× |
+| Decode, plain | 2 | 91.4 | 95.8 | 1.05× |
+| Decode, DFlash2 `auto` (difference within noise) | 2 | 111.8 | 119.2 | 1.07× |
+| Prompt (`pp4096`), `--prefill-chunk 4096` | 1 | 2,426 | 4,277 | 1.76× |
+| Prompt, `--prefill-chunk 1024` | 1 | 2,170 | 4,319 | 1.99× |
+| Host-to-device copy | | 28.9 GB/s | 57.8 GB/s | 2.00× |
+
+*Setup*: RTX 5090, Ryzen 9 7950X, 94 GiB DDR5, Linux, Infernix `5fd177ea`, Qwen3.8-Flash-Next NVIDIA
+NVFP4 Dense8, INT8 KV, `infernix_bench` (means of 3-5 runs, tok/s per request).
+
+## How the benchmarks were run
+
+- **Versions**: Infernix [`windows-2026.11.27`](https://github.com/Wallawalla47/Infernix/releases/tag/windows-2026.11.27).
+  The context-length sessions and the Flash-Next replays ran its candidate
+  [`2c18e6f8`](https://github.com/Wallawalla47/Infernix/commit/2c18e6f8). It refused one request of the IQ3_S replay
+  (seed 42) with HTTP 503: an idle Engine's KV pool did not grow when the device refused the memory its free-memory
+  reading offered. The release fixes that ([`97c216b9`](https://github.com/Wallawalla47/Infernix/commit/97c216b9)),
+  and that seed, the llama.cpp comparison, the 27B replays and the drafter table ran on it. On that seed the fix
+  changed the replay's wall time by +2.9 % against a 16 % spread between two runs of the candidate. The other
+  engines were each the latest release on 2026-11-27: Strata v0.2.22, Basalt v0.5.7, llama.cpp b12810, Ignis v0.11.1,
+  and NInfer `master` at `40dec5ff3` (it publishes no releases).
+- **Client**: every engine served the OpenAI API natively on Windows to the same client, which times
+  the first token from sending the request to the first streamed token (GPU power limit 575 W; the
+  card's clocks checked before every timed step, and from 2026-11-28 its boost under load after it).
+- **Context length**: greedy, 1,024 output tokens; three ~8K prompts and two each of ~128K and
+  ~250K (~230K on the 27B). Two Infernix sessions bracket the others' one each (pooled).
+- **Agentic replay** ([`bench/agentic_ab`](../../bench/agentic_ab/README.md)): three coding-agent sessions
+  and eleven subagents with tool calls, compactions, retries and aborts, up to eight requests in
+  flight, temperature 1.0, 68-70 requests per seed on Flash-Next and 130 on the 27B (its sessions at full
+  length); every engine replays the same observations two
+  requests at a time and completed every request. Cells are means over seeds (range in brackets);
+  comparison columns the mean of per-seed differences. The prefill row covers the prompts every run
+  prefilled cold, a set that moves with each run's cache.
+- **The same system RAM in the replays**: each engine's prefix or conversation cache got what its own
+  memory left of one common level, 78 GiB on Flash-Next and 70 GiB on the 27B (whose engines pin their
+  host caches, which Windows caps at about 76 GiB here), so how well an engine uses memory for its cache is
+  part of the result. Each engine's footprint with its cache off was measured first (two lanes, a warm-up and
+  two 8K prompts); its cache = the level less that footprint. Strata sizes its caches itself under a memory
+  limit, which was set to the level. Measured use during the workloads (the drop in available RAM, median
+  per run): 72-79 GiB on Flash-Next for every engine except Strata on IQ3_S (65 GiB: it did not fill its
+  limit) and llama.cpp (69 GiB, peaks of 77-79); 71-74 GiB on the 27B.
+- **Rules for every engine**: its own recommended configuration for this PC and its own drafter;
+  INT8 KV (Ignis: its own format); 262,144 tokens on Flash-Next; for the context-length runs an 8 GiB
+  conversation or prefix cache; an 84 GiB RAM budget of the 96 (a server above it is stopped; none was);
+  n-gram tables on the same kind of drive (Samsung 990 PRO); no thinking caps; every draft verified; and
+  every switchable option that computes below the checkpoint's precision or changes which experts run
+  turned off (Ignis excepted: its shipped defaults).

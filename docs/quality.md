@@ -96,8 +96,8 @@ value and takes the largest):
   Strata's defaults come in slightly *below* it (0.90-0.96×), most likely because rounding to nearest at
   the same precisions has about half the error variance of stochastic rounding.
 - **Basalt** is 1.20× honest rounding, and its +0.47 % perplexity is the only IQ3_S change whose
-  interval excludes zero. Basalt computes some parts of the model with fewer bits (the README's
-  [IQ3_S comparison](../README.md#qwen38-flash-next-iq3_s-infernix-vs-strata-basalt-and-llamacpp) lists
+  interval excludes zero. Basalt computes some parts of the model with fewer bits (the
+  [IQ3_S comparison](performance/engine-comparison.md#qwen38-flash-next-iq3_s-infernix-vs-strata-basalt-and-llamacpp) lists
   them: among them an 8-bit copy of the hyper-connection matrices and logits from a 2-bit copy of the head).
 - **Strata** is 0.95× honest rounding. In the previous round (v0.2.11) it was 1.45×: its default route tail
   skip (a missed expert that every token of a verify window routes at rank 7 or lower is not computed) left
