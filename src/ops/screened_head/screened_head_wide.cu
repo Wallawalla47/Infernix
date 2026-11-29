@@ -392,8 +392,9 @@ __global__ void __launch_bounds__(kSelectThreads) wide_topk_kernel(TopkParams p)
     }
     __syncthreads();
     if (warp == 0) {
-        // The sixteen among the rescored rows: the larger score, on ties the lower row; a column with fewer rescored
-        // rows (fewer valid rows than sixteen) repeats its last with a score of minus infinity.
+        // The sixteen among the rescored rows: the larger score, on ties the lower row; a column with fewer than
+        // sixteen rescored rows (a small valid_rows: each CTA keeps at most 8 rows a column) repeats its last with a
+        // score of minus infinity (screened_head.h, Supported domain).
         int last = s.select.rows[0];
         for (int j = 0; j < kScreenedTopkCandidates; ++j) {
             float v = negative_infinity();

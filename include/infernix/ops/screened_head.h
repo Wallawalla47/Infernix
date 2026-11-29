@@ -185,7 +185,13 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
  *
  * Supported domain:
  *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16, or NVFP4 block_scale_k16_m128x4, [R, 5120];
- *   screen: its screened_head_wide_screen. Tensors and planes 16-byte aligned.
+ *   screen: its screened_head_wide_screen. Tensors and planes 16-byte aligned. x finite.
+ *   The sixteen candidates are distinct rows only when P_t holds at least sixteen rows. Each screen CTA keeps at most
+ *   8 rows a column from the 16-row items it streams, so a small valid_rows can give fewer (valid_rows = 16 is one
+ *   item, one CTA, 8 rows): the column's last candidate then repeats with a score of minus infinity. A model's
+ *   vocabulary (hundreds of thousands of rows over every CTA) always fills P_t; ops::candidate_selector, the callers'
+ *   consumer, requires distinct ids. A column whose screen scores are all non-finite (x not finite) is outside the
+ *   domain: its candidates are unspecified.
  *
  * Numeric:
  *   The candidates equal the head's exact top sixteen (linear_topk's, up to its own FP32 summation order) whenever
