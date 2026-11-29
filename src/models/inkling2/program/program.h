@@ -426,9 +426,8 @@ public:
                                                   runtime::TokenMaskProvider* masks = nullptr);
     // The Engine's prefill companions (engine-architecture "Prefill order"): whether `companion`'s next prefill unit may
     // join the prompt call of `units` (the lanes already in it, the first the primary, each prefilling): the unit
-    // completes its prompt within kPrefillCompanionTokens, and the call stays within the prefill chunk. Never on
-    // --lossless (its calls are one lane's).
-    static constexpr std::uint32_t kPrefillCompanionTokens = 64;
+    // completes its prompt and the call stays within the prefill chunk, whatever the unit's width (joining finishes
+    // the call's prompts sooner than one call each: design 14.6). Never on --lossless (its calls are one lane's).
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
     // Each sequence's next prefill unit (as advance_prefill would run it alone) in one prompt call, `sequences[0]` the
     // primary and the rest admitted by prefill_joins: every column is computed from its own inputs on the prompt

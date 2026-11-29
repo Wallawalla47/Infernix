@@ -144,7 +144,11 @@ template <bool Quantized>
 __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const AttentionArgs a, const PromptTiles tiles) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     SharedT<Quantized>& sm = *reinterpret_cast<SharedT<Quantized>*>(smem_raw);
-    const int tile = static_cast<int>(blockIdx.x), kv = static_cast<int>(blockIdx.y);
+    // Longest first: a later tile sees more keys (a lane's tiles ascend in position), so the CTAs, in launch order,
+    // take the tiles from the last down, each tile's KV heads together, and the waves end on short work. Which CTA
+    // computes a (tile, KV head) changes no bit.
+    const unsigned launch = blockIdx.y * gridDim.x + blockIdx.x;
+    const int tile = static_cast<int>(gridDim.x - 1U - launch / gridDim.y), kv = static_cast<int>(launch % gridDim.y);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, ln = tid & 31;
     const int g = ln >> 2, t4 = ln & 3;
     const bool full = a.layer.full;

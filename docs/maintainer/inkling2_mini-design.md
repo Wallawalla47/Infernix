@@ -1694,8 +1694,8 @@ call apart: four ~30-token chats at once 29-30 / 53-70 / 85-114 / 127-153 ms (ea
 questions on a cached ~122K-token document 153-180 / 316-328 / 450-498 / 647-662 ms (each call 150 ms), where one
 alone took 29 and 151-176 ms (the owner's configuration, seeded). A narrow call's time is mostly its fixed part (each
 lane's keys, the weights), so the Engine's prefill groups (engine-architecture "Prefill order") now run a cycle's
-permit with every other lane whose whole remaining prompt is one unit of at most 64 tokens
-(`Program::kPrefillCompanionTokens`) that keeps the call within the prefill chunk, in one prompt call
+permit with every other lane whose whole remaining prompt is one unit that keeps the call within the prefill
+chunk (any width since 2026-11-29; at most 64 tokens before), in one prompt call
 (`Program::advance_prefill_group`): each lane's columns in tiles of its own (`attention_prompt`'s tile table, at most
 160 tiles of 64; a call of one lane keeps its implicit tiles), the head over the completing lanes' last columns at once
 (`Forward::head_rows`), one sample and one pending batch. Every prompt-route Op computes a column from its own inputs,
@@ -1744,6 +1744,49 @@ Built with `--vision` (images; no video). The semantics, from transformers' `Ink
   D64 profile (`softmax_attention.h`, added beside Qwen3.5 Vision's D72), and `inkling2_vision.h`'s QKV bias + rotary
   and layer-scaled residual. An image's rows depend on its patches alone (the same bits in any prompt or batch).
 - **Prefill** (`program/program.cpp`): the Program owns the tower and its buffers (in its device plan: ~10 KB a patch
+The 64-token bound went on 2026-11-29: a joining unit always finishes the call's prompts sooner than calls of
+their own, and the owner's rule puts the whole workload's time first (infernix_bench, C = 2 / 4 distinct prompts
+submitted together, one output token, a full-size pool; each request's time to its token, mean and last, ms, the
+bound 64 against none): 200-token prompts 50.4 / 67.4 -> 42.1 / 42.1 at C = 2 and 85.5 / 136.6 -> 55.3 / 61.7 at
+C = 4; 1,000-token 102.4 / 136.4 -> 107.4 / 107.5 and 170.8 / 272.8 -> 191.4 / 204.2; 2,000-token 169.4 / 225.9 ->
+206.6 / 206.6 and 282.6 / 451.8 -> 311.4 / 415.1. The last request's first token comes 8-55 % sooner; from about
+1,000 tokens the mean is 5-22 % later, since the first request now waits for the others' columns.
+
+### 14.7 Prefill units at long context, the prompt attention's launch order and the experts' dispatch
+
+A prompt call's attention launches a CTA per (64 columns, KV head), one CTA an SM (168 registers, ~100 KB of
+shared memory). A 4,096-column call is 512 CTAs on the RTX 5090's 170 SMs: three waves and a fourth of two CTAs.
+Past the first chunks every CTA walks about as many units (a row's keys are the history plus its in-chunk
+triangle), so that fourth wave costs as much as the others. From 16,384 positions on, at the default chunk, a unit
+that does not end the prompt is 3,968 columns (`Program::prefill_unit`): 62 tiles, 496 CTAs in three waves, and 31
+whole tiles of the projections' 128 columns (at 4,032 columns K2 and W_o cost what they cost at 4,096). The last two
+calls split the remainder evenly, in 64s, where a 3,968-column unit would leave less than 2,048. Earlier positions
+keep the 4,096-column chunk: there a call's triangle dominates and an extra call (about 20-25 ms) costs more than
+the waves save. Every chunk gives the same bits, so no output changes.
+
+The CTAs also launch longest tile first, each tile's KV heads together, so a call's waves end on short work; which
+CTA computes a tile changes no bit. The routed experts' dispatch of a call of 1,024 or more entries runs on all
+eight of its CTA's warps (`dispatch_block_segmented`: each warp ranks a contiguous segment of the entries from
+cursors past the earlier segments' counts, so each expert's entries keep their ascending order); narrower calls
+and the fused router keep the one-warp form.
+
+Measured (2026-11-29, RTX 5090). One 4,096-column prompt call (forward test, BF16 pools, alternating arms, the
+logits' and pools' hash equal on both arms in every cell): from position 0 222.7 -> 212.1 ms (the router stage
+13.9 -> 4.3 ms: the dispatch), 2,048 columns 120.1 -> 111.3, after 32,768 positions 333.2 -> 320.4, after
+118,784 positions 608.2 -> 581.4 (attention 422.6 -> 406.5 ms: the launch order). Units of 3,968 columns against 4,096 on the same build: 19,206
+against 18,948 tokens/s from position 0, 14,064 against 12,632 after 32,768, 8,262 against 6,996 after 118,784; INT8
+pools after 118,784 7,310 against 6,170 (4,032 columns: 7,391). The engine (infernix_bench, C = 1, one prompt, two
+runs an arm, arms alternated), prefill tok/s against 4,096-column chunks, BF16 / INT8 KV: pp32768 +1.6 / +2.3 %,
+pp122880 +10.0 / +11.9 %, pp24576 -0.2 / +0.2 %; prompts of 16,384 tokens or fewer run the same calls. Rejected
+forms of the unit rule: 4,032 or 3,968 columns from the start (pp8192 -5.3 %: a 256-column third call), the last
+two calls split evenly from the start (pp8192 -3.6 %), wave units only where they add no call before 8,192 or
+16,384 positions (pp12000 -0.4 %: the shifted columns made a 4,064-column last call, four waves), wave units from
+8,192 positions (pp16384 -0.7 / -0.6 %). Decode is unchanged (forward test captured rounds, main against this
+build: 1 column at 4K +0.04 %, 4 columns -0.01 %, 1 column at 32K +0.04 %). `mlp_entry` at two CTAs an SM
+(96 registers) cut its prompt cost 8.2 -> 6.7 ms a 4,096-column call but spilled (24-56 bytes in three of its four
+instances) and the build with it decoded 0.15-0.19 % slower: not kept; the entry kernel at 96 registers spilled
+more and lost 5 ms.
+
   token, 1.31 GiB at 32,768 image tokens, 0.46 GiB at 10,609, a 4,096-pixel square; the tower's weights 0.63 GB); each
   prompt chunk, right after the embedding and its norm, encodes the images it overlaps (an image across chunks once)
   and copies their rows over its embedding columns, as the reference scatters them after `embed_norm`. Scoring does

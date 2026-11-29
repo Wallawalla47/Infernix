@@ -371,8 +371,9 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
   route. Without the prefix cache (`--no-prefix-reuse`, the CLI) a resume rebuilds the whole
   request. One request's context can never exceed `--max-context`, and the pool is allocated
   once at startup.
-- **Prefill chunks** default to 4,096 tokens. `--prefill-chunk` takes multiples of 128 up to 8,064.
-  Every chunk size gives the same bits.
+- **Prefill chunks** default to 4,096 tokens. From 16,384 positions on, that default runs units of
+  3,968 tokens, which fill the GPU in whole waves (prefill +10-12 % at ~122K tokens). `--prefill-chunk`
+  takes multiples of 128 up to 8,064. Every chunk size gives the same bits.
 - **The prefix cache** is on by default in `infernix-serve` (the `infernix` CLI runs without it). It
   caches only state computed from prompts, so a continuing turn would resume at the previous prompt's
   end and prefill the previous reply again; the server's idle [next-turn prefill](serving.md#next-turn-prefill)

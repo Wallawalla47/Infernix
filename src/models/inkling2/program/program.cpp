@@ -1322,9 +1322,23 @@ public:
 
     // ---------------------------------------------------------------- execution
     // A lane's next prefill unit: the prefill chunk, ended at an exact tap the image after the call would not reach
-    // (every chunk gives the same bits).
+    // (every chunk gives the same bits). From kWaveUnitFrom positions on, at the default chunk, a unit that does not end
+    // the prompt is kWaveUnit columns, and the last two calls split the remainder evenly (in 64s) where a wave unit
+    // would leave less than kWaveUnitTail: there the prompt attention's cost is the history's, the same for every
+    // tile, and a 4,096-column call's 512 CTAs leave a fourth wave of two CTAs on 170 SMs (one CTA an SM), where 3,968
+    // columns are 496 CTAs in three waves and 31 whole tiles of the projections' 128 columns. Before it a call's
+    // triangle dominates and an extra call costs more than the waves save (engine, 2026-11-29, prefill tok/s against
+    // 4,096-column chunks, BF16 / INT8 KV: pp32768 +1.6 / +2.3 %, pp122880 +10.0 / +11.9 %, pp24576 -0.2 / +0.2 %,
+    // pp16384 and shorter the same calls).
+    static constexpr std::uint32_t kWaveUnit     = 3968;
+    static constexpr std::uint32_t kWaveUnitFrom = 16384;
+    static constexpr std::uint32_t kWaveUnitTail = 2048;
     [[nodiscard]] std::uint32_t prefill_unit(const Lane& lane) const {
-        std::uint32_t chunk = std::min<std::uint32_t>(o_.prefill_chunk, lane.prompt_tokens - lane.processed);
+        const std::uint32_t remaining = lane.prompt_tokens - lane.processed;
+        std::uint32_t chunk           = std::min<std::uint32_t>(o_.prefill_chunk, remaining);
+        if (o_.prefill_chunk == kDefaultPrefillChunk && lane.processed >= kWaveUnitFrom && remaining > chunk) {
+            chunk = remaining - kWaveUnit >= kWaveUnitTail ? kWaveUnit : (remaining / 2 + 63U) / 64U * 64U;
+        }
         for (const runtime::prefix_cache::PlannedTap& tap : lane.prefix.taps) {
             if (tap.placement != runtime::prefix_cache::TapPlacement::Exact || tap.position <= lane.processed) { continue; }
             if (tap.position + capture_reach() < lane.processed + chunk) { chunk = tap.position - lane.processed; }
@@ -1346,7 +1360,7 @@ public:
         const Lane* joining = prefilling(companion);
         if (joining == nullptr) { return false; }
         const std::uint32_t unit = prefill_unit(*joining);
-        if (joining->processed + unit != joining->prompt_tokens || unit > Program::kPrefillCompanionTokens) { return false; }
+        if (joining->processed + unit != joining->prompt_tokens) { return false; }
         std::uint64_t columns = unit;
         for (const SequenceHandle& s : units) {
             const Lane* lane = prefilling(s);

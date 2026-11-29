@@ -35,7 +35,7 @@
 // 9. One graph for every split: a 4-lane 16-column call captured at (8, 6, 1, 1) replays at (4, 4, 4, 4) and
 //    (7, 5, 3, 1) with each split's eager logits bit for bit.
 // 10. Prompt lanes: three lanes with different histories (none, 300, 2,100 positions) prefilling 200, 37 and 1 columns
-//    (and 56, 30 and 1) in one prompt call give each lane's call alone bit for bit (final hidden rows, last-column logits through
+//    (and 56, 30 and 1; and 1,500, 1,200 and 900) in one prompt call give each lane's call alone bit for bit (final hidden rows, last-column logits through
 //    Forward::head_rows, the lane's state), under every pool format and the INT8 and bf16p windows.
 //
 // Timing (environment): INFERNIX_INKLING2_PROFILE = width (the captured decode round, INFERNIX_INKLING2_CONTEXT
@@ -1165,14 +1165,15 @@ bool split_replay(const m::Parameters& p, const Reference& ref, bool a8) {
 // 10. Several lanes' prompt units in one prompt call (the Engine's prefill companions, engine-architecture "Prefill
 //     order"): three lanes with different histories (none, 300 and 2,100 positions: the last past its windows' ring)
 //     prefill 200, 37 and 1 columns in one call (the first wider than a key unit, so the call takes the staging rings and
-//     conv histories for every lane), then 56, 30 and 1 (narrow lanes only: each lane's rings direct), under every pool
+//     conv histories for every lane), then 56, 30 and 1 (narrow lanes only: each lane's rings direct), then 1,500, 1,200
+//     and 900 (every lane wider than a page, two wider than the windows' ring: companions of any width), under every pool
 //     format with BF16 windows and the INT8 and bf16p windows over INT8 pools. Each lane's final hidden rows, its last
 //     column's logits (the head over the three last columns at once, Forward::head_rows) and its state (image, window
 //     codes and pool pages) equal its call alone bit for bit: the same lane of the same forward and state, from the same
 //     history. a8: on the --a8-activations route.
 bool prompt_lanes(const m::Parameters& p, bool a8) {
     const auto& c = p.model.config().text;
-    constexpr int kLanes = 3, kCapacity = 2304, kWidest = 200;
+    constexpr int kLanes = 3, kCapacity = 4096, kWidest = 1500;
     const int history[kLanes] = {0, 300, 2100};
     const int pages           = (2100 + kWidest) / ik::kKeyUnit + 2;
     std::uint64_t lcg = 777;
@@ -1207,7 +1208,7 @@ bool prompt_lanes(const m::Parameters& p, bool a8) {
         {K::Int8G64, K::Int8G64},    {K::Int8G64, K::Bf16Packed}};
     const char* names[] = {"bf16", "int8", "fp8", "nvfp4", "k8v4", "bf16p", "vq2", "k4v2"};
     const auto name = [&](K k) { return names[static_cast<int>(k)]; };
-    const std::array<std::array<int, kLanes>, 2> widths = {{{kWidest, 37, 1}, {56, 30, 1}}};
+    const std::array<std::array<int, kLanes>, 3> widths = {{{200, 37, 1}, {56, 30, 1}, {kWidest, 1200, 900}}};
     bool ok = true;
     for (const auto& [pool, window] : formats) {
         m::Forward fw(p, kLanes, kCapacity,

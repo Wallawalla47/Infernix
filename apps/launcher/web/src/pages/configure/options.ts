@@ -114,7 +114,7 @@ const CONTEXT: FormSection = {
       kind: "number",
       flag: "--prefill-chunk",
       label: "Prefill chunk",
-      help: "Tokens per prefill step (default 16384 with offloaded experts, 1024 otherwise); rounded down to whole attention waves with INT8 and other quantized KV.",
+      help: "Tokens per prefill step (default 16384 with offloaded experts, 4096 on Inkling 2, 1024 otherwise); rounded down to whole attention waves with INT8 and other quantized KV.",
       placeholder: "default",
       min: 128,
       step: 128,

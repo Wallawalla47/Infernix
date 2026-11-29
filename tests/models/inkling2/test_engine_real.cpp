@@ -32,6 +32,8 @@
 // 8. --kv-dtype (the full visits' pools quantized): each format as a variant of 6 (accepted with --reproducible),
 //    DSpark (auto, graphs) giving its plain tokens, and a 10,000-token prompt's greedy continuation the same in chunks
 //    of 4,096 and 1,000; bf16p (lossless) gives bf16's tokens throughout, the others' agreement with BF16's is reported.
+//    8a. The prefill units at long context: a 25,400-token prompt at the default chunk (3,968-column units from
+//    16,384 positions, the last two calls split evenly) continues as in chunks of 1,000.
 //    8b. --kv-window-dtype apart from the pools' format: bf16p windows over bf16 pools and bf16 windows over bf16p pools
 //    give bf16's tokens, bf16p and bf16 windows over int8 and vq2 pools each other's (the golden continuation, C = 4,
 //    a 160-token reply plain and under DSpark, the 10,000-token prompt in chunks of 4,096 and 1,000); int8 windows over
@@ -711,6 +713,23 @@ int main() {
                 ten_k      = long_prompt(engine, kTenThousand);
                 bf16_ten_k = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
                 bf16_long_reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
+            }
+            // 8a. The prefill units at long context (Program::prefill_unit: from 16,384 positions, units of 3,968
+            // columns, the last two calls split evenly where a unit would leave less than 2,048): a 25,400-token
+            // prompt (4 x 4,096, 3,968, 2,560 and 2,488 columns) continues as in chunks of 1,000 (every chunk gives the
+            // same bits).
+            {
+                constexpr std::size_t kUnitsPrompt     = 25400;
+                constexpr std::uint32_t kUnitsContext  = 25600 + 256;
+                Tokens units_prompt, units_default;
+                {
+                    infernix::Engine engine(engine_options(artifact, 0, true, 1, kUnitsContext));
+                    units_prompt  = long_prompt(engine, kUnitsPrompt);
+                    units_default = engine.generate(engine.prepare_tokens(units_prompt), greedy(16)).generated_token_ids;
+                }
+                infernix::Engine engine(engine_options(artifact, 1000, true, 1, kUnitsContext));
+                require_same("a 25,400-token prompt: the default prefill units = chunks of 1,000", units_default,
+                             engine.generate(engine.prepare_tokens(units_prompt), greedy(16)).generated_token_ids);
             }
             for (const infernix::KvCacheStorage storage :
                  {infernix::KvCacheStorage::Int8Group64, infernix::KvCacheStorage::Fp8E4M3Row256,
