@@ -424,6 +424,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.embedding_host           = options.embedding_host;
     engine_options.max_concurrency          = options.max_concurrency + options.decision_lanes;
     engine_options.decision_lanes           = options.decision_lanes;
+    engine_options.prefill_groups           = options.prefill_groups;
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;

@@ -351,6 +351,17 @@ int main() {
     failures += check(q::fast_path_applies(FastPath::PrefillGroups, dense8, lanes) &&
                           !q::fast_path_applies(FastPath::PrefillGroups, dense8, one),
                       "prefill-groups applies with two or more lanes only");
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Q4KeyVq2Value}) {
+        // Registered where it was timed: QAD Dense8's configuration (MXFP8 dense, 4-bit experts), every format.
+        failures += check(q::fast_path_qualified(FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, kv}) &&
+                              !q::fast_path_qualified(FastPath::PrefillGroups, {DenseKernels::Q8, true, kv}) &&
+                              !q::fast_path_qualified(FastPath::PrefillGroups, {DenseKernels::Mxfp8, false, kv}) &&
+                              !q::fast_path_qualified(FastPath::PrefillGroups, {DenseKernels::Fp8Row, false, kv}),
+                          "prefill-groups is registered on MXFP8 dense with 4-bit experts only, " +
+                              q::describe({DenseKernels::Mxfp8, true, kv}));
+    }
     selection.paths = {FastPath::PrefillGroups};
     failures += check(!selection.request_invariant(), "prefill-groups couples the prompts of a group");
     failures += check(infernix::parse_fast_path("prefill-groups") == FastPath::PrefillGroups, "prefill-groups parses");

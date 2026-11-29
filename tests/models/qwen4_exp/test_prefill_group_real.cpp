@@ -21,7 +21,8 @@
 // single calls and no pair call is required; it publishes only on the prefill-chunk grid, so the next turns resume
 // nothing, alone or grouped). INFERNIX_QWEN4_GROUP_CANDIDATE=1 adds the prefill-groups fast path as a
 // candidate (as --fast-path does), for an artifact whose expert kernels go by the call's width (W4A4 Dense8, the
-// expert-a4-residual configurations), where no group forms without it. Skips (77) without INFERNIX_QWEN4_ARTIFACT
+// expert-a4-residual configurations), where no group forms without it. INFERNIX_QWEN4_PREFILL_GROUPS_OFF=1 runs with
+// EngineOptions::prefill_groups off (--prefill-groups off): no group may form. Skips (77) without INFERNIX_QWEN4_ARTIFACT
 // (INFERNIX_QWEN4_NGRAM: its n-gram volume).
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] [INFERNIX_QWEN4_DFLASH2=drafter.infernix]
@@ -50,10 +51,12 @@ using Tokens = std::vector<infernix::TokenId>;
 constexpr std::uint32_t kMaxContext = 8192;
 constexpr std::uint32_t kReplyTokens = 12;
 
-bool reproducible() {
-    const char* value = std::getenv("INFERNIX_QWEN4_REPRODUCIBLE");
+bool flag(const char* name) {
+    const char* value = std::getenv(name);
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
+bool reproducible() { return flag("INFERNIX_QWEN4_REPRODUCIBLE"); }
+bool groups_off() { return flag("INFERNIX_QWEN4_PREFILL_GROUPS_OFF"); }
 
 // The Program's "prefill group:" lines (its units' widths, "head + tail" for a pair call), its latest startup line
 // "prefill groups: <mode> ...", and warnings to stderr.
@@ -86,7 +89,8 @@ infernix::EngineOptions engine_options(const char* artifact, const char* drafter
     } else {
         options.speculative.backend = infernix::SpeculativeBackend::None;
     }
-    options.fast_paths = !reproducible();
+    options.fast_paths     = !reproducible();
+    options.prefill_groups = !groups_off();
     // INFERNIX_QWEN4_GROUP_CANDIDATE=1: the prefill-groups path as a candidate (as --fast-path adds one), for an artifact
     // whose expert kernels go by the call's width (W4A4, expert-a4-residual), where no group forms without it.
     if (const char* candidate = std::getenv("INFERNIX_QWEN4_GROUP_CANDIDATE");
@@ -206,8 +210,8 @@ void note_mode() {
     if (const std::string prefix = "prefill groups: exact up to "; group_mode.rfind(prefix, 0) == 0) {
         exact = std::stoi(group_mode.substr(prefix.size()));
     }
-    expect_groups = coupled || exact >= kWidestGroup;
-    forbid_groups = !coupled && exact < kNarrowestPair;
+    expect_groups = !groups_off() && (coupled || exact >= kWidestGroup);
+    forbid_groups = groups_off() || (!coupled && exact < kNarrowestPair);
     std::printf("%s\n", group_mode.empty() ? "no prefill groups line" : group_mode.c_str());
 }
 

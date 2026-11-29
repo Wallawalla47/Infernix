@@ -798,6 +798,10 @@ struct EngineOptions {
     // finish. Less than max_concurrency; 0 reserves none. Decisions are queued first and get the
     // next prefill turn whether or not lanes are reserved (resource-scheduling §5.4).
     std::uint32_t decision_lanes       = 0;
+    // Prefill groups (--prefill-groups on|off): prompts admitted together prefill their last units in one prompt call
+    // where the Program admits them (engine-architecture "Prefill groups": Inkling 2, Qwen3.8-Flash-Next). Off: one
+    // prompt per call, each request's first token as it would come alone after the requests before it.
+    bool prefill_groups                = true;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     // Prompt tokens per prefill call, a multiple of 128; 0 takes the model's default: 16,384 for

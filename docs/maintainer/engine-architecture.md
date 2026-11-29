@@ -323,7 +323,8 @@ reservation of its own taken after the cycle's other rows'. A companion never re
 capacity, and none joins during a service turn or a hand-over; a Replay, the next-turn pass and a lane
 waiting for its grammar never join. The lanes that complete sample together and commit as one pending
 batch; each lane's prefill time is the whole call's, and prompts admitted in one cycle reach their first
-tokens together instead of one call apart.
+tokens together instead of one call apart. `EngineOptions::prefill_groups` (`--prefill-groups off`) takes no
+companions: one prompt a call.
 - Inkling 2 admits a unit of any width, the call within the prefill chunk. Its prompt route computes every
   column from its own inputs, so each lane's bits are its unit alone's (the forward test's prompt lanes case),
   and a narrow call's time is mostly its fixed part, so the group's first tokens come about when one call's would.
@@ -333,8 +334,8 @@ tokens together instead of one call apart.
   experts are staged, copied or CPU-served once for the group (Flash-Next design §19.3.57). Where no routed
   expert job takes its kernel by the call's width (W4A16, GGUF and block-FP8 experts) each lane's bits are its
   unit alone's on every route (`infernix_qwen4_exp_prefill_group_real_test`); where some do (W4A4 experts,
-  `expert-a4-residual`) groups form only with the request-coupling `prefill-groups` fast path, registered nowhere
-  yet. Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
+  `expert-a4-residual`) groups form only with the request-coupling `prefill-groups` fast path (registered on
+  QAD Dense8's configuration, model-quality 6.7). Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
   finishes sooner than its calls one after another and the last prompt's first token comes earlier, but the
   first prompts' come later than alone (§19.3.57).
 

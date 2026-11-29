@@ -658,6 +658,18 @@ const CLIENTS: FormSection = {
     },
     {
       kind: "select",
+      flag: "--prefill-groups",
+      label: "Prefill groups",
+      help: "on: prompts that arrive together prefill their last parts in one call where the model allows it, so they all finish sooner and the last one starts answering earlier, while the first ones start a little later than alone; off: one prompt per call.",
+      options: [
+        { value: "on", label: "on" },
+        { value: "off", label: "off" },
+      ],
+      unsetLabel: "on (default)",
+      more: true,
+    },
+    {
+      kind: "select",
       flag: "--claude-code-prompt",
       label: "Claude Code system prompt",
       help: "Use Claude Code's system prompt as sent, or replace its Claude-specific parts with a short local-agent preamble.",

@@ -300,6 +300,21 @@ int main() {
         }
     }
 
+    // --prefill-groups: on by default; off and on parse, anything else is refused.
+    failures += check(parse({"infernix-serve", "model.ninfer"}).prefill_groups &&
+                          !parse({"infernix-serve", "model.ninfer", "--prefill-groups", "off"}).prefill_groups &&
+                          parse({"infernix-serve", "model.ninfer", "--prefill-groups", "off", "--prefill-groups", "on"})
+                              .prefill_groups,
+                      "--prefill-groups must default to on and parse off and on");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--prefill-groups", "auto"});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        failures += check(rejected, "--prefill-groups must refuse a value other than on or off");
+    }
     // --decision-lanes adds decision-only lanes beside --max-concurrency, within the 8-lane limit.
     {
         const auto lanes = parse({"infernix-serve", "model.ninfer", "--max-concurrency", "3",

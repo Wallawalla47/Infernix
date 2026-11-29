@@ -592,7 +592,9 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
     Groups form by default only where every prompt keeps its bits (16-bit expert activations on their exact routes:
     the FP8 import, the GGUF imports, FP4-Local and recipe C under `--reproducible`). On the 4-bit-activation
     artifacts (NVIDIA's Dense8 and QAD, recipe A) and under `expert-a4-residual` a group is the `prefill-groups` fast
-    path, which couples the grouped prompts and is not on by default (`--fast-path prefill-groups` tries it).
+    path, which couples the grouped prompts: on by default on NVIDIA's QAD Dense8 (and FP4-Local with
+    `--expert-a4-activations`, the same kernels), where it was timed faster; elsewhere `--fast-path prefill-groups`
+    tries it. `--prefill-groups off` turns groups off on every artifact.
 - The engine starts six CPU worker threads for missed experts (up to 16 per layer call). They
   spin while decoding. More
   workers measured slower: the CPU and the PCIe stage share the host's memory bandwidth.

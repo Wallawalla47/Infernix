@@ -249,6 +249,7 @@ int main(int argc, char** argv) {
         engine_options.device          = options.device;
         engine_options.max_context     = max_context;
         engine_options.max_concurrency = options.concurrency;
+        engine_options.prefill_groups  = options.prefill_groups;
         const std::uint64_t kv_capacity =
             ((static_cast<std::uint64_t>(max_context) + 63U) / 64U) * 64U * options.concurrency;
         if (kv_capacity > std::numeric_limits<std::uint32_t>::max()) {

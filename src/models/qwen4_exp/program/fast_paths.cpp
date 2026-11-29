@@ -546,6 +546,18 @@ constexpr std::array kQualified{
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    // prefill-groups on NVIDIA's NVFP4-QAD Dense8 (MXFP8 dense, 4-bit experts; FP4-Local --expert-a4-activations shares
+    // the configuration), by the owner's decision (2026-11-29) ahead of a gate, where measured faster by the whole
+    // workload's time: -pg 32,128;200,128 at 2 and 4 requests, plain and DFlash2, two ABBA rounds (RTX 5090), the
+    // makespan lower in 16 of 16 cell-rounds on BF16 KV (-2.4 to -8.2 %) and on INT8 KV (-1.8 to -7.6 %). The formats
+    // below INT8's precision by the owner's rule of 2026-11-01 (the path changes no KV arithmetic).
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
 };
 
 const char* dense_name(DenseKernels dense) {

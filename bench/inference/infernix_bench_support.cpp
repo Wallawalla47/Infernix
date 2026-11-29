@@ -523,6 +523,7 @@ std::string usage_text(std::string_view program) {
         << "  --embedding-host           Qwen3.5-family artifacts: the token embedding in pinned host memory,\n"
         << "                              read zero-copy (its VRAM goes to the KV cache; same output)\n"
         << "  --concurrency <1..8>     simultaneous requests per repetition (default: 1)\n"
+        << "  --prefill-groups <on|off> concurrent prompts' last units in one call where the model admits it (on)\n"
         << "  --rows <distinct|same>   concurrent rows' prompts: distinct shares of the corpus (default), so a MoE\n"
         << "                           model's rows route as separate requests do, or the first row's prompt\n"
         << "                           repeated (--prompt-ids: same)\n"
@@ -730,6 +731,10 @@ BenchOptions parse_args(int argc, char** argv) {
             }
         } else if (arg == "--concurrency") {
             options.concurrency = parse_u32(value("--concurrency"), "concurrency");
+        } else if (arg == "--prefill-groups") {
+            const std::string mode{value("--prefill-groups")};
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--prefill-groups must be on or off"); }
+            options.prefill_groups = mode == "on";
         } else if (arg == "--rows") {
             const std::string rows{value("--rows")};
             if (rows != "distinct" && rows != "same") { throw std::invalid_argument("--rows must be distinct or same"); }

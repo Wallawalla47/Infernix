@@ -47,6 +47,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--expert-tail-skip"},
     ServeOptionArity{"--max-concurrency"},
     ServeOptionArity{"--decision-lanes"},
+    ServeOptionArity{"--prefill-groups"},
     ServeOptionArity{"--max-pending-requests"},
     ServeOptionArity{"--pending-timeout-ms"},
     ServeOptionArity{"--keep-alive-timeout-sec"},
@@ -322,8 +323,13 @@ std::string serve_usage_text(const char* argv0) {
            "                             decision never waits for a generating request; each\n"
            "                             costs Device memory like any lane (logged at startup);\n"
            "                             --max-concurrency plus N is at most 8 (default 0)\n"
+           "  --prefill-groups on|off    on (default): prompts admitted together prefill their\n"
+           "                             last units in one call where the model admits it, so\n"
+           "                             the set finishes sooner and the last one's first token\n"
+           "                             comes earlier, the first ones' later; off: one per call\n"
            "  --prefill-chunk N          prefill chunk size in tokens, multiple of 128\n"
-           "                             (default 16384 with offloaded experts, 1024 otherwise)\n"
+           "                             (default 16384 with offloaded experts, 4096 on\n"
+           "                             Inkling 2, 1024 otherwise)\n"
            "  --use-original-int8-prefill-kernel\n"
            "                             prefill INT8 KV with the original prompt kernel at\n"
            "                             the requested chunk (default: the fast kernel, chunk\n"
@@ -930,6 +936,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (arg == "--decision-lanes") {
             options.decision_lanes = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--decision-lanes"), "decision-lanes"));
+            continue;
+        }
+        if (arg == "--prefill-groups") {
+            const std::string mode = require_value("--prefill-groups");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--prefill-groups must be on or off"); }
+            options.prefill_groups = mode == "on";
             continue;
         }
         if (arg == "--host") {

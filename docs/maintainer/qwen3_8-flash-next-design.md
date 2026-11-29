@@ -13812,9 +13812,12 @@ groups trade alike: FP4-Local on the reproducible route (W4A16 experts, groups w
 a measurement switch since removed), prefill only, the mean first token rises in every cell (C2 P200 683 → 781 /
 676 → 783 ms, C4 P200 1210 → 1242 / 1206 → 1243) while the last and the makespan fall (C4 P200 1908 → 1656 /
 1923 → 1640); with 128 tokens the makespan falls by 1.1-3.3 % in all eight cell-rounds (C4 P200 3735 → 3657 /
-3722 → 3649). The exact groups are on; `prefill-groups` is not registered: its gate, written before these runs, read
-the mean first-token time of prefill-only bursts, which rose, and the choice between that and the whole workload's
-time is the owner's.
+3722 → 3649). The exact
+groups are on. `prefill-groups`'s own gate, written before these runs, read the mean first-token time of prefill-only
+bursts, which rose; by the owner's decision (2026-11-29) it is registered where the whole workload's time fell on BF16
+and INT8 KV: QAD Dense8's configuration (model-quality 6.7), where INT8 KV's makespan fell by 1.8-7.6 % in all
+sixteen cell-rounds (plain C4 P200 3272 → 3026 / 3267 → 3019 ms). `--prefill-groups off` (EngineOptions::
+prefill_groups) turns every group off, the exact ones included.
 
 ## 20. Documentation and authority changes
 

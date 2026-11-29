@@ -95,6 +95,8 @@ struct BenchOptions {
     std::string constraint_file;
     std::optional<OutputConstraint> constraint;
     std::uint32_t concurrency = 1;
+    // --prefill-groups on|off (EngineOptions::prefill_groups).
+    bool prefill_groups = true;
     // --rows: with --concurrency N, each row's prompt starts its own share of the corpus (distinct, the default),
     // so a MoE model's rows route as concurrent requests do; `same` gives every row the first row's prompt
     // (every row then routes to the same experts). --prompt-ids takes `same` only.

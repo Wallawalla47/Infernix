@@ -100,6 +100,7 @@ public:
     EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options)
         : instance_(instance), device_(device), max_context_(options.max_context),
           max_concurrency_(options.max_concurrency), decision_lanes_(options.decision_lanes),
+          prefill_groups_(options.prefill_groups),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
@@ -2646,7 +2647,8 @@ private:
         // reservation of its own. A companion never reclaims, pauses or waits for capacity, and none joins during a
         // service turn or a hand-over.
         if constexpr (kPrefillGroups) {
-            if (prefill && !owner && !handed_over && runnable_units_[*prefill] && prefill_groupable(*prefill)) {
+            if (prefill_groups_ && prefill && !owner && !handed_over && runnable_units_[*prefill] &&
+                prefill_groupable(*prefill)) {
                 std::vector<SequenceHandle> group{*slots_[*prefill]->sequence};
                 for (std::uint32_t offset = 1; offset < max_concurrency_; ++offset) {
                     const std::uint32_t lane = (*prefill + offset) % max_concurrency_;
@@ -3501,6 +3503,8 @@ private:
     const std::uint32_t max_concurrency_;
     // The last decision_lanes_ lanes take only decisions (EngineOptions::decision_lanes).
     const std::uint32_t decision_lanes_;
+    // EngineOptions::prefill_groups: companions join the permit's prompt call (kPrefillGroups Programs).
+    const bool prefill_groups_;
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
     const bool queue_holds_;
