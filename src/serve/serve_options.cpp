@@ -824,6 +824,12 @@ std::string serve_usage_text(const char* argv0) {
 }
 
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
+    // Only Qwen3.8-Flash-Next's start reads the stored CPU rates (EngineOptions::cpu_rates_saved); the offloaded
+    // Qwen3.5 MoE settles its CPU team's rates on every start, and the resident models have no CPU team.
+    if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM") {
+        throw std::invalid_argument("--cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; " +
+                                    std::string(architecture) + " does not read stored CPU rates");
+    }
     if (architecture != "Inkling2LoopForCausalLM") { return; }
     // The Engine refuses the options it can tell (normalize_inkling2_options); these are the server's own, or have
     // a default the Engine's options cannot tell from a given value.
@@ -917,7 +923,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (arg == "--cpu-rates") {
             const std::string mode = require_value("--cpu-rates");
             if (mode != "saved" && mode != "measure") { throw std::invalid_argument("--cpu-rates must be saved or measure"); }
-            options.cpu_rates_saved = mode == "saved";
+            options.cpu_rates_saved    = mode == "saved";
+            options.cpu_rates_explicit = true;
             continue;
         }
         if (arg == "--decision-lanes") {

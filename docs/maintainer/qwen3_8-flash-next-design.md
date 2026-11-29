@@ -11784,7 +11784,9 @@ the same key takes two readings back to back (the first draws the CPU and memory
 probe's spinning SMs draw the link out of its); when their best lies within 10 % of the reference either way, the
 readings end there and the startup line says "confirmed against N from <date>". Below the band (memory still slow) or
 above it (a changed machine) they settle as before, and the full settle rewrites the reference; a confirmed start never
-writes it (it would ratchet down by up to 10 % a start). The session always takes this start's readings. Without an
+writes it (it would ratchet down by up to 10 % a start). The session takes this start's readings. That describes
+`--cpu-rates measure`: since `c36cb109a` the default (`saved`) takes a stored entry as the session's rates with no
+readings at all (`cpu_rates.cpp`; the 122B's offload always reads, and other models refuse the flag). Without an
 expert state file (`--expert-state off`, the bench) nothing changes. The PCIe link probe is not cached: it runs at every
 start (41dd1824's 200 ms of spinning SMs, then its best copy), about 0.2 s. FP4-Local, alternated starts (RTX 5090,
 i9-13900K): banks (`--host-context-mib 7500`) 19.0 / 18.8 / 19.1 s against 23.0 / 23.1 / 22.8 s; the SSD tier (16384)

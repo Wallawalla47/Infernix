@@ -333,6 +333,26 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "--cpu-rates accepted a value other than saved or measure");
     }
+    {
+        // Only Qwen3.8-Flash-Next reads the stored CPU rates: given to any other model, --cpu-rates is refused by
+        // name instead of doing nothing; its default is no reason to refuse.
+        const auto refused_for = [&](const char* architecture, std::vector<std::string> arguments) {
+            try {
+                infernix::serve::refuse_unsupported_options(parse(arguments), architecture);
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what()).find("--cpu-rates") != std::string::npos;
+            }
+            return false;
+        };
+        failures += check(!refused_for("Qwen4ExpForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
+                          "Flash-Next refused --cpu-rates");
+        for (const char* architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Inkling2LoopForCausalLM"}) {
+            failures += check(refused_for(architecture, {"infernix-serve", "model.ninfer", "--cpu-rates", "saved"}),
+                              std::string(architecture) + " accepted --cpu-rates, which it never reads");
+            failures += check(!refused_for(architecture, {"infernix-serve", "model.ninfer"}),
+                              std::string(architecture) + " refused the --cpu-rates default");
+        }
+    }
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-a4-activations"}).expert_a4_activations &&
                           !parse({"infernix-serve", "model.ninfer"}).expert_a4_activations,
                       "--expert-a4-activations did not parse (default off)");
