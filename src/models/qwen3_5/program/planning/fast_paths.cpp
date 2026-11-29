@@ -682,8 +682,11 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Qwen3.8-Flash-Next's two-row DFlash2 rounds; Qwen3.5's several-row DFlash2 rounds are
     // adaptive-speculation's.
     case FastPath::DFlash2Pairs: return false;
-    // Qwen3.8-Flash-Next's prefill groups.
-    case FastPath::PrefillGroups: return false;
+    // Prompts admitted together prefill their last passes in one call (KJ-02): text prompts of resident models
+    // without MTP, two or more lanes.
+    case FastPath::PrefillGroups:
+        return options.max_concurrency > 1 && !configuration.offloaded_experts &&
+               options.speculative.backend != SpeculativeBackend::Mtp;
     // MTP rounds with resident experts and no n-gram copies (its sparse proposal rides the MTP
     // drafts' window; --ngram-draft-tokens auto keeps copies off beside MTP). A candidate only: timed
     // 2026-11-03 (sampled MTP auto, -p 512 -n 1024, top-k 20 top-p 0.95, BF16 KV, 4 ABBA blocks; its

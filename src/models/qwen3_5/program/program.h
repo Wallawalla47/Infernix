@@ -313,6 +313,16 @@ struct PrefillProgress {
     std::optional<PromptReadout> readout;
 };
 
+// Several lanes' prefill passes in one prompt call (Program::advance_prefill_group): each lane's progress in the
+// call's order, none with a pending batch of its own; the lanes that completed their prompt sample together,
+// `pending`'s rows those lanes in the call's order (`completed`: their indices in it).
+struct PrefillGroupProgress {
+    std::vector<PrefillProgress> lanes;
+    std::optional<PendingBatch> pending;
+    std::vector<std::uint32_t> completed;
+    runtime::ExecutionTiming timing;
+};
+
 struct CommitRowResult {
     runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
     GenerationTimings timings;
@@ -425,6 +435,19 @@ public:
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
                                                   runtime::ExecutionTiming* failed_timing = nullptr,
                                                   runtime::TokenMaskProvider* masks = nullptr);
+    // KJ-02: whether `companion`'s next prefill pass may join `units`' in one prompt call. Only with the
+    // prefill-groups fast path (its prompts couple: a lane's MLP runs over the group's columns, whose dense kernels go
+    // by the call's width), two or more lanes, text prompts, no MTP and no offloaded experts; each lane's whole
+    // remaining prompt in one pass (a pair window around its last exact tap, if any), the group within the prefill
+    // chunk.
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
+    // Each sequence's pass in one prompt call, `sequences[0]` the primary and the rest admitted by prefill_joins: per
+    // layer each lane's mixer on its own columns with its own state, one MLP over all of them
+    // (execution::TextContext::prefill_group). A lane whose pair window found no room ends its pass at the tap and
+    // stays prefilling; the others sample together. `masks` rows are `sequences` positions.
+    [[nodiscard]] PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                                             runtime::ExecutionTiming* failed_timing = nullptr,
+                                                             runtime::TokenMaskProvider* masks       = nullptr);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence,
                                                 runtime::ExecutionTiming* failed_timing = nullptr);
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle> sequences,

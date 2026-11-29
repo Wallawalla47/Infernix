@@ -90,7 +90,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       speculative_backend(plan.speculative_backend),
       kv_storage(plan.kv_storage), proposal_head(plan.proposal_head),
       vision_enabled(plan.features.vision), use_cuda_graph(plan.use_cuda_graph),
-      causal_scoring(plan.causal_scoring), kv_payload_bytes(plan.persistent.kv_payload_bytes),
+      causal_scoring(plan.causal_scoring), prefill_groups_selected(plan.prefill_groups),
+      kv_payload_bytes(plan.persistent.kv_payload_bytes),
       persistent_kv_bytes(plan.persistent.kv_bytes), persistent_state_image_bytes(plan.persistent.state_image_bytes),
       persistent_drafter_bytes(plan.persistent.drafter_bytes),
       drafter_weight_bytes(drafter_device_weight_bytes(parameters_in.model)),
@@ -348,6 +349,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     host_tokens = round_host
                       ? &static_cast<qwen3_5::PrefillRoundHost*>(round_host->data())->sampled_token
                       : nullptr;
+    if (prefill_groups_selected) {
+        group_host.emplace(sizeof(execution::PrefillGroupRows));
+        *static_cast<execution::PrefillGroupRows*>(group_host->data()) = {};
+    }
     if (ordinary_host) {
         ordinary_host_ingress = static_cast<qwen3_5::OrdinaryDecodeIngress*>(ordinary_host->data());
         ordinary_host_egress  = reinterpret_cast<qwen3_5::OrdinaryDecodeEgress*>(

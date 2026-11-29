@@ -283,6 +283,9 @@ struct SequencePlanningInputs {
     models::LoadOptions features;
     bool use_cuda_graph               = true;
     bool causal_scoring               = false;
+    // KJ-02: the prefill-groups fast path is selected (with two or more lanes): prompts admitted together
+    // prefill their last passes in one call (ProgramImpl::advance_prefill_group).
+    bool prefill_groups               = false;
     int device                        = 0;
     // --vram-past-budget: the Program checks its allocations against the budget plus the allowance its KV was sized in.
     bool vram_past_budget             = false;
@@ -320,6 +323,9 @@ struct SequencePlanImpl {
     models::LoadOptions features;
     bool use_cuda_graph               = true;
     bool causal_scoring               = false;
+    // KJ-02: the prefill-groups fast path is selected (with two or more lanes): prompts admitted together
+    // prefill their last passes in one call (ProgramImpl::advance_prefill_group).
+    bool prefill_groups               = false;
     int device                        = 0;
     // --vram-past-budget: the Program checks its allocations against the budget plus the allowance its KV was sized in.
     bool vram_past_budget             = false;

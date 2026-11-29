@@ -136,6 +136,46 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end);
 }
 
+runtime::ExecutionTiming prefill_text_group(std::span<const PrefillGroupPass> passes, PrefillGroupRows& rows,
+                                            const std::function<void()>* before_sample) {
+    if (passes.size() < 2 || passes.size() > kMaximumConcurrency) {
+        throw std::logic_error("a prefill group is 2 to 8 passes");
+    }
+    // Each lane's own context, as prefill_text_chunk configures it for the lane's pass alone (the first one keeps the
+    // pass's GPU timer).
+    std::array<std::optional<TextContext>, kMaximumConcurrency> cards;
+    std::array<std::optional<DFlashFeatureSink>, kMaximumConcurrency> sinks;
+    std::array<PrefillGroupLane, kMaximumConcurrency> lanes{};
+    for (std::size_t i = 0; i < passes.size(); ++i) {
+        PrefillContext& state = *passes[i].state;
+        if (state.offloaded_call.workspace.data != nullptr || state.hidden_states != nullptr) {
+            throw std::logic_error("a prefill group's pass runs on the Program's workspace without a hidden capture");
+        }
+        TextContext& card = cards[i].emplace(state.execution.device, state.execution.parameters, state.execution.work,
+                                             state.text_kv, state.execution.state_images, state.execution.io,
+                                             state.execution.prefill_hidden, state.execution.prefill_chunk,
+                                             state.text_kv_base, state.mtp_kv, &state.text_cache, state.mtp_cache);
+        configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
+                            state.state_destination_slot, state.mtp_proposal_extent);
+        if (i == 0) { card.set_prefill_gpu_timer(state.prefill_gpu_timer); }
+        card.set_prefill_last_rows_only(state.last_rows_only);
+        card.set_rope_delta(state.rope_delta);
+        testing::note_text_pass(state.text_kv_base, state.rope_delta); // a test's recorder; off, nothing
+        card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
+        card.set_prefill_split_frontier(passes[i].split_frontier ? static_cast<std::int64_t>(*passes[i].split_frontier)
+                                                                 : -1);
+        card.set_prefill_pair_tap(state.pair_tap_frontier, state.pair_tap_slot);
+        if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
+        card.set_offloaded_experts(state.execution.io.offloaded_experts, state.offloaded_call);
+        if (state.dflash != nullptr) { sinks[i].emplace(make_dflash_prefill_sink(state)); }
+        lanes[i] = PrefillGroupLane{.card     = &card,
+                                    .ids      = std::span<const int>(passes[i].ids.data(), passes[i].ids.size()),
+                                    .sink     = sinks[i] ? &*sinks[i] : nullptr,
+                                    .finalize = !passes[i].split_frontier};
+    }
+    return cards[0]->prefill_group(std::span<const PrefillGroupLane>(lanes.data(), passes.size()), rows, before_sample);
+}
+
 PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
                                             VisionPrefillSession& vision,
                                             std::uint32_t nominal_length,
@@ -453,23 +493,26 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         request.constraint_round.clear();
     }
 
-    if (lanes.size() == 1 && lanes.front() < max_concurrency &&
-        requests[lanes.front()].pending.kind == PendingKind::Begin) {
-        const std::uint32_t lane = lanes.front();
-        if (requests[lane].lifecycle != Lifecycle::Pending) {
-            throw std::logic_error("prefill pending token no longer matches Program state");
-        }
-        if (discarded.front()) {
-            if (accepted_tokens.front() != 0 || !terminal.front()) {
-                throw std::logic_error("discarded prefill pending decision is invalid");
+    // Prompts' first tokens: one lane's prefill, or a prefill group's lanes (advance_prefill_group), each row a Begin.
+    if (lanes.front() < max_concurrency && requests[lanes.front()].pending.kind == PendingKind::Begin) {
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            const std::uint32_t lane = lanes[row];
+            if (lane >= max_concurrency || requests[lane].lifecycle != Lifecycle::Pending ||
+                requests[lane].pending.kind != PendingKind::Begin) {
+                throw std::logic_error("prefill pending token no longer matches Program state");
             }
-            clear_lane(active_sequence(lane), requests[lane]);
-        } else {
-            timing.pause();
-            timing.include(resolve_non_speculative_pending(
-                active_sequence(lane), requests[lane], accepted_tokens.front(),
-                terminal.front() != 0, prefix_execution_splits.front(), failed_timing));
-            timing.resume_post();
+            if (discarded[row]) {
+                if (accepted_tokens[row] != 0 || !terminal[row]) {
+                    throw std::logic_error("discarded prefill pending decision is invalid");
+                }
+                clear_lane(active_sequence(lane), requests[lane]);
+            } else {
+                timing.pause();
+                timing.include(resolve_non_speculative_pending(
+                    active_sequence(lane), requests[lane], accepted_tokens[row], terminal[row] != 0,
+                    prefix_execution_splits[row], failed_timing));
+                timing.resume_post();
+            }
         }
         return timing.finish();
     }
@@ -1179,5 +1222,364 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     }
 }
 
+// ---------------------------------------------------------------------------------------------- prefill groups
+
+// KJ-02 (Program::prefill_joins, advance_prefill_group): prompts admitted together run their passes in one call. A
+// short prompt call of the 27B is mostly its dense projections, whose weights it reads once per call whatever its
+// width: two 32-token prompts in one 64-column call took 0.54 of two calls' time (qwen35-probe, RTX 5090,
+// 2026-11-29; 0.53 on the 35B-A3B). The group runs each lane's mixer on its own columns with its own state, as its pass
+// alone runs it, and one MLP over every column (TextContext::prefill_group). The MLP's dense kernels go by the call's
+// width (linear.h), so a lane's columns can take other kernels than alone: the prompts couple, and a group forms only
+// with the prefill-groups fast path. A lane's unit is its whole remaining prompt in one pass of the prefill chunk; an
+// exact prefix-cache tap inside it must be the one a pair window takes (QK-02), and a pair window without room cuts
+// the pass at its tap, as advance_prefill does, which leaves that lane prefilling.
+
+namespace {
+
+// A one-token pass is a decode-form call.
+constexpr std::uint32_t kGroupMinTokens = 2;
+
+// The lane's exact prefix-cache taps inside (cursor, end].
+std::vector<std::uint32_t> exact_taps_inside(const HybridLaneState* lane, bool grid_cache, std::uint32_t cursor,
+                                             std::uint32_t end) {
+    std::vector<std::uint32_t> taps;
+    if (lane == nullptr || !lane->active || !lane->publish || grid_cache) { return taps; }
+    for (std::size_t tap = lane->next_tap; tap < lane->taps.size(); ++tap) {
+        const runtime::prefix_cache::PlannedTap& planned = lane->taps[tap];
+        if (planned.placement == runtime::prefix_cache::TapPlacement::Exact && planned.position > cursor &&
+            planned.position <= end) {
+            taps.push_back(planned.position);
+        }
+    }
+    return taps;
+}
+
+} // namespace
+
+bool ProgramImpl::prefill_groups() const noexcept {
+    return prefill_groups_selected && group_host.has_value() && max_concurrency > 1 && !causal_scoring && !offload &&
+           !execution_schedule.lossless && speculative_backend != SpeculativeBackend::Mtp &&
+           !state_images->has_kv_window();
+}
+
+std::optional<std::uint32_t> ProgramImpl::group_unit(std::uint32_t lane) const {
+    if (lane >= max_concurrency) { return std::nullopt; }
+    const RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) { return std::nullopt; }
+    const RequestControl::Prefill& staged = *request.prefill;
+    if (staged.vision || staged.vision_plan || staged.prepare_mtp || staged.mtp_bridge != MtpBridgeMode::None ||
+        staged.cursor >= staged.prompt_tokens) {
+        return std::nullopt;
+    }
+    // A reserved unit (the Engine asks again once it reserved a companion's) must reach the prompt's end; settle_unit
+    // drops a unit's permit, so a lane between units has none.
+    if (request.permit && request.permit->main_frontier < staged.prompt_tokens) { return std::nullopt; }
+    const std::uint32_t width = staged.prompt_tokens - staged.cursor;
+    if (width < kGroupMinTokens || width > prefill_chunk) { return std::nullopt; }
+    const HybridLaneState* hybrid_lane = hybrid_ ? &hybrid_lanes_[lane] : nullptr;
+    // Without the prefix cache a rewrite frontier splits a pass (advance_prefill).
+    if (hybrid_lane == nullptr || !hybrid_lane->active) {
+        const auto& rewrites = staged.prompt.identity.rewrite_execution_frontiers;
+        const auto split     = std::upper_bound(rewrites.begin(), rewrites.end(), staged.cursor);
+        if (split != rewrites.end() && *split <= staged.prompt_tokens) { return std::nullopt; }
+    }
+    // An exact tap inside the pass only where a pair window takes it (PairWindow::qualifies).
+    const std::vector<std::uint32_t> taps =
+        exact_taps_inside(hybrid_lane, execution_schedule.grid_cache, staged.cursor, staged.prompt_tokens);
+    if (taps.size() > 1) { return std::nullopt; }
+    if (taps.size() == 1) {
+        const std::uint32_t tap = taps[0];
+        if (!testing::pair_windows() || width > idle_prefill_width || tap <= staged.cursor + 1U ||
+            tap + 2U > staged.prompt_tokens || staged.prompt_tokens - tap > kPairTailTokens) {
+            return std::nullopt;
+        }
+    }
+    return width;
+}
+
+bool ProgramImpl::prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
+    if (!prefill_groups() || units.empty() || units.size() >= max_concurrency) { return false; }
+    std::uint32_t columns = 0;
+    std::array<bool, kMaximumConcurrency> seen{};
+    const auto add = [&](const SequenceHandle& handle) {
+        if (!valid_sequence(handle)) { return false; }
+        const std::uint32_t lane = ContractAccess::lane(handle).value;
+        if (lane >= max_concurrency || seen[lane]) { return false; }
+        const std::optional<std::uint32_t> width = group_unit(lane);
+        if (!width) { return false; }
+        seen[lane] = true;
+        columns += *width;
+        return true;
+    };
+    for (const SequenceHandle& handle : units) {
+        if (!add(handle)) { return false; }
+    }
+    // The call within the prefill chunk (the workspace, prefill_hidden and the drafter's prefill planes hold it).
+    return add(companion) && columns <= prefill_chunk &&
+           (!dflash || columns <= static_cast<std::uint32_t>(dflash->prefill_features.ne[1]));
+}
+
+PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const SequenceHandle> handles,
+                                                        runtime::ExecutionTiming* failed_timing,
+                                                        runtime::TokenMaskProvider* masks) {
+    const std::size_t N = handles.size();
+    if (!prefill_groups() || N < 2 || N > max_concurrency) {
+        throw std::logic_error("Qwen3.5: a prefill group is 2 or more lanes of a Program that runs prefill groups");
+    }
+    std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+    std::array<std::uint32_t, kMaximumConcurrency> widths{};
+    std::uint32_t columns = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (!valid_sequence(handles[i])) { throw std::logic_error("prefill group has a stale lane"); }
+        const std::uint32_t lane = ContractAccess::lane(handles[i]).value;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (lanes[j] == lane) { throw std::logic_error("Qwen3.5: a lane twice in a prefill group"); }
+        }
+        require_unit(lane, ExecutionUnitKind::Prefill);
+        const std::optional<std::uint32_t> width = group_unit(lane);
+        const RequestControl& request            = requests[lane];
+        if (!width || !request.permit || request.permit->main_frontier < request.prefill->prompt_tokens) {
+            throw std::logic_error("Qwen3.5: a prefill group's lane does not end its prompt in one pass");
+        }
+        lanes[i]  = lane;
+        widths[i] = *width;
+        columns += *width;
+    }
+    if (columns > prefill_chunk || (dflash && columns > static_cast<std::uint32_t>(dflash->prefill_features.ne[1]))) {
+        throw std::logic_error("Qwen3.5: a prefill group that prefill_joins does not admit");
+    }
+    const std::span<const std::uint32_t> lane_span(lanes.data(), N);
+    runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
+    const auto started               = Clock::now();
+    const std::uint64_t taps_created = hybrid_ ? hybrid_->counters().taps_created : 0U;
+    auto& rows                       = *static_cast<execution::PrefillGroupRows*>(group_host->data());
+    const bool masked_draft          = is_masked_draft_backend(speculative_backend);
+    nvtx::ScopedRange group_range(nvtx::Name::Prefill, nvtx::Category::Prefill, static_cast<std::uint64_t>(columns));
+
+    std::array<runtime::BeginSummary, kMaximumConcurrency> summaries{};
+    std::array<std::optional<execution::PrefillContext>, kMaximumConcurrency> states;
+    std::array<std::optional<PairWindow>, kMaximumConcurrency> pairs;
+    std::array<std::optional<std::uint32_t>, kMaximumConcurrency> splits;
+    std::array<Tensor, kMaximumConcurrency> rewrite_hidden{};
+    std::array<ConstraintRow, kMaximumConcurrency> constraints{};
+    std::array<std::uint32_t, kMaximumConcurrency> completed_lanes{};
+    std::array<std::optional<PromptReadout>, kMaximumConcurrency> readouts;
+    std::size_t sampled = 0;
+    double seconds      = 0.0;
+    try {
+        for (std::size_t i = 0; i < N; ++i) {
+            const std::uint32_t lane         = lanes[i];
+            SequenceState& sequence          = active_sequence(lane);
+            RequestControl& request          = requests[lane];
+            RequestControl::Prefill& staged  = *request.prefill;
+            summaries[i] = runtime::BeginSummary{.prompt_tokens        = staged.prompt_tokens,
+                                                 .reused_prompt_tokens = staged.base,
+                                                 .prefix_reuse_path    = staged.reuse};
+            ensure_sequence_kv_mapped(sequence, request.permit->main_frontier, request.permit->backend_frontier);
+            rows.kv_table_rows[i] = text_kv_addresses->bound_row(sequence.kv->text);
+            const StateImageSelectors selectors = state_selectors(sequence);
+            const HybridLaneState* hybrid_lane = hybrid_ ? &hybrid_lanes_[lane] : nullptr;
+            const bool taps_left = hybrid_lane != nullptr && hybrid_lane->active && hybrid_lane->publish &&
+                                   hybrid_lane->next_tap < hybrid_lane->taps.size();
+            if (taps_left) { rewrite_hidden[i] = state_images->continuation_hidden_slot(selectors.destination); }
+            // The lane's context as advance_prefill builds it for its pass.
+            execution::PrefillContext& state = states[i].emplace(execution::PrefillContext{
+                {device, parameters, work, *state_images, replay_records ? &*replay_records : nullptr, io,
+                 prefill_hidden, idle_prefill_width, proposal_head, execution_schedule},
+                text_kv_view(sequence),
+                mtp_kv_view(sequence),
+                decoder->text_kv,
+                decoder->mtp_cache(),
+                dflash ? &*dflash : nullptr,
+                staged.cursor,
+                static_cast<const ops::SamplingConfig*>(
+                    sampling_config.slice(1, static_cast<std::int32_t>(lane), 1).data),
+                taps_left ? &rewrite_hidden[i] : nullptr,
+                selectors.source,
+                selectors.destination,
+                staged.initial_mtp_extent,
+                0,
+                dflash_prefill_host_ingress});
+            state.rope_delta        = sequence.rope_delta;
+            state.prefill_gpu_timer = &prefill_gpu_timer_;
+            state.last_rows_only    = true;
+            state.take_layer_ready  = [this, lane] { return hybrid_take_restore_layers(lane); };
+            state.dflash_kv_table_row =
+                sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend) : 0;
+            // YE-01, as advance_prefill bounds the pass's projected columns (no rewrite split here).
+            state.dflash_context_floor = -1;
+            if (const std::uint32_t window = dflash_ring_window(); window != 0) {
+                std::uint64_t read   = staged.prompt_tokens;
+                const auto consider = [&](std::uint64_t position) {
+                    read = std::min<std::uint64_t>(read, std::max<std::uint64_t>(position, staged.cursor + 1U));
+                };
+                if (taps_left) {
+                    const std::uint32_t last_chunk =
+                        staged.prompt_tokens > prefill_chunk ? staged.prompt_tokens - prefill_chunk : 0U;
+                    for (std::size_t tap = hybrid_lane->next_tap; tap < hybrid_lane->taps.size(); ++tap) {
+                        const runtime::prefix_cache::PlannedTap& planned = hybrid_lane->taps[tap];
+                        const bool exact = planned.placement == runtime::prefix_cache::TapPlacement::Exact &&
+                                           !execution_schedule.grid_cache;
+                        consider(exact ? planned.position : std::min(planned.position, last_chunk));
+                    }
+                }
+                state.dflash_context_floor = static_cast<std::int64_t>(read > window ? read - window : 0U);
+            }
+            // The pass's exact tap as a pair window (QK-02); without room the pass ends at it, as alone.
+            pairs[i].emplace(*this, sequence, state);
+            const std::vector<std::uint32_t> taps =
+                exact_taps_inside(hybrid_lane, execution_schedule.grid_cache, staged.cursor, staged.prompt_tokens);
+            if (!taps.empty()) {
+                std::optional<std::uint32_t> frontier = taps[0];
+                pairs[i]->plan(*hybrid_lane, staged, taps[0], widths[i], true, frontier);
+                if (frontier) {
+                    splits[i] = frontier;
+                    widths[i] = *frontier - staged.cursor;
+                }
+            }
+        }
+        mark_workspace_usage(workspace_plan.text_prefill);
+        if (masked_draft) { mark_workspace_usage(workspace_plan.dflash_context); }
+        // The sampling rows: the lanes that end their prompts, in the group's order (`mask_rows`: their rows of
+        // `masks`, their positions in the group). Written once the forward and head are enqueued, as a single pass's
+        // prefill_first_sample_ writes its config; wrap_pending reads each pending row's grammar verdict at its row.
+        std::array<std::size_t, kMaximumConcurrency> mask_rows{};
+        for (std::size_t i = 0; i < N; ++i) {
+            if (splits[i]) { continue; }
+            mask_rows[sampled]       = i;
+            completed_lanes[sampled] = lanes[i];
+            ++sampled;
+        }
+        const std::function<void()> sampling_rows = [&] {
+            for (std::size_t row = 0; row < sampled; ++row) {
+                const std::size_t i        = mask_rows[row];
+                const std::uint32_t lane   = completed_lanes[row];
+                constraints[row]           = constraint_row(lane);
+                ops::SamplingConfig config = requests[lane].sampling_host;
+                config.mask                = fill_grammar_mask(masks, i, {});
+                bind_reasoning_ban(masks, i, config);
+                grammar_dead_positions[row] = grammar_dead_positions[i]; // row <= i: no later fill reads it
+                rows.configs[row]           = config;
+                rows.positions[row] = checked_i32(requests[lane].prefill->prompt_tokens, "sample position");
+            }
+            stage_constraint_columns(std::span<const ConstraintRow>(constraints.data(), sampled), 1);
+        };
+        std::array<execution::PrefillGroupPass, kMaximumConcurrency> passes{};
+        for (std::size_t i = 0; i < N; ++i) {
+            const RequestControl::Prefill& staged = *requests[lanes[i]].prefill;
+            passes[i] = execution::PrefillGroupPass{
+                .state          = &*states[i],
+                .ids            = std::span<const TokenId>(staged.prompt.token_ids).subspan(staged.cursor, widths[i]),
+                .split_frontier = splits[i]};
+        }
+        timing.pause();
+        const runtime::ExecutionTiming call = execution::prefill_text_group(
+            std::span<const execution::PrefillGroupPass>(passes.data(), N), rows, &sampling_rows);
+        timing.include(call);
+        timing.resume_post();
+
+        // Each lane after its pass, as advance_prefill after a pass.
+        std::int32_t column = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            SequenceState& sequence         = active_sequence(lanes[i]);
+            RequestControl::Prefill& staged = *requests[lanes[i]].prefill;
+            const std::uint32_t pass_begin  = staged.cursor;
+            staged.cursor += widths[i];
+            sequence.text_kv_valid = staged.cursor;
+            if (masked_draft) {
+                sequence.dflash_context_frontier = staged.cursor;
+                if (states[i]->dflash_context_floor > static_cast<std::int64_t>(pass_begin)) {
+                    sequence.dflash_ring_from = static_cast<std::uint32_t>(
+                        std::min<std::int64_t>(states[i]->dflash_context_floor, staged.cursor));
+                }
+            }
+            commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+            column += static_cast<std::int32_t>(widths[i]);
+            copy_tail(sequence, prefill_hidden.slice(1, column - 1, 1));
+            sequence.tail_hidden_valid = true;
+            pairs[i]->publish();
+            if (splits[i] && hybrid_) { hybrid_after_prefill_chunk(sequence, staged.cursor, staged.prompt_tokens); }
+        }
+        seconds = std::chrono::duration<double>(Clock::now() - started).count();
+
+        // The lanes that ended their prompts: their first tokens (the call synchronized), as advance_prefill's last
+        // pass. The cost model does not learn from a group's time (it is no prompt's own).
+        for (std::size_t row = 0; row < sampled; ++row) {
+            const std::uint32_t lane          = completed_lanes[row];
+            SequenceState& sequence           = active_sequence(lane);
+            RequestControl& request           = requests[lane];
+            RequestControl::Prefill& staged   = *request.prefill;
+            const TokenId token               = rows.tokens[row];
+            if (constraints[row].plan != nullptr) {
+                request.constraint_round =
+                    read_constraint_draws(*constraints[row].plan, 0, row, std::span<const TokenId>(&token, 1));
+            }
+            std::size_t index = 0;
+            while (lanes[index] != lane) { ++index; }
+            if (request.base && !request.base->readout_tokens.empty()) {
+                readouts[index] = read_prompt_frontier(sequence.tail_hidden, request.base->readout_tokens);
+            }
+            staged.elapsed_seconds += seconds;
+            const std::uint32_t prompt_tokens = staged.prompt_tokens;
+            validate_licensed_tokens(std::span<const TokenId>(&token, 1));
+            if (sequence.ledger.size() != prompt_tokens) {
+                throw std::logic_error("candidate token ledger does not match prompt length");
+            }
+            sequence.ledger.push_back(token);
+            sequence.ledger_splits.append_generated(1);
+            sequence.text_kv_valid = prompt_tokens;
+            if (masked_draft && sequence.dflash_context_frontier != prompt_tokens) {
+                throw std::logic_error("staged DFlash prefill did not reach the prompt frontier");
+            }
+            sequence.tail_hidden_valid      = true;
+            request.timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - staged.retired_vision_seconds);
+            request.prefill.reset();
+            request.pending   = PendingCandidate{.kind          = PendingKind::Begin,
+                                                 .base_E        = 0,
+                                                 .base_S        = 0,
+                                                 .prompt_tokens = prompt_tokens,
+                                                 .produced      = 1};
+            request.lifecycle = Lifecycle::Pending;
+        }
+        for (std::size_t i = 0; i < N; ++i) {
+            if (splits[i]) { requests[lanes[i]].prefill->elapsed_seconds += seconds; }
+        }
+    } catch (...) {
+        for (std::optional<PairWindow>& pair : pairs) { pair.reset(); } // its reservation, before the lane is cleared
+        timing.begin_wait();
+        try {
+            device.synchronize();
+        } catch (...) {}
+        timing.end_wait();
+        clear_execution_failure_lanes(lane_span);
+        throw;
+    }
+
+    PrefillGroupProgress out;
+    const bool published = hybrid_ && hybrid_->counters().taps_created != taps_created;
+    for (std::size_t i = 0; i < N; ++i) {
+        PrefillProgress p;
+        p.summary                 = summaries[i];
+        p.processed_prompt_tokens = widths[i];
+        p.complete                = !splits[i];
+        p.snapshot_published      = published;
+        p.readout                 = std::move(readouts[i]);
+        out.lanes.push_back(std::move(p));
+        if (!splits[i]) { out.completed.push_back(static_cast<std::uint32_t>(i)); }
+    }
+    for (std::size_t i = 0; i < N; ++i) {
+        if (splits[i]) { settle_unit(lanes[i]); }
+    }
+    out.timing = timing.finish();
+    if (sampled != 0) {
+        const runtime::BatchedGeneratedRound round{
+            .tokens     = std::span<const TokenId>(rows.tokens.data(), sampled),
+            .row_counts = {},
+            .row_stride = 1,
+        };
+        out.pending.emplace(wrap_pending(std::span<const std::uint32_t>(completed_lanes.data(), sampled), round));
+    }
+    return out;
+}
 
 } // namespace infernix::models::qwen3_5::detail

@@ -1393,7 +1393,8 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         out << ",\n      \"workspace_peak_bytes\": " << result.workspace_peak_bytes
             << ",\n      \"workspace_allocator_peak_bytes\": "
             << result.workspace_allocator_peak_bytes << ",\n"
-            << "      \"execution\": " << execution_json(result.execution) << ",\n";
+            << "      \"execution\": " << execution_json(result.execution) << ",\n"
+            << "      \"prefill_shared_units\": " << result.prefill_shared_units << ",\n";
         append_speculative_json(out, aggregate_speculative(result), "      ");
         out << ",\n      \"repetition_wall_seconds\": [";
         for (std::size_t r = 0; r < result.repetition_wall_seconds.size(); ++r) {

@@ -475,6 +475,7 @@ std::vector<qb::TestResult> sample_results() {
                {timings(0.02, 0.25, 0.0, 0.28), speculative(0, 0, 0, 0, {0, 0, 0, 0, 0}), 1}};
     pp.workspace_peak_bytes           = 5ULL * 1024ULL * 1024ULL * 1024ULL;
     pp.workspace_allocator_peak_bytes = 4ULL * 1024ULL * 1024ULL;
+    pp.prefill_shared_units           = 3;
 
     qb::TestResult tg;
     tg.test = {qb::TestKind::Decode, 0, 3, "tg3"};
@@ -699,6 +700,7 @@ int test_report_contract() {
                        "pp workspace peak");
     failures += expect(pp.at("workspace_allocator_peak_bytes") == 4ULL * 1024ULL * 1024ULL,
                        "pp allocator workspace peak");
+    failures += expect(pp.at("prefill_shared_units") == 3, "pp prefill units in other lanes' calls");
 
     const Json& tg = report.at("tests").at(1);
     failures +=

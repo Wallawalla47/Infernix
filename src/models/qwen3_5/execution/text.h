@@ -98,6 +98,26 @@ struct DFlashFeatureSink {
 };
 
 class VisionPrefillSession;
+class TextContext;
+
+// KJ-02: one lane of a prefill group (TextContext::prefill_group), configured as prefill_text_chunk configures a
+// lane's own pass (its KV view, state slots, KV base, pair tap, split, restore waits).
+struct PrefillGroupLane {
+    TextContext* card = nullptr;
+    std::span<const int> ids;           // the pass's token ids
+    DFlashFeatureSink* sink = nullptr;  // its drafter's prefill capture (prefill_features' columns), or null
+    bool finalize           = true;     // the pass ends the lane's prompt (it samples); else it ends at its split
+};
+
+// A prefill group's host rows (pinned; the Program's PrefillGroupHost): each lane's attention table row in the
+// group's order, and per finalizing lane in that order its sampling config (its grammar mask bound), its prompt
+// length (the sampler's key) and, once the call's stream has run, its first output token.
+struct PrefillGroupRows {
+    std::array<std::int32_t, kMaximumConcurrency> kv_table_rows{};
+    std::array<ops::SamplingConfig, kMaximumConcurrency> configs{};
+    std::array<std::int32_t, kMaximumConcurrency> positions{};
+    std::array<TokenId, kMaximumConcurrency> tokens{};
+};
 
 // sampled-mtp-drafts: one MTP proposal step's draw (ops::speculative_sample_sparse_drafts) from the
 // draft head's kMtpSampledDraftRanks most probable rows.
@@ -220,6 +240,18 @@ public:
     }
 
     [[nodiscard]] int proposal_head_n() const noexcept { return proposal_head_n_; }
+
+    // KJ-02 (the prefill-groups fast path): several lanes' passes in one call, `lanes[0]` this context. Per layer each
+    // lane's mixer runs on its own columns with its own state, as its pass alone runs it, then one MLP over every
+    // column; no last-layer trim. Each finalizing lane's last final hidden goes through one head over the group's
+    // rows, then the constraints and the sampler (prefill purpose, keyed by its prompt length); a lane ending at its
+    // split writes its rewrite checkpoint hidden. Each lane's drafter takes its columns after the call. The final
+    // hidden of every column lies in prefill_hidden's first columns, lane by lane. Text prompts only: no MTP, no
+    // lossless route, no offloaded experts, no KV window; every pass within the prefill chunk.
+    // `before_sample` (null: the rows are in place) writes the finishing lanes' sampling rows and constraint columns
+    // once the group's forward and head are enqueued, as a single pass's before_first_sample hook does.
+    [[nodiscard]] runtime::ExecutionTiming prefill_group(std::span<const PrefillGroupLane> lanes, PrefillGroupRows& rows,
+                                                         const std::function<void()>* before_sample);
 
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,

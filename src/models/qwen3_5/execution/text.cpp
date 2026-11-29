@@ -2057,6 +2057,259 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                               .timing           = timing.finish()};
 }
 
+runtime::ExecutionTiming TextContext::prefill_group(std::span<const PrefillGroupLane> lanes, PrefillGroupRows& host,
+                                                    const std::function<void()>* before_sample) {
+    runtime::ExecutionTimingRecorder timing;
+    const std::size_t N = lanes.size();
+    if (N < 2 || N > kMaximumConcurrency || lanes[0].card != this) {
+        throw std::logic_error("a prefill group is 2 to 8 lanes, the first of them this context");
+    }
+    if (execution_schedule_.lossless || mtp_enabled() || offloaded_experts_ != nullptr ||
+        state_images_.has_kv_window()) {
+        throw std::logic_error("a prefill group runs text passes without MTP, the lossless route, offloaded experts "
+                               "or a KV window");
+    }
+    cudaStream_t s = ctx_.stream;
+    // Each lane's columns of the call, and the bindings its mixers read (prefill_impl's, for its own pass).
+    struct Window {
+        std::int32_t column = 0, width = 0, base = 0, pair = 0;
+        bool ends_at_split = false;
+        Tensor positions, rope, features, feature_positions;
+        ops::CausalAttentionExecutionEnvelope envelope{};
+        DFlashFeatureSink sink;
+        bool drafts = false;
+    };
+    std::array<Window, kMaximumConcurrency> windows{};
+    std::int32_t T = 0, rows = 0;
+    bool any_delta = false;
+    for (std::size_t i = 0; i < N; ++i) {
+        const PrefillGroupLane& lane = lanes[i];
+        TextContext& c               = *lane.card;
+        Window& w                    = windows[i];
+        if (&c.ctx_ != &ctx_ || &c.work_ != &work_ || &c.prefill_hidden_ != &prefill_hidden_ || &c.io_ != &io_ ||
+            lane.ids.empty() || c.execution_schedule_.lossless || c.mtp_enabled() || c.offloaded_experts_ != nullptr) {
+            throw std::logic_error("a prefill group's lanes share one execution core, each with its tokens");
+        }
+        w.column = T;
+        w.width  = static_cast<std::int32_t>(lane.ids.size());
+        w.base   = static_cast<std::int32_t>(c.text_kv_base_);
+        const std::int64_t base64 = c.text_kv_base_;
+        if (w.width > static_cast<std::int32_t>(c.prefill_chunk_) ||
+            base64 + w.width > static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())) {
+            throw std::logic_error("a prefill group's pass is one window of the prefill chunk");
+        }
+        // A split ends the pass (its rewrite checkpoint); a pair tap lies inside it (QK-02).
+        if (c.prefill_split_frontier_ >= 0 && c.prefill_split_frontier_ != base64 + w.width) {
+            throw std::logic_error("a prefill group's pass ends at its split");
+        }
+        w.ends_at_split = c.prefill_split_frontier_ >= 0;
+        if (w.ends_at_split == lane.finalize) {
+            throw std::logic_error("a prefill group's pass either ends its prompt or ends at its split");
+        }
+        if (c.prefill_pair_frontier_ >= 0) {
+            if (c.prefill_pair_frontier_ <= base64 || c.prefill_pair_frontier_ >= base64 + w.width ||
+                c.prefill_pair_slot_ < 0 || w.ends_at_split) {
+                throw std::logic_error("a prefill group's pair window holds its tap and a tap slot");
+            }
+            w.pair = static_cast<std::int32_t>(c.prefill_pair_frontier_ - base64);
+        }
+        if (c.text_kv_base_ == 0) { c.rope_delta_ = 0; } // a text prompt from position 0 (prefill_impl)
+        any_delta = any_delta || c.rope_delta_ != 0;
+        T += w.width;
+        rows += lane.finalize ? 1 : 0;
+    }
+    if (T > prefill_hidden_.ne[1]) { throw std::logic_error("a prefill group wider than the prefill hidden"); }
+    // Every lane's bindings, released however the call ends.
+    struct Bindings {
+        std::span<const PrefillGroupLane> lanes;
+        ~Bindings() {
+            for (const PrefillGroupLane& lane : lanes) {
+                TextContext& c                       = *lane.card;
+                c.active_cache_positions_            = nullptr;
+                c.active_rope_positions_             = nullptr;
+                c.active_kv_table_rows_              = nullptr;
+                c.active_causal_attention_envelope_  = nullptr;
+                c.pair_column_                       = 0;
+                c.trim_last_columns_                 = 0;
+                c.output_columns_                    = 0;
+                c.layer_ready_                       = {};
+                c.prefill_split_frontier_            = -1;
+                c.prefill_pair_frontier_             = -1;
+                c.prefill_pair_slot_                 = -1;
+            }
+        }
+    } bindings{lanes};
+
+    if (prefill_gpu_timer_) { prefill_gpu_timer_->start(); }
+    nvtx::ScopedRange chunk_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill, static_cast<std::uint64_t>(T));
+    work_.reset();
+    const auto roots = workspace::text_prefill_roots(work_, config_, T, any_delta ? 1 : 0, 0);
+    Tensor ids       = roots.ids;
+    Tensor positions = roots.positions;
+    Tensor rope      = any_delta ? roots.rope_positions : roots.positions;
+    Tensor x         = roots.residual;
+    // Each lane's attention table row (the workspace plan holds them after the roots).
+    Tensor kv_rows = work_.alloc(DType::I32, {static_cast<std::int32_t>(N)});
+    CUDA_CHECK(cudaMemcpyAsync(kv_rows.data, host.kv_table_rows.data(), sizeof(std::int32_t) * N,
+                               cudaMemcpyHostToDevice, s));
+    std::array<Tensor, kMaximumConcurrency> xs{}, lane_rows{};
+    for (std::size_t i = 0; i < N; ++i) {
+        const PrefillGroupLane& lane = lanes[i];
+        TextContext& c               = *lane.card;
+        Window& w                    = windows[i];
+        lane_rows[i]                 = kv_rows.slice(0, static_cast<std::int32_t>(i), 1);
+        Tensor lane_ids              = ids.slice(0, w.column, w.width);
+        copy_i32(lane.ids.data(), lane_ids, s);
+        w.positions = positions.slice(0, w.column, w.width);
+        ops::fill_i32_positions(w.positions, w.base, s);
+        w.rope = rope.slice(0, w.column, w.width);
+        if (any_delta) { ops::fill_i32_positions(w.rope, w.base + c.rope_delta_, s); } // a text pass's positions + delta
+        const auto visible = static_cast<std::uint32_t>(w.base + w.width);
+        w.envelope         = execution_schedule_.envelope(visible, visible);
+        c.active_cache_positions_           = &w.positions;
+        c.active_rope_positions_            = &w.rope;
+        c.active_kv_table_rows_             = &lane_rows[i];
+        c.active_causal_attention_envelope_ = &w.envelope;
+        c.trim_last_columns_                = 0;
+        c.pair_column_                      = w.pair;
+        xs[i]                               = x.slice(1, w.column, w.width);
+        if (lane.sink != nullptr) {
+            // The lane's capture into its own columns of the drafter's prefill planes.
+            if (lane.sink->features == nullptr || lane.sink->positions == nullptr ||
+                lane.sink->features->ne[1] < T || lane.sink->positions->ne[0] < T) {
+                throw std::logic_error("a prefill group's drafter planes are narrower than the group");
+            }
+            w.features          = lane.sink->features->slice(1, w.column, w.width);
+            w.feature_positions = lane.sink->positions->slice(0, w.column, w.width);
+            w.sink              = *lane.sink;
+            w.sink.features     = &w.features;
+            w.sink.positions    = &w.feature_positions;
+            w.drafts            = true;
+            w.sink.begin(xs[i]);
+        }
+    }
+    ops::embedding(ids, *embed_, x, s);
+
+    const TextParameters& text = parameters_.text;
+    for (std::size_t layer = 0; layer < text.layers.size(); ++layer) {
+        const auto& block  = text.layers[layer];
+        const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
+        const auto compact = dimension(config_.compact_layer_indices[layer]);
+        nvtx::ScopedRange layer_range(full ? nvtx::Name::PrefillLayerFull : nvtx::Name::PrefillLayerGdn,
+                                      full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
+        try {
+            for (std::size_t i = 0; i < N; ++i) {
+                TextContext& c = *lanes[i].card;
+                if (layer < c.layer_ready_.size()) { CUDA_CHECK(cudaStreamWaitEvent(s, c.layer_ready_[layer], 0)); }
+                nvtx::ScopedRange mixer_range(full ? nvtx::Name::PrefillAttention : nvtx::Name::PrefillGdn,
+                                              full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
+                auto scope = work_.scope();
+                if (full) {
+                    c.attn_mix(block, xs[i], compact, Phase::Prefill, layer);
+                } else {
+                    c.gdn_mix(block, xs[i], compact, Phase::Prefill, layer);
+                }
+                c.output_columns_ = 0;
+            }
+            {
+                nvtx::ScopedRange range(nvtx::Name::PrefillPostMixer, nvtx::Category::PostMixer, layer);
+                auto scope = work_.scope();
+                mlp_tail(block, x, Phase::Prefill, next_projection_hints(static_cast<int>(layer)), layer);
+            }
+            for (std::size_t i = 0; i < N; ++i) {
+                if (windows[i].drafts) { windows[i].sink.capture_layer(static_cast<int>(layer), xs[i], s); }
+            }
+        } catch (const std::exception&) {
+            runtime::rethrow_with_context("text/layers/" + std::to_string(layer) + " prefill group of " +
+                                          std::to_string(N) + " columns=" + std::to_string(T) + ": ");
+        }
+    }
+    for (std::size_t i = 0; i < N; ++i) {
+        lanes[i].card->layer_ready_ = {}; // later passes are stream-ordered behind this one
+        if (windows[i].drafts) { windows[i].sink.capture_positions(windows[i].positions, s); }
+    }
+
+    Tensor xf = matrix_window(prefill_hidden_, T);
+    ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, xf, s);
+    const std::size_t column_bytes = 2ULL * static_cast<std::size_t>(config_.hidden_size);
+    const auto column_of           = [&](std::int32_t column) {
+        return static_cast<const std::byte*>(xf.data) + column_bytes * static_cast<std::size_t>(column);
+    };
+    for (std::size_t i = 0; i < N; ++i) {
+        TextContext& c  = *lanes[i].card;
+        const Window& w = windows[i];
+        if (w.pair > 0) { // the tap's continuation hidden, as a pass ending at the tap writes it
+            Tensor tap_hidden = state_images_.continuation_hidden_slot(c.prefill_pair_slot_);
+            CUDA_CHECK(cudaMemcpyAsync(tap_hidden.data, column_of(w.column + w.pair - 1), column_bytes,
+                                       cudaMemcpyDeviceToDevice, s));
+        }
+        if (w.ends_at_split && c.rewrite_checkpoint_hidden_output_ != nullptr) {
+            require_tensor_shape(*c.rewrite_checkpoint_hidden_output_, DType::BF16, {dimension(config_.hidden_size), 1},
+                                 "rewrite checkpoint hidden output");
+            CUDA_CHECK(cudaMemcpyAsync(c.rewrite_checkpoint_hidden_output_->data, column_of(w.column + w.width - 1),
+                                       column_bytes, cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    // One head over the finalizing lanes' last columns, then each row's constraints and sampler.
+    if (rows > 0) {
+        auto scope    = work_.scope();
+        Tensor hidden = work_.alloc(DType::BF16, {dimension(config_.hidden_size), rows});
+        std::int32_t row = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            if (!lanes[i].finalize) { continue; }
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(hidden.data) + column_bytes * static_cast<std::size_t>(row),
+                                       column_of(windows[i].column + windows[i].width - 1), column_bytes,
+                                       cudaMemcpyDeviceToDevice, s));
+            ++row;
+        }
+        Tensor logits = work_.alloc(io_.logits.dtype, {io_.logits.ne[0], rows});
+        project(hidden, *lm_head_, logits, work_, s);
+        // The sampling rows and constraint columns, written while the forward and head run.
+        if (before_sample != nullptr && *before_sample) { (*before_sample)(); }
+        const auto vocab = dimension(parameters_.model.resources().public_token_count);
+        qwen3_5::constrain_round_logits(io_, logits, nullptr, vocab, s);
+        Tensor configs = work_.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(ops::SamplingConfig)) * rows});
+        Tensor keys    = work_.alloc(DType::I32, {rows});
+        Tensor tokens  = work_.alloc(DType::I32, {rows});
+        const auto n   = static_cast<std::size_t>(rows);
+        CUDA_CHECK(cudaMemcpyAsync(configs.data, host.configs.data(), sizeof(ops::SamplingConfig) * n,
+                                   cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaMemcpyAsync(keys.data, host.positions.data(), sizeof(std::int32_t) * n, cudaMemcpyHostToDevice, s));
+        ops::sample(logits, tokens, vocab, static_cast<const ops::SamplingConfig*>(configs.data), keys,
+                    ops::kSamplePurposePrefill, work_, s);
+        CUDA_CHECK(cudaMemcpyAsync(host.tokens.data(), tokens.data, sizeof(TokenId) * n, cudaMemcpyDeviceToHost, s));
+    }
+    // Each lane's drafter takes its columns (prefill_impl's consumer); the drafter's pinned ingress is one image, so a
+    // lane's append waits for the one before it to have read it.
+    bool consumed = false;
+    for (std::size_t i = 0; i < N; ++i) {
+        Window& w = windows[i];
+        if (!w.drafts) { continue; }
+        work_.reset();
+        if (consumed) { ctx_.synchronize(); }
+        consumed = true;
+        if (w.pair > 0) {
+            w.sink.consume_prefill_columns(0, w.pair);
+            TextContext& c = *lanes[i].card;
+            state_images_.copy_fork_local(c.linear_state_destination_slot_, c.prefill_pair_slot_, s);
+            w.sink.consume_prefill_columns(w.pair, w.width - w.pair);
+        } else {
+            w.sink.consume_prefill_columns(0, w.width);
+        }
+    }
+
+    if (prefill_gpu_timer_) { prefill_gpu_timer_->record_stop(); }
+    timing.begin_wait();
+    ctx_.synchronize();
+    timing.end_wait();
+    if (prefill_gpu_timer_) {
+        timing.include({.gpu_elapsed_ns = static_cast<std::uint64_t>(
+                            static_cast<double>(prefill_gpu_timer_->elapsed_ms()) * 1.0e6 + 0.5)});
+    }
+    work_.reset();
+    return timing.finish();
+}
+
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
                                               std::uint32_t nominal_length, bool finalize_at_end) {
     if (begin >= full_ids.size() || nominal_length == 0 ||

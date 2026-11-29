@@ -216,6 +216,20 @@ void target_accept(ExecutionCore&, Tensor& continuation_hidden_store, TextContex
                                                     std::optional<std::uint32_t> split_frontier,
                                                     bool finalize_at_end);
 
+// KJ-02: one lane's pass of a prefill group: its context (configured as for prefill_text_chunk), its tokens, and the
+// split its pass ends at (its pair window found no room), else the pass ends its prompt and samples.
+struct PrefillGroupPass {
+    PrefillContext* state = nullptr;
+    std::span<const TokenId> ids;
+    std::optional<std::uint32_t> split_frontier;
+};
+
+// The passes in one call (TextContext::prefill_group), `passes[0]`'s context running the shared steps; `rows`
+// carries each lane's table row and the finalizing lanes' sampling rows, and returns their tokens.
+[[nodiscard]] runtime::ExecutionTiming prefill_text_group(std::span<const PrefillGroupPass> passes,
+                                                          PrefillGroupRows& rows,
+                                                          const std::function<void()>* before_sample);
+
 [[nodiscard]] PrefillChunkResult
 prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
                          VisionPrefillSession& vision, std::uint32_t nominal_length,

@@ -423,8 +423,10 @@ int main(int argc, char** argv) {
             // memory_summary waits for the worker's boundary, so the runtime stats are the runs'
             // last.
             const infernix::MemorySummary memory    = engine.memory_summary();
-            result.execution = infernix::bench::execution_delta(before.execution,
-                                                                engine.runtime_stats().execution);
+            const infernix::RuntimeStats after = engine.runtime_stats();
+            result.execution = infernix::bench::execution_delta(before.execution, after.execution);
+            result.prefill_shared_units =
+                after.host_work.prefill_shared_units - before.host_work.prefill_shared_units;
             result.workspace_peak_bytes           = memory.workspace_logical_peak_bytes;
             result.workspace_allocator_peak_bytes = memory.workspace.peak_used_bytes;
             results.push_back(std::move(result));

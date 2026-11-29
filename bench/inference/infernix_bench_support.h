@@ -147,6 +147,8 @@ struct TestResult {
     // The measured repetitions' Engine execution units (RuntimeStats::execution over them: counts
     // and totals as differences, maxima restarted after the warm-ups).
     RuntimeExecutionLatency execution;
+    // The measured repetitions' prefill units that ran in another lane's prompt call (prefill groups).
+    std::uint64_t prefill_shared_units = 0;
 };
 
 // RuntimeStats::execution from `before` to `after`, the maxima `after`'s.

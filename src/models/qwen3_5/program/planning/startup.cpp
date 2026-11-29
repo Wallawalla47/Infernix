@@ -831,6 +831,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto plan_text_prefill = [&](std::int32_t width) {
         WorkspaceLayoutBuilder text_prefill;
         text_common_root(text_prefill, width);
+        // KJ-02: a prefill group's lanes' attention table rows, beside the roots (TextContext::prefill_group).
+        if (plan.prefill_groups) { (void)text_prefill.alloc(DType::I32, {static_cast<std::int32_t>(plan.max_concurrency)}); }
         // The lossless route's cache form (generation): its sequences and key capacity size the attention.
         execution::LosslessCache lossless_shape{.sequences    = 1,
                                                 .key_capacity = plan.execution_schedule.lossless_keys};
@@ -856,6 +858,20 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             scratch(text_prefill,
                     ops::sampling_workspace_capacity_bytes(
                         dimension(parameters.model.resources().public_token_count), 1, 1));
+        }
+        if (plan.prefill_groups && !plan.execution_schedule.lossless) {
+            // KJ-02: the group's head after its layers: its rows' last hidden and logits, their sampling
+            // configs, keys and tokens, the head's projection over them and the sampler.
+            auto head        = text_prefill.scope();
+            const auto rows  = static_cast<std::int32_t>(plan.max_concurrency);
+            matrix(text_prefill, DType::BF16, dimension(config.hidden_size), rows);
+            matrix(text_prefill, plan.execution_schedule.logits, dimension(config.vocab_size), rows);
+            (void)text_prefill.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(ops::SamplingConfig)) * rows});
+            (void)text_prefill.alloc(DType::I32, {rows});
+            (void)text_prefill.alloc(DType::I32, {rows});
+            linear_scratch(text_prefill, parameters.text.output_head, rows, rows);
+            scratch(text_prefill, ops::sampling_workspace_capacity_bytes(
+                                      dimension(parameters.model.resources().public_token_count), 1, rows));
         }
         return finish(text_prefill);
     };
@@ -1588,6 +1604,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->max_concurrency      = inputs.max_concurrency;
     impl->prefill_chunk        = inputs.prefill_chunk;
     impl->idle_prefill_width   = inputs.idle_prefill_width;
+    impl->prefill_groups       = inputs.prefill_groups;
     impl->execution_schedule   = inputs.execution_schedule;
     impl->draft_window         = inputs.draft_window;
     impl->neural_draft_window  = inputs.neural_draft_window;
@@ -2056,6 +2073,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         // attention's launches depend on the round's shape, not on its key bound.
         .use_cuda_graph       = options.use_cuda_graph,
         .causal_scoring       = options.purpose == EnginePurpose::CausalScoring,
+        .prefill_groups       = options.purpose == EnginePurpose::Generation && options.max_concurrency > 1 &&
+                                select_fast_paths(parameters.model, options).selected(FastPath::PrefillGroups),
         .device               = options.device,
         .vram_past_budget     = options.vram_past_budget,
         .multiprocessor_count = device.multiprocessor_count(),

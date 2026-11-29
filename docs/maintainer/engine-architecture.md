@@ -316,7 +316,7 @@ prompt, which bounds its wait. A prefilling or replaying decision goes ahead of 
 that is not a decision has passed that bound (resource-scheduling §5.4). Only the order of chunks changes:
 each request keeps its own chunk grid, so no output bit depends on it.
 
-**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2 and Qwen3.8-Flash-Next:
+**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2, Qwen3.8-Flash-Next and Qwen3.5:
 `prefill_joins`, `advance_prefill_group`) runs the permit's unit with companions: each other prefilling lane
 whose whole remaining prompt is one unit the Program admits joins the permit's prompt call, on a unit
 reservation of its own taken after the cycle's other rows'. A companion never reclaims, pauses or waits for
@@ -338,6 +338,14 @@ companions: one prompt a call.
   QAD Dense8's configuration, model-quality 6.7). Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
   finishes sooner than its calls one after another and the last prompt's first token comes earlier, but the
   first prompts' come later than alone (§19.3.57).
+- Qwen3.5 (resident models, text prompts, no MTP) admits a lane whose whole remaining prompt is one pass of the
+  prefill chunk, an exact prefix-cache tap inside it only where the pass's pair window takes it (QK-02), the group
+  within the prefill chunk. Each lane's mixer runs on its own columns with its own state (`TextContext::prefill_group`)
+  and one MLP over all of them, so a short call's dense weights are read once for the group: one 64-column prompt
+  call of the 27B took 0.54 of two 32-column calls (0.53 on the 35B-A3B). The MLP's dense kernels go by the call's
+  width (`ops/linear.h`), so groups form only with the request-coupling `prefill-groups` fast path; the last layer
+  runs untrimmed and one head samples every finishing lane. A pair window without room cuts that lane's pass at its
+  tap, as alone, and the lane stays prefilling (`infernix_qwen3_5_prefill_group_real_test`).
 
 The Program's `reserve_units` atomically acquires the typed incremental demand of one call set; the
 Engine calls it row by row to form the runnable subset. One row lacking resources does not stop other

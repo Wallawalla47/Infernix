@@ -164,6 +164,16 @@ bool Program::recovery_pending(SequenceHandle sequence) const noexcept {
 
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
 
+bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
+    return impl_->prefill_joins(units, companion);
+}
+
+PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                                    runtime::ExecutionTiming* failed_timing,
+                                                    runtime::TokenMaskProvider* masks) {
+    return impl_->advance_prefill_group(sequences, failed_timing, masks);
+}
+
 PrefillProgress Program::advance_prefill(SequenceHandle h, runtime::ExecutionTiming* t,
                                          runtime::TokenMaskProvider* m) {
     return impl_->advance_prefill(h, t, m);
