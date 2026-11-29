@@ -1144,18 +1144,22 @@ bool ExpertOffload::take_frames(std::uint64_t bytes, cudaStream_t compute) {
     const std::uint32_t frames = residency_->frames();
     const std::uint32_t spare  = spare_frames();
     const std::lock_guard<std::mutex> lock(vram_mutex_);
-    // Memory the sizing would give the frames anyway comes first; the rest is taken from the frames,
-    // one chunk per pool over so the pools unmap at least that much.
+    // Memory the sizing would give the frames anyway comes first; the rest is taken from the frames, in bytes the
+    // pools actually unmap (ExpertResidency::shrink_bytes: after a grow that stopped part way the pools are uneven,
+    // and frames at the average frame freed less, or nothing).
     const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride;
-    std::uint32_t give              = 0;
-    if (bytes > spare_bytes) {
-        give = static_cast<std::uint32_t>((bytes - spare_bytes + residency_->pools() * ExpertResidency::kChunkBytes + stride - 1) /
-                                          stride);
-    }
-    if (give > frames) { return false; }
-    if (give != 0) {
-        const auto resized = residency_->resize(frames - give, compute, *vram_);
-        if (resized.frames > frames - give) { return false; } // a lease holds the frames
+    const std::uint64_t want        = bytes > spare_bytes ? bytes - spare_bytes : 0;
+    if (want > residency_->pool_bytes()) { return false; }
+    if (want != 0) {
+        const auto shrunk = residency_->shrink_bytes(want, compute, *vram_);
+        if (shrunk.lent) { return false; } // a lease holds the frames
+        if (shrunk.freed < want) {
+            // They gave all they could: back to their size, as the refusal leaves the KV pool's.
+            (void)residency_->resize(frames, compute, *vram_, growth_limit());
+            frames_now_ = residency_->frames();
+            pool_now_   = residency_->pool_bytes();
+            return false;
+        }
     }
     if (control_) { control_->account_fixed(static_cast<std::int64_t>(bytes)); }
     frames_now_ = residency_->frames();

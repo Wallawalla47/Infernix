@@ -192,6 +192,15 @@ infernix_add_test(infernix_qwen4_exp_prefix_state_test
   LIBRARIES infernix_model_runtime)
 set_tests_properties(infernix_qwen4_exp_prefix_state_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
+# ExpertResidency::shrink_bytes on an unevenly mapped cache (three record strides, a grow its limit stopped after the
+# first pool): the bytes asked for unmapped and no pool grown, where frames at the average frame freed less (GPU with
+# VMM, synthetic: no model; skips without one).
+infernix_add_test(infernix_qwen4_exp_expert_residency_shrink_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_residency_shrink.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_qwen4_exp_expert_residency_shrink_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+  LABELS "gpu" TIMEOUT 600)
+
 # The prefix cache through the public Engine on the real artifact (INFERNIX_QWEN4_ARTIFACT): tap,
 # Host-block and endpoint resumes against cold and lane-resident runs, plain and MTP; and the capture results it keeps
 # do not grow over 17 requests, pairs cancelled 400 ms after submission among them (--capture-growth runs that case

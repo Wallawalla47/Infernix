@@ -9387,8 +9387,13 @@ elastic pool does the same job with no kernel change:
     - When an admission's reservation is short after cache eviction, the pool grows in 64-page
       units.
     - Growth first uses memory the control law would give the frames anyway. The rest it takes from
-      the frames (`ExpertResidency::resize`, one 64 MiB frame chunk over so that much is
-      unmapped), as many as the growth needs: a fixed pool at the capacity takes them all.
+      the frames in bytes the pools actually unmap (`ExpertResidency::shrink_bytes`, which never grows a
+      pool), as many as the growth needs: a fixed pool at the capacity takes them all. Until 2026-11-29
+      it gave frames at the average frame (`resize`, one 64 MiB chunk a pool over). After a grow that
+      stopped part way (the first, smallest-stride pools grown, the rest not; GitHub #92: 11,415 frames
+      in 17,792 MiB against 19,060 MiB at the average) the even split of `resize` then grew the pools
+      under their share into the memory just freed, and the growth found none. The offloaded Qwen3.5
+      MoE's `ExpertOffload::take_frames` takes its KV growth the same way.
     - When the device refuses a chunk in that spare memory, the growth takes all of it from the
       frames and maps again; only a refusal there stands. Before 2026-11-28 the refusal ended the
       growth. Under WDDM at 85 MiB free the device refused even a 2 MiB chunk where the control law

@@ -261,6 +261,46 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
     return out;
 }
 
+ExpertResidency::Shrink ExpertResidency::shrink_bytes(std::uint64_t bytes, cudaStream_t compute, VramBudgetSource& vram) {
+    Shrink out;
+    out.frames = frames();
+    for (const auto& pool : pools_) {
+        if (pool.controller->loaned_frames() != 0) {
+            out.lent = true; // a lease holds frames: the next boundary after its return resizes
+            return out;
+        }
+    }
+    if (bytes == 0 || !elastic()) { return out; } // without VMM a pool keeps its one allocation
+    finish_demotions(compute, true); // held frames return before frames go
+    sync_copies();
+    publish_landed();
+    release_reservations();
+    load_commands_.clear();
+    const std::uint64_t before = pool_bytes();
+    std::uint32_t target       = frames();
+    Resize unused;
+    // Each pass gives the shortfall's frames at the average frame; the pools unmap whole chunks, so a pass can free
+    // nothing yet. Every pass lowers the target, so the loop ends at the shortfall covered or no frames left.
+    while (target != 0) {
+        const std::uint64_t now = pool_bytes();
+        const std::uint64_t freed = before > now ? before - now : 0;
+        if (freed >= bytes) { break; }
+        const std::uint64_t step = std::max<std::uint64_t>(1, (bytes - freed + frame_bytes_ - 1) / frame_bytes_);
+        target = step >= target ? 0U : target - static_cast<std::uint32_t>(step);
+        const auto targets = split_frames(target);
+        for (std::size_t p = 0; p < pools_.size(); ++p) {
+            if (targets[p] < pools_[p].frames) { resize_pool(pools_[p], targets[p], compute, vram, std::nullopt, unused); }
+        }
+    }
+    if (table_dirty_) { upload_table(compute); }
+    issue_loads(compute);
+    sync_queue_pins(); // a shrink may drop queued experts
+    const std::uint64_t after = pool_bytes();
+    out.freed  = before > after ? before - after : 0;
+    out.frames = frames();
+    return out;
+}
+
 void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram,
                                   const std::optional<GrowthLimit>& limit, Resize& out) {
     auto& commands = pool.commands;

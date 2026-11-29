@@ -162,6 +162,19 @@ public:
     // (short_of_room) instead of mapping past the budget. Without VMM only the first call allocates.
     Resize resize(std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram,
                   std::optional<GrowthLimit> limit = std::nullopt);
+    // Shrinks the pools until they have unmapped at least `bytes` (pool_bytes() measured, not frames at the average
+    // frame), never growing one: each pool goes down to its even share of a smaller total, as resize splits it, and a
+    // pool already under that share keeps its frames. After a grow that stopped part way (the first, smallest-stride
+    // pools grown, the rest not) the pools are uneven, and resize(frames - bytes / frame_bytes()) frees less than
+    // `bytes`, or nothing: its even split grows the pools under their share into the memory the others gave (the KV
+    // pool's growth then found no memory, GitHub #92's shape). `freed` reports the bytes unmapped; `frames` is
+    // unchanged while frames are lent. Same calling rules as resize.
+    struct Shrink {
+        std::uint32_t frames = 0; // frames backed afterwards
+        std::uint64_t freed  = 0; // bytes the pools unmapped
+        bool lent            = false; // a lease holds frames: nothing moved
+    };
+    Shrink shrink_bytes(std::uint64_t bytes, cudaStream_t compute, VramBudgetSource& vram);
     // Frame lending (design §19.3.2, "Frame lending"): a contiguous run of one pool's frames serves
     // another use of device memory (the prefill stream's ring and areas, the Vision window) and
     // comes back. Lent frames hold no expert and are never resized; decode graphs reach frames

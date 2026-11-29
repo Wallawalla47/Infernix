@@ -55,20 +55,25 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
     }
     const std::uint64_t stride = residency_->frame_bytes();
     const std::uint32_t frames = residency_->frames();
-    // Memory the sizing function would give the frames anyway comes first; the rest is taken from
-    // the frames, one chunk per pool over so the pools unmap at least that much.
+    // Memory the sizing function would give the frames anyway comes first; the rest is taken from the frames, in
+    // bytes the pools actually unmap (ExpertResidency::shrink_bytes): after a grow that stopped part way the pools
+    // are uneven, and frames at the average frame freed less than the growth, or nothing (an even split grew the
+    // pools under their share into the memory just freed), so an idle Engine refused a request that fit.
     const std::uint32_t spare =
         control_ ? std::max<std::uint32_t>(control_->target(vram_->query(), pool_now_), frames) - frames : 0;
     const std::uint64_t phantom     = testing::take_phantom_kv_spare(); // a test's spare the device refuses
     const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride + phantom;
-    const auto give_for = [&](std::uint64_t free_bytes) -> std::uint32_t {
-        if (added <= free_bytes) { return 0; }
-        return static_cast<std::uint32_t>(
-            (added - free_bytes + residency_->pools() * ExpertResidency::kChunkBytes + stride - 1) / stride);
+    std::uint64_t freed_total       = 0; // bytes the frames unmapped for this growth, over both passes
+    // What the frames must still give when `free_bytes` of device memory is taken as free: the growth less that and
+    // less what they already gave (a first pass's shrink and the chunks it mapped are this growth's).
+    const auto want_for = [&](std::uint64_t free_bytes) -> std::uint64_t {
+        const std::uint64_t covered = free_bytes + freed_total;
+        return added > covered ? added - covered : 0U;
     };
-    const auto sizing = [&](std::uint32_t give) {
+    const auto sizing = [&](std::uint64_t want) {
         return "; growth maps " + std::to_string(added >> 20) + " MiB, " + std::to_string(spare) + " spare frames, " +
-               std::to_string(give) + " frames to give";
+               std::to_string(want >> 20) + " MiB to take from the frames, " + std::to_string(freed_total >> 20) +
+               " MiB given";
     };
     device_.synchronize();
     const std::size_t mapped_before = kv_vmm_->mapped_bytes();
@@ -79,17 +84,19 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
     bool grown = false;
     for (const std::uint64_t free_bytes : {spare_bytes, std::uint64_t{0}}) {
         if (free_bytes == 0 && spare_bytes != 0) { testing::count_kv_growth_retry(); }
-        const std::uint32_t give = give_for(free_bytes);
-        if (give > frames) {
-            (void)refused("the expert cache is smaller than the growth", sizing(give));
+        const std::uint64_t want = want_for(free_bytes);
+        if (want > residency_->pool_bytes()) {
+            (void)refused("the expert cache is smaller than the growth", sizing(want));
             break;
         }
-        if (frames - give < residency_->frames()) {
-            const auto resized = residency_->resize(frames - give, device_.stream, *vram_);
-            if (resized.frames > frames - give) { // a lease holds the frames
-                (void)refused("the expert cache did not shrink", sizing(give) + "; it kept " +
-                                                                     std::to_string(resized.frames) + " of " +
-                                                                     std::to_string(frames - give) + " frames");
+        if (want != 0) {
+            const auto shrunk = residency_->shrink_bytes(want, device_.stream, *vram_);
+            freed_total += shrunk.freed;
+            if (shrunk.lent || shrunk.freed < want) { // a lease holds the frames, or they gave all they could
+                (void)refused(shrunk.lent ? "the expert cache did not shrink: a lease holds its frames"
+                                          : "the expert cache could not give the growth",
+                              sizing(want) + "; it gave " + std::to_string(shrunk.freed >> 20) + " MiB, keeps " +
+                                  std::to_string(shrunk.frames) + " frames");
                 break;
             }
         }
@@ -98,7 +105,7 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
             break;
         }
         (void)refused(free_bytes != 0 ? "the device refused a KV chunk in the spare memory" : "the device refused a KV chunk",
-                      sizing(give) + "; " + std::to_string((kv_vmm_->mapped_bytes() - mapped_before) >> 20) +
+                      sizing(want) + "; " + std::to_string((kv_vmm_->mapped_bytes() - mapped_before) >> 20) +
                           " MiB mapped before the refusal",
                       free_bytes != 0);
         if (free_bytes == 0) { break; }
