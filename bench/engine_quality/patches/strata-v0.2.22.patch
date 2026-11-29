@@ -1,11 +1,11 @@
-diff --git a/src/core/verify.cpp b/src/core/verify.cpp
-index 47977c15..6d44a3fd 100644
---- a/src/core/verify.cpp
-+++ b/src/core/verify.cpp
-@@ -3804,6 +3804,23 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
-         return false;
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 200ee63..fafab5a 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -4479,6 +4479,23 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
+             for (int t = 0; t < T; ++t)
+                 for (int64_t v = 0; v < n_vocab_; v += fault.first) h[(size_t) t * (size_t) n_vocab_ + (size_t) v] += fault.second;
      }
- #endif
 +    // STRATA_LOGPOS_ROWS=<file> (Infernix's engine comparison, tools/quality/engines/strata.py): every row of the
 +    // window's head logits as it is, appended as int64 position, int64 vocabulary, then the binary32 logits. The
 +    // file is opened per window, so a reader may consume and delete it between requests.

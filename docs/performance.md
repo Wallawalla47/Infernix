@@ -26,8 +26,8 @@ Qwen3.6-27B page per run); later releases changed these models' decode routes, s
 runs' builds, not the current one.
 
 Qwen3.8-Flash-Next has no row: its published figures are the README's
-comparisons with [Strata, strata-nvfp4 and Basalt](../README.md#qwen38-flash-next-nvfp4-infernix-vs-strata-strata-nvfp4-and-basalt)
-and [Strata and Basalt on IQ3_S](../README.md#qwen38-flash-next-iq3_s-infernix-vs-strata-and-basalt), measured with that
+comparisons with [Strata and Basalt](../README.md#qwen38-flash-next-nvfp4-infernix-vs-strata-and-basalt)
+and [Strata, Basalt and llama.cpp on IQ3_S](../README.md#qwen38-flash-next-iq3_s-infernix-vs-strata-basalt-and-llamacpp), measured with that
 section's client-side method rather than this page's, and its own guide's
 [performance notes](qwen3_8-flash-next.md#performance).
 

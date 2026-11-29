@@ -164,11 +164,14 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
 | `AB_ALT_EXE` | the treatment executable; another build puts a second Infernix build in the alt arm |
 | `AB_TREATMENT_ENV` / `AB_ALT_ENV` / `AB_CONTROL_ENV` | none; `NAME=VALUE ...` set for that arm's serve only (a temporary `INFERNIX_TMP_*` A/B switch). No serve inherits the runner's own `INFERNIX_TMP_*` variables |
 | `AB_CONTROL_LABEL` / `AB_TREATMENT_LABEL` / `AB_ALT_LABEL` | none (the report calls the arms "NInfer + Windows port", "Infernix" and "Infernix, alternative") |
-| `AB_CONTROL_KIND` | `serve`; `strata` or `basalt` runs the control arm as that engine's own server (below) |
+| `AB_CONTROL_KIND` | `serve`; `strata`, `basalt`, `ignis` or `llama` runs the control arm as that engine's own server (below) |
 | `AB_STRATA_DIR` / `AB_STRATA_CONFIG` | none, required for a Strata control / its `strata-unsloth-ud-q4_k_xl.json` |
 | `AB_STRATA_PYTHON` | `.venv\Scripts\python.exe` in `AB_STRATA_DIR` (a release's bundled `python\python.exe` otherwise) |
 | `AB_STRATA_EXTRA_ARGS` | none (engine arguments added to the Strata config's) |
 | `AB_BASALT_EXE` / `AB_BASALT_CONFIG` | none, required for a Basalt control: its `bin\basalt.exe` / its `basalt_config.json` |
+| `AB_IGNIS_EXE` / `AB_IGNIS_ARGS` | none, required for an Ignis control: its `ignis-server.exe` / its flags (whitespace-separated; the runner adds `--server-bind HOST:PORT`) |
+| `AB_IGNIS_LANES` | `2`: the client-side queue's places for an Ignis control (its lanes) |
+| `AB_LLAMA_EXE` / `AB_LLAMA_ARGS` | none, required for a llama.cpp control: `llama-server.exe` / its flags (whitespace-separated; the runner adds `--host` and `--port`) |
 | `AB_REQUEST_TIMEOUT_S` | `1200` (per request; raise it for an engine that queues requests one at a time) |
 | `AB_TEMPERATURE` | `1.0`; `0` replays greedily (see Sampling) |
 | `AB_EXPERT_STATE_RESET` | `auto`: each serve starts from the expert cache state the run started with (Qwen3.8-Flash-Next's `<model>.expert-state`, or the arm's `--expert-state FILE`), kept in the run directory before the first serve and put back (or removed, when there was none) before every later one; `SAVED\|TARGET` copies `SAVED` over `TARGET` before every serve instead; `off` lets each arm start from what the arm before it saved |
@@ -180,21 +183,33 @@ The launch bat's serve line may start `infernix-serve` or `ninfer-serve` (deploy
 before the rename). A run is marked invalid (non-zero exit, warning in the report) if any
 workload request fails.
 
-### Strata or Basalt as the control arm
+### Another engine as the control arm
 
 `AB_CONTROL_KIND=strata` compares Infernix with [Strata](https://github.com/Niko1221/Strata) (or a
 fork with the same front end, such as strata-nvfp4) on Qwen3.8-Flash-Next. The runner starts
 Strata's own server (`serve\server.py --engine strata`, under `AB_STRATA_PYTHON`) with the Strata
 config plus `AB_STRATA_EXTRA_ARGS`. `AB_CONTROL_KIND=basalt` starts
 [Basalt](https://github.com/jesdga95/basalt)'s `basalt serve --config` with a copy of
-`AB_BASALT_CONFIG` on the runner's host and port. Either way the runner waits until the server
-answers a request for its served model (both return 503 while their engine starts), and needs
-`--ctx` (no calibration). The treatment's launch line comes from `AB_LAUNCH_BAT` as usual.
+`AB_BASALT_CONFIG` on the runner's host and port. `AB_CONTROL_KIND=llama` starts
+[llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` with `AB_LLAMA_ARGS`, and
+`AB_CONTROL_KIND=ignis` [Ignis](https://github.com/gpillon/ignis)'s `ignis-server` with
+`AB_IGNIS_ARGS`. Either way the runner waits until the server answers a request for its served model
+(they return 503 while their engine starts), and needs `--ctx` (no calibration). The treatment's launch
+line comes from `AB_LAUNCH_BAT` as usual.
 
-Neither writes a request log of this kind, so after its arm the runner writes `request_log.jsonl`
+Ignis refuses a request while its lanes are full (503 `engine_full`) instead of queueing it, so its arm
+queues in the client: as many places as `AB_IGNIS_LANES`, in arrival order, the request's clock (TTFT,
+abort) running from when it joined the queue. It also refuses a prompt whose `max_tokens` runs past its
+context (400) and says by how much; the client then asks again at once with `max_tokens` lowered by that
+excess, as an agent client does, and the row records it (`max_tokens_retry`).
+
+None writes a request log of this kind, so after its arm the runner writes `request_log.jsonl`
 from the client's rows: prompt and output tokens from each response's `usage`; cached tokens,
 prefilled tokens and drafts from the engine's per-request `timings` in llama.cpp's names (`cache_n`,
 `prompt_n`, `draft_n`, `draft_n_accepted`), with verify rounds = output tokens − accepted drafts.
+Ignis gives no `timings`: its cached tokens come from `usage.prompt_tokens_details.cached_tokens`, and its
+drafts from its own log's `ignis.request.done` events, matched to the client row with the same output
+length that finished nearest in time.
 Only counts are taken; times come from the client's clock, as for every arm.
 The report also flags when the client's context guard had to clear old tool results to keep a
 prompt 24K tokens under `--max-context`.

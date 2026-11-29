@@ -376,10 +376,10 @@ index 000000000..4c4abd323
 +
 +} // namespace ninfer::core
 diff --git a/src/models/qwen3_5/program/decision.cpp b/src/models/qwen3_5/program/decision.cpp
-index 1b23f6b1c..35ab1cd79 100644
+index d96c9b40a..6af0f4155 100644
 --- a/src/models/qwen3_5/program/decision.cpp
 +++ b/src/models/qwen3_5/program/decision.cpp
-@@ -3,6 +3,7 @@
+@@ -4,6 +4,7 @@
  #include "ninfer/ops/argmax.h"
  #include "ninfer/ops/indexing.h"
  #include "ninfer/ops/speculative_accept.h"
@@ -387,19 +387,31 @@ index 1b23f6b1c..35ab1cd79 100644
  
  #include <algorithm>
  #include <cstring>
-@@ -59,6 +60,11 @@ void RankProgramImpl::project_decode(std::uint32_t batch_value, std::uint32_t wi
+@@ -63,6 +64,11 @@ void RankProgramImpl::project_decode(std::uint32_t batch_value, std::uint32_t wi
      Tensor flat_logits   = logits.view({rows, width * batch});
      execution::project(hidden.view({hidden.ne[0], width * batch}), parameters.text.output_head,
                         flat_logits, resources.work, device.execution_view());
 +    if (core::forced_decode().tokens != nullptr) {
 +        if (batch != 1) throw std::logic_error("forced decoding runs one request at a time");
-+        core::force_decode_rows(flat_logits.data, rows, vocabulary, frame.host_ingress->valid_columns[0],
-+                                frame.host_ingress->frontiers[0], device.stream());
++        core::force_decode_rows(flat_logits.data, rows, vocabulary, frame.host_ingress.valid_columns[0],
++                                frame.host_ingress.frontiers[0], device.stream());
 +    }
      if (width == 1) return;
      Tensor argmax      = prefix(frame.target_argmax, {width, batch});
      Tensor flat_argmax = argmax.view({width * batch});
-@@ -173,6 +179,13 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
+@@ -180,6 +186,11 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
+         auto logits = prefix(frame.logits, {rows, samples});
+         execution::project(sampled_hidden, parameters.text.output_head, logits, resources.work,
+                            cuda);
++        if (const auto& forced = core::forced_decode(); forced.tokens != nullptr) {
++            if (samples != 1) throw std::logic_error("forced decoding runs one request at a time");
++            core::force_decode_rows(logits.data, rows, vocabulary, 1,
++                                    static_cast<std::int64_t>(forced.prompt_length) - 1, device.stream());
++        }
+         auto tokens = prefix(frame.output_tokens, {samples});
+         ops::sample(logits, tokens, vocabulary, packed->sampling,
+                     packed->device.sampling_positions.slice(0, 0, samples),
+@@ -214,6 +225,13 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
          Tensor logits = prefix(frame.logits, {rows, batch});
          execution::project(hidden, parameters.text.output_head, logits, resources.work,
                             device.execution_view());
@@ -407,12 +419,12 @@ index 1b23f6b1c..35ab1cd79 100644
 +            if (batch != 1) throw std::logic_error("forced decoding runs one request at a time");
 +            core::force_decode_rows(logits.data, rows, vocabulary, 1,
 +                                    forward ? static_cast<std::int64_t>(forced.prompt_length) - 1
-+                                            : static_cast<std::int64_t>(frame.host_ingress->frontiers[0]),
++                                            : static_cast<std::int64_t>(frame.host_ingress.frontiers[0]),
 +                                    device.stream());
 +        }
          Tensor tokens = prefix(frame.output_tokens, {batch});
          ops::sample(logits, tokens, vocabulary, frame.sampling,
-                     frame.sampling_positions.slice(0, 0, batch), purpose, resources.work,
+                     frame.sampling_positions.slice(0, 0, batch), purpose,
 diff --git a/src/models/qwen3_5/program/scoring.cpp b/src/models/qwen3_5/program/scoring.cpp
 index 8c0ddc86c..ecb641b1f 100644
 --- a/src/models/qwen3_5/program/scoring.cpp

@@ -32,6 +32,7 @@ stops a production server; stop it before running.
 """
 import argparse
 import copy
+import datetime
 import http.client
 import json
 import os
@@ -99,10 +100,19 @@ ARM_ENV = {"treatment": _arm_env("AB_TREATMENT_ENV"), "alt": _arm_env("AB_ALT_EN
 # How the report names the alt arm.
 ALT_LABEL = os.environ.get("AB_ALT_LABEL", "")
 CONTROL_LABEL = os.environ.get("AB_CONTROL_LABEL", "")
-# AB_CONTROL_KIND=strata or basalt runs the control arm as that engine's own server (ExternalServe)
-# instead of a serve build.
+# AB_CONTROL_KIND=strata, basalt, ignis or llama runs the control arm as that engine's own server
+# (ExternalServe) instead of a serve build.
 CONTROL_KIND = os.environ.get("AB_CONTROL_KIND", "serve")
-EXTERNAL = CONTROL_KIND in ("strata", "basalt")
+EXTERNAL = CONTROL_KIND in ("strata", "basalt", "ignis", "llama")
+# llama.cpp: `AB_LLAMA_EXE` (llama-server) with AB_LLAMA_ARGS (whitespace-separated flags) and `--host HOST --port PORT`.
+LLAMA_EXE = os.environ.get("AB_LLAMA_EXE")
+LLAMA_ARGS = os.environ.get("AB_LLAMA_ARGS", "").split()
+# Ignis: `AB_IGNIS_EXE` with AB_IGNIS_ARGS (whitespace-separated flags) and `--server-bind HOST:PORT`.
+IGNIS_EXE = os.environ.get("AB_IGNIS_EXE")
+IGNIS_ARGS = os.environ.get("AB_IGNIS_ARGS", "").split()
+# Ignis's refusal of prompt + max_tokens past its context: "request needs N tokens (prompt + max_tokens), over the
+# model's M-token context".
+CONTEXT_OVERFLOW = re.compile(r"request needs (\d+) tokens \(prompt \+ max_tokens\), over the model's (\d+)-token context")
 STRATA_DIR = os.environ.get("AB_STRATA_DIR")
 STRATA_CONFIG = os.environ.get("AB_STRATA_CONFIG") or (
     os.path.join(STRATA_DIR, "strata-unsloth-ud-q4_k_xl.json") if STRATA_DIR else None)
@@ -413,6 +423,14 @@ class ExternalServe:
 
     def command(self):
         """The server's command line and working directory; records the engine settings in self.flags."""
+        if CONTROL_KIND == "llama":
+            args = [LLAMA_EXE, *LLAMA_ARGS, "--host", HOST, "--port", str(PORT)]
+            self.flags = [(a, None) for a in args[1:]]
+            return args, os.path.dirname(LLAMA_EXE)
+        if CONTROL_KIND == "ignis":
+            args = [IGNIS_EXE, *IGNIS_ARGS, "--server-bind", "%s:%d" % (HOST, PORT)]
+            self.flags = [(a, None) for a in args[1:]]
+            return args, os.path.dirname(IGNIS_EXE)
         if CONTROL_KIND == "basalt":
             with open(BASALT_CONFIG, encoding="utf-8") as f:
                 cfg = json.load(f)
@@ -477,20 +495,40 @@ def write_client_log(arm_dir):
     prompt tokens it reused, prompt_n the tokens it prefilled, draft_n / draft_n_accepted its drafts).
     Only counts are taken: the analysis times every engine on the client clock. A request's rounds are
     its committed tokens less the accepted drafts (one committed token per round besides the accepted
-    ones, solo or in a batch slot)."""
+    ones, solo or in a batch slot). An engine without `timings` (Ignis) gives its usage instead: the
+    cached prompt tokens from `prompt_tokens_details.cached_tokens`, the rest of the prompt as
+    prefilled; its draft counts and rounds come from its own log (ignis_done_events), matched to the
+    client row with the same completion length that finished nearest in time."""
     rows = []
     with open(os.path.join(arm_dir, "client.jsonl"), encoding="utf-8") as f:
         for ln in f:
             o = json.loads(ln)
-            if "event" not in o and o.get("status") == "ok" and o.get("timings"):
+            if "event" not in o and o.get("status") == "ok" and (o.get("timings") or o.get("usage")):
                 rows.append(o)
+    done = ignis_done_events(os.path.join(arm_dir, "serve.log")) if CONTROL_KIND == "ignis" else []
     out = [{"event": "server_start", "server": {}, "engine": {}, "memory": {},
             "environment": {"gpu_name": None}, "source": "%s client rows" % CONTROL_KIND}]
+    matched = 0
     for o in rows:
-        t, u = o["timings"], o.get("usage") or {}
+        u = o.get("usage") or {}
+        t = o.get("timings")
+        rounds_known = bool(t)
+        if not t:
+            prompt = u.get("prompt_tokens") or 0
+            cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+            t = {"cache_n": cached, "prompt_n": max(0, prompt - cached)}
+            tokens = u.get("completion_tokens") or 0
+            near = [e for e in done if not e["used"] and e["tokens"] == tokens
+                    and abs(e["t"] - o["t_done"]) < 10.0]
+            if near:
+                e = min(near, key=lambda e: abs(e["t"] - o["t_done"]))
+                e["used"] = True
+                matched += 1
+                t.update(draft_n=e["drafted"], draft_n_accepted=e["accepted"])
+                rounds_known = True
         completion = u.get("completion_tokens") or t.get("predicted_n") or 0
         accepted = t.get("draft_n_accepted") or 0
-        rounds = max(0, completion - accepted)
+        rounds = max(0, completion - accepted) if rounds_known else 0
         stamp = int(o["t_done"] * 1000)
         out.append({"event": "request_done", "timestamp_unix_ms": stamp,
                     "request": {"sampling": {"seed": o["seed"]}},
@@ -506,7 +544,32 @@ def write_client_log(arm_dir):
     with open(os.path.join(arm_dir, "request_log.jsonl"), "w", encoding="utf-8") as f:
         for o in out:
             f.write(json.dumps(o) + "\n")
-    log("%s request log: %d requests from the client rows" % (CONTROL_KIND, len(rows)))
+    log("%s request log: %d requests from the client rows%s" % (
+        CONTROL_KIND, len(rows),
+        ", %d matched to its log's draft counts" % matched if CONTROL_KIND == "ignis" else ""))
+
+
+def ignis_done_events(serve_log):
+    """Ignis's `ignis.request.done` log events (one JSON object a line): completion time (epoch seconds),
+    completion tokens and its speculative counters (no `spec.*` fields: no drafting, one token a round)."""
+    events = []
+    if not os.path.exists(serve_log):
+        return events
+    with open(serve_log, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            if '"ignis.request.done"' not in ln:
+                continue
+            try:
+                o = json.loads(ln)
+                a = o["attributes"]
+                stamp = datetime.datetime.fromisoformat(o["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError):
+                continue
+            tokens = int(a.get("tokens") or 0)
+            accepted = int(a.get("spec.accepted") or 0)
+            events.append({"t": stamp, "tokens": tokens, "accepted": accepted,
+                           "drafted": int(a.get("spec.drafted") or 0), "used": False})
+    return events
 
 
 # ---------------------------------------------------------------------------------------
@@ -536,6 +599,38 @@ class Sequencer:
             self._released.add(order)
             while self._next in self._released:
                 self._next += 1
+            self._cv.notify_all()
+
+
+class FifoGate:
+    """A first-come queue of `slots` places, for an engine that refuses a request when its lanes are full (Ignis:
+    503 engine_full) instead of queueing it as the other servers do: the client holds the request here in arrival
+    order until a place frees, which is what a server queue does."""
+
+    def __init__(self, slots):
+        self._cv = threading.Condition()
+        self._slots = slots
+        self._busy = 0
+        self._next_ticket = 0
+        self._serving = 0
+
+    def enter(self):
+        with self._cv:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            return ticket
+
+    def wait(self, ticket):
+        with self._cv:
+            while ticket != self._serving or self._busy >= self._slots:
+                self._cv.wait()
+            self._busy += 1
+            self._serving += 1
+            self._cv.notify_all()
+
+    def leave(self):
+        with self._cv:
+            self._busy -= 1
             self._cv.notify_all()
 
 
@@ -579,6 +674,7 @@ class Result:
         self.timings = None  # llama.cpp-style per-request timings (Strata)
         self.error = None
         self.t_send = self.t_first = self.t_done = None
+        self.max_tokens_retry = None  # the lowered max_tokens of a retry after a context-overflow 400
 
     def assistant_message(self):
         msg = {"role": "assistant", "content": self.content}
@@ -603,6 +699,10 @@ class ArmClient:
         self.write_lock = threading.Lock()
         self.failures = []
         self.sequencer = Sequencer()
+        # Ignis refuses a request beyond its lanes (503 engine_full): its arm queues in the client instead, as many
+        # places as its lanes (AB_IGNIS_LANES, default 2: the other engines' two lanes).
+        self.gate = FifoGate(int(os.environ.get("AB_IGNIS_LANES", "2"))) \
+            if arm == "control" and CONTROL_KIND == "ignis" else None
 
     def signal(self, name):
         with self.sig_lock:
@@ -631,8 +731,21 @@ class ArmClient:
         conn = http.client.HTTPConnection(HOST, PORT, timeout=REQUEST_TIMEOUT_S)
         timer = None
         calls = {}
+        gated = False
         try:
             r.t_send = time.time()
+            if self.gate is not None:
+                # Queued in arrival order as a server queue holds it: the next request in the send order may follow
+                # now, and this one's clock (TTFT, abort) runs from here, the wait included.
+                ticket = self.gate.enter()
+                if order is not None:
+                    self.sequencer.release(order)
+                self.gate.wait(ticket)
+                gated = True
+            waited = time.time() - r.t_send
+            if abort_after and waited >= abort_after:
+                r.status, r.error = "aborted", "aborted by the client while queued"
+                return r
             conn.request("POST", "/v1/chat/completions", body=data,
                          headers={"Content-Type": "application/json"})
             if abort_after:
@@ -641,11 +754,39 @@ class ArmClient:
                         conn.sock.shutdown(socket.SHUT_RDWR)
                     except Exception:
                         pass
-                timer = threading.Timer(abort_after, cut)
+                timer = threading.Timer(abort_after - waited, cut)
                 timer.start()
             resp = conn.getresponse()
+            for _ in range(3000):
+                # A lane is freed a moment after its stream ends: 503 engine_full then means "in a moment".
+                if self.gate is None or resp.status != 503:
+                    break
+                resp.read()
+                conn.close()
+                time.sleep(0.2)
+                conn = http.client.HTTPConnection(HOST, PORT, timeout=REQUEST_TIMEOUT_S)
+                conn.request("POST", "/v1/chat/completions", body=data,
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
             if order is not None:
                 self.sequencer.release(order)
+            if resp.status == 400:
+                # An engine that refuses prompt + max_tokens past its context instead of clamping (Ignis) and says by
+                # how much: the client asks again at once with max_tokens lowered by the excess, as an agent client
+                # does; the request's clock keeps the first send, and the row records the retry.
+                text = resp.read()[:600].decode("utf-8", "replace")
+                m = CONTEXT_OVERFLOW.search(text)
+                lowered = max_tokens - (int(m.group(1)) - int(m.group(2))) if m else 0
+                if lowered < 1:
+                    r.error = "HTTP 400: %s" % text
+                    return r
+                conn.close()
+                body["max_tokens"] = lowered
+                r.max_tokens_retry = lowered
+                conn = http.client.HTTPConnection(HOST, PORT, timeout=REQUEST_TIMEOUT_S)
+                conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode("utf-8"),
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
             if resp.status != 200:
                 r.error = "HTTP %d: %s" % (resp.status, resp.read()[:600].decode("utf-8", "replace"))
                 return r
@@ -687,6 +828,8 @@ class ArmClient:
             if timer:
                 timer.cancel()
             conn.close()
+            if gated:
+                self.gate.leave()
             if order is not None:
                 self.sequencer.release(order)
         return r
@@ -702,6 +845,8 @@ class ArmClient:
                "messages": len(messages), "tool_calls": len(res.tool_calls),
                "content_chars": len(res.content), "reasoning_chars": len(res.reasoning),
                "tool_argument_chars": sum(len(t["arguments"]) for t in res.tool_calls)}
+        if res.max_tokens_retry is not None:
+            row["max_tokens_retry"] = res.max_tokens_retry
         self.record(row)
         wall = (res.t_done - res.t_send) if res.t_send else 0
         if res.status == "ok":
@@ -890,7 +1035,8 @@ def run_arm(name, exe, model, flags, plan, run_dir, ctx):
     arm_dir = os.path.join(run_dir, name)
     os.makedirs(arm_dir, exist_ok=True)
     external = name == "control" and EXTERNAL
-    label = "%s %s" % (CONTROL_KIND, STRATA_CONFIG if CONTROL_KIND == "strata" else BASALT_CONFIG)
+    label = "%s %s" % (CONTROL_KIND, {"strata": STRATA_CONFIG, "ignis": IGNIS_EXE,
+                                      "llama": LLAMA_EXE}.get(CONTROL_KIND, BASALT_CONFIG))
     log("=== arm %s: %s" % (name, label if external else exe))
     if external:
         serve = ExternalServe(arm_dir).start()
@@ -980,6 +1126,10 @@ def main():
         raise SystemExit("AB_CONTROL_KIND=strata needs AB_STRATA_DIR (the Strata checkout)")
     if CONTROL_KIND == "basalt" and "control" in arms and not (BASALT_EXE and BASALT_CONFIG):
         raise SystemExit("AB_CONTROL_KIND=basalt needs AB_BASALT_EXE and AB_BASALT_CONFIG")
+    if CONTROL_KIND == "ignis" and "control" in arms and not IGNIS_EXE:
+        raise SystemExit("AB_CONTROL_KIND=ignis needs AB_IGNIS_EXE (and its flags in AB_IGNIS_ARGS)")
+    if CONTROL_KIND == "llama" and "control" in arms and not LLAMA_EXE:
+        raise SystemExit("AB_CONTROL_KIND=llama needs AB_LLAMA_EXE (llama-server, its flags in AB_LLAMA_ARGS)")
 
     out_dir = args.out or os.path.join(OUT_ROOT, time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(out_dir, exist_ok=True)
@@ -1016,6 +1166,10 @@ def main():
         log("control: Strata %s + %s" % (STRATA_CONFIG, " ".join(STRATA_EXTRA_ARGS)))
     elif CONTROL_KIND == "basalt":
         log("control: Basalt %s serve --config %s" % (BASALT_EXE, BASALT_CONFIG))
+    elif CONTROL_KIND == "ignis":
+        log("control: Ignis %s %s" % (IGNIS_EXE, " ".join(IGNIS_ARGS)))
+    elif CONTROL_KIND == "llama":
+        log("control: llama.cpp %s %s" % (LLAMA_EXE, " ".join(LLAMA_ARGS)))
     if args.dry_run:
         for seed in seeds:
             print("seed %d:\n%s" % (seed, workload.summarize(plans[seed])))
@@ -1023,8 +1177,8 @@ def main():
         return
     for exe in ([TREATMENT_EXE] if "treatment" in arms else []) + \
                ([ALT_EXE] if "alt" in arms else []) + \
-               ({"strata": [STRATA_CONFIG, STRATA_PYTHON], "basalt": [BASALT_EXE, BASALT_CONFIG]}
-                .get(CONTROL_KIND, [CONTROL_EXE]) if "control" in arms else []):
+               ({"strata": [STRATA_CONFIG, STRATA_PYTHON], "basalt": [BASALT_EXE, BASALT_CONFIG], "ignis": [IGNIS_EXE],
+                 "llama": [LLAMA_EXE]}.get(CONTROL_KIND, [CONTROL_EXE]) if "control" in arms else []):
         if not os.path.exists(exe):
             raise SystemExit("missing serve executable or engine config: %s" % exe)
 
@@ -1046,6 +1200,10 @@ def main():
               "strata_python": STRATA_PYTHON if CONTROL_KIND == "strata" else None,
               "basalt_exe": BASALT_EXE if CONTROL_KIND == "basalt" else None,
               "basalt_config": BASALT_CONFIG if CONTROL_KIND == "basalt" else None,
+              "ignis_exe": IGNIS_EXE if CONTROL_KIND == "ignis" else None,
+              "ignis_args": IGNIS_ARGS if CONTROL_KIND == "ignis" else None,
+              "llama_exe": LLAMA_EXE if CONTROL_KIND == "llama" else None,
+              "llama_args": LLAMA_ARGS if CONTROL_KIND == "llama" else None,
               # An external engine's TTFT can only come from the client clock, so every arm uses it.
               "request_timeout_s": REQUEST_TIMEOUT_S}
     flags = {"treatment": treat_flags, "alt": alt_flags, "control": ctrl_flags}
