@@ -555,6 +555,47 @@ def test_init_from_an_argv_file(rig) -> None:
         cli("init", rig.run, "--production-argv", argv, "--force")
 
 
+@pytest.mark.parametrize("failure", ["timeout", "interrupt"])
+def test_a_failed_start_stops_its_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """`with Engine(...)` never reaches __exit__ when __enter__ raises: a start that times out, or is interrupted
+    (Ctrl+C, a termination signal) during its /health wait, stops the engine it started, which its own process group
+    would otherwise keep running with the VRAM it holds."""
+    started, stopped = [], []
+
+    class Proc:
+        pid, returncode = 4242, None
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(PU, "start", lambda cmd, log, env=None: started.append(cmd) or Proc())
+    monkeypatch.setattr(PU, "stop", lambda proc, timeout=60.0: stopped.append(proc))
+    monkeypatch.setattr(PU, "free_port", lambda: 1)
+
+    def unreachable(url, timeout=0):
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        raise EN.urllib.error.URLError("refused")
+
+    monkeypatch.setattr(EN.urllib.request, "urlopen", unreachable)
+    monkeypatch.setattr(EN.time, "sleep", lambda s: None)
+    run = SimpleNamespace(dir=tmp_path, context=4096, serve_binary=tmp_path / "infernix-serve",
+                          production=SimpleNamespace(artifact=tmp_path / "model.infernix"),
+                          sub=lambda name: (tmp_path / name).mkdir(exist_ok=True) or tmp_path / name)
+    engine = EN.Engine.__new__(EN.Engine)
+    engine.run, engine.purpose, engine.sidecar = run, "score", None
+    engine.log_path, engine.port, engine.proc = tmp_path / "engine.log", 0, None
+    engine.boot_timeout_s = 0.5 if failure == "timeout" else 900.0
+    engine.keeps_expert_state = False
+    monkeypatch.setattr(EN.Engine, "argv", lambda self, port=None: ["infernix-serve"])
+    expected = KeyboardInterrupt if failure == "interrupt" else EN.EngineError
+    with pytest.raises(expected):
+        with engine:
+            pytest.fail("the engine answered")
+    assert len(started) == 1 and len(stopped) == 1, "the failed start left its engine running"
+    assert engine.proc is None and not list((tmp_path / "engines").glob("*.json"))
+
+
 def test_card_busy_by_memory_held() -> None:
     """Another program's memory decides, not its listing: Windows lists the desktop shell as a compute process (with
     no memory figure), a loaded model holds GiBs."""

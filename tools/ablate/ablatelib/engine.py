@@ -105,23 +105,32 @@ class Engine:
         self.seed_expert_state()
         self.port = PU.free_port()
         self.proc = PU.start(self.argv(), self.log_path)
-        # The engine is in a process group of its own, so a program that has to end this tool at once (the launcher,
-        # when an orderly stop timed out) does not reach it: run/engines/<pid>.json names it until it is stopped.
-        # The resolved path: what the process runs as (Linux's /proc/<pid>/exe), whatever link the command line names.
-        write_json(self.run.sub("engines") / f"{self.proc.pid}.json",
-                   {"pid": self.proc.pid, "executable": str(Path(self.run.serve_binary).resolve()),
-                    "purpose": self.purpose})
-        deadline = time.monotonic() + self.boot_timeout_s
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise EngineError(f"infernix-serve exited during start (rc {self.proc.returncode}); last lines of "
-                                  f"{self.log_path}:\n{self.tail()}")
-            try:
-                with urllib.request.urlopen(self.base + "/health", timeout=2):
-                    return
-            except (urllib.error.URLError, OSError):
-                time.sleep(1.0)
-        raise EngineError(f"infernix-serve did not answer /health within {self.boot_timeout_s:.0f} s; see {self.log_path}")
+        # A start that does not reach /health stops its engine before the error leaves: `with Engine(...)` never runs
+        # __exit__ when __enter__ raises, and the engine's own process group keeps it (and its VRAM) past this tool
+        # otherwise (a boot timeout, an early exit, Ctrl+C or a termination signal during the wait).
+        try:
+            # The engine is in a process group of its own, so a program that has to end this tool at once (the
+            # launcher, when an orderly stop timed out) does not reach it: run/engines/<pid>.json names it until it is
+            # stopped. The resolved path: what the process runs as (Linux's /proc/<pid>/exe), whatever link the
+            # command line names.
+            write_json(self.run.sub("engines") / f"{self.proc.pid}.json",
+                       {"pid": self.proc.pid, "executable": str(Path(self.run.serve_binary).resolve()),
+                        "purpose": self.purpose})
+            deadline = time.monotonic() + self.boot_timeout_s
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise EngineError(f"infernix-serve exited during start (rc {self.proc.returncode}); last lines of "
+                                      f"{self.log_path}:\n{self.tail()}")
+                try:
+                    with urllib.request.urlopen(self.base + "/health", timeout=2):
+                        return
+                except (urllib.error.URLError, OSError):
+                    time.sleep(1.0)
+            raise EngineError(
+                f"infernix-serve did not answer /health within {self.boot_timeout_s:.0f} s; see {self.log_path}")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self.proc is not None:
