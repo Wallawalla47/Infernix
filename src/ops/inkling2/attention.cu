@@ -495,9 +495,10 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
         }
         range[0] = lo, range[1] = hi;
     }
-    // A unit's K and V pages into the tile (BF16), or its codes decoded into the tile's represented words (quantized,
-    // synchronously: a shared code stage would hold 26 KB more shared memory a CTA, keeping a next kernel's early CTAs
-    // off the SM).
+    // A unit's K and V pages into the tile (BF16), or its codes decoded into the tile's represented words (quantized:
+    // the int8 instance stages the next unit's codes while this one computes, below; the bf16p and generic instances
+    // decode synchronously, as a shared code stage would hold 26 KB more shared memory a CTA, keeping a next kernel's
+    // early CTAs off the SM).
     const auto issue_unit = [&](int b) {
         const std::size_t page = kv_row(a.kv, lane, kv, b * kKeyUnit);
         if constexpr (Staged) {

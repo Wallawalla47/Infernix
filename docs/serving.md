@@ -2620,7 +2620,7 @@ curl http://127.0.0.1:8080/slots
 | `id` | the lane |
 | `id_task` | the Engine request id holding it (`engine_id` in `/monitor`), `-1` when idle |
 | `n_ctx` | `--max-context` |
-| `speculative` | a drafter is configured (`--spec` other than `none`) |
+| `speculative` | a drafter is configured (`--spec` other than `off`) |
 | `is_processing` | a request holds the lane (binding into it, prefilling, replaying, generating, pausing or finishing) |
 | `next_token[0]` | `n_decoded`: tokens it has generated; `has_next_token`: as `is_processing`; `has_new_line` `false` and `n_remain` `-1` (not tracked) |
 | `infernix.phase` | `idle`, or the holder's `/monitor` phase |

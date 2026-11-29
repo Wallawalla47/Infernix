@@ -152,8 +152,8 @@ struct ContentPart {
 };
 
 // OpenAI's image detail: 'low' asks for a small, cheap picture (OpenAI reads it at 512 x 512), so the
-// image's longest side is capped at 512 px, aspect kept; 'auto', 'high' and any other value take the
-// model's native geometry. A client's unknown value is no reason to refuse its picture.
+// image's longest side is capped at 512 px, aspect kept; 'auto' and 'high' take the model's native geometry.
+// The parsers refuse any other value (image_detail_not_supported): a profile Infernix's frontends cannot apply.
 inline constexpr std::uint32_t kLowDetailLongSide = 512;
 
 [[nodiscard]] inline std::uint32_t image_detail_long_side(std::string_view detail) noexcept {

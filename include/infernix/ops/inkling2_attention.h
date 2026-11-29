@@ -107,7 +107,9 @@ inline constexpr std::int32_t kMaxAttentionGroups =
 // in the rotated domain: its represented values are the rotated ones (below: c S), each query row is q' = bf16_rn(2^-4
 // H128 q) in the same butterfly order (q' . y = q . k: H128 H128 = 128 I), and the output o = 2^-4 H128 o' (FP32, the
 // route's own butterfly order) of the rotated output o', before the division by the softmax sum. Neither form carries
-// the D256 forms' exact recent-key window: Inkling's 40 sliding visits keep the last 1,024 positions exact in BF16.
+// the D256 forms' exact recent-key window. Inkling's 40 sliding visits keep the last 1,024 positions in their own
+// window format (--kv-window-dtype): BF16 under --kv-dtype bf16, and by default int8 (or bf16p) under the quantized
+// formats since c0e69d556, so no exact recent window then.
 //
 // The represented values every route reads: K = bf16_rn(code value * scale), V = fp16_rn(code value * scale) (each
 // product exact in FP32; nvfp4's exact in BF16 and FP16 too); bf16p: the BF16 storage's words.

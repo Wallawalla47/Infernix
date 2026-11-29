@@ -1534,7 +1534,7 @@ void validate_target_options(const execution::Parameters& parameters,
           options.speculative.backend != SpeculativeBackend::Mtp) ||
          options.speculative.ngram_draft_tokens > 63 || options.speculative.ngram_min_match < 4 ||
          options.speculative.ngram_min_match > 64)) {
-        throw std::invalid_argument("ngram requires MTP/DFlash/DFlash2, K1..63 and match 4..64");
+        throw std::invalid_argument("ngram requires MTP/DFlash/DFlash2/DSpine, K1..63 and match 4..64");
     }
     if (options.speculative.ngram_batch_draft_tokens > options.speculative.ngram_draft_tokens) {
         throw std::invalid_argument("the batched ngram window must lie within the ngram window");

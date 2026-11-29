@@ -193,7 +193,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw std::invalid_argument("ngram drafts must be 1..63 with a minimum match of 4..64");
     }
     if (options.ngram_draft_tokens_auto && !speculation_requested(options)) {
-        throw std::invalid_argument("--ngram-draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
+        throw std::invalid_argument("--ngram-draft-tokens auto requires a --spec drafter or auto");
     }
     if (draft_tree_enabled(options)) {
         if (!speculation_requested(options)) {
@@ -224,7 +224,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     // auto with dflash or dflash2: the block drafters' per-round verify width.
     if (options.draft_tokens_auto && !speculation_requested(options)) {
-        throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
+        throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2, dspark, dspine or auto");
     }
     // With --spec auto it makes Qwen3.8-Flash-Next draft with DFlash2. --spec dspine names its drafter
     // artifact here, which auto never chooses.
