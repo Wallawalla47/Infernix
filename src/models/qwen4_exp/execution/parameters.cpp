@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/execution/parameters.h"
 
+#include "core/ggml_format.h"
 #include "core/weight_view.h"
 #include "infernix/ops/hyper_connection.h"
 
@@ -138,6 +139,20 @@ public:
         return out;
     }
 
+    // Whether the parameters run as rows of one projection: GGUF blocks (of any parents and formats), or one native
+    // parent.
+    bool one_projection(std::initializer_list<WeightId> ids) const {
+        bool any = false, all = true;
+        for (const auto id : ids) {
+            for (const auto& part : model_.weight(id).view.parts) {
+                const bool g = is_ggml_matrix_layout(part.parent->geometry.layout);
+                any = any || g;
+                all = all && g;
+            }
+        }
+        return any ? all : one_parent(ids);
+    }
+
     bool one_parent(std::initializer_list<WeightId> ids) const {
         const void* parent = nullptr;
         for (const auto id : ids) {
@@ -170,7 +185,12 @@ public:
         HyperConnectionParameters out;
         out.norm    = tensor(w.norm);
         out.combine = w.inject.valid();
-        out.down    = out.combine ? linear({w.down, w.inject}) : linear({w.down});
+        if (out.combine && !one_projection({w.down, w.inject})) {
+            out.down   = linear({w.down});
+            out.inject = linear({w.inject});
+        } else {
+            out.down = out.combine ? linear({w.down, w.inject}) : linear({w.down});
+        }
         out.up      = linear({w.up});
         return out;
     }
@@ -280,13 +300,16 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
     const auto& c = source.config().text;
     const auto& embedding = source.weight(w.token_embedding);
     token_embedding = with_context(embedding.name, [&] { return device_native_weight(embedding.view); });
-    // BF16 rows (packed or not), a GGUF import's IQ4_XS rows (ops::ggml_embedding), or q8_g32_fp16 rows (a
-    // GGUF's or a .basalt pack's Q8_0 embedding, the same codes and scales; ops::embedding). Every route is exact.
+    // BF16 rows (packed or not), a GGUF import's IQ4_XS, IQ3_S or Q6_K rows (ops::ggml_embedding's three routes:
+    // GSQ-RCO IQ3_S stores the table in IQ4_XS, IQ3_XXS in IQ3_S, Unsloth's UD quants in Q6_K), or q8_g32_fp16 rows
+    // (a GGUF's or a .basalt pack's Q8_0 embedding, the same codes and scales; ops::embedding). Every route is exact.
     if (token_embedding.qtype != QType::BF16 && token_embedding.qtype != QType::BF16_P12 &&
-        !(token_embedding.layout == QuantLayout::GgmlRows && token_embedding.qtype == QType::GGML_IQ4_XS) &&
+        !(token_embedding.layout == QuantLayout::GgmlRows &&
+          (token_embedding.qtype == QType::GGML_IQ4_XS || token_embedding.qtype == QType::GGML_IQ3_S ||
+           token_embedding.qtype == QType::GGML_Q6_K)) &&
         !(token_embedding.layout == QuantLayout::RowSplit && token_embedding.qtype == QType::Q8_G32_FP16)) {
-        throw std::invalid_argument(embedding.name +
-                                    ": the token embedding must be BF16 (packed or not), IQ4_XS or q8_g32_fp16 rows");
+        throw std::invalid_argument(
+            embedding.name + ": the token embedding must be BF16 (packed or not), IQ4_XS, IQ3_S, Q6_K or q8_g32_fp16 rows");
     }
     const auto& head = source.weight(w.output_head);
     if (!head.view.parts.empty() && (head.view.parts.front().parent->geometry.format == QType::Q8_G32_FP16 ||
@@ -335,6 +358,16 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
         for (std::size_t i = 0; i < banks.size(); ++i) {
             std::vector<ops::offloaded_moe::ExpertScales> scales(c.moe.experts + (shared_banks.empty() ? 0 : 1));
             const float* m = banks[i].planes.multipliers;
+            // The lossless expert pass has no arms for the expert-only GGUF formats yet (IQ2_XXS and IQ2_XS gate/up,
+            // Q5_0 down: GSQ-RCO IQ3_XXS and Unsloth's dynamic quants): refused here, not at the first forward.
+            const auto expert_only = [](const auto& planes) {
+                return is_ggml_expert_only(planes.gate_up_format) || is_ggml_expert_only(planes.down_format);
+            };
+            if (expert_only(banks[i].planes) || (!shared_banks.empty() && expert_only(shared_banks[i].planes))) {
+                throw std::invalid_argument("Qwen4Exp lossless: layer " + std::to_string(i) +
+                                            "'s expert records are IQ2_XXS, IQ2_XS or Q5_0, which the lossless route "
+                                            "does not take; serve this artifact without --lossless");
+            }
             if (banks[i].planes.gate_up_format == QType::NVFP4_MUL && m == nullptr) {
                 throw std::invalid_argument("Qwen4Exp lossless: an NVFP4 bank without its multipliers");
             }
@@ -379,10 +412,11 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
                               prepare.tensor(g.convolution),
                               prepare.tensor(g.norm),
                               prepare.linear({g.output})};
-            if (c.gdn.output_ggml_tiled) {
-                if (!gdn.output.is_ggml()) {
-                    throw std::invalid_argument("Qwen4Exp: a ggml-tiled GDN output projection must be GGUF blocks");
-                }
+            // GGUF block rows keep their columns in ggml's tiled value-head order and read their input through the
+            // permutation. Every native output projection of a GGUF import (Q8_0 in Unsloth's dynamic quants, or plain
+            // values) has its columns in Hugging Face order: the importer moves its whole 32-column blocks
+            // (tools/convert/qwen4_exp_gguf.py gdn_output).
+            if (c.gdn.output_ggml_tiled && gdn.output.is_ggml()) {
                 gdn.output.input_perm = static_cast<const std::int32_t*>(gdn_value_perm_.p);
                 gdn.output.perm_block = static_cast<std::int32_t>(c.gdn.value_head_dim);
             }

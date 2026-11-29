@@ -147,7 +147,12 @@ Tensor Forward::lossless_mix(const HyperConnectionParameters& p, const Tensor& r
     ops::lossless_rmsnorm_grouped(residual, p.norm, S, config_.rms_norm_eps, normed, s);
     const bool combine = p.combine && inject != nullptr;
     Tensor dj = work_.alloc(DType::BF16, {rank + (combine ? S : 0), T});
-    lossless_project(normed, p.down, 0, dj.ne[0], dj, 0);
+    if (combine && p.inject) {
+        lossless_project(normed, p.down, 0, rank, dj, 0); // injection rows of their own after down's rank rows
+        lossless_project(normed, *p.inject, 0, S, dj, rank);
+    } else {
+        lossless_project(normed, p.down, 0, dj.ne[0], dj, 0);
+    }
     Tensor mix = work_.alloc(DType::BF16, {rank, T});
     ops::lossless_hc_gates(dj, rank, S, mix, combine ? inject : nullptr, s);
     Tensor up = work_.alloc(DType::BF16, {W, T});

@@ -26,6 +26,11 @@
 //
 // The BF16 problem's matrices packed at load (bf16_p12) give the BF16 matrices' x and inject bits, exactly, on the
 // fused route (its codec decodes the same chunks) and the composed route (the matrices decoded into the workspace).
+//
+// hyper_connection_mix_split (a GGUF import's Q8_0 down beside its injection rows stored as BF16, their own
+// projection): the composed route against the same oracle over down's rows then the injection rows, at T = 1, 5, 16,
+// 17, 97 and 129, its workspace capacity covering each T; a call that asks for no injects runs hyper_connection_mix
+// over down alone.
 
 #include "core/weight_view.h"
 #include "infernix/ops/bf16_p12.h"
@@ -578,6 +583,50 @@ void a8_encoded(Codec codec, cudaStream_t stream) {
     }
 }
 
+// hyper_connection_mix_split: a Q8 down of the rank rows and BF16 injection rows of their own (Unsloth's dynamic
+// quants: down Q8_0, inject the GGUF's plain values), against the oracle over both matrices' rows.
+void split_inject(cudaStream_t stream) {
+    Problem p = make_problem(false, Codec::Q8); // down: the rank rows only
+    auto rows = t::linear::make_bf16_weight(kS, kW, 521U);
+    randomize_bf16(rows, 621U);
+    const std::vector<float> rows_values = decode_bf16(rows);
+    Device rows_payload(rows.payload.size());
+    t::cuda_check(cudaMemcpy(rows_payload.p, rows.payload.data(), rows.payload.size(), cudaMemcpyHostToDevice), "inject rows");
+    const infernix::Weight rows_w = rows.device_weight(rows_payload.p);
+    std::vector<float> down = p.down_values;
+    down.insert(down.end(), rows_values.begin(), rows_values.end());
+    const auto policy          = infernix::ops::LinearPolicy::A16Only;
+    const std::size_t capacity = infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(
+        p.down_w, rows_w, p.up_w, policy, policy, kS, kRank, 129);
+    infernix::WorkspaceArena ws(capacity);
+    const std::vector<double> norm = p.norm_values(false);
+    for (const int T : {1, 5, 16, 17, 97, 129}) {
+        const auto r = residual(T, 5000U + static_cast<std::uint32_t>(T));
+        Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
+        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+        const Tensor R(rd.p, DType::BF16, {kW, T});
+        const Tensor w(p.norm_device->p, DType::BF16, {kW});
+        Tensor x(xd.p, DType::BF16, {kH, T});
+        Tensor inj(id.p, DType::FP32, {kS, T});
+        infernix::ops::hyper_connection_mix_split(R, w, p.down_w, rows_w, p.up_w, policy, policy, kS, kRank, kEps, x, inj,
+                                                  ws, stream);
+        t::cuda_check(cudaStreamSynchronize(stream), "sync");
+        Result got;
+        got.x.resize(static_cast<std::size_t>(kH) * T);
+        got.inject.resize(static_cast<std::size_t>(kS) * T);
+        t::cuda_check(cudaMemcpy(got.x.data(), xd.p, got.x.size() * 2, cudaMemcpyDeviceToHost), "x");
+        t::cuda_check(cudaMemcpy(got.inject.data(), id.p, got.inject.size() * 4, cudaMemcpyDeviceToHost), "inject");
+        const std::string tag = "split inject T=" + std::to_string(T);
+        compare(got, oracle(r, norm, down, kRank + kS, p.up_values, T), false, true, tag);
+        check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers it");
+        // Without injects the caller runs hyper_connection_mix over down alone, within the same workspace; past the
+        // fused route's 16 columns it takes the same composed steps, so the same x.
+        const Result plain = run(p, r, T, false, ws, stream);
+        if (T > 16) { check(plain.x == got.x, tag + ": x equals the composed mix over down alone"); }
+        check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers the mix over down alone");
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(hyper_connection) {
@@ -630,6 +679,7 @@ INFERNIX_OP_TEST(hyper_connection) {
         repack_q8(false, stream);
         a8_encoded(Codec::Q8, stream);
         a8_encoded(Codec::Bf16, stream);
+        split_inject(stream);
         packed_bit_identity(true, stream);
         packed_bit_identity(false, stream);
         // Shapes that disagree are refused.

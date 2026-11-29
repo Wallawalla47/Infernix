@@ -114,6 +114,116 @@ def test_plain_source_shape_must_match_up_to_unit_dimensions(tmp_path):
             plain(store, "conv", (3, 4))
 
 
+def test_q8_0_rows_take_the_row_split_padding(tmp_path):
+    """A Q8_0 matrix whose K is not whole 128-element units (Unsloth's hyper-connection up matrices,
+    K = 320) is stored with the row-split layout's zero groups, its own blocks unchanged."""
+
+    from tools.artifact.codecs.row_split import encode_row_split
+    from tools.artifact.layouts import row_split_geometry
+    from tools.convert.sources.gguf_logical import ggml_matrix
+
+    rng = np.random.default_rng(5)
+    rows, k = 6, 320
+    codes = rng.integers(-127, 128, size=(rows, k // 32, 32), dtype=np.int8)
+    scales = rng.uniform(1e-3, 1.0, size=(rows, k // 32)).astype(np.float16)
+    raw = np.concatenate([scales.view(np.uint8).reshape(rows, k // 32, 2), codes.view(np.uint8)], axis=2)
+    path = tmp_path / "q8.gguf"
+    writer = gguf.GGUFWriter(str(path), "test")
+    writer.add_tensor("w", raw.reshape(rows, k // 32 * 34), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    with GgufStore([path]) as store:
+        source = ggml_matrix(store, "w", (rows, k))
+        words = source.read_encoded(1, 5)
+        geometry = row_split_geometry("q8_g32_fp16", (4, k))
+        assert geometry.k_pad == 384 and tuple(words.codes.shape) == (4, geometry.groups_per_row, 32)
+        assert np.array_equal(words.codes[:, :10].numpy(), codes[1:5])
+        assert np.array_equal(words.scales[:, :10].numpy(), scales[1:5])
+        assert not words.codes[:, 10:].any() and not words.scales[:, 10:].any()
+        # The exact values are the stored blocks', and the padded words encode.
+        want = codes.astype(np.float64) * scales.astype(np.float64)[..., None]
+        assert np.array_equal(source.rows(0, rows).numpy().reshape(rows, k), want.reshape(rows, k))
+        assert len(encode_row_split(words.codes, words.scales, "q8_g32_fp16", (4, k))) == geometry.payload_bytes
+
+
+def test_plain_inject_beside_a_q8_0_down_is_stored_exactly(tmp_path):
+    """Unsloth's dynamic quants hold a hyper-connection down matrix as Q8_0 and its inject rows as F32: the
+    inject keeps the GGUF's values (exact BF16 values, no re-quantization) while down keeps its Q8_0
+    blocks, so the recipe stores them as two parents and the engine runs inject as its own projection."""
+
+    from tools.convert.model import Model
+    from tools.convert.qwen4_exp_gguf import _Builder
+
+    rng = np.random.default_rng(9)
+    streams, hidden, rank = 2, 64, 4
+    width = streams * hidden
+    codes = rng.integers(-127, 128, size=(rank, width // 32, 32), dtype=np.int8)
+    scales = rng.uniform(1e-3, 1.0, size=(rank, width // 32)).astype(np.float16)
+    down = np.concatenate([scales.view(np.uint8).reshape(rank, width // 32, 2), codes.view(np.uint8)], axis=2)
+    inject = _bf16_values(rng, streams, width)
+    path = tmp_path / "hc.gguf"
+    writer = gguf.GGUFWriter(str(path), "test")
+    writer.add_tensor("blk.0.hc.norm.weight", _bf16_values(rng, width) + np.float32(1))
+    writer.add_tensor("blk.0.hc.down.weight", down.reshape(rank, width // 32 * 34),
+                      raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    writer.add_tensor("blk.0.hc.up.weight", _bf16_values(rng, width, rank))
+    writer.add_tensor("blk.0.hc.inject.weight", inject)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    with GgufStore([path]) as store:
+        model = Model(components={})
+        _Builder(model, store, {"hc_count": streams, "hidden_size": hidden, "hc_lowrank": rank}).hyper_connection(
+            "layer/hc/", "blk.0.hc.")
+        stored = model.parameters["layer/hc/inject"].source
+        assert stored.read_encoded is None, "the inject rows must be the GGUF's values, not re-encoded rows"
+        assert np.array_equal(stored.values().numpy().reshape(streams, width), inject.astype(np.float64))
+        assert model.parameters["layer/hc/down"].source.read_encoded(0, rank).format == "q8_g32_fp16"
+        assert ("layer/hc/down", "layer/hc/inject") in model.packing_groups
+
+
+def test_gdn_output_moves_every_native_format_to_hugging_face_order(tmp_path):
+    """ssm_out's columns are value heads in ggml's tiled order. GGUF block rows keep it (the runtime permutes
+    their input); Q8_0 and plain values are native projections read as stored, so their columns move to
+    Hugging Face order, exactly: a plain F32 ssm_out left tiled would run silently wrong."""
+
+    from tools.convert.qwen4_exp_gguf import gdn_output
+    from tools.convert.sources.gguf_logical import value_head_slots
+
+    rng = np.random.default_rng(13)
+    rows, heads, key_heads, width = 2, 4, 2, 32
+    k = heads * width
+    plain_values = _bf16_values(rng, rows, k)
+    codes = rng.integers(-127, 128, size=(rows, k // 32, 32), dtype=np.int8)
+    scales = rng.uniform(1e-3, 1.0, size=(rows, k // 32)).astype(np.float16)
+    q8 = np.concatenate([scales.view(np.uint8).reshape(rows, k // 32, 2), codes.view(np.uint8)], axis=2)
+    blocks = _random_blocks(ggml.IQ4_NL, rows * k // 32, rng)
+    path = tmp_path / "ssm_out.gguf"
+    writer = gguf.GGUFWriter(str(path), "test")
+    writer.add_tensor("plain", plain_values)
+    writer.add_tensor("q8", q8.reshape(rows, k // 32 * 34), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    writer.add_tensor("blocks", blocks.reshape(rows, k // 32 * ggml.IQ4_NL.block_bytes),
+                      raw_dtype=gguf.GGMLQuantizationType.IQ4_NL)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    order = value_head_slots(heads, key_heads)  # Hugging Face head h is ggml slot order[h]
+    with GgufStore([path]) as store:
+        moved = gdn_output(store, "plain", (rows, k), heads, width, key_heads).values().numpy().reshape(rows, heads, width)
+        tiled = plain_values.astype(np.float64).reshape(rows, heads, width)
+        assert all(np.array_equal(moved[:, h], tiled[:, g]) for h, g in enumerate(order))
+        assert order != list(range(heads)), "the test's heads must actually move"
+        q = gdn_output(store, "q8", (rows, k), heads, width, key_heads).read_encoded(0, rows)
+        assert q.format == "q8_g32_fp16"
+        assert all(np.array_equal(q.codes[:, h].numpy(), codes[:, g]) for h, g in enumerate(order))
+        kept = gdn_output(store, "blocks", (rows, k), heads, width, key_heads).read_encoded(0, rows)
+        assert np.array_equal(kept.codes.numpy().reshape(rows, -1), blocks.reshape(rows, -1))
+
+
 def test_layout_geometry():
     g = ggml_rows_geometry("ggml_q6_k", (10240, 2560))
     assert g.row_bytes == 10 * 210 and g.payload_bytes == 10240 * 2100
@@ -125,6 +235,20 @@ def test_layout_geometry():
     assert encoded_size("ggml_expert_q2_0_v1", "ggml_iq3_s", (512, 2560, 640)) == 512 * 1_871_872
     with pytest.raises(ValueError):
         ggml_rows_geometry("ggml_q4_k", (8, 100))
+    # GSQ-RCO IQ3_XXS's 2-bit gate/up formats: expert banks only (no dense route decodes them).
+    xxs = ggml_expert_geometry("ggml_expert_iq4_nl_v1", "ggml_iq2_xxs", (512, 2560, 640))
+    assert xxs.gate_row_bytes == 10 * 66 and xxs.record_bytes == 2 * 640 * 660 + 2560 * 360
+    xs = ggml_expert_geometry("ggml_expert_q2_0_v1", "ggml_iq2_xs", (512, 2560, 640))
+    assert xs.gate_row_bytes == 10 * 74 and xs.down_row_bytes == 10 * 18 and xs.record_stride % 4096 == 0
+    # Unsloth's Dynamic GGUFs store most layers' down matrices in Q5_0 (22-byte blocks of 32): down matrices only.
+    q5 = ggml_expert_geometry("ggml_expert_q5_0_v1", "ggml_iq4_xs", (512, 2560, 640))
+    assert q5.gate_row_bytes == 10 * 136 and q5.down_row_bytes == 20 * 22
+    assert q5.record_bytes == 2 * 640 * 1360 + 2560 * 440 and q5.record_stride % 4096 == 0
+    with pytest.raises(ValueError):
+        ggml_expert_geometry("ggml_expert_iq4_nl_v1", "ggml_q5_0", (512, 2560, 640))
+    for name in ("ggml_iq2_xxs", "ggml_iq2_xs", "ggml_q5_0"):
+        with pytest.raises(ValueError):
+            ggml_rows_geometry(name, (16, 2560))
 
 
 def test_tiles16_layout_is_a_block_permutation():

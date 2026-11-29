@@ -37,6 +37,9 @@ struct HyperConnectionParameters {
     LinearParameters down; // [rank (+ S), S*H]: down rows, then the injection rows when combining
     LinearParameters up;   // [S*H, rank]
     bool combine = false;
+    // The injection rows [S, S*H] as their own projection, where they cannot run as rows of down (another format
+    // or parent: a GGUF import's plain inject beside its Q8_0 down); down then holds the rank rows only.
+    std::optional<LinearParameters> inject;
 };
 
 struct AttentionParameters {
