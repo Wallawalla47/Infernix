@@ -28,11 +28,64 @@ def is_dspine(config: dict) -> bool:
     return config.get("architectures") == ["DSpineDraftModel"]
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(f"DSpine drafter: {message}")
+
+
+def _check_mathematics(raw: dict) -> int:
+    """The drafter's fixed mathematics, as Tencent's reference loader requires it (github.com/Tencent/DSpine,
+    dspine_mlx/config.py, at the revision docs/maintainer/dspine.md names) and as the engine's kernels implement it:
+    a checkpoint that asks for another form is refused here, not converted into an artifact that drafts with the wrong
+    mathematics. The refinement width (head_topk), which the engine reads, is returned. Not checked, as the reference
+    reads neither at inference: the code bridge's `kappa` and the refinement's `weight` (beyond >= 0), and the
+    training-only teacher fields."""
+    draft = raw["dflash_config"]
+    layers = int(raw["num_hidden_layers"])
+    _require(raw.get("attention_bias") in (None, False), "attention_bias must be false")
+    _require(raw.get("hidden_act") in (None, "silu"), f"unsupported hidden_act {raw.get('hidden_act')!r}")
+    _require(draft.get("selected_prefix_terminal") is False, "selected_prefix_terminal must be false")
+    _require(draft.get("selected_prefix_decode_mode") == "serial", "selected_prefix_decode_mode must be serial")
+    _require(draft.get("selected_prefix_feature_write_mode") == "independent",
+             "selected_prefix_feature_write_mode must be independent")
+    _require(draft.get("draft_block_causal") is True, "draft_block_causal must be true")
+    # The engine writes the bridge's features after every layer (dspine_path).
+    _require(draft.get("selected_prefix_feature_layers") == list(range(1, layers + 1)),
+             f"selected_prefix_feature_layers must name every layer 1..{layers}")
+    found = []
+    refine = draft.get("selected_prefix_last_write_refine")
+    if refine is not None:
+        _require(set(refine) == {"kind", "version", "head_topk", "weight"},
+                 f"selected_prefix_last_write_refine has unexpected keys: {sorted(refine)}")
+        _require(refine["kind"] == "exact_sender" and int(refine["version"]) == 1,
+                 "the last-write refinement must be exact_sender version 1")
+        _require(float(refine["weight"]) >= 0, "the refinement weight must be >= 0")
+        found.append(int(refine["head_topk"]))
+    second = raw.get("code_bridge_second_pass")
+    if second is not None:
+        _require(set(second) <= {"mode", "first_exact", "head_topk"},
+                 f"code_bridge_second_pass has unexpected keys: {sorted(second)}")
+        _require(second.get("mode") == "serial_table", "code_bridge_second_pass must be serial_table")
+        _require(int(second.get("first_exact", -1)) == layers - 1, "serial_table must redo the last layer only")
+        found.append(int(second["head_topk"]))
+    _require(bool(found), "the checkpoint names no refinement width (head_topk)")
+    _require(len(set(found)) == 1, f"refinement widths disagree: {found}")
+    return found[0]
+
+
+# The bridge tensors the artifact reads (build_model), and those the reference loader only checks: the disabled
+# terminal projection (`out`, all zero) and the version scalars (each 1).
+_BRIDGE_READ = {"codebook", "early_read_weights", "feature_write_weights", "gate.bias", "gate.weight",
+                "predecessor_gate.weight", "prev.weight", "read_weight"}
+_BRIDGE_VERSIONS = ("independent_write_version", "terminal_disabled_version")
+_MODEL_VERSIONS = ("draft_block_causal_version", "last_write_refine_version")
+
+
 def component_config(raw: dict) -> dict:
     """The stored config the engine's DSpine config reads (models/qwen3_5/config.cpp)."""
+    head_top_k = _check_mathematics(raw)
     draft = raw["dflash_config"]
     bridge = draft["selected_prefix_code_bridge"]
-    second = raw.get("code_bridge_second_pass", {})
     rope = raw.get("rope_parameters") or {"rope_theta": raw["rope_theta"]}
     out = {key: raw[key] for key in (
         "architectures", "model_type", "hidden_size", "intermediate_size", "num_attention_heads",
@@ -45,9 +98,24 @@ def component_config(raw: dict) -> dict:
         "code_size": bridge["code_size"],
         "rank": bridge["rank"],
         "bridge_eps": bridge["eps"],
-        "head_top_k": second.get("head_topk", draft.get("selected_prefix_last_write_refine", {}).get("head_topk")),
+        "head_top_k": head_top_k,
     }
     return out
+
+
+def check_bridge_tensors(store) -> None:
+    """Refuses a checkpoint whose bridge holds a tensor the artifact does not read, a nonzero terminal projection, or
+    a version scalar other than 1 (the reference loader's rules: such a checkpoint is another form of the drafter)."""
+    prefix = "selected_prefix_bridge."
+    names = [name for name in store.weight_map if name.startswith(prefix)]
+    extra = sorted(n[len(prefix):] for n in names
+                   if n[len(prefix):] not in _BRIDGE_READ | set(_BRIDGE_VERSIONS) | {"out.weight"})
+    _require(not extra, f"bridge tensors the artifact would drop: {extra}")
+    for name in [prefix + v for v in _BRIDGE_VERSIONS] + list(_MODEL_VERSIONS):
+        _require(store.has(name) and int(store.read_flat(name).reshape(-1)[0]) == 1, f"{name} must be 1")
+    if store.has(prefix + "out.weight"):
+        _require(not bool(store.read_flat(prefix + "out.weight").any()),
+                 "the terminal projection (out.weight) must be zero: the terminal path is disabled")
 
 
 def _codes(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -86,6 +154,7 @@ def build_model(store) -> Model:
     if not is_dspine(raw):
         raise ValueError("not a DSpineDraftModel checkpoint")
     config = component_config(raw)
+    check_bridge_tensors(store)
     h, vocab = config["hidden_size"], config["vocab_size"]
     bridge = config["dspine_config"]
     rank, code = bridge["rank"], bridge["code_size"]

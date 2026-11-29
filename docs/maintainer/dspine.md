@@ -64,7 +64,13 @@ context materialization read: 1.53 GiB, the fastest of the three formats measure
 The config accepts 32 query and 8 KV heads of 128, 5 or 6 layers (the fused context
 materialization), a rank that is a multiple of 32 up to 512, a block of 2 to 16, a trained window of
 2048, 4096 or 8192, norm epsilon `1e-6` and RoPE theta `1e7`, and the head's top 16; it refuses other
-values.
+values. The converter refuses, before anything is written, a checkpoint that asks for another form of the drafter's
+mathematics, with the rules Tencent's reference loader applies (`dspine_mlx/config.py` and `bridge.py`): no
+attention bias, SiLU, block-causal drafts, serial decoding with independent writes after every layer and no
+terminal path (its `out` projection all zero), the `exact_sender` last-write refinement (version 1) with one
+`serial_table` second pass that redoes the last layer only, one refinement width, version scalars of 1, and no
+bridge tensor the artifact would drop. Neither the code bridge's `kappa` nor the refinement's `weight` acts at
+inference there (training settings), so the converter does not read them.
 
 ## Conditioning and context
 
