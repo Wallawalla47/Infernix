@@ -1839,6 +1839,12 @@ public:
         for (std::uint32_t i = 0; i < lanes_.size(); ++i) { release(i); }
         binding_.reset();
         pending_.reset();
+        // A drafted round a failure left pending: the next commit would take its drafted branch (the failed round's
+        // tokens and frontier, and DFlash2's commit graph over its columns) for a new request's batch.
+        pending_draft_ = {};
+        // An open pause the failure kept poll_context from collecting: has_context_transaction() would stay true and
+        // every later binding throw (Flash-Next resets its own in both recovery paths).
+        pause_.reset();
     }
 
     bool recover() noexcept {
