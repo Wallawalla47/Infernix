@@ -348,9 +348,9 @@ int main() {
                           "Flash-Next refused --cpu-rates");
         for (const char* architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Inkling2LoopForCausalLM"}) {
             failures += check(refused_for(architecture, {"infernix-serve", "model.ninfer", "--cpu-rates", "saved"}),
-                              std::string(architecture) + " accepted --cpu-rates, which it never reads");
+                              (std::string(architecture) + " accepted --cpu-rates, which it never reads").c_str());
             failures += check(!refused_for(architecture, {"infernix-serve", "model.ninfer"}),
-                              std::string(architecture) + " refused the --cpu-rates default");
+                              (std::string(architecture) + " refused the --cpu-rates default").c_str());
         }
     }
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-a4-activations"}).expert_a4_activations &&
