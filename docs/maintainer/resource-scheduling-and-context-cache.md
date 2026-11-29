@@ -179,8 +179,10 @@ pass ran cold) the 4,096-token steps are -0.1..+1.3 %. The decode share cost the
 and the prompt's TTFT 47 %, so it is not kept.
 
 The fresh queue keeps FIFO tickets, and each blocked request can be successfully bypassed by at most C
-younger requests; a decision queued ahead of it (§5.4) is one of them. Each scan checks the queue head and
-at most C following candidates (the decisions among them first, in queue order); failed checks do not
+younger requests (by arrival); a decision admitted ahead of it (§5.4) is one of them, unless it took a
+decision lane while every general lane was busy. Each scan checks the queue head, the oldest request whose
+allowance is spent, and at most C following candidates (the decisions among them first, in queue order);
+nothing that arrived after a spent request is admitted on a lane it could use. Failed checks do not
 consume the allowance, and an incomplete scan continues in ticket order. Queue changes, actual
 capacity releases and completed transactions trigger a scan; a request that already failed under the
 same event is not quoted again, and ordinary decode does not reopen a scan. While the FIFO head
@@ -320,16 +322,24 @@ option, `ResolvedExecutionOptions::publish_endpoint` (below). The priority is bo
 decisions never starves another request.
 
 - **Queue.** A decision enters the fresh queue ahead of the waiting requests that are not decisions,
-  in arrival order among decisions (`Scheduler::enqueue`), and each request it passes is charged one
-  bypass of its FIFO allowance (§5.1). A decision stops behind a request whose allowance is spent, so
-  every waiting request is still admitted after at most C requests that arrived after it, decisions
-  included. Admitting a decision from the queue's head charges nobody again, and the admission scan
-  tries the decisions behind the head before the other candidates, in queue order (their ids need not
-  follow it).
+  in arrival order among decisions (`Scheduler::enqueue`). The place is a scan priority, not a bypass:
+  placing a request charges nobody, so a submission never changes an allowance while the worker admits
+  (an admission in flight once found its older request spent under it and failed the Engine). The FIFO
+  allowance (§5.1) follows arrival order (request ids): admitting a request charges each waiting request
+  that arrived before it, and nothing is admitted charged past a request whose allowance is spent
+  (`Scheduler::passes_spent`; the scan holds the oldest spent request, what arrived before it and the
+  decisions, and tries the spent request right after the head). So every waiting request is still
+  admitted after at most C requests that arrived after it took a lane it could have used, decisions
+  included. The admission scan tries the decisions behind the head before the other candidates, in
+  queue order (their ids need not follow it).
 - **Lanes.** `EngineOptions::decision_lanes` (`--decision-lanes`, which the server adds beside
   `--max-concurrency`) reserves the last lanes for decisions (`Scheduler::free_lane`). A decision
   takes a decision lane first and a general lane when they are all busy; no other request takes a
-  decision lane. A decision lane is an ordinary lane: its StateImage, buffers and Graph rows come
+  decision lane. A decision bound to a decision lane while every general lane is busy takes nothing a
+  waiting request could use: it charges nobody and passes even a spent allowance, so a question does
+  not wait for a generation behind a waiting request it could not displace. While a general lane is
+  free, a decision lane's admission is charged like any other (it draws on the same KV pool a waiting
+  request may need). A decision lane is an ordinary lane: its StateImage, buffers and Graph rows come
   out of the Device budget like any lane's; on the Qwen3.5 family startup logs the sequence planner's
   estimate of their cost in KV tokens. The default Device snapshot slots count only the general lanes,
   since a decision publishes no endpoint.

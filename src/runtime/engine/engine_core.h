@@ -361,8 +361,9 @@ public:
                 std::chrono::duration<double>(ready - constraint_started).count());
             prepare_seconds += std::chrono::duration<double>(ready - submitted).count();
             // The identity and the publication order are taken with the queue position, in one hold of the queue
-            // lock: ids then follow the queue's order (which the preemption victim choice, the candidate order and
-            // the paused order assume) whatever the grammar compile above took. A throw releases the lock, then the
+            // lock: ids then follow arrival into the queue (which the FIFO allowance, the preemption victim
+            // choice, the candidate order and the paused order assume) whatever the grammar compile above took;
+            // a decision's queue position is ahead of that order (Scheduler::enqueue). A throw releases the lock, then the
             // reserved capacity below.
             std::lock_guard lock(queue_mutex_);
             if (stopping_ || failed_) {
@@ -2205,7 +2206,21 @@ private:
             candidates = scheduler_.fresh_candidates(pending_, max_concurrency_);
         }
         for (const auto& request : candidates) {
-            const auto lane = free_lane(request->is_decision());
+            auto lane = free_lane(request->is_decision());
+            // The FIFO allowance (resource-scheduling §5.4): a decision bound to a decision lane while every
+            // general lane is busy takes nothing a waiting request could use, so it charges nobody and passes
+            // even a spent allowance; any other admission charges the requests that arrived before it and
+            // may not pass a spent one (it waits as for a lane).
+            bool charges = true;
+            if (lane && !restoring) {
+                const std::uint32_t general = max_concurrency_ - std::min(decision_lanes_, max_concurrency_);
+                if (request->is_decision() && *lane >= general && !free_lane(false)) {
+                    charges = false;
+                } else {
+                    std::lock_guard lock(queue_mutex_);
+                    if (Scheduling::passes_spent(pending_, *request, max_concurrency_)) { lane.reset(); }
+                }
+            }
             if (!admission_decision_) {
                 if (!restoring) {
                     scheduler_.admission_candidate_checked(request->id);
@@ -2332,7 +2347,7 @@ private:
                     std::erase(paused_, request);
                 } else {
                     std::lock_guard lock(queue_mutex_);
-                    scheduler_.admitted(pending_, *request, max_concurrency_);
+                    scheduler_.admitted(pending_, *request, max_concurrency_, charges);
                     std::erase(pending_, request);
                 }
                 request->model_state = EngineRequestState::Materializing;

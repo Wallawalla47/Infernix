@@ -534,47 +534,100 @@ void test_decisions_queue_first() {
     };
     require(ids() == std::vector<std::uint64_t>({2, 4, 1, 3}),
             "decisions were not queued ahead of other requests in arrival order");
-    // Each request a decision passed was charged one bypass of its FIFO allowance.
-    require(fresh[2]->admission_bypasses == 2 && fresh[3]->admission_bypasses == 1,
-            "passing a waiting request did not charge its bypass allowance");
+    // A place in the queue charges nobody: a submission never changes an allowance.
+    require(fresh[2]->admission_bypasses == 0 && fresh[3]->admission_bypasses == 0,
+            "queueing a decision charged the requests it was placed ahead of");
 
-    // Admitting the decision at the head charges nobody again.
+    // Admitting a decision charges each waiting request that arrived before it.
     Scheduler scheduler;
     scheduler.begin_admission_scan();
     const auto candidates = scheduler.fresh_candidates(fresh, 2);
     require(!candidates.empty() && candidates.front()->id == 2,
             "the queued decision was not the first admission candidate");
     scheduler.admitted(fresh, *fresh.front(), 2);
-    require(fresh[2]->admission_bypasses == 2 && fresh[3]->admission_bypasses == 1,
-            "admitting a queued decision counted as a FIFO bypass");
+    fresh.pop_front();
+    require(fresh[1]->admission_bypasses == 1 && fresh[2]->admission_bypasses == 0,
+            "admitting decision 2 did not charge request 1 alone");
+    scheduler.admitted(fresh, *fresh.front(), 2);
+    fresh.pop_front();
+    require(fresh[0]->admission_bypasses == 2 && fresh[1]->admission_bypasses == 1,
+            "admitting decision 4 did not charge requests 1 and 3");
+}
+
+void test_decision_during_an_admission_fails_nothing() {
+    // Requests 1 and 2 wait; the worker's scan picks both, request 1 cannot bind yet and request 2 binds. Two
+    // decisions submitted while it binds must not spend request 1's allowance under that admission: that made
+    // `admitted` throw, and the worker failed every request (CR-01).
+    std::deque<RequestPtr> fresh;
+    Scheduler::enqueue(fresh, request(1), 2);
+    Scheduler::enqueue(fresh, request(2), 2);
+    Scheduler scheduler;
+    scheduler.begin_admission_scan();
+    const auto candidates = scheduler.fresh_candidates(fresh, 2);
+    require(candidates.size() == 2, "the scan did not pick both waiting requests");
+    Scheduler::enqueue(fresh, decision(3), 2);
+    Scheduler::enqueue(fresh, decision(4), 2);
+    const auto second = std::find_if(fresh.begin(), fresh.end(), [](const auto& item) { return item->id == 2; });
+    try {
+        scheduler.admitted(fresh, **second, 2);
+    } catch (const std::logic_error&) {
+        throw std::runtime_error("decisions submitted during an admission made it exceed the FIFO allowance");
+    }
+    const auto first = std::find_if(fresh.begin(), fresh.end(), [](const auto& item) { return item->id == 1; });
+    require((*first)->admission_bypasses == 1,
+            "request 1 was not charged exactly once, for request 2's admission");
 }
 
 void test_decisions_keep_the_fifo_bound() {
-    // A stream of decisions passes a waiting request at most `concurrency` times: later ones queue
-    // behind it, in arrival order.
+    // A stream of decisions queues ahead of a waiting request, in arrival order, and passes it at most
+    // `concurrency` times on lanes it could use.
     std::deque<RequestPtr> fresh;
     Scheduler::enqueue(fresh, request(1), 2);
     for (std::uint64_t id = 2; id <= 6; ++id) { Scheduler::enqueue(fresh, decision(id), 2); }
     std::vector<std::uint64_t> order;
     for (const auto& item : fresh) { order.push_back(item->id); }
-    require(order == std::vector<std::uint64_t>({2, 3, 1, 4, 5, 6}),
-            "a stream of decisions passed a waiting request beyond its FIFO allowance");
+    require(order == std::vector<std::uint64_t>({2, 3, 4, 5, 6, 1}),
+            "decisions were not queued ahead of the waiting request in arrival order");
+    const RequestPtr waiting = fresh.back();
 
-    // A request that arrives after the stream is passed only by the decisions after it.
-    Scheduler::enqueue(fresh, request(7), 2);
-    Scheduler::enqueue(fresh, decision(8), 2);
-    require(fresh[5]->id == 6 && fresh[6]->id == 8 && fresh[7]->id == 7,
-            "a decision did not queue after the decisions ahead of it");
-
-    // The admission scan stops at the request whose allowance is spent: no decision behind it is a
-    // candidate, so the exhausted request is admitted before them.
+    // Decisions 2 and 3 take lanes request 1 could use: each charges it.
     Scheduler scheduler;
+    for (int i = 0; i < 2; ++i) {
+        require(!Scheduler::passes_spent(fresh, *fresh.front(), 2), "a decision was barred before the bound");
+        scheduler.admitted(fresh, *fresh.front(), 2);
+        fresh.pop_front();
+    }
+    require(waiting->admission_bypasses == 2, "the waiting request was not charged by each decision's admission");
+    require(Scheduler::passes_spent(fresh, *fresh.front(), 2),
+            "decision 4 may still take a lane the spent request could use");
+    require(!Scheduler::passes_spent(fresh, *waiting, 2), "the spent request was barred by itself");
+    bool threw = false;
+    try {
+        scheduler.admitted(fresh, *fresh.front(), 2);
+    } catch (const std::logic_error&) { threw = true; }
+    require(threw, "a charged admission passed a spent allowance");
+
+    // The scan tries the spent request right after the head, ahead of the capped rest, so a free general
+    // lane goes to it however many decisions queue ahead.
+    for (std::uint64_t id = 7; id <= 10; ++id) { Scheduler::enqueue(fresh, decision(id), 2); }
     scheduler.begin_admission_scan();
-    fresh.pop_front();
-    fresh.pop_front();
     const auto candidates = scheduler.fresh_candidates(fresh, 2);
-    require(candidates.size() == 1 && candidates.front()->id == 1,
-            "a decision was an admission candidate ahead of a request whose allowance was spent");
+    require(candidates.size() >= 2 && candidates[0]->id == 4 && candidates[1]->id == 1,
+            "the spent request was not tried right after the head");
+
+    // The decisions stay candidates: one bound to a decision lane while every general lane is busy passes
+    // the spent request uncharged (CR-03).
+    scheduler.admitted(fresh, *fresh.front(), 2, false);
+    fresh.pop_front();
+    require(waiting->admission_bypasses == 2, "an uncharged decision-lane admission charged the spent request");
+
+    // A request that arrives after the spent one is not a candidate, even with the decisions gone.
+    while (fresh.front()->is_decision()) { fresh.pop_front(); }
+    Scheduler::enqueue(fresh, request(11), 2);
+    scheduler.begin_admission_scan();
+    const auto later = scheduler.fresh_candidates(fresh, 2);
+    require(later.size() == 1 && later.front()->id == 1,
+            "a request that arrived after the spent one was an admission candidate");
 }
 
 void test_decisions_keep_their_queue_order_in_the_scan() {
@@ -708,6 +761,7 @@ int main() {
         test_finished_resident_is_a_pending_release();
         test_decode_and_control_membership();
         test_decisions_queue_first();
+        test_decision_during_an_admission_fails_nothing();
         test_decisions_keep_the_fifo_bound();
         test_decisions_keep_their_queue_order_in_the_scan();
         test_decision_lanes();

@@ -121,20 +121,32 @@ public:
     }
 
     // Decisions (Request::is_decision) enter the fresh queue ahead of the waiting requests that are not
-    // decisions, in arrival order among themselves, and each request a decision passes is charged one
-    // bypass of its FIFO allowance (`concurrency`, as fresh_candidates and admitted charge a younger
-    // admission): a decision stops behind a request whose allowance is spent. So every waiting request is
-    // still admitted after at most `concurrency` requests that arrived after it, decisions included
-    // (resource-scheduling §5.1 and §5.4), however many decisions arrive.
-    static void enqueue(std::deque<RequestPtr>& fresh, RequestPtr request, std::uint32_t concurrency) {
+    // decisions, in arrival order among themselves; the others append. A place in the queue is a priority
+    // to be scanned, not a bypass: placing a request charges nobody. The FIFO allowance follows arrival
+    // (ids follow it): an admission charges each waiting request that arrived before it (admitted), and a
+    // request may not be admitted past one whose allowance is spent (passes_spent). Only the Engine's worker
+    // admits, so only it changes an allowance, and a submission cannot spend one under an admission in
+    // flight. Every waiting request is admitted after at most `concurrency` requests that arrived after it
+    // took a lane it could have used (resource-scheduling §5.1 and §5.4), however many decisions arrive.
+    static void enqueue(std::deque<RequestPtr>& fresh, RequestPtr request, std::uint32_t /*concurrency*/) {
         if (!request->is_decision()) {
             fresh.push_back(std::move(request));
             return;
         }
         std::size_t at = fresh.size();
-        while (at > 0 && !fresh[at - 1]->is_decision() && fresh[at - 1]->admission_bypasses < concurrency) { --at; }
-        for (std::size_t i = at; i < fresh.size(); ++i) { ++fresh[i]->admission_bypasses; }
+        while (at > 0 && !fresh[at - 1]->is_decision()) { --at; }
         fresh.insert(fresh.begin() + static_cast<std::ptrdiff_t>(at), std::move(request));
+    }
+
+    // Whether admitting `request` would pass a waiting request whose allowance is spent: one that arrived
+    // before it and that `concurrency` admissions already passed. Such a request may not take a lane a
+    // waiting request could use; the Engine lets a decision take a decision lane then only while no general
+    // lane is free, uncharged (admitted, `charges` false).
+    [[nodiscard]] static bool passes_spent(const std::deque<RequestPtr>& fresh, const Request& request,
+                                           std::uint32_t concurrency) noexcept {
+        return std::any_of(fresh.begin(), fresh.end(), [&](const auto& waiting) {
+            return waiting->id < request.id && waiting->admission_bypasses >= concurrency;
+        });
     }
 
     // The lane a request may bind. The last `decision_lanes` lanes take only decisions; a decision
@@ -272,35 +284,50 @@ public:
             return candidates;
         }
         admission_scan_head_ = fresh.front()->id;
-        std::size_t limit    = fresh.size();
-        for (std::size_t i = 0; i < fresh.size(); ++i) {
-            if (fresh[i]->admission_bypasses >= concurrency) {
-                limit = i + 1;
-                break;
-            }
+        // The oldest waiting request whose allowance is spent: nothing that arrived after it may be admitted
+        // charged (passes_spent), so the scan holds it, what arrived before it, and the decisions, which may
+        // still take a decision lane uncharged while no general lane is free.
+        std::optional<std::uint64_t> spent;
+        for (const auto& request : fresh) {
+            if (request->admission_bypasses >= concurrency && (!spent || request->id < *spent)) { spent = request->id; }
         }
+        const auto eligible = [&](const Request& request) {
+            return !spent || request.id <= *spent || request.is_decision();
+        };
         if (admission_scan_requested_) {
             admission_scan_remaining_.clear();
-            for (std::size_t i = 0; i < limit; ++i) {
-                admission_scan_remaining_.push_back(fresh[i]->id);
+            for (const auto& request : fresh) {
+                if (eligible(*request)) { admission_scan_remaining_.push_back(request->id); }
             }
             admission_scan_requested_ = false;
         } else {
             // Cancellation and a newly exhausted bypass allowance can remove eligibility
             // while the pass is in progress. Keep tickets, not queue positions or iterators.
             std::erase_if(admission_scan_remaining_, [&](std::uint64_t id) {
-                return std::none_of(fresh.begin(), fresh.begin() + limit,
-                                    [id](const auto& request) { return request->id == id; });
+                return std::none_of(fresh.begin(), fresh.end(),
+                                    [&](const auto& request) { return request->id == id && eligible(*request); });
             });
         }
         if (admission_scan_remaining_.empty()) { return candidates; }
+        const auto remaining = [&](const RequestPtr& request) {
+            return std::find(admission_scan_remaining_.begin(), admission_scan_remaining_.end(), request->id) !=
+                   admission_scan_remaining_.end();
+        };
         candidates.push_back(fresh.front());
+        // The spent request itself is always tried, ahead of the capped rest: nothing that arrived after it may
+        // take a lane it could use, so leaving it out would leave a free general lane idle behind it.
+        const auto spent_request = spent ? std::find_if(fresh.begin(), fresh.end(),
+                                                        [&](const auto& request) { return request->id == *spent; })
+                                         : fresh.end();
+        if (spent_request != fresh.end() && spent_request != fresh.begin() && remaining(*spent_request)) {
+            candidates.push_back(*spent_request);
+        }
         // Behind the head: the decisions first, in queue order (their place is their priority, and ids no
         // longer follow it), then the other requests in the rotation after the last one checked.
         std::vector<RequestPtr> decisions, younger;
-        for (std::size_t i = 1; i < limit; ++i) {
-            if (std::find(admission_scan_remaining_.begin(), admission_scan_remaining_.end(),
-                          fresh[i]->id) != admission_scan_remaining_.end()) {
+        for (std::size_t i = 1; i < fresh.size(); ++i) {
+            if (fresh.begin() + static_cast<std::ptrdiff_t>(i) == spent_request) { continue; }
+            if (eligible(*fresh[i]) && remaining(fresh[i])) {
                 (fresh[i]->is_decision() ? decisions : younger).push_back(fresh[i]);
             }
         }
@@ -316,19 +343,24 @@ public:
         return candidates;
     }
 
-    void admitted(const std::deque<RequestPtr>& fresh, const Request& admitted,
-                  std::uint32_t concurrency) {
-        for (const auto& skipped : fresh) {
-            if (skipped->id == admitted.id) {
-                service_order_.push_back(admitted.id);
-                return;
-            }
-            if (skipped->admission_bypasses >= concurrency) {
+    // `admitted` leaves the fresh queue and each waiting request that arrived before it is charged one
+    // bypass. `charges` false (a decision bound to a decision lane while no general lane was free: it took
+    // nothing a waiting request could use) charges nobody. The worker checks passes_spent before it binds,
+    // and only the worker changes allowances, so a spent allowance here is a broken invariant.
+    void admitted(const std::deque<RequestPtr>& fresh, const Request& admitted, std::uint32_t concurrency,
+                  bool charges = true) {
+        if (std::none_of(fresh.begin(), fresh.end(), [&](const auto& request) { return request->id == admitted.id; })) {
+            throw std::logic_error("admitted request is absent from the fresh queue");
+        }
+        if (charges) {
+            if (passes_spent(fresh, admitted, concurrency)) {
                 throw std::logic_error("fresh admission exceeded the FIFO bypass allowance");
             }
-            ++skipped->admission_bypasses;
+            for (const auto& skipped : fresh) {
+                if (skipped->id < admitted.id) { ++skipped->admission_bypasses; }
+            }
         }
-        throw std::logic_error("admitted request is absent from the fresh queue");
+        service_order_.push_back(admitted.id);
     }
 
     // Bounded service under KV pressure (resource-scheduling §5.1): while admitted requests
