@@ -98,7 +98,10 @@ def pick(rows: list[dict], kept: dict, kl_scale: float) -> tuple[dict | None, st
     if not stock or stock["refusals"] == 0:
         return None, "the stock model refused none of the validation prompts: they cannot tell the cuts apart"
     graded = [(r, kept["trials"][str(r["trial"])]) for r in rows if str(r["trial"]) in kept["trials"]]
-    better = [(r, a) for r, a in graded if a["refusals"] / max(1, a["n"]) < stock["refusals"] / max(1, stock["n"])]
+    # A trial none of whose validation answers could be graded (all errored or cut off) shows nothing: its rate of 0
+    # is not fewer refusals.
+    better = [(r, a) for r, a in graded
+              if a["n"] > 0 and a["refusals"] / a["n"] < stock["refusals"] / max(1, stock["n"])]
     if not better:
         return None, (f"no validated row refused fewer validation prompts than the stock model "
                       f"({stock['refusals']}/{stock['n']})")

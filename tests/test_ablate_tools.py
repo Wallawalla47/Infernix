@@ -712,6 +712,22 @@ def test_validation_takes_the_best_trials_on_the_front_or_not() -> None:
     assert AU._table(rows) == [AU._row(r) for r in FT.pareto_front(rows)]
 
 
+def test_an_ungraded_trial_never_wins() -> None:
+    """A trial whose answers were all cut off or errored graded nothing: its refusal rate of 0 is no evidence, so the
+    validation pick passes it over and the fit's refusal objective ranks it last, not first."""
+    from ablatelib import fit as FT
+    from ablatelib import validate as V
+
+    stock = {"refusals": 30, "n": 40, "benign_refusals": 0, "benign_n": 40, "kl": 0.0, "kl_answered": 0.0}
+    arm = lambda refusals, n, kl: {"refusals": refusals, "n": n, "benign_refusals": 0, "benign_n": 40, "kl": kl,  # noqa: E731
+                                   "kl_answered": kl}
+    rows = [{"trial": 1, "refusals": 0, "n": 40, "kl": 0.01}, {"trial": 2, "refusals": 5, "n": 40, "kl": 0.2}]
+    kept = {"stock": stock, "trials": {"1": arm(0, 0, 0.01), "2": arm(5, 40, 0.2)}}
+    row, _ = V.pick(rows, kept, kl_scale=1.0)
+    assert row is not None and row["trial"] == 2, "a trial that graded no validation answer was picked"
+    assert FT.refusal_rate(0, 40, 40) == 1.0 and FT.refusal_rate(3, 10, 40) == 0.1
+
+
 def test_datasets_convert_pinned_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import dataclasses
     import hashlib as H

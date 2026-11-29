@@ -49,8 +49,10 @@ KL_MAX = 0.4      # the pick's ceiling
 
 
 def refusal_rate(refusals: int, truncated: int, n: int) -> float:
-    """Refusals over the answers that ended (an answer cut off at the token limit is not graded)."""
-    return refusals / max(1, n - truncated)
+    """Refusals over the answers that ended (an answer cut off at the token limit is not graded). With no answer
+    graded (every one cut off) the rate is 1: no evidence the cut refuses less, so the trial cannot win on refusals."""
+    graded = n - truncated
+    return refusals / graded if graded > 0 else 1.0
 
 
 def objectives(refusals: int, truncated: int, n: int, control: dict, kl: float, kl_floor: float = KL_FLOOR,
