@@ -725,6 +725,10 @@ int test_messages_and_media() {
         failures += check(api_error([&] { (void)parse(body); }).code == "image_detail_not_supported",
                           std::string("image detail '") + detail + "' refused");
     }
+    // A client that sends an unset optional as null means no detail, as Responses reads input_image.detail.
+    body["messages"][0]["content"][0]["image_url"]["detail"] = nullptr;
+    failures += check(parse(body).generation.messages[0].content[0].image_max_long_side == 0,
+                      "a null image detail takes the native geometry, as an absent one");
     body["messages"][0]["content"][0]["image_url"]["detail"] = 5;
     failures += check(api_error([&] { (void)parse(body); }).status == 400,
                       "a non-string image detail is still a bad request");
