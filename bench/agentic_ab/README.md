@@ -156,6 +156,7 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
 | `AB_LAUNCH_BAT` | `<AB_DEPLOY>\LaunchQwen3.8-27B-official-dflash2-ngram.bat`; one of the two is required |
 | `AB_DEPLOY` | none (the folder holding the launch .bat) |
 | `AB_MODEL` | the model path in the launch bat |
+| `AB_CONTROL_MODEL` | the control arm's model file, when its engine reads its own artifact of the same model (NInfer's Inkling 2 conversion); default `AB_MODEL` |
 | `AB_TREATMENT_EXE` | `build-windows\apps\Release\infernix-serve.exe` in this checkout |
 | `AB_CONTROL_EXE` | `bench\agentic_ab\control\build\apps\Release\ninfer-serve.exe` |
 | `AB_TREATMENT_EXTRA_FLAGS` | none; `--switch --name=value ...`, a value replacing the bat's |

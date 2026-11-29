@@ -55,6 +55,9 @@ DEPLOY = os.environ.get("AB_DEPLOY")
 LAUNCH_BAT = os.environ.get("AB_LAUNCH_BAT") or (
     os.path.join(DEPLOY, "LaunchQwen3.8-27B-official-dflash2-ngram.bat") if DEPLOY else None)
 MODEL = os.environ.get("AB_MODEL")  # default: the model path in the launch bat
+# The control arm's model file, when the control engine reads its own artifact of the same model (NInfer's
+# Inkling 2 conversion): default, the treatment's.
+CONTROL_MODEL = os.environ.get("AB_CONTROL_MODEL")
 TREATMENT_EXE = os.environ.get("AB_TREATMENT_EXE",
                                os.path.join(REPO, "build-windows", "apps", "Release",
                                             "infernix-serve.exe"))
@@ -1086,7 +1089,7 @@ def run_seed(seed, plan, run_dir, arms, model, flags, config, ctx):
     if "control" in arms:
         ctrl = set_flag(flags["control"], "--max-context", str(ctx))
         config["control_flags"] = ctrl
-        starts["control"], f = run_arm("control", CONTROL_EXE, model, ctrl, plan, run_dir, ctx)
+        starts["control"], f = run_arm("control", CONTROL_EXE, CONTROL_MODEL or model, ctrl, plan, run_dir, ctx)
         failures += f
     config["total_seconds"] = time.time() - t0
     with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
@@ -1183,9 +1186,10 @@ def main():
             raise SystemExit("missing serve executable or engine config: %s" % exe)
 
     t0 = time.time()
-    ctx = args.ctx or (calibrate_ctx(model, without(ctrl_flags, {"--max-context"}), bat_ctx, out_dir)
+    ctx = args.ctx or (calibrate_ctx(CONTROL_MODEL or model, without(ctrl_flags, {"--max-context"}), bat_ctx, out_dir)
                        if "control" in arms else bat_ctx)
-    config = {"launch_bat": LAUNCH_BAT, "model": model, "treatment_exe": TREATMENT_EXE,
+    config = {"launch_bat": LAUNCH_BAT, "model": model, "control_model": CONTROL_MODEL or model,
+              "treatment_exe": TREATMENT_EXE,
               "control_exe": CONTROL_EXE, "treatment_flags": treat_flags,
               "alt_extra_flags": ALT_EXTRA_FLAGS if "alt" in arms else None,
               "alt_exe": ALT_EXE if "alt" in arms else None,
