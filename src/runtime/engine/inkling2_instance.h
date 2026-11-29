@@ -4,6 +4,7 @@
 // parameters, its own frontend and its Program. The Engine drives it with the common EngineCore.
 
 #include "artifact/reader.h"
+#include "core/vram_budget.h"
 #include "infernix/types.h"
 #include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/frontend/frontend.h"
@@ -43,6 +44,14 @@ struct ConstructedInkling2 {
     ModelMetadata model_metadata;
     EngineOptions options;
 };
+
+// What a start's KV pool, the Program's other buffers and the headroom must fit in, read from `vram` (`retry`: the
+// startup retry's extra headroom): the value the pool is sized in, kv_sizing_bytes less the adapters. An automatic
+// pool sized to it always fits; it is not free_device_bytes, against which a start whose OS budget was below free
+// device memory refused its own automatic pool (the headroom comes off free device memory, the budget margin off the
+// budget). For an explicit capacity the two are the same value.
+[[nodiscard]] std::uint64_t inkling2_kv_fit_bytes(const VramSnapshot& vram, bool automatic, std::uint64_t headroom,
+                                                  std::uint64_t retry, std::uint64_t adapter_bytes);
 
 // True when the artifact's text component is Inkling2LoopForCausalLM.
 [[nodiscard]] bool artifact_is_inkling2(const artifact::Reader& reader);

@@ -210,6 +210,13 @@ std::string read_text(const std::filesystem::path& path) {
 
 } // namespace
 
+std::uint64_t inkling2_kv_fit_bytes(const VramSnapshot& vram, bool automatic, std::uint64_t headroom, std::uint64_t retry,
+                                    std::uint64_t adapter_bytes) {
+    const std::uint64_t bytes =
+        kv_sizing_bytes(vram, automatic, static_cast<std::size_t>(headroom + retry), static_cast<std::size_t>(retry));
+    return bytes > adapter_bytes ? bytes - adapter_bytes : 0U;
+}
+
 bool artifact_is_inkling2(const artifact::Reader& reader) { return models::inkling2::is_inkling2(reader); }
 
 bool artifact_has_inkling2_drafter(const artifact::Reader& reader) {
@@ -587,9 +594,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     // the adapters, allocated with the Parameters. `retry`: the startup retry's extra headroom.
     const bool automatic = options.kv_capacity.mode == KvCapacityMode::Automatic;
     const auto sizing_of = [&](const VramSnapshot& s, std::uint64_t retry) -> std::uint64_t {
-        const std::uint64_t bytes = kv_sizing_bytes(s, automatic, static_cast<std::size_t>(headroom + retry),
-                                                    static_cast<std::size_t>(retry));
-        return bytes > adapter_bytes ? bytes - adapter_bytes : 0U;
+        return inkling2_kv_fit_bytes(s, automatic, headroom, retry, adapter_bytes);
     };
     if (planned != nullptr) {
         // Engine::plan: the memory a start reads after its weights, so the largest context and the pool are the start's.
@@ -623,7 +628,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         // --kv-capacity or --max-concurrency that does not fit is refused here, as its start would fail).
         const HostMemorySnapshot host = host_memory_snapshot();
         plan_readings(*planned, device.props.name, vram, host, options);
-        const std::uint64_t free_now = free_device_bytes(vram);
+        // Against what the pool was sized in (inkling2_kv_fit_bytes, before the weights and adapters).
+        const std::uint64_t free_now = inkling2_kv_fit_bytes(vram, automatic, headroom, 0, 0);
         const std::uint64_t used     = planned->vram.planned_bytes + headroom;
         planned->vram.left_bytes     = free_now > used ? free_now - used : 0;
         if (used > free_now) {
@@ -691,11 +697,13 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
             options.context_cache.host_growth_capacity_bytes.reset();
             if (tier.ceiling > tier.bytes) { options.context_cache.host_growth_capacity_bytes = tier.ceiling; }
         }
-        const std::uint64_t free_now = free_device_bytes(now) > adapter_bytes ? free_device_bytes(now) - adapter_bytes : 0;
         pool_sizing_bytes = sizing_of(now, 0);
         program.kv_pages  = pool_pages(options, program, model->config(), pool_sizing_bytes, headroom);
         const models::inkling2::ProgramDevicePlan sized = models::inkling2::Program::plan_device(program, model->config());
-        // An explicit context or capacity that does not fit is refused here, with its figures, before any allocation.
+        // An explicit context or capacity that does not fit is refused here, with its figures, before any allocation:
+        // checked against what the pool was sized in (an automatic pool always fits it, unless one lane's context
+        // alone does not).
+        const std::uint64_t free_now = pool_sizing_bytes;
         if (sized.fixed_bytes() + headroom > free_now) {
             const std::uint64_t mib = 1ULL << 20U;
             throw std::runtime_error(
