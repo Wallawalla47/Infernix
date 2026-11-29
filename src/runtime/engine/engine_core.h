@@ -733,6 +733,9 @@ private:
         bool restoring = false;
         std::vector<SourceCandidate> sources;
         std::size_t current = 0;
+        // Whether its admission charges the FIFO allowance (Scheduler::admitted), decided once with the lane it
+        // was quoted for: a kept decision is not re-judged against lanes that freed since.
+        bool charges = true;
     };
 
     [[nodiscard]] std::optional<GenerationTimingObservation>
@@ -2211,8 +2214,12 @@ private:
             // general lane is busy takes nothing a waiting request could use, so it charges nobody and passes
             // even a spent allowance; any other admission charges the requests that arrived before it and
             // may not pass a spent one (it waits as for a lane).
+            // Judged once, when the admission decision is made; a kept one (its binding's context transaction spans
+            // cycles) keeps its judgement and its lane check above.
             bool charges = true;
-            if (lane && !restoring) {
+            if (admission_decision_) {
+                charges = admission_decision_->charges;
+            } else if (lane && !restoring) {
                 const std::uint32_t general = max_concurrency_ - std::min(decision_lanes_, max_concurrency_);
                 if (request->is_decision() && *lane >= general && !free_lane(false)) {
                     charges = false;
@@ -2266,7 +2273,7 @@ private:
                     request->admission_observed                = true;
                 }
                 admission_decision_.emplace(
-                    AdmissionDecision{request, restoring, std::move(sources), 0});
+                    AdmissionDecision{request, restoring, std::move(sources), 0, charges});
             }
             auto& decision = *admission_decision_;
             ContextResourceUsage shortage;
