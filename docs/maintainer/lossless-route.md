@@ -472,7 +472,7 @@ the artifact and the declared steps, so a reference survives rebuilds like `--lo
 ## 5. The noise twin
 
 **Attribution.** `EngineOptions::lossless_noise_units` (`ops::LosslessNoiseUnit`: elementwise, attention,
-Flash-Next's own operations, the delta rule, MoE, RoPE, linear, GGUF) confines the noise to chosen groups of
+Flash-Next's own operations, the delta rule, MoE, RoPE, linear, GGUF, Inkling 2's own operations) confines the noise to chosen groups of
 operations, and `lossless_noise_scale` thins it: every rounding moves from its nearest neighbour to the other
 with that share of the twin's probability (`infernix-certify prefill --lossless --noise-seed N --noise-units
 LIST --noise-scale S`). With the noise in one group at a time, the twin's KL splits by group; with all groups
@@ -487,4 +487,17 @@ dtypes, off by at most one unit in the last place at every rounding and by nothi
 from the route is the model's own sensitivity to rounding, the noise floor of every route measured against it.
 `infernix_lossless_linear_test` checks it against the exact oracle: every output one of its exact
 value's two neighbours, as often away from zero as the discarded fractions predict, the same bits for
-one seed.
+one seed. Inkling 2's operations (2026-11-29, `LosslessNoiseUnit::Inkling2`) take it at every rounding of
+`lossless_inkling2.cu` (its binary32 and BF16 roundings through `noise_scalar.cuh`): a product's, a sum's and a
+BF16 rounding's residual exact in binary64, a quotient's the exact remainder over the divisor, a root's and a
+function's from their binary64 or double-double values (`cr_tanh`'s two short cuts, below 2^-13 and beyond 9.1,
+from binary64 `tanh`); its activation quantizers keep their codes, as the Qwen families' do. Its projections,
+attention products and adapters are the linear group's. `cr_rsqrt`'s near-midpoint branch, which the Qwen
+families share, takes the noise from that change on (it had kept its nearest value); a Qwen twin's bits change
+there only: a root whose binary64 value lies within 2^-51 of a midpoint, about one root in 2^27. `infernix_lossless_inkling2_test`
+checks the scalar forms on 2^20 operand pairs against their exact values (each result the nearest value or its
+neighbour on the exact value's side, as many moved as the discarded fractions predict), then replays every
+exact-oracle case with a seed: each output within 16 units in the last place of the exact result, an attention
+probability within the bound its logits' units give (one BF16 unit of a logit moves its probability by up to
+e^unit, tens of units at the logits' magnitudes), outputs that move in every rounding operation, none in the
+quantizers and copies, none with the noise confined to other groups, and the oracle's bits again without it.

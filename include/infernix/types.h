@@ -845,7 +845,7 @@ struct EngineOptions {
     std::uint64_t lossless_noise_seed  = 0;
     // The attribution of the noise (ops::LosslessNoiseUnit): the bit mask of the operation groups the noise
     // applies to (default all) and its strength in (0, 1] (default full), both with a nonzero seed only.
-    std::uint32_t lossless_noise_units = 0xFFU;
+    std::uint32_t lossless_noise_units = 0x1FFU; // every group (ops::kAllLosslessNoiseUnits)
     float lossless_noise_scale         = 1.0F;
     // Qwen3.8-Flash-Next artifacts whose routed experts offer 4-bit activations as an option (only
     // nvidia/Qwen3.8-Flash-Next-FP4-Local, whose experts NVIDIA calibrated for them): run the routed

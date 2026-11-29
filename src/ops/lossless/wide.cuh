@@ -235,6 +235,16 @@ __device__ std::uint32_t round_magnitude(const std::uint32_t (&mag)[Words], int 
 // normal range (a sum of binary32 products: 2^-298 to 2^276). The top 64 bits give a binary64 within 2^-53 of the
 // value, its sqrt within 2^-52 of the root; when that interval holds a rounding midpoint m (25 significant bits) the
 // root is above m exactly when the value is above m^2, compared exactly.
+// The noise twin (noise.cuh) of a correctly rounded root r, y its binary64 value (within 2^-52 of the root): r moved
+// to the root's other neighbour with the probability of its distance from it.
+__device__ __forceinline__ float sqrt_noise(float r, double y) {
+    if (!noise_active() || y == static_cast<double>(r) || isinf(r)) { return r; }
+    const float n = nextafterf(r, y > static_cast<double>(r) ? INFINITY : -INFINITY);
+    if (isinf(n)) { return r; }
+    const double fraction = (y - static_cast<double>(r)) / (static_cast<double>(n) - static_cast<double>(r));
+    return noise_moves(fraction, noise_mix(static_cast<std::uint64_t>(__double_as_longlong(y)))) ? n : r;
+}
+
 template <int Words>
 __device__ float sqrt_magnitude(const std::uint32_t (&mag)[Words], int unit) {
     int top = -1;
@@ -259,7 +269,7 @@ __device__ float sqrt_magnitude(const std::uint32_t (&mag)[Words], int unit) {
     const double y = sqrt(v);
     const float a = __double2float_rn(y - y * 0x1p-51), b = __double2float_rn(y + y * 0x1p-51);
     const float out = __double2float_rn(y);
-    if (a == b && a == out) { return out; }
+    if (a == b && a == out) { return sqrt_noise(out, y); }
     // The candidates out and its neighbour on y's side; m their midpoint, M m's 25-bit integer: m = M 2^em.
     const float other = y > static_cast<double>(out) ? nextafterf(out, INFINITY) : nextafterf(out, -INFINITY);
     const double m    = (static_cast<double>(out) + static_cast<double>(other)) / 2;
@@ -296,8 +306,8 @@ __device__ float sqrt_magnitude(const std::uint32_t (&mag)[Words], int unit) {
         }
     }
     const bool other_above = static_cast<double>(other) > static_cast<double>(out);
-    if (cmp == 0) { return (__float_as_uint(out) & 1U) == 0 ? out : other; }
-    return (cmp > 0) == other_above ? other : out;
+    if (cmp == 0) { return sqrt_noise((__float_as_uint(out) & 1U) == 0 ? out : other, y); }
+    return sqrt_noise((cmp > 0) == other_above ? other : out, y);
 }
 
 // Words of F32Sum's accumulator: every binary32 (2^-149 to 2^128) and the carries of a few thousand terms.

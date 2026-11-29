@@ -396,6 +396,7 @@ void set_noise_seed_linear(unsigned long long seed, float scale);
 void set_noise_seed_linear_ggml_i(unsigned long long seed, float scale);
 void set_noise_seed_linear_ggml_k(unsigned long long seed, float scale);
 void set_noise_seed_lora(unsigned long long seed, float scale);
+void set_noise_seed_inkling2(unsigned long long seed, float scale);
 } // namespace lossless
 
 void lossless_set_noise(std::uint64_t seed, std::uint32_t units, float scale) {
@@ -412,6 +413,7 @@ void lossless_set_noise(std::uint64_t seed, std::uint32_t units, float scale) {
     lossless::set_noise_seed_lora(pick(LosslessNoiseUnit::Linear), scale);
     lossless::set_noise_seed_linear_ggml_i(pick(LosslessNoiseUnit::Gguf), scale);
     lossless::set_noise_seed_linear_ggml_k(pick(LosslessNoiseUnit::Gguf), scale);
+    lossless::set_noise_seed_inkling2(pick(LosslessNoiseUnit::Inkling2), scale);
 }
 
 void lossless_set_noise_seed(std::uint64_t seed) { lossless_set_noise(seed, kAllLosslessNoiseUnits, 1.0F); }

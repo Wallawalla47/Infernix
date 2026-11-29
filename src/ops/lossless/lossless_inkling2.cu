@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "ops/common/canonical_math.h"
 #include "ops/lossless/cr_math.cuh"
+#include "ops/lossless/noise_scalar.cuh"
 #include "ops/lossless/wide.cuh"
 
 #include <cuda_bf16.h>
@@ -16,17 +17,26 @@
 // lossless-route.md §2b), each correctly rounded: IEEE binary32 multiplies, adds and divisions are __fmul_rn /
 // __fadd_rn / __fdiv_rn, a BF16 rounding of an exact binary32 value __float2bfloat16_rn, sums exact (wide.cuh) and
 // rounded once, transcendental functions cr_math.cuh's, a softmax element its quotient's correct rounding (decided
-// by an error bound in binary64, otherwise in double-double).
+// by an error bound in binary64, otherwise in double-double). With the noise twin's seed (noise.cuh,
+// LosslessNoiseUnit::Inkling2) each of those roundings is its exact value's stochastic rounding instead (mul_n and the
+// other _n forms of noise_scalar.cuh; the sums', the roots', the functions' and the quotients' in wide.cuh and
+// cr_math.cuh); the activation quantizers keep their codes, as the Qwen families' do.
 
 namespace infernix::ops {
 namespace {
 
+using lossless::add_n;
+using lossless::bf16_n;
 using lossless::DD;
+using lossless::div_n;
+using lossless::f32_n;
 using lossless::F32Sum;
 using lossless::kF32SumWords;
 using lossless::kProductSumUnit;
 using lossless::kProductSumWords;
+using lossless::mul_n;
 using lossless::ProductSum;
+using lossless::rcp_n;
 using lossless::round_magnitude;
 
 void require(bool condition, const char* message) {
@@ -53,7 +63,7 @@ __device__ __forceinline__ void store(void* out, bool fp32, std::size_t i, float
     if (fp32) {
         static_cast<float*>(out)[i] = v;
     } else {
-        static_cast<std::uint16_t*>(out)[i] = bf16_bits_rn(v);
+        static_cast<std::uint16_t*>(out)[i] = bf16_n(v);
     }
 }
 
@@ -87,7 +97,7 @@ __device__ float row_mean_of_squares(const void* x, bool fp32, std::size_t base,
     sum.clear();
     for (int i = lane; i < width; i += 32) {
         const float v = load(x, fp32, base + static_cast<std::size_t>(i));
-        sum.add(__fmul_rn(v, v));
+        sum.add(mul_n(v, v));
     }
     sum.acc.warp_sum();
     const bool nan = __any_sync(0xFFFFFFFFU, sum.nan), inf = __any_sync(0xFFFFFFFFU, sum.pos_inf);
@@ -111,10 +121,10 @@ __global__ void rmsnorm_kernel(const void* x, bool x_fp32, int x_ld, const std::
     if (row >= rows) { return; }
     const std::size_t xb = static_cast<std::size_t>(row) * x_ld, ob = static_cast<std::size_t>(row) * out_ld;
     const float m = row_mean_of_squares(x, x_fp32, xb, width, lane);
-    const float r = lossless::cr_rsqrt(__fadd_rn(m, eps));
+    const float r = lossless::cr_rsqrt(add_n(m, eps));
     for (int i = lane; i < width; i += 32) {
-        float v = __fmul_rn(load(x, x_fp32, xb + i), r);
-        if (w != nullptr) { v = __fmul_rn(bf16_bits_float(w[i]), v); }
+        float v = mul_n(load(x, x_fp32, xb + i), r);
+        if (w != nullptr) { v = mul_n(bf16_bits_float(w[i]), v); }
         store(out, out_fp32, ob + i, v);
     }
 }
@@ -214,7 +224,7 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(MixArgs a) {
         sq.clear();
         for (int i = static_cast<int>(threadIdx.x); i < H; i += kMixThreads) {
             const float v = load(a.source[j], a.fp32[j], base + i);
-            sq.add(__fmul_rn(v, v));
+            sq.add(mul_n(v, v));
         }
         nan = __syncthreads_or(sq.nan ? 1 : 0) != 0;
         inf = __syncthreads_or(sq.pos_inf ? 1 : 0) != 0;
@@ -234,7 +244,7 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(MixArgs a) {
                 const bool sticky = lossless::divide_small(mag, static_cast<std::uint32_t>(H));
                 m = __uint_as_float(round_magnitude(mag, -150 - 64, false, false, sticky));
             }
-            r[j] = lossless::cr_rsqrt(__fadd_rn(m, 1e-6F));
+            r[j] = lossless::cr_rsqrt(add_n(m, 1e-6F));
         }
         __syncthreads();
     }
@@ -246,14 +256,14 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(MixArgs a) {
             ProductSum dot;
             dot.clear();
             for (int i = static_cast<int>(threadIdx.x); i < H; i += kMixThreads) {
-                const float n = __fmul_rn(load(a.source[j], a.fp32[j], base + i), r[j]);
+                const float n = mul_n(load(a.source[j], a.fp32[j], base + i), r[j]);
                 dot.add(a.queries[static_cast<std::size_t>(q) * H + i], n);
             }
             const bool nan = __syncthreads_or(dot.nan ? 1 : 0) != 0, pinf = __syncthreads_or(dot.pos_inf ? 1 : 0) != 0,
                        ninf = __syncthreads_or(dot.neg_inf ? 1 : 0) != 0;
             block_sum<kProductSumWords>(dot.acc, scratch);
             dot.nan = nan, dot.pos_inf = pinf, dot.neg_inf = ninf;
-            l[j] = __fmul_rn(dot.result(), a.scale);
+            l[j] = mul_n(dot.result(), a.scale);
         }
         if (threadIdx.x == 0) { softmax_small(l, a.sources, p[q]); }
         __syncthreads();
@@ -262,7 +272,7 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(MixArgs a) {
     for (int i = static_cast<int>(threadIdx.x); i < H; i += kMixThreads) {
         float n[kMaxMixSources];
         for (int j = 0; j < a.sources; ++j) {
-            n[j] = __fmul_rn(load(a.source[j], a.fp32[j], static_cast<std::size_t>(t) * a.ld[j] + i), r[j]);
+            n[j] = mul_n(load(a.source[j], a.fp32[j], static_cast<std::size_t>(t) * a.ld[j] + i), r[j]);
         }
         for (int q = 0; q < a.query_count; ++q) {
             ProductSum s;
@@ -280,7 +290,7 @@ __global__ void message_gate_kernel(const float* forget, const float* gain, cons
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < count;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
         const float f = lossless::cr_tanh(forget[i]), g = lossless::cr_tanh(gain[i]);
-        out[i]        = __fadd_rn(__fmul_rn(__fadd_rn(1.0F, -f), x[i]), __fmul_rn(g, m[i]));
+        out[i]        = add_n(mul_n(add_n(1.0F, -f), x[i]), mul_n(g, m[i]));
     }
 }
 
@@ -305,7 +315,7 @@ __global__ void clip_kernel(const std::uint16_t* x, int x_ld, const std::uint16_
         y[k]        = 0.0F;
         if (i < D) {
             const float v = bf16_bits_float(x[xb + i]);
-            y[k] = scale != nullptr ? __fmul_rn(v, bf16_bits_float(scale[static_cast<std::size_t>(h) * D + i])) : v;
+            y[k] = scale != nullptr ? mul_n(v, bf16_bits_float(scale[static_cast<std::size_t>(h) * D + i])) : v;
             sq.add(y[k], y[k]);
         }
     }
@@ -320,20 +330,20 @@ __global__ void clip_kernel(const std::uint16_t* x, int x_ld, const std::uint16_
         (void)sq.acc.finish(mag);
         nu = lossless::sqrt_magnitude(mag, kProductSumUnit);
     }
-    float c = __fmul_rn(__frcp_rn(__fadd_rn(nu, 1e-6F)), threshold);
+    float c = mul_n(rcp_n(add_n(nu, 1e-6F)), threshold);
     c       = c > 1.0F ? 1.0F : c; // clamp(max=1) keeps a NaN
     float tau = 1.0F;
     if (positions != nullptr) {
-        float q = __fdiv_rn(static_cast<float>(positions[t] + 1), floor_value);
+        float q = div_n(static_cast<float>(positions[t] + 1), floor_value);
         q       = q < 1.0F ? 1.0F : q;
-        tau     = __fadd_rn(1.0F, __fmul_rn(alpha, lossless::cr_log(q)));
+        tau     = add_n(1.0F, mul_n(alpha, lossless::cr_log(q)));
     }
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int i = lane + 32 * k;
         if (i >= D) { continue; }
-        std::uint16_t o = bf16_bits_rn(__fmul_rn(y[k], c));
-        if (positions != nullptr) { o = bf16_bits_rn(__fmul_rn(bf16_bits_float(o), tau)); }
+        std::uint16_t o = bf16_n(mul_n(y[k], c));
+        if (positions != nullptr) { o = bf16_n(mul_n(bf16_bits_float(o), tau)); }
         out[ob + i] = o;
     }
 }
@@ -349,11 +359,11 @@ __global__ void conv_kernel(const std::uint16_t* x, int x_ld, const std::uint16_
     F32Sum s;
     s.clear();
     for (int d = 0; d < k && d <= t; ++d) {
-        s.add(__fmul_rn(bf16_bits_float(taps[static_cast<std::size_t>(d) * C + c]),
-                        bf16_bits_float(x[static_cast<std::size_t>(t - d) * x_ld + c])));
+        s.add(mul_n(bf16_bits_float(taps[static_cast<std::size_t>(d) * C + c]),
+                    bf16_bits_float(x[static_cast<std::size_t>(t - d) * x_ld + c])));
     }
     const float xt = bf16_bits_float(x[static_cast<std::size_t>(t) * x_ld + c]);
-    out[static_cast<std::size_t>(t) * out_ld + c] = bf16_bits_rn(__fdiv_rn(__fadd_rn(s.result(), xt), divisor));
+    out[static_cast<std::size_t>(t) * out_ld + c] = bf16_n(div_n(add_n(s.result(), xt), divisor));
 }
 
 __global__ void dynamic_conv_kernel(const std::uint16_t* x, int x_ld, const std::uint16_t* dynamic, int dyn_ld,
@@ -366,13 +376,13 @@ __global__ void dynamic_conv_kernel(const std::uint16_t* x, int x_ld, const std:
     F32Sum s;
     s.clear();
     for (int d = 0; d < k; ++d) {
-        const float w = __fadd_rn(bf16_bits_float(taps[static_cast<std::size_t>(d) * C + c]),
-                                  bf16_bits_float(dynamic[static_cast<std::size_t>(t) * dyn_ld + h * k + d]));
+        const float w = add_n(bf16_bits_float(taps[static_cast<std::size_t>(d) * C + c]),
+                              bf16_bits_float(dynamic[static_cast<std::size_t>(t) * dyn_ld + h * k + d]));
         const float v = d <= t ? bf16_bits_float(x[static_cast<std::size_t>(t - d) * x_ld + c]) : 0.0F;
-        s.add(__fmul_rn(v, w));
+        s.add(mul_n(v, w));
     }
     const float xt = bf16_bits_float(x[static_cast<std::size_t>(t) * x_ld + c]);
-    out[static_cast<std::size_t>(t) * out_ld + c] = bf16_bits_rn(__fdiv_rn(__fadd_rn(s.result(), xt), divisor));
+    out[static_cast<std::size_t>(t) * out_ld + c] = bf16_n(div_n(add_n(s.result(), xt), divisor));
 }
 
 // ---------------------------------------------------------------------------------------------- elementwise
@@ -383,7 +393,7 @@ __global__ void sigmoid_gate_kernel(const std::uint16_t* o, const std::uint16_t*
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
         const std::int64_t t = i / width, e = i % width;
         const float s        = lossless::cr_sigmoid(bf16_bits_float(g[t * g_ld + e]));
-        out[t * out_ld + e]  = bf16_bits_rn(__fmul_rn(bf16_bits_float(o[t * o_ld + e]), s));
+        out[t * out_ld + e]  = bf16_n(mul_n(bf16_bits_float(o[t * o_ld + e]), s));
     }
 }
 
@@ -394,11 +404,15 @@ __global__ void add_kernel(const void* a, bool a_fp32, const void* b, bool b_fp3
         const double x = static_cast<double>(load(a, a_fp32, i)), y = static_cast<double>(load(b, b_fp32, i));
         if (out_fp32 || via_fp32) {
             // Both inputs are binary32 values, so binary64's rounding of the sum rounds again to the binary32 one.
-            const float f = __double2float_rn(__dadd_rn(x, y));
+            float f = __double2float_rn(__dadd_rn(x, y));
+            if (lossless::noise_active()) {
+                const DD s = lossless::dd_two_sum(x, y); // exact: x + y = s.hi + s.lo
+                f          = lossless::f32_noise(f, (s.hi - static_cast<double>(f)) + s.lo, lossless::value_key(s.hi, s.lo));
+            }
             store(out, out_fp32, i, f);
         } else {
             const DD s = lossless::dd_two_sum(x, y); // exact: x + y = s.hi + s.lo
-            static_cast<std::uint16_t*>(out)[i] = lossless::bf16_rne_of_dd(s);
+            static_cast<std::uint16_t*>(out)[i] = lossless::bf16_of_dd(s);
         }
     }
 }
@@ -413,7 +427,7 @@ __global__ void convert_kernel(const void* x, bool x_fp32, void* out, bool out_f
 __global__ void softcap_kernel(const float* x, float cap, float* out, std::int64_t count) {
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < count;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-        out[i] = __fmul_rn(lossless::cr_tanh(__fdiv_rn(x[i], cap)), cap);
+        out[i] = mul_n(lossless::cr_tanh(div_n(x[i], cap)), cap);
     }
 }
 
@@ -421,7 +435,7 @@ __global__ void softcap_kernel(const float* x, float cap, float* out, std::int64
 __global__ void softcap_bf16_kernel(const std::uint16_t* x, float cap, float* out, std::int64_t count) {
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < count;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-        out[i] = __fmul_rn(lossless::cr_tanh(__fdiv_rn(bf16_bits_float(x[i]), cap)), cap);
+        out[i] = mul_n(lossless::cr_tanh(div_n(bf16_bits_float(x[i]), cap)), cap);
     }
 }
 
@@ -449,7 +463,7 @@ __device__ __forceinline__ float relative_bias(const float (&r)[kMaxRelative], i
                                                int extent, int d) {
     F32Sum s;
     s.clear();
-    for (int c = 0; c < rel; ++c) { s.add(__fmul_rn(r[c], bf16_bits_float(table[static_cast<std::size_t>(c) * extent + d]))); }
+    for (int c = 0; c < rel; ++c) { s.add(mul_n(r[c], bf16_bits_float(table[static_cast<std::size_t>(c) * extent + d]))); }
     std::uint32_t mag[kF32SumWords];
     const bool negative = s.acc.finish(mag);
     if (s.nan || (s.pos_inf && s.neg_inf)) { return NAN; }
@@ -517,11 +531,11 @@ __global__ void __launch_bounds__(kProbsThreads) probs_kernel(ProbsArgs a) {
     bool nan     = isnan(m);
     for (int j = lo + lane; j <= hi; j += kProbsThreads) {
         const double prod = static_cast<double>(bf16_bits_float(row[j])) * static_cast<double>(a.scale); // exact
-        float v           = bf16_bits_float(lossless::bf16_rne_of_double(prod));
+        float v           = bf16_bits_float(lossless::bf16_of_double(prod));
         const int d       = P - j;
         if (d < a.extent) {
             const double sum = static_cast<double>(v) + static_cast<double>(relative_bias(r, a.rel, a.table, a.extent, d));
-            v                = bf16_bits_float(lossless::bf16_rne_of_double(sum)); // two BF16 values: exact in binary64
+            v                = bf16_bits_float(lossless::bf16_of_double(sum)); // two BF16 values: exact in binary64
         }
         row[j] = static_cast<std::uint16_t>(__float_as_uint(v) >> 16);
         nan    = nan || isnan(v);
@@ -582,11 +596,11 @@ __global__ void __launch_bounds__(kProbsThreads) probs_kernel(ProbsArgs a) {
         const double d = static_cast<double>(bf16_bits_float(row[j])) - static_cast<double>(m);
         float p;
         if (!undecided) {
-            p = __double2float_rn((d < -745.0 ? 0.0 : exp(d)) / S); // decided in pass 3
+            p = f32_n((d < -745.0 ? 0.0 : exp(d)) / S); // decided in pass 3 (its twin: the same value's draw)
         } else {
             p = dd_quotient(d < -700.0 ? DD{0.0, 0.0} : lossless::dd_exp(d), sd, hi - lo + 2);
         }
-        row[j] = bf16_bits_rn(p);
+        row[j] = bf16_n(p);
     }
 }
 
@@ -609,7 +623,7 @@ __global__ void __launch_bounds__(32 * kRouterWarps)
     if (t >= columns) { return; }
     const float* l = logits + static_cast<std::size_t>(t) * logits_ld;
     for (int e = lane; e < experts; e += 32) {
-        const float key = __fadd_rn(lossless::cr_sigmoid(l[e]), bias[e]);
+        const float key = add_n(lossless::cr_sigmoid(l[e]), bias[e]);
         keys[warp][e]   = key != key ? -INFINITY : key;
     }
     __syncwarp();
@@ -630,9 +644,9 @@ __global__ void __launch_bounds__(32 * kRouterWarps)
         F32Sum sum;
         sum.clear();
         for (int j = 0; j < top_k; ++j) { sum.add(sel[warp][j]); }
-        const float den = __fadd_rn(sum.result(), 1e-20F);
+        const float den = add_n(sum.result(), 1e-20F);
         for (int j = 0; j < top_k; ++j) {
-            weights[static_cast<std::size_t>(t) * weights_ld + j] = __fmul_rn(__fdiv_rn(sel[warp][j], den), scaling);
+            weights[static_cast<std::size_t>(t) * weights_ld + j] = mul_n(div_n(sel[warp][j], den), scaling);
             ids[static_cast<std::size_t>(t) * ids_ld + j]         = sel_id[warp][j];
         }
     }
@@ -709,7 +723,7 @@ __global__ void mxfp8_kernel(const std::uint16_t* x, int x_ld, const std::int32_
 // ---------------------------------------------------------------------------------------------- experts
 
 __device__ __forceinline__ float softcap_rn(float v, float cap) {
-    return __fmul_rn(lossless::cr_tanh(__fdiv_rn(v, cap)), cap);
+    return mul_n(lossless::cr_tanh(div_n(v, cap)), cap);
 }
 
 __global__ void swiglu_kernel(const std::uint16_t* gate_up, int gu_ld, const float* gamma, float gate_cap,
@@ -719,8 +733,8 @@ __global__ void swiglu_kernel(const std::uint16_t* gate_up, int gu_ld, const flo
     const int c = static_cast<int>(i / I), e = static_cast<int>(i % I);
     const float g = bf16_bits_float(gate_up[static_cast<std::size_t>(c) * gu_ld + 2 * e]);
     const float u = bf16_bits_float(gate_up[static_cast<std::size_t>(c) * gu_ld + 2 * e + 1]);
-    const float a = __fmul_rn(softcap_rn(g, gate_cap), lossless::cr_sigmoid(g));
-    out[static_cast<std::size_t>(c) * out_ld + e] = bf16_bits_rn(__fmul_rn(__fmul_rn(a, softcap_rn(u, up_cap)), gamma[c]));
+    const float a = mul_n(softcap_rn(g, gate_cap), lossless::cr_sigmoid(g));
+    out[static_cast<std::size_t>(c) * out_ld + e] = bf16_n(mul_n(mul_n(a, softcap_rn(u, up_cap)), gamma[c]));
 }
 
 __global__ void combine_kernel(const std::uint16_t* y, int y_ld, const std::int32_t* slot_column, int top_k,
@@ -731,9 +745,9 @@ __global__ void combine_kernel(const std::uint16_t* y, int y_ld, const std::int3
     float v = 0.0F;
     for (int j = 0; j < top_k; ++j) {
         const int col = slot_column[static_cast<std::size_t>(t) * top_k + j];
-        v             = __fadd_rn(v, bf16_bits_float(y[static_cast<std::size_t>(col) * y_ld + e]));
+        v             = add_n(v, bf16_bits_float(y[static_cast<std::size_t>(col) * y_ld + e]));
     }
-    out[static_cast<std::size_t>(t) * out_ld + e] = bf16_bits_rn(v);
+    out[static_cast<std::size_t>(t) * out_ld + e] = bf16_n(v);
 }
 
 __global__ void heads_kernel(const std::uint16_t* x, int x_ld, int D, int heads, int T, bool transposed, int stride,
@@ -1196,3 +1210,6 @@ void lossless_inkling2_softcap(const Tensor& x, float cap, Tensor& out, cudaStre
 }
 
 } // namespace infernix::ops
+
+// This unit's copy of the noise twin's seed (ops/lossless/noise.cuh; LosslessNoiseUnit::Inkling2).
+INFERNIX_LOSSLESS_NOISE_UNIT(inkling2)

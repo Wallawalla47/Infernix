@@ -304,12 +304,18 @@ __device__ inline DD dd_tanh(float x) {
 }
 
 // Correctly rounded binary32 tanh. Below 2^-13 in magnitude tanh(x) lies within |x|^3 / 3 < 2^-26 |x| of x, under
-// a quarter of x's ulp below it, so it rounds to x; beyond 9.1, 1 - tanh(x) < 2e^-18.2 < 2^-25 rounds to +-1.
+// a quarter of x's ulp below it, so it rounds to x; beyond 9.1, 1 - tanh(x) < 2e^-18.2 < 2^-25 rounds to +-1. The
+// noise twin takes both residuals from tanh's binary64 value (within a few 2^-53 of tanh(x) relative: the noise's
+// fraction within about 2^-28 of its exact value's).
 __device__ inline float cr_tanh(float x) {
     if (isnan(x)) { return x; }
     const float a = fabsf(x);
-    if (a < 0x1p-13F) { return x; }
-    if (a > 9.1F) { return copysignf(1.0F, x); }
+    if (a < 0x1p-13F || a > 9.1F) {
+        const float r = a < 0x1p-13F ? x : copysignf(1.0F, x);
+        if (!noise_active()) { return r; }
+        const double y = tanh(static_cast<double>(x));
+        return f32_noise(r, y - static_cast<double>(r), value_key(y));
+    }
     const double y = tanh(static_cast<double>(x));
     float out;
     if (certain_f32(y, fabs(y) * kDoubleErr, out)) { return out; }
@@ -422,8 +428,9 @@ __device__ inline float cr_rsqrt(float v) {
     const bool above  = diff.hi > 0.0 || (diff.hi == 0.0 && diff.lo > 0.0);
     const bool tie    = diff.hi == 0.0 && diff.lo == 0.0;
     const bool other_above = static_cast<double>(other) > o;
-    if (tie) { return (__float_as_uint(out) & 1U) == 0 ? out : other; }
-    return above == other_above ? other : out;
+    // The noise twin (noise.cuh) of the near-midpoint decision, as certain_f32 gives the others theirs.
+    const float decided = tie ? ((__float_as_uint(out) & 1U) == 0 ? out : other) : (above == other_above ? other : out);
+    return f32_noise(decided, y - static_cast<double>(decided), value_key(y));
 }
 
 } // namespace infernix::ops::lossless

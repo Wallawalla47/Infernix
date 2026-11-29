@@ -276,11 +276,6 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
            "the design reference (--reference) is the lossless route's causal scoring");
     refuse(options.lossless_noise_seed != 0 && (!options.lossless || options.purpose != EnginePurpose::CausalScoring),
            "the noise twin (lossless_noise_seed) is the lossless route's causal scoring");
-    // Inkling 2's own lossless kernels (ops/lossless/lossless_inkling2.cu) round to nearest only: a seed would perturb
-    // the shared linear kernels alone, a twin of no defined noise level.
-    refuse(options.lossless_noise_seed != 0,
-           "the noise twin (lossless_noise_seed, --noise-seed) is built for the Qwen families' lossless kernels, not "
-           "Inkling 2's");
     refuse(!(options.lossless_noise_scale > 0.0F && options.lossless_noise_scale <= 1.0F),
            "lossless_noise_scale must be in (0, 1]");
     // The other families' options, which nothing on Inkling 2's path reads (docs/inkling2-mini.md, "Not supported").

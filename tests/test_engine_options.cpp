@@ -1,5 +1,6 @@
 // Engine option combinations the Engine rejects before it reads any artifact.
 #include "infernix/engine.h"
+#include "infernix/ops/lossless_ops.h"
 
 #include <cuda_runtime.h>
 
@@ -42,6 +43,9 @@ int main() {
     }
     int failures = 0;
     infernix::EngineOptions options;
+    // The noise twin's default groups are every group the lossless ops have (Inkling 2's included).
+    failures += check(options.lossless_noise_units == infernix::ops::kAllLosslessNoiseUnits,
+                      "EngineOptions::lossless_noise_units does not default to every noise group");
     // Both artifact extensions name the same container; any other is rejected before reading.
     for (const char* artifact : {"absent-artifact.infernix", "absent-artifact.ninfer"}) {
         bool invalid_argument  = false;

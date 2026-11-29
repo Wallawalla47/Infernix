@@ -38,8 +38,10 @@ enum class LosslessNoiseUnit : std::uint32_t {
     Rope        = 1U << 5,
     Linear      = 1U << 6, // every projection and the head
     Gguf        = 1U << 7, // the GGUF-format projections
+    Inkling2    = 1U << 8, // Inkling 2's own operations (norms, mixes, gates, clips, convolutions, its attention
+                           // probabilities, routing, the experts' activation and combine, the head's softcap)
 };
-inline constexpr std::uint32_t kAllLosslessNoiseUnits = 0xFFU;
+inline constexpr std::uint32_t kAllLosslessNoiseUnits = 0x1FFU;
 void lossless_set_noise(std::uint64_t seed, std::uint32_t units, float scale);
 
 /**

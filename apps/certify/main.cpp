@@ -110,7 +110,7 @@ struct Options {
     bool lossless              = false; // prefill: score on the exact route (lossless, --design, --noise-seed)
     bool design                = false;
     std::uint64_t noise_seed   = 0;
-    std::uint32_t noise_units  = 0xFFU; // the operation groups the noise applies to (ops::LosslessNoiseUnit)
+    std::uint32_t noise_units  = 0x1FFU; // the operation groups the noise applies to (ops::LosslessNoiseUnit): all
     float noise_scale          = 1.0F;  // its strength
     std::string kv             = "bf16";
     std::string logits         = "fp32"; // --logits-dtype, every route and reference
@@ -161,13 +161,13 @@ Integer parse_integer(std::string_view text, const char* label) {
 }
 
 // A comma-separated list of the noise twin's operation groups (ops::LosslessNoiseUnit): elementwise, attention,
-// flash, deltarule, moe, rope, linear, gguf; "all".
+// flash, deltarule, moe, rope, linear, gguf, inkling2; "all".
 std::uint32_t parse_noise_units(std::string_view list) {
     std::uint32_t mask = 0;
     while (!list.empty()) {
         const std::size_t comma = list.find(',');
         const std::string_view name = list.substr(0, comma);
-        if (name == "all") { mask |= 0xFFU; }
+        if (name == "all") { mask |= 0x1FFU; }
         else if (name == "elementwise") { mask |= 1U << 0; }
         else if (name == "attention") { mask |= 1U << 1; }
         else if (name == "flash") { mask |= 1U << 2; }
@@ -176,6 +176,7 @@ std::uint32_t parse_noise_units(std::string_view list) {
         else if (name == "rope") { mask |= 1U << 5; }
         else if (name == "linear") { mask |= 1U << 6; }
         else if (name == "gguf") { mask |= 1U << 7; }
+        else if (name == "inkling2") { mask |= 1U << 8; }
         else { throw std::invalid_argument("--noise-units: unknown group " + std::string(name)); }
         list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
     }
