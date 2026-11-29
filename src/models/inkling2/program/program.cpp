@@ -1835,6 +1835,18 @@ public:
         return out;
     }
 
+    // A draft as the host stages it into the verify call, whatever drafted it (DSpark's Markov steps, the DFlash2
+    // companion's selector, one row or several): an id outside the vocabulary (a non-finite drafter state) would make the
+    // verify call's embedding gather read outside its table, and nothing downstream checks it. It becomes token 0 with
+    // confidence 0, which the automatic draft length stops at; verification decides what any draft is worth, so the
+    // output does not change.
+    void stage_draft(TokenId& token, float& probability) const noexcept {
+        if (token < 0 || token >= vocab_) {
+            token       = 0;
+            probability = 0.0F;
+        }
+    }
+
     void release_all() noexcept {
         for (std::uint32_t i = 0; i < lanes_.size(); ++i) { release(i); }
         binding_.reset();
@@ -3022,6 +3034,7 @@ private:
             drafts[static_cast<std::size_t>(i)]        = dflash2_ ? dflash2_->host_tokens()[i] : drafter_->host_tokens()[i];
             probabilities[static_cast<std::size_t>(i)] =
                 dflash2_ ? dflash2_->host_probabilities()[i] : drafter_->host_probabilities()[i];
+            stage_draft(drafts[static_cast<std::size_t>(i)], probabilities[static_cast<std::size_t>(i)]);
         }
         std::int32_t k = steps;
         if (o_.draft_tokens_auto) {
@@ -3376,6 +3389,7 @@ private:
                 drafts[b][static_cast<std::size_t>(i)] = dflash2_ ? dflash2_->host_tokens(row)[i] : drafter_->host_tokens(row)[i];
                 probabilities[b][static_cast<std::size_t>(i)] =
                     dflash2_ ? dflash2_->host_probabilities(row)[i] : drafter_->host_probabilities(row)[i];
+                stage_draft(drafts[b][static_cast<std::size_t>(i)], probabilities[b][static_cast<std::size_t>(i)]);
             }
         }
         // The round's columns, n (K + 1), and each row's share of its n x K drafts (a fixed --draft-tokens: K = all it
