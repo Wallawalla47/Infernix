@@ -556,10 +556,41 @@ void test_tap_page_reuse(const TextConfig& c) {
                                                        (evicted ? "an evicted block" : "a released lane") + ")");
         cache.forget_capture(id);
     }
+
+    // A capture forgotten while it still copies (ProgramImpl::prefix_release of a lane with a capture in flight)
+    // keeps no result once it lands: nothing would ever read or erase it, so each such release leaked one.
+    cache.clear();
+    {
+        auto reservation = pool.reserve(1);
+        require(reservation.has_value(), "a page for the forgotten capture");
+        std::vector<DeviceKVPageLease> pages;
+        pages.reserve(1);
+        pool.materialize(*reservation, 1, pages);
+        hold_producer();
+        PrefixCache::Capture tap;
+        tap.id        = ++id;
+        tap.frontier  = 10;
+        tap.tail.assign(10, 7);
+        tap.tail_page = pages[0].handle();
+        tap.kind      = pc::SnapshotKind::Tap;
+        tap.claim     = cache.index().estimate_priority(0, 10, true);
+        tap.meta.frontier = 10;
+        require(cache.capture(0, std::move(tap), producer), "the forgotten tap reserves its Host slabs");
+        const std::size_t known = cache.known_captures();
+        cache.forget_capture(id); // the lane's release, before the copy lands
+        cache.order_page_reuse(pages);
+        pages.clear();
+        publish_pinned_word(ready, round);
+        CUDA_CHECK(cudaStreamSynchronize(producer));
+        cache.drain();
+        require(!cache.capture_result(id) && cache.known_captures() == known,
+                "a capture forgotten before it landed kept its result (a leak a release with a capture in flight)");
+    }
     cache.clear();
     CUDA_CHECK(cudaStreamDestroy(producer));
     CUDA_CHECK(cudaStreamDestroy(compute));
-    std::printf("tap page reuse: the next writer waits for the tap's copy after a lane release and a block eviction\n");
+    std::printf("tap page reuse: the next writer waits for the tap's copy after a lane release and a block eviction; "
+                "a capture forgotten in flight keeps no result\n");
 }
 
 } // namespace
