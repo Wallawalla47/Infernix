@@ -37,6 +37,10 @@ bits. Measured quality on IQ3_S, FP4-Local and the 27B, against the exact model:
 | **Qwen3.8-27B** | | | | |
 | [NInfer](https://github.com/Neroued/ninfer) `40dec5ff3` (the same NVFP4 artifact) | 13 % sooner at 8K, 1.8-2.5× from 128K | +14-48 % (own drafters), +1-2 % without | 1.7 s vs 4.6 s | 11.3 vs 22.5 min |
 | [Ignis](https://github.com/gpillon/ignis) v0.11.1 (its own NVFP4 conversion)³ | Ignis 8 % sooner at 8K, 1.3× from 128K | −3 % at 8K, +2-10 % from 128K | 1.7 s vs 2.4 s | level: 11.3 vs 11.4 min |
+| **Inkling 2 Mini** (replay only, 2026-11-29)⁴ | | | | |
+| NInfer `22c225b60` (its own artifact) | | +13 % (one request), −4 % batched | NInfer sooner: 0.8 s vs 0.7 s | 5.5 vs 6.0 min |
+| Basalt v0.6.0 (its own pack) | | Basalt 15 % faster | 0.8 s vs 1.3 s | level: 5.5 vs 5.6 min |
+| llama.cpp b12844 (ggml-org's NVFP4 GGUF) | | 2.5× faster | 0.8 s vs 5.6 s | 5.5 vs 17.0 min |
 
 1. Basalt reads its n-gram table from the SSD here (`ple-io direct`): in RAM it does not fit beside its
    experts. With its experts at 8 bits as Strata and Basalt run them in decode (`--a8-activations`),
@@ -51,6 +55,9 @@ bits. Measured quality on IQ3_S, FP4-Local and the 27B, against the exact model:
 3. Ignis reads only NInfer's older container format, so it ran its own conversion, at its shipped
    defaults: an `hq-e8-2b` KV cache, FP8 weights outside the NVFP4 layers and FP8 attention in prompts,
    where Infernix and NInfer keep INT8 KV and 16-bit attention. Its quality was not measured.
+4. Each engine its own file of the release: NInfer's adds static W4A4 multipliers and runs FP8 KV (its Inkling
+   attention has no INT8 profile) with no prompt cache in RAM; Basalt and llama.cpp hold the dense projections in
+   Q8_0 where the release keeps them at 16 bits ([below](#inkling-2-mini-infernix-vs-ninfer-basalt-and-llamacpp)).
 
 ## Activation precision
 
@@ -412,6 +419,58 @@ one-request runs drafted the same tokens and ran 0.1-0.2 % faster). The two draf
 verify widths change the target's arithmetic), which moves a cell of 24 prompts by about ±3 %, the size of most
 differences at two to eight requests. DSpine's own batch lengths and width costs were measured and none
 beat DFlash2's ([DSpine](../maintainer/dspine.md)).
+
+## Inkling 2 Mini: Infernix vs NInfer, Basalt and llama.cpp
+
+2026-11-29, agentic replay only (the same rig and workload as the other models': three seeds, two requests at a time,
+262,144-token context). Each engine serves Thinking Machines' release
+([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) from its own file with
+its own DSpark drafter and an 8-bit KV cache:
+
+| Engine | File | KV | Prompt cache |
+|---|---|---|---|
+| Infernix `05d4bf8d0` | [Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix): the release's weights unchanged | INT8 (the sliding windows too) | 67.8 GiB in RAM |
+| NInfer `22c225b60` with a Windows port | [Inkling-2-Mini-NInfer](https://huggingface.co/neroued/Inkling-2-Mini-NInfer): the release's expert codes with offline max-calibrated W4A4 multipliers | FP8, full and sliding-window layers (its Inkling attention has no INT8 profile) | on the GPU only: its Inkling route refuses a host cache |
+| Basalt v0.6.0 | its Inkling-2-Mini-NVFP4-MX8 pack: the NVFP4 experts bit for bit; the MXFP8 experts and the attention, gate, convolution and output projections in Q8_0; the head rounded to Q8_0 at load | INT8 | 65.8 GiB conversation cache |
+| llama.cpp b12844 | ggml-org's Inkling-2-Mini-NVFP4 GGUF: the release's NVFP4 experts, the rest Q8_0 | Q8_0 | 47.8 GiB (`--cache-ram`) |
+
+Each had 70 GiB of system RAM for itself and its prompt cache (each cache is 70 GiB less its engine's measured
+footprint: Infernix 2.2, NInfer 4.0, Basalt 4.1, llama.cpp 22.2 GiB, which holds its memory-mapped model).
+
+| Metric | NInfer | Basalt | llama.cpp | Infernix | Infernix vs NInfer | vs Basalt | vs llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mean TTFT | **0.7 s** (0.7-0.7) | 1.3 s (1.2-1.4) | 5.6 s (5.1-6.2) | 0.8 s (0.8-0.9) | +18 % | −37 % | −85 % |
+| Median TTFT | **0.35 s** | 0.67 s | 3.11 s | 0.45 s | +30 % | −33 % | −86 % |
+| 90th-percentile TTFT | 1.5 s | 3.4 s | 9.9 s | **1.3 s** | −9 % | −61 % | −86 % |
+| Mean TTFT, continuing turns | **0.56 s** | 1.10 s | 4.37 s | 0.64 s | +14 % | −42 % | −85 % |
+| Mean TTFT, new long prompts | **3.7 s** | 5.0 s | 31.9 s | 5.1 s | +39 % | +2 % | −84 % |
+| Prompt tokens from cache | 89.1 % | 89.2 % | 89.4 % | **89.8 %** | +0.6 pt | +0.5 pt | +0.4 pt |
+| Prefill tok/s, no cache hit | **18,833** | 15,831 | 2,655 | 12,158 | −35 % | −23 % | 4.6× |
+| Output tok/s, one request | 293 (264-327) | **387** (384-391) | 133 (123-142) | 330 (304-358) | +13 % | −15 % | 2.5× |
+| Output tok/s, batched | 319 | **323** | 99 | 307 | −4 % | −5 % | 3.1× |
+| Decode rounds/s, one request | 92.9 | **127.0** | 49.1 | 104.2 | +12 % | −18 % | 2.1× |
+| Tokens per round | **3.19** | 3.05 | 2.71 | 3.18 | −0 % | +4 % | +17 % |
+| Wall time | 6.0 min (5.0-7.2) | 5.6 min (5.5-5.8) | 17.0 min (13.0-19.1) | **5.5 min** (4.8-6.0) | −7 % | −2 % | −68 % |
+
+- **NInfer** reads uncached prompts 1.5× as fast (18,833 against 12,158 tok/s), so its first tokens come sooner on
+  average and at the median, though not at the 90th percentile; it computes the experts' activations with its
+  artifact's static multipliers and keeps FP8 KV, and its prompt path is 6 % further from the exact model than
+  Infernix's ([quality](../quality.md#inkling-2-mini)). Infernix decodes one request 13 % faster and finishes 7 %
+  sooner on average, within the seeds' spread (−19 to +20 % by seed).
+- **Basalt** decodes fastest (387 tok/s, 127 rounds a second), with the release's 16-bit dense projections at 8
+  bits, and reads uncached prompts 1.3× as fast as Infernix; its first tokens come later (1.3 s on average). The
+  wall times are level (5.6 against 5.5 min, −24 to +18 % by seed).
+- **llama.cpp** ran with micro-batches of 2,048: at 4,096 its drafter's compute buffers do not fit beside the
+  model (a 6.3 GB allocation fails). It reads uncached prompts at a fifth of Infernix's rate and takes three times
+  as long.
+
+Ratios are of the seeds' means; "no cache hit" counts the requests none of the joined engines found in its cache.
+
+*Settings*: Infernix `--kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft`. NInfer
+`--kv-dtype fp8 --swa-kv-dtype fp8 --spec dspark --draft-tokens 7 --prefill-chunk 4096` (its recommended RTX 5090
+configuration). Basalt `kv int8`, two slots, its DSpark drafter at its defaults, thinking-loop guard off. llama.cpp
+`-fa on -ctk q8_0 -ctv q8_0 -np 2 -kvu -b 4096 -ub 2048 --spec-type draft-dspark` with unsloth's mainline-format
+Q8_0 DSpark drafter. Temperature 1.0; wall times vary between seeds with the replies each engine samples.
 
 ## PCIe Gen5 x8 against x16
 

@@ -246,7 +246,8 @@ DSpark on short prompts and slower on long contexts and in agentic use
 
 ## Benchmarks
 
-RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5, Windows 11, 2026-11-27/28. Every engine ran
+RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5, Windows 11, 2026-11-27/28 (Inkling 2 Mini
+2026-11-29). Every engine ran
 its latest release natively on Windows with its own recommended settings and drafter and the same 84 GiB RAM
 budget; in the agentic replay each engine also had the same system RAM for itself and its prompt cache. Gen5
 x16 reads Flash-Next's prompts up to twice as fast. TTFT: time to the first token; bold: best in its row. The
@@ -326,6 +327,30 @@ recommended drafter. Ignis\* v0.11.1 reads only NInfer's older container format,
 \* Ignis ran at its shipped defaults, which compute below the others: an `hq-e8-2b` KV cache (the others ran
 INT8), FP8 weights for the layers its conversion keeps out of NVFP4, and FP8 attention in prompts. Its quality
 was not measured.
+
+### Inkling 2 Mini: Infernix vs NInfer, Basalt and llama.cpp
+
+2026-11-29, agentic replay only. Each engine serves Thinking Machines' release from its own file with its own DSpark
+drafter and an 8-bit KV cache, and had 70 GiB of system RAM for itself and its prompt cache: Infernix its bit-exact
+artifact with INT8 KV; NInfer `22c225b60` its artifact (the release's expert codes with offline-calibrated static W4A4
+multipliers) with FP8 KV, as its Inkling attention has no INT8 profile, and no prompt cache in RAM (its Inkling route
+keeps it on the GPU only); Basalt v0.6.0 its pack (the release's NVFP4 experts, its MXFP8 experts and the attention,
+gate, convolution and output projections in Q8_0, the head rounded to Q8_0) with INT8 KV; llama.cpp b12844 ggml-org's
+NVFP4 GGUF (the release's NVFP4 experts, the rest Q8_0) with Q8_0 KV.
+
+| Agentic replay (two at a time, three seeds) | NInfer | Basalt | llama.cpp | Infernix |
+|---|---:|---:|---:|---:|
+| Mean TTFT | **0.7 s** | 1.3 s | 5.6 s | 0.8 s |
+| 90th-percentile TTFT | 1.5 s | 3.4 s | 9.9 s | **1.3 s** |
+| Prompt tokens from cache | 89.1 % | 89.2 % | 89.4 % | **89.8 %** |
+| Output tok/s, one request | 293 | **387** | 133 | 330 |
+| Output tok/s, batched | 319 | **323** | 99 | 307 |
+| Wall time | 6.0 min | 5.6 min | 17.0 min | **5.5 min** |
+
+NInfer reads uncached prompts 1.5× as fast as Infernix (18,800 against 12,200 tok/s), which gives it the lower mean
+first-token time; its prompt path is also 6 % further from the exact model ([quality](#quality)). Basalt decodes
+fastest, with its dense projections at 8 bits where the release keeps them at 16. Wall times overlap: they vary by up
+to 20 % between seeds, as each engine samples its own replies.
 
 ### Quality
 
