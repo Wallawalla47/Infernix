@@ -609,7 +609,7 @@ std::vector<float> walk_logits(const q4::execution::Parameters& parameters, Devi
             const Tensor xm_kept     = xm.slice(1, W - kept, kept);
             const Tensor inject_kept = inject.slice(1, W - kept, kept);
             Tensor residual_kept     = residual.slice(1, W - kept, kept);
-            f.layer_moe(l, call1.batch, xm_kept, inject_kept, residual_kept, w1, w1 - kept, 0,
+            f.layer_moe(l, call1.batch, xm_kept, inject_kept, residual_kept, w1, w1 - kept, q4::execution::CallChunks{},
                         q4::execution::TrimmedCall{.shared = &xm, .routes = &xm});
         } else {
             f.layer_moe(l, call1.batch, xm, inject, residual, w1);

@@ -129,6 +129,16 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
     return impl_->advance_prefill(sequence, masks);
 }
 
+bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
+    return impl_->prefill_joins(units, companion);
+}
+
+PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences, runtime::ExecutionTiming*,
+                                                    runtime::TokenMaskProvider* masks) {
+    impl_->settle_deferred();
+    return impl_->advance_prefill_group(sequences, masks);
+}
+
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets,
                              runtime::ExecutionTiming*, runtime::TokenMaskProvider* masks) {
     return impl_->decode(sequences, budgets, masks);

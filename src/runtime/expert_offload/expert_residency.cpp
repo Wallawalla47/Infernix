@@ -789,21 +789,33 @@ void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t 
 }
 
 void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, std::size_t per_layer_budget,
-                                  std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes,
-                                  std::int32_t head_columns, std::size_t head_budget) {
-    const nvtx::ScopedRange range(nvtx::Name::ResidencyAfterRound, nvtx::Category::Moe);
-    if (head_columns < 0 ||
-        (head_columns > 0 && (head_columns >= columns || !live.empty() || landing_per_layer_ > 0))) {
+                                  std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
+    const RoundPart part{.columns = columns, .budget = per_layer_budget};
+    finish_round(compute, {&part, 1}, live, lanes);
+}
+
+void ExpertResidency::after_parts(cudaStream_t compute, std::span<const RoundPart> parts) {
+    if (parts.size() < 2 || landing_per_layer_ > 0 ||
+        std::any_of(parts.begin(), parts.end(), [](const RoundPart& p) { return p.columns <= 0; })) {
         throw std::invalid_argument(
-            "expert residency: a pair round's head lies inside its columns, without live flags or landing frames");
+            "expert residency: a round of several calls has two or more parts of columns, without landing frames");
     }
+    finish_round(compute, parts, {}, {});
+}
+
+void ExpertResidency::finish_round(cudaStream_t compute, std::span<const RoundPart> parts,
+                                   std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
+    const nvtx::ScopedRange range(nvtx::Name::ResidencyAfterRound, nvtx::Category::Moe);
     auto* table = static_cast<std::int32_t*>(table_host_.data());
     for (auto& pool : pools_) { pool.commands.clear(); }
     if (tier_ != nullptr) { tier_->end_round(); }
-    // A pair round's head is a round of its own before the rest, as after the head's own call; the boundary's
-    // evictions and loads below follow both.
-    if (head_columns > 0) { route_round(0, head_columns, head_budget, {}, lanes); }
-    route_round(head_columns, columns - head_columns, per_layer_budget, live, lanes);
+    // Each part is a round of its own, as after its own call; the boundary's evictions and loads below follow all.
+    std::int32_t first = 0;
+    for (const RoundPart& part : parts) {
+        route_round(first, part.columns, part.budget, live,
+                    parts.size() > 1 ? std::span<const std::int32_t>(&part.lane, 1) : lanes);
+        first += part.columns;
+    }
     reserved_.clear();
     landing_per_layer_ = 0;
     if (frozen_ || frames() == 0) { return; }

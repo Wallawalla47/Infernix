@@ -345,7 +345,7 @@ decisions never starves another request.
   since a decision publishes no endpoint.
 - **Prefill turn.** A prefilling or replaying decision takes the next prefill turn ahead of the aged
   order (`Scheduler::next_prefill`), oldest decision first, without moving the rotation cursor; a
-  prefill group it leads (Inkling 2) leaves the cursor too. The exception is a lane that is not a decision
+  prefill group it leads (Inkling 2, Qwen3.8-Flash-Next) leaves the cursor too. The exception is a lane that is not a decision
   and has waited past the aged order's bound (its key below zero: other lanes, decisions included,
   prefilled more than twice its remaining prompt while it waited, or a Replay waited at all): the aged
   order then chooses, so that bound holds however many decisions arrive. Otherwise a decision waits for

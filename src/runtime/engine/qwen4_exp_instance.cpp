@@ -759,6 +759,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                         fast.selected(FastPath::DFlash2Pairs);
     program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume);
     program_options.preemption        = fast.selected(FastPath::Preemption);
+    program_options.prefill_groups    = fast.selected(FastPath::PrefillGroups);
     program_options.sampled_mtp_drafts = fast.selected(FastPath::SampledMtpDrafts);
     program_options.screened_lm_head   = fast.selected(FastPath::ScreenedLmHead);
     program_options.fp16_gdn_state     = fast.selected(FastPath::Fp16GdnState);

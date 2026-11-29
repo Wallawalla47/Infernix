@@ -277,9 +277,16 @@ enum class FastPath : std::uint8_t {
     // MTP argmax drafts). The output distribution stays the sampler's; a seeded sampled request's text
     // changes, greedy requests are unchanged. Without it sampled drafts are verified by rejection sampling.
     GumbelSampling,
+    // Qwen3.8-Flash-Next: prompts admitted together also prefill their last units in one call (a prefill group,
+    // engine-architecture "Prefill groups") where the call's routed-expert jobs take their kernels by their entry
+    // counts (W4A4 experts' FP4 tensor-core route past 8 entries, expert-a4-residual's terms, ggml-bf16-prefill's
+    // tiles): an expert's job then holds every grouped prompt's entries, so a prompt's bits depend on the prompts it
+    // prefills with. Where no expert kernel goes by width a group keeps every prompt's bits and runs on every route.
+    // Without it such prompts prefill one call each.
+    PrefillGroups,
 };
 
-inline constexpr std::array<FastPath, 39> kFastPaths{
+inline constexpr std::array<FastPath, 40> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -300,7 +307,8 @@ inline constexpr std::array<FastPath, 39> kFastPaths{
     FastPath::Bf16PromptSplit,     FastPath::RouterMma,
     FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
     FastPath::BlockVerification,   FastPath::UniverTrees,
-    FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling};
+    FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
+    FastPath::PrefillGroups};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -343,6 +351,7 @@ inline constexpr std::array<FastPath, 39> kFastPaths{
     case FastPath::UniverTrees: return "univer-trees";
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
+    case FastPath::PrefillGroups: return "prefill-groups";
     }
     return "unknown";
 }

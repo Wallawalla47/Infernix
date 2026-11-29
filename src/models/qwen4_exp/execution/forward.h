@@ -330,6 +330,15 @@ struct TrimmedCall {
     std::int32_t routes_chunk = 0;
 };
 
+// A joint call's chunks in column order: Forward::run_split's two (a pair call), Forward::run_joint's one or two a
+// lane (a prefill group of up to eight lanes). count 0: the call is one chunk. The MoE's router and dense shared
+// expert pick their routes by the columns they are given, so they run per chunk, as each chunk's own call runs them.
+inline constexpr std::int32_t kMaxCallChunks = 16;
+struct CallChunks {
+    std::array<std::int32_t, kMaxCallChunks> widths{};
+    std::int32_t count = 0;
+};
+
 class Forward {
 public:
     Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
@@ -366,11 +375,11 @@ public:
     void layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject);
     // `route_skipped`: columns before the call's own that the route log holds as -1 (a trimmed last layer's call
     // over the trailing columns of a wider one, ForwardBatch::trim_last_layer).
-    // `chunk_columns` (run_split's pair call): the first chunk's columns, when xm holds two chunks; the router and
-    // the shared expert then run per chunk (moe). `trimmed`: a trimmed last layer's calls (TrimmedCall).
+    // `chunks` (run_split's pair call, run_joint's prefill group): xm's chunks; the router and the shared expert then
+    // run per chunk (moe). `trimmed`: a trimmed last layer's calls (TrimmedCall).
     void layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                    Tensor& residual, std::int32_t route_columns, std::int32_t route_skipped = 0,
-                   std::int32_t chunk_columns = 0, TrimmedCall trimmed = {});
+                   const CallChunks& chunks = {}, TrimmedCall trimmed = {});
     // ForwardBatch::trim_last_layer's width for a call (or a layer walk's chunk) of `columns` columns: 0 when the last
     // layer runs whole (the lossless route, a DFlash2 target layer, the activation scan, or no column to save), else
     // the trailing columns its router, routed experts and combine run over: kRouterMmaMinColumns where the full call's
@@ -399,6 +408,26 @@ public:
     // Both chunks are one-row prefill calls without an MTP chunk, verification records or a stream.
     void run_split(const ForwardBatch& head, const ForwardBatch& tail, Tensor& logits, const Tensor& draft_features,
                    const std::function<void(std::uint32_t)>& at_split);
+    // A prefill group's joint call (engine-architecture "Prefill groups"): 2 to kMaxCallChunks one-row prefill chunks in
+    // column order, each lane's one or two (a lane's last call, or the two of its pair call). Per layer each chunk's
+    // mixer runs on its own columns as its own call runs it, then `after(chunk, layer)` (a pair call's tap copies its
+    // head's state there, as run_split's at_split), then one MoE over every chunk's columns: its routing, routed
+    // experts and combine act column by column, and its router and dense shared expert, whose routes go by width, run
+    // per chunk. So each lane's KV, GDN, PLE and QSA state and logits are its own calls' bit for bit wherever no routed
+    // expert job takes its kernel by the call's width (routes_by_width); elsewhere a lane's entries take the kernels of
+    // their experts' joint jobs, as a pair call's tail takes its head's (the Program forms such groups only under the
+    // prefill-groups fast path). Each chunk's finish follows, chunk by chunk:
+    // `logit_columns[c]` >= 0 puts chunk c's logits in that column of `logits` (FP32 [V, n]), -1 none.
+    // `draft_features` (when set: BF16 [taps * H, n]) takes the call's last n columns' DFlash2 features. No layer is
+    // trimmed (the kept columns are the untrimmed call's anyway: last_layer_kept); the route log holds every column.
+    // The chunks are one-row prefill calls of two or more columns without an MTP chunk, verification records, a
+    // stream, a residual export, features of their own or vision input.
+    void run_joint(std::span<const ForwardBatch> chunks, std::span<const std::int32_t> logit_columns, Tensor& logits,
+                   const Tensor& draft_features, const std::function<void(std::size_t, std::uint32_t)>& after);
+    // Whether some layer's routed experts take a job's kernel by the call's width in a prefill call of `columns` columns
+    // (trimmed_routes, with the prefill routes whatever call ran last): then a joint call's lanes do not keep their own
+    // calls' bits.
+    [[nodiscard]] bool routes_by_width(std::int32_t columns);
     // DFlash2: when `layer` is one of the drafter's target layers, the stream mean of its completed
     // residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16 [taps * H, n], any
     // column pitch); layer() applies it to ForwardBatch::draft_features, a layer walk to its spans.
@@ -501,7 +530,7 @@ private:
                                              Tensor& residual, Tensor& xm, Tensor& inject);
     template <class A> void layer_moe_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                            const Tensor& xm, const Tensor& inject, Tensor& residual,
-                                           std::int32_t route_columns, std::int32_t route_skipped, std::int32_t chunk_columns,
+                                           std::int32_t route_columns, std::int32_t route_skipped, const CallChunks& chunks,
                                            TrimmedCall trimmed = {});
     // A lane's output injected into the residual streams: hyper_connection_inject, or with an --ablate cut on this
     // layer's lane (Parameters::ablate_cut) its cut inject. Without --ablate it is the plain inject, unchanged.
@@ -529,7 +558,7 @@ private:
     template <class A> Tensor moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uint32_t layer,
                                        Tensor* route_tap, const ForwardBatch* batch, const CallShape& shape,
                                        std::int32_t route_columns, const Tensor* inject, Tensor* residual,
-                                       std::int32_t route_skipped, const Tensor* streams, std::int32_t chunk_columns,
+                                       std::int32_t route_skipped, const Tensor* streams, const CallChunks& chunks,
                                        TrimmedCall trimmed = {});
     template <class A> void mtp_block_impl(A& a, const MtpCall* call, std::int32_t columns, bool kv_only, Tensor& rows);
     // A memoized plan (`kind` names the plan function).

@@ -252,12 +252,12 @@ void ProgramImpl::commit_constraint_draws(Lane& lane, std::size_t accepted) {
     lane.constraint_round.clear();
 }
 
-PromptReadout ProgramImpl::read_prompt_frontier(const Lane& lane) {
+PromptReadout ProgramImpl::read_prompt_frontier(const Lane& lane, std::int32_t column) {
     const std::size_t n = lane.readout.size();
     if (n == 0 || n > kMaximumReadoutTokens) { throw std::invalid_argument("prompt readout names an invalid token count"); }
     const cudaStream_t s = device_.stream;
     // The logits the sampler reads next (before its constraints mask them).
-    Tensor logits = read_logits(1);
+    Tensor logits = read_logits(column + 1).slice(1, column, 1);
     auto scope          = work_->scope();
     const auto count    = static_cast<std::int32_t>(n);
     Tensor ids          = work_->alloc(DType::I32, {count, 1});

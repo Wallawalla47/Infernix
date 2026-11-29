@@ -233,6 +233,18 @@ infernix_add_test(infernix_qwen4_exp_prefill_width_real_test
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_qwen4_exp_prefill_width_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
+# Prefill groups (KJ-02): prompts admitted together prefill their last units in one joint call, each keeping its own
+# readout, reply and taps bit for bit (real artifact).
+infernix_add_test(infernix_qwen4_exp_prefill_group_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_group_real.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_qwen4_exp_prefill_group_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+# The same with the prefill-groups fast path as a candidate: on W4A4 and expert-a4-residual artifacts its groups form
+# and their differences from the alone runs are counted; elsewhere it is the exact entry's run again.
+add_test(NAME infernix_qwen4_exp_prefill_group_candidate_real_test COMMAND infernix_qwen4_exp_prefill_group_real_test)
+set_tests_properties(infernix_qwen4_exp_prefill_group_candidate_real_test PROPERTIES
+  ENVIRONMENT "INFERNIX_QWEN4_GROUP_CANDIDATE=1" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
 # --ablate (docs/ablate.md) on the reproducible route: a negligible cut keeps the plain run's bits on every cut path, a
 # cut of the last layer's lanes or layer 0's moves the first-token readouts, a strong cut's decode agrees with its
 # prefill, and a cut prompt reads the same bits at two prefill chunks of one grid.

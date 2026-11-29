@@ -164,7 +164,7 @@ std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
 
 void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     const cudaStream_t s = device_.stream;
-    walk_abandon_taps(); // an earlier span's, left by a failure (none after a completed one)
+    walk_abandon_taps(walk_); // an earlier span's, left by a failure (none after a completed one)
     walk_                = LayerWalk{};
     walk_.lane           = index;
     walk_.first_call     = lane.next_call;
@@ -197,12 +197,12 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
         walk_prefetch_ = WalkPrefetch{};
     }
     try {
-        walk_plan_taps(lane);
+        walk_plan_taps(walk_, lane);
     } catch (...) {
-        walk_abandon_taps();
+        walk_abandon_taps(walk_);
         throw;
     }
-    walk_dflash_frontier_ = lane.dflash_frontier;
+    walk_.dflash_frontier = lane.dflash_frontier;
     walk_.host_slot = host_lanes_[0] = static_cast<std::int32_t>(index);
     walk_.active = true;
 
@@ -393,7 +393,7 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     forward_->begin_call(fb, nullptr);
     if (l == 0) { forward_->embed(fb, residual); }
     forward_->layer_mixer(l, fb, residual, xm, inject);
-    walk_capture(c, l); // the layer's state (the MoE writes none) at the chunk's end
+    walk_capture(walk_, c, l); // the layer's state (the MoE writes none) at the chunk's end
 }
 
 std::size_t ProgramImpl::planned_walk() const {
@@ -488,7 +488,7 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
                                DType::FP32, {S, kept});
             Tensor residual_kept = walk_residual(end - 1, end).slice(1, last_width - kept, kept);
             forward_->begin_call(fb, nullptr);
-            forward_->layer_moe(l, fb, xm_kept, inject_kept, residual_kept, last_width, last_width - kept, 0,
+            forward_->layer_moe(l, fb, xm_kept, inject_kept, residual_kept, last_width, last_width - kept, execution::CallChunks{},
                                 execution::TrimmedCall{.shared = &xm, .routes = &xm});
         }
     } else {
@@ -506,32 +506,32 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
         forward_->begin_call(chunk, logits_here ? &logits : nullptr);
         forward_->finish(chunk, chunk_residual, logits_here ? &logits : nullptr);
         if (logits_here) { round_logits(1, device_.stream); }
-        walk_capture(c, L); // the chunk's end in the MTP block
+        walk_capture(walk_, c, L); // the chunk's end in the MTP block
     }
 }
 
 // A prefix tap due at chunk c's end (walk_plan_taps): copies its state of layer `layer` (L: the MTP
 // block) once the walk has enqueued that layer of the chunk, before the next chunk overwrites it.
-void ProgramImpl::walk_capture(std::size_t c, std::uint32_t layer) {
-    const LayerWalk::Tap& tap = walk_.taps[c];
+void ProgramImpl::walk_capture(const LayerWalk& walk, std::size_t c, std::uint32_t layer) {
+    const LayerWalk::Tap& tap = walk.taps[c];
     if (tap.staged == 0) { return; }
-    const Lane& lane = lanes_[walk_.lane];
+    const Lane& lane = lanes_[walk.lane];
     std::optional<DeviceKVPageHandle> tail_page;
     if (tap.frontier % kBlock != 0) { tail_page = lane.pages.at(tap.frontier / kBlock - lane.prefix.page_base).handle(); }
-    prefix_->capture_group(tap.staged, layer, walk_.lane, tail_page, device_.stream);
+    prefix_->capture_group(tap.staged, layer, walk.lane, tail_page, device_.stream);
 }
 
-void ProgramImpl::walk_plan_taps(Lane& lane) {
-    const std::size_t n = walk_.widths.size();
-    walk_.taps.assign(n, {});
+void ProgramImpl::walk_plan_taps(LayerWalk& walk, Lane& lane) {
+    const std::size_t n = walk.widths.size();
+    walk.taps.assign(n, {});
     if (!prefix_ || !lane.prefix.reuse) { return; }
     // As prefix_after_prefill_call after each inner call of a chunk-major prefill: the taps due at the
     // chunk's end are realized there, and captured when the lineage's deepest snapshot is a block back.
     std::uint32_t deepest = lane.prefix.deepest;
     for (std::size_t c = 0; c + 1 < n; ++c) {
-        const std::uint32_t B = lane.calls[walk_.first_call + c];
+        const std::uint32_t B = lane.calls[walk.first_call + c];
         bool boundary = false, forward = false;
-        if (!prefix_take_taps(lane, B, walk_.first_call + c + 1, boundary, forward) ||
+        if (!prefix_take_taps(lane, B, walk.first_call + c + 1, boundary, forward) ||
             !prefix_tap_far_enough(deepest, B, forward)) {
             continue;
         }
@@ -550,14 +550,14 @@ void ProgramImpl::walk_plan_taps(Lane& lane) {
             prefix_retry_tap(lane, B, forward); // no Host room now: due again at the next chunk's end
             continue;
         }
-        walk_.taps[c] = {B, boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap, *staged};
-        deepest       = B;
+        walk.taps[c] = {B, boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap, *staged};
+        deepest      = B;
     }
 }
 
-void ProgramImpl::walk_commit_taps(Lane& lane) {
+void ProgramImpl::walk_commit_taps(LayerWalk& walk, Lane& lane) {
     try {
-        for (LayerWalk::Tap& tap : walk_.taps) {
+        for (LayerWalk::Tap& tap : walk.taps) {
             if (tap.staged == 0) { continue; }
             // The blocks up to the tap first, as after its chunk-major call (its anchor is the last).
             prefix_publish(lane, tap.frontier);
@@ -569,7 +569,7 @@ void ProgramImpl::walk_commit_taps(Lane& lane) {
             prefix::PrefixCache::Capture capture =
                 prefix_capture_at(lane, tap.frontier, tap.kind, false, lane.mtp_live);
             // Its DFlash2 ring was copied during the span, before the span's context reached the ring.
-            capture.meta.draft_frontier = std::min(capture.meta.draft_frontier, walk_dflash_frontier_);
+            capture.meta.draft_frontier = std::min(capture.meta.draft_frontier, walk.dflash_frontier);
             const std::uint64_t id      = capture.id;
             // The staged image is the capture's from here (commit_staged_capture returns it on its own failure).
             prefix_->commit_staged_capture(std::exchange(tap.staged, 0), std::move(capture));
@@ -577,13 +577,13 @@ void ProgramImpl::walk_commit_taps(Lane& lane) {
             prefix_write_through(lane, tap.frontier); // the blocks below it are reachable from a snapshot now
         }
     } catch (...) {
-        walk_abandon_taps();
+        walk_abandon_taps(walk);
         throw;
     }
 }
 
-void ProgramImpl::walk_abandon_taps() noexcept {
-    for (LayerWalk::Tap& tap : walk_.taps) {
+void ProgramImpl::walk_abandon_taps(LayerWalk& walk) noexcept {
+    for (LayerWalk::Tap& tap : walk.taps) {
         if (tap.staged != 0) { prefix_->abandon_staged_capture(std::exchange(tap.staged, 0)); }
     }
 }
@@ -677,7 +677,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
         return_stream_lease();
         return_wide_work();
     }
-    walk_commit_taps(lane);
+    walk_commit_taps(walk_, lane);
     prefix_after_prefill_call(lane, index, last);
     if (last && lane.vision) { vision_release(lane); }
     if (!last) {
@@ -718,9 +718,9 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
 // (expert-a4-residual from nine columns), the tail's columns take the wider call's, as every other prompt
 // column does. The pair call is part of free-cache-resume: the reproducible route runs the cold prefill's calls.
 //
-// Expert cache: the residency runs the two calls' rounds over the call's route log (ExpertResidency::after_round's
-// head): each part's counts, then its own promotions (a wide head's routes only count, the tail's misses start
-// those of a call the CPU serves), so the cache holds what it holds after the two calls. One round over all the
+// Expert cache: the residency runs the two calls' rounds over the call's route log (ExpertResidency::after_parts):
+// each part's counts, then its own promotions (a wide head's routes only count, the tail's misses start those of a
+// call the CPU serves), so the cache holds what it holds after the two calls. One round over all the
 // columns gave the head's misses the tail's promotions and the decode after it hit less (recipe C, plain decode:
 // 92.6 against 93.0 % of routed experts, 150.4 against 151.9 tok/s; 2026-11-12).
 
@@ -764,9 +764,9 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
     walk_.begins     = {begin, begin + w0};
     walk_.widths     = {w0, w1};
     walk_.offsets    = {0, w0};
-    walk_plan_taps(lane);
+    walk_plan_taps(walk_, lane);
     // The tap's ring holds the head's positions (below), as after the head's own call.
-    walk_dflash_frontier_ = static_cast<std::uint32_t>(begin + w0);
+    walk_.dflash_frontier = static_cast<std::uint32_t>(begin + w0);
     const auto abandon    = [&]() noexcept {
         for (const LayerWalk::Tap& tap : walk_.taps) {
             if (tap.staged != 0) { prefix_->abandon_staged_capture(tap.staged); }
@@ -809,7 +809,7 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
         // The decoder layers' groups between the chunks' mixers. The drafter's group follows the call: the
         // drafter works in the Forward's arena, which holds the call's residuals until its logits are enqueued.
         forward_->run_split(head, tail, logits, features, [&](std::uint32_t layer) {
-            if (layer < L) { walk_capture(0, layer); }
+            if (layer < L) { walk_capture(walk_, 0, layer); }
         });
         round_logits(1, s);
         if (dflash2_ && from < w0) {
@@ -817,7 +817,7 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
             dflash2_wait_copies(lane);
             dflash2_context(feature_column, w0 - from, begin + from, static_cast<std::int32_t>(index));
         }
-        walk_capture(0, L);
+        walk_capture(walk_, 0, L);
         if (dflash2_) {
             // The tail's positions: the ring's update stages its positions in one pinned image, so the head's
             // has run first; the tap's copy of the ring lands before these columns overwrite its oldest.
@@ -848,7 +848,7 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
                       begin + w0, walk_.taps[0].staged != 0 ? "captured in place" : "not captured");
         diagnostic(text, DiagnosticLevel::Debug);
     }
-    walk_commit_taps(lane);
+    walk_commit_taps(walk_, lane);
     walk_ = LayerWalk{};
     prefix_after_prefill_call(lane, index, true);
     ++pair_calls_;
@@ -857,7 +857,7 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
 
 void ProgramImpl::walk_abandon() noexcept {
     if (!walk_.active) {
-        walk_abandon_taps(); // a span that failed before it began or while it committed its taps
+        walk_abandon_taps(walk_); // a span that failed before it began or while it committed its taps
         return;
     }
     try {
@@ -865,7 +865,7 @@ void ProgramImpl::walk_abandon() noexcept {
     } catch (...) {}
     // The walk's copies of layers it never reached are still landing in the ring: the ring goes back after them.
     expert_stream_->end(device_.stream);
-    walk_abandon_taps();
+    walk_abandon_taps(walk_);
     walk_          = LayerWalk{};
     walk_prefetch_ = WalkPrefetch{};
 }

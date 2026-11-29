@@ -661,7 +661,8 @@ public:
         d.tree_nodes    = d.tree_paths != 0 ? static_cast<std::int32_t>(std::min<std::uint32_t>(o.ngram_tree_nodes,
                                                                                                static_cast<std::uint32_t>(d.max_width)))
                                             : 0;
-        d.io_rows       = std::max(d.lanes, d.tree_paths);
+        // A prefill group's chunks take a row each, two a lane in a pair call (ProgramImpl::prefill_joins).
+        d.io_rows       = std::max(2 * d.lanes, d.tree_paths);
         d.columns       = std::max(d.chunk, d.lanes * d.max_width);
         d.pages_per_row = (dim(o.max_context) + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const auto kv_tokens = o.kv_capacity_tokens != 0 ? o.kv_capacity_tokens : o.max_context * o.max_concurrency;
@@ -1827,6 +1828,7 @@ public:
         capture_graph_set();
         device_.synchronize();
         report_lane_cost(lanes, residency_->frame_bytes());
+        report_prefill_groups();
     }
 
     const DeviceLayout& device_layout() const noexcept { return plan_; }
@@ -2817,7 +2819,7 @@ public:
     // calls count toward neither the cache's scores nor the prompt seed and start no promotions (every
     // column passes as not live), so the conversation's decode experts keep their ranks against the
     // turn's new tokens (a tool result, a pasted file).
-    // A pair call passes its head: the residency runs the two calls' rounds (ExpertResidency::after_round), each
+    // A pair call passes its head: the residency runs the two calls' rounds (ExpertResidency::after_parts), each
     // with the promotions its own call starts.
     void apply_prompt_routes(Lane& lane, std::int32_t width, std::size_t promotions, PairHead head = {}) {
         const double continuing = temporary_switches::continuing_prompt();
@@ -2829,20 +2831,27 @@ public:
             return;
         }
         note_prompt_routes(lane, width);
-        residency_->after_round(device_.stream, width, promotions, {}, staged_lane(), head.columns, head.promotions);
+        if (head.columns > 0) {
+            const ExpertResidency::RoundPart parts[] = {
+                {.columns = head.columns, .budget = head.promotions, .lane = host_lanes_[0]},
+                {.columns = width - head.columns, .budget = promotions, .lane = host_lanes_[0]}};
+            residency_->after_parts(device_.stream, parts);
+        } else {
+            residency_->after_round(device_.stream, width, promotions, {}, staged_lane());
+        }
     }
 
     // Prompt seeding (design §19.3.27): a prefill call's per-token routes, read from the route log
     // its after_round is about to apply, add to the lane's prompt uses. A layer walk's span counts
-    // its last chunk, the one its route log holds.
-    void note_prompt_routes(Lane& lane, std::int32_t width) {
+    // its last chunk, the one its route log holds; a prefill group's lane its columns from `first_column`.
+    void note_prompt_routes(Lane& lane, std::int32_t width, std::int32_t first_column = 0) {
         if (width <= 0) { return; }
         const std::uint32_t L = c_.num_hidden_layers, E = c_.moe.experts, K = c_.moe.top_k;
         if (lane.prompt_uses.size() != static_cast<std::size_t>(L) * E) {
             lane.prompt_uses.assign(static_cast<std::size_t>(L) * E, 0);
             lane.prompt_counted = 0;
         }
-        const std::int32_t* routes = residency_->route_host();
+        const std::int32_t* routes = residency_->route_host() + static_cast<std::size_t>(K) * static_cast<std::size_t>(first_column);
         const std::size_t stride   = residency_->route_stride();
         for (std::uint32_t l = 0; l < L; ++l) {
             const std::int32_t* ids = routes + static_cast<std::size_t>(l) * stride;
@@ -7819,8 +7828,8 @@ private:
     [[nodiscard]] std::vector<float> captured_row(std::size_t column) const;
     // Moves the first `accepted` draws of the pending round into the lane's trace.
     static void commit_constraint_draws(Lane& lane, std::size_t accepted);
-    // The readout of the lane's prompt from its last prefill call's logits (column 0).
-    [[nodiscard]] PromptReadout read_prompt_frontier(const Lane& lane);
+    // The readout of the lane's prompt from its last prefill call's logits (`column`: a prefill group's row).
+    [[nodiscard]] PromptReadout read_prompt_frontier(const Lane& lane, std::int32_t column = 0);
     // ---- Constrained decoding (GBNF, JSON, JSON Schema, choice, regex, tool calls) ----
     // The Engine's grammar matchers fill packed vocabulary masks for a row's positions 0..drafts
     // (TokenMaskProvider); the sampler and draft acceptance read them through the row's sampling
@@ -8018,6 +8027,8 @@ private:
             std::uint64_t staged = 0;
         };
         std::vector<Tap> taps; // per chunk
+        // The lane's DFlash2 frontier its taps capture (the ring the span copies holds its positions before it).
+        std::uint32_t dflash_frontier = 0;
     } walk_;
     PinnedHostBuffer walk_host_{1}; // every chunk's io image, uploaded once per span
     // The next span's n-gram rows, read into walk_host_'s chunk slots while the current span's steps
@@ -8067,23 +8078,52 @@ private:
     [[nodiscard]] bool pair_ready(const Lane& lane) const;
     PrefillProgress pair_step(Lane& lane, std::uint32_t index, Clock::time_point start);
     std::uint64_t pair_calls_ = 0;
+
+public:
+    // ---- prefill groups (prefill_group.cpp; engine-architecture "Prefill groups", candidates KJ-02) ----
+    // Program::prefill_joins and Program::advance_prefill_group.
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
+    PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                               runtime::TokenMaskProvider* masks);
+
+private:
+    // A lane's next prefill unit as a prefill group runs it: what advance_prefill would run alone, its prompt's last
+    // call (`tail` 0) or its pair call (pair_ready: `head` then `tail` columns).
+    struct GroupUnit {
+        std::int32_t head = 0, tail = 0;
+    };
+    // The lane's unit when it can join a prefill group (group_unit), else nothing.
+    [[nodiscard]] std::optional<GroupUnit> group_unit(const Lane& lane) const;
+    // Whether this Program runs prefill groups at all (prefill_joins's fixed conditions).
+    [[nodiscard]] bool prefill_groups() const;
+    // Whether a joint call of `columns` columns may form: no routed expert job takes its kernel by the call's width,
+    // or the prefill-groups fast path couples the grouped prompts.
+    [[nodiscard]] bool group_width_allowed(std::int32_t columns) const;
+    // The widest joint call: within the static arena (no wide workspace) and below a streamed call's width.
+    [[nodiscard]] std::int32_t group_max_columns() const;
+    // The lane of a sequence handle of this Program, or nothing (prefill_joins does not throw on a stale one).
+    [[nodiscard]] std::optional<std::uint32_t> group_lane(const SequenceHandle& sequence) const noexcept;
+    // At startup (Debug): up to how many columns prefill groups keep each prompt's bits, and whether wider ones form
+    // ("prefill groups: exact up to N columns" or "coupled up to M columns ... past N").
+    void report_prefill_groups();
     [[nodiscard]] execution::ForwardBatch walk_batch(std::size_t chunk);
     [[nodiscard]] Tensor walk_residual(std::size_t first, std::size_t end);
     void walk_mixer(std::size_t chunk, std::uint32_t layer);
     void walk_moe(std::size_t group, std::uint32_t layer);
     // The columns of the span's widest MoE group (walk_.groups).
     [[nodiscard]] std::int32_t walk_widest_group() const noexcept;
-    // The span's taps: realizes the lane's taps due at its inner chunk ends (as prefix_after_prefill_call
-    // would after chunk-major calls) by opening a staged capture each; committed by walk_commit_taps.
-    void walk_plan_taps(Lane& lane);
-    void walk_capture(std::size_t chunk, std::uint32_t layer);
+    // A span's taps (`walk`: the layer walk's, a pair call's, or a prefill group's pair lane's): realizes the lane's
+    // taps due at its inner chunk ends (as prefix_after_prefill_call would after chunk-major calls) by opening a
+    // staged capture each; committed by walk_commit_taps.
+    void walk_plan_taps(LayerWalk& walk, Lane& lane);
+    void walk_capture(const LayerWalk& walk, std::size_t chunk, std::uint32_t layer);
     // Commits the span's staged taps; a failure part-way abandons the rest (walk_abandon_taps).
-    void walk_commit_taps(Lane& lane);
+    void walk_commit_taps(LayerWalk& walk, Lane& lane);
     void walk_enqueue(std::uint32_t to_layer);
     void walk_abandon() noexcept;
     // The span's taps still staged go back (their Host-tier slabs and events), whether or not the walk is active:
     // a walk that failed before it began, or after it ended in walk_commit_taps, holds them too.
-    void walk_abandon_taps() noexcept;
+    void walk_abandon_taps(LayerWalk& walk) noexcept;
     std::unique_ptr<RouteTrace> trace_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_service_;
 
@@ -8440,8 +8480,6 @@ private:
     }
     std::vector<DecodeGraph> dflash_propose_graphs_; // batch - 1
     std::vector<DecodeGraph> dflash_context_graphs_; // (batch - 1) * max_width_ + width - 1
-    // The DFlash2 frontier of the lane a layer walk started (its inner taps capture that ring).
-    std::uint32_t walk_dflash_frontier_ = 0;
 
     // Speculative verification (max_width_ > 1).
     std::int32_t max_width_   = 1;

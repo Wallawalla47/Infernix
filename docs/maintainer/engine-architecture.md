@@ -316,16 +316,27 @@ prompt, which bounds its wait. A prefilling or replaying decision goes ahead of 
 that is not a decision has passed that bound (resource-scheduling §5.4). Only the order of chunks changes:
 each request keeps its own chunk grid, so no output bit depends on it.
 
-**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2: `prefill_joins`,
-`advance_prefill_group`) runs the permit's unit with companions: each other prefilling lane whose whole
-remaining prompt is one unit the Program admits (Inkling 2: at most 64 tokens, the call within the prefill
-chunk) joins the permit's prompt call, on a unit reservation of its own taken after the cycle's other
-rows'. A companion never reclaims, pauses or waits for capacity, and none joins during a service turn or
-a hand-over; a Replay, the next-turn pass and a lane waiting for its grammar never join. The lanes that
-complete sample together and commit as one pending batch; each lane's prefill time is the whole call's.
-The prompt route computes every column from its own inputs, so each lane's bits are its unit alone's (the
-forward test's prompt lanes case), and prompts admitted in one cycle reach their first tokens together
-instead of one call apart: a narrow call's time is mostly its fixed part.
+**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2 and Qwen3.8-Flash-Next:
+`prefill_joins`, `advance_prefill_group`) runs the permit's unit with companions: each other prefilling lane
+whose whole remaining prompt is one unit the Program admits joins the permit's prompt call, on a unit
+reservation of its own taken after the cycle's other rows'. A companion never reclaims, pauses or waits for
+capacity, and none joins during a service turn or a hand-over; a Replay, the next-turn pass and a lane
+waiting for its grammar never join. The lanes that complete sample together and commit as one pending
+batch; each lane's prefill time is the whole call's, and prompts admitted in one cycle reach their first
+tokens together instead of one call apart.
+- Inkling 2 admits a unit of any width, the call within the prefill chunk. Its prompt route computes every
+  column from its own inputs, so each lane's bits are its unit alone's (the forward test's prompt lanes case),
+  and a narrow call's time is mostly its fixed part, so the group's first tokens come about when one call's would.
+- Qwen3.8-Flash-Next admits a lane whose unit ends its prompt (its last call, or its pair call with the
+  generation opener's tap), the group within the static arena's 512 columns and below a streamed call's width,
+  without MTP. Each lane's mixers run on its own columns and one MoE runs over all of them, so a layer's routed
+  experts are staged, copied or CPU-served once for the group (Flash-Next design §19.3.57). Where no routed
+  expert job takes its kernel by the call's width (W4A16, GGUF and block-FP8 experts) each lane's bits are its
+  unit alone's on every route (`infernix_qwen4_exp_prefill_group_real_test`); where some do (W4A4 experts,
+  `expert-a4-residual`) groups form only with the request-coupling `prefill-groups` fast path, registered nowhere
+  yet. Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
+  finishes sooner than its calls one after another and the last prompt's first token comes earlier, but the
+  first prompts' come later than alone (§19.3.57).
 
 The Program's `reserve_units` atomically acquires the typed incremental demand of one call set; the
 Engine calls it row by row to form the runnable subset. One row lacking resources does not stop other

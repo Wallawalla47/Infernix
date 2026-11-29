@@ -626,6 +626,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
+    // Prefill groups across width-routed expert jobs: several prompts at once.
+    case FastPath::PrefillGroups: return options.max_concurrency > 1;
     case FastPath::BatchedDecode:
     case FastPath::BatchedA8Decode:
     case FastPath::BatchedA4Decode:
@@ -728,6 +730,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
+        // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries.
         // gdn-f16-accumulate couples nothing: without free-cache-resume a prompt's calls start on the prefill chunk
         // grid, and the chunked GDN gives the same bits for calls cut there (64-token multiples) as for one call, in
         // either arithmetic (test_gated_delta_net split_bits_case, the Flash-Next and 27B geometries).
@@ -737,7 +740,7 @@ bool FastPathSelection::request_invariant() const noexcept {
                path == FastPath::ExpertA4ResidualDecode ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
-               path == FastPath::RouterMma || path == FastPath::ScreenedLmHead;
+               path == FastPath::RouterMma || path == FastPath::ScreenedLmHead || path == FastPath::PrefillGroups;
     });
 }
 

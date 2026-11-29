@@ -370,6 +370,19 @@ record every prefill call that runs in the wide workspace lent from the expert f
 siblings, which sizes the arena) and its peak; a scope without a plan, given less than it, or peaking past
 it fails. An entry runs its scenarios one after another in one process (the executable takes any list of
 them), each with its own verdict line, and a failed scenario does not stop the rest.
+`infernix_qwen4_exp_prefill_group_real_test` (`INFERNIX_QWEN4_ARTIFACT`, and `INFERNIX_QWEN4_DFLASH2` for its
+DFlash2 pass) submits four token prompts and then three chat prompts (each a pair call with the generation opener's
+tap) behind a 900-token prompt on a four-lane Engine, so they are admitted together and prefill in prefill groups
+(Flash-Next design §19.3.57), and compares each prompt's readout (256 log-probabilities and the top token), its
+12-token greedy reply and its next turn's resume against the same prompts run one at a time on a fresh Engine.
+It is judged by the Program's startup line (`prefill groups: ...`). Where groups are exact (the FP8 import and the
+GGUF imports on the default route, any W4A16 artifact under `--reproducible`), a group must form, the chat group must
+run a pair call on the default route, and readouts and replies must equal the alone runs' bit for bit; where only
+exact groups may form (W4A4 experts as on Dense8 and QAD, the `expert-a4-residual` configurations) no group may form;
+`infernix_qwen4_exp_prefill_group_candidate_real_test` (`INFERNIX_QWEN4_GROUP_CANDIDATE=1`) adds the `prefill-groups`
+fast path as a candidate, so groups form there and their differences are counted. `INFERNIX_QWEN4_REPRODUCIBLE=1`
+runs the reproducible route (FP4-Local: exact groups, judged bit for bit). With `INFERNIX_QWEN4_DFLASH2` the raw and
+chat scenarios run again under DFlash2.
 
 These tests start their Engines on one `EngineHost` per process (`tests/models/qwen4_exp/engine_host.h`).
 Each start after the first takes the SSD expert tier's page-locked slots, and the expert records the

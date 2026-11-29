@@ -582,6 +582,17 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
     9,000.
   - A request running alone at `--max-concurrency 2` therefore has a slightly smaller expert
     cache than at 1 (estimated ~0.5 % slower decode at 16K and ~1.5 % at 64K).
+  - Prompts that arrive together can prefill their last calls in one call (a prefill group, up to 512 tokens in all,
+    without MTP): each prompt's own steps run on its own tokens and each layer's routed experts are served once for
+    the group, so the group finishes sooner than its calls one after another (with 128 tokens generated a request,
+    2-8 % sooner on QAD Dense8 with the fast path below, 1-3 % on FP4-Local's reproducible route) and the last
+    prompt's first token comes earlier, while the
+    first prompts' come later than alone
+    ([design §19.3.57](maintainer/qwen3_8-flash-next-design.md#19357-prefill-groups-prompts-admitted-together-in-one-call-2026-11-29-candidates-kj-02)).
+    Groups form by default only where every prompt keeps its bits (16-bit expert activations on their exact routes:
+    the FP8 import, the GGUF imports, FP4-Local and recipe C under `--reproducible`). On the 4-bit-activation
+    artifacts (NVIDIA's Dense8 and QAD, recipe A) and under `expert-a4-residual` a group is the `prefill-groups` fast
+    path, which couples the grouped prompts and is not on by default (`--fast-path prefill-groups` tries it).
 - The engine starts six CPU worker threads for missed experts (up to 16 per layer call). They
   spin while decoding. More
   workers measured slower: the CPU and the PCIe stage share the host's memory bandwidth.

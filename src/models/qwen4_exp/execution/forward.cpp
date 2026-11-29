@@ -372,7 +372,7 @@ std::size_t Forward::plan_walk_moe(std::int32_t columns) {
         const Tensor xm(nullptr, DType::BF16, {H, columns});
         const Tensor inject(nullptr, DType::FP32, {S, columns});
         for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
-            layer_moe_impl(a, l, nullptr, shape, xm, inject, residual, columns, 0, 0);
+            layer_moe_impl(a, l, nullptr, shape, xm, inject, residual, columns, 0, CallChunks{});
         }
     });
 }
@@ -558,10 +558,10 @@ void Forward::run_split_impl(A& a, const ForwardBatch* head, const ForwardBatch*
             const Tensor xm_kept     = xm.slice(1, T - kept, kept);
             const Tensor inject_kept = inject.slice(1, T - kept, kept);
             Tensor residual_kept     = residual.slice(1, T - kept, kept);
-            layer_moe_impl(a, l, tail, tail_shape, xm_kept, inject_kept, residual_kept, -1, T - kept, 0,
+            layer_moe_impl(a, l, tail, tail_shape, xm_kept, inject_kept, residual_kept, -1, T - kept, CallChunks{},
                            TrimmedCall{.shared = &xm_tail, .routes = &xm, .routes_chunk = T0});
         } else {
-            layer_moe_impl(a, l, tail, tail_shape, xm, inject, residual, -1, 0, T0);
+            layer_moe_impl(a, l, tail, tail_shape, xm, inject, residual, -1, 0, CallChunks{{T0, T1}, 2});
         }
         if constexpr (kRuns<A>) {
             if (draft_features.data != nullptr) {
@@ -579,6 +579,86 @@ void Forward::run_split_impl(A& a, const ForwardBatch* head, const ForwardBatch*
         (void)draft_features, (void)at_split;
         finish_impl(a, head, FinishShape{}, residual_head, nullptr);
         finish_impl(a, tail, FinishShape{.logit_columns = 1}, residual_tail, &logits);
+    }
+}
+
+bool Forward::routes_by_width(std::int32_t columns) {
+    // As a prefill call decides (ggml-bf16-prefill's wide tiles are a prefill route: dense_routes), whatever call ran
+    // last; the forward's own flag comes back after it.
+    struct EagerScope {
+        bool& flag;
+        bool saved;
+        ~EagerScope() { flag = saved; }
+    } eager{eager_chunk_, std::exchange(eager_chunk_, true)};
+    return std::any_of(parameters_.layers.begin(), parameters_.layers.end(),
+                       [&](const BlockParameters& block) { return trimmed_routes(block.moe, columns); });
+}
+
+// Every chunk is eager (checked below), so eager_chunk_ stays set throughout. The program keeps a joint call within
+// its static arena's columns, which the workspace formula covers as a chunk-major call of that width.
+void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const std::int32_t> logit_columns,
+                        Tensor& logits, const Tensor& draft_features,
+                        const std::function<void(std::size_t, std::uint32_t)>& after) {
+    const std::size_t n = chunks.size();
+    if (config_.lossless || n < 2 || n > static_cast<std::size_t>(kMaxCallChunks) || logit_columns.size() != n) {
+        throw std::invalid_argument("Qwen4Exp forward: a joint call takes 2 to 16 chunks, each with its logit column");
+    }
+    CallChunks call_chunks;
+    std::vector<CallShape> shapes;
+    std::vector<Tensor> chunk_logits(n);
+    std::int32_t T = 0;
+    for (std::size_t c = 0; c < n; ++c) {
+        const ForwardBatch& chunk = chunks[c];
+        if (chunk.batch != 1 || chunk.verify != nullptr || chunk.mtp_chunk != nullptr || chunk.stream ||
+            chunk.decode_round || chunk.trim_last_layer || chunk.residual_out.data != nullptr ||
+            chunk.draft_features.data != nullptr || chunk.vision != nullptr || chunk.ngram_gate != nullptr ||
+            chunk.hidden_column >= 0) {
+            throw std::invalid_argument("Qwen4Exp forward: a joint call takes plain one-row prefill chunks");
+        }
+        const std::int32_t column = logit_columns[c];
+        if (column >= logits.ne[1]) { throw std::invalid_argument("Qwen4Exp forward: a joint call's logit column is past its logits"); }
+        if (column >= 0) { chunk_logits[c] = logits.slice(1, column, 1); }
+        // Each chunk's steps run as its own call's would: eager by its own width (check_call).
+        if (!check_call(chunk, column >= 0 ? &chunk_logits[c] : nullptr)) {
+            throw std::invalid_argument("Qwen4Exp forward: a joint call's chunks are prefill chunks of two or more columns");
+        }
+        shapes.push_back(call_shape(chunk));
+        call_chunks.widths[c] = chunk.width;
+        T += chunk.width;
+    }
+    call_chunks.count = static_cast<std::int32_t>(n);
+    if (draft_features.data != nullptr && draft_features.ne[1] > T) {
+        throw std::invalid_argument("Qwen4Exp forward: DFlash2 features exceed the joint call");
+    }
+    eager_chunk_ = true;
+    work_.reset();
+    const std::int32_t H = dim(config_.hidden_size), S = dim(config_.hc.streams);
+    const std::uint32_t L = config_.num_hidden_layers;
+    Tensor residual = work_.alloc(DType::BF16, {dim(config_.residual_width()), T});
+    Tensor xm       = work_.alloc(DType::BF16, {H, T});
+    Tensor inject   = work_.alloc(DType::FP32, {S, T});
+    std::vector<Tensor> residuals, xms, injects;
+    for (std::int32_t c = 0, from = 0; c < static_cast<std::int32_t>(n); from += chunks[c].width, ++c) {
+        residuals.push_back(residual.slice(1, from, chunks[c].width));
+        xms.push_back(xm.slice(1, from, chunks[c].width));
+        injects.push_back(inject.slice(1, from, chunks[c].width));
+        embed_impl(work_, &chunks[c], residuals.back());
+    }
+    for (std::uint32_t l = 0; l < L; ++l) {
+        for (std::size_t c = 0; c < n; ++c) {
+            layer_mixer_impl(work_, l, &chunks[c], shapes[c], residuals[c], xms[c], injects[c]);
+            after(c, l);
+        }
+        // The last chunk's batch carries the call's flags (no stream, no trim, a prefill call); the MoE reads no other.
+        layer_moe_impl(work_, l, &chunks[n - 1], shapes[n - 1], xm, inject, residual, -1, 0, call_chunks);
+        if (draft_features.data != nullptr) {
+            const std::int32_t f = draft_features.ne[1];
+            capture_draft_features(l, residual.slice(1, T - f, f), draft_features);
+        }
+    }
+    for (std::size_t c = 0; c < n; ++c) {
+        Tensor* out = logit_columns[c] >= 0 ? &chunk_logits[c] : nullptr;
+        finish_impl(work_, &chunks[c], finish_shape(chunks[c], out), residuals[c], out);
     }
 }
 
@@ -661,13 +741,13 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
             Tensor residual_kept = residual.slice(1, T - kept, kept);
             // The dense shared expert over the whole call, as the untrimmed call runs it.
             (void)moe_impl(a, block.moe, xm_kept, layer, nullptr, batch, shape, -1, &inject_kept, &residual_kept, T - kept,
-                           nullptr, 0, TrimmedCall{.shared = &xm, .routes = &xm});
+                           nullptr, CallChunks{}, TrimmedCall{.shared = &xm, .routes = &xm});
         } else {
             // The combine injects its output directly unless a tap records it.
             const bool fused_inject = tap == nullptr || tap->moe_outputs == nullptr;
             ym = moe_impl(a, block.moe, xm, layer,
                           tap != nullptr && tap->routes != nullptr ? &tap->routes->at(layer) : nullptr, batch, shape, -1,
-                          fused_inject ? &inject : nullptr, fused_inject ? &residual : nullptr, 0, &residual, 0);
+                          fused_inject ? &inject : nullptr, fused_inject ? &residual : nullptr, 0, &residual, CallChunks{});
             if constexpr (kRuns<A>) {
                 // A tap records ym as the MoE formed it, before any --ablate cut.
                 if (!fused_inject) { inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, s); }
@@ -855,19 +935,19 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
 
 void Forward::layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                         Tensor& residual, std::int32_t route_columns, std::int32_t route_skipped,
-                        std::int32_t chunk_columns, TrimmedCall trimmed) {
-    layer_moe_impl(work_, layer, &batch, call_shape(batch), xm, inject, residual, route_columns, route_skipped,
-                   chunk_columns, trimmed);
+                        const CallChunks& chunks, TrimmedCall trimmed) {
+    layer_moe_impl(work_, layer, &batch, call_shape(batch), xm, inject, residual, route_columns, route_skipped, chunks,
+                   trimmed);
 }
 
 template <class A>
 void Forward::layer_moe_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                              const Tensor& xm, const Tensor& inject, Tensor& residual, std::int32_t route_columns,
-                             std::int32_t route_skipped, std::int32_t chunk_columns, TrimmedCall trimmed) {
+                             std::int32_t route_skipped, const CallChunks& chunks, TrimmedCall trimmed) {
     try {
         auto scope = a.scope();
         Tensor ym  = moe_impl(a, parameters_.layers[layer].moe, xm, layer, nullptr, batch, shape, route_columns, nullptr,
-                              nullptr, route_skipped, &residual, chunk_columns, trimmed);
+                              nullptr, route_skipped, &residual, chunks, trimmed);
         if constexpr (kRuns<A>) {
             inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, device_.stream);
         }
@@ -1561,10 +1641,28 @@ template <class A>
 Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
                          const ForwardBatch* batch, const CallShape& shape, std::int32_t route_columns,
                          const Tensor* inject, Tensor* residual, std::int32_t route_skipped, const Tensor* streams,
-                         std::int32_t chunk_columns, TrimmedCall trimmed) {
+                         const CallChunks& chunks, TrimmedCall trimmed) {
     const cudaStream_t s = device_.stream;
     const auto& m        = config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
+    // A joint call's chunks (CallChunks: a pair call's two, a prefill group's one a lane): the router and the shared
+    // expert pick their routes by the columns they are given, so each chunk's run on their own, as that chunk's own
+    // call runs them; the routed experts run over every column.
+    std::vector<std::pair<std::int32_t, std::int32_t>> call_chunks;
+    if (chunks.count != 0) {
+        std::int32_t from = 0;
+        for (std::int32_t i = 0; i < chunks.count && i < kMaxCallChunks; ++i) {
+            if (chunks.widths[static_cast<std::size_t>(i)] <= 0) { break; }
+            call_chunks.emplace_back(from, chunks.widths[static_cast<std::size_t>(i)]);
+            from += chunks.widths[static_cast<std::size_t>(i)];
+        }
+        if (chunks.count < 2 || chunks.count > kMaxCallChunks ||
+            call_chunks.size() != static_cast<std::size_t>(chunks.count) || from != T || !eager_chunk_) {
+            throw std::invalid_argument("Qwen4Exp MoE: a joint call's chunks must cover an eager call, 2 to 8 of them");
+        }
+    } else {
+        call_chunks = {{0, T}};
+    }
     Tensor logits = a.alloc(DType::FP32, {E + 1, T});
     ops::MoeRouting routing{a.alloc(DType::I32, {K, T}), a.alloc(DType::FP32, {K, T}), a.alloc(DType::FP32, {T})};
     // The route log holds the call's last `logged` columns: all of them (written by the dispatch), or
@@ -1769,8 +1867,8 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     const Tensor& sx      = trimmed.shared != nullptr ? *trimmed.shared : x;
     const std::int32_t SW = sx.ne[1];
     std::vector<std::pair<std::int32_t, std::int32_t>> shared_chunks;
-    if (trimmed.shared == nullptr && chunk_columns > 0) {
-        shared_chunks = {{0, chunk_columns}, {chunk_columns, T - chunk_columns}};
+    if (trimmed.shared == nullptr && chunks.count != 0) {
+        shared_chunks = call_chunks;
     } else {
         shared_chunks = {{0, SW}};
     }
@@ -1825,13 +1923,6 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         }
     }
     }
-    // A pair call's two chunks (`chunk_columns`, the first one's): the router and the shared expert pick their
-    // routes by the columns they are given, so each chunk's run on their own, as that chunk's own call runs them.
-    if (chunk_columns < 0 || chunk_columns >= T || (chunk_columns > 0 && !eager_chunk_)) {
-        throw std::invalid_argument("Qwen4Exp MoE: a pair call's first chunk must lie inside an eager call");
-    }
-    const std::array<std::pair<std::int32_t, std::int32_t>, 2> chunks{
-        {{0, chunk_columns > 0 ? chunk_columns : T}, {chunk_columns, chunk_columns > 0 ? T - chunk_columns : 0}}};
     cudaStream_t shared_s = s;
     if constexpr (!kRuns<A>) {
         // A plan routes the copy-ahead's guess wherever the call may be gated (CallShape::may_gate): run mode
@@ -1866,7 +1957,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         CUDA_CHECK(cudaMemcpyAsync(logits.data, route_logits.slice(1, R - T, T).data, logits.bytes(),
                                    cudaMemcpyDeviceToDevice, s));
     } else {
-        for (const auto [from, n] : chunks) {
+        for (const auto [from, n] : call_chunks) {
             if (n > 0) { route(x, logits, from, n); }
         }
     }

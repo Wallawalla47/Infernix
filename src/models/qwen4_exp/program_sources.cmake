@@ -19,6 +19,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/rope_positions.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/vision_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefill_walk.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/prefill_group.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/dflash2_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/ngram_tree_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/graph_set.cpp"

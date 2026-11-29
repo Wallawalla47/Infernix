@@ -342,6 +342,18 @@ int main() {
     selection.paths = {FastPath::DFlash2Pairs};
     failures += check(!selection.request_invariant(), "dflash2-pairs couples the rows of a two-row round");
     failures += check(infernix::parse_fast_path("dflash2-pairs") == FastPath::DFlash2Pairs, "dflash2-pairs parses");
+    // prefill-groups acts with several lanes only (a group is two or more prompts) and couples a grouped prompt's
+    // expert jobs to the other prompts'.
+    infernix::EngineOptions lanes = options;
+    lanes.max_concurrency         = 4;
+    infernix::EngineOptions one   = options;
+    one.max_concurrency           = 1;
+    failures += check(q::fast_path_applies(FastPath::PrefillGroups, dense8, lanes) &&
+                          !q::fast_path_applies(FastPath::PrefillGroups, dense8, one),
+                      "prefill-groups applies with two or more lanes only");
+    selection.paths = {FastPath::PrefillGroups};
+    failures += check(!selection.request_invariant(), "prefill-groups couples the prompts of a group");
+    failures += check(infernix::parse_fast_path("prefill-groups") == FastPath::PrefillGroups, "prefill-groups parses");
     // f16-accumulate-prefill acts on the 8-bit-code dense projections (recipe C's row FP8, FP4-Local's
     // MXFP8, Dense8's Q8) only, sets its route flag, couples a prompt to its call boundaries, and is
     // qualified only where it measured faster (FP4-Local, INT8 KV; the owner's decision, 2026-10-25) and on the
