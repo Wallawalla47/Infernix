@@ -351,6 +351,14 @@ bool PrefixCacheIndex::leaves_path(const Snapshot& snapshot, std::uint32_t from,
 }
 
 bool PrefixCacheIndex::supersede(SnapshotRef snapshot, std::span<const TokenId> continuation) {
+    // A boundary serves the conversations that share it, so it is superseded only while the tree
+    // shows no other conversation below it: until then it is just this lineage's snapshot. Checked before
+    // any passed endpoint is touched: a supersession that does not happen passes nothing (an endpoint
+    // superseded here would carry no passed_by, and no undo would retain it again).
+    {
+        const Snapshot& entry = require(snapshot);
+        if (entry.superseded || (entry.kind == SnapshotKind::Boundary && shared_below(entry))) { return false; }
+    }
     // Below a Boundary the endpoints may be other conversations': one conversation passing them
     // says nothing about theirs.
     std::vector<std::uint32_t> passed_now; // the endpoints this call superseded as passed
@@ -370,11 +378,6 @@ bool PrefixCacheIndex::supersede(SnapshotRef snapshot, std::span<const TokenId> 
         }
     }
     Snapshot& entry = require(snapshot);
-    // A boundary serves the conversations that share it, so it is superseded only while the tree
-    // shows no other conversation below it: until then it is just this lineage's snapshot.
-    if (entry.superseded || (entry.kind == SnapshotKind::Boundary && shared_below(entry))) {
-        return false;
-    }
     std::vector<std::uint32_t> dependents;
     collect_retained_dependents(snapshot.index, dependents);
     if (entry.ssd == CopyState::Resident && !entry.ssd_read) { ++kind_stats(entry).superseded_unread; }
