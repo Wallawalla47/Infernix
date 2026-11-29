@@ -1,0 +1,26 @@
+{
+  "name": "Inkling 2 Mini, INT8 KV (Infernix's recommended configuration): Infernix's default route, in the BF16 configuration's work folder (its reference and noise twin)",
+  "certify": "E:/Infernix/.local/inkling-quality-1129/bin_infernix/infernix-certify.exe",
+  "artifact": "D:/Infernix-staging/Inkling-2-Mini-Infernix.infernix",
+  "text": "C:/Infernix-src/wikitext-2-raw/wiki.test.raw",
+  "context": 512,
+  "chunks": 0,
+  "work": "Y:/Infernix-reference/engine-compare/inkling2-c512-1129",
+  "arms": "default",
+  "kv": "int8",
+  "logits": "bf16",
+  "twin_seeds": [
+    1
+  ],
+  "concurrency": 1,
+  "spec": [
+    "--spec",
+    "dspark",
+    "--draft-tokens",
+    "auto",
+    "--lm-head-draft"
+  ],
+  "budget": 0.25,
+  "threads": 16,
+  "engines": []
+}

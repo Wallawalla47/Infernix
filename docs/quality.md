@@ -5,7 +5,8 @@ measured with llama.cpp's KL-divergence statistics on WikiText-2. The [README](.
 summarises the results; this page gives them in full with their intervals, defines each statistic,
 records every engine's version and settings, and describes how to repeat the measurement.
 
-Measured 2026-11-27/28 on one RTX 5090 (32 GB, PCIe Gen5 x8), Core i9-13900K, 96 GB DDR5, Windows 11.
+Measured 2026-11-27/28 (Inkling 2 Mini 2026-11-29) on one RTX 5090 (32 GB, PCIe Gen5 x8), Core i9-13900K, 96 GB DDR5,
+Windows 11.
 NInfer and vLLM ran in WSL2 (Ubuntu) on the same machine; every other engine ran natively on Windows.
 
 ## Results
@@ -81,6 +82,34 @@ value and takes the largest):
 | `expert-a4-residual` | prompt | +0.00017 [−0.00019, +0.00053] | +0.010 [−0.050, +0.069] | −0.08 pt [−0.24, +0.08] | 0.13 |
 | `screened-lm-head` | decode | +0.00000 [−0.00000, +0.00000] | +0.000 [−0.000, +0.000] | +0.00 pt [+0.00, +0.00] | 0.00 |
 
+### Inkling 2 Mini
+
+Measured 2026-11-29. Both engines run the checkpoint's own weights
+([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): NVFP4 experts with
+4-over-6 activation codes, MXFP8 layers), each from its own artifact: Infernix from
+[wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) (SHA256
+`4094c11bde9e4af44b30931a3a8d6a72b857a92668dca9b45bfe0a0575321b3b`), NInfer from
+[neroued/Inkling-2-Mini-NInfer](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) (SHA256
+`ef6f6ae298795023cd513ef9442743dde06be2f38404283bf14af43c9ec910b6`), which keeps the checkpoint's expert codes and
+adds offline max-calibrated W4A4 multipliers. All 611 chunks (155,805 scored positions). The reference is Infernix's
+lossless route with BF16 KV and the model's BF16 logits (`--logits-dtype bf16`: the head's sums rounded once to BF16,
+then its FP32 softcap, as the model computes them); every row here reads BF16 logits. The reference's perplexity on
+the scored positions is 6.8907. Infernix's `--reproducible` route equals its default to every printed digit on both
+paths (none of its default fast paths changes Inkling's arithmetic), and its decode statistics are the same with
+DSpark drafting as one token at a time.
+
+| Path | Engine | Mean KLD | × rounding | KLD 99.9 % | Top-1 agreement | PPL vs reference |
+|---|---|---|---:|---|---|---|
+| — | Honest rounding (noise twin, seed 1) | 0.01381 [0.01352, 0.01411] | 1.00 | 0.347 [0.325, 0.371] | 95.02 % [94.90, 95.14] | +0.09 % [−0.02, +0.20] |
+| Prompt | Infernix (default, BF16 KV) | 0.01398 [0.01367, 0.01430] | 1.01 | 0.359 [0.331, 0.386] | 94.76 % [94.64, 94.88] | +0.12 % [+0.01, +0.24] |
+| Prompt | Infernix (default, INT8 KV) | 0.01426 [0.01392, 0.01463] | 1.03 | 0.384 [0.348, 0.425] | 94.72 % [94.60, 94.84] | +0.16 % [+0.05, +0.27] |
+| Prompt | NInfer `22c225b60` (BF16 KV) | 0.01479 [0.01445, 0.01515] | 1.07 | 0.391 [0.358, 0.430] | 94.63 % [94.51, 94.76] | +0.18 % [+0.07, +0.29] |
+| Prompt | NInfer `22c225b60` (its recommended KV: FP8 full-attention layers) | 0.01495 [0.01463, 0.01529] | 1.08 | 0.411 [0.375, 0.455] | 94.63 % [94.51, 94.74] | +0.18 % [+0.07, +0.29] |
+| Decode | Infernix (default: DSpark drafts, BF16 KV) | 0.01403 [0.01373, 0.01435] | 1.02 | 0.400 [0.364, 0.452] | 94.74 % [94.61, 94.86] | +0.07 % [−0.04, +0.19] |
+| Decode | Infernix (default: DSpark drafts, INT8 KV) | 0.01404 [0.01374, 0.01436] | 1.02 | 0.352 [0.318, 0.390] | 94.71 % [94.59, 94.83] | +0.11 % [−0.00, +0.22] |
+| Decode | NInfer (DSpark, 7 drafts, BF16 KV) | 0.01309 [0.01278, 0.01342] | 0.95 | 0.349 [0.312, 0.392] | 94.95 % [94.83, 95.06] | +0.03 % [−0.08, +0.14] |
+| Decode | NInfer (DSpark, 7 drafts, FP8 full-attention KV) | 0.01332 [0.01303, 0.01364] | 0.96 | 0.357 [0.331, 0.397] | 94.81 % [94.69, 94.93] | −0.03 % [−0.14, +0.08] |
+
 ### Observations
 
 - **27B prompt path.** All three engines sit at 10.4-11.2× honest rounding, with perplexity up
@@ -106,6 +135,15 @@ value and takes the largest):
   fast paths are within rounding (at most 0.13× honest rounding), and its decode statistics are the
   same with DFlash2 drafting as with one-token decode (to every printed digit), as exact verification
   should leave them.
+- **Inkling 2 Mini.** Honest rounding is high here too (0.0138, close to Flash-Next's): an expert choice moved by
+  one rounding spreads, as on the other mixture-of-experts models. Infernix's two paths sit at honest rounding
+  (1.01-1.02×), and INT8 KV adds 0.0003 to its prompt path (1.03×) and nothing measurable to its decode path.
+  NInfer's prompt path is 1.07× (its interval [1.05, 1.10]), 6 % further from the exact model than Infernix's, and
+  1.08× with its recommended FP8 KV. Its decode path is 0.95× ([0.93, 0.97]): 7 % closer than Infernix's decode
+  path, with the intervals apart. The gap is spread evenly over the scored positions (each band of 32 positions from
+  256 to 511 shows it), so it is not long-range attention. Its cause was not traced: NInfer's decode arithmetic differs
+  from its own prompt path's (0.95× against 1.07× on the same weights), and round-to-nearest implementations often
+  land below the stochastic twin, as the IQ3_S engines did (0.90-0.96×).
 - **Perplexity alone would hide most of this.** Rounding errors raise some tokens' probabilities and lower
   others about equally, so they cancel in perplexity: in the previous round Strata's distributions were 1.45×
   further from the exact model than honest rounding's while its perplexity matched the reference's to two
@@ -213,6 +251,8 @@ the patches only take logits out.
 |---|---|---|---|
 | Infernix | `windows-2026.11.27` (its candidate `2c18e6f8`: the release's later fix changes no arithmetic) | Windows, CUDA 13.4 | default route; 27B BF16 KV; IQ3_S and FP4-Local INT8 KV and the n-gram volume; decode one request with the recommended drafting: 27B `--spec dflash2 --draft-tokens auto --ngram-draft-tokens auto` (its screened full head), Flash-Next `--spec dflash2 --draft-model FILE --draft-tokens auto --lm-head-draft` |
 | NInfer | `master` `40dec5ff3` + [patch](../bench/engine_quality/patches/ninfer-40dec5ff3.patch) | WSL2, CUDA 13.4 | prompt: its CausalScoring route; decode: its Generation route, `--spec mtp --draft-tokens 3`, one request, no CUDA graphs; BF16 KV, BF16 logits |
+| Infernix (Inkling 2 Mini) | `main` `f874b2f8f` (`--logits-dtype bf16`); the honest-rounding twin `b78a821c1` | Windows, CUDA 13.4 | default route, BF16 and INT8 KV; decode one request with `--spec dspark --draft-tokens auto --lm-head-draft` |
+| NInfer (Inkling 2 Mini) | `master` `22c225b60` + [patch](../bench/engine_quality/patches/ninfer-22c225b60.patch) | WSL2, CUDA 13.4 | prompt: its CausalScoring route; decode: its Generation route, `--spec dspark --draft-tokens 7` (its recommended), one request, eager; BF16 KV, and its recommended FP8 full-attention KV (`examples/configs/rtx5090-inkling2-mini.toml`, sliding-window layers BF16); BF16 logits |
 | vLLM | 0.34.0 (pip, torch 2.14, cu130) | WSL2 | its defaults (KV auto = BF16), `enforce_eager`, prefix caching off; decode `speculative_config={"method": "mtp", "num_speculative_tokens": 3}`, one request |
 | llama.cpp | b12810 + [patch](../bench/engine_quality/patches/llama.cpp-b12810.patch) | Windows, CUDA 13.4 | `llama-perplexity -c 512 -b 512 -ctk q8_0 -ctv q8_0`, its default placement (`--fit`: experts that do not fit run on the CPU) |
 | Strata | v0.2.22 (`b28ca95`, engine 0.1.69) + [patch](../bench/engine_quality/patches/strata-v0.2.22.patch) | Windows, CUDA 13.4 | its setup's IQ3_S configuration for this PC ([config](../bench/engine_quality/configs/strata-qwen3.8-flash-next-iq3_s.json)): INT8 KV, `--expert-cache auto`, `--prefill auto`, `--spec 4 --spec-min-p 0.5` with its MTP head, route tail skip at its default (off since v0.2.17) |
@@ -224,7 +264,8 @@ TensorSharp reads the 27B artifact.
 
 What each patch does:
 
-- **NInfer**: `ninfer-kld-rows` reads the base file's chunks and writes each row: on the prompt path
+- **NInfer** (Inkling 2 Mini, `22c225b60`: the same tool with hooks in Inkling's scoring, decision and DSpark
+  steps): `ninfer-kld-rows` reads the base file's chunks and writes each row: on the prompt path
   through its scoring route (`NINFER_SCORE_LOGITS_DUMP`), on the decode path (`--decode`) through hooks
   in its decision step that record the row and raise the text token's logit (`NINFER_DECODE_ROWS_DUMP`).
   Since its packed prefill (`c90f21124`) the prompt's last row comes from a third head projection, which the
@@ -247,7 +288,7 @@ once. An embedding row's output is BF16 in the model, so this is the same model 
 
 1. **Weights.** Download the artifacts and checkpoints named above (the 27B `.ninfer`, Unsloth's
    27B checkpoint for vLLM, the IQ3_S GGUF, Infernix's IQ3_S and FP4-Local artifacts with their
-   `.ngram` volumes, and the DFlash2 companion) and
+   `.ngram` volumes, the DFlash2 companion, and both Inkling 2 Mini artifacts) and
    build Strata's and Basalt's packs of the GGUF with their own tools. Make vLLM's checkpoint:
 
    ```bash
@@ -306,7 +347,9 @@ once. An embedding row's output is BF16 in the model, so this is the same model 
    On this machine, with the references and honest-rounding twins of the previous round reused (the same
    artifacts and chunks; the lossless route's bits are fixed by contract), the 27B took 3.7 GPU hours (vLLM's
    eager decode 1.8 of them), IQ3_S 2.8 and FP4-Local's 200 chunks 1.0 (`qwen3.8-flash-next-fp4-local.json`:
-   its `"arms": "split"` runs the reproducible and default routes and each fast path alone).
+   its `"arms": "split"` runs the reproducible and default routes and each fast path alone). Inkling 2 Mini's
+   two configurations (`inkling2-mini.json`, then `inkling2-mini-int8.json` in the same work folder, sharing its
+   reference and twin) took 4.2 GPU hours: the reference 0.6, Infernix's rows 1.6, NInfer's 1.6, the twin 0.4.
 
 ## Limitations
 

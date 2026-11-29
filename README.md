@@ -345,18 +345,25 @@ it, and lower is closer. Full results with 95 % intervals: [Quality](docs/qualit
 | | Strata v0.2.22 | | 0.01517 (0.95×) | −0.03 % |
 | | Basalt v0.5.7 | | 0.01922 (1.20×) | +0.47 % |
 | **Qwen3.8-Flash-Next FP4-Local**¹ (honest rounding 0.01475) | Infernix | 0.01354 (0.92×) | 0.01335 (0.90×) | +0.08 % |
+| **Inkling 2 Mini**³ (honest rounding 0.01381) | Infernix | 0.01398 (1.01×) | 0.01403 (1.02×) | +0.07 % |
+| | NInfer `22c225b60` | 0.01479 (1.07×) | 0.01309 (0.95×) | +0.03 % |
 
 - **27B**: every engine's prompt path is about 10× honest rounding, because the artifact specifies 4-bit and
   8-bit activations there. Decoding with 16-bit activations, Infernix and NInfer come down to 2.7×; vLLM stays
   at 11×.
 - **Flash-Next**: Infernix, llama.cpp and Strata sit at or slightly below honest rounding. Basalt is at 1.20×
   and the only one there whose perplexity rises measurably.
+- **Inkling 2 Mini**: both engines are within 7 % of honest rounding. NInfer's prompt path is the further (1.07×,
+  6 % above Infernix's); its decode path is the closer (0.95×, 7 % below Infernix's, which sits at honest rounding on
+  both paths). With INT8 KV (Infernix's recommendation) Infernix's rows rise by at most 0.0003.
 - **Not measured yet**: NVIDIA's NVFP4 weights of Flash-Next, and Ignis. Strata and Basalt compute no prompt
   logits, so they have decode rows only.
 
 1. FP4-Local was measured on 200 chunks, so its intervals are wider.
 2. vLLM cannot load NInfer's artifact, so it ran Unsloth's checkpoint of the same model with the artifact's
    embedding. KV cache: BF16 on the 27B, 8-bit on Flash-Next (INT8; llama.cpp Q8_0).
+3. Inkling 2 Mini: all 611 chunks, 2026-11-29, each engine its own artifact of the checkpoint's weights, BF16 KV
+   and BF16 logits. With 8-bit KV: Infernix (INT8) 0.01426 / 0.01404, NInfer (its FP8) 0.01495 / 0.01332.
 
 ## Build from source
 
