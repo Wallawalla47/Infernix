@@ -1486,6 +1486,10 @@ void validate_target_options(const execution::Parameters& parameters,
         if (options.speculative.draft_tree_auto || tree_table_enabled(options.speculative.draft_tree_nodes)) {
             throw std::invalid_argument("--spec dspine verifies chains: it takes no tree verification");
         }
+        // Its head write reads the full head (its own final hidden state's top 16): it has no proposal head to take.
+        if (options.speculative.proposal_head != ProposalHead::Full) {
+            throw std::invalid_argument("--spec dspine drafts from the full head: it takes no --lm-head-draft");
+        }
         break;
     }
     }
@@ -1883,6 +1887,13 @@ std::uint32_t resolve_auto_draft_length_impl(const execution::Parameters& parame
         options.speculative.draft_tokens == 0) {
         options.speculative.draft_tokens = dflash_auto_ceiling(
             select_fast_paths(parameters.model, options).configuration, options.speculative.backend);
+        // A DSpine drafter drafts at most its trained block less the anchor (validate's DSpine window): a drafter of a
+        // block below 16 takes that as its ceiling instead of being refused a window nobody asked for.
+        if (options.speculative.backend == SpeculativeBackend::DSpine && parameters.model.config().draft &&
+            parameters.model.config().draft->dspine) {
+            options.speculative.draft_tokens =
+                std::min(options.speculative.draft_tokens, parameters.model.config().draft->dspine->block_size - 1U);
+        }
     }
     const ExecutionSchedule schedule = execution_schedule(parameters, options);
     if (!options.speculative.draft_tokens_auto || schedule.adaptive_mtp || schedule.adaptive_dflash) {
