@@ -160,16 +160,15 @@ def _arm(config: dict, step_id: str, protocol: str, args: list[str], role: str, 
     if "threads" in config:
         common += ["--threads", str(config["threads"])]
     bf16 = config["logits"] == "bf16"
+    # Every Infernix arm scores the engine's own BF16 logits (--logits-dtype bf16: the head's sums rounded once, then
+    # what the model computes past the head), as the reference and the twin do. A scorer's rounding of FP32 logits
+    # would round after that: after Inkling 2's softcap, where the model rounds before it.
+    precision = ["--logits-dtype", "bf16"] if bf16 else []
     if protocol == "P":
-        # The exact route's head rounds its exact sums to the precision; every other arm's FP32 logits are
-        # rounded by the scorer, as another engine's are.
-        precision = (["--logits-dtype", "bf16"] if role == "twin" else ["--round-logits", "bf16"]) if bf16 else []
         argv = [certify, "prefill", *common, *config["route_args"], *args, *precision]
     else:
         # The decode arm captures each step's whole row (the Qwen3.5 family on eager rounds: decode_cuda_graph
-        # false) and the scorer rounds it; its --observed-only form reads the head's own log-probabilities.
-        observed = "--observed-only" in args
-        precision = (["--logits-dtype", "bf16"] if observed else ["--round-logits", "bf16"]) if bf16 else []
+        # false); its --observed-only form reads the head's own log-probabilities.
         graphs = [] if config["decode_cuda_graph"] or "--cuda-graph" in args else ["--no-cuda-graph"]
         args = [a for a in args if a != "--cuda-graph"]
         argv = [certify, "decode", *common, *config["route_args"], "--concurrency", str(concurrency or 1), *args,

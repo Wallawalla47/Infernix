@@ -7,7 +7,7 @@ computes, the options that change Infernix's precision, and how the runs were ma
 
 ## Summary
 
-One RTX 5090 on PCIe Gen5 x8, 2026-11-27/28. Every engine ran its latest release, natively on Windows,
+One RTX 5090 on PCIe Gen5 x8, 2026-11-27/28 (Inkling 2 Mini 2026-11-29). Every engine ran its latest release, natively on Windows,
 with its own recommended settings and drafter and the same 84 GiB RAM budget; in the agentic replay every
 engine also had the same system RAM for itself and its prompt cache. **Context**: one request, ~8K to
 ~250K tokens. **Replay**: an agentic coding workload, two requests at a time.
@@ -22,8 +22,10 @@ fast, and Infernix takes 10 % longer over the replay on average while reaching i
 llama.cpp, on the same GGUF with its experts in RAM, takes 4.1-4.5 times as long as either. On the 27B
 Infernix finishes the agentic workload in half the time NInfer takes on the same artifact, and level with
 Ignis on its own conversion, whose shipped defaults compute the KV cache and prompt attention with fewer
-bits. Measured quality on IQ3_S, FP4-Local and the 27B, against the exact model: [Quality](../quality.md)
-(NVIDIA's NVFP4 weights not yet).
+bits. On Inkling 2 Mini Infernix finishes the replay level with Basalt and NInfer (within the seeds' spread),
+though NInfer reads uncached prompts 1.5× as fast and Basalt decodes 15 % faster. Measured quality on IQ3_S,
+FP4-Local, the 27B and Inkling 2 Mini, against the exact model: [Quality](../quality.md) (NVIDIA's NVFP4 weights
+not yet).
 
 | Infernix vs | First token | Decode | Replay: mean first token | Replay: wall time |
 |---|---|---|---|---|
@@ -429,7 +431,7 @@ its own DSpark drafter and an 8-bit KV cache:
 
 | Engine | File | KV | Prompt cache |
 |---|---|---|---|
-| Infernix `05d4bf8d0` | [Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix): the release's weights unchanged | INT8 (the sliding windows too) | 67.8 GiB in RAM |
+| Infernix `f874b2f8f` | [Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix): the release's weights unchanged | INT8 (the sliding windows too) | 67.8 GiB in RAM |
 | NInfer `22c225b60` with a Windows port | [Inkling-2-Mini-NInfer](https://huggingface.co/neroued/Inkling-2-Mini-NInfer): the release's expert codes with offline max-calibrated W4A4 multipliers | FP8, full and sliding-window layers (its Inkling attention has no INT8 profile) | on the GPU only: its Inkling route refuses a host cache |
 | Basalt v0.6.0 | its Inkling-2-Mini-NVFP4-MX8 pack: the NVFP4 experts bit for bit; the MXFP8 experts and the attention, gate, convolution and output projections in Q8_0; the head rounded to Q8_0 at load | INT8 | 65.8 GiB conversation cache |
 | llama.cpp b12844 | ggml-org's Inkling-2-Mini-NVFP4 GGUF: the release's NVFP4 experts, the rest Q8_0 | Q8_0 | 47.8 GiB (`--cache-ram`) |
@@ -454,8 +456,9 @@ footprint: Infernix 2.2, NInfer 4.0, Basalt 4.1, llama.cpp 22.2 GiB, which holds
 
 - **NInfer** reads uncached prompts 1.5× as fast (18,833 against 12,158 tok/s), so its first tokens come sooner on
   average and at the median, though not at the 90th percentile; it computes the experts' activations with its
-  artifact's static multipliers and keeps FP8 KV, and its prompt path is 6 % further from the exact model than
-  Infernix's ([quality](../quality.md#inkling-2-mini)). Infernix decodes one request 13 % faster and finishes 7 %
+  artifact's static multipliers and keeps FP8 KV. With 8-bit KV its prompt path is 7 % further from the exact model
+  than Infernix's (the intervals apart) and its decode path 3 % closer (the intervals overlapping;
+  [quality](../quality.md#inkling-2-mini), whose rows keep NInfer's sliding windows in BF16, which it ran in FP8 here). Infernix decodes one request 13 % faster and finishes 7 %
   sooner on average, within the seeds' spread (−19 to +20 % by seed).
 - **Basalt** decodes fastest (387 tok/s, 127 rounds a second), with the release's 16-bit dense projections at 8
   bits, and reads uncached prompts 1.3× as fast as Infernix; its first tokens come later (1.3 s on average). The
@@ -466,7 +469,9 @@ footprint: Infernix 2.2, NInfer 4.0, Basalt 4.1, llama.cpp 22.2 GiB, which holds
 
 Ratios are of the seeds' means; "no cache hit" counts the requests none of the joined engines found in its cache.
 
-*Settings*: Infernix `--kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft`. NInfer
+*Settings*: Infernix `--kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft` (its build reports
+`windows-2026.11.27-46-g091043016-dirty`: that commit with `f874b2f8f`'s change, which adds `--logits-dtype` and
+leaves the default route's arithmetic unchanged). NInfer
 `--kv-dtype fp8 --swa-kv-dtype fp8 --spec dspark --draft-tokens 7 --prefill-chunk 4096` (its recommended RTX 5090
 configuration). Basalt `kv int8`, two slots, its DSpark drafter at its defaults, thinking-loop guard off. llama.cpp
 `-fa on -ctk q8_0 -ctv q8_0 -np 2 -kvu -b 4096 -ub 2048 --spec-type draft-dspark` with unsloth's mainline-format

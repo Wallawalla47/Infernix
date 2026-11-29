@@ -101,12 +101,12 @@ DSpark drafting as one token at a time.
 | Path | Engine | Mean KLD | × rounding | KLD 99.9 % | Top-1 agreement | PPL vs reference |
 |---|---|---|---:|---|---|---|
 | — | Honest rounding (noise twin, seed 1) | 0.01381 [0.01352, 0.01411] | 1.00 | 0.347 [0.325, 0.371] | 95.02 % [94.90, 95.14] | +0.09 % [−0.02, +0.20] |
-| Prompt | Infernix (default, BF16 KV) | 0.01398 [0.01367, 0.01430] | 1.01 | 0.359 [0.331, 0.386] | 94.76 % [94.64, 94.88] | +0.12 % [+0.01, +0.24] |
-| Prompt | Infernix (default, INT8 KV) | 0.01426 [0.01392, 0.01463] | 1.03 | 0.384 [0.348, 0.425] | 94.72 % [94.60, 94.84] | +0.16 % [+0.05, +0.27] |
+| Prompt | Infernix (default, BF16 KV) | 0.01370 [0.01339, 0.01402] | 0.99 | 0.362 [0.329, 0.389] | 95.01 % [94.89, 95.12] | +0.10 % [−0.01, +0.21] |
+| Prompt | Infernix (default, INT8 KV) | 0.01398 [0.01364, 0.01435] | 1.01 | 0.384 [0.351, 0.421] | 94.94 % [94.82, 95.07] | +0.13 % [+0.02, +0.24] |
 | Prompt | NInfer `22c225b60` (BF16 KV) | 0.01479 [0.01445, 0.01515] | 1.07 | 0.391 [0.358, 0.430] | 94.63 % [94.51, 94.76] | +0.18 % [+0.07, +0.29] |
 | Prompt | NInfer `22c225b60` (its recommended KV: FP8 full-attention layers) | 0.01495 [0.01463, 0.01529] | 1.08 | 0.411 [0.375, 0.455] | 94.63 % [94.51, 94.74] | +0.18 % [+0.07, +0.29] |
-| Decode | Infernix (default: DSpark drafts, BF16 KV) | 0.01403 [0.01373, 0.01435] | 1.02 | 0.400 [0.364, 0.452] | 94.74 % [94.61, 94.86] | +0.07 % [−0.04, +0.19] |
-| Decode | Infernix (default: DSpark drafts, INT8 KV) | 0.01404 [0.01374, 0.01436] | 1.02 | 0.352 [0.318, 0.390] | 94.71 % [94.59, 94.83] | +0.11 % [−0.00, +0.22] |
+| Decode | Infernix (default: DSpark drafts, BF16 KV) | 0.01376 [0.01346, 0.01407] | 1.00 | 0.402 [0.359, 0.455] | 94.98 % [94.87, 95.10] | +0.04 % [−0.07, +0.16] |
+| Decode | Infernix (default: DSpark drafts, INT8 KV) | 0.01377 [0.01347, 0.01409] | 1.00 | 0.349 [0.318, 0.388] | 94.93 % [94.81, 95.05] | +0.07 % [−0.04, +0.18] |
 | Decode | NInfer (DSpark, 7 drafts, BF16 KV) | 0.01309 [0.01278, 0.01342] | 0.95 | 0.349 [0.312, 0.392] | 94.95 % [94.83, 95.06] | +0.03 % [−0.08, +0.14] |
 | Decode | NInfer (DSpark, 7 drafts, FP8 full-attention KV) | 0.01332 [0.01303, 0.01364] | 0.96 | 0.357 [0.331, 0.397] | 94.81 % [94.69, 94.93] | −0.03 % [−0.14, +0.08] |
 
@@ -137,13 +137,20 @@ DSpark drafting as one token at a time.
   should leave them.
 - **Inkling 2 Mini.** Honest rounding is high here too (0.0138, close to Flash-Next's): an expert choice moved by
   one rounding spreads, as on the other mixture-of-experts models. Infernix's two paths sit at honest rounding
-  (1.01-1.02×), and INT8 KV adds 0.0003 to its prompt path (1.03×) and nothing measurable to its decode path.
-  NInfer's prompt path is 1.07× (its interval [1.05, 1.10]), 6 % further from the exact model than Infernix's, and
-  1.08× with its recommended FP8 KV. Its decode path is 0.95× ([0.93, 0.97]): 7 % closer than Infernix's decode
-  path, with the intervals apart. The gap is spread evenly over the scored positions (each band of 32 positions from
-  256 to 511 shows it), so it is not long-range attention. Its cause was not traced: NInfer's decode arithmetic differs
-  from its own prompt path's (0.95× against 1.07× on the same weights), and round-to-nearest implementations often
-  land below the stochastic twin, as the IQ3_S engines did (0.90-0.96×).
+  (0.99-1.00×), and INT8 KV adds 0.0003 to its prompt path (1.01×) and nothing measurable to its decode path. The
+  99.9 % tails are less even: Infernix's INT8-KV prompt tail and BF16-KV decode tail (1.11× and 1.16× honest
+  rounding's 0.347, their intervals above it) and NInfer's two prompt tails (1.13-1.19×) sit above it, the other rows
+  at it; a 99.9th percentile rests on the heaviest 156 positions, and the twin's on one seed. NInfer's prompt path is
+  1.07× (its interval [1.05, 1.10]), 8 % further from the exact model than Infernix's, and 1.08× with its recommended
+  FP8 KV. Its decode path is 0.95× ([0.93, 0.97]): 5 % closer than Infernix's decode path, with the intervals just
+  apart. The gap is spread over the scored positions (every band of 32 positions from 256 to 511 shows it), so it is
+  not long-range attention. Its cause was not traced: NInfer's decode arithmetic differs from its own prompt path's (0.95× against
+  1.07× on the same weights), and round-to-nearest implementations often land below the stochastic twin, as the
+  IQ3_S engines did (0.90-0.96×).
+- **Inkling 2 Mini's scoring was corrected on 2026-11-29.** Infernix's rows were first scored from its FP32 logits
+  rounded to BF16 by the scorer, which on Inkling 2 rounds after the softcap where the model rounds before it. That
+  cost about 0.0003 in mean KLD and 0.22-0.25 pt of top-1 agreement on every Infernix row (1.01-1.03× then); the
+  rows above are the engine's own BF16 logits ([Logits](#logits)).
 - **Perplexity alone would hide most of this.** Rounding errors raise some tokens' probabilities and lower
   others about equally, so they cancel in perplexity: in the previous round Strata's distributions were 1.45×
   further from the exact model than honest rounding's while its perplexity matched the reference's to two
@@ -200,10 +207,14 @@ same tokens and is scored against the same distributions.
 ### Logits
 
 Every row is scored at BF16 precision: the reference writes BF16 logits; NInfer and vLLM produce BF16
-logits; Infernix's, Strata's and Basalt's rows are rounded to BF16 by the scorer
-(`infernix-certify llama-rows --round-logits bf16`), and llama.cpp's by its patch
+logits; Infernix's rows are its engine's own BF16 logits (`--logits-dtype bf16`: the head's sums rounded once,
+then whatever the model computes past the head, as the reference's); Strata's and Basalt's rows are rounded to
+BF16 by the scorer (`infernix-certify llama-rows --round-logits bf16`), and llama.cpp's by its patch
 (`LLAMA_KLD_ROUND_BF16`). Rounding logits to BF16 is itself a small KLD; applying it to every row keeps
-the comparison fair.
+the comparison fair. The Qwen models' rows used the scorer's rounding of Infernix's FP32 logits: with nothing
+past their heads, it rounds the head's sums once to BF16 as `--logits-dtype bf16` does. On Inkling 2 it would
+round after the softcap, where the model rounds before it (NInfer applies its softcap to BF16 logits and keeps
+them in BF16).
 
 ### Prompt path
 
@@ -244,14 +255,14 @@ steps in order, resumes after a failure, and writes `report.md` and `report.json
 
 ## Engines
 
-Each engine ran its latest version on 2026-11-27 with its own default or recommended configuration;
+Each engine ran its latest version on 2026-11-27 (on Inkling 2 Mini, 2026-11-29) with its own default or recommended configuration;
 the patches only take logits out.
 
 | Engine | Version | Platform | Settings |
 |---|---|---|---|
 | Infernix | `windows-2026.11.27` (its candidate `2c18e6f8`: the release's later fix changes no arithmetic) | Windows, CUDA 13.4 | default route; 27B BF16 KV; IQ3_S and FP4-Local INT8 KV and the n-gram volume; decode one request with the recommended drafting: 27B `--spec dflash2 --draft-tokens auto --ngram-draft-tokens auto` (its screened full head), Flash-Next `--spec dflash2 --draft-model FILE --draft-tokens auto --lm-head-draft` |
 | NInfer | `master` `40dec5ff3` + [patch](../bench/engine_quality/patches/ninfer-40dec5ff3.patch) | WSL2, CUDA 13.4 | prompt: its CausalScoring route; decode: its Generation route, `--spec mtp --draft-tokens 3`, one request, no CUDA graphs; BF16 KV, BF16 logits |
-| Infernix (Inkling 2 Mini) | `main` `f874b2f8f` (`--logits-dtype bf16`); the honest-rounding twin `b78a821c1` | Windows, CUDA 13.4 | default route, BF16 and INT8 KV; decode one request with `--spec dspark --draft-tokens auto --lm-head-draft` |
+| Infernix (Inkling 2 Mini) | rows and twin: `windows-2026.11.27-48-g05d4bf8d0-dirty`, the tree holding `b78a821c1`'s change (the honest-rounding twin; the other routes compute as `05d4bf8d0`'s); reference: `windows-2026.11.27-46-g091043016-dirty`, holding `f874b2f8f`'s (`--logits-dtype bf16`) | Windows, CUDA 13.4 | default route, BF16 and INT8 KV; decode one request with `--spec dspark --draft-tokens auto --lm-head-draft` |
 | NInfer (Inkling 2 Mini) | `master` `22c225b60` + [patch](../bench/engine_quality/patches/ninfer-22c225b60.patch) | WSL2, CUDA 13.4 | prompt: its CausalScoring route; decode: its Generation route, `--spec dspark --draft-tokens 7` (its recommended), one request, eager; BF16 KV, and its recommended FP8 full-attention KV (`examples/configs/rtx5090-inkling2-mini.toml`, sliding-window layers BF16); BF16 logits |
 | vLLM | 0.34.0 (pip, torch 2.14, cu130) | WSL2 | its defaults (KV auto = BF16), `enforce_eager`, prefix caching off; decode `speculative_config={"method": "mtp", "num_speculative_tokens": 3}`, one request |
 | llama.cpp | b12810 + [patch](../bench/engine_quality/patches/llama.cpp-b12810.patch) | Windows, CUDA 13.4 | `llama-perplexity -c 512 -b 512 -ctk q8_0 -ctv q8_0`, its default placement (`--fit`: experts that do not fit run on the CPU) |

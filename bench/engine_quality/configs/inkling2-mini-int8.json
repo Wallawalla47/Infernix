@@ -1,6 +1,6 @@
 {
   "name": "Inkling 2 Mini, INT8 KV (Infernix's recommended configuration): Infernix's default route, in the BF16 configuration's work folder (its reference and noise twin)",
-  "certify": "E:/Infernix/.local/inkling-quality-1129/bin_infernix/infernix-certify.exe",
+  "certify": "E:/Infernix/.local/inkling-quality-1129/bin_twin/infernix-certify.exe",
   "artifact": "D:/Infernix-staging/Inkling-2-Mini-Infernix.infernix",
   "text": "C:/Infernix-src/wikitext-2-raw/wiki.test.raw",
   "context": 512,
