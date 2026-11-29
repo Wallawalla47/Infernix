@@ -2716,7 +2716,9 @@ private:
             p.capture = id;
             p.captures.push_back(id);
             p.frontiers.push_back(F);
-            p.deepest_capture = std::max(p.deepest_capture, F);
+            // cache_created_prompt_tokens counts the prompt a later request can resume from: a pause's endpoint past
+            // the prompt is keyed for its own resume only (pause_keys), so it makes none of the prompt reusable.
+            if (!resume_point || F <= lane.prompt_tokens) { p.deepest_capture = std::max(p.deepest_capture, F); }
         }
     }
 
