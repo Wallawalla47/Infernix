@@ -4,7 +4,9 @@
 // a unit boundary, history from position 0; two attention groups of 16 and 6), a padding column, lane 2 at 5000
 // (sliding: a 17-unit window; full: 79
 // units in 27 splits of 3, so the in-split merge runs) and lane 3 at 9000-9001 with its first position 8013 inside
-// its lowest unit (keys and conv history below it masked; full visits' tau above 1). Every earlier position of each lane holds random represented
+// its lowest unit (keys and conv history below it masked; full visits' tau above 1); the full visit again, BF16 and
+// INT8 pools, with lane 3 at 131,000-131,001 (first position 130,013: a row of 2,048 units, 64 a split). Every earlier
+// position of each lane holds random represented
 // keys (BF16 K, FP16 V of BF16 values) and the conv rings random inputs. Projections are random BF16 of the
 // checkpoint's scales (some query heads scaled so their clip engages; relative tables and sinks of realistic spread).
 //
@@ -61,7 +63,11 @@ namespace {
 
 constexpr int D = 128, NH = ik::kHeads, NKV = ik::kKvHeads, G = ik::kGroupHeads, RD = ik::kRelDim;
 constexpr int KVW = NKV * D, QW = NH * D, RW = NH * RD, R = ik::kRingPositions, U = ik::kKeyUnit;
-constexpr int kLanes = 4, kPoolPages = 256, kTableStride = 160;
+constexpr int kLanes = 4;
+// The full pool's pages and the block table's row (long_keys: lane 3 at 131,000, its first position 130,013: a row of
+// 2,048 key units, past FP16's normal range for most relative weights).
+int kPoolPages = 256, kTableStride = 160;
+bool long_keys = false;
 int g_failures = 0;
 
 void check(bool ok, const char* what) {
@@ -627,7 +633,9 @@ Call the_call() {
     for (int p = 60; p < 82; ++p) { c.lane.push_back(1), c.pos.push_back(p); } // two groups: 16 + 6 columns
     c.lane.push_back(-1), c.pos.push_back(0);
     c.lane.push_back(2), c.pos.push_back(5000);
-    for (int p = 9000; p < 9002; ++p) { c.lane.push_back(3), c.pos.push_back(p); }
+    const int lane3 = long_keys ? 131000 : 9000;
+    for (int p = lane3; p < lane3 + 2; ++p) { c.lane.push_back(3), c.pos.push_back(p); }
+    if (long_keys) { c.first[3] = 130013; }
     return c;
 }
 
@@ -700,7 +708,7 @@ Problem make_problem(bool full, const Call& call, std::uint32_t seed, ik::KvCode
         for (int i = 0; i < kPoolPages; ++i) { pages[i] = i; }
         std::shuffle(pages.begin(), pages.end(), gen);
         p.block_table.assign(std::size_t(kLanes) * kTableStride, -1);
-        const int need[kLanes] = {1104 / U + 1, 76 / U + 1, 5000 / U + 1, 9002 / U + 1};
+        const int need[kLanes] = {1104 / U + 1, 76 / U + 1, 5000 / U + 1, (long_keys ? 131002 : 9002) / U + 1};
         int next = 0;
         for (int l = 0; l < kLanes; ++l) {
             for (int b = 0; b < need[l]; ++b) { p.block_table[std::size_t(l) * kTableStride + b] = pages[next++]; }
@@ -1086,6 +1094,7 @@ void attention_check(const Problem& p, const Call& call, const Outputs& got, con
     // output 2^-4 H128 of the FP64 rotated output; the FP32 term through that transform's infinity-norm gain of 8
     // (2^-13 of the rows' largest rotated |v|, which also covers the kernel's seven FP32 butterfly roundings).
     const bool rot = p.full && rotated(p.codec);
+    long ideal_equal = 0, ideal_n = 0;
     for (int t = 0; t < T; ++t) {
         const int lane = call.lane[t], pos = call.pos[t];
         if (lane < 0) { continue; }
@@ -1141,11 +1150,17 @@ void attention_check(const Problem& p, const Call& call, const Outputs& got, con
                 const double y     = f(got.out[std::size_t(t) * QW + h * D + e]);
                 tally.ratio(std::fabs(y - out64) /
                             (0.5 * ulp_bf16(out64) + sg * ulp_bf16(a64) + (rot ? 0x1p-13 : 0x1p-16) * vmax));
+                // Reported: the FP64 path rounded at the pinned boundaries, a = bf16(a64), then bf16(a sg).
+                const double ideal = bf(static_cast<float>(static_cast<double>(bf(static_cast<float>(a64))) * sg));
+                ideal_equal += y == ideal ? 1 : 0;
+                ++ideal_n;
             }
         }
     }
     bias_tally.report();
     tally.report();
+    std::printf("  %s: outputs equal to the FP64 path rounded at the boundaries (reported): %ld of %ld\n", tally.name,
+                ideal_equal, ideal_n);
 }
 
 void run_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf16) {
@@ -1153,8 +1168,8 @@ void run_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf
     const int T      = call.size();
     const Problem p  = make_problem(full, call, seed, codec);
     char kind[32];
-    std::snprintf(kind, sizeof kind, "%s%s%s", full ? "full" : "sliding", p.quantized() ? " " : "",
-                  p.quantized() ? codec_name(p.codec) : "");
+    std::snprintf(kind, sizeof kind, "%s%s%s%s", full ? "full" : "sliding", long_keys ? " 131K" : "",
+                  p.quantized() ? " " : "", p.quantized() ? codec_name(p.codec) : "");
     char names[5][96];
     std::snprintf(names[0], sizeof names[0], "%s prologue (emulation, FP64)", kind);
     std::snprintf(names[1], sizeof names[1], "%s attention vs FP64", kind);
@@ -1583,6 +1598,16 @@ INFERNIX_OP_TEST(inkling2_attention) {
         run_case(true, seed++, codec);
         prompt_case(true, seed++, codec);
     }
+    // Long rows: lane 3's row reads 2,048 key units (131,000 positions, its first at 130,013), the full visit's decode and
+    // verify in BF16 and INT8 pools: each split folds 64 units and most relative weights fall far below the row's
+    // largest (FP16's subnormal range for a P in FP16).
+    kPoolPages   = 2304;
+    kTableStride = 2112;
+    long_keys    = true;
+    for (const ik::KvCodec codec : {ik::KvCodec::Bf16, ik::KvCodec::Int8G64}) { run_case(true, seed++, codec); }
+    kPoolPages   = 256;
+    kTableStride = 160;
+    long_keys    = false;
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

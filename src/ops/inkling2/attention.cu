@@ -14,6 +14,7 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/common/mma.cuh"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/inkling2/attention_common.cuh"
 #include "ops/inkling2/column.cuh"
@@ -380,8 +381,8 @@ constexpr int kThreads    = 512;
 constexpr int kWarps      = kThreads / 32;
 constexpr int kRowStride  = kD + 8; // shared rows of 128 BF16/FP16 words, 16 bytes of padding
 constexpr int kMaxRows    = kGroupHeads * kMaxAttentionLaneColumns;
-constexpr int kScoreRows  = kMaxRows / (kThreads / kKeyUnit); // rows a score thread holds: 6
-constexpr int kPvRows     = kMaxRows / (kThreads / 32);       // rows a P x V thread holds: 3
+constexpr int kScoreRows  = kMaxRows / (kThreads / kKeyUnit); // rows a score thread finishes: 6
+constexpr int kRowTiles   = (kMaxRows + 15) / 16;             // 16-row MMA tiles a CTA holds at most: 3
 
 struct RowState {
     int t, head, pos, start, end, slot0; // the row's units of this split: [start, end] (start > end: none)
@@ -396,30 +397,39 @@ struct Smem {
     std::uint16_t* q;     // [rows][kRowStride]
     float* r;             // [rows][16]
     float* p;             // [rows][64]
+    std::uint16_t* ph;    // [q_rows(rows)][kPhStride]: a unit's p as two FP16 terms (hi: words 0-63, lo: 64-127)
     RowState* rows;       // [rows]
 };
+constexpr int kPhStride = 2 * kKeyUnit + 8; // 16 bytes of padding: 17 16-byte chunks a row, ldmatrix without conflicts
 
 // The staged INT8 instance's code stage: a unit's two planes, each its rows' 128 codes and then their 4-byte side
 // records (16-byte aligned: 8,192 + 256 bytes a plane).
 constexpr int kStagePlane = kKeyUnit * (kD + 4);
 constexpr int kStageBytes = 2 * kStagePlane;
 
+// q's rows, whole 16-row tiles (the score MMAs read a tile's padding rows; their outputs are discarded).
+__host__ __device__ constexpr int q_rows(int rows) { return (rows + 15) / 16 * 16; }
+
 // (The other quantized instances decode a unit's codes from global memory into k and v: no code stage.)
 std::size_t smem_bytes(int rows, bool staged = false) {
     return 2 * std::size_t{kKeyUnit} * kRowStride * 2 + (staged ? std::size_t{kStageBytes} : 0U) +
-           std::size_t(rows) * kRowStride * 2 + std::size_t(rows) * kRelDim * 4 + std::size_t(rows) * kKeyUnit * 4 +
-           std::size_t(rows) * sizeof(RowState);
+           std::size_t(q_rows(rows)) * kRowStride * 2 + std::size_t(rows) * kRelDim * 4 +
+           std::size_t(rows) * kKeyUnit * 4 + std::size_t(q_rows(rows)) * kPhStride * 2 + std::size_t(rows) * sizeof(RowState);
 }
 
+__device__ __forceinline__ unsigned shared_address(const void* p) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
 __device__ __forceinline__ Smem carve(unsigned char* base, int rows, bool staged = false) {
     Smem s;
     s.k     = reinterpret_cast<std::uint16_t*>(base);
     s.v     = s.k + kKeyUnit * kRowStride;
     s.stage = reinterpret_cast<std::uint8_t*>(s.v + kKeyUnit * kRowStride);
     s.q     = reinterpret_cast<std::uint16_t*>(s.stage + (staged ? kStageBytes : 0));
-    s.r    = reinterpret_cast<float*>(s.q + rows * kRowStride);
+    s.r    = reinterpret_cast<float*>(s.q + q_rows(rows) * kRowStride);
     s.p    = s.r + rows * kRelDim;
-    s.rows = reinterpret_cast<RowState*>(s.p + rows * kKeyUnit);
+    s.ph   = reinterpret_cast<std::uint16_t*>(s.p + rows * kKeyUnit);
+    s.rows = reinterpret_cast<RowState*>(s.ph + q_rows(rows) * kPhStride);
     return s;
 }
 
@@ -576,10 +586,11 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
     }
     __syncthreads();
 
-    // P x V accumulators of this thread: rows pv_rg + 16 m, dims 4 dc .. 4 dc + 3.
-    const int dc = tid & 31, pv_rg = tid >> 5;
-    float acc[kPvRows][4] = {};
+    // P x V accumulators of this thread (m16n8 C fragments of warp w's dims 8 w .. 8 w + 7): tile t's rows
+    // 16 t + (lane >> 2) (slots 0, 1) and + 8 (slots 2, 3), dims 8 w + 2 (lane & 3) and + 1.
+    float acc[kRowTiles][4] = {};
     const int key = tid & (kKeyUnit - 1), sc_rg = tid >> 6;
+    const int row_tiles = (rows + 15) / 16; // the CTA's 16-row tiles
 
     for (int b = range[0]; b <= range[1]; ++b) {
         if constexpr (Staged) {
@@ -626,49 +637,61 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
             __syncthreads();
         }
 
-        // Scores: thread (sc_rg, key) for rows sc_rg + 8 m.
-        {
-            const int kpos = b * kKeyUnit + key;
-            const std::uint16_t* krow = s.k + key * kRowStride;
+        // A row's score of key `k` from its dot: the bias (distances below the table), the scale, the mask, into p.
+        const auto finish_score = [&](int row, int k, float dot) {
+            const RowState& r = s.rows[row];
+            const int kpos    = b * kKeyUnit + k;
+            const int dist    = r.pos - kpos;
+            float bias        = 0.0F;
+            if (dist >= 0 && dist < kRelativeExtent) {
+                float acc16 = 0.0F;
 #pragma unroll
-            for (int m = 0; m < kScoreRows; ++m) {
-                const int row = sc_rg + 8 * m;
-                if (row >= rows) { break; }
-                const RowState& r = s.rows[row];
-                if (b < r.start || b > r.end) { continue; }
-                float chain[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-#pragma unroll
-                for (int d0 = 0; d0 < 32; d0 += 8) {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const uint4 kw = *reinterpret_cast<const uint4*>(krow + 32 * i + d0);
-                        const uint4 qw = *reinterpret_cast<const uint4*>(s.q + row * kRowStride + 32 * i + d0);
-                        const std::uint32_t ku[4] = {kw.x, kw.y, kw.z, kw.w}, qu[4] = {qw.x, qw.y, qw.z, qw.w};
-#pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            chain[i] = canon::fma_rn(canon::f32_from_bits(qu[e] << 16), canon::f32_from_bits(ku[e] << 16),
-                                                     chain[i]);
-                            chain[i] = canon::fma_rn(canon::f32_from_bits(qu[e] & 0xFFFF0000U),
-                                                     canon::f32_from_bits(ku[e] & 0xFFFF0000U), chain[i]);
-                        }
-                    }
+                for (int i = 0; i < kRelDim; ++i) {
+                    acc16 = canon::fma_rn(s.r[row * kRelDim + i], bf16f(__ldg(a.layer.relative_table + i * kRelativeExtent + dist)),
+                                          acc16);
                 }
-                const float dot = canon::add_rn(canon::add_rn(chain[0], chain[1]), canon::add_rn(chain[2], chain[3]));
-                const int dist  = r.pos - kpos;
-                float bias      = 0.0F;
-                if (dist >= 0 && dist < kRelativeExtent) {
-                    float acc16 = 0.0F;
-#pragma unroll
-                    for (int i = 0; i < kRelDim; ++i) {
-                        acc16 = canon::fma_rn(s.r[row * kRelDim + i], bf16f(__ldg(a.layer.relative_table + i * kRelativeExtent + dist)),
-                                              acc16);
-                    }
-                    bias = bf16f(canon::f32_to_bf16_rn(acc16));
-                }
-                const bool visible = dist >= 0 && (full || dist < kWindow) && kpos >= first;
-                const float score  = canon::add_rn(canon::mul_rn(dot, kInvSqrtD), bias);
-                s.p[row * kKeyUnit + key] = visible ? canon::mul_rn(score, kLog2e) : neg_inf();
+                bias = bf16f(canon::f32_to_bf16_rn(acc16));
             }
+            const bool visible = dist >= 0 && (full || dist < kWindow) && kpos >= first;
+            const float score  = canon::add_rn(canon::mul_rn(dot, kInvSqrtD), bias);
+            s.p[row * kKeyUnit + k] = visible ? canon::mul_rn(score, kLog2e) : neg_inf();
+        };
+        // Scores on tensor cores: a warp a (16-row tile, 8-key tile) of q k^T, m16n8k16 in BF16 from zero over the
+        // head dimension in order (each output reads only its row and key: a row's dots are its own, whatever the
+        // tile's other rows, so columns stay invariant), q and k by ldmatrix from their padded rows.
+        for (int task = warp; task < row_tiles * (kKeyUnit / 8); task += kWarps) {
+            const int rt = task / (kKeyUnit / 8), nt = task % (kKeyUnit / 8);
+            const int r0 = 16 * rt + (wl >> 2), k0 = 8 * nt + 2 * (wl & 3);
+            const bool live[2] = {r0 < rows && b >= s.rows[r0].start && b <= s.rows[r0].end,
+                                  r0 + 8 < rows && b >= s.rows[r0 + 8].start && b <= s.rows[r0 + 8].end};
+            if (!__any_sync(kAll, live[0] || live[1])) { continue; }
+            float c[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+            const std::uint16_t* qa = s.q + (16 * rt + (wl & 15)) * kRowStride + 8 * (wl >> 4);
+            const std::uint16_t* kb = s.k + (8 * nt + (wl & 7)) * kRowStride + 8 * (wl >> 3);
+#pragma unroll
+            for (int step = 0; step < kD / 16; step += 2) {
+                unsigned qf[4], kf[4];
+                ldmatrix_x4(kf[0], kf[1], kf[2], kf[3], shared_address(kb + 16 * step)); // steps step, step + 1
+                ldmatrix_x4(qf[0], qf[1], qf[2], qf[3], shared_address(qa + 16 * step));
+                mma_bf16(c[0], c[1], c[2], c[3], qf[0], qf[1], qf[2], qf[3], kf[0], kf[1]);
+                ldmatrix_x4(qf[0], qf[1], qf[2], qf[3], shared_address(qa + 16 * (step + 1)));
+                mma_bf16(c[0], c[1], c[2], c[3], qf[0], qf[1], qf[2], qf[3], kf[2], kf[3]);
+            }
+            // The raw dots into p; the bias, scale and mask follow on the scalar mapping (a thread per row group and
+            // key, the rows' bias folds spread over every thread: at short context nearly every key takes one).
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                if (live[e >> 1]) { s.p[(r0 + 8 * (e >> 1)) * kKeyUnit + k0 + (e & 1)] = c[e]; }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int m = 0; m < kScoreRows; ++m) {
+            const int row = sc_rg + 8 * m;
+            if (row >= rows) { break; }
+            const RowState& r = s.rows[row];
+            if (b < r.start || b > r.end) { continue; }
+            finish_score(row, key, s.p[row * kKeyUnit + key]);
         }
         __syncthreads();
 
@@ -691,8 +714,16 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
                 continue;
             }
             const float p0 = ex2(canon::add_rn(t0, -mu)), p1 = ex2(canon::add_rn(t1, -mu));
-            s.p[row * kKeyUnit + wl]      = p0;
-            s.p[row * kKeyUnit + wl + 32] = p1;
+            {
+                // p = hi + lo: hi = fp16(p), lo = fp16(p - hi) (the difference exact in FP32), p to about 2^-22 of itself
+                // (2^-25 absolute where lo is subnormal) against hi's 2^-12.
+                std::uint16_t* ph = s.ph + row * kPhStride;
+                const __half h0 = __float2half_rn(p0), h1 = __float2half_rn(p1);
+                ph[wl]                 = __half_as_ushort(h0);
+                ph[wl + 32]            = __half_as_ushort(h1);
+                ph[kKeyUnit + wl]      = __half_as_ushort(__float2half_rn(canon::add_rn(p0, -__half2float(h0))));
+                ph[kKeyUnit + wl + 32] = __half_as_ushort(__float2half_rn(canon::add_rn(p1, -__half2float(h1))));
+            }
             float lu = canon::add_rn(p0, p1);
 #pragma unroll
             for (int offset = 16; offset >= 1; offset >>= 1) { lu = canon::add_rn(lu, __shfl_xor_sync(kAll, lu, offset)); }
@@ -711,58 +742,77 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
         }
         __syncthreads();
 
-        // P x V: thread (pv_rg, dc) for rows pv_rg + 16 m, keys in order.
-        {
-            float au[kPvRows][4] = {};
-            int act[kPvRows];
+        // P x V on tensor cores: warp w the dims 8 w .. 8 w + 7 of every 16-row tile, m16n8k16 in FP16 with FP32
+        // accumulation, per 16 keys in order the lo terms' MMA and then the hi terms' from zero (p = hi + lo, written by
+        // the softmax: one FP16 p alone misses the FP64 criterion's 2^-16), the step's partial then added to the unit's
+        // sum rounded to nearest; p and V by ldmatrix (V transposed). An output row reads only its own p row, so the rows with no visible key in this unit (their p
+        // rows stale) and a tile's padding rows touch only outputs that are discarded below; a tile with no live row
+        // is skipped.
+        float au[kRowTiles][4] = {};
+        bool tile_live[kRowTiles];
 #pragma unroll
-            for (int m = 0; m < kPvRows; ++m) {
-                const int row = pv_rg + 16 * m;
-                act[m]        = row < rows ? s.rows[row].act : 0;
+        for (int rt = 0; rt < kRowTiles; ++rt) {
+            const int ra = 16 * rt + (wl >> 2), rb = ra + 8;
+            tile_live[rt] = __any_sync(kAll, (ra < rows && s.rows[ra].act != 0) || (rb < rows && s.rows[rb].act != 0));
+        }
+#pragma unroll
+        for (int step = 0; step < kKeyUnit / 16; ++step) {
+            unsigned vf[2];
+            ldmatrix_x2_t(vf[0], vf[1], shared_address(s.v + (16 * step + (wl & 15)) * kRowStride + 8 * warp));
+#pragma unroll
+            for (int rt = 0; rt < kRowTiles; ++rt) {
+                if (rt >= row_tiles) { break; }
+                if (!tile_live[rt]) { continue; }
+                const std::uint16_t* pa = s.ph + (16 * rt + (wl & 15)) * kPhStride + 16 * step + 8 * (wl >> 4);
+                unsigned hi[4], lo[4];
+                ldmatrix_x4(hi[0], hi[1], hi[2], hi[3], shared_address(pa));
+                ldmatrix_x4(lo[0], lo[1], lo[2], lo[3], shared_address(pa + kKeyUnit));
+                // The 16 keys' partial from zero (the small term first), then added to the unit's sum rounded to
+                // nearest: no accumulation crosses a step inside the tensor core.
+                float d[4] = {};
+                mma_f16(d[0], d[1], d[2], d[3], lo[0], lo[1], lo[2], lo[3], vf[0], vf[1]);
+                mma_f16(d[0], d[1], d[2], d[3], hi[0], hi[1], hi[2], hi[3], vf[0], vf[1]);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { au[rt][e] = canon::add_rn(au[rt][e], d[e]); }
             }
-            if (act[0] != 0 || act[1] != 0 || act[2] != 0) {
-                for (int j = 0; j < kKeyUnit; ++j) {
-                    const uint2 vw = *reinterpret_cast<const uint2*>(s.v + j * kRowStride + 4 * dc);
-                    const float vf[4] = {f16f(static_cast<std::uint16_t>(vw.x & 0xFFFFU)), f16f(static_cast<std::uint16_t>(vw.x >> 16)),
-                                         f16f(static_cast<std::uint16_t>(vw.y & 0xFFFFU)), f16f(static_cast<std::uint16_t>(vw.y >> 16))};
+        }
 #pragma unroll
-                    for (int m = 0; m < kPvRows; ++m) {
-                        if (act[m] == 0) { continue; }
-                        const float p = s.p[(pv_rg + 16 * m) * kKeyUnit + j];
+        for (int rt = 0; rt < kRowTiles; ++rt) {
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) { au[m][e] = canon::fma_rn(p, vf[e], au[m][e]); }
-                    }
-                }
-            }
-#pragma unroll
-            for (int m = 0; m < kPvRows; ++m) {
-                if (act[m] == 1) {
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) { acc[m][e] = au[m][e]; }
-                } else if (act[m] == 2) {
-                    const RowState& r = s.rows[pv_rg + 16 * m];
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) { acc[m][e] = canon::fma_rn(au[m][e], r.cu, canon::mul_rn(acc[m][e], r.c)); }
+            for (int e = 0; e < 4; ++e) {
+                const int row = 16 * rt + (wl >> 2) + 8 * (e >> 1);
+                if (row >= rows) { continue; }
+                const RowState& r = s.rows[row];
+                if (r.act == 1) {
+                    acc[rt][e] = au[rt][e];
+                } else if (r.act == 2) {
+                    acc[rt][e] = canon::fma_rn(au[rt][e], r.cu, canon::mul_rn(acc[rt][e], r.c));
                 }
             }
         }
         __syncthreads(); // the next unit's pages overwrite K, V and p
     }
 
-    // This split's statistics.
+    // This split's statistics (the accumulators in the layout their P x V left them).
+    const auto stats_of = [&](const RowState& r) {
+        return a.ws.stats + ((static_cast<std::size_t>(r.t - a.stats_base) * kHeads + r.head) * kFullSplits + r.slot0) * kStatWords;
+    };
 #pragma unroll
-    for (int m = 0; m < kPvRows; ++m) {
-        const int row = pv_rg + 16 * m;
-        if (row >= rows) { continue; }
-        const RowState& r = s.rows[row];
-        if (r.start > r.end) { continue; }
-        float* st = a.ws.stats +
-                    ((static_cast<std::size_t>(r.t - a.stats_base) * kHeads + r.head) * kFullSplits + r.slot0) * kStatWords;
-        if (dc == 0) {
-            st[0] = r.m;
-            st[1] = r.l;
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = 16 * rt + (wl >> 2) + 8 * half;
+            if (row >= rows) { continue; }
+            const RowState& r = s.rows[row];
+            if (r.start > r.end) { continue; }
+            float* st = stats_of(r);
+            if (warp == 0 && (wl & 3) == 0) {
+                st[0] = r.m;
+                st[1] = r.l;
+            }
+            *reinterpret_cast<float2*>(st + kAccOffset + 8 * warp + 2 * (wl & 3)) =
+                make_float2(acc[rt][2 * half], acc[rt][2 * half + 1]);
         }
-        *reinterpret_cast<float4*>(st + kAccOffset + 4 * dc) = make_float4(acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
     }
     __syncthreads();
     if (tid == 0) {

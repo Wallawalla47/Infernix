@@ -920,8 +920,36 @@ the attention output; the cached K/V values are an observable boundary (the KV c
   −0.17 % at two, −0.09 % at four, +0.25 % at eight; infernix_bench C = 4 and 8 ran 0.8 % and 1.3 % faster with the
   separate prologue, hence the one-lane rule. The early pages: −0.43 % at one column at context 128 (2026-11-22).
 - **Shape (L15).** 512-thread CTAs; a unit's K and V pages copied to shared memory by cp.async (one stage; a 2-stage
-  ring for multi-unit full splits is an M5 item); scores a thread per (row group, key) as 4 fold chains, the unit
-  softmax a warp per row, P×V a thread per (row group, 4 dims); accumulators in registers. INT8 pools (and INT8
+  ring for multi-unit full splits is an M5 item); scores on tensor cores (a warp a 16-row × 8-key tile of q kᵀ,
+  m16n8k16 BF16 MMAs over the head dimension in order), then the bias, scale and mask a thread per (row group, key);
+  the unit softmax a warp per row, writing each p as two FP16 terms (hi = fp16(p), lo = fp16(p − hi)); P×V on tensor
+  cores (warp w the dims 8w … 8w + 7 of every 16-row tile): per 16 keys the lo terms' FP16 MMA and then the hi terms'
+  from zero, and that partial added to the unit's sum rounded to nearest in FP32, so no accumulation crosses a step
+  inside the tensor core; accumulators in registers (2026-11-29, replacing FP32 fma folds of the dot and of p·v:
+  other bits within the same FP64 criterion, every format's worst margin unchanged, 0.709 of it at most; a single
+  FP16 p missed the criterion's 2⁻¹⁶ term, worst 1.1-3.2 of it). The first form (2026-11-26) chained the hi and lo
+  MMAs of every step through one tensor-core accumulator: 295 of the op test's 1,158,144 outputs differed from the
+  FP64 path rounded at the pinned boundaries (the fold 250), and the forward test's free-running greedy check failed
+  at position 31 (the reference's top-2 margin there 1.21 logits; the fold's gap +0.82, the chained form's −0.06).
+  With the steps summed rounded to nearest, 290 differ and every forward-test check passes: free-running 4 of 32
+  argmax differ from the reference (the fold 7, none from position 23 in either), the largest logit difference 8.41
+  (12.04), the next ids' mean NLL −0.091 from the reference's (−0.385). The reproducible route's decode bits change
+  with it (still deterministic, request-invariant and column-invariant); the prompt route and the lossless route
+  are unchanged, and the prefix-cache file's fingerprint carries the binary's identity, so no cached state of the
+  old bits is reused. Its quality record (model-quality 6.1; `infernix-certify decode`, the reproducible route, each
+  WikiText-2 chunk of 512 tokens' second half forced through decode steps, against the lossless reference; 128
+  chunks, 32,640 positions; the variant against the fold build, paired by position with chunk-clustered errors,
+  2026-11-29): INT8 KV mean KL −0.00013 ± 0.00019 (0.013651 → 0.013519), the reference's top token −0.06 ± 0.11
+  points (94.96 → 94.90 %), NLL −0.0011 ± 0.0010; BF16 KV −0.00011 ± 0.00026 (0.013701 → 0.013592), −0.16 ± 0.12
+  points (95.02 → 94.86 %), +0.0007 ± 0.0011: level on every measure. The first 64 chunks alone had BF16's top token
+  −0.47 ± 0.15 points (z −3.1); the next 64, run to check it, gave +0.15 ± 0.18. Measured (the forward test's captured rounds against the fold kernel, 2026-11-29, ABBA): INT8
+  pools after 100,000 positions, 4 lanes 15.87 → 15.00 ms a round at one column a lane (−5.5 %), 27.83 → 21.06 at
+  four (−24 %), 41.46 → 30.93 at eight (−25 %); one lane 7.36 → 7.09 (−3.6 %), 11.81 → 9.85 (−17 %), 16.00 → 12.86
+  (−20 %); BF16 pools, 4 lanes after 2,048 −1.3 % (one column) to −3.7 % (eight), one lane after 4,096 −0.3 % to
+  −3.1 %; no cell slower. The chained form served (the owner's configuration, DSpark auto, seeded): four requests on
+  a ~122K-token prefix 301.3 → 347.6 tok/s (+15.4 %), one 175.1 → 187.8 (+7.2 %). Six or more columns a lane take
+  two 16-row tiles (18+ rows: one lane at 100K, 5 → 6 columns +1.6 ms against +0.5 for 4 → 5); served rounds at
+  128K were K5+ in about 1 %, so 8-row granularity (transposed MMAs) is not built. INT8 pools (and INT8
   windows) take a staged instance (2026-11-26): a unit's codes and side records are copied by cp.async into a
   16.5 KB code stage while the unit before it computes, then decoded from the stage into the tile, the same words in
   the same order as the unstaged decode from global memory, which left a unit's load latency on the chain (one CTA an
@@ -939,8 +967,9 @@ the attention output; the cached K/V values are an observable boundary (the KV c
   folded in order inside the split), never on B or T (L16). Grids are (18 or 32) × 8 × lanes; the CTA completing a
   (lane, KV head) counter combines each row's splits in split order and resets the counter.
 - **Route per width.** The reproducible route runs one column-invariant schedule at every T ≤ 16 (each column's score,
-  softmax and P×V in a fixed order whatever the other columns). A tensor-core verify route (from ~8 query rows per KV
-  head, i.e. T ≥ 3) is a fast path, registered where faster (L16).
+  softmax and P×V in a fixed order whatever the other columns). Its MMAs are column-invariant too (an output reads
+  only its own row of q or p), so the tensor cores serve every width, one column included, and there is no separate
+  verify route (L16's fast path was not needed).
 - **Bias.** Each score thread computes its (row, key) bias `bf16(r · P[:, d])`, a 16-deep fma fold, reading P through
   the read-only cache (staging P's slice beside the tile is an M5 item). Distances ≥ 1024 add nothing.
 - **Sink.** The combine adds `exp(sink - m)` to the denominator only.
@@ -1715,35 +1744,6 @@ alone: level (decode -0.5 % to +0.5 % across two runs, the second with three ser
 tokens equal). At a fixed 3 drafts every request drafted and accepted the same counts in both arms, so the drafter's
 context rows are unchanged.
 
----
-
-## 15. Vision
-
-Built with `--vision` (images; no video). The semantics, from transformers' `Inkling2ImageProcessor` and
-`Inkling2VisionModel` and SGLang's `inkling2_vision.py` (which agree):
-
-- **Processor** (`frontend/image.{h,cpp}`): the decoded RGB; a transparent image (`media::decode::Policy::keep_alpha`:
-  an alpha channel or PNG tRNS) composited over a 204/153 checkerboard of 8-pixel squares,
-  `(rgb · a + bg · (255 − a) + 127) / 255`; padded right and bottom to whole 40-pixel cells with −1 on the 0-255
-  scale; `(v − 127.5) / 127.5` in FP32, then BF16. One image token per cell. The reference never resizes (the model
-  card recommends 40-4,096-pixel sides); an image of more cells than `--vision-max-merged` (default 32,768) is first
-  downscaled bicubically (the shared `media::decode::resize_bicubic`, Qwen3.5's) to the largest whole cells that fit
-  with its aspect kept (smart_resize's floor), or refused when the request asks (`ImageResizePolicy::RejectOversized`).
-- **Prompt** (`frontend/frontend.cpp`): each image part renders the template's `<|content_image|><|unused_200054|>`,
-  whose one placeholder becomes the image's cells' tokens; client text is a literal span, so a typed placeholder stays
-  text. The context check counts the expanded prompt from the images' geometry before any pixel is decoded.
-- **Tower** (`execution/vision.{h,cpp}`), one image at a time: patches of 20 × 20 × 3 in merge-major order (cell
-  row-major, then (dy, dx); values (ky, kx, channel)) through the 1200 → 1024 linear, plus the 32 × 32 position table
-  resized by separable bilinear taps (`src = (i + 0.5) · 32 / n − 0.5`, two taps clamped to the table); the class token
-  `class + cls_position` in front; LayerNorm (ε 1e-5); 23 layers of LayerNorm → fused QKV (+ bias) → the axial rotary
-  on interleaved pairs (pairs 0-15 by column + 1, 16-31 by row + 1, θ_j = 10000^(−(j mod 16)/16); the class token at
-  (0, 0)) → D64 attention over the whole image (scale 1/8) → output projection → `x + ls₁ ⊙ (y + b)`; LayerNorm → MLP
-  (exact GELU) → `x + ls₂ ⊙ (y + b)`; then each cell's 4 consecutive patch rows as one [4096] row through `proj_in`
-  (no bias) → exact GELU → `proj_out` → 2304. Token-parallel stages run 4,096 tokens at a time; Q/K/V and the residual
-  are whole. Ops: `ops::linear` (BF16), `layer_norm`, `gelu`, `add_bias`, `vision_pos_embed_add`, the packed attention's
-  D64 profile (`softmax_attention.h`, added beside Qwen3.5 Vision's D72), and `inkling2_vision.h`'s QKV bias + rotary
-  and layer-scaled residual. An image's rows depend on its patches alone (the same bits in any prompt or batch).
-- **Prefill** (`program/program.cpp`): the Program owns the tower and its buffers (in its device plan: ~10 KB a patch
 The 64-token bound went on 2026-11-29: a joining unit always finishes the call's prompts sooner than calls of
 their own, and the owner's rule puts the whole workload's time first (infernix_bench, C = 2 / 4 distinct prompts
 submitted together, one output token, a full-size pool; each request's time to its token, mean and last, ms, the
@@ -1787,6 +1787,35 @@ build: 1 column at 4K +0.04 %, 4 columns -0.01 %, 1 column at 32K +0.04 %). `mlp
 instances) and the build with it decoded 0.15-0.19 % slower: not kept; the entry kernel at 96 registers spilled
 more and lost 5 ms.
 
+---
+
+## 15. Vision
+
+Built with `--vision` (images; no video). The semantics, from transformers' `Inkling2ImageProcessor` and
+`Inkling2VisionModel` and SGLang's `inkling2_vision.py` (which agree):
+
+- **Processor** (`frontend/image.{h,cpp}`): the decoded RGB; a transparent image (`media::decode::Policy::keep_alpha`:
+  an alpha channel or PNG tRNS) composited over a 204/153 checkerboard of 8-pixel squares,
+  `(rgb · a + bg · (255 − a) + 127) / 255`; padded right and bottom to whole 40-pixel cells with −1 on the 0-255
+  scale; `(v − 127.5) / 127.5` in FP32, then BF16. One image token per cell. The reference never resizes (the model
+  card recommends 40-4,096-pixel sides); an image of more cells than `--vision-max-merged` (default 32,768) is first
+  downscaled bicubically (the shared `media::decode::resize_bicubic`, Qwen3.5's) to the largest whole cells that fit
+  with its aspect kept (smart_resize's floor), or refused when the request asks (`ImageResizePolicy::RejectOversized`).
+- **Prompt** (`frontend/frontend.cpp`): each image part renders the template's `<|content_image|><|unused_200054|>`,
+  whose one placeholder becomes the image's cells' tokens; client text is a literal span, so a typed placeholder stays
+  text. The context check counts the expanded prompt from the images' geometry before any pixel is decoded.
+- **Tower** (`execution/vision.{h,cpp}`), one image at a time: patches of 20 × 20 × 3 in merge-major order (cell
+  row-major, then (dy, dx); values (ky, kx, channel)) through the 1200 → 1024 linear, plus the 32 × 32 position table
+  resized by separable bilinear taps (`src = (i + 0.5) · 32 / n − 0.5`, two taps clamped to the table); the class token
+  `class + cls_position` in front; LayerNorm (ε 1e-5); 23 layers of LayerNorm → fused QKV (+ bias) → the axial rotary
+  on interleaved pairs (pairs 0-15 by column + 1, 16-31 by row + 1, θ_j = 10000^(−(j mod 16)/16); the class token at
+  (0, 0)) → D64 attention over the whole image (scale 1/8) → output projection → `x + ls₁ ⊙ (y + b)`; LayerNorm → MLP
+  (exact GELU) → `x + ls₂ ⊙ (y + b)`; then each cell's 4 consecutive patch rows as one [4096] row through `proj_in`
+  (no bias) → exact GELU → `proj_out` → 2304. Token-parallel stages run 4,096 tokens at a time; Q/K/V and the residual
+  are whole. Ops: `ops::linear` (BF16), `layer_norm`, `gelu`, `add_bias`, `vision_pos_embed_add`, the packed attention's
+  D64 profile (`softmax_attention.h`, added beside Qwen3.5 Vision's D72), and `inkling2_vision.h`'s QKV bias + rotary
+  and layer-scaled residual. An image's rows depend on its patches alone (the same bits in any prompt or batch).
+- **Prefill** (`program/program.cpp`): the Program owns the tower and its buffers (in its device plan: ~10 KB a patch
   token, 1.31 GiB at 32,768 image tokens, 0.46 GiB at 10,609, a 4,096-pixel square; the tower's weights 0.63 GB); each
   prompt chunk, right after the embedding and its norm, encodes the images it overlaps (an image across chunks once)
   and copies their rows over its embedding columns, as the reference scatters them after `embed_norm`. Scoring does

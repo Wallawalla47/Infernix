@@ -14,10 +14,16 @@
 //             with the sink, then a = bf16(bf16(acc / l) * sigmoid(gate))
 //
 // Pinned arithmetic (the reproducible route's bits; .local NUMERICS "Decode attention"): for a row and a key j of a
-// unit, dot = (c0 + c1) + (c2 + c3), c_i the fma fold of q.k over dims 32i .. 32i + 31 from +0.0;
-// s_j = dot * fl32(1/sqrt 128) + bias_j, bias_j = bf16(the fma fold of r[i] P[i][d] over i in order) for distance
-// d = p - j < 1024 (else 0); t_j = s_j * fl32(log2 e); per unit m_u = max over visible keys, p_j = ex2.approx(t_j - m_u),
-// l_u = the warp tree (bfly32) of p_lane + p_{lane+32}, acc_u[d] = the fma fold of p_j v_j[d] over keys in order.
+// unit, dot = q.k_j by m16n8k16 BF16 MMAs from +0.0 over the head dimension's 16-dim steps in order (FP32, the tensor
+// cores' accumulation; an output reads only its own row and key); s_j = dot * fl32(1/sqrt 128) + bias_j,
+// bias_j = bf16(the fma fold of r[i] P[i][d] over i in order) for distance d = p - j < 1024 (else 0);
+// t_j = s_j * fl32(log2 e); per unit m_u = max over visible keys, p_j = ex2.approx(t_j - m_u), l_u = the warp tree
+// (bfly32) of p_lane + p_{lane+32}; p_j as two FP16 terms h_j = fp16(p_j), g_j = fp16(p_j - h_j), and acc_u[d] = the
+// sum over the unit's 16-key steps in order, from +0.0, rounded to nearest in FP32, of each step's partial: m16n8k16
+// FP16 MMAs from +0.0, the g terms' and then the h terms' (FP32, the tensor cores' accumulation within the step).
+// (2026-11-29: these replaced FP32 fma folds of the dot and of p v, other bits within the same FP64 criterion; one FP16
+// term alone missed it, and chaining every step through the tensor cores' accumulator left 295 of the op test's
+// outputs off the FP64 path rounded at the pinned boundaries against these 290.)
 // A split folds its units in order (m = max, c = ex2(m_old - m), c_u = ex2(m_u - m), l = l_u c_u + l c,
 // acc = acc_u c_u + acc c by fma); the combine takes m over the row's splits, l and acc as fma folds of the splits'
 // l and acc times ex2(m_s - m) in split order, then l += ex2(sink * log2 e - m), a = bf16(acc / l).
