@@ -856,14 +856,20 @@ int exercise_decision_lanes(const char* artifact) {
     infernix::RequestOptions asked = greedy(4);
     asked.execution.decision       = true;
     const std::uint64_t endpoints  = engine.runtime_stats().hybrid_endpoints_created;
-    const infernix::GenerationResult decided =
-        engine.generate(engine.prepare_tokens(synthetic_tokens(500, 24)), asked);
-    if (decided.generated_token_ids.size() != 4) { fail("the decision did not answer"); }
-    if (queued.await_admission({}, soon(0))) {
-        fail("a generation finished before the decision answered, so the decision lane was not shown");
+    // More questions than lanes (C = 3), one after another beside the waiting request: each takes the decision lane
+    // while both general lanes generate, so none charges the waiting request's FIFO allowance or queues behind it.
+    // Charged as passes, the fourth queued behind the spent request for a whole generation (CR-03).
+    infernix::GenerationResult decided;
+    for (std::uint32_t question = 0; question < options.max_concurrency + 1U; ++question) {
+        decided = engine.generate(engine.prepare_tokens(synthetic_tokens(500, 24 + question)), asked);
+        if (decided.generated_token_ids.size() != 4) { fail("a decision did not answer"); }
+        if (queued.await_admission({}, soon(0))) {
+            fail("a generation finished before the decisions answered, so the decision lane was not shown");
+            break;
+        }
     }
     if (engine.runtime_stats().hybrid_endpoints_created != endpoints) {
-        fail("the decision published an endpoint snapshot");
+        fail("a decision published an endpoint snapshot");
     }
 
     stop = true;
@@ -871,7 +877,7 @@ int exercise_decision_lanes(const char* artifact) {
     (void)b.wait(&sink, stopped);
     (void)queued.wait(&sink);
     const std::uint64_t before = engine.runtime_stats().hybrid_endpoints_created;
-    (void)engine.generate(engine.prepare_tokens(synthetic_tokens(500, 25)), greedy(4));
+    (void)engine.generate(engine.prepare_tokens(synthetic_tokens(500, 40)), greedy(4));
     if (engine.runtime_stats().hybrid_endpoints_created == before) {
         fail("an ordinary request of the decision's shape published no endpoint either (the check is not engaged)");
     }
