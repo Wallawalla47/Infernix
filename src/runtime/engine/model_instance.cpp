@@ -1264,9 +1264,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         }
     }
     // The native Parameters allocate the DFlash2 full head's screen (models::qwen3_5::execution::Parameters::
-    // draft_screen, 357.6 MB for the 27B's head) outside the weights' arena, after the check above: the same guard
-    // reads its step, so a screen the driver placed in shared system memory fails the start by name instead of
-    // slowing every proposal round.
+    // draft_screen, 357.6 MB for the 27B's head), the DSpine head-write table and the adapters outside the weights'
+    // arena, after the check above: the same guard reads their step, so one the driver placed in shared system memory
+    // fails the start by name instead of slowing every proposal round.
     if (spill) { spill->begin(); }
     auto instance = std::make_unique<ModelInstance>(std::move(model), options);
     // The adapter's VRAM as allocated (or, for Engine::plan, as it would be): the lossless route's layout is larger.
@@ -1286,14 +1286,23 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (spill) {
         const std::uint64_t screen = instance->parameters.draft_screen.bytes;
         const std::uint64_t lora   = instance->parameters.allocated_adapter_bytes();
-        const std::uint64_t beside = screen + lora;
+        // --spec dspine's head-write table (the drafter's rank x the vocabulary in BF16, 243 MiB for the 27B's),
+        // which dspine_path reads every round.
+        const std::uint64_t dspine = instance->parameters.dspine_head_write_storage.bytes;
+        const std::uint64_t beside = screen + lora + dspine;
         if (const std::uint64_t spilled = beside != 0 ? spill->end(beside, 0) : 0; spilled != 0) {
             // --ablate's direction counts beside a LoRA adapter's factors (Parameters::allocated_adapter_bytes).
-            const char* adapter = instance->parameters.lora_factors.bytes != 0 ? "the LoRA adapter's factors"
-                                                                               : "the ablation sidecar's direction";
-            const std::string named = screen != 0 && lora != 0 ? std::string("the DFlash2 draft screen and ") + adapter
-                                      : screen != 0            ? std::string("the DFlash2 draft screen")
-                                                               : std::string(adapter);
+            std::vector<std::string> parts;
+            if (screen != 0) { parts.emplace_back("the DFlash2 draft screen"); }
+            if (dspine != 0) { parts.emplace_back("the DSpine drafter's head-write table"); }
+            if (lora != 0) {
+                parts.emplace_back(instance->parameters.lora_factors.bytes != 0 ? "the LoRA adapter's factors"
+                                                                                : "the ablation sidecar's direction");
+            }
+            std::string named;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                named += (i == 0 ? "" : i + 1 == parts.size() ? " and " : ", ") + parts[i];
+            }
             const char* what = named.c_str();
             throw std::runtime_error(std::to_string(spilled >> 20) + " MiB of " + what + " (" +
                                      std::to_string(beside >> 20) +
