@@ -67,7 +67,8 @@ set_tests_properties(infernix_inkling2_engine_real_test PROPERTIES SKIP_RETURN_C
   LABELS "gpu;real" TIMEOUT 1800)
 
 # The DFlash2 companion drafter (--spec dflash2 --draft-model): its drafts and confidences against an FP64 oracle of the
-# drafter's mathematics (synthetic context, the text head and the --lm-head-draft shortlist), then through the Engine
+# drafter's mathematics (real context features of two repository documents, the text head and the --lm-head-draft
+# shortlist; BF16, Q8 and NVFP4 projections decoded on the host), then through the Engine
 # speculative tokens equal plain decoding's at C = 1, 2, 4 and 8 (greedy and sampled, graphs and eager, a prefix-cache
 # resume). Skips without INFERNIX_INKLING2_ARTIFACT and INFERNIX_INKLING2_DFLASH2.
 infernix_add_test(infernix_inkling2_dflash2_real_test NEEDS_SOURCE_DIR

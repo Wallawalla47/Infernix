@@ -33,6 +33,7 @@
 #include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/load.h"
 #include "models/inkling2/program/test_taps.h"
+#include "../../ops/quantized_weight.h"
 
 #include <cuda_runtime.h>
 
@@ -116,22 +117,50 @@ void parallel(int n, const std::function<void(int)>& body) {
     for (auto& thread : pool) { thread.join(); }
 }
 
-// A projection's rows on the host: Q8_G32_FP16 RowSplit (codes times their group's FP16 scale) or BF16.
+// A projection's rows on the host: Q8_G32_FP16 RowSplit (codes times their group's FP16 scale), BF16, or NVFP4
+// block_scale_k16_m128x4 (the recommended companion's MLP, recipe inkling2_mini_dflash2_nvfp4_mlp: E2M1 codes times
+// their 16-value group's E4M3FN scale, then the matrix's multiplier or divisor), decoded with the op tests' independent
+// decoders (tests/ops/quantized_weight.h logical_weight_fp64's form).
 struct Matrix {
     int rows = 0, k = 0, stride = 0;
-    bool q8 = false;
+    bool q8 = false, nvfp4 = false;
     std::vector<std::int8_t> codes;
     std::vector<std::uint16_t> scales, words;
+    std::vector<std::uint8_t> fp4_codes, fp4_scales;
+    double multiplier = 0, divisor = 0;
     explicit Matrix(const Weight& w) : rows(w.n), k(w.k) {
-        q8 = w.qtype == infernix::QType::Q8_G32_FP16;
+        q8    = w.qtype == infernix::QType::Q8_G32_FP16;
+        nvfp4 = w.qtype == infernix::QType::NVFP4;
         if (q8) {
             stride = static_cast<int>(w.padded_shape[1]);
             codes  = host<std::int8_t>(w.qdata, static_cast<std::size_t>(rows) * stride);
             scales = host<std::uint16_t>(w.scales, static_cast<std::size_t>(rows) * (stride / 32));
+        } else if (nvfp4) {
+            require(w.layout == infernix::QuantLayout::BlockScaleK16M128x4 && w.scale_dtype == infernix::DType::FP8_E4M3FN &&
+                        w.group == 16 && rows % 128 == 0 && k % 64 == 0,
+                    "an NVFP4 matrix in block_scale_k16_m128x4");
+            multiplier = w.weight_multiplier;
+            divisor    = w.weight_scale_divisor;
+            require(multiplier > 0 || (std::isfinite(divisor) && divisor > 0), "an NVFP4 multiplier or divisor");
+            fp4_codes  = host<std::uint8_t>(w.qdata, static_cast<std::size_t>(rows) * k / 2);
+            fp4_scales = host<std::uint8_t>(w.scales, static_cast<std::size_t>(rows / 128) * (k / 64) * 512U);
         } else {
-            require(w.qtype == infernix::QType::BF16, "a BF16 or Q8 matrix");
+            require(w.qtype == infernix::QType::BF16, "a BF16, Q8 or NVFP4 matrix");
             words = host<std::uint16_t>(w.qdata, static_cast<std::size_t>(rows) * k);
         }
+    }
+    // An NVFP4 row's value at column j of group g with that group's decoded scale.
+    [[nodiscard]] double fp4(std::size_t row, int j, double scale) const {
+        namespace qw          = infernix::test::quantized_weight::detail;
+        const std::uint8_t pair = fp4_codes[row * static_cast<std::size_t>(k) / 2 + static_cast<std::size_t>(j / 2)];
+        const double product    = qw::decode_e2m1(static_cast<std::uint8_t>((j & 1) == 0 ? (pair & 0x0fU) : (pair >> 4U))) * scale;
+        return multiplier > 0 ? product * multiplier : static_cast<double>(static_cast<float>(product / divisor));
+    }
+    [[nodiscard]] double fp4_scale(std::size_t row, int g) const {
+        const std::size_t r = row % 128, scale_offset = ((row / 128) * static_cast<std::size_t>(k / 64) +
+                                                         static_cast<std::size_t>(g / 4)) * 512U +
+                                                        (r % 32) * 16U + (r / 32) * 4U + static_cast<std::size_t>(g % 4);
+        return infernix::test::quantized_weight::detail::decode_e4m3fn(fp4_scales[scale_offset]);
     }
     // y[r] = sum_k W[r][k] x[k] for rows [first, first + count).
     void apply(const std::vector<double>& x, std::vector<double>& y, int first = 0, int count = -1) const {
@@ -145,6 +174,11 @@ struct Matrix {
                     double group = 0;
                     for (int j = 0; j < 32; ++j) { group += codes[row * stride + g * 32 + j] * x[g * 32 + j]; }
                     sum += group * half(scales[row * (stride / 32) + g]);
+                }
+            } else if (nvfp4) {
+                for (int g = 0; g < k / 16; ++g) {
+                    const double scale = fp4_scale(row, g);
+                    for (int j = 0; j < 16; ++j) { sum += fp4(row, g * 16 + j, scale) * x[g * 16 + j]; }
                 }
             } else {
                 for (int j = 0; j < k; ++j) { sum += bf(words[row * k + j]) * x[j]; }
