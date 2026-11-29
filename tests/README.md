@@ -383,13 +383,16 @@ exact groups may form (W4A4 experts as on Dense8 and QAD, the `expert-a4-residua
 fast path as a candidate, so groups form there and their differences are counted. `INFERNIX_QWEN4_REPRODUCIBLE=1`
 runs the reproducible route (FP4-Local: exact groups, judged bit for bit). With `INFERNIX_QWEN4_DFLASH2` the raw and
 chat scenarios run again under DFlash2.
-`infernix_qwen3_5_prefill_group_real_test` (`INFERNIX_TEST_ARTIFACT`) runs the same two scenarios on Qwen3.5 with the
-`prefill-groups` fast path as a candidate (its groups couple: the MLP runs over the group's columns): groups must form,
-each grouped prompt's differences from its alone run are counted and a readout more than 1.0 from its alone run's
-fails, and each chat prompt's next turn must resume as many prompt tokens as alone (its pair window's tap taken inside
-the group's call). `INFERNIX_PREFILL_GROUPS_CANDIDATE=0` (no path) or `INFERNIX_PREFILL_GROUPS_OFF=1` (`--prefill-groups
-off`): no group may form, and everything must equal the alone runs bit for bit. `INFERNIX_PREFILL_GROUP_SPEC=dflash2`
-runs both scenarios with the artifact's DFlash2 drafter.
+`infernix_qwen3_5_prefill_group_real_test` (`INFERNIX_TEST_ARTIFACT`) runs two scenarios on Qwen3.5 with the
+`prefill-groups` fast path as a candidate (its groups couple: the MLP runs over the group's columns): four token prompts
+against the same prompts one at a time, and three chat prompts of about 200 tokens (each prompt's last pass a pair
+window) against the same submission on an Engine with prefill groups off, then each chat's next turn. Groups must form;
+readout differences are counted and one more than 1.0 from its reference fails; replies are counted, never judged
+(concurrent requests decode in batched rounds, whose kernels go by the batch); every next turn must resume as many
+prompt tokens as its reference's (the pair window's tap taken inside the group's call). `INFERNIX_PREFILL_GROUPS_CANDIDATE=0`
+(no path) or `INFERNIX_PREFILL_GROUPS_OFF=1` (`--prefill-groups off`): no group may form, and every readout equals its
+reference's bit for bit. `INFERNIX_PREFILL_GROUP_SPEC=dflash2` runs both scenarios with the artifact's DFlash2 drafter.
+Not covered: a grammar-constrained request in a group, and a discarded row of a group's first-token batch.
 
 These tests start their Engines on one `EngineHost` per process (`tests/models/qwen4_exp/engine_host.h`).
 Each start after the first takes the SSD expert tier's page-locked slots, and the expert records the
