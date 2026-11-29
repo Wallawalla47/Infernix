@@ -94,6 +94,8 @@ std::optional<std::uint32_t> thinking_answer_room_budget(const ServeOptions& ser
 // request's own budget at or above output_limit (the limit would end thinking first, with no
 // answer); a request's own budget below output_limit stands. Where the answer room is empty, the
 // budget is the request's own, else the server default, else none.
+// The budget a thinking request runs with: its own (or the answer room where it reaches the output limit), else the
+// server's default within the answer room, else the answer room; at most --max-thinking-budget when that is set.
 std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
                                                     std::optional<std::uint32_t> request_budget,
                                                     std::uint32_t output_limit);

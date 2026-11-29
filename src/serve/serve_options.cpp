@@ -121,6 +121,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--ngram-native-sessions", false},
     ServeOptionArity{"--default-max-tokens"},
     ServeOptionArity{"--default-thinking-budget"},
+    ServeOptionArity{"--max-thinking-budget"},
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
@@ -415,6 +416,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             requests; control tokens count toward the\n"
            "                             request output limit, and the answer room\n"
            "                             lowers the cap where it would leave less\n"
+           "  --max-thinking-budget N    no thinking request thinks past N tokens: a budget\n"
+           "                             it sent above N, the default or none at all\n"
+           "                             (default: a request's own budget stands as sent)\n"
            "  --no-thinking-answer-room  thinking may use all of the output limit (default:\n"
            "                             from a limit of 1024, thinking closes early enough\n"
            "                             to leave a quarter for the answer, with no budget,\n"
@@ -1342,6 +1346,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
+        } else if (arg == "--max-thinking-budget") {
+            const std::uint64_t budget = parse_u64(require_value("--max-thinking-budget"), "max-thinking-budget");
+            if (budget == 0 || budget > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--max-thinking-budget is out of range");
+            }
+            options.max_thinking_budget = static_cast<std::uint32_t>(budget);
         } else if (arg == "--no-thinking-answer-room") {
             options.thinking_answer_room = false;
         } else if (arg == "--thinking-budget-message") {

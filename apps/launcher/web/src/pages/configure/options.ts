@@ -539,6 +539,14 @@ const THINKING: FormSection = {
       min: 1,
     },
     {
+      kind: "number",
+      flag: "--max-thinking-budget",
+      label: "Most thinking per request",
+      help: "No request thinks past this many tokens, whatever budget it sends (Claude Code sends 31,999), the default or none. Unset: a request's own budget stands as sent.",
+      placeholder: "no ceiling",
+      min: 1,
+    },
+    {
       kind: "select",
       flag: "--reasoning-loop",
       label: "Reasoning-loop guard",

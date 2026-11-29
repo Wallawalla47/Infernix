@@ -182,6 +182,9 @@ struct ServeOptions {
     // or have its Claude-specific parts replaced by a short local-agent preamble.
     ClaudeCodePrompt claude_code_prompt = ClaudeCodePrompt::AsSent;
     std::optional<std::uint32_t> default_thinking_budget;
+    // --max-thinking-budget N: no thinking request's budget exceeds N, whatever it sent (Claude Code sends 31,999), the
+    // default or none at all (settle_thinking_budget). Unset: a request's own budget stands as sent.
+    std::optional<std::uint32_t> max_thinking_budget;
     // The answer room: from kThinkingAnswerRoomMinTokens of output limit (max_tokens, or the context
     // the prompt leaves when that is less), thinking closes early enough to leave a quarter of that
     // limit (at least kThinkingAnswerRoomMinReserve, at most half) for the answer, whether the

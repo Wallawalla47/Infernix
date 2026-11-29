@@ -428,15 +428,21 @@ std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
                                                     std::optional<std::uint32_t> request_budget,
                                                     std::uint32_t output_limit) {
     const std::optional<std::uint32_t> room = thinking_answer_room_budget(server, output_limit);
+    std::optional<std::uint32_t> budget;
     if (request_budget) {
         // The client's own budget stands unless the limit would end thinking before it.
-        return room && *request_budget >= output_limit ? room : request_budget;
-    }
-    if (server.default_thinking_budget) {
+        budget = room && *request_budget >= output_limit ? room : request_budget;
+    } else if (server.default_thinking_budget) {
         // The server's default serves every max_tokens a client sends: it never takes the answer's room.
-        return room ? std::min(*server.default_thinking_budget, *room) : server.default_thinking_budget;
+        budget = room ? std::min(*server.default_thinking_budget, *room) : server.default_thinking_budget;
+    } else {
+        budget = room;
     }
-    return room;
+    // --max-thinking-budget: the server's ceiling on every budget, a client's own included.
+    if (server.max_thinking_budget) {
+        budget = budget ? std::min(*budget, *server.max_thinking_budget) : server.max_thinking_budget;
+    }
+    return budget;
 }
 
 infernix::ThinkingControlOptions thinking_controls(const GenerationRequest& request, const ServeOptions& server) {

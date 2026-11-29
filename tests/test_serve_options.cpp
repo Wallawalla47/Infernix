@@ -1410,6 +1410,25 @@ int main() {
                           "--default-thinking-budget was lowered where it leaves the answer its room");
         failures += check(settle_thinking_budget(large_default, std::nullopt, 1023) == 16384U,
                           "--default-thinking-budget changed below the answer room's threshold");
+        // --max-thinking-budget: the ceiling over a client's own budget, the default and none at all.
+        const auto ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "4096"});
+        failures += check(ceiling.max_thinking_budget == 4096U &&
+                              !parse({"infernix-serve", "model.ninfer"}).max_thinking_budget &&
+                              settle_thinking_budget(ceiling, 31999U, 65536) == 4096U &&
+                              settle_thinking_budget(ceiling, 1000U, 65536) == 1000U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 65536) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 1023) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 4096) == 3072U,
+                          "--max-thinking-budget did not cap every budget at 4,096 (or leave a lower one)");
+        {
+            bool rejected = false;
+            try {
+                (void)parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "0"});
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            failures += check(rejected, "--max-thinking-budget 0 was accepted");
+        }
         failures += check(settle_thinking_budget(large_default, std::nullopt, long_prompt) == 9109U,
                           "--default-thinking-budget ignored the room the context leaves");
         failures += check(settle_thinking_budget(defaults, 8192U, 8192) == 6144U &&

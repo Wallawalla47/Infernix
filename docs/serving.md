@@ -809,6 +809,11 @@ two of them must agree). There, a positive N caps that request's thinking, `0` d
 Add `--default-thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
 
+`--max-thinking-budget N` (off by default) is a ceiling over every thinking request's budget, the
+client's own included: a request that sends more than N (Claude Code sends `budget_tokens` 31,999)
+thinks for at most N, and so does one with no budget or a larger `--default-thinking-budget`. A
+request's own budget below N, and the answer room below, still apply.
+
 `max_tokens` counts the thinking, as in the OpenAI and Anthropic APIs, so a request that thinks
 for its whole output limit ends with no answer (a harness that sends `max_completion_tokens: 8192`
 on every request hits this on hard tasks). The answer room prevents that when the output limit is
@@ -2215,6 +2220,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--ngram-native-sessions` | also recognize Kilo, Codex and Claude session metadata as conversation identities; requires `--ngram-archive-mib` | off |
 | `--default-max-tokens N` | output limit when omitted by a request; startup logs an `output limit` note when `--max-context` is at least four times it | `8192` |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests, lowered by the answer room where it would leave the answer less. Inkling 2: every request, `--no-thinking` included (its lowest effort still thinks) | unset |
+| `--max-thinking-budget N` | positive ceiling over every thinking request's budget: a client's own above N (Claude Code sends 31,999), the default above N, and a request with none all think at most N tokens; a lower budget of the request's own, and the answer room, still apply | unset |
 | `--no-thinking-answer-room` | thinking may use all of the output limit (by default, from an output limit of 1,024, it closes early enough to leave a quarter for the answer: with no budget, under `--default-thinking-budget`, or with a request budget at or above the limit; the limit is `max_tokens` or the context the prompt leaves, whichever is less). On Inkling 2 the answer room applies to every request, `--no-thinking` included | answer room on |
 | `--thinking-budget-message S` | text committed when a thinking budget ends thinking, replacing Qwen's early-close guidance; the close marker is appended when `S` lacks it, and `S` may contain `</think>` only as that final close and no `<tool_call>` token. Inkling 2: `S`, then the `<|end_message|>` that alone closes its block without one | Qwen guidance |
 | `--reasoning-loop MODE` | `off`, `stop` or `conclude` (Inkling 2 has no guard and refuses the last two at startup): reasoning-loop guard for thinking requests without a token constraint (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |

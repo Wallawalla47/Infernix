@@ -62,6 +62,7 @@ RULES: dict[str, Rule] = {
     "--no-cuda-graph": Rule(CARRY, "decode route"),
     "--default-max-tokens": Rule(DROP, "every request names its own max_tokens"),
     "--default-thinking-budget": Rule(DROP, "every request sets thinking itself"),
+    "--max-thinking-budget": Rule(DROP, "every request sets thinking itself"),
     "--no-thinking-answer-room": Rule(DROP, "every request sets thinking itself"),
     "--thinking-budget-message": Rule(DROP, "every request sets thinking itself"),
     "--reasoning-loop": Rule(DROP, _TRAFFIC),
