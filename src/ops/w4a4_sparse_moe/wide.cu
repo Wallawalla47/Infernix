@@ -287,40 +287,52 @@ struct DownA8Epilogue {
 };
 
 // A warp per dispatched entry: its BF16 h row's amax and four-over-six blocks into the h plane (blocks l, l + 32,
-// l + 64 on lane l), the amax's bits into h_amax for the down epilogue.
-__global__ void __launch_bounds__(kHWarps * 32) quantize_h_kernel(Workspace ws, int entries) {
+// l + 64 on lane l), the amax's bits into h_amax for the down epilogue. The amax pass keeps only the magnitudes; the
+// block pass reads the row again (from L1), so a thread holds one block's values, not the row's 48: 72 registers, three
+// 8-warp CTAs an SM (2026-11-30: a 4,096-column prompt call's experts -2.0 ms, 0.9 %, against holding the row at 108
+// registers and two CTAs; the same values through the same arithmetic).
+__global__ void __launch_bounds__(kHWarps * 32, 3) quantize_h_kernel(Workspace ws, int entries) {
     constexpr int kBlocks = kInter / 16; // 72
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int p    = static_cast<int>(blockIdx.x) * kHWarps + static_cast<int>(threadIdx.x) / 32;
     if (p >= entries) { return; }
     const int entry = ws.entries[p];
     const std::uint16_t* row = ws.h + static_cast<std::size_t>(entry) * kInter;
-    float x[3][16];
+    const auto words = [&](int b, std::uint32_t (&w)[8]) {
+        const uint4 q0 = *reinterpret_cast<const uint4*>(row + 16 * b);
+        const uint4 q1 = *(reinterpret_cast<const uint4*>(row + 16 * b) + 1);
+        w[0] = q0.x, w[1] = q0.y, w[2] = q0.z, w[3] = q0.w, w[4] = q1.x, w[5] = q1.y, w[6] = q1.z, w[7] = q1.w;
+    };
     std::uint32_t mag = 0;
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
         const int b = lane + 32 * i;
         if (b >= kBlocks) { continue; }
-        const uint4 q0 = *reinterpret_cast<const uint4*>(row + 16 * b);
-        const uint4 q1 = *(reinterpret_cast<const uint4*>(row + 16 * b) + 1);
-        const std::uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        std::uint32_t w[8];
+        words(b, w);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            x[i][2 * j]     = canon::f32_from_bits(w[j] << 16);
-            x[i][2 * j + 1] = canon::f32_from_bits(w[j] & 0xFFFF0000U);
+        for (int j = 0; j < 8; ++j) { // the magnitudes of the pair's low and high BF16 values as FP32 bits
+            mag = max(mag, (w[j] << 16) & 0x7FFFFFFFU);
+            mag = max(mag, w[j] & 0x7FFF0000U);
         }
-#pragma unroll
-        for (int j = 0; j < 16; ++j) { mag = max(mag, canon::f32_bits(x[i][j]) & 0x7FFFFFFFU); }
     }
 #pragma unroll
     for (int o = 16; o >= 1; o /= 2) { mag = max(mag, __shfl_xor_sync(0xFFFFFFFFU, mag, o)); }
     const canon::FourOverSixRow r = canon::four_over_six_row(canon::f32_from_bits(mag));
     std::uint8_t* dst = ws.h_plane + static_cast<std::size_t>(p) * kPromptHRowBytes;
-#pragma unroll
+#pragma unroll 1
     for (int i = 0; i < 3; ++i) {
         const int b = lane + 32 * i;
         if (b >= kBlocks) { continue; }
-        const canon::FourOverSixBlock q = canon::four_over_six_block(x[i], r);
+        std::uint32_t w[8];
+        words(b, w);
+        float x[16];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            x[2 * j]     = canon::f32_from_bits(w[j] << 16);
+            x[2 * j + 1] = canon::f32_from_bits(w[j] & 0xFFFF0000U);
+        }
+        const canon::FourOverSixBlock q = canon::four_over_six_block(x, r);
         const int position = wide::plane_block(b);
         *reinterpret_cast<uint2*>(dst + 8 * position) = plane_codes(q.code);
         dst[kHCodeBytes + position]                    = q.scale_word;

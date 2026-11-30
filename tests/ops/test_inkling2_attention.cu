@@ -1349,9 +1349,10 @@ void run_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf
 // largest |v|: p is rounded to FP16 for P x V) plus 2^-16 of the row's largest |v|; the call as calls of 37, 64 and 49
 // columns from the same initial state gives the same bits; a repeated call the same bits. A quantized full pool
 // (`codec`): the same criteria over its decoded represented values, and the chunked calls' codes and side records the
-// one call's.
-void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf16) {
-    constexpr int T = 150, P0 = 1000, First = 37;
+// one call's. `P0` moves the call deeper: at 3,000 a full row's first units lie wholly past the relative table (the
+// kernels' far units, no bias), and most units are open (every key visible to every row of a warp).
+void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf16, int P0 = 1000) {
+    constexpr int T = 150, First = 37;
     const int pages = ik::staging_ring_pages(T);
     std::mt19937 gen(seed);
     const auto normal = [&](std::size_t n, float sd) {
@@ -1391,8 +1392,8 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         encode_pool(vform, kv_v, v_side, true);
     }
     char kind[32];
-    std::snprintf(kind, sizeof kind, "%s%s%s", full ? "full" : "sliding", quantized ? " " : "",
-                  quantized ? codec_name(codec) : "");
+    std::snprintf(kind, sizeof kind, "%s%s%s%s", full ? "full" : "sliding", quantized ? " " : "",
+                  quantized ? codec_name(codec) : "", P0 != 1000 ? " deep" : "");
     char names[3][96];
     std::snprintf(names[0], sizeof names[0], "%s prompt attention vs FP64", kind);
     std::snprintf(names[1], sizeof names[1], "  %s: repeated prompt call", kind);
@@ -1608,6 +1609,9 @@ INFERNIX_OP_TEST(inkling2_attention) {
     kPoolPages   = 256;
     kTableStride = 160;
     long_keys    = false;
+    // Deep prompt rows (positions 3,000-3,149 from the lane's first position 37): far and open units in the prompt
+    // kernel, in BF16 and INT8 pools.
+    for (const ik::KvCodec codec : {ik::KvCodec::Bf16, ik::KvCodec::Int8G64}) { prompt_case(true, seed++, codec, 3000); }
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

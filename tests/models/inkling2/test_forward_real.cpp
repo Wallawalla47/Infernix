@@ -210,6 +210,14 @@ ik::KvCodec window_from_env() {
 
 // ---------------------------------------------------------------------------- state
 
+// INFERNIX_INKLING2_A8 (--a8-activations, with the 8-bit weights it implies) or INFERNIX_INKLING2_A16
+// (--a16-activations: the routed experts on 16-bit activations), profiles only: the experts' activations.
+ops::w4a4_moe::ExpertActivation activation_from_env() {
+    if (std::getenv("INFERNIX_INKLING2_A8") != nullptr) { return ops::w4a4_moe::ExpertActivation::A8; }
+    if (std::getenv("INFERNIX_INKLING2_A16") != nullptr) { return ops::w4a4_moe::ExpertActivation::A16; }
+    return ops::w4a4_moe::ExpertActivation::Checkpoint;
+}
+
 // INFERNIX_INKLING2_KV (profiles only): the full visits' pools, int8 (unset: BF16).
 ik::KvCodec kv_from_env() {
     const char* w = std::getenv("INFERNIX_INKLING2_KV");
@@ -868,9 +876,8 @@ void profile_prefill(const m::Parameters& p, int width) {
     const char* ctx   = std::getenv("INFERNIX_INKLING2_CONTEXT");
     const int context = ctx != nullptr ? std::max(0, std::atoi(ctx)) : 0;
     constexpr int kContextChunk = 4096;
-    m::Forward fw(p, 1, std::max({width, m::kMaxForwardColumns, context > 0 ? kContextChunk : 0}),
-                  a8 ? ops::w4a4_moe::ExpertActivation::A8 : ops::w4a4_moe::ExpertActivation::Checkpoint, a8,
-                  window_from_env());
+    m::Forward fw(p, 1, std::max({width, m::kMaxForwardColumns, context > 0 ? kContextChunk : 0}), activation_from_env(),
+                  a8, window_from_env());
     State state(fw.layout(), 1, (context + width) / ik::kKeyUnit + 2, window_from_env(), kv_from_env());
     std::uint64_t lcg = 12345;
     const auto next_id = [&] {
@@ -997,7 +1004,7 @@ bool lanes_alone(const m::Parameters& p, m::Forward& solo, State& solo_state, co
     // Per call, each lane's first position and width (lane 0 0-7 then 8-15, lane 1 0-4 then 5-20, lane 2 0-11 then 12).
     const int widths[2][3] = {{8, 5, 12}, {8, 16, 1}};
     m::Forward multi(p, 3, m::kMaxForwardColumns,
-                     a8 ? ops::w4a4_moe::ExpertActivation::A8 : ops::w4a4_moe::ExpertActivation::Checkpoint, a8);
+                     activation_from_env(), a8);
     State multi_state(multi.layout(), 3);
     std::vector<std::vector<float>> together(3), alone(3);
     int at[3] = {0, 0, 0};
@@ -1058,7 +1065,7 @@ bool wide_lanes(const m::Parameters& p, m::Forward& solo, State& solo_state, con
     const int widths[3][kLanes] = {{8, 8, 8, 8, 8, 8, 8, 8}, {8, 8, 8, 8, 8, 8, 8, 8}, {1, 8, 1, 8, 1, 8, 1, 8}};
     const auto token = [&](int lane, int position) { return ids[(position + 3 * lane) % kPositions]; };
     m::Forward multi(p, kLanes, m::kMaxForwardColumns,
-                     a8 ? ops::w4a4_moe::ExpertActivation::A8 : ops::w4a4_moe::ExpertActivation::Checkpoint, a8);
+                     activation_from_env(), a8);
     State multi_state(multi.layout(), kLanes);
     std::vector<std::vector<float>> together(kLanes), alone(kLanes);
     int at[kLanes] = {};
@@ -1110,7 +1117,7 @@ bool split_replay(const m::Parameters& p, const Reference& ref, bool a8) {
     constexpr int kLanes = 4, kContext = 8;
     const auto token = [&](int lane, int position) { return ids[(position + 7 * lane) % kPositions]; };
     m::Forward fw(p, kLanes, m::kMaxForwardColumns,
-                  a8 ? ops::w4a4_moe::ExpertActivation::A8 : ops::w4a4_moe::ExpertActivation::Checkpoint, a8);
+                  activation_from_env(), a8);
     State state(fw.layout(), kLanes);
     const auto plan = [&](const std::array<int, kLanes>& counts, int from) {
         m::CallPlan out;
@@ -1212,7 +1219,7 @@ bool prompt_lanes(const m::Parameters& p, bool a8) {
     bool ok = true;
     for (const auto& [pool, window] : formats) {
         m::Forward fw(p, kLanes, kCapacity,
-                      a8 ? ops::w4a4_moe::ExpertActivation::A8 : ops::w4a4_moe::ExpertActivation::Checkpoint, a8,
+                      activation_from_env(), a8,
                       window);
         State state(fw.layout(), kLanes, pages, window, pool);
         for (int l = 0; l < kLanes; ++l) {
@@ -1285,7 +1292,7 @@ void profile_lanes(const m::Parameters& p, const Reference& ref, int lanes, int 
     const std::int32_t* ids = ref.get<std::int32_t>("ids");
     constexpr int kContextChunk = 4096; // the context's prompt calls (the product's default chunk)
     m::Forward fw(p, lanes, kContextChunk,
-                  a8 ? ops::w4a4_moe::ExpertActivation::A8 : ops::w4a4_moe::ExpertActivation::Checkpoint, a8,
+                  activation_from_env(), a8,
                   window_from_env());
     State state(fw.layout(), lanes, (context + 64) / ik::kKeyUnit + 1, window_from_env(), kv_from_env());
     {
@@ -1510,15 +1517,13 @@ int main() {
         const m::Parameters parameters(*model);
         // INFERNIX_INKLING2_A8 (profiles only: the reference criteria are the default route's).
         const bool a8 = std::getenv("INFERNIX_INKLING2_A8") != nullptr;
-        m::Forward forward(parameters, 1, m::kMaxForwardColumns,
-                           a8 ? ops::w4a4_moe::ExpertActivation::A8 : ops::w4a4_moe::ExpertActivation::Checkpoint, a8,
-                           window_from_env());
+        m::Forward forward(parameters, 1, m::kMaxForwardColumns, activation_from_env(), a8, window_from_env());
         State state(forward.layout(), 1, 1, window_from_env());
         const auto& c = model->config().text;
         if (const char* width = std::getenv("INFERNIX_INKLING2_PROFILE"); width != nullptr) {
             const char* ctx   = std::getenv("INFERNIX_INKLING2_CONTEXT");
             const int context = ctx != nullptr ? std::max(1, std::atoi(ctx)) : kT;
-            State big(forward.layout(), 1, (context + 64) / ik::kKeyUnit + 1, window_from_env());
+            State big(forward.layout(), 1, (context + 64) / ik::kKeyUnit + 1, window_from_env(), kv_from_env());
             profile_rounds(parameters, forward, big, ref, std::max(1, std::atoi(width)), context);
             std::printf("profiled 50 rounds\n");
             return 0;

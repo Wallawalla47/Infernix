@@ -329,20 +329,38 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                              qa[s + 1][3], b[2], b[3]);
                 }
             }
-            // t = (S / sqrt 128 + bias) log2 e, masked -inf; the unit's row maxima.
+            // t = (S / sqrt 128 + bias) log2 e, masked -inf; the unit's row maxima. An open unit (every key of it
+            // visible to every row of the warp: at or after the lane's first position, at or before the warp's first
+            // row, inside the window of its last row) needs no mask: the same values without the per-key test.
+            const bool open = j0 >= first && wpos0 >= j0 + (kKeyUnit - 1) && (full || wpos0 + 15 - j0 < kWindow);
             float mu[2] = {neg_inf(), neg_inf()};
+            if (open) {
 #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
+                for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int hr = e >> 1, key = 8 * nt + 2 * t4 + (e & 1);
-                    const int r  = g + 8 * hr;
-                    const int kpos = j0 + key, dist = pos_g[hr] - kpos;
-                    const bool visible = dist >= 0 && (full || dist < kWindow) && kpos >= first;
-                    const float bias = far ? 0.0F : canon::bf16_to_f32(sm.bias[warp][r][r - key + 63]);
-                    const float s    = canon::add_rn(canon::mul_rn(sc[nt][e], kInvSqrtD), bias);
-                    sc[nt][e]        = visible ? canon::mul_rn(s, kLog2e) : neg_inf();
-                    mu[hr]           = sc[nt][e] > mu[hr] ? sc[nt][e] : mu[hr];
+                    for (int e = 0; e < 4; ++e) {
+                        const int hr = e >> 1, key = 8 * nt + 2 * t4 + (e & 1);
+                        const int r  = g + 8 * hr;
+                        const float bias = far ? 0.0F : canon::bf16_to_f32(sm.bias[warp][r][r - key + 63]);
+                        const float s    = canon::add_rn(canon::mul_rn(sc[nt][e], kInvSqrtD), bias);
+                        sc[nt][e]        = canon::mul_rn(s, kLog2e);
+                        mu[hr]           = sc[nt][e] > mu[hr] ? sc[nt][e] : mu[hr];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int hr = e >> 1, key = 8 * nt + 2 * t4 + (e & 1);
+                        const int r  = g + 8 * hr;
+                        const int kpos = j0 + key, dist = pos_g[hr] - kpos;
+                        const bool visible = dist >= 0 && (full || dist < kWindow) && kpos >= first;
+                        const float bias = far ? 0.0F : canon::bf16_to_f32(sm.bias[warp][r][r - key + 63]);
+                        const float s    = canon::add_rn(canon::mul_rn(sc[nt][e], kInvSqrtD), bias);
+                        sc[nt][e]        = visible ? canon::mul_rn(s, kLog2e) : neg_inf();
+                        mu[hr]           = sc[nt][e] > mu[hr] ? sc[nt][e] : mu[hr];
+                    }
                 }
             }
             float scale[2];
@@ -368,7 +386,9 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const int hr = e >> 1;
-                    p[e] = mu[hr] == neg_inf() || sc[nt][e] == neg_inf() ? 0.0F : ex2(canon::add_rn(sc[nt][e], -mu[hr]));
+                    // An open unit's rows each see a finite key, so no p is a masked key's or a dead row's zero.
+                    p[e] = open || (mu[hr] != neg_inf() && sc[nt][e] != neg_inf()) ? ex2(canon::add_rn(sc[nt][e], -mu[hr]))
+                                                                                  : 0.0F;
                     lsum[hr] = canon::add_rn(lsum[hr], p[e]);
                 }
                 pa[nt >> 1][(nt & 1) * 2]     = pack_half2(p[0], p[1]);
@@ -380,12 +400,16 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                 for (int o = 1; o <= 2; o <<= 1) { lsum[hr] = canon::add_rn(lsum[hr], __shfl_xor_sync(kAll, lsum[hr], o)); }
                 l_row[hr] = canon::fma_rn(l_row[hr], scale[hr], lsum[hr]);
             }
+            // The rescale, skipped when every row of the warp keeps its maximum (c = 1: x * 1 is x, the same bits); at
+            // depth the running maxima rarely move.
+            if (__any_sync(kAll, scale[0] != 1.0F || scale[1] != 1.0F)) {
 #pragma unroll
-            for (int n = 0; n < 16; ++n) {
-                acc[n][0] = canon::mul_rn(acc[n][0], scale[0]);
-                acc[n][1] = canon::mul_rn(acc[n][1], scale[0]);
-                acc[n][2] = canon::mul_rn(acc[n][2], scale[1]);
-                acc[n][3] = canon::mul_rn(acc[n][3], scale[1]);
+                for (int n = 0; n < 16; ++n) {
+                    acc[n][0] = canon::mul_rn(acc[n][0], scale[0]);
+                    acc[n][1] = canon::mul_rn(acc[n][1], scale[0]);
+                    acc[n][2] = canon::mul_rn(acc[n][2], scale[1]);
+                    acc[n][3] = canon::mul_rn(acc[n][3], scale[1]);
+                }
             }
             // P x V: 4 k16 steps (keys) x 16 dim tiles; V by ldmatrix.trans.
             const std::uint16_t* vs = sm.v[stage];

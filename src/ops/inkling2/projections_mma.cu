@@ -342,7 +342,7 @@ void launch(const MmaParams& p, std::int32_t tiles, cudaStream_t stream) {
     CUDA_CHECK(pdl::launch_consumer(config, kernel, p));
 }
 
-// Tile shapes (the arithmetic is the same in each): wide calls 128 x 128 (8 warps of 64 x 32, three 32 KB stages);
+// Tile shapes (the arithmetic is the same in each): wide calls 128 x 64 (BF16) or 128 x 128 (Q8);
 // few-row matrices (<= 256 rows: the gates' downs, the router) 64 x 64 so the launch still fills the GPU; narrow
 // calls (<= 16 columns) 64 rows x 16 columns.
 template <class Out, bool Q8 = false>
@@ -371,9 +371,12 @@ void launch_shape(const MmaParams& p, bool small, cudaStream_t stream, std::int3
         tiles_out   = tiles_for(Sched::kBlockRows, q);
         launch<Sched, Out, Q8>(q, tiles_out, stream);
     } else {
-        // Q8: 16 warps of 32 x 32 (each 32-group's sums beside the accumulators).
-        using Sched = std::conditional_t<Q8, Schedule<128, 128, 32, 32, 3, 1>, Schedule<128, 128, 64, 32, 3, 1>>;
-        tiles_out   = tiles_for(Sched::kBlockRows, q);
+        // BF16: 128 rows x 64 columns of 4 warps (64 x 32), two stages, two CTAs an SM (2026-11-30, forward-test prefill
+        // profile, INT8 KV: a 4,096-column call 4.4 % faster than 128 x 128 x three stages, K2 -6.8 ms and W_o -2.2 ms;
+        // 256 x 128, 128 x 256 and 64 x 128 gained 1.5-2.8 %). Q8: 16 warps of 32 x 32 (each 32-group's sums beside the
+        // accumulators), three stages.
+        using Sched = std::conditional_t<Q8, Schedule<128, 128, 32, 32, 3, 1>, Schedule<128, 64, 64, 32, 2, 2>>;
+        tiles_out = tiles_for(Sched::kBlockRows, q);
         launch<Sched, Out, Q8>(q, tiles_out, stream);
     }
 }
