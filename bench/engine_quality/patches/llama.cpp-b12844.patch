@@ -1,0 +1,192 @@
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+index 079c162..0403116 100644
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -188,7 +188,8 @@ struct kl_divergence_result {
+     size_t count            = 0.0;
+ };
+ 
+-static std::pair<double, float> log_softmax(int n_vocab, const float * logits, const uint16_t * base_log_prob, int tok, kl_divergence_result & kld) {
++static std::pair<double, float> log_softmax(int n_vocab, const float * logits, const uint16_t * base_log_prob, int tok, kl_divergence_result & kld,
++        float * row = nullptr) {
+     float max_logit = logits[0];
+     int imax = 0;
+     for (int i = 1; i < n_vocab; ++i) {
+@@ -239,6 +240,12 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
+         ++kld.n_same_top;
+     }
+ 
++    // LLAMA_KLD_POSITIONS (Infernix's engine comparison): the row's nll, nll_base and same-top as well.
++    if (row != nullptr) {
++        row[0] = nll;
++        row[1] = nll_base;
++        row[2] = imax == imax_base ? 1.0f : 0.0f;
++    }
+     const float p_base = expf(-nll_base);
+     const float p = expf(-nll);
+     const float p_diff = p - p_base;
+@@ -253,11 +260,11 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
+ 
+ static void process_logits(int n_vocab, const float * logits, const int * tokens, int n_token,
+         std::vector<std::thread> & workers, const std::vector<uint16_t> & base_log_probs, kl_divergence_result & kld,
+-        float * kld_values, float * p_diff_values) {
++        float * kld_values, float * p_diff_values, float * row_values = nullptr) {
+     std::mutex mutex;
+     const int nv = 2*((n_vocab + 1)/2) + 4;
+     int counter = 0;
+-    auto compute = [&mutex, &counter, &base_log_probs, &kld, n_vocab, logits, tokens, n_token, nv, kld_values, p_diff_values] () {
++    auto compute = [&mutex, &counter, &base_log_probs, &kld, n_vocab, logits, tokens, n_token, nv, kld_values, p_diff_values, row_values] () {
+         kl_divergence_result local_kld;
+         while (true) {
+             std::unique_lock<std::mutex> lock(mutex);
+@@ -279,7 +286,8 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
+                 break;
+             }
+             lock.unlock();
+-            std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs.data() + size_t(i)*nv, tokens[i+1], local_kld);
++            std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs.data() + size_t(i)*nv, tokens[i+1], local_kld,
++                                                     row_values ? row_values + size_t(i)*3 : nullptr);
+             kld_values[i]    = (float)v.first;
+             p_diff_values[i] = v.second;
+         }
+@@ -1742,6 +1750,11 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+     std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - n_ctx/2) * nv);
+     std::vector<float>    kld_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
+     std::vector<float> p_diff_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
++    // LLAMA_KLD_POSITIONS=<file> (Infernix's engine comparison): every scored row's values written to <file> in
++    // infernix-certify's positions format (chunk, position, kld, p_diff, same_top, nll, nll_base, kld_top), so the
++    // comparison bootstraps llama.cpp's rows as it does every other engine's.
++    const char * positions_path = std::getenv("LLAMA_KLD_POSITIONS");
++    std::vector<float> row_values(positions_path ? size_t(n_ctx - 1 - n_ctx/2)*n_chunk*3 : 0);
+     std::vector<float> logits;
+     if (num_batches > 1) {
+         logits.reserve(size_t(n_ctx) * n_vocab);
+@@ -1775,6 +1788,21 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+     const int first = n_ctx/2;
+ 
++    // LLAMA_KLD_DECODE_T=T (Infernix's engine comparison): the decode path instead of the prompt path. Each chunk's first
++    // n_ctx/2 + 1 tokens are one prompt batch (its last row scored), then the chunk's own tokens are fed in windows of T
++    // tokens, every row with logits: what a speculative verify of T - 1 drafts computes when every draft is the text's
++    // token. One chunk at a time (-b n_ctx).
++    const int decode_t = std::getenv("LLAMA_KLD_DECODE_T") ? std::max(1, atoi(std::getenv("LLAMA_KLD_DECODE_T"))) : 0;
++    std::vector<float> dec_logits;
++    if (decode_t > 0) {
++        if (n_seq != 1) {
++            LOG_ERR("%s: LLAMA_KLD_DECODE_T needs one chunk per batch (-b %u)\n", __func__, n_ctx);
++            return;
++        }
++        dec_logits.reserve(size_t(n_ctx - 1 - first) * n_vocab);
++        LOG_INF("%s: decode path, windows of %d tokens\n", __func__, decode_t);
++    }
++
+     for (int i = 0; i < n_chunk; i += n_seq) {
+         const int start =     i * n_ctx;
+         const int end   = start + n_ctx;
+@@ -1786,6 +1814,35 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+         // clear the KV cache
+         llama_memory_clear(llama_get_memory(ctx), true);
+ 
++        if (decode_t > 0) {
++            dec_logits.clear();
++            batch.clear();
++            for (int k = 0; k <= first; ++k) {
++                const llama_token t = (add_bos && k == 0) ? llama_vocab_bos(vocab) : tokens[start + k];
++                batch.add(t, k, 0, k == first);
++            }
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++                LOG_ERR("%s : failed to decode the prompt\n", __func__);
++                return;
++            }
++            const float * row = llama_get_logits_ith(ctx, -1);
++            dec_logits.insert(dec_logits.end(), row, row + n_vocab);
++            for (int pos = first + 1; pos <= static_cast<int>(n_ctx) - 2; pos += decode_t) {
++                const int w = std::min(decode_t, static_cast<int>(n_ctx) - 1 - pos);
++                batch.clear();
++                for (int k = 0; k < w; ++k) {
++                    batch.add(tokens[start + pos + k], pos + k, 0, true);
++                }
++                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++                    LOG_ERR("%s : failed to decode a window\n", __func__);
++                    return;
++                }
++                for (int k = 0; k < w; ++k) {
++                    const float * r = llama_get_logits_ith(ctx, k);
++                    dec_logits.insert(dec_logits.end(), r, r + n_vocab);
++                }
++            }
++        } else
+         for (int j = 0; j < num_batches; ++j) {
+             const int batch_start = start + j * n_batch;
+             const int batch_size  = std::min(end - batch_start, n_batch);
+@@ -1848,10 +1905,45 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+                 return;
+             }
+ 
+-            const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
++            const float * all_logits = decode_t > 0 ? dec_logits.data()
++                                     : num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
++
++            // LLAMA_KLD_ROUND_BF16=1 (Infernix's engine comparison): every logit rounded to nearest-even BF16 before it
++            // is scored, so engines whose heads write FP32 and BF16 are compared at one precision.
++            // LLAMA_KLD_SOFTCAP=C with it: a softcapped model's rounding point instead, the head's sums before the cap (the
++            // sum recovered in binary64 as C*atanh(y/C), rounded once to BF16, capped again; |y| >= C stays), as
++            // Inkling 2 rounds them (infernix-certify --softcap, llama_kld.cpp round_to_bf16_under_softcap).
++            static const bool round_bf16 = std::getenv("LLAMA_KLD_ROUND_BF16") != nullptr;
++            static const double softcap = std::getenv("LLAMA_KLD_SOFTCAP") ? atof(std::getenv("LLAMA_KLD_SOFTCAP")) : 0.0;
++            static std::vector<float> rounded;
++            if (round_bf16) {
++                const auto to_bf16 = [](float & v) {
++                    uint32_t bits;
++                    memcpy(&bits, &v, sizeof bits);
++                    if ((bits & 0x7FFFFFFFu) <= 0x7F800000u) { bits = ((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16) << 16; }
++                    memcpy(&v, &bits, sizeof bits);
++                };
++                rounded.assign(all_logits, all_logits + size_t(n_ctx - 1 - first)*n_vocab);
++                for (float & v : rounded) {
++                    if (softcap <= 0.0) { to_bf16(v); continue; }
++                    if (!std::isfinite(v) || std::fabs((double) v) >= softcap) { continue; }
++                    const double exact = softcap * std::atanh((double) v / softcap);
++                    float sum = (float) exact;
++                    uint32_t bits;
++                    memcpy(&bits, &sum, sizeof bits);
++                    if ((bits & 0xFFFFu) == 0x8000u && (double) sum != exact) {
++                        bits = std::fabs(exact) > std::fabs((double) sum) ? bits + 1u : bits - 1u;
++                        memcpy(&sum, &bits, sizeof bits);
++                    }
++                    to_bf16(sum);
++                    v = (float) (softcap * std::tanh((double) sum / softcap));
++                }
++                all_logits = rounded.data();
++            }
+ 
++            float * row_ptr = positions_path ? row_values.data() + size_t(kld_ptr - kld_values.data())*3 : nullptr;
+             process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
+-                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr);
++                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr, row_ptr);
+             p_diff_ptr += n_ctx - 1 - first;
+             kld_ptr    += n_ctx - 1 - first;
+ 
+@@ -1888,6 +1980,22 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+     LOG("\n");
+ 
++    if (positions_path) {
++        FILE * f = fopen(positions_path, "w");
++        if (f == nullptr) {
++            LOG_ERR("%s: cannot write %s\n", __func__, positions_path);
++            return;
++        }
++        fprintf(f, "chunk,position,kld,p_diff,same_top,nll,nll_base,kld_top\n");
++        const size_t rows = size_t(n_ctx - 1 - first);
++        const size_t written = size_t(kld_ptr - kld_values.data());
++        for (size_t k = 0; k < written; ++k) {
++            fprintf(f, "%zu,%zu,%.9g,%.9g,%d,%.9g,%.9g,nan\n", k / rows, first + k % rows, kld_values[k], p_diff_values[k],
++                    row_values[k*3 + 2] != 0.0f ? 1 : 0, row_values[k*3], row_values[k*3 + 1]);
++        }
++        fclose(f);
++    }
++
+     if (kld.count < 100) return; // we do not wish to do statistics on so few values
+ 
+     std::sort(kld_values.begin(), kld_values.end());

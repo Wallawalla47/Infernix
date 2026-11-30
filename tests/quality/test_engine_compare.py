@@ -163,6 +163,44 @@ def test_the_report_labels_each_path(tmp_path):
     assert "Fast paths, one at a time" in md
 
 
+def test_a_strided_engine_compares_on_its_own_positions(tmp_path):
+    # An adapter's every 4th position (llama-rows --stride 4): its row, and every other arm restricted to its positions
+    # with the twin's ratio there; a patched llama-perplexity's positions are bootstrapped instead of its printout.
+    config = _config(tmp_path, decode=False, spec=[], paths=[],
+                     engines=[{"name": "Basalt first token", "kind": "rows-command", "argv": ["b"], "protocol": "P",
+                               "scorer_args": ["--softcap", "30", "--stride", "4"]},
+                              {"name": "llama.cpp b12844", "kind": "llama-perplexity", "binary": "lp.exe", "model": "m.gguf",
+                               "positions": True}])
+    rng = np.random.default_rng(3)
+    n = 8000
+    _meta(tmp_path, "reference.kld", chunks=40)
+    floor = rng.exponential(2e-3, n)
+    for seed in (1, 2):
+        _arm(tmp_path, f"P-twin-s{seed}", floor, rng.random(n) > 0.01)
+    _arm(tmp_path, "P-default-int8", floor, rng.random(n) > 0.01)
+    steps, _ = engine_compare.plan(config)
+    basalt, llama = steps[-2], steps[-1]
+    keep = np.arange(n) % 4 == 0
+    chunk = np.repeat(np.arange(40), n // 40)
+    llama_kld.write_positions(tmp_path / (basalt.id + ".rows"), chunk[keep], np.arange(n)[keep], 2.0 * floor[keep],
+                              np.zeros(keep.sum()), np.ones(keep.sum(), dtype=bool), np.full(keep.sum(), 2.0),
+                              np.full(keep.sum(), 2.0))
+    _meta(tmp_path, basalt.id + ".rows", arm="llama_rows", stride=4)
+    _meta(tmp_path, basalt.id, arm="engine", engine="Basalt first token", positions=str(tmp_path / (basalt.id + ".rows")))
+    _arm(tmp_path, llama.id, 1.5 * floor, np.ones(n, dtype=bool))
+    printout = tmp_path / "llama.txt"
+    printout.write_text("====== KL divergence statistics ======\nMean    KLD:   9.000000 ± 0.1\n", encoding="utf-8")
+    _meta(tmp_path, llama.id, arm="engine", engine="llama.cpp b12844", printout=str(printout), positions=str(tmp_path / llama.id))
+    result = engine_compare.report(config, resamples=50)
+    assert abs(result["arms"][llama.id]["stats"]["mean_kld"]["value"] - 1.5 * floor.mean()) < 1e-9  # not the printout's 9
+    subset = result["subsets"][basalt.id]
+    assert abs(subset[basalt.id]["mean_kld"]["value"] - 2.0 * floor[keep].mean()) < 1e-9
+    assert abs(subset["P-default-int8"]["mean_kld"]["value"] - floor[keep].mean()) < 1e-9
+    assert abs(subset[llama.id]["mean_kld"]["value"] - 1.5 * floor[keep].mean()) < 1e-9
+    assert f"## On the positions of Basalt first token" in result["markdown"]
+    assert "| 2.00 [" in result["markdown"]  # Basalt's mean KLD over the twin's on the same positions
+
+
 def test_an_engine_printout_joins_the_table(tmp_path):
     printout = (tmp_path / "llama.txt")
     config = _config(tmp_path, decode=False, spec=[], paths=[],

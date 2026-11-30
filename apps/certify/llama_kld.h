@@ -101,6 +101,13 @@ struct Position {
 // engines whose heads write FP32 and BF16 (infernix-certify --round-logits bf16).
 void round_to_bf16(std::span<float> values) noexcept;
 
+// The same rounding at a softcapped model's own point (--round-logits bf16 --softcap C): each logit read as
+// C * tanh(x / C) of a head's sum x, which is recovered in binary64 (x = C * atanh(y / C)), rounded to the nearest
+// BF16 (ties to even) and capped again (binary64, rounded once to binary32). Inkling 2 rounds its head's sums before
+// the softcap, so an engine whose head writes FP32 is compared with the model's BF16 logits at their rounding point
+// rather than after the cap. A saturated logit (|y| >= C) and a non-finite one stay as they are.
+void round_to_bf16_under_softcap(std::span<float> values, double cap) noexcept;
+
 // From the evaluated run's whole logits row, in llama.cpp's arithmetic.
 [[nodiscard]] Position compare_logits(std::span<const float> logits, std::span<const std::uint16_t> base, TokenId target);
 

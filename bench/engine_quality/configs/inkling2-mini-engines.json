@@ -1,0 +1,213 @@
+{
+  "name": "Inkling 2 Mini, 8-bit KV (each engine's replay configuration): Infernix, NInfer, Basalt and llama.cpp, in the BF16 configuration's work folder (its reference and noise twin)",
+  "certify": "E:/Infernix/.local/inkling-qp-1129/bin_certify/infernix-certify.exe",
+  "artifact": "D:/Infernix-staging/Inkling-2-Mini-Infernix.infernix",
+  "text": "C:/Infernix-src/wikitext-2-raw/wiki.test.raw",
+  "context": 512,
+  "chunks": 0,
+  "work": "Y:/Infernix-reference/engine-compare/inkling2-c512-1129",
+  "arms": "default",
+  "kv": "int8",
+  "logits": "bf16",
+  "twin_seeds": [
+    1
+  ],
+  "concurrency": 1,
+  "spec": [
+    "--spec",
+    "dspark",
+    "--draft-tokens",
+    "auto",
+    "--lm-head-draft"
+  ],
+  "budget": 0.25,
+  "threads": 16,
+  "engines": [
+    {
+      "name": "llama.cpp b12844 prompt",
+      "protocol": "P",
+      "logits": "bf16",
+      "positions": true,
+      "minutes": 120,
+      "settings": "ggml-org's Inkling-2-Mini-NVFP4 GGUF (the checkpoint's NVFP4 experts, every other matrix Q8_0), every layer on the card, flash attention, Q8_0 KV, -b 512, its FP32 logits rounded to BF16 at the model's point (the head's sums, before the softcap: LLAMA_KLD_ROUND_BF16 with LLAMA_KLD_SOFTCAP=30)",
+      "kind": "llama-perplexity",
+      "env": {
+        "LLAMA_KLD_ROUND_BF16": "1",
+        "LLAMA_KLD_SOFTCAP": "30"
+      },
+      "binary": "E:/Infernix/.local/engine-compare/llama-b12844-kld/build/bin/llama-perplexity.exe",
+      "model": "E:/llama.cpp/models/Inkling-2-Mini/Inkling-2-Mini-NVFP4.gguf",
+      "args": [
+        "-b",
+        "512",
+        "-ngl",
+        "99",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0"
+      ]
+    },
+    {
+      "name": "Basalt v0.6.0 first token after a cold prefill",
+      "protocol": "P",
+      "minutes": 480,
+      "settings": "the same; every 16th scored position (n_ctx/2, n_ctx/2 + 16, ...) as its own request, the chunk's tokens up to it as the prompt: Basalt's prompt writes no logits (its last token goes through a decode window), so this row has its prompt path's KV and its decode window's last row",
+      "kind": "rows-command",
+      "scorer_args": [
+        "--softcap",
+        "30",
+        "--stride",
+        "16"
+      ],
+      "argv": [
+        "E:/Infernix/.local/ablate-inkling-2026-11-25/venv-test/Scripts/python.exe",
+        "-m",
+        "tools.quality.engines.basalt",
+        "--base",
+        "{base}",
+        "--engine",
+        "E:/Infernix/.local/engine-compare/basalt-v060-q/bin/basalt.exe",
+        "--model",
+        "E:/Basalt/models/Inkling-2-Mini/Inkling-2-Mini-NVFP4-MX8.basalt",
+        "--work",
+        "E:/Infernix/.local/inkling-qp-1129/basalt-ft-work",
+        "--first-token-stride",
+        "16",
+        "--cwd",
+        "E:/Infernix/.local/engine-compare/basalt-v060-q",
+        "--chunks",
+        "{chunks}",
+        "--",
+        "--kv",
+        "int8",
+        "--prompt-cache",
+        "0"
+      ]
+    },
+    {
+      "name": "llama.cpp b12844 decode T4",
+      "protocol": "D",
+      "logits": "bf16",
+      "positions": true,
+      "minutes": 600,
+      "settings": "the same, the first half one prompt batch and the rest in windows of 4 forced tokens (its DSpark verify: n_max 3 drafts in the replay; LLAMA_KLD_DECODE_T=4)",
+      "kind": "llama-perplexity",
+      "env": {
+        "LLAMA_KLD_ROUND_BF16": "1",
+        "LLAMA_KLD_SOFTCAP": "30",
+        "LLAMA_KLD_DECODE_T": "4"
+      },
+      "binary": "E:/Infernix/.local/engine-compare/llama-b12844-kld/build/bin/llama-perplexity.exe",
+      "model": "E:/llama.cpp/models/Inkling-2-Mini/Inkling-2-Mini-NVFP4.gguf",
+      "args": [
+        "-b",
+        "512",
+        "-ngl",
+        "99",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0"
+      ]
+    },
+    {
+      "name": "Basalt v0.6.0 decode",
+      "protocol": "D",
+      "minutes": 480,
+      "settings": "native Windows, its default Inkling pack (NVFP4-MX8: the checkpoint's experts bit for bit, the projections Q8_0), INT8 KV, no prompt cache, its ppl_gate protocol (the first half one prompt, the rest through verify windows of 4; its decode rows are width-invariant), FP32 logits rounded to BF16 at the model's point (--softcap 30)",
+      "kind": "rows-command",
+      "scorer_args": [
+        "--softcap",
+        "30"
+      ],
+      "argv": [
+        "E:/Infernix/.local/ablate-inkling-2026-11-25/venv-test/Scripts/python.exe",
+        "-m",
+        "tools.quality.engines.basalt",
+        "--base",
+        "{base}",
+        "--engine",
+        "E:/Infernix/.local/engine-compare/basalt-v060-q/bin/basalt.exe",
+        "--model",
+        "E:/Basalt/models/Inkling-2-Mini/Inkling-2-Mini-NVFP4-MX8.basalt",
+        "--work",
+        "E:/Infernix/.local/inkling-qp-1129/basalt-work",
+        "--t",
+        "4",
+        "--cwd",
+        "E:/Infernix/.local/engine-compare/basalt-v060-q",
+        "--chunks",
+        "{chunks}",
+        "--",
+        "--kv",
+        "int8",
+        "--prompt-cache",
+        "0"
+      ]
+    },
+    {
+      "name": "NInfer 22c225b60 prompt FP8 KV and windows",
+      "protocol": "P",
+      "minutes": 120,
+      "settings": "its Inkling replay configuration: FP8 full-attention KV and FP8 sliding-window KV (--kv-dtype fp8 --swa-kv-dtype fp8), its CausalScoring route, BF16 logits",
+      "kind": "rows-command",
+      "argv": [
+        "wsl.exe",
+        "-d",
+        "Ubuntu",
+        "-e",
+        "env",
+        "NINFER_SCORE_LOGITS_DUMP=/home/sharing/engine-compare/ninfer-ink-dump.bin",
+        "/home/sharing/engine-compare/ninfer-22c225b60/build/apps/ninfer-kld-rows",
+        "/mnt/e/NInfer-Deploy-V3/inkling2-ninfer/inkling2_mini.ninfer",
+        "--base",
+        "{base_wsl}",
+        "--dump",
+        "/home/sharing/engine-compare/ninfer-ink-dump.bin",
+        "--kv-dtype",
+        "fp8",
+        "--swa-kv-dtype",
+        "fp8",
+        "--chunks",
+        "{chunks}"
+      ]
+    },
+    {
+      "name": "NInfer 22c225b60 decode DSpark 7 FP8 KV and windows",
+      "protocol": "D",
+      "minutes": 480,
+      "settings": "the same KV, its Generation route with --spec dspark --draft-tokens 7 (its recommended), one request, eager, every draft the text's token",
+      "kind": "rows-command",
+      "argv": [
+        "wsl.exe",
+        "-d",
+        "Ubuntu",
+        "-e",
+        "env",
+        "NINFER_DECODE_ROWS_DUMP=/home/sharing/engine-compare/ninfer-ink-ddump.bin",
+        "/home/sharing/engine-compare/ninfer-22c225b60/build/apps/ninfer-kld-rows",
+        "/mnt/e/NInfer-Deploy-V3/inkling2-ninfer/inkling2_mini.ninfer",
+        "--base",
+        "{base_wsl}",
+        "--dump",
+        "/home/sharing/engine-compare/ninfer-ink-ddump.bin",
+        "--kv-dtype",
+        "fp8",
+        "--swa-kv-dtype",
+        "fp8",
+        "--chunks",
+        "{chunks}",
+        "--decode",
+        "--spec",
+        "dspark",
+        "--draft-tokens",
+        "7"
+      ]
+    }
+  ]
+}

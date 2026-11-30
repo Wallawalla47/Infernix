@@ -39,6 +39,10 @@ CONFIG (JSON):
                {"name": "Basalt", "kind": "positions", "prefix": ".../basalt-ppl-gate", "protocol": "D"}]}
   route_args are the artifact's companions every arm and the reference take (--ngram-volume FILE); spec holds
   the drafting options with their files (--draft-model FILE).
+  An engine's "scorer_args" go to llama-rows after its rounding (--softcap C: a softcapped model's rounding point;
+  --stride S: an adapter that gives every S-th position, whose arm the report also sets beside every other arm on
+  its own positions); "positions": true has a patched llama-perplexity write every row's values
+  (LLAMA_KLD_POSITIONS), so its statistics are bootstrapped like the other arms' instead of read from its printout.
   chunks 0 takes every whole chunk of the text (WikiText-2 test: 580 of 512 tokens for Qwen's tokenizer);
   kv is the KV format the product recommends; spec, the recommended drafting (empty: none); paths, "default" (the
   paths the default arms run) or a list of names; budget, the decision rule's fraction of the floor.
@@ -336,6 +340,10 @@ def _run_engine(config: dict, step: Step, log) -> int:
             if not base.exists():
                 llama_kld.head(_base(config), int(engine["base_chunks"]), base)
             meta["chunks"] = int(engine["base_chunks"])
+        # A build with the comparison's patch (LLAMA_KLD_POSITIONS) also writes every row's values, which the report
+        # then bootstraps as it does every other arm's; an unpatched build leaves only its printout.
+        if engine.get("positions", False):
+            env["LLAMA_KLD_POSITIONS"] = str(prefix) + ".positions.csv"
         result = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT, timeout=step.minutes * 60, env=env)
         if result.returncode != 0:
             return result.returncode
@@ -346,10 +354,18 @@ def _run_engine(config: dict, step: Step, log) -> int:
             return 3
         Path(str(prefix) + ".summary.txt").write_text(text[start:], encoding="utf-8")
         meta["printout"] = str(prefix) + ".summary.txt"
+        if engine.get("positions", False):
+            if not Path(str(prefix) + ".positions.csv").exists():
+                log.write(b"no LLAMA_KLD_POSITIONS file: is the build patched?\n")
+                return 3
+            meta["positions"] = str(prefix)
     elif engine["kind"] == "rows-command":
+        # scorer_args: llama-rows options the engine's rows need (--softcap C: a softcapped model's rounding point;
+        # --stride S: an adapter that gives every S-th position).
         scorer = [config["certify"], "llama-rows", "--llama-base", str(_base(config)), "--rows", "-",
                   "--out", str(prefix) + ".rows", "--label", engine["name"], "--chunks", str(config["chunks"]),
-                  "--round-logits", "bf16" if config["logits"] == "bf16" else "none"]
+                  "--round-logits", "bf16" if config["logits"] == "bf16" else "none", *engine.get("scorer_args", [])]
+        meta["scorer_args"] = engine.get("scorer_args", [])
         producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env)
         consumer = subprocess.Popen(scorer, stdin=producer.stdout, stdout=log, stderr=log)
         producer.stdout.close()
@@ -432,7 +448,7 @@ def _arm_stats(config: dict, arm_id: str, resamples: int) -> tuple[llama_kld.Arm
     if meta is None:
         return None, None
     if meta.get("arm") == "engine":
-        if "printout" in meta:
+        if "printout" in meta and "positions" not in meta:
             return None, llama_kld.printout_point(Path(meta["printout"]).read_text(encoding="utf-8"))
         arm = llama_kld.load(Path(meta["positions"]))
         return arm, llama_kld.table(arm, resamples)
@@ -586,6 +602,35 @@ def report(config: dict, resamples: int = llama_kld.RESAMPLES) -> dict:
                              f"{_delta('p999_kld', inc)} | {_delta('same_top', inc)} | {_delta('ln_ppl_ratio', inc)} | "
                              f"{worst:.2f} | {v['label']} |")
             lines.append("")
+    # An arm that scores a subset of the positions (an adapter's --stride: an engine that gives a row one request at a
+    # time) is set beside every other arm on its own positions, with the twin's ratio there.
+    full = max((a.kld.size for a in arms.values()), default=0)
+    for sub_id, sub in arms.items():
+        if sub.kld.size >= full:
+            continue
+        sub_step = next(s for s in steps if s.id == sub_id)
+        lines += [f"## On the positions of {_describe(sub_step, config)}", "",
+                  f"{sub.kld.size} of the {full} positions; every arm restricted to them (each row's own path).", "",
+                  "| Engine / route | Path | " + " | ".join(LABELS[m] for m in COLUMNS) + " | Mean KLD / floor |",
+                  "|---|---|" + "---|" * (len(COLUMNS) + 1)]
+        restricted = {}
+        for step in steps:
+            if step.id not in arms or step.role not in ("twin", "reproducible", "default", "engine"):
+                continue
+            restricted[step.id] = llama_kld.table(llama_kld.restrict(arms[step.id], sub), resamples)
+        twin_ids = [s.id for s in steps if s.role == "twin" and s.id in restricted]
+        sub_floor = float(np.mean([restricted[t]["mean_kld"]["value"] for t in twin_ids])) if twin_ids else None
+        out.setdefault("subsets", {})[sub_id] = restricted
+        for step in steps:
+            if step.id not in restricted:
+                continue
+            s = restricted[step.id]
+            ratio = (f"{s['mean_kld']['value'] / sub_floor:.2f} [{s['mean_kld']['low'] / sub_floor:.2f}, "
+                     f"{s['mean_kld']['high'] / sub_floor:.2f}]") if sub_floor else "-"
+            path = "—" if step.role == "twin" else ("prompt" if step.protocol == "P" else "decode")
+            lines.append(f"| {_describe(step, config)} | {path} | " + " | ".join(_cell(m, s) for m in COLUMNS) +
+                         f" | {ratio} |")
+        lines.append("")
     body = len(lines)
     for step in steps:
         if step.role == "invariance" and step.id in arms and step.base in arms:

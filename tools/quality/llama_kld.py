@@ -149,6 +149,18 @@ def paired(a: Arm, b: Arm, resamples: int = RESAMPLES, seed: int = SEED) -> dict
     return {m: _interval(pa[m] - pb[m], da[m] - db[m]) for m in pa if m in pb}
 
 
+def restrict(arm: Arm, to: Arm) -> Arm:
+    """ARM's rows at the positions TO holds (TO's (chunk, position) pairs must all be in ARM; both are chunk-major
+    in ascending position, as every arm writes them), so an arm that scores a subset compares on its own positions."""
+    keys = arm.chunk * (1 << 20) + arm.position
+    wanted = to.chunk * (1 << 20) + to.position
+    index = np.searchsorted(keys, wanted)
+    if np.any(index >= keys.size) or not np.array_equal(keys[np.minimum(index, keys.size - 1)], wanted):
+        raise ValueError(f"{arm.name} does not hold every position of {to.name}")
+    return Arm(arm.prefix, arm.meta, arm.chunk[index], arm.position[index], arm.kld[index], arm.p_diff[index],
+               arm.same_top[index], arm.nll[index], arm.nll_base[index], arm.kld_top[index])
+
+
 def identical(a: Arm, b: Arm) -> bool:
     """Whether two arms scored every position to the same values (a path that changed nothing there)."""
     return same_positions(a, b) and all(np.array_equal(x, y, equal_nan=True) for x, y in

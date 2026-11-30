@@ -119,6 +119,10 @@
         "--chunks",
         "{chunks}",
         "--",
+        "--adapt-swaps",
+        "0",
+        "--peer-adapt-swaps",
+        "0",
         "--kv",
         "int8"
       ]

@@ -285,6 +285,33 @@ void check_bf16_rounding() {
             "exact values, signed zero and overflow to infinity");
 }
 
+// The rounding at a softcapped model's point: a logit capped from a BF16 head sum comes back as that sum's cap (the
+// recovery does not move it), a logit capped from another sum comes back as its nearest BF16 sum's cap, and a
+// saturated or non-finite logit stays as it is.
+void check_bf16_rounding_under_softcap() {
+    constexpr double cap = 30.0;
+    const auto capped = [](double x) { return static_cast<float>(cap * std::tanh(x / cap)); };
+    // BF16 sums (7 explicit significand bits), small to near saturation, both signs.
+    const std::vector<double> sums = {0.0078125, 1.5, -7.25, 22.0, -41.0, 63.5, 0.0};
+    std::vector<float> v;
+    for (double x : sums) { v.push_back(capped(x)); }
+    std::vector<float> want = v;
+    llama::round_to_bf16_under_softcap(v, cap);
+    bool same = true;
+    for (std::size_t i = 0; i < v.size(); ++i) { same = same && v[i] == want[i]; }
+    require(same, "a BF16 sum's capped logit is unchanged");
+    // 1 + 0.3 ulp rounds to 1, 1 + 0.7 ulp to 1 + 1 ulp (ulp 2^-7 at 1); -(6 + 0.6 ulp) to -(6 + 1 ulp) (ulp 2^-5).
+    std::vector<float> off = {capped(1.0 + 0.3 * 0x1p-7), capped(1.0 + 0.7 * 0x1p-7), capped(-(6.0 + 0.6 * 0x1p-5))};
+    llama::round_to_bf16_under_softcap(off, cap);
+    require(off[0] == capped(1.0) && off[1] == capped(1.0 + 0x1p-7) && off[2] == capped(-(6.0 + 0x1p-5)),
+            "another sum's capped logit takes its nearest BF16 sum's cap");
+    std::vector<float> edge = {static_cast<float>(cap), -static_cast<float>(cap), -INFINITY, std::nanf("")};
+    llama::round_to_bf16_under_softcap(edge, cap);
+    require(edge[0] == static_cast<float>(cap) && edge[1] == -static_cast<float>(cap) && edge[2] == -INFINITY &&
+                std::isnan(edge[3]),
+            "saturated and non-finite logits stay");
+}
+
 void check_summary() {
     llama::Summary few;
     for (int i = 0; i < 99; ++i) { few.add(llama::Position{.kld = 0.01, .p_diff = 0, .same_top = true, .nll = 1, .nll_base = 1}); }
@@ -325,6 +352,7 @@ int main() {
         check_positions();
         check_bucket();
         check_bf16_rounding();
+        check_bf16_rounding_under_softcap();
         check_summary();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

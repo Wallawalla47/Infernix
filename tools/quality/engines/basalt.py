@@ -7,11 +7,19 @@ Basalt's own quality gate (tools/ppl_gate.py, include/basalt/program/ppl_gate.hp
 chunk, the first n_ctx/2 + 1 tokens as a prompt (batched prefill), the rest teacher-forced through verify windows of
 --t tokens (its rows are byte-identical for T = 1, 3 and 7, docs/precision/features.md). This adapter runs that
 protocol with the engine's own defaults (only what the measurement needs: --ppl-base and --ppl-out, and the
-measurement's --spec 5 with adaptive swaps off and --max-context 4096, as ppl_gate.py sets them) and takes each
+measurement's --spec 5 and --max-context 4096, as ppl_gate.py sets them; a build with an adaptive expert tier takes
+--adapt-swaps 0 --peer-adapt-swaps 0 among its engine arguments, as ppl_gate.py also sets, and v0.6.0 has none) and
+takes each
 scored row's logits from BASALT_PPL_ROWS (a build with that dump: int64 position, int64 vocabulary, binary32
 logits per row), so Basalt is scored by the same arithmetic as every other engine. Its own rows.tsv stays in --work as
 a cross-check. --wsl runs the engine in WSL (Basalt's measured platform): BIN and the paths it receives are Linux paths,
 the base and work paths are translated from Windows drive paths.
+
+--first-token-stride S: instead, every S-th scored position p of a chunk (n_ctx/2, n_ctx/2 + S, ...) as its own
+request: the chunk's tokens 0..p as a prompt and row p scored (score=p, Basalt's stream scoring), which is the row of a
+first token after a cold prefill. Basalt's prompt path writes no logits (it reads a prompt's last token through a
+decode window), so this is the nearest it has to a prompt-path row. Pass --prompt-cache 0 among the engine arguments
+so no request reuses an earlier one's prefix; the rows go to infernix-certify llama-rows --stride S.
 """
 
 from __future__ import annotations
@@ -37,8 +45,8 @@ def wsl_path(path: Path | str) -> str:
 
 
 def engine_command(engine: str, model: str, base: str, out: str, extra: list[str], wsl: bool, rows: str) -> list[str]:
-    args = ["--serve", "--model", model, "--spec", "5", "--adapt-swaps", "0", "--peer-adapt-swaps", "0",
-            "--max-context", "4096", "--ppl-base", base, "--ppl-out", out, *extra]
+    args = ["--serve", "--model", model, "--spec", "5", "--max-context", "4096", "--ppl-base", base, "--ppl-out", out,
+            *extra]
     if wsl:
         return ["wsl.exe", "-e", "env", f"BASALT_PPL_ROWS={rows}", engine, *args]
     return [engine, *args]
@@ -54,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--t", type=int, default=3, help="tokens per verify window (ppl_gate.py's default)")
     parser.add_argument("--wsl", action="store_true")
     parser.add_argument("--cwd", help="the engine's working directory (its repository: data/profiles)")
+    parser.add_argument("--first-token-stride", type=int, default=0,
+                        help="score every S-th position as the first token after a cold prefill (0: the ppl protocol)")
     parser.add_argument("extra", nargs=argparse.REMAINDER, help="-- then engine arguments")
     args = parser.parse_args(argv)
     extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
@@ -77,11 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         out = sys.stdout.buffer
         first = header.first_row
         wanted = range(first, header.context - 1)
-        for c in range(chunks):
-            rows_path.unlink(missing_ok=True)
-            ids = ",".join(str(int(t)) for t in header.chunk(c)[: first + 1])
-            engine.stdin.write(f"GEN {header.context - 1 - first} ppl={c} ppl_t={args.t} {ids}\n")
-            engine.stdin.flush()
+
+        def answer(what: str) -> str:
             done = None
             for line in engine.stdout:
                 if line.startswith(("DONE", "ERR")):
@@ -89,7 +96,35 @@ def main(argv: list[str] | None = None) -> int:
                     break
             if done is None or not done.startswith("DONE"):
                 engine.kill()
-                raise SystemExit(f"chunk {c}: Basalt answered {done!r}")
+                raise SystemExit(f"{what}: Basalt answered {done!r}")
+            return done
+
+        stride = args.first_token_stride
+        for c in range(chunks if stride else 0):
+            tokens = header.chunk(c)
+            for p in range(first, header.context - 1, stride):
+                rows_path.unlink(missing_ok=True)
+                ids = ",".join(str(int(t)) for t in tokens[: p + 2])
+                # score_top=1: its own record of the row is one text line (the row itself comes from BASALT_PPL_ROWS).
+                engine.stdin.write(f"GEN 1 score={p} score_top=1 ppl_t=1 {ids}\n")
+                engine.stdin.flush()
+                done = answer(f"chunk {c} position {p}")
+                if c == 0:  # its per-request record: a reused prefix would show as cached tokens
+                    print(f"basalt: chunk 0 position {p}: {done}", file=sys.stderr, flush=True)
+                rows = read_rows(rows_path, header.vocab)
+                if p not in rows:
+                    engine.kill()
+                    raise SystemExit(f"chunk {c}: no logits for position {p} (rows {sorted(rows)[:5]})")
+                out.write(np.ascontiguousarray(rows[p], dtype="<f4").tobytes())
+            out.flush()
+            if (c + 1) % 20 == 0 or c + 1 == chunks:
+                print(f"basalt: {c + 1}/{chunks} chunks (first tokens)", file=sys.stderr, flush=True)
+        for c in range(0 if stride else chunks):
+            rows_path.unlink(missing_ok=True)
+            ids = ",".join(str(int(t)) for t in header.chunk(c)[: first + 1])
+            engine.stdin.write(f"GEN {header.context - 1 - first} ppl={c} ppl_t={args.t} {ids}\n")
+            engine.stdin.flush()
+            answer(f"chunk {c}")
             rows = read_rows(rows_path, header.vocab)
             missing = [r for r in wanted if r not in rows]
             if missing:

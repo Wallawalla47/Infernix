@@ -45,6 +45,30 @@ def _arm(tmp_path, name, kld, same_top, chunks, dnll=0.0, kld_top=None):
     return llama_kld.load(prefix)
 
 
+def _positions_arm(tmp_path, name, chunks, positions, kld):
+    """An arm at the given positions of every chunk (each chunk's rows in ascending position)."""
+    prefix = tmp_path / name
+    chunk = np.repeat(np.arange(chunks), len(positions))
+    position = np.tile(np.asarray(positions), chunks)
+    n = chunk.size
+    llama_kld.write_positions(prefix, chunk, position, kld, np.zeros(n), np.ones(n, dtype=bool), np.full(n, 2.0),
+                              np.full(n, 2.0))
+    (tmp_path / f"{name}.json").write_text("{}", encoding="utf-8")
+    return llama_kld.load(prefix)
+
+
+def test_restrict_takes_another_arms_positions(tmp_path):
+    full = _positions_arm(tmp_path, "full", 4, range(256, 266), np.arange(40, dtype=float))
+    sub = _positions_arm(tmp_path, "sub", 4, range(256, 266, 3), np.zeros(16))  # an adapter's --stride 3
+    r = llama_kld.restrict(full, sub)
+    assert llama_kld.same_positions(r, sub)
+    # chunk c's position 256 + k is row 10 c + k of the full arm
+    assert np.array_equal(r.kld, np.array([10.0 * c + k for c in range(4) for k in range(0, 10, 3)]))
+    other = _positions_arm(tmp_path, "other", 4, range(300, 302), np.zeros(8))
+    with pytest.raises(ValueError):
+        llama_kld.restrict(full, other)
+
+
 def test_point_statistics_follow_their_definitions(tmp_path):
     rng = np.random.default_rng(1)
     kld = rng.exponential(1e-3, 2000)

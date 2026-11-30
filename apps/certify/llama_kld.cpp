@@ -137,6 +137,24 @@ void round_to_bf16(std::span<float> values) noexcept {
     }
 }
 
+void round_to_bf16_under_softcap(std::span<float> values, double cap) noexcept {
+    for (float& value : values) {
+        if (!std::isfinite(value) || std::fabs(static_cast<double>(value)) >= cap) { continue; }
+        const double exact = cap * std::atanh(static_cast<double>(value) / cap);
+        float sum          = static_cast<float>(exact);
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &sum, sizeof bits);
+        // Round once from binary64: a binary32 that landed on a BF16 midpoint only by its own rounding moves one
+        // step toward the exact value, so the BF16 rounding below takes the exact value's side.
+        if ((bits & 0xFFFFU) == 0x8000U && static_cast<double>(sum) != exact) {
+            bits = std::fabs(exact) > std::fabs(static_cast<double>(sum)) ? bits + 1U : bits - 1U;
+            std::memcpy(&sum, &bits, sizeof bits);
+        }
+        round_to_bf16(std::span<float>(&sum, 1));
+        value = static_cast<float>(cap * std::tanh(static_cast<double>(sum) / cap));
+    }
+}
+
 Position compare_logits(std::span<const float> logits, std::span<const std::uint16_t> base, TokenId target) {
     require_row(base, logits.size());
     if (target < 0 || static_cast<std::size_t>(target) >= logits.size()) { throw std::invalid_argument("target outside the vocabulary"); }
