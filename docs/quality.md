@@ -5,7 +5,7 @@ measured with llama.cpp's KL-divergence statistics on WikiText-2. The [README](.
 summarises the results; this page gives them in full with their intervals, defines each statistic,
 records every engine's version and settings, and describes how to repeat the measurement.
 
-Measured 2026-11-27/28 (Inkling 2 Mini 2026-11-29) on one RTX 5090 (32 GB, PCIe Gen5 x8), Core i9-13900K, 96 GB DDR5,
+Measured 2026-11-27/28 (Inkling 2 Mini 2026-11-29/30) on one RTX 5090 (32 GB, PCIe Gen5 x8), Core i9-13900K, 96 GB DDR5,
 Windows 11.
 NInfer and vLLM ran in WSL2 (Ubuntu) on the same machine; every other engine ran natively on Windows.
 
@@ -84,9 +84,12 @@ value and takes the largest):
 
 ### Inkling 2 Mini
 
-Measured 2026-11-29. Both engines run the checkpoint's own weights
+Measured 2026-11-29 (Infernix and NInfer, BF16 KV and NInfer's recommended KV) and 2026-11-30 (llama.cpp, Basalt,
+NInfer with its replay KV, Infernix's `--a16-activations`). Every engine runs the checkpoint's own weights
 ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): NVFP4 experts with
-4-over-6 activation codes, MXFP8 layers), each from its own artifact: Infernix from
+4-over-6 activation codes, MXFP8 layers), each from its own file of them: llama.cpp from ggml-org's
+`Inkling-2-Mini-NVFP4` GGUF and Basalt from its `Inkling-2-Mini-NVFP4-MX8` pack (both: the release's NVFP4 experts
+bit for bit, their dense projections in Q8_0 where the release keeps them in BF16; [Engines](#engines)), Infernix from
 [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) (SHA256
 `4094c11bde9e4af44b30931a3a8d6a72b857a92668dca9b45bfe0a0575321b3b`), NInfer from
 [neroued/Inkling-2-Mini-NInfer](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) (SHA256
@@ -109,6 +112,33 @@ DSpark drafting as one token at a time.
 | Decode | Infernix (default: DSpark drafts, INT8 KV) | 0.01377 [0.01347, 0.01409] | 1.00 | 0.349 [0.318, 0.388] | 94.93 % [94.81, 95.05] | +0.07 % [−0.04, +0.18] |
 | Decode | NInfer (DSpark, 7 drafts, BF16 KV) | 0.01309 [0.01278, 0.01342] | 0.95 | 0.349 [0.312, 0.392] | 94.95 % [94.83, 95.06] | +0.03 % [−0.08, +0.14] |
 | Decode | NInfer (DSpark, 7 drafts, FP8 full-attention KV) | 0.01332 [0.01303, 0.01364] | 0.96 | 0.357 [0.331, 0.397] | 94.81 % [94.69, 94.93] | −0.03 % [−0.14, +0.08] |
+
+Each engine in its [replay](performance/engine-comparison.md#inkling-2-mini-infernix-vs-ninfer-basalt-and-llamacpp)
+configuration, 8-bit KV everywhere (2026-11-30; the same reference and twin):
+
+| Path | Engine | Mean KLD | × rounding | KLD 99.9 % | Top-1 agreement | PPL vs reference |
+|---|---|---|---:|---|---|---|
+| Prompt | Infernix (default, INT8 KV) | 0.01398 [0.01364, 0.01435] | 1.01 | 0.384 [0.351, 0.421] | 94.94 % [94.82, 95.07] | +0.13 % [+0.02, +0.24] |
+| Prompt | NInfer `22c225b60` (FP8 KV, sliding windows FP8 too) | 0.01552 [0.01515, 0.01592] | 1.12 | 0.425 [0.385, 0.471] | 94.55 % [94.43, 94.67] | +0.23 % [+0.11, +0.35] |
+| Prompt | llama.cpp b12844 (Q8_0 KV) | 0.01370 [0.01339, 0.01402] | 0.99 | 0.371 [0.352, 0.408] | 94.95 % [94.83, 95.07] | +0.04 % [−0.07, +0.16] |
+| Prompt* | Basalt v0.6.0 (INT8 KV), the first token after a cold prefill | 0.00998 [0.00961, 0.01036] | 0.72 | 0.207 [0.169, 0.268] | 95.37 % [94.96, 95.78] | −0.03 % [−0.41, +0.36] |
+| Decode | Infernix (default: DSpark drafts, INT8 KV) | 0.01377 [0.01347, 0.01409] | 1.00 | 0.349 [0.318, 0.388] | 94.93 % [94.81, 95.05] | +0.07 % [−0.04, +0.18] |
+| Decode | NInfer (DSpark, 7 drafts, FP8 KV and windows) | 0.01399 [0.01367, 0.01432] | 1.01 | 0.370 [0.333, 0.403] | 94.78 % [94.66, 94.90] | +0.03 % [−0.08, +0.15] |
+| Decode | llama.cpp (forced 4-token windows) | 0.01092 [0.01066, 0.01120] | 0.79 | 0.285 [0.265, 0.322] | 95.60 % [95.49, 95.71] | −0.19 % [−0.28, −0.09] |
+| Decode | Basalt (verify windows of 4) | 0.01048 [0.01022, 0.01075] | 0.76 | 0.275 [0.256, 0.314] | 95.63 % [95.52, 95.74] | −0.22 % [−0.32, −0.12] |
+
+\* Basalt's prompt path writes no logits: its row is every 16th scored position as its own request after a cold
+prefill (9,776 positions, [Prompt path](#prompt-path)). On those positions the twin is 0.01423, Infernix's prompt path
+0.01345 (0.95×) and decode path 0.01387 (0.97×), llama.cpp's 0.01426 / 0.01088, NInfer's 0.01499 / 0.01330 and Basalt's
+decode path 0.01022 (0.72×).
+
+Infernix's `--a16-activations` (the routed experts on 16-bit activations; BF16 KV, 2026-11-30), paired against its
+default on the same positions:
+
+| Path | Mean KLD | × rounding | Δ against the default | Top-1 agreement | PPL vs reference |
+|---|---|---:|---|---|---|
+| Prompt | 0.01028 [0.01004, 0.01054] | 0.74 | −0.00342 [−0.00362, −0.00324] | 95.74 % [95.64, 95.85] | −0.21 % [−0.30, −0.11] |
+| Decode (DSpark) | 0.01027 [0.01003, 0.01053] | 0.74 | −0.00349 [−0.00366, −0.00331] | 95.73 % [95.62, 95.84] | −0.18 % [−0.28, −0.08] |
 
 ### Observations
 
@@ -144,9 +174,21 @@ DSpark drafting as one token at a time.
   1.07× (its interval [1.05, 1.10]), 8 % further from the exact model than Infernix's, and 1.08× with its recommended
   FP8 KV. Its decode path is 0.95× ([0.93, 0.97]): 5 % closer than Infernix's decode path, with the intervals just
   apart. The gap is spread over the scored positions (every band of 32 positions from 256 to 511 shows it), so it is
-  not long-range attention. Its cause was not traced: NInfer's decode arithmetic differs from its own prompt path's (0.95× against
-  1.07× on the same weights), and round-to-nearest implementations often land below the stochastic twin, as the
-  IQ3_S engines did (0.90-0.96×).
+  not long-range attention.
+- **Inkling 2 Mini's decode gap is the experts' 4-bit activations.** The checkpoint gives its NVFP4 experts 4-bit
+  activation codes (its four-over-six rule), and Infernix's default decodes with them, as the model was trained. A
+  4-bit code amplifies a small upstream rounding difference into a different code, and the difference then spreads.
+  Engines that give those experts more bits in decode land closer to the exact model: llama.cpp (8-bit, q8_1) 0.79×,
+  Basalt (8-bit) 0.76×, Infernix's `--a16-activations` 0.74×, and NInfer, whose decode takes 16-bit activations in
+  windows with few rows per expert and its calibrated 4-bit scales otherwise, 0.95× (with BF16 KV; 1.01× with its FP8
+  sliding windows). The same holds on the prompt path (`--a16-activations` 0.74× there too). It costs speed:
+  `--a16-activations` decodes 6 % slower with DSpark (263.7 against 247.5 tok/s, one request, INT8 KV) and reads
+  prompts on its narrow kernels (3.3K tok/s).
+- **Inkling 2 Mini with each engine's replay KV.** Infernix's INT8 rows are its BF16 rows within 0.0003; NInfer's FP8
+  sliding windows add 0.0006 to both its paths (1.12× and 1.01×). llama.cpp's prompt path sits at honest rounding
+  (0.99×). Basalt's prompt row is the first token after a cold prefill, read through a decode window: on those
+  positions it is 0.70× against Infernix's prompt path's 0.95×, close to its own decode path (0.72×), so it shows its
+  decode window's 8-bit activations more than its prompt path.
 - **Inkling 2 Mini's scoring was corrected on 2026-11-29.** Infernix's rows were first scored from its FP32 logits
   rounded to BF16 by the scorer, which on Inkling 2 rounds after the softcap where the model rounds before it. That
   cost about 0.0003 in mean KLD and 0.22-0.25 pt of top-1 agreement on every Infernix row (1.01-1.03× then); the
@@ -214,13 +256,25 @@ BF16 by the scorer (`infernix-certify llama-rows --round-logits bf16`), and llam
 the comparison fair. The Qwen models' rows used the scorer's rounding of Infernix's FP32 logits: with nothing
 past their heads, it rounds the head's sums once to BF16 as `--logits-dtype bf16` does. On Inkling 2 it would
 round after the softcap, where the model rounds before it (NInfer applies its softcap to BF16 logits and keeps
-them in BF16).
+them in BF16). So on Inkling 2 llama.cpp's and Basalt's FP32 logits, which their heads write already capped, are
+rounded at the model's point: each logit's head sum is recovered from the cap in binary64 (30 atanh(y / 30)),
+rounded once to BF16 and capped again (`llama-rows --round-logits bf16 --softcap 30`, llama.cpp's patch with
+`LLAMA_KLD_SOFTCAP=30`). Checked on Infernix's own FP32 logits (20 chunks, BF16 KV) against its BF16 logits: mean KLD
+equal to within 3.4e-9 and every row's top-1 the same, but 11 % of rows differ by more than 1e-6 (at most 9.9e-6;
+the recovery's binary64 sum carries about 2^-23 of a logit, so a few logits a row land one BF16 step away). The
+check's criterion, set before the run, asked for 99 % of rows within 1e-6, so it failed that criterion; the
+differences are four orders of magnitude below those between engines.
 
 ### Prompt path
 
 Each chunk is one prompt forward, and the scored rows are that forward's logits: what an engine
-computes when it reads a prompt. Strata and Basalt compute no logits on their prompt paths, so they
-have decode rows only.
+computes when it reads a prompt. Strata and Basalt compute no logits on their prompt paths, so on the Qwen
+models they have decode rows only. Basalt reads a prompt's last token through a decode window, so on Inkling 2
+Mini its nearest row is the first token after a cold prefill: every 16th scored position of a chunk (256, 272,
+..., 496) as its own request whose prompt is the chunk's tokens up to that position, with its prompt cache off
+(`tools/quality/engines/basalt.py --first-token-stride 16`, `llama-rows --stride 16`). That row holds its
+prompt path's keys and values and its decode window's arithmetic for the last token; every other engine's
+statistics are also given on the same positions.
 
 ### Decode path
 
@@ -248,14 +302,15 @@ CUDA graphs gave bit-identical rows.
 
 Rows go to `infernix-certify llama-rows`, which computes llama-perplexity's per-position statistics
 against the base file (`apps/certify/llama_kld.h`); llama.cpp's rows come from llama-perplexity
-itself. [`tools/quality/llama_kld.py`](../tools/quality/llama_kld.py) turns the per-position values
+itself (on Inkling 2 Mini with its patch writing every row's values, `LLAMA_KLD_POSITIONS`, so its intervals are
+the same bootstrap as every other row's; its Qwen rows give its own ±). [`tools/quality/llama_kld.py`](../tools/quality/llama_kld.py) turns the per-position values
 into the published statistics, with 95 % intervals from 10,000 bootstrap resamples of whole chunks
 (seed 20261025). [`tools/quality/engine_compare.py`](../tools/quality/engine_compare.py) runs the
 steps in order, resumes after a failure, and writes `report.md` and `report.json`.
 
 ## Engines
 
-Each engine ran its latest version on 2026-11-27 (on Inkling 2 Mini, 2026-11-29) with its own default or recommended configuration;
+Each engine ran its latest version on 2026-11-27 (on Inkling 2 Mini, 2026-11-29/30) with its own default or recommended configuration;
 the patches only take logits out.
 
 | Engine | Version | Platform | Settings |
@@ -268,6 +323,10 @@ the patches only take logits out.
 | llama.cpp | b12810 + [patch](../bench/engine_quality/patches/llama.cpp-b12810.patch) | Windows, CUDA 13.4 | `llama-perplexity -c 512 -b 512 -ctk q8_0 -ctv q8_0`, its default placement (`--fit`: experts that do not fit run on the CPU) |
 | Strata | v0.2.22 (`b28ca95`, engine 0.1.69) + [patch](../bench/engine_quality/patches/strata-v0.2.22.patch) | Windows, CUDA 13.4 | its setup's IQ3_S configuration for this PC ([config](../bench/engine_quality/configs/strata-qwen3.8-flash-next-iq3_s.json)): INT8 KV, `--expert-cache auto`, `--prefill auto`, `--spec 4 --spec-min-p 0.5` with its MTP head, route tail skip at its default (off since v0.2.17) |
 | Basalt | v0.5.7 (`400b411`) + [patch](../bench/engine_quality/patches/basalt-v0.5.7.patch) | Windows, CUDA 13.4 | its GSQ-RCO IQ3_S pack (format 2), `--kv int8`, `ppl_gate` with verify windows of 4 |
+| llama.cpp (Inkling 2 Mini) | b12844 (`db11654`) + [patch](../bench/engine_quality/patches/llama.cpp-b12844.patch) | Windows, CUDA 13.4 | ggml-org's `Inkling-2-Mini-NVFP4` GGUF (the release's NVFP4 experts, every other matrix Q8_0), `llama-perplexity -c 512 -b 512 -ngl 99 -fa on -ctk q8_0 -ctv q8_0` (its replay settings' KV); decode in forced windows of 4 (its replay's DSpark verified 3 drafts a window) |
+| NInfer (Inkling 2 Mini, replay KV) | as above | WSL2, CUDA 13.4 | its Inkling replay configuration: `--kv-dtype fp8 --swa-kv-dtype fp8` (2026-11-30) |
+| Infernix (Inkling 2 Mini, 2026-11-30) | `31fb96eef` with this round's scoring tools | Windows, CUDA 13.4 | `--a16-activations`, BF16 KV, as above |
+| Basalt (Inkling 2 Mini) | v0.6.0 (`111b050`) + [patch](../bench/engine_quality/patches/basalt-v0.6.0.patch) | Windows, CUDA 13.4 | its default pack `Inkling-2-Mini-NVFP4-MX8` (the release's NVFP4 and MXFP8 experts bit for bit; the attention, gate, convolution and output projections Q8_0; the head rounded to Q8_0 at load), `--kv int8 --prompt-cache 0`; decode `ppl_gate` with verify windows of 4 (its decode rows are the same at any width, its precision notes say); prompt rows: first tokens after cold prefills ([Prompt path](#prompt-path)) |
 
 TensorSharp, measured on 2026-11-05, is not in this round: its `main` removed the NInfer route and its direct-CUDA
 Qwen engines on 2026-11-16 (`8757ac00`), and its latest release (v2026.10.23) never had that route, so no current
@@ -281,11 +340,14 @@ What each patch does:
   in its decision step that record the row and raise the text token's logit (`NINFER_DECODE_ROWS_DUMP`).
   Since its packed prefill (`c90f21124`) the prompt's last row comes from a third head projection, which the
   patch hooks too.
-- **llama.cpp**: `LLAMA_KLD_ROUND_BF16` rounds the logits to BF16 before scoring;
+- **llama.cpp**: `LLAMA_KLD_ROUND_BF16` rounds the logits to BF16 before scoring (with `LLAMA_KLD_SOFTCAP=C`
+  at a softcapped model's point, the head's sums: [Logits](#logits));
   `LLAMA_KLD_DECODE_T=N` scores the second half through forced windows of N tokens instead of the
-  prompt batch.
+  prompt batch; `LLAMA_KLD_POSITIONS=FILE` (b12844's patch) writes every scored row's values in
+  `infernix-certify`'s positions format.
 - **Strata**: `STRATA_LOGPOS_ROWS=FILE` dumps every verify-window row (position, vocabulary, logits).
-- **Basalt**: `BASALT_PPL_ROWS=FILE` dumps every row its `ppl_gate` scores.
+- **Basalt**: `BASALT_PPL_ROWS=FILE` dumps every row it scores, in its `ppl_gate` protocol and (v0.6.0's patch) in its
+  stream scoring (`score=N`), which the first-token rows use.
 
 ### vLLM's checkpoint
 
@@ -331,6 +393,14 @@ once. An embedding row's output is BF16 in the model, so this is the same model 
    ```bash
    # Basalt v0.5.7 (Windows; CUDA 13.4; Qwen3.8-Flash-Next only)
    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 -DBUILD_TESTING=OFF -DBASALT_MODELS=qwen4exp
+   cmake --build build --target basalt
+   ```
+
+   ```bash
+   # Inkling 2 Mini: llama.cpp b12844 (as b12810 above) and Basalt v0.6.0 (Windows; CUDA 13.4; Inkling 2 only)
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF
+   cmake --build build --target llama-perplexity
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 -DBUILD_TESTING=OFF -DBASALT_MODELS=inkling2
    cmake --build build --target basalt
    ```
 

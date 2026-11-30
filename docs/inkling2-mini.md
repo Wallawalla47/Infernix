@@ -538,8 +538,11 @@ With `--kv-dtype int8` (2026-11-25, the same bench against `bf16` in one build, 
 tok/s after a 2,048-token prompt and 194.5 after 10,000 (`bf16` 204.8 / 195.0); prefill 16,243 tok/s at 2,048 tokens
 and 16,003 at 10,000 (`bf16` 16,344 / 16,243).
 
-Measured with `infernix_bench` on the published artifact (2026-11-24). Plain decode, prefill and several requests are
-means of three runs after a warmup. The DSpark rows are two runs each of a chat and a prose prompt (1,200 tokens,
+Measured with `infernix_bench` on the published artifact (2026-11-24). Since 2026-11-30 prompt calls are 3-6 % faster
+with the same output (wider projection tiles, a leaner `quantize_h`, fewer attention masks; INT8 KV, served cold
+prefill 16.5K / 14.9K / 12.9K → 17.3K / 15.7K / 13.4K tok/s at 8K / 32K / 64K tokens:
+[engine comparison](performance/engine-comparison.md#speed-and-quality-by-path)). Plain decode, prefill and several
+requests are means of three runs after a warmup. The DSpark rows are two runs each of a chat and a prose prompt (1,200 tokens,
 temperature 0.6) and a greedy structured prompt, with 52 %, 94 % and 37 % of the shortlist's drafts accepted; other text
 accepts more or fewer. Perplexity is under [Routes and precision](#routes-and-precision).
 

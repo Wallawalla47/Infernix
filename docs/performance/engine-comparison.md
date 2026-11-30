@@ -7,7 +7,7 @@ computes, the options that change Infernix's precision, and how the runs were ma
 
 ## Summary
 
-One RTX 5090 on PCIe Gen5 x8, 2026-11-27/28 (Inkling 2 Mini 2026-11-29). Every engine ran its latest release, natively on Windows,
+One RTX 5090 on PCIe Gen5 x8, 2026-11-27/28 (Inkling 2 Mini 2026-11-29/30). Every engine ran its latest release, natively on Windows,
 with its own recommended settings and drafter and the same 84 GiB RAM budget; in the agentic replay every
 engine also had the same system RAM for itself and its prompt cache. **Context**: one request, ~8K to
 ~250K tokens. **Replay**: an agentic coding workload, two requests at a time.
@@ -39,7 +39,7 @@ not yet).
 | **Qwen3.8-27B** | | | | |
 | [NInfer](https://github.com/Neroued/ninfer) `40dec5ff3` (the same NVFP4 artifact) | 13 % sooner at 8K, 1.8-2.5× from 128K | +14-48 % (own drafters), +1-2 % without | 1.7 s vs 4.6 s | 11.3 vs 22.5 min |
 | [Ignis](https://github.com/gpillon/ignis) v0.11.1 (its own NVFP4 conversion)³ | Ignis 8 % sooner at 8K, 1.3× from 128K | −3 % at 8K, +2-10 % from 128K | 1.7 s vs 2.4 s | level: 11.3 vs 11.4 min |
-| **Inkling 2 Mini** (replay only, 2026-11-29)⁴ | | | | |
+| **Inkling 2 Mini** (replay, 2026-11-29; prefill and quality [by path](#speed-and-quality-by-path))⁴ | | | | |
 | NInfer `22c225b60` (its own artifact) | | +13 % (one request), −4 % batched | NInfer sooner: 0.8 s vs 0.7 s | 5.5 vs 6.0 min |
 | Basalt v0.6.0 (its own pack) | | Basalt 15 % faster | 0.8 s vs 1.3 s | level: 5.5 vs 5.6 min |
 | llama.cpp b12844 (ggml-org's NVFP4 GGUF) | | 2.5× faster | 0.8 s vs 5.6 s | 5.5 vs 17.0 min |
@@ -424,7 +424,7 @@ beat DFlash2's ([DSpine](../maintainer/dspine.md)).
 
 ## Inkling 2 Mini: Infernix vs NInfer, Basalt and llama.cpp
 
-2026-11-29, agentic replay only (the same rig and workload as the other models': three seeds, two requests at a time,
+2026-11-29, agentic replay (the same rig and workload as the other models': three seeds, two requests at a time,
 262,144-token context). Each engine serves Thinking Machines' release
 ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) from its own file with
 its own DSpark drafter and an 8-bit KV cache:
@@ -456,10 +456,10 @@ footprint: Infernix 2.2, NInfer 4.0, Basalt 4.1, llama.cpp 22.2 GiB, which holds
 
 - **NInfer** reads uncached prompts 1.5× as fast (18,833 against 12,158 tok/s), so its first tokens come sooner on
   average and at the median, though not at the 90th percentile; it computes the experts' activations with its
-  artifact's static multipliers and keeps FP8 KV. With 8-bit KV its prompt path is 7 % further from the exact model
-  than Infernix's (the intervals apart) and its decode path 3 % closer (the intervals overlapping;
-  [quality](../quality.md#inkling-2-mini), whose rows keep NInfer's sliding windows in BF16, which it ran in FP8 here). Infernix decodes one request 13 % faster and finishes 7 %
-  sooner on average, within the seeds' spread (−19 to +20 % by seed).
+  artifact's static multipliers and keeps FP8 KV. With this KV (its sliding windows in FP8 too) its prompt path is
+  11 % further from the exact model than Infernix's (1.12× against 1.01× honest rounding, the intervals apart) and its
+  decode path level with it (1.01× against 1.00×; [below](#speed-and-quality-by-path)). Infernix decodes one request
+  13 % faster and finishes 7 % sooner on average, within the seeds' spread (−19 to +20 % by seed).
 - **Basalt** decodes fastest (387 tok/s, 127 rounds a second), with the release's 16-bit dense projections at 8
   bits, and reads uncached prompts 1.3× as fast as Infernix; its first tokens come later (1.3 s on average). The
   wall times are level (5.6 against 5.5 min, −24 to +18 % by seed).
@@ -476,6 +476,70 @@ leaves the default route's arithmetic unchanged). NInfer
 configuration). Basalt `kv int8`, two slots, its DSpark drafter at its defaults, thinking-loop guard off. llama.cpp
 `-fa on -ctk q8_0 -ctv q8_0 -np 2 -kvu -b 4096 -ub 2048 --spec-type draft-dspark` with unsloth's mainline-format
 Q8_0 DSpark drafter. Temperature 1.0; wall times vary between seeds with the replies each engine samples.
+
+### Speed and quality by path
+
+2026-11-30, each engine with its replay configuration and file (above). **Cold prefill**: one request at a time to
+each engine's server, prompts of about 8K, 32K and 64K tokens of WikiText-2 text, each led by a nonce (no engine reuses
+a cached prefix, and every engine reads the same prompts), `max_tokens` 1, three repetitions after a warm-up; tok/s is
+the server's prompt tokens over the time to the stream's end, the median of the three. **Quality**: mean KL
+divergence from the exact model as a multiple of honest rounding, all 611 WikiText-2 chunks, the same 8-bit KV
+([Quality](../quality.md#inkling-2-mini); lower is closer). **Decode**: the replay above (2026-11-29; the
+2026-11-30 prompt kernels leave Infernix's decode kernels as they were).
+
+| | NInfer `22c225b60` | Basalt v0.6.0 | llama.cpp b12844 | Infernix (2026-11-30) |
+|---|---:|---:|---:|---:|
+| Prefill tok/s, 8K / 32K / 64K | **24,739** / **23,832** / **20,394** | 17,403 / 18,107 / 16,265 | 5,065 / 4,320 / 3,344 | 17,269 / 15,694 / 13,404 |
+| Prompt path, × honest rounding | 1.12 | 0.72¹ | 0.99 | 1.01 |
+| Decode tok/s, one request | 293 | **387** | 133 | 330 |
+| Decode path, × honest rounding | 1.01 | **0.76** | 0.79 | 1.00 |
+
+1. Basalt's prompt path writes no logits: its row is the first token after a cold prefill, read through a decode
+   window (every 16th position; on those positions Infernix's prompt path is 0.95× and Basalt's decode path 0.72×).
+
+Infernix's figures include three kernel changes of its prompt calls with the same bits
+([below](#prompt-kernels-2026-11-30)). The same sweep's other arms:
+
+| Arm | 8K | 32K | 64K |
+|---|---:|---:|---:|
+| Infernix `31fb96eef` (before them), INT8 KV, three sessions | 16,100-16,533 | 14,884-14,939 | 12,854-12,881 |
+| Infernix `31fb96eef`, BF16 KV (one lane of 98,304 positions) | 16,349 | 15,408 | 13,624 |
+| Infernix `31fb96eef`, `--a8-activations` (approximate) | 12,983 | 12,211 | 10,786 |
+| NInfer, BF16 KV and windows (one lane of 98,304 positions) | 25,042 | 23,244 | 19,140 |
+
+- **NInfer** reads prompts 1.4-1.5× as fast as Infernix. FP8 KV gives it 7 % of that at 64K (19,140 against 20,394
+  with BF16 KV); Infernix's INT8 KV costs it 6 % (12,870 against 13,624). In nsys kernel sums over one served 64K cold
+  prefill each (Infernix `31fb96eef` INT8, NInfer FP8), Infernix's kernels take 5.01 s and NInfer's 3.17 s: attention
+  2.08 against 1.23 s (its full-attention layers 1.57 against 0.94 s, an FP8 matrix multiply with 8-bit queries and
+  two-term 8-bit probabilities in NInfer's; the sliding windows 0.46 against 0.25 s), experts 1.30 against 0.78 s
+  (the NVFP4 gate/up GEMM 0.65 against 0.40 s), projections 1.15 against 0.83 s and the rest 0.48 against 0.32 s
+  (NInfer fuses its loop message gates into one cluster kernel). Its experts take its artifact's static activation
+  scales and quantize the SwiGLU product in the gate/up epilogue.
+- **Basalt** reads 64K prompts 1.2× as fast as Infernix.
+- **`--a8-activations`** reads prompts 16-20 % slower than Infernix's default here, so it is no prefill speed-up on
+  Inkling 2.
+
+#### Prompt kernels (2026-11-30)
+
+Measured with the real-model test's prefill profile (one 4,096-column prompt call after a given context, INT8 pools,
+two processes an arm in A-B-B-A order): every change gives the same logits and pools bit for bit as before.
+
+| Change | 4,096 columns from 0 / 32,768 / 118,784 | 64 / 256 / 1,024 / 2,048 columns |
+|---|---|---|
+| The projections' wide tiles 128 × 64 of 4 warps, two CTAs an SM (were 128 × 128 of 8, one) | −4.4 % at 0 (K2 −6.8 ms, W_o −2.2 ms) | |
+| `quantize_h` re-reads its row instead of holding it (72 registers, three CTAs an SM) | −0.9 % at 0 | |
+| Prompt attention: no per-key mask in a unit every row of a warp sees whole; the rescale only where a row's maximum moved | −0.0 / −0.5 / −1.0 % | |
+| All three | −5.2 / −3.6 / −2.9 %¹ | −6.4 / −4.6 / −4.3 / −5.2 % |
+
+1. From 118,784 with the last-wave split below also on (alone −0.3 % there).
+
+Tried and not adopted (each measured the same way): a warp-specialized prompt attention (one producer warp loading
+units, nine consumers; 10 % slower from position 0, 2.3-3.8× slower with INT8 pools deep in the context, where one
+producer warp cannot decode their keys fast enough, and 6 % slower with BF16 pools), the last wave of attention CTAs
+split into small tiles (0 to −0.3 %), the NVFP4 experts on wider warp tiles (+1.9 and +2.7 %), the MXFP8 experts
+prefetching their next stage's weights (+0.1 %), three other projection tiles (−1.5 to −2.8 %), and `mlp_entry`
+capped at 80 registers for two CTAs an SM (−0.5 % at 4,096 columns, but it spills and also runs in decode, which was
+not measured).
 
 ## PCIe Gen5 x8 against x16
 

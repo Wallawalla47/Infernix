@@ -35,8 +35,9 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   context to your GPU, and the launcher starts every model from its recommended settings.
 - **Quality kept.** By default activations stay at the precision the checkpoint specifies, every routed
   expert runs and every logit is computed. Measured against the exact model, Infernix's output is as close
-  as llama.cpp's and, on the 27B, NInfer's (on Inkling 2 Mini closer in prompts and 5 % further in decode), and
-  closer than vLLM's decode and Basalt's ([quality](#quality)).
+  as llama.cpp's and NInfer's (on Inkling 2 Mini closer than NInfer's in prompts, up to 5 % further in decode)
+  and closer than vLLM's decode and Basalt's on Flash-Next. On Inkling 2 Mini, whose checkpoint gives its experts
+  4-bit activations, llama.cpp and Basalt decode about 20 % closer with 8 bits ([quality](#quality)).
   Lower-precision speed options are opt-in.
 - **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, the 2-4-bit VQ2 and K4V2, BF16,
   and **bf16p**: BF16 packed losslessly into about 12 bits a value, so the same memory holds 1.31 times the
@@ -248,7 +249,7 @@ DSpark on short prompts and slower on long contexts and in agentic use
 ## Benchmarks
 
 RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5, Windows 11, 2026-11-27/28 (Inkling 2 Mini
-2026-11-29). Every engine ran
+2026-11-29/30). Every engine ran
 its latest release natively on Windows with its own recommended settings and drafter and the same 84 GiB RAM
 budget; in the agentic replay each engine also had the same system RAM for itself and its prompt cache. Gen5
 x16 reads Flash-Next's prompts up to twice as fast. TTFT: time to the first token; bold: best in its row. The
@@ -331,13 +332,29 @@ was not measured.
 
 ### Inkling 2 Mini: Infernix vs NInfer, Basalt and llama.cpp
 
-2026-11-29, agentic replay only. Each engine serves Thinking Machines' release from its own file with its own DSpark
+2026-11-29 (agentic replay) and 2026-11-30 (cold prefill and quality). Each engine serves Thinking Machines' release from its own file with its own DSpark
 drafter and an 8-bit KV cache, and had 70 GiB of system RAM for itself and its prompt cache: Infernix its bit-exact
 artifact with INT8 KV; NInfer `22c225b60` its artifact (the release's expert codes with offline-calibrated static W4A4
 multipliers) with FP8 KV, as its Inkling attention has no INT8 profile, and no prompt cache in RAM (its Inkling route
 keeps it on the GPU only); Basalt v0.6.0 its pack (the release's NVFP4 experts, its MXFP8 experts and the attention,
 gate, convolution and output projections in Q8_0, the head rounded to Q8_0) with INT8 KV; llama.cpp b12844 ggml-org's
 NVFP4 GGUF (the release's NVFP4 experts, the rest Q8_0) with Q8_0 KV.
+
+| Each path's speed and quality | NInfer | Basalt | llama.cpp | Infernix |
+|---|---:|---:|---:|---:|
+| Prefill tok/s, cold 8K / 64K prompt | **24.7K / 20.4K** | 17.4K / 16.3K | 5.1K / 3.3K | 17.3K / 13.4K |
+| Prompt path: × honest rounding | 1.12× | 0.72׹ | 0.99× | 1.01× |
+| Decode tok/s, one request | 293 | **387** | 133 | 330 |
+| Decode path: × honest rounding | 1.01× | **0.76×** | 0.79× | 1.00× |
+
+× honest rounding: mean KL divergence from the exact model over WikiText-2 (611 chunks) divided by that of an ideal
+implementation rounding at every step; lower is closer ([quality](#quality)). NInfer reads prompts fastest and
+furthest from the exact model; Basalt and llama.cpp decode closest to it, with the experts' activations at 8 bits
+where the checkpoint, and Infernix by default, keep 4 ([detail](docs/performance/engine-comparison.md#speed-and-quality-by-path)).
+Prefill and quality 2026-11-30, decode from the replay below.
+
+1. Basalt's prompt path writes no logits: this is the first token after a cold prefill, read through a decode window,
+   on every 16th position; on those positions Infernix's prompt path is 0.95×.
 
 | Agentic replay (two at a time, three seeds) | NInfer | Basalt | llama.cpp | Infernix |
 |---|---:|---:|---:|---:|
@@ -348,12 +365,10 @@ NVFP4 GGUF (the release's NVFP4 experts, the rest Q8_0) with Q8_0 KV.
 | Output tok/s, batched | 319 | **323** | 99 | 307 |
 | Wall time | 6.0 min | 5.6 min | 17.0 min | **5.5 min** |
 
-NInfer reads uncached prompts 1.5× as fast as Infernix (18,800 against 12,200 tok/s), which gives it the lower mean
-first-token time. With 8-bit KV its prompt path is 7 % further from the exact model than Infernix's (the intervals
-apart) and its decode path 3 % closer (the intervals overlapping; [quality](#quality), whose rows keep NInfer's sliding
-windows in BF16, which it ran in FP8 here). Basalt decodes
-fastest, with its dense projections at 8 bits where the release keeps them at 16. Wall times overlap: they vary by up
-to 20 % between seeds, as each engine samples its own replies.
+NInfer read uncached prompts 1.5× as fast as Infernix here (18,800 against 12,200 tok/s; Infernix has since become 4 %
+faster at it), which gives it the lower mean first-token time. Basalt decodes fastest, with its dense projections at 8
+bits where the release keeps them at 16. Wall times overlap: they vary by up to 20 % between seeds, as each engine
+samples its own replies.
 
 ### Quality
 
@@ -381,9 +396,11 @@ it, and lower is closer. Full results with 95 % intervals: [Quality](docs/qualit
   at 11×.
 - **Flash-Next**: Infernix, llama.cpp and Strata sit at or slightly below honest rounding. Basalt is at 1.20×
   and the only one there whose perplexity rises measurably.
-- **Inkling 2 Mini**: both engines are within 7 % of honest rounding. NInfer's prompt path is the further (1.07×,
-  8 % above Infernix's); its decode path is the closer (0.95×, 5 % below Infernix's, which sits at honest rounding on
-  both paths). With INT8 KV (Infernix's recommendation) Infernix's rows rise by at most 0.0003.
+- **Inkling 2 Mini**: Infernix sits at honest rounding on both paths. NInfer's prompt path is the further (1.07×,
+  8 % above Infernix's); its decode path is the closer (0.95×, 5 % below Infernix's). With INT8 KV (Infernix's
+  recommendation) Infernix's rows rise by at most 0.0003. With 8-bit KV, llama.cpp's and Basalt's decode paths are
+  about 20 % closer (0.79× and 0.76×), with the experts' activations at 8 bits where the checkpoint gives them 4:
+  Infernix's `--a16-activations` reaches 0.74× and decodes 6 % slower.
 - **Not measured yet**: NVIDIA's NVFP4 weights of Flash-Next, and Ignis. Strata and Basalt compute no prompt
   logits, so they have decode rows only.
 
@@ -391,7 +408,9 @@ it, and lower is closer. Full results with 95 % intervals: [Quality](docs/qualit
 2. vLLM cannot load NInfer's artifact, so it ran Unsloth's checkpoint of the same model with the artifact's
    embedding. KV cache: BF16 on the 27B, 8-bit on Flash-Next (INT8; llama.cpp Q8_0).
 3. Inkling 2 Mini: all 611 chunks, 2026-11-29, each engine its own artifact of the checkpoint's weights, BF16 KV
-   and BF16 logits. With 8-bit KV: Infernix (INT8) 0.01398 / 0.01377, NInfer (its FP8) 0.01495 / 0.01332.
+   and BF16 logits. With each engine's replay KV (2026-11-30), prompt / decode: Infernix (INT8) 0.01398 / 0.01377,
+   NInfer (FP8, its sliding windows too) 0.01552 / 0.01399, llama.cpp (Q8_0) 0.01370 / 0.01092, Basalt (INT8;
+   prompt: the first token after a cold prefill) 0.00998 / 0.01048.
 
 ## Build from source
 
