@@ -22,6 +22,7 @@
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
 //   route options: [--reproducible] [--fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
 //                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations] [--a16-activations]
+//                  [--a8-activations]
 //
 // llama.cpp's KL-divergence measurement (llama_kld.h): the same exact reference as llama-perplexity's
 // `_logits_` base file, which llama-perplexity --kl-divergence scores llama.cpp against, and arms that score
@@ -132,6 +133,7 @@ struct Options {
     std::string ngram_volume;
     bool expert_a4_activations = false;
     bool a16_activations       = false; // --a16-activations (EngineOptions::expert_a16_activations)
+    bool a8_activations        = false; // --a8-activations (EngineOptions::a8_activations)
     std::vector<std::uint32_t> windows;
     std::uint32_t capture_tokens = 512;
     std::uint32_t capture_every  = 16;
@@ -277,6 +279,8 @@ Options parse(int argc, char** argv) {
             out.expert_a4_activations = true;
         } else if (option == "--a16-activations") {
             out.a16_activations = true;
+        } else if (option == "--a8-activations") {
+            out.a8_activations = true;
         } else if (option == "--windows") {
             out.windows = parse_list(value());
         } else if (option == "--tokens") {
@@ -423,6 +427,7 @@ void apply_route(const Options& options, infernix::EngineOptions& engine_options
     engine_options.fast_path_candidates  = options.candidates;
     engine_options.expert_a4_activations = options.expert_a4_activations;
     engine_options.expert_a16_activations = options.a16_activations;
+    engine_options.a8_activations        = options.a8_activations;
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     if (!options.ngram_volume.empty()) { engine_options.ngram_volume_path = options.ngram_volume; }
 }
