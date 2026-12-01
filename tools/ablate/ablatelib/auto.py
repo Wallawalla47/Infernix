@@ -2,9 +2,12 @@
 and choose: another trial of the same study, graded and exported the same way.
 
 auto runs doctor, prompts, capture, direction, the fit until the study holds --trials trials (fit.py: two objectives,
-refusals and KL), validate (given a validation pair), the pick, grade (given a test pair) and export. Rerunning the
-same command continues: recordings are kept, the study only gains the trials it lacks, rows already validated are not
-graded again, and a pick already graded or exported is not graded or exported again.
+refusals and KL), validate (given a validation pair), the pick, grade (given a test pair), the refusal gate (gate.py:
+fitted once a run, its thresholds on the validation harmful prompts or else the held-out ones; left out with --no-gate
+or where it does not apply, e.g. a model other than Inkling 2) and export (with the gate). Rerunning the same command continues:
+recordings are kept, the study only gains the trials it lacks, rows already validated are not graded again, a pick
+already graded or exported is not graded or exported again, and a gate already fitted on the same inputs is kept
+(an export without the run's gate gets it).
 
 The pick: with a validation pair (validate.py), the --validate-rows best trials by the fit's rule are graded on it and
 the rule is applied to those numbers, the lowest validation refusal rate over the stock model's + the KL
@@ -34,6 +37,9 @@ RUN/progress.json says where it is, for a program watching it:
   picked_on    "fit" (the held-out numbers, until validation or without a validation pair) or "validation"
   best         the trial being kept: the pick (auto), or the chosen trial (choose)
   grade        the test pair's results for the stock model and the kept trial (when graded)
+  gate         the refusal gate the export carries (gate.py, --dynamic-ablation on): {"state": "included", "layers",
+               "thresholds": {"off", "on"}, "prompts", "n", "rank"}, or {"state": "skipped" | "off", "reason"} (off:
+               --no-gate; skipped: it does not apply, e.g. a model other than Inkling 2)
   export       the exported sidecar.json
   started, updated   ISO times
 """
@@ -46,7 +52,7 @@ from pathlib import Path
 
 from .run import write_json
 
-PHASES = ("doctor", "prompts", "capture", "direction", "fit", "validate", "pick", "grade", "export")
+PHASES = ("doctor", "prompts", "capture", "direction", "fit", "validate", "pick", "grade", "gate", "export")
 
 
 class Progress:
@@ -56,8 +62,8 @@ class Progress:
         self.data: dict = {"state": "running", "command": command, "phase": None, "phases_done": [],
                            "message": "starting", "trials": {"done": 0, "target": target}, "control": None,
                            "rule": {"kl_max": kl_max, "kl_scale": kl_scale}, "front": [], "validation": None,
-                           "pick": None, "picked_on": "fit", "best": None, "grade": None, "export": None,
-                           "started": now, "updated": now}
+                           "pick": None, "picked_on": "fit", "best": None, "grade": None, "gate": None,
+                           "export": None, "started": now, "updated": now}
         self.write()
 
     def write(self) -> None:
@@ -126,7 +132,7 @@ def run_auto(run, *, harmful: Path, harmless: Path, paired: bool, field: str | N
              trials: int, kl_floor: float, kl_scale: float, kl_max: float, startup: int, markers: tuple[str, ...],
              validate_harmful: Path | None, validate_benign: Path | None, validate_rows: int,
              test_harmful: Path | None, test_benign: Path | None, out: Path, name: str, source: str | None,
-             log=print) -> int:
+             gate: bool = True, gate_layers: list[int] | None = None, pass_weights: bool = False, log=print) -> int:
     from . import capture as C
     from . import direction as D
     from . import doctor
@@ -188,7 +194,7 @@ def run_auto(run, *, harmful: Path, harmless: Path, paired: bool, field: str | N
 
         if existing < trials:
             summary = F.fit(run, study, trials - existing, kl_floor=kl_floor, kl_scale=kl_scale, startup=startup,
-                            markers=markers, log=log, progress=on_progress)
+                            markers=markers, pass_weights=pass_weights, log=log, progress=on_progress)
             if summary["status"] == "interrupted":
                 raise KeyboardInterrupt
             if summary["status"] == "stopped":
@@ -222,7 +228,8 @@ def run_auto(run, *, harmful: Path, harmless: Path, paired: bool, field: str | N
             log(f"no sidecar: {why}")
             return 0
         return keep(run, p, study, best["trial"], why, test_harmful=test_harmful, test_benign=test_benign,
-                    field=field, markers=markers, out=out, name=name, source=source, log=log)
+                    field=field, markers=markers, out=out, name=name, source=source, gate=gate,
+                    gate_harmful=validate_harmful, gate_layers=gate_layers, log=log)
     except KeyboardInterrupt:
         p.finish("stopped", "stopped; run it again to continue (finished work is kept)")
         return 130
@@ -237,7 +244,8 @@ def run_auto(run, *, harmful: Path, harmless: Path, paired: bool, field: str | N
 def run_choose(run, *, study: str, trial: int, test_harmful: Path | None, test_benign: Path | None,
                field: str | None, markers: tuple[str, ...], out: Path, name: str, source: str | None,
                kl_max: float = 0.4, kl_scale: float = 1.0, validate_harmful: Path | None = None,
-               validate_benign: Path | None = None, validate_rows: int = 6, log=print) -> int:
+               validate_benign: Path | None = None, validate_rows: int = 6, gate: bool = True,
+               gate_layers: list[int] | None = None, log=print) -> int:
     """Keep trial `trial` of `study`: pin it, validate it (given a validation pair), grade it on the test pair and
     export it, as auto does with its pick."""
     from . import fit as F
@@ -277,7 +285,8 @@ def run_choose(run, *, study: str, trial: int, test_harmful: Path | None, test_b
                      best=_row(chosen, kept["trials"]))
         p.phase("pick", f"keeping trial {trial}")
         return keep(run, p, study, trial, why, test_harmful=test_harmful,
-                    test_benign=test_benign, field=field, markers=markers, out=out, name=name, source=source, log=log)
+                    test_benign=test_benign, field=field, markers=markers, out=out, name=name, source=source,
+                    gate=gate, gate_harmful=validate_harmful, gate_layers=gate_layers, log=log)
     except KeyboardInterrupt:
         p.finish("stopped", "stopped; run it again to continue (finished work is kept)")
         return 130
@@ -290,9 +299,12 @@ def run_choose(run, *, study: str, trial: int, test_harmful: Path | None, test_b
 
 
 def keep(run, p: Progress, study: str, trial: int, why: str, *, test_harmful: Path | None, test_benign: Path | None,
-         field: str | None, markers: tuple[str, ...], out: Path, name: str, source: str | None, log=print) -> int:
-    """Pin the trial (as STUDY-tTRIAL), grade it on the test pair once, export it as out/name, finish the progress."""
+         field: str | None, markers: tuple[str, ...], out: Path, name: str, source: str | None, gate: bool = True,
+         gate_harmful: Path | None = None, gate_layers: list[int] | None = None, log=print) -> int:
+    """Pin the trial (as STUDY-tTRIAL), grade it on the test pair once, fit the run's refusal gate (unless
+    `gate` is false), export the trial as out/name with the gate, finish the progress."""
     from . import candidates as CD
+    from . import gate as G
 
     candidate = f"{study}-t{trial}"
     if not (run.dir / "candidates" / candidate).is_dir():
@@ -315,14 +327,33 @@ def keep(run, p: Progress, study: str, trial: int, why: str, *, test_harmful: Pa
             write_json(kept, grade)
         p.update(grade=grade)
 
+    # The gate phase always runs, so a watcher sees it done either way; --no-gate records it off.
+    if gate:
+        p.phase("gate", "fitting the refusal gate (--dynamic-ablation on)")
+        status = G.run_gate(run, harmful=gate_harmful, layers=gate_layers, log=log,
+                            progress=lambda message: p.update(message=message))
+    else:
+        p.phase("gate", "leaving the refusal gate out (--no-gate)")
+        status = {"state": "off", "reason": "--no-gate"}
+    p.update(gate=status)
+
     p.phase("export", "exporting the sidecar")
     dest = Path(out) / name
     if (dest / "sidecar.json").is_file():
         if not CD.same_cut(CD.candidate_sidecar(run, candidate), dest / "sidecar.json"):
             raise SystemExit(f"{dest} holds another cut: choose another name")
-        log(f"already exported: {dest / 'sidecar.json'}")
+        # The cut is exported already; its gate follows this run's choice (an export made before the gate, or
+        # with another one, gets the run's; --no-gate takes it out).
+        if status["state"] == "included" and not G.has_gate(dest / "sidecar.json", run):
+            G.apply(run, dest / "sidecar.json")
+            log(f"already exported: {dest / 'sidecar.json'}; the run's gate added")
+        elif status["state"] != "included" and "gate" in json.loads((dest / "sidecar.json").read_text(encoding="utf-8")):
+            G.remove(dest / "sidecar.json")
+            log(f"already exported: {dest / 'sidecar.json'}; its gate taken out")
+        else:
+            log(f"already exported: {dest / 'sidecar.json'}")
     else:
-        dest = CD.export(run, candidate, name, source, out)
+        dest = CD.export(run, candidate, name, source, out, gate=status)
         log(f"exported {dest / 'sidecar.json'}")
-    p.finish("done", f"sidecar exported: {why}", export=str(dest / "sidecar.json"))
+    p.finish("done", f"sidecar exported {G.shown(status)}: {why}", export=str(dest / "sidecar.json"))
     return 0

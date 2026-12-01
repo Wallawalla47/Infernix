@@ -131,6 +131,7 @@ struct ScannedSidecar {
     std::uint64_t attn_layers    = 0; // layers whose attention lane it cuts (alpha above 0)
     std::uint64_t mlp_layers     = 0; // layers whose MLP lane it cuts
     std::uint64_t layer_bound    = 0; // 1 + the highest layer index its tables name
+    bool gated                   = false; // sidecar.json has a `gate` object (--dynamic-ablation on needs one)
     std::optional<std::string> artifact_id;     // the artifact it was fitted on (32 hex digits)
     std::optional<std::string> fitted_artifact; // generation.fitted_under.artifact: that artifact's file name
     std::optional<std::string> source;          // generation.source

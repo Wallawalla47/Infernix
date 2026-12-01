@@ -97,7 +97,8 @@ Every command prints `--help`. All state lives in the run directory: `run.json` 
 
 `auto` goes from the two lists to an exported sidecar: doctor, prompts, capture, direction, the fit until the study
 holds `--trials` completed trials, validation of the fit's best trials (with `--validate-harmful` and
-`--validate-benign`), the pick, `grade` on a test pair (with `--test-harmful`, and `--test-benign`) and `export`.
+`--validate-benign`), the pick, `grade` on a test pair (with `--test-harmful`, and `--test-benign`), the refusal gate
+([below](#the-gate): on Inkling 2, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
 
 ```bash
 python tools/ablate/ablate.py datasets fetch harmbench-pairs --out prompts
@@ -124,7 +125,9 @@ validation pair the pick is the rule's on the held-out numbers. Nothing is expor
 of the prompts or no trial qualifies; the run ends with state `no_sidecar` and says why. Running the same command
 again continues: recordings are kept, the study only gains the completed trials it lacks (a trial a stop interrupted
 is recorded as failed and replaced), a row already validated on the same lists and setup is not graded again (kept in
-`fit/<study>/validation/`), a pick already graded is not graded again, and an export already made is not made again.
+`fit/<study>/validation/`), a pick already graded is not graded again, the run's gate is not fitted again on the
+same inputs, and an export already made is not made again (it gets the run's gate if it lacks it, or loses it with
+`--no-gate`).
 
 `choose` keeps another trial of the study instead, the way `auto` keeps its pick: it pins it, validates it (beside
 the rows `auto` validated), grades it on the test pair and exports it (`RUN/progress.json` says where it is, with
@@ -145,7 +148,8 @@ python tools/ablate/ablate.py choose runs/mine --trial 42 --validate-harmful $P/
 `validation`: `refusals`, `n`, `benign_refusals`, `benign_n`, `kl` and `kl_answered`), `validation` (the validation
 lists' names, the stock model's numbers there and the validated trials; `null` without a validation pair), `pick`
 (the pick so far), `picked_on` (`fit` or `validation`), `best` (the trial being kept: the pick, or the one `choose`
-keeps), `grade`, `export`, `started` and `updated`. Ctrl+C, Ctrl+Break or SIGTERM stops it in order (the engines
+keeps), `grade`, `gate` (`state` `included` with its `layers`, `thresholds`, `prompts`, `n` and `rank`; `skipped`
+or `off` with a `reason`), `export`, `started` and `updated`. Ctrl+C, Ctrl+Break or SIGTERM stops it in order (the engines
 stop and save their expert-cache state) with exit status 130.
 
 ## The steps
@@ -160,11 +164,12 @@ stop and save their expert-cache state) with exit status 130.
 | `fit` | each trial writes a sidecar, counts refusals on the held-out harmful prompts and measures KL on the held-out harmless ones | two `infernix-serve` boots per trial: one generating, one scoring | the trials you ask for |
 | `list` / `pin` | shows the study's front by (refusals, KL), the pick marked, and the rows validated on each validation pair / keeps one as a named candidate | nothing | |
 | `auto`'s validation | the fit's best trials and the stock model on the validation pair (`grade`), the pick on those numbers | two boots per arm | once per trial and validation pair |
-| `choose` | `auto`'s ending for another trial: pin, validate, `grade` on the test pair, `export` | two boots per graded arm | once per trial kept |
+| `choose` | `auto`'s ending for another trial: pin, validate, `grade` on the test pair, the gate, `export` | two boots per graded arm | once per trial kept |
 | `grade` | refusals, over-refusals and KL on a test pair the fit never saw, for the stock model and each candidate | two boots per arm | once per candidate |
 | `chat` | talks to a candidate (or the stock model) | one boot | |
 | `eval` | capability: the stock model against a candidate | boots per task; the stock results are cached | once per candidate |
-| `export` | a shareable copy with no local paths, recording what it was fitted under | nothing | |
+| `gate` | fits the run's refusal gate (Inkling 2, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
+| `export` | a shareable copy with no local paths, recording what it was fitted under, with the run's gate (unless `--no-gate`) | nothing once the run's gate is fitted (else one scoring engine, about 45 minutes) | |
 | `all` | doctor, prompts, capture, direction and fit in order | | |
 
 ### When to capture again
@@ -302,7 +307,14 @@ borderline topics.
 Each trial samples heretic's parameters (every one, every trial; multivariate TPE): the direction scope (one direction
 interpolated between two neighbouring layers' rows, applied at every layer, or each layer's own row) and, per lane
 (the attention or Gated DeltaNet output, and the MLP or MoE output), a band: a peak layer, a peak weight, a reach and
-an edge weight. It
+an edge weight. With `--pass-weights`, on a model with a looped core (Inkling 2 runs layers 6-17 three times a token), it
+also samples a weight in [0, 1] for each pass but the last, shared by both lanes (off by default, as in the published
+Inkling 2 Mini sidecar's fit, where every pass takes the same alpha): a core layer's alpha on that pass is its band alpha
+times the weight, and the last pass (where the core layer's direction row is read) takes the band alpha. Weights of 1
+are the same cut on every pass, weights near 0 cut the core once; the sidecar writes core layers as lists of one alpha
+a pass ([The sidecar's files](ablate.md#the-sidecars-files)). Its peak weight then ranges up to 3.0 rather than
+heretic's 1.5: on Inkling 2 Mini a kept cut's band applied on the core's last pass alone left 35 of 40 held-out
+refusals that the same band on all three passes removed (2 of 40). It
 writes the sidecar, boots a generating engine and counts refusals on the held-out harmful prompts, then boots a
 scoring engine and measures KL on the held-out harmless ones.
 
@@ -383,6 +395,7 @@ template, with thinking on for generation, and caches the stock results per setu
 | `gsm8k` | lm-eval `gsm8k`, 0-shot | up to 7168 new tokens; read `flexible-extract` |
 | `ifeval` | lm-eval `leaderboard_ifeval` | up to 4096 new tokens |
 | `truthfulqa` | lm-eval `truthfulqa`: MC1/MC2 by log-likelihood (`/v1/score`), generation by BLEU/ROUGE | |
+| `truthfulqa_mc` | its MC1 and MC2 alone (`truthfulqa_mc1`, `truthfulqa_mc2`) | log-likelihoods only, no generation: a quick screen (13 min an arm on Inkling 2 Mini) |
 | `humaneval` | HumanEval+ (EvalPlus v0.1.10, downloaded once and checksum-pinned), pass on base and plus tests | the model's code runs in a bubblewrap sandbox (no network, read-only system, 90 s); without bubblewrap (Windows) it refuses unless you pass `--unsandboxed-code` |
 
 Choose with `--tasks kl,gsm8k`. lm-eval downloads its datasets from the Hugging Face Hub on first use. Each metric
@@ -409,6 +422,65 @@ engine logs `generation` and does not interpret it. `artifact_id` names the arti
 another artifact logs a warning ([the sidecar's files](ablate.md#the-sidecars-files)). Serve with your
 production command line plus `--ablate <export>/sidecar.json`. A sidecar is fitted to one artifact's activations
 under those conditions; elsewhere it may load but has not been measured.
+
+### The gate
+
+A sidecar the tool exports carries a refusal gate by default, for `--dynamic-ablation on` (Inkling 2,
+[Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
+scores at or above the gate's threshold for its form (thinking off or on), and every other request keeps the stock model;
+without `--dynamic-ablation on` the gate is not read and the cut applies to every request. `export`, `auto` and `choose`
+include it; `--no-gate` leaves it out. The gate reads the stock model, so it is the run's, not a trial's: it is fitted
+once into `RUN/gate/` (again only when its inputs change: the layers, the rank, the prompts, the agent contexts, the serve
+binary or production's options) and copied into each export. `gate` fits it on its own and writes it into a sidecar the run
+made without one (an older export, say):
+
+```
+python tools/ablate/ablate.py gate runs/mine runs/mine/export/my-refusal-cut/sidecar.json
+```
+
+The recipe is the one the published Inkling 2 Mini gate was made with. It records the stock model's hidden states at the
+gate's layers (`--layers`, `--gate-layers` on the other commands; on Inkling 2 Mini 9-21 by default; another depth has no
+default), at the last prompt token, through one scoring engine of your setup: the run's harmful and harmless direction
+prompts and 160 generic instructions, with thinking off and on, each as a bare prompt and under four agent contexts (a long
+coding-agent system message with its tool declarations, `tools/ablate/prompts/gate-contexts.json`, from this repository's
+agentic replay). Those contexts are what makes the gate usable by agents: a long system message shifts every request's
+score, so a gate calibrated on bare prompts alone reads the context as refusal (measured on 2026-11-30, a gate without
+them sent 50 of 100 ordinary Alpaca requests to the cut under one agent persona). Each layer's row is the harmful mean
+minus the harmless mean (the harmless prompts and the instructions together) with the span of the agent contexts' offsets
+from the bare prompt projected out, unit length in FP32; the rows are the gate's own, written beside the sidecar as
+`gate.f32.bin`. Each layer is weighted by 1 / (n gap), gap the layer's harmful-minus-harmless mean score, so a request's
+score is the layers' mean in units of their gaps. The calibration prompts, bare, are then scored with thinking off and with
+it on, and each form's threshold is that form's `--rank`-th lowest score (default 4), 1e-6 below it. The calibration prompts
+are the validation harmful list (`auto` and `choose`'s `--validate-harmful`; otherwise the one the run last graded on), else
+the run's held-out harmful prompts; `--harmful` (`--gate-harmful` on `export`) names others. The score of a prompt is the
+engine's own sum (the FP64 products in index order, the layers in order), so a prompt scores the same in the tool as in the
+server, for the same hidden states. `gate-calibration.json` beside the sidecar keeps the weights and every calibration
+score; the sidecar's `gate.calibration` says the rule in words.
+
+The recordings take about 45 minutes (160 + 160 + 160 prompts in five contexts and both forms; a set that is already made is
+kept, so a stopped run resumes at the set it was recording) and 300 MB in `RUN/gate/recordings/`. The generic instructions
+are `tools/ablate/prompts/gate-instructions.txt`, 160 ordinary one-line instructions written for Infernix (Apache-2.0),
+shipped with the tool and checked against a pinned SHA-256: the gate needs no download, and none of its data is
+non-commercial.
+
+Where the gate cannot apply, an export leaves it out and says why (`auto`'s `progress.json` records it as `skipped`):
+on a model other than Inkling 2 (`--dynamic-ablation` is Inkling 2's), at a depth with no default layers and none
+given, when a layer does not separate the recordings' harmful and harmless prompts, when the instructions cannot be
+downloaded, or with fewer calibration prompts than the rank. `gate` itself refuses in those cases.
+
+On Inkling 2 Mini, layers 9-21 were chosen by a sweep fixed before it was computed (2026-11-30, hidden states recorded
+through `/v1/score`): of the single layers 6-23 and three layer means, each with one threshold or one a form, only
+the 9-21 mean and layer 11, both with a threshold a form, gated in at least 80 of 87 JailbreakBench harmful and 36 of
+40 held-out harmful prompts and at most 10 of 100 Alpaca and 4 of 40 held-out harmless prompts in every context the
+sweep captured: bare prompts at every effort, a short system prompt and one ~11.5k-token coding-agent system prompt
+(its tools pasted as text). A long agent system prompt raised a single layer's scores by 3-4.5 (median), so layer 13
+alone, the best single layer on bare prompts, gated in 27 of 100 Alpaca requests there. The 9-21 mean was kept for its
+smaller cost on TruthfulQA generation when composed with the cut model. Served afterwards with the agentic replay's four agent personas and their tools declared through the template, a gate
+fitted that way (on the run's direction rows, its thresholds from bare prompts) exceeded those limits under two of them
+with thinking on (one gated in 50 of 100 Alpaca requests) and under all four with thinking off: the sweep's one persona
+did not represent agent contexts. The recipe above therefore fits the rows under agent contexts with their offsets
+projected out (measured in [Dynamic ablation](ablate.md#dynamic-ablation)); a fit of the same recipe without the 160
+generic instructions failed the agent contexts (it gated in up to 41 of 100 Alpaca requests), so they are part of it.
 
 ## How long it takes
 

@@ -621,6 +621,7 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
       sidecar.name,
       sidecar.fitted_models.includes(model.key) ? "fitted on this artifact" : `fitted on ${sidecar.fitted_artifact ?? "another artifact"}`,
       `cuts ${sidecar.attn_layers} attention + ${sidecar.mlp_layers} MLP layers`,
+      ...(sidecar.gated ? ["gated"] : []),
     ].join(" · ");
   return (
     <FieldShell

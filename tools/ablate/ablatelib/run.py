@@ -111,18 +111,39 @@ def artifact_id(artifact: Path) -> str:
     return ENTRY_HEADER.unpack(raw)[2].hex()
 
 
-def text_model_type(artifact: Path) -> str:
-    """The model_type of the artifact's text component (its directory JSON, after the entry header), or "" when it
-    cannot be read: tells a fit which model's rendering rules apply, nothing more."""
+def text_config(artifact: Path) -> dict:
+    """The artifact's text component config (its directory JSON, after the entry header), or {} when it cannot be
+    read."""
     try:
         with Path(artifact).open("rb") as fh:
             magic, length, _ = ENTRY_HEADER.unpack(fh.read(ENTRY_HEADER.size))
             if magic != ENTRY_MAGIC or length > (1 << 30):
-                return ""
+                return {}
             directory = json.loads(fh.read(length).decode("utf-8"))
-        return str(directory["components"]["text"]["config"]["model_type"])
+        config = directory["components"]["text"]["config"]
+        return config if isinstance(config, dict) else {}
     except (OSError, ValueError, KeyError, TypeError, struct.error):
-        return ""
+        return {}
+
+
+def text_model_type(artifact: Path) -> str:
+    """The model_type of the artifact's text component, or "" when it cannot be read: tells a fit which model's
+    rendering rules apply, nothing more."""
+    return str(text_config(artifact).get("model_type", ""))
+
+
+def loop_of(artifact: Path):
+    """The artifact's looped core (sidecar.Loop: Inkling 2 runs layers core_start..core_end-1 `passes` times a token),
+    or None for a model that runs each layer once."""
+    from .sidecar import Loop
+    loop = text_config(artifact).get("loop")
+    if not isinstance(loop, dict):
+        return None
+    try:
+        start, end, passes = int(loop["core_start"]), int(loop["core_end"]), int(loop["passes"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return Loop(start, end, passes) if passes > 1 and end > start else None
 
 
 def replace_file(tmp: Path, path: Path) -> None:

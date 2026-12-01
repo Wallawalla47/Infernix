@@ -43,6 +43,7 @@ struct AblationRun {
     std::string preset;
     int trials = 300;
     std::string name; // the sidecar's folder name
+    bool gate = true; // the exported sidecar carries the run's refusal gate (tools/ablate's default); false passes --no-gate
 };
 
 class Ablation {

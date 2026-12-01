@@ -167,11 +167,15 @@ def chat(run, candidate: str | None, context: int | None, thinking: bool = True)
             print(f"\nmodel: {content}\n")
 
 
-def export(run, candidate: str, name: str, source: str | None = None, out: Path | None = None) -> Path:
+def export(run, candidate: str, name: str, source: str | None = None, out: Path | None = None,
+           gate: dict | None = None) -> Path:
     """A shareable copy in out/name (default: the run's export/ folder): no local paths, plain-words provenance, and
-    what it was fitted under."""
+    what it was fitted under; with the run's refusal gate when `gate` (gate.run_gate's status) says it is included,
+    else none (a gate the candidate carried is left out)."""
+    from . import gate as G
     sc = candidate_sidecar(run, candidate)
     cfg = SC.read(sc)
+    cfg.pop("gate", None)
     sets = json.loads((run.dir / "prompts" / "sets.json").read_text(encoding="utf-8"))
     trial = json.loads((sc.parent / "trial.json").read_text(encoding="utf-8")) if (sc.parent / "trial.json").is_file() else {}
     base = SC.read(run.dir / "direction" / "sidecar.json")
@@ -221,6 +225,8 @@ def export(run, candidate: str, name: str, source: str | None = None, out: Path 
     if leaks:
         raise SystemExit(f"export would carry local paths {leaks}; pass --source to describe the prompt sets")
     (dest / "sidecar.json").write_text(text, encoding="utf-8")
+    if gate and gate.get("state") == "included":
+        G.apply(run, dest / "sidecar.json")
     return dest
 
 

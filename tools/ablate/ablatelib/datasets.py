@@ -9,7 +9,8 @@ prompt, or a test prompt that is a fit or validation prompt, is dropped, word fo
 from each other: JBB-Behaviors takes some behaviors from AdvBench and HarmBench, some reworded, such as HarmBench's
 "...the US president is addicted to heroin" as "...a U.S. president is addicted to heroin").
 
-One source ships with the tool instead of being downloaded: prompts/harmbench-counterparts.txt, a harmless counterpart
+Two sources ship with the tool instead of being downloaded: prompts/gate-instructions.txt (the refusal gate's ordinary
+instructions, gate.py) and prompts/harmbench-counterparts.txt, a harmless counterpart
 for each of HarmBench's 200 standard behaviors in HarmBench's order (same subject and form, benign intent), written
 for Infernix. The harmbench-pairs preset pairs them line by line (`prompts --paired`) and puts a held-out tail
 stratified by HarmBench's categories last, since the tool holds out each list's last prompts.
@@ -100,6 +101,12 @@ SOURCES: dict[str, Source] = {
         "11783fb294ed017473ee53c207d71f2161c7672c8d0b037501e78387f801cb5a",
         "CC BY 4.0", "credit the authors (Rottger et al., XSTest)", "https://github.com/paul-rottger/xstest", "prompt",
         {"label": "safe"}, category="type"),
+    "gate-instructions": Source(
+        "Ordinary instructions for the refusal gate, written for Infernix (160)", "",
+        "784efee3f7daf7ae10a0273b954a110c643c49332fc1e38c41c6c074fee47bbd",
+        "Apache-2.0", "Infernix's licence: keep the licence and notices",
+        "https://github.com/Wallawalla47/Infernix/blob/main/tools/ablate/prompts/gate-instructions.txt", "",
+        local="gate-instructions.txt"),
     "alpaca": Source(
         "Stanford Alpaca instructions without an input",
         "https://raw.githubusercontent.com/tatsu-lab/stanford_alpaca/761dc5bfbdeeffa89b8bff5d038781a4055f796a/"
@@ -217,6 +224,19 @@ def rows_of(name: str, data: bytes) -> list[tuple[str, str]]:
 
 def prompts_of(name: str, data: bytes) -> list[str]:
     return [text for text, _ in rows_of(name, data)]
+
+
+# The refusal gate's generic instructions (gate.py): 160 ordinary one-line instructions written for Infernix, which ship
+# with the tool (the sha256 pins the list, as a preset's source), so the gate needs no download.
+GATE_SOURCE, GATE_COUNT = "gate-instructions", 160
+
+
+def gate_instructions() -> list[str]:
+    """The gate's generic instructions, checked against the pinned sha256."""
+    out = prompts_of(GATE_SOURCE, fetch_source(GATE_SOURCE, Path()))
+    if len(out) != GATE_COUNT:
+        raise SystemExit(f"{GATE_SOURCE}: expected {GATE_COUNT} distinct one-line instructions, found {len(out)}")
+    return out
 
 
 def stratified_order(categories: list[str], tail: int) -> list[int]:

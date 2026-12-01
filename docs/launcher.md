@@ -174,7 +174,12 @@ folder levels deep, reading file headers only:
   format with the direction file it names, named by the folder, with the layers it cuts. It is matched
   to the models whose hidden size and layer count it fits, the artifact it was fitted on (its
   `artifact_id`) first. A base direction that cuts no layer, another program's `sidecar.json` and the
-  trial sidecars inside a `tools/ablate` run folder are not listed; the run's exports are.
+  trial sidecars inside a `tools/ablate` run folder are not listed; the run's exports are. A sidecar
+  whose `sidecar.json` holds a `gate` object is marked "gated" in the **Ablation sidecar** field, where
+  **Dynamic ablation** (`--dynamic-ablation on|off`, shown when the server's `--help` lists it) lets the
+  gate decide per request whether the cut applies; it needs a gated sidecar and an Inkling 2 model, and
+  the plan warns when it is on without `--ablate`. The Ablation page's fit starts the plain model
+  without either flag.
 
 Folders are rescanned when they change in the launcher, after a download and every minute. A folder
 whose listing fails part way (a network share that goes away, say) is marked as scanned only in
@@ -378,7 +383,11 @@ steps:
    used as they are, without its own sidecar, since a sidecar is fitted to the model as you run it), the
    prompt set, the search (**Quick** 150 trials, **Standard** 300, the fitter's default, **Thorough**
    600) and the sidecar's name, then **Start the run**. The fitter reads the configuration first and
-   refuses one it cannot fit, with its reason, before anything changes.
+   refuses one it cannot fit, with its reason, before anything changes. The **Include the refusal gate**
+   switch (on by default) has the exported sidecar carry a refusal gate for the server's
+   `--dynamic-ablation on` (Inkling 2 only; the tool leaves it out on other models); off passes
+   `--no-gate`. The progress shows a Gate step between the test and the export (about 45 minutes:
+   it records the stock model on 480 prompts in five contexts and both thinking forms).
 
 A run takes the whole GPU. The loaded model is unloaded first, and no model loads until the run ends:
 requests for a model are refused with the reason, and **Load** and the memory plan say so. Each trial

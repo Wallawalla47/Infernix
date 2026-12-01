@@ -859,6 +859,7 @@ Json to_json(const LibraryScan& scan) {
             {"rows", c.rows},
             {"attn_layers", c.attn_layers},
             {"mlp_layers", c.mlp_layers},
+            {"gated", c.gated},
             {"artifact_id", optional_text(c.artifact_id)},
             {"fitted_artifact", optional_text(c.fitted_artifact)},
             {"source", optional_text(c.source)},
@@ -1021,6 +1022,8 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
     result.mlp_layers += shared_cut;
     if (result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
     result.artifact_id = text(sidecar, "artifact_id");
+    const auto gate    = sidecar.find("gate");
+    result.gated       = gate != sidecar.end() && gate->is_object();
     const auto generation  = sidecar.find("generation");
     if (generation != sidecar.end()) {
         result.source = text(*generation, "source");

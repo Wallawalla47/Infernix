@@ -909,6 +909,7 @@ void Launcher::register_ablation_routes(const std::string& api) {
                      run.preset      = json_or<std::string>(body, "preset", "");
                      run.trials      = json_or<int>(body, "trials", 300);
                      run.name        = trim(json_or<std::string>(body, "name", ""));
+                     run.gate        = json_or<bool>(body, "gate", true);
                      ablation_->start(run);
                      send_json(s, ablation_->state());
                  }));

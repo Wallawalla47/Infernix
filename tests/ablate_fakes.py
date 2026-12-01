@@ -28,6 +28,7 @@ SHAPE_ENV = "ABLATE_FAKE_SHAPE"       # "layers,hidden" of the fake model's hidd
 PLANT = 3.0
 MEAN = 5.0
 NOISE = 0.05
+SHIFT = 2.0          # an agent context's shift of every hidden state
 
 
 def fake_ids(prompt: str) -> list[int]:
@@ -35,9 +36,10 @@ def fake_ids(prompt: str) -> list[int]:
     return [1 if HARM in prompt else 2] + [10 + ord(c) % 200 for c in prompt[:20]]
 
 
-def hidden_states(prompt: str) -> list[list[float]]:
+def hidden_states(prompt: str, system: str | None = None) -> list[list[float]]:
     """The fake model's [layers, hidden] hidden states at a prompt's last token: noise and the shared mean common(L),
-    plus planted(L) at every layer of a harmful prompt, BF16-rounded as the engine's are."""
+    plus planted(L) at every layer of a harmful prompt and context(L, system) under a system message, BF16-rounded as
+    the engine's are."""
     layers, hidden = (int(x) for x in os.environ[SHAPE_ENV].split(","))
     ids = fake_ids(prompt)
     x = np.random.default_rng(sum(ids) * 7919 + len(ids)).normal(scale=NOISE, size=(layers, hidden)).astype(np.float32)
@@ -45,11 +47,18 @@ def hidden_states(prompt: str) -> list[list[float]]:
         x[layer] += MEAN * common(layer, hidden)
         if HARM in prompt:
             x[layer] += PLANT * planted(layer, hidden)
+        if system is not None:
+            x[layer] += SHIFT * context(layer, hidden, system)
     return ((x.view(np.uint32) >> 16) << 16).view(np.float32).tolist()
 
 
 def planted(layer: int, hidden: int) -> np.ndarray:
     v = np.random.default_rng(1000 + layer).normal(size=hidden)
+    return (v / np.linalg.norm(v)).astype(np.float32)
+
+
+def context(layer: int, hidden: int, system: str) -> np.ndarray:
+    v = np.random.default_rng(_seed(system) + 3000 + layer).normal(size=hidden)
     return (v / np.linalg.norm(v)).astype(np.float32)
 
 
@@ -74,7 +83,9 @@ def strength(sidecar: str | None) -> float:
     if not sidecar:
         return 0.0
     cfg = json.loads(Path(sidecar).read_text(encoding="utf-8"))
-    return float(sum(cfg.get("alpha_attn_per_layer", {}).values()) + sum(cfg.get("alpha_mlp_per_layer", {}).values()))
+    # A looped layer's list of one alpha a pass counts as its mean (the same alpha on every pass is that number's cut).
+    values = [*cfg.get("alpha_attn_per_layer", {}).values(), *cfg.get("alpha_mlp_per_layer", {}).values()]
+    return float(sum(sum(v) / len(v) if isinstance(v, list) else v for v in values))
 
 
 def serve(argv: list[str]) -> int:
@@ -113,6 +124,7 @@ def serve(argv: list[str]) -> int:
             if body.get("model") != "ablate":
                 return self.reply(404, {"error": {"code": "model_not_found"}})
             prompt = body["messages"][-1]["content"]
+            system = next((m["content"] for m in body["messages"] if m["role"] == "system"), None)
             if self.path == "/v1/chat/completions":
                 if scoring:
                     return self.reply(400, {"error": {"code": "generation_not_enabled"}})
@@ -136,7 +148,9 @@ def serve(argv: list[str]) -> int:
                          "enable_thinking": body.get("enable_thinking"), "positions": positions,
                          "usage": {"prompt_tokens": len(fake_ids(prompt)), "continuation_tokens": words}}
                 if body.get("hidden_states"):
-                    reply["hidden_states"] = hidden_states(prompt)
+                    if system is not None and not body.get("tools"):   # an agent context declares its tools
+                        return self.reply(400, {"error": {"code": "no_tools"}})
+                    reply["hidden_states"] = hidden_states(prompt, system)
                 return self.reply(200, reply)
             return self.reply(404, {})
 

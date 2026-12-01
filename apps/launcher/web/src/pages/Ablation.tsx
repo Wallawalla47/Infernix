@@ -28,6 +28,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
 import type {
@@ -54,8 +55,15 @@ const PHASES: { phase: AblationPhase; label: string }[] = [
   { phase: "validate", label: "Validate" },
   { phase: "pick", label: "Pick" },
   { phase: "grade", label: "Test" },
+  { phase: "gate", label: "Gate" },
   { phase: "export", label: "Export" },
 ];
+
+// "layers 9-21" for a contiguous run, "layers 9, 13, 21" otherwise.
+function gateLayers(layers: number[]): string {
+  const run = layers.every((layer, i) => i === 0 || layer === layers[i - 1] + 1);
+  return run && layers.length > 1 ? `layers ${layers[0]}-${layers[layers.length - 1]}` : `layers ${layers.join(", ")}`;
+}
 
 // The trial counts the page offers: the tool's default (300) and one shorter and one longer search.
 const TRIALS = [
@@ -384,6 +392,7 @@ function RunCard({ state, library, preselect }: { state: AblationState; library:
   const [configId, setConfigId] = useState<string>(() => preselect ?? "");
   const [preset, setPreset] = useState<string>("");
   const [trials, setTrials] = useState(300);
+  const [gate, setGate] = useState(true);
   const [name, setName] = useState("");
   const [named, setNamed] = useState(false);
   const chosen = findConfig(library, configId);
@@ -402,7 +411,7 @@ function RunCard({ state, library, preselect }: { state: AblationState; library:
   const exists = library.sidecars.some((entry) => entry.name === sidecar);
   const active = state.job?.active ?? false;
   const start = useMutation({
-    mutationFn: () => api.ablationStart({ config: configId, preset, trials, name: sidecar }),
+    mutationFn: () => api.ablationStart({ config: configId, preset, trials, name: sidecar, gate }),
     onSuccess: (next) => {
       qc.setQueryData(["ablation"], next);
       toast.info("The run starts: the loaded model is unloaded first");
@@ -482,6 +491,17 @@ function RunCard({ state, library, preselect }: { state: AblationState; library:
             ))}
           </ToggleGroup>
           <div className="text-xs text-muted-foreground">{TRIALS.find((option) => option.trials === trials)?.help}</div>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-sm font-medium">Include the refusal gate</div>
+            <div className="mt-0.5 text-xs text-muted-foreground">
+              Writes a refusal gate into the exported sidecar, so the server's --dynamic-ablation on can apply the cut only
+              to conversations that need it (Inkling 2 only; on other models it is left out). Fitting it adds about 45
+              minutes after the test. Off: the sidecar has no gate.
+            </div>
+          </div>
+          <Switch checked={gate} onCheckedChange={setGate} aria-label="Include the refusal gate" />
         </div>
         <div className="space-y-1.5">
           <div className="text-sm font-medium">Sidecar name</div>
@@ -766,7 +786,7 @@ function JobCard({ state, library }: { state: AblationState; library: Library })
         ? Promise.reject(new Error("no run"))
         : job.choice
           ? api.ablationChoose(job.choice.trial, job.choice.name)
-          : api.ablationStart({ config: job.run.config_id, preset: job.run.preset, trials: job.run.trials, name: job.run.name }),
+          : api.ablationStart({ config: job.run.config_id, preset: job.run.preset, trials: job.run.trials, name: job.run.name, gate: job.run.gate }),
     onSuccess: apply,
   });
   if (!job) return null;
@@ -834,6 +854,14 @@ function JobCard({ state, library }: { state: AblationState; library: Library })
                   {(progress.best.validation.kl_answered ?? progress.best.validation.kl ?? 0).toFixed(3)}
                 </>
               ) : null}
+            </div>
+          ) : null}
+          {progress?.gate ? (
+            <div>
+              <div className="text-xs text-muted-foreground">Refusal gate</div>
+              {progress.gate.state === "included"
+                ? `included (${gateLayers(progress.gate.layers)})`
+                : `left out: ${progress.gate.reason}`}
             </div>
           ) : null}
         </div>

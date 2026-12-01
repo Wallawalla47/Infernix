@@ -1194,8 +1194,9 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
             return j if j and j["state"] in states and done >= trials else None
         return wait_for(ready, timeout, 0.2)
 
-    def start(name: str, trials: int):
-        return call(port, "POST", f"{api}/runs", {"config": key, "preset": "stub-set", "trials": trials, "name": name})
+    def start(name: str, trials: int, **extra):
+        return call(port, "POST", f"{api}/runs",
+                    {"config": key, "preset": "stub-set", "trials": trials, "name": name, **extra})
 
     def loaded() -> tuple[bool, str]:
         status, body = call(port, "POST", "/v1/chat/completions", chat(alias, 8))
@@ -1325,6 +1326,11 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               all(f"--{flag}" in line for line in (invocations[0], invocations[-1])
                   for flag in ("validate-harmful", "validate-benign", "test-harmful", "test-benign")),
               f"{invocations[0]} | {invocations[-1]}")
+        check("ablation: the refusal gate is on by default: no --no-gate, and the progress shows a Gate step",
+              "--no-gate" not in invocations[0] and "--no-gate" not in invocations[-1] and
+              "gate" in ((done or {}).get("progress") or {}).get("phases_done", []) and
+              ((done or {}).get("progress") or {}).get("gate", {}).get("state") == "included",
+              f"{invocations[0]} | {invocations[-1]}")
         check("ablation: the kept trial is exported as a sidecar of its own",
               exported == data / "ablation" / "sidecars" / name / "sidecar.json" and exported.is_file() and
               json.loads(exported.read_text(encoding="utf-8"))["generation"]["notes"] == f"stub trial {other}",
@@ -1337,6 +1343,17 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               bool(failed) and failed["state"] == "failed" and "did not complete" in failed["message"] and
               len([r for r in ((failed["progress"] or {}).get("front") or []) if not r.get("off_front")]) == 4,
               f"{status} {body if status != 200 else failed and failed['message']}")
+    with section("ablation: without the refusal gate"):
+        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.1"})
+        status, body = start("stub-nogate", 10, gate=False)
+        done = wait_job(ended, 60) if status == 200 else None
+        nogate_dir = Path(done["run_dir"]) if done else data
+        invocations = ((nogate_dir / "invocations.txt").read_text(encoding="utf-8").splitlines()
+                       if (nogate_dir / "invocations.txt").is_file() else [""])
+        gate = ((done or {}).get("progress") or {}).get("gate") or {}
+        check("ablation: gate false passes --no-gate, and the run reports the gate off",
+              bool(done) and done["state"] == "done" and done["run"]["gate"] is False and "--no-gate" in invocations[0]
+              and gate.get("state") == "off", f"{status} {body if status != 200 else invocations[0]} {gate}")
     with section("ablation: stop and resume"):
         configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.4"})
         status, body = start("resumed", 15)

@@ -5,6 +5,8 @@ launcher with --ablate-tool on that folder.
     datasets list --json | datasets fetch PRESET --out DIR | init RUN --production-argv F --launch-dir D | auto RUN ...
     | choose RUN --trial N --out DIR --name NAME ...  (a trial of the front auto's trials make, kept in STUB_CHOOSE_S)
 
+`auto` and `choose` take --no-gate (progress "gate": off); otherwise they report an included refusal gate.
+
 The configuration's environment (which the launcher passes to the tool) picks what `auto` does:
     STUB_AUTO=done       (default) trials of STUB_TRIAL_S seconds (0.3), then an exported sidecar
     STUB_AUTO=no_sidecar the run ends without a sidecar
@@ -155,6 +157,14 @@ def export(out: Path, name: str, trial: int, source: str) -> Path:
     return folder / "sidecar.json"
 
 
+def gate_of(argv: list[str]) -> dict:
+    """The real tool's progress "gate" once its gate phase ran: --no-gate leaves it out, else an included example."""
+    if "--no-gate" in argv:
+        return {"state": "off", "reason": "--no-gate"}
+    return {"state": "included", "layers": [9, 10, 11], "thresholds": {"off": 0.1, "on": 0.3},
+            "prompts": "stub-set", "n": 12, "rank": 1}
+
+
 def choose(argv: list[str]) -> int:
     """The real tool's `choose`: another trial of the run's study, graded and exported (STUB_CHOOSE_S seconds)."""
     run = Path(argv[0])
@@ -172,7 +182,7 @@ def choose(argv: list[str]) -> int:
                 "phases_done": ["doctor", "prompts", "capture", "direction", "fit"], "message": f"keeping trial {trial}",
                 "trials": {"done": len(front), "target": len(front)}, "control": {"refusals": 4, "n": 4},
                 "rule": {"kl_max": 0.4, "kl_scale": 1.0}, "front": front, "validation": None, "pick": front[-1],
-                "picked_on": "fit", "best": chosen, "grade": None,
+                "picked_on": "fit", "best": chosen, "grade": None, "gate": None,
                 "export": None, "started": "2026-11-23T00:00:00Z", "updated": "2026-11-23T00:00:00Z"}
     # auto's validated rows, and the chosen one beside them.
     with_validation(progress, argv, sorted({r["trial"] for r in front[-3:]} | {trial}))
@@ -183,8 +193,8 @@ def choose(argv: list[str]) -> int:
         exported = export(out, name, trial, option(argv, "--source", ""))
         validated_phase = ["validate"] if progress["validation"] else []
         progress.update(state="done", phase="export",
-                        phases_done=progress["phases_done"] + validated_phase + ["pick", "grade"],
-                        message=f"sidecar exported: trial {trial}", export=str(exported))
+                        phases_done=progress["phases_done"] + validated_phase + ["pick", "grade", "gate"],
+                        gate=gate_of(argv), message=f"sidecar exported: trial {trial}", export=str(exported))
         write_json(run / "progress.json", progress)
         return 0
     except KeyboardInterrupt:
@@ -209,7 +219,7 @@ def auto(argv: list[str]) -> int:
                 "message": "measuring the stock model", "trials": {"done": done, "target": trials},
                 "control": {"refusals": 4, "n": 4}, "rule": {"kl_max": 0.4, "kl_scale": 1.0},
                 "front": front_of(done), "validation": None, "pick": None, "picked_on": "fit", "best": None,
-                "grade": None, "export": None, "started": "2026-11-23T00:00:00Z", "updated": "2026-11-23T00:00:00Z"}
+                "grade": None, "gate": None, "export": None, "started": "2026-11-23T00:00:00Z", "updated": "2026-11-23T00:00:00Z"}
     write_json(run / "progress.json", progress)
     print("stub auto: started", flush=True)
 
@@ -242,9 +252,10 @@ def auto(argv: list[str]) -> int:
         # The validate phase: the fit's best trials (here the front's last three) on the validation pair, the pick on
         # them.
         with_validation(progress, argv, [r["trial"] for r in progress["front"][-3:]])
-        done_phases = ["fit"] + (["validate"] if progress["validation"] else []) + ["pick", "grade"]
+        done_phases = ["fit"] + (["validate"] if progress["validation"] else []) + ["pick", "grade", "gate"]
         exported = export(out, name, progress["best"]["trial"], option(argv, "--source", ""))
         progress.update(state="done", phase="export", phases_done=progress["phases_done"] + done_phases,
+                        gate=gate_of(argv),
                         message="sidecar exported: stub", export=str(exported))
         write_json(run / "progress.json", progress)
         return 0

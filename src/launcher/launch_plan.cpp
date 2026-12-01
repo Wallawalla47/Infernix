@@ -270,6 +270,9 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     needs("--ngram-native-sessions", "--ngram-archive-mib", set("--ngram-archive-mib"));
     needs("--request-log-max-mib", "--request-log-jsonl", set("--request-log-jsonl"));
     needs("--request-log-keep", "--request-log-max-mib", set("--request-log-max-mib"));
+    if (flag_value(args, "--dynamic-ablation").value_or("") == "on" && !has_flag(args, "--ablate")) {
+        warnings.push_back("--dynamic-ablation on needs --ablate");
+    }
     if (flag_value(args, "--vision-offload").value_or("") == "on" && !has_flag(args, "--vision")) {
         warnings.push_back("--vision-offload on needs --vision");
     }

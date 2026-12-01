@@ -321,6 +321,8 @@ export interface AblationSidecar {
   /** Layers whose attention and MLP lanes it cuts. */
   attn_layers: number;
   mlp_layers: number;
+  /** Its sidecar.json holds a `gate` object, which --dynamic-ablation on needs. */
+  gated: boolean;
   /** The artifact it was fitted on (32 hex digits), when it says. */
   artifact_id: string | null;
   /** That artifact's file name (generation.fitted_under.artifact), when it says. */
@@ -1086,7 +1088,7 @@ export interface LauncherEvents {
 // Ablation (the Ablation page: the launcher runs tools/ablate, which fits a refusal-ablation sidecar). GET
 // /launcher/api/ablation -> AblationState (the first call looks for a Python: a second or two). POST .../ablation/python
 // `{ path }` ("" finds one again), .../ablation/python/detect, .../ablation/setup (pip installs the tool's packages),
-// .../ablation/prompts/{preset} (download and convert), .../ablation/runs `{ config, preset, trials, name }` and
+// .../ablation/prompts/{preset} (download and convert), .../ablation/runs `{ config, preset, trials, name, gate }` and
 // .../ablation/stop `{ now? }` answer the same; the SSE event `ablation` carries it on every change.
 
 export interface AblationSource {
@@ -1150,7 +1152,21 @@ export type AblationPhase =
   | "validate"
   | "pick"
   | "grade"
+  | "gate"
   | "export";
+
+/** The refusal gate the exported sidecar carries (for the server's `--dynamic-ablation on`, Inkling 2 only): included
+ * with its layers, thresholds and prompt lists; `off` is the run's `--no-gate`; `skipped` is a model it does not apply to. */
+export type AblationGate =
+  | {
+      state: "included";
+      layers: number[];
+      thresholds: { off: number; on: number };
+      prompts: string;
+      n: number;
+      rank: number;
+    }
+  | { state: "skipped" | "off"; reason: string };
 
 /** A trial (or the stock model) on the validation prompts: refusals of the `n` graded harmful ones, over-refusals of
  * the benign ones, first-token KL on the benign ones (all, and where the stock model answered). */
@@ -1208,6 +1224,8 @@ export interface AblationProgress {
     string,
     { harmful: AblationRefusals; benign: AblationRefusals | null; kl: number | null; kl_stock_answered: number | null }
   > | null;
+  /** Null until the gate phase. */
+  gate: AblationGate | null;
   export: string | null;
   started: string;
   updated: string;
@@ -1216,7 +1234,7 @@ export interface AblationProgress {
 export type AblationJobState = "waiting_gpu" | "running" | "stopping" | "done" | "no_sidecar" | "stopped" | "failed";
 
 export interface AblationJob {
-  run: { config_id: string; model_name: string; preset: string; trials: number; name: string };
+  run: { config_id: string; model_name: string; preset: string; trials: number; name: string; gate: boolean };
   run_dir: string;
   /** A job that keeps another trial of the run (the tool's `choose`) as the sidecar `name`; null for a fit. */
   choice: { trial: number; name: string } | null;

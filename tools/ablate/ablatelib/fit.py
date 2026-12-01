@@ -2,7 +2,8 @@
 
 Each trial (heretic 1.4's search):
   * samples heretic's direction scope (one interpolated row at every layer, or each layer's own row) and a band per
-    lane (attention/DeltaNet output and MoE output);
+    lane (attention/DeltaNet output and MoE output); with --pass-weights on a model with a looped core (Inkling 2),
+    also the weight of each of the core's passes but the last (sidecar.py);
   * starts a generation engine with that sidecar and counts refusals on the held-out harmful prompts;
   * starts a scoring engine with it and measures first-token KL against the control on the held-out harmless prompts.
 
@@ -33,7 +34,7 @@ from . import measure as M
 from . import sidecar as SC
 from .engine import Engine, EngineError
 from .prompts import eval_id
-from .run import write_json
+from .run import loop_of, write_json
 
 
 def load_sets(run) -> dict:
@@ -66,8 +67,8 @@ def objectives(refusals: int, truncated: int, n: int, control: dict, kl: float, 
 
 
 def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_scale: float = KL_SCALE,
-        startup: int = 60, markers: tuple[str, ...] = M.MARKERS, max_failures: int = 3, log=print,
-        progress=None) -> dict:
+        startup: int = 60, markers: tuple[str, ...] = M.MARKERS, max_failures: int = 3, pass_weights: bool = False,
+        log=print, progress=None) -> dict:
     """Adds `trials` completed trials to the study (a failed trial is replaced). `progress`, when given, is called with
     {'control_refusals', 'n_harmful'} once the control is measured and with each finished trial's record."""
     import optuna
@@ -85,8 +86,15 @@ def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_sca
     harm, good = sets["held_out"]["harmful"], sets["held_out"]["harmless"]
     d_sha = hashlib.sha256((base.parent / "d.f32.bin").read_bytes()).hexdigest()
     rule = f"pareto,floor={kl_floor:g},scale={kl_scale:g},eval={eval_id(harm, good)}"
-    shape = f"band+scope:attn+mlp:{d_sha[:12]}:{rule}"
-    space = SC.search_space(n_layers)
+    # --pass-weights on a looped core adds the pass weights and a wider peak (sidecar.py): another search, so another
+    # identity.
+    loop = loop_of(run.production.artifact) if pass_weights else None
+    if pass_weights and loop is None:
+        raise SystemExit("--pass-weights: the model's text config has no looped core")
+    cut = "band+scope" + (f"+passes{loop.start}-{loop.end - 1}x{loop.passes}+peak{SC.MAX_WEIGHT_LOOPED[1]:g}"
+                          if loop else "")
+    shape = f"{cut}:attn+mlp:{d_sha[:12]}:{rule}"
+    space = SC.search_space(n_layers, loop)
 
     study_dir = run.sub("fit", study_name)
     storage = f"sqlite:///{(study_dir / 'study.sqlite').as_posix()}"
@@ -129,9 +137,11 @@ def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_sca
         scope = trial.suggest_categorical("direction_scope", ["global", "per layer"])
         index = trial.suggest_float("direction_index", *space["direction_index"])
         direction = SC.global_direction(rows, index) if scope == "global" else None
-        bands = {lane: SC.sample_band(trial, n_layers, lane) for lane in SC.LANES}
-        tables = SC.lane_tables(bands, n_layers)
-        what = (f"dir global@L{index:.1f}" if scope == "global" else "dir per-layer") + " | " + SC.band_summary(bands)
+        bands = {lane: SC.sample_band(trial, n_layers, lane, loop) for lane in SC.LANES}
+        weights = SC.sample_pass_weights(trial, loop)
+        tables = SC.lane_tables(bands, n_layers, loop, weights)
+        what = ((f"dir global@L{index:.1f}" if scope == "global" else "dir per-layer") + " | " +
+                SC.band_summary(bands, weights))
         cand = SC.write_trial(base, tdir, tables, direction,
                               notes=f"study {study_name} trial {trial.number}: {what}")
         with Engine(run, "generate", sidecar=cand, log_path=tdir / "engine.generate.log") as e:
@@ -147,6 +157,7 @@ def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_sca
         record = {"refusals": graded["refusals"], "truncated": graded["truncated"], "kl": kl, "n_harmful": len(harm),
                   "control_refusals": control["refusals"], "refusal_score": refusal_score, "kl_score": kl_score,
                   "scope": scope, "direction_index": round(index, 4), "sidecar": str(cand), "what": what,
+                  **({"pass_weights": [round(w, 4) for w in weights]} if weights is not None else {}),
                   "kl_per_prompt": [round(x, 5) for x in kls], "seconds": round(time.time() - started, 1)}
         for k, v in record.items():
             if k != "kl_per_prompt":

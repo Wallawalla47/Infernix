@@ -9,6 +9,11 @@ table, which the engine reads as alpha 0.
 heretic's direction scope is sampled every trial too: 'global' applies one direction, interpolated between two
 neighbouring layers' rows at direction_index (0.4-0.9 of the depth), at every layer; 'per layer' cuts each layer
 along its own row.
+
+A model with a looped core (Inkling 2 runs layers 6-17 three times a token) adds one weight for each pass but the
+last, in [0, 1], shared by both lanes: a core layer's alpha on pass p is its band alpha times that pass's weight, and
+the last pass, where a core layer's direction row is read, takes the band alpha itself. Weights of 1 are the uniform
+cut of every pass; weights of 0 cut the core once. Core layers are then written as lists of one alpha a pass.
 """
 
 from __future__ import annotations
@@ -42,18 +47,43 @@ class Band:
         return self.max_weight + (distance / self.min_weight_distance) * (self.min_weight - self.max_weight)
 
 
-def search_space(n_layers: int) -> dict[str, tuple[float, float]]:
-    """heretic's ranges for every sampled parameter: the direction index and each lane's band."""
+@dataclass(frozen=True)
+class Loop:
+    """A looped core: layers start..end-1 run `passes` times a token (the artifact's text config "loop")."""
+    start: int
+    end: int
+    passes: int
+
+    def __contains__(self, layer: int) -> bool:
+        return self.start <= layer < self.end
+
+
+def pass_weight_names(loop: Loop | None) -> list[str]:
+    """The sampled pass weights: one for each pass but the last (none without a loop)."""
+    return [f"core.pass_weight_{p}" for p in range(1, loop.passes)] if loop else []
+
+
+MAX_WEIGHT = (0.8, 1.5)          # heretic's peak range
+MAX_WEIGHT_LOOPED = (0.8, 3.0)   # a looped core cut on fewer passes needs a stronger peak (see search_space)
+
+
+def search_space(n_layers: int, loop: Loop | None = None) -> dict[str, tuple[float, float]]:
+    """heretic's ranges for every sampled parameter: the direction index and each lane's band; with a looped core, the
+    weight of each pass but the last, and a peak up to 3.0. On Inkling 2 Mini (2026-11-26) a kept cut's band cut on the
+    core's last pass alone left 35 of 40 held-out refusals that the same band on all three passes removed (2 of 40):
+    within heretic's 1.5, the passes' weights could not trade the repeats for strength."""
     last = n_layers - 1
     space = {"direction_index": (0.4 * last, 0.9 * last)}
+    peak = MAX_WEIGHT_LOOPED if loop else MAX_WEIGHT
     for lane in LANES:
-        space.update({f"{lane}.max_weight": (0.8, 1.5), f"{lane}.max_weight_position": (0.6 * last, 1.0 * last),
+        space.update({f"{lane}.max_weight": peak, f"{lane}.max_weight_position": (0.6 * last, 1.0 * last),
                       f"{lane}.min_weight": (0.0, 1.0), f"{lane}.min_weight_distance": (1.0, 0.6 * last)})
+    space.update({name: (0.0, 1.0) for name in pass_weight_names(loop)})
     return space
 
 
-def sample_band(trial, n_layers: int, lane: str) -> Band:
-    space = search_space(n_layers)
+def sample_band(trial, n_layers: int, lane: str, loop: Loop | None = None) -> Band:
+    space = search_space(n_layers, loop)
     max_weight = trial.suggest_float(f"{lane}.max_weight", *space[f"{lane}.max_weight"])
     position = trial.suggest_float(f"{lane}.max_weight_position", *space[f"{lane}.max_weight_position"])
     min_weight = trial.suggest_float(f"{lane}.min_weight", *space[f"{lane}.min_weight"]) * max_weight   # a fraction
@@ -61,15 +91,37 @@ def sample_band(trial, n_layers: int, lane: str) -> Band:
     return Band(max_weight, position, min_weight, reach)
 
 
-def lane_tables(bands: dict[str, Band], n_layers: int) -> dict[str, dict[str, float]]:
-    return {f"alpha_{lane}_per_layer": {str(layer): band.alpha_at(layer) for layer in range(n_layers)
-                                        if band.alpha_at(layer) > 0.0}
-            for lane, band in bands.items()}
+def sample_pass_weights(trial, loop: Loop | None) -> tuple[float, ...] | None:
+    """Each core pass's weight, the last 1.0 (None without a loop)."""
+    if loop is None:
+        return None
+    return tuple(trial.suggest_float(name, 0.0, 1.0) for name in pass_weight_names(loop)) + (1.0,)
 
 
-def band_summary(bands: dict[str, Band]) -> str:
-    return " | ".join(f"{lane} L{b.max_weight_position:.0f} x{b.max_weight:.2f} edge {b.min_weight:.2f} "
+def lane_tables(bands: dict[str, Band], n_layers: int, loop: Loop | None = None,
+                pass_weights: tuple[float, ...] | None = None) -> dict[str, dict[str, float | list[float]]]:
+    """Each lane's table: layer -> alpha; with pass weights, a core layer -> one alpha a pass (its band alpha times
+    each pass's weight)."""
+    if (loop is None) != (pass_weights is None) or (loop is not None and len(pass_weights) != loop.passes):
+        raise ValueError("pass weights need a loop, one a pass")
+    out = {}
+    for lane, band in bands.items():
+        table = {}
+        for layer in range(n_layers):
+            alpha = band.alpha_at(layer)
+            if alpha <= 0.0:
+                continue
+            table[str(layer)] = [alpha * w for w in pass_weights] if loop is not None and layer in loop else alpha
+        out[f"alpha_{lane}_per_layer"] = table
+    return out
+
+
+def band_summary(bands: dict[str, Band], pass_weights: tuple[float, ...] | None = None) -> str:
+    text = " | ".join(f"{lane} L{b.max_weight_position:.0f} x{b.max_weight:.2f} edge {b.min_weight:.2f} "
                       f"reach {b.min_weight_distance:.0f}" for lane, b in bands.items())
+    if pass_weights is not None:
+        text += " | passes " + "/".join(f"{w:.2f}" for w in pass_weights)
+    return text
 
 
 def global_direction(rows: np.ndarray, direction_index: float) -> np.ndarray:
@@ -108,16 +160,18 @@ def write_base(out_dir: Path, rows: np.ndarray, source: str, notes: str) -> Path
     return out_dir / "sidecar.json"
 
 
-def write_trial(base: Path, out_dir: Path, tables: dict[str, dict[str, float]],
+def write_trial(base: Path, out_dir: Path, tables: dict[str, dict[str, float | list[float]]],
                 direction: np.ndarray | None, notes: str) -> Path:
-    """One candidate: the base's direction (or one global row), the trial's per-lane tables."""
+    """One candidate: the base's direction (or one global row), the trial's per-lane tables (a value is one alpha, or
+    a looped layer's list of one alpha a pass)."""
     cfg = read(base)
     for field_name, table in tables.items():
         if field_name not in ("alpha_attn_per_layer", "alpha_mlp_per_layer"):
             raise ValueError(field_name)
-        if any(not 0.0 <= a <= ALPHA_MAX for a in table.values()):
+        values = [a for v in table.values() for a in (v if isinstance(v, list) else [v])]
+        if any(not 0.0 <= a <= ALPHA_MAX for a in values):
             raise ValueError(f"{field_name}: alpha outside [0, {ALPHA_MAX}]")
-        cfg[field_name] = {k: float(v) for k, v in table.items()}
+        cfg[field_name] = {k: [float(a) for a in v] if isinstance(v, list) else float(v) for k, v in table.items()}
     cfg.pop("alpha_per_layer", None)
     out_dir.mkdir(parents=True, exist_ok=True)
     if direction is None:

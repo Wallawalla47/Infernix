@@ -328,6 +328,7 @@ Ablation::Ablation(fs::path data_dir, std::optional<fs::path> tool_dir, Hooks ho
             job.run.preset     = json_or<std::string>(run, "preset", "");
             job.run.trials     = json_or<int>(run, "trials", 300);
             job.run.name       = json_or<std::string>(run, "name", "");
+            job.run.gate       = json_or<bool>(run, "gate", true);
             if (run.contains("env") && run["env"].is_array()) {
                 for (const Json& pair : run["env"]) {
                     if (pair.is_array() && pair.size() == 2 && pair[0].is_string() && pair[1].is_string()) {
@@ -581,7 +582,8 @@ Json Ablation::job_json_locked() const {
           {"model_name", job_->run.model_name},
           {"preset", job_->run.preset},
           {"trials", job_->run.trials},
-          {"name", job_->run.name}}},
+          {"name", job_->run.name},
+          {"gate", job_->run.gate}}},
         {"run_dir", path_utf8(job_->run_dir)},
         {"choice", job_->choice ? Json{{"trial", job_->choice->trial}, {"name", job_->choice->name}} : Json(nullptr)},
         {"state", job_->state},
@@ -967,6 +969,7 @@ void Ablation::choose(int trial, const std::string& name) {
         job.progress = job_->progress; // shown until the tool writes its own, as keeping `trial`
         job.progress["command"] = "choose";
         job.progress["grade"]   = nullptr;
+        job.progress["gate"]    = nullptr;
         job.progress["export"]  = nullptr;
         for (const Json& row : job.progress["front"]) {
             if (row.is_object() && row.value("trial", -1) == trial) { job.progress["best"] = row; }
@@ -1130,6 +1133,7 @@ void Ablation::job_main() {
                                           "--trials",   std::to_string(run.trials),
                                           "--out",      path_utf8(sidecars_),
                                           "--name",     run.name};
+    if (!run.gate) { args.push_back("--no-gate"); }
     const auto present = [](const fs::path& file) {
         std::error_code status;
         return fs::is_regular_file(file, status) && fs::file_size(file, status) > 0;

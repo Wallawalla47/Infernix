@@ -790,6 +790,7 @@ AblationRun Launcher::ablation_run_for(const std::string& config_id) {
     Args args                = effective_args(id, *model, scan);
     strip_managed_flags(args, takes);
     remove_flag(args, "--ablate", takes); // a fit measures the plain model
+    remove_flag(args, "--dynamic-ablation", takes); // serve refuses it without --ablate
     AblationRun run;
     run.config_id  = id;
     run.model_name = effective_alias(id, *model, scan);

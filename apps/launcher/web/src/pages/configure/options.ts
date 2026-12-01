@@ -965,7 +965,19 @@ const ABLATE: FormSection = {
   icon: Scissors,
   // The page's own field: the library's sidecars that fit the model (the Ablation page makes them), or a path.
   fields: ["--ablate"],
-  controls: [],
+  controls: [
+    {
+      kind: "select",
+      flag: "--dynamic-ablation",
+      label: "Dynamic ablation",
+      help: "On: each request runs on the original model unless the sidecar's refusal gate, read at the end of its prompt, sends it to the cut (that request then prefills again with the cut). Off (default): the sidecar cuts every request. Needs a sidecar with a gate; Inkling 2 only. docs/ablate.md",
+      options: [
+        { value: "on", label: "on" },
+        { value: "off", label: "off" },
+      ],
+      unsetLabel: "off (default)",
+    },
+  ],
 };
 
 const LOGGING: FormSection = {

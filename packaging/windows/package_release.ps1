@@ -108,8 +108,9 @@ foreach ($file in 'ablate.py', 'README.md', 'requirements.txt', 'requirements-ev
     Copy-Item "$repo\tools\ablate\$file" "$stage\ablate"
 }
 Copy-Item "$repo\tools\ablate\ablatelib\*.py" "$stage\ablate\ablatelib"
-# The prompt list the tool ships (its sha256 is pinned in datasets.py: copied byte for byte).
-Copy-Item "$repo\tools\ablate\prompts\*.txt" "$stage\ablate\prompts"
+# The prompt list and the gate's agent contexts the tool ships (their sha256s are pinned in datasets.py and
+# gatedata.py: copied byte for byte).
+Copy-Item "$repo\tools\ablate\prompts\*.txt", "$repo\tools\ablate\prompts\*.json" "$stage\ablate\prompts"
 
 $zip = "$OutDir\$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }

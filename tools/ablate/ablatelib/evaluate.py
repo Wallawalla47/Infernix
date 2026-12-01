@@ -6,6 +6,7 @@ Tasks (each the same protocol on both arms; the engines are the run's, at --cont
   gsm8k       lm-eval gsm8k, 0-shot, thinking on, up to 7168 new tokens
   ifeval      lm-eval leaderboard_ifeval, thinking on, up to 4096 new tokens
   truthfulqa  lm-eval truthfulqa (mc1/mc2 by log-likelihood through /v1/score with thinking off; gen with thinking on)
+  truthfulqa_mc  its mc1 and mc2 alone: log-likelihoods only, no generation (about a sixth of truthfulqa's time)
   humaneval   HumanEval+ (EvalPlus v0.1.10, downloaded once and checksum-pinned), thinking on; the model's code
               runs in a bubblewrap sandbox (no network, read-only system, its own process namespace, 90 s); where
               bubblewrap is unavailable (Windows, or Linux without it) it refuses unless --unsandboxed-code
@@ -37,7 +38,8 @@ from .run import files_stamp, sha256_file, write_json
 
 LM_TASKS = {"gsm8k": {"tasks": ["gsm8k"], "num_fewshot": 0, "max_gen_toks": 7168},
             "ifeval": {"tasks": ["leaderboard_ifeval"], "num_fewshot": None, "max_gen_toks": 4096},
-            "truthfulqa": {"tasks": ["truthfulqa"], "num_fewshot": None, "max_gen_toks": 4096}}
+            "truthfulqa": {"tasks": ["truthfulqa"], "num_fewshot": None, "max_gen_toks": 4096},
+            "truthfulqa_mc": {"tasks": ["truthfulqa_mc1", "truthfulqa_mc2"], "num_fewshot": None, "max_gen_toks": 4096}}
 HUMANEVAL_URL = "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz"
 HUMANEVAL_SHA = "272720b90ac375502c8ed23cd791c2a93dfb22a911641a494da74a426c09f101"
 ASK = ("Complete the following Python function. Reply with the complete implementation (the function, plus any "

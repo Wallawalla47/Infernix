@@ -191,7 +191,7 @@ export const api = {
   ablationDetectPython: () => request<AblationState>("POST", "ablation/python/detect"),
   ablationSetup: () => request<AblationState>("POST", "ablation/setup"),
   ablationFetch: (preset: string) => request<AblationState>("POST", `ablation/prompts/${enc(preset)}`),
-  ablationStart: (body: { config: string; preset: string; trials: number; name: string }) =>
+  ablationStart: (body: { config: string; preset: string; trials: number; name: string; gate: boolean }) =>
     request<AblationState>("POST", "ablation/runs", body),
   ablationChoose: (trial: number, name: string) => request<AblationState>("POST", "ablation/choose", { trial, name }),
   ablationStop: (now = false) => request<AblationState>("POST", "ablation/stop", { now }),

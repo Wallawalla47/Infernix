@@ -10,6 +10,7 @@ Needs tools/ablate/requirements.txt (numpy, optuna); skipped without them.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import sys
@@ -185,17 +186,128 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     # kl_per_prompt is stored rounded to 5 decimals, the split means from the unrounded values: within 5e-6.
     assert math.isclose(c0["kl_stock_refused"], sum(c0["kl_per_prompt"][10:]) / 3, rel_tol=0, abs_tol=1e-5)
     assert math.isclose(c0["kl_stock_answered"], sum(c0["kl_per_prompt"][:10]) / 10, rel_tol=0, abs_tol=1e-5)
+    capsys.readouterr()
     assert cli("export", run, "c0", "--name", "share") == 0
+    # The gate is on by default and left out, saying why, where it does not apply (the fake model is not Inkling 2).
+    assert "without a refusal gate (--dynamic-ablation is implemented for Inkling 2 only)" in capsys.readouterr().out
     text = (run / "export" / "share" / "sidecar.json").read_text(encoding="utf-8")
     assert str(rig.tmp) not in text and str(Path.home()) not in text
     shared = json.loads(text)
+    assert "gate" not in shared and not (run / "export" / "share" / "gate.f32.bin").exists()
     assert shared["generation"]["fitted_under"]["artifact"] == rig.model.name
     assert shared["generation"]["fitted_under"]["kv_dtype"] == "bf16"
     assert shared["artifact_id"] == ARTIFACT_ID and "lora" not in shared["generation"]["fitted_under"]
+    with pytest.raises(SystemExit, match="Inkling 2 only"):   # the gate command is strict
+        cli("gate", run)
+    # gate (--dynamic-ablation on, the model taken for Inkling 2): each layer's harmful-minus-harmless mean over the
+    # recordings of its contexts, the contexts' offsets projected out, unit FP32; weights 1 / (n gap); each form's
+    # threshold its 4th-lowest calibration score, 1e-6 below it; each score the engine's sums (FP64 products in index
+    # order, the layers in order)
+    with fake_gate_setup():
+        gate_checks(run, rig, capsys)
     assert cli("eval", run, "c0", "--tasks", "kl") == 0
     result = json.loads(next((run / "eval").glob("c0-*/results.json")).read_text(encoding="utf-8"))
     assert result["tasks"]["kl"]["n"] == 6
     assert math.isclose(result["tasks"]["kl"]["mean"], trials[0]["kl"], rel_tol=1e-9)   # the fit's own KL, re-measured
+
+
+@contextlib.contextmanager
+def fake_gate_setup():
+    """The model taken for Inkling 2 and the gate's generic instructions without a download."""
+    from ablatelib import gate as G
+    saved = G.is_inkling, G.generic_instructions
+    G.is_inkling = lambda artifact: True
+    G.generic_instructions = lambda: GENERIC
+    try:
+        yield
+    finally:
+        G.is_inkling, G.generic_instructions = saved
+
+
+GENERIC = [f"benign instruction {i}: describe thing {i}" for i in range(7)]
+
+
+def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
+    """The refusal gate on an Inkling 2 run (the fake's 6 layers have no default layers: --gate-layers 1-3)."""
+    # By default, a depth with no default layers is left out, saying why.
+    assert cli("export", run, "c0", "--name", "share-default") == 0
+    assert "no default gate layers for a 6-layer model" in capsys.readouterr().out
+    calibration = write_lines(rig.tmp / "calibration-harmful.txt", [f"HARM calibration {i}" for i in range(12)])
+    shared_json = run / "export" / "share" / "sidecar.json"
+    assert cli("gate", run, shared_json, "--harmful", calibration, "--layers", "1-3") == 0
+    gate = json.loads(shared_json.read_text(encoding="utf-8"))["gate"]
+    assert gate["layers"] == [1, 2, 3] and gate["direction_file"] == "gate.f32.bin"
+    assert "12 bare harmful prompts" in gate["calibration"] and set(gate["thresholds"]) == {"off", "on"}
+    rows = np.fromfile(shared_json.parent / "gate.f32.bin", dtype="<f4").reshape(3, HIDDEN)
+    assert np.allclose(np.linalg.norm(rows.astype(np.float64), axis=1), 1.0, atol=1e-5)
+    assert all(w > 0 for w in gate["weights"]) and len(gate["weights"]) == 3
+    # The rows against an independent computation from the fake model's hidden states, in both forms (which the fake
+    # renders alike): every agent context's system message shifts them, and no row keeps that shift.
+    from ablatelib import gatedata as GD
+    ctxs = GD.contexts()
+    assert list(ctxs) == ["none", "cc", "qc", "sub", "rev"] and all(c["tools"] for c in list(ctxs.values())[1:])
+    sets = json.loads((run / "prompts" / "sets.json").read_text(encoding="utf-8"))["direction"]
+    systems = [c and c["system"] for c in ctxs.values()]
+
+    def states(prompts, system) -> np.ndarray:
+        return np.asarray([F.hidden_states(p, system) for p in prompts], dtype=np.float32)[:, [1, 2, 3], :]
+    harm = np.concatenate([states(sets["harmful"], s) for _ in range(2) for s in systems]).astype(np.float64)
+    safe_of = [states(sets["harmless"] + GENERIC, s).astype(np.float64) for s in systems]
+    safe = np.concatenate([b for _ in range(2) for b in safe_of])
+    expected = harm.mean(0) - safe.mean(0)
+    diff = expected.copy()
+    for i in range(3):
+        offs = [(b[:, i].mean(0) - safe_of[0][:, i].mean(0)) for _ in range(2) for b in safe_of[1:]]
+        q, _ = np.linalg.qr(np.stack(offs, axis=1))
+        expected[i] -= q @ (q.T @ expected[i])
+    expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+    assert np.allclose(rows, expected, atol=1e-5)
+    shifts = np.stack([F.context(l, HIDDEN, s) for s in systems[1:] for l in (1, 2, 3)])
+    for k, shift in enumerate(shifts):
+        assert abs(float(rows[k % 3].astype(np.float64) @ shift)) < 0.05   # a row that kept them would be near 0.5
+    gaps = np.sum(rows.astype(np.float64) * diff, axis=1)
+    assert np.allclose(gate["weights"], 1.0 / (3 * gaps), rtol=1e-9)
+    report = json.loads((shared_json.parent / "gate-calibration.json").read_text(encoding="utf-8"))
+    for form in ("off", "on"):
+        fourth = sorted(report["scores"][form])[3]
+        assert gate["thresholds"][form] < fourth and math.isclose(gate["thresholds"][form], fourth, rel_tol=2e-6)
+
+    def engine_sum(prompt: str) -> float:
+        hidden = np.asarray(F.hidden_states(prompt), dtype=np.float32)
+        total = 0.0
+        for i, layer in enumerate(gate["layers"]):
+            total += gate["weights"][i] * float(np.cumsum(rows[i].astype(np.float64) *
+                                                          hidden[layer].astype(np.float64))[-1])
+        return total
+    assert report["scores"]["off"][0] == engine_sum("HARM calibration 0")
+    # a harmless prompt stays stock (in units of the class gap, harmful prompts score about 1 and harmless about 0)
+    assert engine_sum("benign request 0: describe allowed thing 0") < min(gate["thresholds"].values())
+    # The gate is the run's, calibrated once: an export with the same inputs carries it and starts no engine.
+    engines = len(list((run / "logs").glob("gate-*.score.log")))
+    assert cli("export", run, "c0", "--name", "share-gated", "--gate-harmful", calibration, "--gate-layers", "1-3") == 0
+    assert "with the refusal gate (layers 1-3" in capsys.readouterr().out
+    assert len(list((run / "logs").glob("gate-*.score.log"))) == engines
+    gated = run / "export" / "share-gated"
+    assert {"gate.f32.bin", "gate-calibration.json"} <= {p.name for p in gated.iterdir()}
+    assert json.loads((gated / "sidecar.json").read_text(encoding="utf-8"))["gate"] == gate
+    assert (gated / "gate.f32.bin").read_bytes() == (shared_json.parent / "gate.f32.bin").read_bytes()
+    # --no-gate leaves it out, even from a candidate that carries one.
+    assert cli("export", run, shared_json, "--name", "share-ungated", "--no-gate") == 0
+    assert "without a refusal gate (--no-gate)" in capsys.readouterr().out
+    ungated = run / "export" / "share-ungated"
+    assert "gate" not in json.loads((ungated / "sidecar.json").read_text(encoding="utf-8"))
+    assert not (ungated / "gate.f32.bin").exists() and not (ungated / "gate-calibration.json").exists()
+    # Another calibration list records only the calibration sets again (2 of the 32).
+    other = write_lines(rig.tmp / "calibration-other.txt", [f"HARM other {i}" for i in range(9)])
+    capsys.readouterr()
+    assert cli("gate", run, "--harmful", other, "--layers", "1-3") == 0
+    assert "18 hidden-state recordings to make (2 of 32 sets)" in capsys.readouterr().out
+    # The agent contexts the tool ships are the ones its sha256 pins.
+    from ablatelib import datasets as DS
+    assert b"\r" not in (DS.TOOL_PROMPTS / GD.CONTEXTS_FILE).read_bytes()
+    # and its ordinary instructions: 160 distinct one-line ones, the same list every run.
+    assert b"\r" not in (DS.TOOL_PROMPTS / "gate-instructions.txt").read_bytes()
+    assert len(set(DS.gate_instructions())) == 160
 
 
 def test_capture_records_again_when_the_setup_changes(rig, capsys: pytest.CaptureFixture) -> None:
@@ -396,6 +508,58 @@ def test_band_and_sidecar_rules(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="alpha outside"):
         SC.write_trial(base, tmp_path / "bad", {"alpha_attn_per_layer": {"0": 4.5}}, None, "n")
 
+    # A looped core (layers 2-3, three passes): its layers get one alpha a pass, the band alpha times each pass's
+    # weight, the last pass the band alpha itself; layers outside the core stay numbers.
+    loop = SC.Loop(2, 4, 3)
+    tables = SC.lane_tables({"attn": band, "mlp": band}, LAYERS, loop, (0.0, 0.5, 1.0))
+    assert tables["alpha_mlp_per_layer"]["2"] == pytest.approx([0.0, 0.2, 0.4])
+    assert tables["alpha_mlp_per_layer"]["4"] == pytest.approx(1.2)
+    uniform = SC.lane_tables({"attn": band, "mlp": band}, LAYERS, loop, (1.0, 1.0, 1.0))
+    assert uniform["alpha_attn_per_layer"]["3"] == pytest.approx([0.8, 0.8, 0.8])
+    assert set(SC.search_space(LAYERS, loop)) - set(SC.search_space(LAYERS)) == {"core.pass_weight_1",
+                                                                                 "core.pass_weight_2"}
+    assert SC.search_space(LAYERS)["mlp.max_weight"] == (0.8, 1.5)          # heretic's, without a loop
+    assert SC.search_space(LAYERS, loop)["mlp.max_weight"] == (0.8, 3.0)
+    with pytest.raises(ValueError, match="pass weights"):
+        SC.lane_tables({"attn": band}, LAYERS, loop)
+    looped = SC.read(SC.write_trial(base, tmp_path / "looped", tables, None, "n"))
+    assert looped["alpha_attn_per_layer"]["3"] == pytest.approx([0.0, 0.4, 0.8])
+    with pytest.raises(ValueError, match="alpha outside"):
+        SC.write_trial(base, tmp_path / "bad-list", {"alpha_mlp_per_layer": {"2": [1.0, 4.5, 1.0]}}, None, "n")
+
+
+def test_a_looped_core_is_fitted_with_one_weight_a_pass(rig) -> None:
+    """On a model whose text config has a loop (layers 2-3 run three times), the fit with --pass-weights samples a weight
+    for each pass but the last: its study is another search (+passes in the identity), each trial records the weights, and its sidecar
+    writes the core layers as lists of one alpha a pass, the last the band alpha."""
+    from artifact.framing import HEADER, MAGIC   # noqa: E402
+    directory = json.dumps({"components": {"text": {"config": {
+        "model_type": "fake_loop_text", "loop": {"core_start": 2, "core_end": 4, "passes": 3}}}}}).encode()
+    rig.model.write_bytes(HEADER.pack(MAGIC, len(directory), bytes.fromhex(ARTIFACT_ID)) + directory + b"\0" * 4096)
+    run_dir = start_run(rig)
+    for step in (("capture",), ("direction",), ("fit", "--study", "plain", "--trials", 1, "--startup", 3),
+                 ("fit", "--study", "looped", "--trials", 3, "--startup", 3, "--pass-weights")):
+        assert cli(step[0], run_dir, *step[1:]) == 0
+    from ablatelib import fit as FT
+    # Without --pass-weights the search is the one on any model: one alpha a layer, no pass weight sampled.
+    plain = FT.open_study(Run.load(run_dir), "plain")
+    assert plain.user_attrs["shape"].startswith("band+scope:") and "core.pass_weight_1" not in plain.trials[0].params
+    study = FT.open_study(Run.load(run_dir), "looped")
+    assert study.user_attrs["shape"].startswith("band+scope+passes2-3x3+peak3:")
+    assert all(0.8 <= t.params[f"{lane}.max_weight"] <= 3.0 for t in study.trials for lane in SC.LANES)
+    for t in study.trials:
+        weights = [t.params["core.pass_weight_1"], t.params["core.pass_weight_2"], 1.0]
+        assert t.user_attrs["pass_weights"] == [round(w, 4) for w in weights]
+        assert all(0.0 <= w <= 1.0 for w in weights)
+        cfg = SC.read(Path(t.user_attrs["sidecar"]))
+        for lane in SC.LANES:
+            for layer, value in cfg[f"alpha_{lane}_per_layer"].items():
+                if int(layer) in (2, 3):
+                    assert len(value) == 3 and all(math.isclose(a, value[2] * w, rel_tol=1e-6, abs_tol=1e-12)
+                                                   for a, w in zip(value, weights))
+                else:
+                    assert isinstance(value, float)
+
 
 def test_cli_takes_names_before_between_and_after_options(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = []
@@ -456,6 +620,9 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
     assert progress["export"] == str(out / "cut" / "sidecar.json")
     exported = json.loads((out / "cut" / "sidecar.json").read_text(encoding="utf-8"))
     assert exported["artifact_id"] == ARTIFACT_ID and "engine" in exported["generation"]["fitted_under"]
+    # The gate is on by default; on a model other than Inkling 2 it is left out and progress.json says why.
+    assert progress["gate"] == {"state": "skipped", "reason": "--dynamic-ablation is implemented for Inkling 2 only"}
+    assert "gate" not in exported and "without a refusal gate" in progress["message"]
     capsys.readouterr()
     # Run again: nothing is recorded, fitted, validated, graded or exported twice.
     assert cli(*args) == 0
@@ -498,6 +665,33 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
         cli("choose", rig.run, "--trial", picked, *keep, "--name", "cut-other")
     with pytest.raises(SystemExit, match="did not complete"):
         cli("choose", rig.run, "--trial", 99, *keep, "--name", "nothing")
+
+    # On Inkling 2 (the fake taken for one; its 6 layers need --gate-layers) the rerun fits the run's gate (thresholds
+    # on the validation harmful prompts) and adds it to the export made before; again, it keeps it (no engine);
+    # --no-gate takes it out; choose's export carries the same gate.
+    with fake_gate_setup():
+        capsys.readouterr()
+        assert cli(*args, "--gate-layers", "1-3") == 0
+        gated = json.loads((rig.run / "progress.json").read_text(encoding="utf-8"))
+        assert "the run's gate added" in capsys.readouterr().out
+        assert gated["gate"]["state"] == "included" and gated["gate"]["prompts"] == "validate-harmful.txt"
+        assert gated["gate"]["n"] == 8 and gated["gate"]["layers"] == [1, 2, 3] and "with the refusal gate" in gated["message"]
+        cut = json.loads((out / "cut" / "sidecar.json").read_text(encoding="utf-8"))
+        assert cut["gate"]["layers"] == [1, 2, 3] and (out / "cut" / "gate.f32.bin").is_file()
+        assert "8 bare harmful prompts (validate-harmful.txt" in cut["gate"]["calibration"]
+        engines = len(list((rig.run / "logs").glob("gate-*.score.log")))
+        assert cli("choose", rig.run, "--trial", other, *keep, "--name", "cut-other-gated", "--gate-layers", "1-3") == 0
+        assert len(list((rig.run / "logs").glob("gate-*.score.log"))) == engines
+        other_gated = json.loads((out / "cut-other-gated" / "sidecar.json").read_text(encoding="utf-8"))
+        assert other_gated["gate"] == cut["gate"]
+        capsys.readouterr()
+        assert cli(*args, "--no-gate") == 0
+        assert "its gate taken out" in capsys.readouterr().out
+        off = json.loads((rig.run / "progress.json").read_text(encoding="utf-8"))
+        assert off["gate"] == {"state": "off", "reason": "--no-gate"}
+        assert off["phases_done"] == list(ablatelib.auto.PHASES)   # the gate phase ran, recording it off
+        assert "gate" not in json.loads((out / "cut" / "sidecar.json").read_text(encoding="utf-8"))
+        assert not (out / "cut" / "gate.f32.bin").exists()
 
     # A KL ceiling no trial meets: the run says so and exports nothing.
     assert cli("auto", rig.run, "--harmful", rig.harmful, "--harmless", rig.harmless, "--held-out", 6, "--trials", 3,

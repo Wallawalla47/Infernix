@@ -1215,7 +1215,9 @@ void test_library_sidecars() {
     write(root / "run" / "run.json", Json{{"schema", "infernix-ablate-run-2"}}.dump());
     write(root / "run" / "fit" / "s1" / "t0" / "sidecar.json", cut.dump());
     write(root / "run" / "fit" / "s1" / "t0" / "d.f32.bin", std::string(16, '\0'));
-    write(root / "run" / "export" / "share" / "sidecar.json", cut.dump());
+    Json gated = cut;
+    gated["gate"] = {{"layer", 3}, {"threshold", 0.5}, {"direction_file", "gate.f32.bin"}, {"calibration", "text"}};
+    write(root / "run" / "export" / "share" / "sidecar.json", gated.dump());
     write(root / "run" / "export" / "share" / "d.f32.bin", std::string(16, '\0'));
 
     const LibraryScan scan = scan_library({root}, 5);
@@ -1239,6 +1241,8 @@ void test_library_sidecars() {
         const Json json = to_json(scan)["sidecars"];
         check(json.size() == 2 && json[0]["direction_dim"] == 4 && json[0]["artifact_id"] == id,
               "the library lists the sidecars");
+        check(json.size() == 2 && json[0]["gated"] == false && json[1]["gated"] == true,
+              "a sidecar.json with a gate object is gated; one without is not");
 
         ScannedModel model;
         model.key         = id;

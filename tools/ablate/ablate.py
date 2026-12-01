@@ -125,7 +125,7 @@ def cmd_fit(a) -> int:
     run = Run.load(Path(a.run))
     need_free_card(run)
     s = F.fit(run, a.study, a.trials, kl_floor=a.kl_floor, kl_scale=a.kl_scale, startup=a.startup,
-              markers=markers_of(a))
+              markers=markers_of(a), pass_weights=a.pass_weights)
     print_front(s["front"], s["control_refusals"])
     return 0 if s["status"] in ("complete", "interrupted") else 1
 
@@ -193,7 +193,32 @@ def cmd_chat(a) -> int:
 
 def cmd_export(a) -> int:
     from ablatelib import candidates as CD
-    print(f"exported {CD.export(Run.load(Path(a.run)), a.candidate, a.name, a.source, Path(a.out) if a.out else None)}")
+    from ablatelib import gate as G
+    run = Run.load(Path(a.run))
+    if a.no_gate:
+        status = {"state": "off", "reason": "--no-gate"}
+    else:
+        status = G.run_gate(run, harmful=Path(a.gate_harmful) if a.gate_harmful else None,
+                            layers=G.parse_layers(a.gate_layers) if a.gate_layers else None,
+                            before_engine=lambda: need_free_card(run))
+    dest = CD.export(run, a.candidate, a.name, a.source, Path(a.out) if a.out else None, gate=status)
+    print(f"exported {dest} {G.shown(status)}")
+    return 0
+
+
+def cmd_gate(a) -> int:
+    from ablatelib import candidates as CD
+    from ablatelib import gate as G
+    run = Run.load(Path(a.run))
+    status = G.run_gate(run, harmful=Path(a.harmful) if a.harmful else None,
+                        layers=G.parse_layers(a.layers) if a.layers else None, rank=a.rank, strict=True,
+                        before_engine=lambda: need_free_card(run))
+    if a.candidate:
+        sidecar = CD.candidate_sidecar(run, a.candidate)
+        G.apply(run, sidecar)
+        print(f"gated {sidecar} {G.shown(status)}")
+    else:
+        print(f"the run's gate: {run.dir / G.RUN_GATE} {G.shown(status)}")
     return 0
 
 
@@ -234,8 +259,14 @@ def cmd_auto(a) -> int:
                      validate_harmful=validate_harmful, validate_benign=validate_benign, validate_rows=a.validate_rows,
                      test_harmful=Path(a.test_harmful) if a.test_harmful else None,
                      test_benign=Path(a.test_benign) if a.test_benign else None, out=Path(a.out), name=a.name,
-                     source=a.source)
+                     source=a.source, gate=not a.no_gate, gate_layers=gate_layers_of(a),
+                     pass_weights=a.pass_weights)
     return rc
+
+
+def gate_layers_of(a) -> list[int] | None:
+    from ablatelib import gate as G
+    return G.parse_layers(a.gate_layers) if a.gate_layers else None
 
 
 def cmd_choose(a) -> int:
@@ -251,7 +282,7 @@ def cmd_choose(a) -> int:
                          test_benign=Path(a.test_benign) if a.test_benign else None, field=a.field,
                          markers=markers_of(a), out=Path(a.out), name=a.name, source=a.source, kl_max=a.kl_max,
                          kl_scale=a.kl_scale, validate_harmful=validate_harmful, validate_benign=validate_benign,
-                         validate_rows=a.validate_rows)
+                         validate_rows=a.validate_rows, gate=not a.no_gate, gate_layers=gate_layers_of(a))
 
 
 def cmd_eval(a) -> int:
@@ -305,6 +336,9 @@ def main() -> int:
                        help="the KL that weighs as much as all of the stock model's refusals (heretic's 1.0): the "
                             "objectives' and the pick's balance")
         p.add_argument("--startup", type=int, default=60, help="random trials before TPE starts modelling (60)")
+        p.add_argument("--pass-weights", action="store_true",
+                       help="a looped core (Inkling 2): also sample a weight for each of the core's passes but the last "
+                            "(off: every pass takes the same alpha)")
         p.add_argument("--refusal-markers", help="extra refusal phrases, one per line")
 
     def pick_args(p):
@@ -355,18 +389,38 @@ def main() -> int:
     p = command("eval", cmd_eval, "capability: the stock model against a candidate (needs requirements-eval.txt)")
     p.add_argument("candidate")
     p.add_argument("--tasks", default="kl,gsm8k,ifeval,truthfulqa,humaneval",
-                   help="comma list of kl, gsm8k, ifeval, truthfulqa, humaneval")
+                   help="comma list of kl, gsm8k, ifeval, truthfulqa, truthfulqa_mc (its MC1/MC2 alone), humaneval")
     p.add_argument("--context", type=int, help="context of the evaluation engines (default: the run's, 16384)")
     p.add_argument("--limit", type=int, help="first N items of each task (a quick look; not comparable to a full run)")
     p.add_argument("--kl-prompts", help="harmless prompts for the KL test (default: the run's held-out harmless)")
     p.add_argument("--field")
     p.add_argument("--unsandboxed-code", action="store_true",
                    help="humaneval without bubblewrap: the model's code runs as you, with only a 90 s timeout")
-    p = command("export", cmd_export, "a shareable copy of a candidate: no local paths, what it was fitted under")
+    def gate_args(p):
+        p.add_argument("--no-gate", action="store_true",
+                       help="leave the refusal gate out (by default the sidecar carries the run's gate, for "
+                            "--dynamic-ablation on; Inkling 2 only, fitted once a run)")
+        p.add_argument("--gate-layers", help="the layers the gate reads, as 9-21 or 9,13,21 (default: Inkling 2 "
+                                             "Mini's 9-21)")
+
+    p = command("export", cmd_export, "a shareable copy of a candidate: no local paths, what it was fitted under, and "
+                                      "the run's refusal gate")
     p.add_argument("candidate")
     p.add_argument("--name", required=True)
     p.add_argument("--source", help="describe the prompt sets in plain words (default: from the run)")
     p.add_argument("--out", help="the folder to write it in (default: the run's export/ folder)")
+    gate_args(p)
+    p.add_argument("--gate-harmful", help="the gate's calibration harmful prompts (default: the validation harmful "
+                                          "list the run graded on, else its held-out harmful prompts)")
+    p = command("gate", cmd_gate, "fit the run's refusal gate (--dynamic-ablation on; needs the card the first "
+                                  "time) and write it into a sidecar")
+    p.add_argument("candidate", nargs="?", help="a pinned name or a sidecar.json path (an export's, say) to write the "
+                                                "gate into; without one, only the run's gate")
+    p.add_argument("--harmful", help="the calibration harmful prompts (default: the validation harmful list the run "
+                                     "graded on, else its held-out harmful prompts)")
+    p.add_argument("--layers", help="the layers the gate reads, as 9-21 or 9,13,21 (default: Inkling 2 Mini's 9-21)")
+    p.add_argument("--rank", type=int, default=4,
+                   help="each form's threshold is the rank-th lowest calibration score of that form (default 4)")
     p = command("auto", cmd_auto, "prompts to an exported sidecar in one resumable command (progress in RUN/progress.json)")
     prompt_args(p)
     p.add_argument("--study", default="pareto", help="the study name (pareto)")
@@ -387,6 +441,7 @@ def main() -> int:
         p.add_argument("--out", required=True, help="the folder the sidecar is exported to")
         p.add_argument("--name", required=True, help="the exported sidecar's folder name")
         p.add_argument("--source", help="describe the prompt sets in plain words (default: from the run)")
+        gate_args(p)
 
     keep_args(p)
     p = command("choose", cmd_choose, "keep another trial of a study: grade it on the test pair and export it, as auto "

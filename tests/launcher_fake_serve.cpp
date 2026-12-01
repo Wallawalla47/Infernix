@@ -656,6 +656,7 @@ void print_help() {
         "  --vision                   load the vision tower\n"
         "  --lora PATH                a LoRA adapter (its factors: 304 MiB of VRAM)\n"
         "  --ablate FILE              an ablation sidecar (its direction: 20 KiB of VRAM)\n"
+        "  --dynamic-ablation on|off  --ablate cuts only the requests its gate selects\n"
         "FAKE\n"
         "  --fake-load-ms N           loading time\n"
         "  --fake-fail-load TEXT      fail the load\n"
