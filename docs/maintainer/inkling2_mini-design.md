@@ -1693,8 +1693,14 @@ route.
 - **Attention.** `attention_prompt`: the decode route's prologue, then a CTA of 12 warps per (64 columns, KV head) over
   each row's fixed absolute 64-key units in ascending order: S = q kᵀ by BF16 MMA, the decode route's bias (the fma fold
   over r P, from a per-unit shared copy of the table's columns), online softmax in base 2, p rounded to FP16 for P V by
-  FP16 MMA, FP32 accumulation (FP64 oracle within its stated bound: worst 0.612). It still spills (26 STL / 24 LDL at
-  168 registers).
+  FP16 MMA, FP32 accumulation (FP64 oracle within its stated bound: worst 0.612). The row's relative vector r is read at each unit that
+  has a bias instead of held across the loop (2026-12-01, the same bits): the INT8 full-visit instance's 5 STL / 6 LDL of spills are gone;
+  4,096 columns 192.7 → 191.5 ms, 3,968 after 32,768 positions 269.4 → 264.1 (-2.0 %).
+  Two candidate paths (`--fast-path`, off by default; qualification: [model quality 6.7](model-quality.md#67-fast-path-registry)):
+  `prompt-int8-scores` (INT8 KV, full visits; a sliding visit keeps the BF16 scores at every width, staged or not): the scores are sums over the key's
+  two 64-dim groups of exact int32 dots of the stored key codes and the row's query quantized to int8 per 64 values, so no key is
+  decoded (32K: attention 112.2 → 93.9 ms of a 264 ms call, the call -7.0 %); `prompt-pv16` accumulates each unit's P V in FP16 before it
+  joins the FP32 sum (-5.3 % there), and both together -12.6 % (attention 112.2 → 79.2).
 - **Measured.** A 2,048-column call (forward test, one eager call): 1,552 ms → 122 ms (16,778 tok/s). Engine
   (infernix_bench, C = 1, RTX 5090, pp2048 / pp10000 tok/s): 9,514 / 8,514 at 512-column chunks, 13,827 / 12,851 at
   1,024, 16,400 / 14,926 at 2,048, 16,387 / 16,312 at 4,096 (the default chunk; a lane's forward buffers take

@@ -205,6 +205,9 @@ public:
     // of the target's (--lm-head-draft: out is [count][its rows]).
     void project_head(const std::uint16_t* x, std::int32_t count, float* out, cudaStream_t stream,
                       std::int32_t* x8 = nullptr, const Weight* head = nullptr) const;
+    // The prompt attention's candidate paths (FastPath::PromptPv16, PromptInt8Scores; AttentionArgs' flags): another arithmetic in
+    // prompt calls, each column's bits still its own. Before any call.
+    void set_prompt_paths(bool pv16, bool int8_scores) noexcept { prompt_pv16_ = pv16, prompt_int8_scores_ = int8_scores; }
     // Profiling: `marker` is called with each Op's name right after its launches (null: none), so a caller can record
     // events between them.
     void set_marker(std::function<void(const char*)> marker) { marker_ = std::move(marker); }
@@ -290,6 +293,8 @@ private:
     std::int32_t capacity_  = 0;
     ops::w4a4_moe::ExpertActivation activation_ = ops::w4a4_moe::ExpertActivation::Checkpoint;
     bool a8_                 = false;
+    bool prompt_pv16_        = false;
+    bool prompt_int8_scores_ = false;
     bool bf16_logits_        = false;
     ops::inkling2::KvCodec window_codec_ = ops::inkling2::KvCodec::Bf16;
     std::int32_t max_groups_ = 0;

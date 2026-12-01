@@ -693,6 +693,17 @@ int main() {
             };
             variant("q8", "--q8-weights", false, [](infernix::EngineOptions& o) { o.q8_weights = true; });
             variant("a16", "--a16-activations", true, [](infernix::EngineOptions& o) { o.expert_a16_activations = true; });
+            // The prompt attention's candidate paths (--fast-path; accepted with --reproducible): INT8 scores over the INT8 KV pool, and
+            // both at once.
+            const auto candidate = [](std::initializer_list<infernix::FastPath> paths) {
+                return [paths = std::vector<infernix::FastPath>(paths)](infernix::EngineOptions& o) {
+                    o.kv_cache             = infernix::KvCacheStorage::Int8Group64;
+                    o.fast_path_candidates = paths;
+                };
+            };
+            variant("prompt-int8-scores", "--fast-path", true, candidate({infernix::FastPath::PromptInt8Scores}));
+            variant("prompt-int8-scores + prompt-pv16", "--fast-path", true,
+                    candidate({infernix::FastPath::PromptInt8Scores, infernix::FastPath::PromptPv16}));
             variant("q8 + a16", "--q8-weights", false, [](infernix::EngineOptions& o) {
                 o.q8_weights             = true;
                 o.expert_a16_activations = true;

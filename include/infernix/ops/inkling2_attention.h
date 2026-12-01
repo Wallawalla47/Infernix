@@ -254,6 +254,10 @@ struct AttentionArgs {
     // exit). For a dependent that loads its weights before its own wait (the decode route's W_o in Q8 storage).
     // attention_prompt ignores it.
     bool trigger_at_entry = false;
+    // attention_prompt: P x V accumulated in FP16 over each 64-key unit (BF16 and int8 G64 pools and windows), and int8 scores over an
+    // int8 G64 pool's key codes (attention_prompt.cu; other pools take the BF16 scores). attention() ignores them.
+    bool pv16        = false;
+    bool int8_scores = false;
 };
 void attention(const AttentionArgs& args, cudaStream_t stream);
 
@@ -264,7 +268,10 @@ void attention(const AttentionArgs& args, cudaStream_t stream);
 // route's bias, s and t; per unit m_u over visible keys (a unit with none leaves the row unchanged), m = max, c =
 // ex2(m_old - m), p = ex2(t - m) rounded to FP16 for P x V by FP16 MMA (FP32), l = l c + the row sum of p (the four
 // lanes' partial sums in xor order), acc = acc c + P V; then l += ex2(sink log2 e - m) and a = bf16(bf16(acc / l) *
-// sigmoid(gate)). Other bits than attention()'s; a column's bits depend only on its position and lane.
+// sigmoid(gate)). Other bits than attention()'s; a column's bits depend only on its position and lane. With pv16 each
+// unit's P x V accumulates in FP16 before it joins acc; with int8_scores the score sums of a 64-dim group are exact int32 dots of the
+// row's q codes (ggml_a8.h's codec over the group's 64 values) and the key's stored codes, t = fma(u_1, w_1, fl32(u_0 w_0)), u_g =
+// fl32(I_g sk_g) and w_g = fl32(fl32(d_g / sqrt 128) log2 e), then the bias by one fma.
 void attention_prompt(const AttentionArgs& args, cudaStream_t stream);
 
 } // namespace infernix::ops::inkling2

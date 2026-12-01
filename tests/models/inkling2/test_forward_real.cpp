@@ -866,7 +866,8 @@ void q8_census(const m::Model& model) {
 // in stream order, so an Op's time is the gap since the previous boundary (PDL overlap moves a little between them).
 // INFERNIX_INKLING2_CONTEXT = n: the call follows n positions prefilled in prompt calls of 4,096 (the state saved after
 // them and restored before each run, so every run computes the same call), and three more runs are timed whole;
-// INFERNIX_INKLING2_KV = int8: the full visits' pools in INT8. The profiled run's logits and pools are hashed (FNV-1a),
+// INFERNIX_INKLING2_KV = int8: the full visits' pools in INT8; INFERNIX_INKLING2_PROMPT_PATHS = int8,pv16: the prompt attention's
+// candidate paths. The profiled run's logits and pools are hashed (FNV-1a),
 // so two builds or switches can be compared bit for bit.
 void profile_prefill(const m::Parameters& p, int width) {
     const auto& c = p.model.config().text;
@@ -878,6 +879,10 @@ void profile_prefill(const m::Parameters& p, int width) {
     constexpr int kContextChunk = 4096;
     m::Forward fw(p, 1, std::max({width, m::kMaxForwardColumns, context > 0 ? kContextChunk : 0}), activation_from_env(),
                   a8, window_from_env());
+    // INFERNIX_INKLING2_PROMPT_PATHS: a comma-separated list of int8 (--fast-path prompt-int8-scores) and pv16 (prompt-pv16).
+    if (const char* paths = std::getenv("INFERNIX_INKLING2_PROMPT_PATHS")) {
+        fw.set_prompt_paths(std::string(paths).find("pv16") != std::string::npos, std::string(paths).find("int8") != std::string::npos);
+    }
     State state(fw.layout(), 1, (context + width) / ik::kKeyUnit + 2, window_from_env(), kv_from_env());
     std::uint64_t lcg = 12345;
     const auto next_id = [&] {

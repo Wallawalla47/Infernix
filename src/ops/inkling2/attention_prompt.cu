@@ -25,6 +25,8 @@
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
 #include "ops/common/mma.cuh"
+#include "ops/ggml/ggml_a8.h"
+#include "ops/ggml/ggml_a8_mma.cuh"
 #include "ops/inkling2/attention_common.cuh"
 #include "ops/inkling2/column.cuh"
 
@@ -72,7 +74,7 @@ constexpr int kCodePlane    = kKeyUnit * (kCodeRowBytes + kSideRowBytes);
 // BF16 pools: two tile stages (a unit's pages copied by cp.async while the unit before it computes). Quantized pools:
 // one tile stage and the code stage (a unit's codes copied by cp.async while the unit before it computes, then decoded
 // from the stage into the tile).
-template <bool Quantized>
+template <bool Quantized, bool Q8 = false>
 struct SharedT {
     static constexpr int kTiles = Quantized ? 1 : kStages;
     std::uint16_t k[kTiles][kPageElements];
@@ -80,8 +82,9 @@ struct SharedT {
     std::uint16_t bias[kWarps][16][kBiasColumns];
     std::uint16_t table[kTableColumns][kRelDim]; // the relative table's columns of the unit's distances, transposed
     alignas(16) std::uint8_t code[Quantized ? 2 * kCodePlane : 16];
+    alignas(16) float key_scale[Q8 ? kKeyUnit : 1][2]; // Q8: the unit's keys' group scales
 };
-static_assert(sizeof(SharedT<false>) <= 99 * 1024 && sizeof(SharedT<true>) <= 99 * 1024);
+static_assert(sizeof(SharedT<false>) <= 99 * 1024 && sizeof(SharedT<true>) <= 99 * 1024 && sizeof(SharedT<true, true>) <= 99 * 1024);
 
 // Element (row, column) of a swizzled page: 16-byte chunk (column / 8) XOR (row & 7).
 __device__ __forceinline__ int swz(int row, int col) { return row * kD + (((col >> 3) ^ (row & 7)) << 3) + (col & 7); }
@@ -139,13 +142,69 @@ __device__ __forceinline__ void unrotate_rows(float (&acc)[16][4], int t4) {
     }
 }
 
+// P x V of a warp's unit: 4 k16 steps (keys) x 16 dim tiles, V by ldmatrix.trans. Pv16 (AttentionArgs::pv16): each dim tile's unit partial accumulates in
+// FP16 over the 4 steps (the tensor cores' full rate, twice the FP32 accumulation's), then joins the FP32 accumulator by one
+// addition; else each accumulator's FP32 chain over the steps in order.
+template <bool Pv16>
+__device__ __forceinline__ void pv_unit(float (&acc)[16][4], const unsigned (&pa)[4][4], const std::uint16_t* vs, int ln) {
+    if constexpr (Pv16) {
+#pragma unroll
+        for (int n = 0; n < 16; n += 2) {
+            unsigned u[2][2];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int key = 16 * s + (ln & 15), col = 8 * n + 8 * (ln >> 4);
+                unsigned b[4];
+                ldmatrix_x4_t(b[0], b[1], b[2], b[3], smem_addr(vs + swz(key, col)));
+                if (s == 0) {
+                    mma_f16_f16acc_zero(u[0][0], u[0][1], pa[s][0], pa[s][1], pa[s][2], pa[s][3], b[0], b[1]);
+                    mma_f16_f16acc_zero(u[1][0], u[1][1], pa[s][0], pa[s][1], pa[s][2], pa[s][3], b[2], b[3]);
+                } else {
+                    mma_f16_f16acc(u[0][0], u[0][1], pa[s][0], pa[s][1], pa[s][2], pa[s][3], b[0], b[1]);
+                    mma_f16_f16acc(u[1][0], u[1][1], pa[s][0], pa[s][1], pa[s][2], pa[s][3], b[2], b[3]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&u[j][0]));
+                const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&u[j][1]));
+                acc[n + j][0] = canon::add_rn(acc[n + j][0], lo.x);
+                acc[n + j][1] = canon::add_rn(acc[n + j][1], lo.y);
+                acc[n + j][2] = canon::add_rn(acc[n + j][2], hi.x);
+                acc[n + j][3] = canon::add_rn(acc[n + j][3], hi.y);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            // a's register order: (row g, keys 2t..) (row g+8, keys 2t..) (row g, keys 8+2t..) (row g+8, ...).
+            const unsigned a0 = pa[s][0], a1 = pa[s][1], a2 = pa[s][2], a3 = pa[s][3];
+#pragma unroll
+            for (int n = 0; n < 16; n += 2) {
+                // ldmatrix x4 trans: keys 16s .. 16s + 15, dims 8n .. 8n + 15.
+                const int key = 16 * s + (ln & 15), col = 8 * n + 8 * (ln >> 4);
+                unsigned b[4];
+                ldmatrix_x4_t(b[0], b[1], b[2], b[3], smem_addr(vs + swz(key, col)));
+                mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], a0, a1, a2, a3, b[0], b[1]);
+                mma_f16(acc[n + 1][0], acc[n + 1][1], acc[n + 1][2], acc[n + 1][3], a0, a1, a2, a3, b[2], b[3]);
+            }
+        }
+    }
+}
+
 // Quantized: the instance for a quantized pool or window ring (attention.cu's split): the BF16 instance has no decoders.
 // Int8: an int8 G64 pool or ring's instance, its unit decoded by kv_decode8_int8 (the decode route's int8 instance's
 // decoder: the generic decoder's words, without its per-value integer conversions).
-template <bool Quantized, bool Int8 = false>
+// Q8 (AttentionArgs::int8_scores on a full visit's int8 G64 pool; not the default route's arithmetic): the scores on int8 tensor cores over the pool's own key codes. A row's q
+// is quantized once per 64-dim group (ggml_a8.h's codec over 64 values: code = rne(q * fl32(127 / m)), d = fl32(m / 127)), the
+// group's integer sums I_0, I_1 = sum of q8 * k8 are exact, and the score is
+//   t = fma(u_1, w_1, fl32(u_0 w_0)), u_g = fl32(I_g * sk_g), w_g = fl32(fl32(d_g * kInvSqrtD) * kLog2e), sk_g the key's FP16 scale,
+//   then t = fma(bias, kLog2e, t) where the key has one
+// so no key is decoded and no product rounded before the groups' sum. A row's bits depend on its own q and the keys alone.
+template <bool Quantized, bool Int8 = false, bool Q8 = false, bool Pv16 = false>
 __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const AttentionArgs a, const PromptTiles tiles) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    SharedT<Quantized>& sm = *reinterpret_cast<SharedT<Quantized>*>(smem_raw);
+    auto& sm = *reinterpret_cast<SharedT<Quantized, Q8>*>(smem_raw);
     // Longest first: a later tile sees more keys (a lane's tiles ascend in position), so the CTAs, in launch order,
     // take the tiles from the last down, each tile's KV heads together, and the waves end on short work. Which CTA
     // computes a (tile, KV head) changes no bit.
@@ -177,16 +236,50 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
     const int w_lo = (full ? first : max(first, max(wpos0 - (kWindow - 1), 0))) / kKeyUnit;
     const int w_hi = wpos_last / kKeyUnit;
 
-    // q of the warp's rows as A fragments (8 k16 steps of the head dimension); r of row (lane & 15) for the bias.
-    unsigned qa[8][4];
-    std::uint32_t rrow[kRelDim / 2]; // BF16 pairs
-    {
-        const int rr = min(wc0 + (ln & 15), last_col);
-        const std::uint16_t* rp = a.ws.r + (static_cast<std::size_t>(rr) * kHeads + head) * kRelDim;
+    // q of the warp's rows as A fragments (8 k16 steps of the head dimension; Q8: 4 k32 steps of its codes, with the rows' group
+    // factors w_g); r of row (lane & 15) for the bias.
+    unsigned qa[Q8 ? 4 : 8][4];
+    float qw[2][2] = {};
+    const std::uint16_t* rp = a.ws.r + (static_cast<std::size_t>(min(wc0 + (ln & 15), last_col)) * kHeads + head) * kRelDim;
+    if constexpr (Q8) {
 #pragma unroll
-        for (int i = 0; i < kRelDim / 2; ++i) { rrow[i] = *reinterpret_cast<const std::uint32_t*>(rp + 2 * i); }
-    }
-    {
+        for (int hr = 0; hr < 2; ++hr) {
+            const std::uint16_t* q0 = a.ws.q + (static_cast<std::size_t>(min(wc0 + g + 8 * hr, last_col)) * kHeads + head) * kD;
+#pragma unroll
+            for (int grp = 0; grp < 2; ++grp) {
+                // The lane's 16 of the group's 64 values: k32 step (64 grp + 32 j), A registers 4 t4 and 16 + 4 t4 of it.
+                uint2 w[2][2];
+                unsigned key = 0;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                    for (int part = 0; part < 2; ++part) {
+                        w[j][part] = *reinterpret_cast<const uint2*>(q0 + 64 * grp + 32 * j + 16 * part + 4 * t4);
+                        key = max(key, max(w[j][part].x & 0x7FFFU, (w[j][part].x >> 16) & 0x7FFFU));
+                        key = max(key, max(w[j][part].y & 0x7FFFU, (w[j][part].y >> 16) & 0x7FFFU));
+                    }
+                }
+                key = max(key, __shfl_xor_sync(kAll, key, 1));
+                key = max(key, __shfl_xor_sync(kAll, key, 2));
+                const ::infernix::ggml::a8::SliceScale sc = ::infernix::ggml::a8::slice_scale(key);
+                qw[hr][grp] = canon::mul_rn(canon::mul_rn(sc.d, kInvSqrtD), kLog2e);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                    for (int part = 0; part < 2; ++part) {
+                        const std::uint16_t v[4] = {static_cast<std::uint16_t>(w[j][part].x & 0xFFFFU), static_cast<std::uint16_t>(w[j][part].x >> 16),
+                                                    static_cast<std::uint16_t>(w[j][part].y & 0xFFFFU), static_cast<std::uint16_t>(w[j][part].y >> 16)};
+                        unsigned word = 0;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            word |= (static_cast<unsigned>(::infernix::ggml::a8::code(v[i], sc.inv)) & 0xFFU) << (8 * i);
+                        }
+                        qa[2 * grp + j][hr + 2 * part] = word;
+                    }
+                }
+            }
+        }
+    } else {
         const int r0 = min(wc0 + g, last_col), r1 = min(wc0 + g + 8, last_col);
         const std::uint16_t* q0 = a.ws.q + (static_cast<std::size_t>(r0) * kHeads + head) * kD;
         const std::uint16_t* q1 = a.ws.q + (static_cast<std::size_t>(r1) * kHeads + head) * kD;
@@ -220,6 +313,8 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
     // Quantized: a unit's codes and side records into the code stage (its rows are consecutive, so each plane's codes
     // and side records are contiguous, whole 16-byte copies), then, from the stage, into the tile's represented words
     // by decode_unit over a view of the stage: the words a decode from global memory gives.
+    // Q8: the two stages of key codes (the k tile's bytes: 64 rows x 128 codes each).
+    const auto key_codes  = [&](int i) { return reinterpret_cast<std::uint8_t*>(sm.k[0]) + i * (kKeyUnit * kD); };
     const auto stage_codes = [&](int unit) {
         if constexpr (Quantized) {
             const std::size_t page = kv_row(a.kv, lane, kv, unit * kKeyUnit);
@@ -232,6 +327,13 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                 std::uint8_t* dst         = sm.code + plane * kCodePlane;
                 for (int i = tid; i < code_copies + side_copies; i += kThreads) {
                     if (i < code_copies) {
+                        if constexpr (Q8) { // a key row's 16-byte chunks XOR-swizzled (conflict-free ldmatrix)
+                            if (plane == 0) {
+                                const int row = i >> 3, chunk = i & 7;
+                                ops::cp_async<16, Cache::cg>(key_codes((unit - lo) & 1) + row * kD + ((chunk ^ (row & 7)) << 4), codes + 16 * i);
+                                continue;
+                            }
+                        }
                         ops::cp_async<16, Cache::cg>(dst + 16 * i, codes + 16 * i);
                     } else {
                         ops::cp_async<16, Cache::cg>(dst + kKeyUnit * kCodeRowBytes + 16 * (i - code_copies),
@@ -247,8 +349,12 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
             // A thread decodes 8-value pieces, consecutive threads consecutive pieces of a row (a 16-byte chunk each of
             // the swizzled tile), each plane in its own loop: a row's 128 codes, then its two FP16 group scales.
             static_assert(kCodeRowBytes >= kD, "an int8 row's codes fit the stage's code rows");
+            if constexpr (Q8) {
+                const auto* side = reinterpret_cast<const std::uint16_t*>(sm.code + kKeyUnit * kCodeRowBytes);
+                for (int i = tid; i < 2 * kKeyUnit; i += kThreads) { sm.key_scale[i >> 1][i & 1] = __half2float(__ushort_as_half(side[i])); }
+            }
 #pragma unroll 1
-            for (int plane = 0; plane < 2; ++plane) {
+            for (int plane = Q8 ? 1 : 0; plane < 2; ++plane) {
                 const std::uint8_t* codes = sm.code + plane * kCodePlane;
                 const std::uint8_t* side  = codes + kKeyUnit * kCodeRowBytes;
                 std::uint16_t* tile       = plane == 0 ? sm.k[0] : sm.v[0];
@@ -315,6 +421,13 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
             // in the decode route's arithmetic: bf16 of the fma fold of r[i] P[i][d] over i in order. Lane l: row l & 15,
             // indices (l >> 4) + 2k.
             const int off = wc0 - c0;
+            // r of the lane's row (BF16 pairs), read at each unit with a bias: near ones alone, so no register holds it across the far
+            // units.
+            std::uint32_t rrow[kRelDim / 2] = {};
+            if (!far) {
+                const uint4 r0 = *reinterpret_cast<const uint4*>(rp), r1 = *(reinterpret_cast<const uint4*>(rp) + 1);
+                rrow[0] = r0.x, rrow[1] = r0.y, rrow[2] = r0.z, rrow[3] = r0.w, rrow[4] = r1.x, rrow[5] = r1.y, rrow[6] = r1.z, rrow[7] = r1.w;
+            }
             for (int idx = far ? kBiasColumns : ln >> 4; idx < kBiasColumns - 1; idx += 2) {
                 const uint4* col = reinterpret_cast<const uint4*>(sm.table[off + idx]);
                 const uint4 w0 = col[0], w1 = col[1];
@@ -337,15 +450,36 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
             for (int nt = 0; nt < 8; ++nt) {
                 sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0F;
                 const int krow = 8 * nt + (ln & 7);
+                if constexpr (Q8) {
+                    const std::uint8_t* codes = key_codes((unit - lo) & 1) + krow * kD;
+                    const float4 sk = *reinterpret_cast<const float4*>(sm.key_scale[8 * nt + 2 * t4]);
 #pragma unroll
-                for (int s = 0; s < 8; s += 2) {
-                    // ldmatrix x4: k16 steps s and s + 1 of keys 8nt .. 8nt + 7.
-                    const int col = 16 * s + 8 * (ln >> 3);
-                    unsigned b[4];
-                    ldmatrix_x4(b[0], b[1], b[2], b[3], smem_addr(ks + swz(krow, col)));
-                    mma_bf16(sc[nt][0], sc[nt][1], sc[nt][2], sc[nt][3], qa[s][0], qa[s][1], qa[s][2], qa[s][3], b[0], b[1]);
-                    mma_bf16(sc[nt][0], sc[nt][1], sc[nt][2], sc[nt][3], qa[s + 1][0], qa[s + 1][1], qa[s + 1][2],
-                             qa[s + 1][3], b[2], b[3]);
+                    for (int grp = 0; grp < 2; ++grp) {
+                        // ldmatrix x4: the group's two k32 steps (codes 64 grp + 16 m, m the matrix) of keys 8nt .. 8nt + 7.
+                        unsigned b[4];
+                        ldmatrix_x4(b[0], b[1], b[2], b[3], smem_addr(codes + (((4 * grp + (ln >> 3)) ^ (krow & 7)) << 4)));
+                        int isum[4];
+                        ::infernix::ggml::a8::mma_k32_magic(isum, qa[2 * grp][0], qa[2 * grp][1], qa[2 * grp][2], qa[2 * grp][3], b[0], b[1]);
+                        mma_s8(isum[0], isum[1], isum[2], isum[3], qa[2 * grp + 1][0], qa[2 * grp + 1][1], qa[2 * grp + 1][2],
+                               qa[2 * grp + 1][3], b[2], b[3]);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const float sum = canon::add_rn(canon::f32_from_bits(static_cast<std::uint32_t>(isum[e])), ::infernix::ggml::a8::kMinusMagic);
+                            const float u   = canon::mul_rn(sum, (e & 1) == 0 ? (grp == 0 ? sk.x : sk.y) : (grp == 0 ? sk.z : sk.w));
+                            sc[nt][e] = grp == 0 ? canon::mul_rn(u, qw[e >> 1][0]) : canon::fma_rn(u, qw[e >> 1][1], sc[nt][e]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int s = 0; s < 8; s += 2) {
+                        // ldmatrix x4: k16 steps s and s + 1 of keys 8nt .. 8nt + 7.
+                        const int col = 16 * s + 8 * (ln >> 3);
+                        unsigned b[4];
+                        ldmatrix_x4(b[0], b[1], b[2], b[3], smem_addr(ks + swz(krow, col)));
+                        mma_bf16(sc[nt][0], sc[nt][1], sc[nt][2], sc[nt][3], qa[s][0], qa[s][1], qa[s][2], qa[s][3], b[0], b[1]);
+                        mma_bf16(sc[nt][0], sc[nt][1], sc[nt][2], sc[nt][3], qa[s + 1][0], qa[s + 1][1], qa[s + 1][2],
+                                 qa[s + 1][3], b[2], b[3]);
+                    }
                 }
             }
             // t = (S / sqrt 128 + bias) log2 e, masked -inf; the unit's row maxima. An open unit (every key of it
@@ -361,8 +495,12 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                         const int hr = e >> 1, key = 8 * nt + 2 * t4 + (e & 1);
                         const int r  = g + 8 * hr;
                         const float bias = far ? 0.0F : canon::bf16_to_f32(sm.bias[warp][r][r - key + 63]);
-                        const float s    = canon::add_rn(canon::mul_rn(sc[nt][e], kInvSqrtD), bias);
-                        sc[nt][e]        = canon::mul_rn(s, kLog2e);
+                        if constexpr (Q8) {
+                            if (!far) { sc[nt][e] = canon::fma_rn(bias, kLog2e, sc[nt][e]); }
+                        } else {
+                            const float s = canon::add_rn(canon::mul_rn(sc[nt][e], kInvSqrtD), bias);
+                            sc[nt][e]     = canon::mul_rn(s, kLog2e);
+                        }
                         mu[hr]           = sc[nt][e] > mu[hr] ? sc[nt][e] : mu[hr];
                     }
                 }
@@ -376,8 +514,13 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                         const int kpos = j0 + key, dist = pos_g[hr] - kpos;
                         const bool visible = dist >= 0 && (full || dist < kWindow) && kpos >= first;
                         const float bias = far ? 0.0F : canon::bf16_to_f32(sm.bias[warp][r][r - key + 63]);
-                        const float s    = canon::add_rn(canon::mul_rn(sc[nt][e], kInvSqrtD), bias);
-                        sc[nt][e]        = visible ? canon::mul_rn(s, kLog2e) : neg_inf();
+                        if constexpr (Q8) {
+                            const float t = far ? sc[nt][e] : canon::fma_rn(bias, kLog2e, sc[nt][e]);
+                            sc[nt][e]     = visible ? t : neg_inf();
+                        } else {
+                            const float s = canon::add_rn(canon::mul_rn(sc[nt][e], kInvSqrtD), bias);
+                            sc[nt][e]     = visible ? canon::mul_rn(s, kLog2e) : neg_inf();
+                        }
                         mu[hr]           = sc[nt][e] > mu[hr] ? sc[nt][e] : mu[hr];
                     }
                 }
@@ -430,22 +573,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                     acc[n][3] = canon::mul_rn(acc[n][3], scale[1]);
                 }
             }
-            // P x V: 4 k16 steps (keys) x 16 dim tiles; V by ldmatrix.trans.
-            const std::uint16_t* vs = sm.v[stage];
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                // a's register order: (row g, keys 2t..) (row g+8, keys 2t..) (row g, keys 8+2t..) (row g+8, ...).
-                const unsigned a0 = pa[s][0], a1 = pa[s][1], a2 = pa[s][2], a3 = pa[s][3];
-#pragma unroll
-                for (int n = 0; n < 16; n += 2) {
-                    // ldmatrix x4 trans: keys 16s .. 16s + 15, dims 8n .. 8n + 15.
-                    const int key = 16 * s + (ln & 15), col = 8 * n + 8 * (ln >> 4);
-                    unsigned b[4];
-                    ldmatrix_x4_t(b[0], b[1], b[2], b[3], smem_addr(vs + swz(key, col)));
-                    mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], a0, a1, a2, a3, b[0], b[1]);
-                    mma_f16(acc[n + 1][0], acc[n + 1][1], acc[n + 1][2], acc[n + 1][3], a0, a1, a2, a3, b[2], b[3]);
-                }
-            }
+            pv_unit<Pv16>(acc, pa, sm.v[stage], ln);
         }
         __syncthreads(); // the stage is refilled next
         if constexpr (Quantized) {
@@ -525,25 +653,36 @@ void attention_prompt(const AttentionArgs& a, cudaStream_t stream) {
     detail::launch_attention_prologue(a, stream);
     constexpr int plain_bytes = static_cast<int>(sizeof(SharedT<false>));
     constexpr int coded_bytes = static_cast<int>(sizeof(SharedT<true>));
+    constexpr int q8_bytes    = static_cast<int>(sizeof(SharedT<true, true>));
     static const bool attribute = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(attention_prompt_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        plain_bytes));
-        CUDA_CHECK(cudaFuncSetAttribute(attention_prompt_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        coded_bytes));
-        CUDA_CHECK(cudaFuncSetAttribute(attention_prompt_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        coded_bytes));
+        const auto allow = [](auto kernel, int bytes) {
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        };
+        allow(attention_prompt_kernel<false>, plain_bytes);
+        allow(attention_prompt_kernel<true>, coded_bytes);
+        allow(attention_prompt_kernel<true, true>, coded_bytes);
+        allow(attention_prompt_kernel<false, false, false, true>, plain_bytes);
+        allow(attention_prompt_kernel<true, false, false, true>, coded_bytes);
+        allow(attention_prompt_kernel<true, true, false, true>, coded_bytes);
+        allow(attention_prompt_kernel<true, true, true, false>, q8_bytes);
+        allow(attention_prompt_kernel<true, true, true, true>, q8_bytes);
         return true;
     }();
     (void)attribute;
     const bool quantized = detail::quantized_pool(a);
     const bool int8      = a.kv.codec == KvCodec::Int8G64;
+    // The int8 scores read a full visit's pool. A sliding visit is staged as BF16 in a wide call and reads its own ring in a narrow one, so
+    // a window's rows keep the BF16 scores at every width. PV16 runs in every instance.
+    const bool q8 = int8 && a.layer.full && a.int8_scores;
     const dim3 grid(static_cast<unsigned>(tiles.count != 0 ? tiles.count : (a.columns + kTileColumns - 1) / kTileColumns),
                     kKvHeads);
-    const pdl::LaunchConfig config{grid, dim3(kThreads), static_cast<std::size_t>(quantized ? coded_bytes : plain_bytes),
-                                   stream};
-    CUDA_CHECK(!quantized ? pdl::launch_consumer(config, attention_prompt_kernel<false>, a, tiles)
-               : int8     ? pdl::launch_consumer(config, attention_prompt_kernel<true, true>, a, tiles)
-                          : pdl::launch_consumer(config, attention_prompt_kernel<true>, a, tiles));
+    const pdl::LaunchConfig config{grid, dim3(kThreads),
+                                   static_cast<std::size_t>(q8 ? q8_bytes : quantized ? coded_bytes : plain_bytes), stream};
+    const auto kernel = q8             ? (a.pv16 ? attention_prompt_kernel<true, true, true, true> : attention_prompt_kernel<true, true, true, false>)
+                        : !quantized   ? (a.pv16 ? attention_prompt_kernel<false, false, false, true> : attention_prompt_kernel<false>)
+                        : int8         ? (a.pv16 ? attention_prompt_kernel<true, true, false, true> : attention_prompt_kernel<true, true>)
+                                       : (a.pv16 ? attention_prompt_kernel<true, false, false, true> : attention_prompt_kernel<true>);
+    CUDA_CHECK(pdl::launch_consumer(config, kernel, a, tiles));
 }
 
 } // namespace infernix::ops::inkling2

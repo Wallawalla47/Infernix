@@ -67,6 +67,10 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
             .grammar_cache_bytes     = options.grammar_cache_bytes};
 }
 
+bool selects(const EngineOptions& options, FastPath path) {
+    return std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(), path) != options.fast_path_candidates.end();
+}
+
 // The sliding windows' storage: --kv-window-dtype's, or --kv-dtype's default (normalize_inkling2_options refuses a
 // format the windows do not take).
 ops::inkling2::KvCodec window_codec(const EngineOptions& options) {
@@ -102,6 +106,8 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .shortlist_head    = options.speculative.proposal_head == ProposalHead::Optimized,
             .expert_a16        = options.expert_a16_activations,
             .a8                = options.a8_activations,
+            .prompt_pv16        = selects(options, FastPath::PromptPv16),
+            .prompt_int8_scores = selects(options, FastPath::PromptInt8Scores),
             .lora_rank         = lora_rank,
             .dynamic_ablation  = options.dynamic_ablation,
             .vision            = options.enable_vision,
@@ -266,6 +272,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         refuse(options.kv_window_cache.has_value() && *options.kv_window_cache != KvCacheStorage::BFloat16,
                "--lossless keeps the sliding windows' K and V exactly (--kv-window-dtype bf16 or auto)");
         refuse(options.fast_paths, "--lossless has no fast paths");
+        refuse(!options.fast_path_candidates.empty(), "--lossless runs no fast path (no --fast-path)");
     }
     refuse(options.expert_a4_activations, "--expert-a4-activations belongs to Qwen3.8-Flash-Next's FP4-Local artifact");
     // As every model (validate_engine_options, which this family's start does not run): the lossless route computes
@@ -287,9 +294,19 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     refuse_option(options.original_nvfp4_prefill_kernel, "--use-original-nvfp4-prefill-kernel", kQwenPromptKernel);
     refuse_option(options.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB, "--prefill-split-workspace-mib",
                   "sizes the Qwen3.5 prompt-attention split; Inkling 2's prompt attention takes no split workspace");
-    refuse_option(!options.fast_path_candidates.empty(), "--fast-path",
-                  "selects a registered fast path; Inkling 2 registers none (its approximate routes are --q8-weights and "
-                  "--a8-activations)");
+    for (const FastPath path : options.fast_path_candidates) {
+        refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores, "--fast-path",
+                      "names a path of another model; Inkling 2's are prompt-pv16 and prompt-int8-scores (and its approximate "
+                      "routes --q8-weights and --a8-activations)");
+        if (path == FastPath::PromptInt8Scores && options.kv_cache != KvCacheStorage::Int8Group64) {
+            throw std::invalid_argument("--fast-path prompt-int8-scores needs --kv-dtype int8: its scores read the pool's key codes");
+        }
+        report(options, path == FastPath::PromptPv16
+                            ? "Inkling 2: --fast-path prompt-pv16: prompts accumulate attention's P x V in FP16 over each 64-key unit "
+                              "(changes the output; perplexity +0.06 % [+0.02, +0.11] at 32K contexts measured with it alone)"
+                            : "Inkling 2: --fast-path prompt-int8-scores: prompts compute full attention's scores on the INT8 KV pool's "
+                              "own key codes with the queries rounded to 8 bits (changes the output; no measurable quality change)");
+    }
     refuse_option(!options.fast_path_exclusions.empty(), "--no-fast-path",
                   "leaves out a registered fast path; Inkling 2 registers none");
     refuse_option(options.expert_tail_skip != 0, "--expert-tail-skip", kResidentExperts);
@@ -914,6 +931,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (instance->model->packed().source_bytes != 0) { summary.weight_formats.push_back("bf16_p12"); }
     if (instance->model->q8().source_bytes != 0) { summary.weight_formats.push_back("q8_g32_fp16"); }
     summary.fast_paths_disabled  = !options.fast_paths;
+    for (const FastPath path : options.fast_path_candidates) { summary.fast_paths.push_back(fast_path_name(path)); }
     summary.request_invariant    = true; // every route is column-invariant and the decode rows independent
     summary.prefix_cache         = std::move(restore);
     if (const auto* lora = instance->model->lora()) {

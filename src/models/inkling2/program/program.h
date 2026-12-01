@@ -338,6 +338,9 @@ struct ProgramOptions {
     // --a8-activations (with the 8-bit weights it implies): 8-bit activations in the attention projections, the head
     // and the NVFP4 layers' routed experts (Forward's a8; the experts' ExpertActivation::A8, two-term 4-bit rows in prompt calls).
     bool a8                     = false;
+    // --fast-path prompt-pv16 and prompt-int8-scores (Forward::set_prompt_paths).
+    bool prompt_pv16            = false;
+    bool prompt_int8_scores     = false;
     // --lora: the adapter's padded rank (0: none), which sizes its per-call workspace on the route the Program runs.
     std::uint32_t lora_rank     = 0;
     // --dynamic-ablation on (with --ablate and a sidecar gate, docs/ablate.md): each request starts stock; its gate scores

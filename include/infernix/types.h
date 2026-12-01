@@ -284,9 +284,15 @@ enum class FastPath : std::uint8_t {
     // prefills with. Where no expert kernel goes by width a group keeps every prompt's bits and runs on every route.
     // Without it such prompts prefill one call each.
     PrefillGroups,
+    // Inkling 2 prompt calls (BF16 and INT8 KV): P x V accumulates each 64-key unit in FP16 before it joins the row's FP32
+    // sum, where the default route accumulates in FP32 throughout. Columns stay independent of their call.
+    PromptPv16,
+    // Inkling 2 prompt calls over INT8 KV (full-attention visits): the scores' products on int8 tensor cores over the pool's own key
+    // codes, each row's query quantized to int8 per 64 values, where the default route decodes the keys to BF16.
+    PromptInt8Scores,
 };
 
-inline constexpr std::array<FastPath, 40> kFastPaths{
+inline constexpr std::array<FastPath, 42> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -308,7 +314,8 @@ inline constexpr std::array<FastPath, 40> kFastPaths{
     FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
     FastPath::BlockVerification,   FastPath::UniverTrees,
     FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
-    FastPath::PrefillGroups};
+    FastPath::PrefillGroups,       FastPath::PromptPv16,
+    FastPath::PromptInt8Scores};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -352,6 +359,8 @@ inline constexpr std::array<FastPath, 40> kFastPaths{
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
     case FastPath::PrefillGroups: return "prefill-groups";
+    case FastPath::PromptPv16: return "prompt-pv16";
+    case FastPath::PromptInt8Scores: return "prompt-int8-scores";
     }
     return "unknown";
 }

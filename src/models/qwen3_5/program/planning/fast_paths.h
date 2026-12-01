@@ -78,6 +78,8 @@ struct FastPathConfiguration {
     case FastPath::BlockVerification:
     case FastPath::UniverTrees:
     case FastPath::GdnTreeClosedForm:
+    case FastPath::PromptPv16:
+    case FastPath::PromptInt8Scores:
     case FastPath::GumbelSampling: return false;
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:

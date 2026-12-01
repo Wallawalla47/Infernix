@@ -640,6 +640,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Preemption: return true;
     // Prefill groups across width-routed expert jobs: several prompts at once.
     case FastPath::PrefillGroups: return options.max_concurrency > 1;
+    case FastPath::PromptPv16:
+    case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
     case FastPath::BatchedDecode:
     case FastPath::BatchedA8Decode:
     case FastPath::BatchedA4Decode:

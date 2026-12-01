@@ -655,6 +655,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Q8SlicedK:
     case FastPath::GdnConvFused:
     case FastPath::QsaPrepareFused: return false; // Qwen3.8-Flash-Next kernels only
+    case FastPath::PromptPv16:
+    case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive
     // (adaptive-speculation selected), see ExecutionSchedule::adaptive_mtp. A fixed --draft-tokens N
     // drafts N.

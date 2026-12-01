@@ -797,6 +797,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     }
     at.ws  = b_.attention_ws;
     at.out = b_.attention;
+    at.pv16        = prompt_ && prompt_pv16_;
+    at.int8_scores = prompt_ && prompt_int8_scores_;
     if (a8_ && !prompt_) { // the decode route's attention writes W_o's 8-bit inputs (over K2's, read by now)
         at.out8        = b_.x8;
         at.out8_stride = ik::projection_a8_column_words(kQ);

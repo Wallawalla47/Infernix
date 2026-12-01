@@ -462,6 +462,7 @@ public:
           host_(align_256(forward_.upload_words() * 4 * kStagingSlots) +
                 align_256(sizeof(ops::SamplingConfig) * kMaxSampleRows) + 3 * align_256(4 * kMaxSampleRows) +
                 align_256(4)) {
+        forward_.set_prompt_paths(o_.prompt_pv16, o_.prompt_int8_scores);
         const StateLayout& layout = forward_.layout();
         const std::uint32_t pages = pages_per_lane(o_.max_context);
         if (o_.lossless) {
