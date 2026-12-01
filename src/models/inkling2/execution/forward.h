@@ -215,6 +215,23 @@ public:
     void clear_hidden_capture() noexcept { hidden_rows_ = nullptr; }
     [[nodiscard]] const std::vector<std::uint8_t>& hidden_counts() const noexcept { return hidden_counts_; }
 
+    // --dynamic-ablation on (Program::gate_mask_): `lane_on` is a device byte a lane, which every --ablate cut reads
+    // (ops::inkling2::ResidualCut::lane_on). Set once, before any graph captures a call.
+    void set_gate_mask(const std::uint8_t* lane_on) noexcept { gate_mask_ = lane_on; }
+    // Whether the next calls run the cut instances (a lane of the call is cut, or a graph captures it, which any lane
+    // may later replay); false: the plain instances, the stock model's bits for every column. Only with a gate mask.
+    void set_cut_call(bool cut) noexcept { cut_call_ = cut; }
+    // A gate probe (--dynamic-ablation): while armed, the calls copy each of `layers`' output on its last visit at each
+    // column of `columns` to the pinned host rows `host` ([layers][H] BF16, in `layers`' order), on the stream;
+    // gate_captured() counts the copies.
+    struct GateColumn {
+        std::int32_t column = 0;
+        std::uint16_t* host = nullptr;
+    };
+    void set_gate_capture(std::span<const std::uint32_t> layers, std::vector<GateColumn> columns);
+    void clear_gate_capture() noexcept { gate_columns_.clear(); }
+    [[nodiscard]] std::uint32_t gate_captured() const noexcept { return gate_captured_; }
+
     [[nodiscard]] const ForwardBuffers& buffers() const noexcept { return b_; }
     // Points the MoE workspaces' error word (a down CTA's lost count sets kErrorDownStalled there) at `word`, a
     // mapped pinned word the host reads after each round's own synchronization (Program::finish_sample). Called
@@ -252,8 +269,13 @@ private:
     void stage_window(const StateView& s, const VisitState& vs, bool in, cudaStream_t stream) const;
     // DSpark's context features: `rows` (a visit's input, or the final state) into the feature slot of its tap, if any.
     void tap(std::uint32_t visit, const std::uint16_t* rows, cudaStream_t stream) const;
-    // set_hidden_capture's copy of the visit's output (`rows`: where its successor's entry wrote it).
+    // set_hidden_capture's and set_gate_capture's copies of the visit's output (`rows`: where its successor's entry
+    // wrote it).
     void capture_hidden(std::uint32_t visit, const std::uint16_t* rows, cudaStream_t stream);
+    [[nodiscard]] bool capturing() const noexcept { return hidden_rows_ != nullptr || !gate_columns_.empty(); }
+    // A lane's --ablate cut on `visit` (Parameters::ablate_cut: its layer's alpha on that pass), with
+    // --dynamic-ablation's mask: none in a plain call.
+    [[nodiscard]] ops::inkling2::ResidualCut ablate_cut(std::uint32_t visit, AblateParameters::Lane lane) const noexcept;
 
     // A lane's columns in the call.
     struct CallLane {
@@ -293,6 +315,11 @@ private:
     std::uint16_t* hidden_rows_ = nullptr;
     std::int32_t hidden_column_ = 0;
     std::vector<std::uint8_t> hidden_counts_;
+    const std::uint8_t* gate_mask_ = nullptr;
+    bool cut_call_                 = false;
+    std::vector<std::uint32_t> gate_layers_;
+    std::vector<GateColumn> gate_columns_;
+    std::uint32_t gate_captured_ = 0;
 
 public:
     // The expert prefetch (design §10.5): a decode call of at most kGuessColumns columns runs the next visit's router on

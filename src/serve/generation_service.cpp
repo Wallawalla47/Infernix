@@ -399,6 +399,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.artifact_path            = options.artifact_path;
     engine_options.lora_path                = options.lora_path;
     engine_options.ablate_sidecar_path      = options.ablate_sidecar_path;
+    engine_options.dynamic_ablation         = options.dynamic_ablation;
     engine_options.chat_template_path       = options.chat_template_path;
     engine_options.ngram_volume_path        = options.ngram_volume_path;
     engine_options.ngram_residency          = options.ngram_residency;
@@ -775,6 +776,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.cache_created_prompt_tokens = result.cache_created_prompt_tokens;
     outcome.prefix_reuse_path           = result.prefix_reuse_path;
     outcome.speculative                 = std::move(result.speculative);
+    outcome.ablation_gate               = result.ablation_gate;
     outcome.expert_cache                = result.expert_cache;
     outcome.ngram_archive               = result.ngram_archive;
     if (prefix_misses_ != nullptr && !prepared.prompt_ids.empty()) {
@@ -844,12 +846,16 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     outcome.chat_template_applied = request.apply_chat_template;
     outcome.top_k                 = request.top_k;
     std::vector<infernix::TokenId> tokens;
+    bool prompt_thinking = false;
     try {
         if (request.apply_chat_template) {
             // The prompt /v1/chat/completions would prefill for the same turns, generation prompt
             // included: the same semantics, translation and Engine::prepare.
             const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request.chat, options_);
             outcome.enable_thinking                 = semantics.enable_thinking;
+            // --dynamic-ablation's form, as the frontend renders it: off for effort none, or thinking off without one.
+            prompt_thinking = semantics.reasoning_effort ? *semantics.reasoning_effort != infernix::ReasoningEffort::None
+                                                         : semantics.enable_thinking != false;
             infernix::PromptInput input = to_prompt_input(request.chat, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
                 throw std::invalid_argument("scoring takes text only");
             });
@@ -879,6 +885,8 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     infernix::ScoreOptions score_options;
     score_options.top_k                = request.top_k;
     score_options.prompt_hidden_states = request.hidden_states;
+    score_options.prompt_templated     = request.apply_chat_template; // --dynamic-ablation reads a templated prompt
+    score_options.prompt_thinking      = prompt_thinking;
     infernix::ScoreResult result;
     {
         // The scoring Engine's turn, in arrival order (ScoreQueue): a request whose client disconnects, or that is
@@ -939,6 +947,7 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     }
     outcome.hidden_states       = std::move(result.hidden_states);
     outcome.hidden_state_layers = result.hidden_state_layers;
+    outcome.ablation_gate       = result.ablation_gate;
     return outcome;
 }
 

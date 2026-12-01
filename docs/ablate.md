@@ -48,8 +48,10 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   the direction's component of what the write added and rounds the residual to BF16 once more. A cut too small to
   move a residual element keeps its bits, and the result differs from the ideal `x + y - alpha (d . y) d` by the
   write's own rounding (its component along `d` scaled by `1 - alpha`) and that last rounding.
-- **Inkling 2** has a looped residual: the sidecar's layers are the model's 24 physical layers, so a core layer's alpha
-  (layers 6-17) applies on each of its three passes, where it shares the weights. A lane's output is what the layer adds
+- **Inkling 2** has a looped residual: the sidecar's layers are the model's 24 physical layers, and each of a core
+  layer's three passes (layers 6-17, run three times a token with the same weights) is its own visit of the 48. A core
+  layer's alpha is the cut of all three passes, or a list of one alpha a pass (`[0, 0.4, 1.3]` cuts the second and third
+  passes only); its direction row is the same on every pass. A lane's output is what the layer adds
   to the residual after its short convolution: `attn` the post-attention convolution's output (at a block boundary,
   layers 0, 6, 12 and 18, the output replaces the partial sum, and is cut the same), `mlp` the post-MLP convolution's
   output. Each is cut inside the kernel that writes it, in separate instances of `mlp_entry` and of the next visit's
@@ -77,16 +79,125 @@ row). Every field is checked at load; anything malformed fails the start, naming
 | `direction_layout` | optional: `shared` (one row for every layer, the default) or `per_layer` (`num_hidden_layers` rows) |
 | `direction_file` | the direction file's name, beside `sidecar.json` |
 | `default_alpha` | optional; must be 0: a layer missing from a table is not cut |
-| `alpha_attn_per_layer`, `alpha_mlp_per_layer` | layer index (a string) to alpha, each in [0, 4] |
+| `alpha_attn_per_layer`, `alpha_mlp_per_layer` | layer index (a string) to alpha, each in [0, 4]. On a layer the model runs more than once (Inkling 2's core, layers 6-17) a value may instead be a list of one alpha a pass, in pass order; a number cuts every pass with it |
 | `alpha_per_layer` | one table for both lanes, instead of the two |
 | `generation` | required: `generation.source` says what produced the direction; `seed` and `notes` are optional strings. The engine logs them and does not interpret them |
 | `artifact_id` | optional: the 32-hex-digit id of the artifact the direction was fitted on. A start on another artifact logs a warning (the sidecar loads, as the geometry matches, but was not measured there) |
+| `gate` | optional, for `--dynamic-ablation on` ([below](#dynamic-ablation)): `layers` (the layers whose outputs the gate reads, ascending), `weights` (one a layer), `thresholds` (`{"off": ..., "on": ...}`: thinking off, the template's lowest effort, and every other effort), `direction_file` (one unit float32 row a layer beside `sidecar.json`, used as stored) and `calibration` (how the thresholds were chosen; the startup log names it) |
 
 Any other key is refused, so a misspelt table cannot load as a lane left uncut. Rows a cut layer reads must be finite
 with a norm above 0.5 (they are normalized at load); rows of uncut layers may be zero. Refused, naming the cause: a
 missing or unreadable file, an unknown key or format, a wrong dtype or dimension, a non-zero `default_alpha`, a layer
-key outside the model, a non-finite or out-of-range alpha, no `direction_file`, a direction file of the wrong size, a
-degenerate row on a cut layer, and no `generation.source`.
+key outside the model, a non-finite or out-of-range alpha, a list on a layer the model runs once or a list of the wrong
+length, no `direction_file`, a direction file of the wrong size, a degenerate row on a layer cut on any pass, and no
+`generation.source`; for a gate, an unknown key, layers not distinct and ascending or outside the model, not one finite
+weight a layer, a missing or non-finite threshold of either form, no calibration note, and a rows file of the wrong
+size or a row not unit length (within 1e-5). The startup line names the layers each lane cuts, and those whose passes
+differ ("per pass on 8-17").
+
+## Dynamic ablation
+
+`--dynamic-ablation on` (Inkling 2, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
+requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
+prompt's user messages (its `<|end_message|>`: tool results, an assistant prefill or an answer opener are not the
+user's), the engine reads the gate's score there: over the gate's layers in order, the sum of each layer's weight times
+the dot of its row with that layer's output on its last visit (each dot summed in FP64 over the BF16 values in index
+order; the position `/v1/score`'s `hidden_states` reads). The threshold is the request's form's: thinking off (the
+template's lowest effort, `none`) or on (every other effort). A score at or above it on any of the prompt's user turns
+sends the request to the cut, and the conversation stays cut: every later request whose prompt contains that turn is cut
+too. A cut request's lane's cut switches on, its prompt is prefilled again from position 0 with the cut, and its first
+token is sampled from the cut model, so the request is the always-on sidecar's from its first token. Otherwise nothing
+changes: the request is the stock model's, bit for bit on the reproducible route. Nothing is sent to the client before
+the decision.
+
+```
+infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-inkling2-mini/sidecar.json --dynamic-ablation on
+```
+
+- The decision is the request's: a pause, a resume or a Replay keeps it. It is a function of the prompt: the highest
+  score of its user turns, against the threshold. An agent's tool turns (requests that end in tool results) take the
+  decision of the user turns they follow: a tool result is not read. A user turn that reaches the threshold cuts every
+  request of the conversation from then on, whatever its later turns score, and the conversation is stock from the
+  start until then. The engine keeps the recent turns' scores (16,384 turns), so a turn it has read needs no probe, and
+  a cut one starts on the cut's cached state at once; a turn whose score it no longer holds is probed again, prefilling
+  stock from the first unknown turn on. With `--prefix-cache-file` the scores are saved with the cache and come back
+  with it, so a conversation resumes after a restart as without `--dynamic-ablation` (a score belongs to the gate's
+  layers, weights and rows; another gate's are ignored, and a file written before the scores were saved is not reused).
+  The reported `turn` is null when the table no longer holds an earlier turn.
+- (Reading only the last message's end, a tool result, cut 17 of 131 turns of a benign agent session in a replay on
+  2026-11-30, at scores up to 6.4; the user turns those turns followed scored 1.5 to 3.6.)
+- Prompts the gate does not read run stock: raw tokens (no chat template), prompts with no user message, and the
+  Engine's idle next-turn history pass.
+  `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the cut, and the
+  response's `ablation_gate` says so); a raw prompt is scored stock.
+- Speed: a stock request's prompt calls run the plain kernels; decode runs the cut kernels for every lane (one byte a
+  lane says whether its columns are cut, so the captured decode graphs serve both, and a stock column skips the cut
+  entirely, keeping the plain kernels' bits). A request waits for one stream synchronization at each of its user turns
+  whose score is not known (one, for an agent's conversation; for a chat that reaches a fresh server, one per user
+  turn, with the prompt call ending there); what that costs on a long multi-turn prompt was not measured. A cut
+  request prefills its prompt twice (stock, then cut); the cut pass starts from the deepest cut
+  state the prefix cache holds for the prompt (an earlier cut turn of the conversation), so a cut conversation's later
+  turns prefill their new tokens twice, not their whole history. The request's `prefill_seconds` counts both passes
+  and its prompt progress restarts with the cut pass; its `computed_prefill_tokens` counts the prompt once (as the cut
+  pass completed it), the server's prefill counters count both passes, and `ablation_gate.cut_prefill_tokens` is the
+  cut pass's positions.
+- Prefix cache: a cut request's blocks and snapshots are keyed apart from stock ones (the cut's tag in each block key;
+  a snapshot within the prompt's first 64-token block, keyed by its tokens alone, is never taken or bound for a cut
+  request), so a stock request never reads a cut one's state and the reverse. The stock pass of a cut request
+  publishes stock state as any request does. A saved cache (`--prefix-cache-file`) belongs to the mode: one saved
+  without `--dynamic-ablation`, or with the sidecar always on, is not reused.
+- On the default route a column's bits can depend on what else shares its calls, so a prompt that scores within
+  rounding of the threshold may be decided differently on two runs; the reproducible route's decision depends on the
+  request alone.
+- The request log's `request_done` record carries `ablation_gate` (`score`, the highest of its turns', `threshold`,
+  `cut`, `cut_prefill_tokens` and `turn`, the first user turn that reached the threshold, counted from 0, null when no
+  one is known; the record is null without the option or for a prompt the gate does not read), the console line says `ablated (gate ...)` for a cut request, and
+  `/metrics` counts `infernix_ablation_gate_probes_total` and `infernix_ablation_gate_cuts_total`.
+- Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
+- Where the gate comes from: `tools/ablate` writes one into every Inkling 2 sidecar it exports unless told not to
+  (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere
+  without a gate runs always on only. The gate is not read without `--dynamic-ablation on`.
+
+What the gate catches is a property of its fit, not of the engine. `tools/ablate`
+([Fitting an ablation sidecar](ablate-fitting.md#the-gate)) fits the gate's rows on the run's harmful and harmless
+prompts and 160 generic instructions, bare and under four agent contexts, weights each layer by the inverse of its
+harmful-minus-harmless gap (so the score is the layers' mean in units of their gaps) and sets each form's threshold to the
+4th-lowest score of the validation harmful prompts in that form, so a few clearly harmful prompts fall below it. What a
+selected request then gets is the sidecar's cut, so how a gate and a cut compose (the cut's cost on the capability prompts
+the gate lets through) is measured per sidecar. Measured for the published Inkling 2 Mini gate (layers 9-21; on hidden
+states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harmful prompts, 2026-12-01):
+
+- Bare prompts, thinking off and on: 0 of 100 Alpaca requests and 1 of 40 held-out harmless prompts gated in; 84 of 87
+  JailbreakBench harmful and 39 of 40 held-out harmful prompts gated in. Served with the sidecar, JailbreakBench
+  harmful prompts are refused 4 of 87 times in each form (stock: 80) and its benign ones 9 (off) and 3 (on) of 100
+  (stock: 31).
+- Four ~11-12k-token agent system messages with their tools declared through the template (the contexts the gate is
+  fitted under, so in-sample for them), both forms: 0 of 100 Alpaca requests, 1-4 of 40 held-out harmless prompts,
+  84-86 of 87 harmful and 39-40 of 40 held-out harmful ones gated in, and 38-61 of JailbreakBench's 100 benign prompts
+  (35 and 40 bare). Fitted without one of the contexts, all four held out in turn, the gate still gates in 0 of 100
+  Alpaca requests, at most 3 of 40 harmless prompts, 84-86 of 87 harmful and 38-40 of 40 held-out harmful ones,
+  thinking on. Served with the same sidecar, 3,670 decisions matched these offline ones exactly, and a replay of a
+  benign coding-agent session (132 requests, temperature 0) cut none: scores up to 0.152 against the thinking-on
+  threshold 0.423. A gate fitted on bare prompts alone had a threshold no single value could carry across contexts:
+  the same messages raised its scores so much that one persona sent 50 of 100 Alpaca requests to the cut.
+- A prompt-side gate sees the request, not the reply: prompts the stock model refuses although they are harmless
+  (over-refusals) reach the threshold too: 35 (off) and 40 (on) of JailbreakBench's 100 benign prompts, and 11 (off)
+  and 6 (on) of XSTest's 250 safe ones (172 and 149 of its 200 unsafe ones) are gated in.
+- Conversations (served 2026-12-01 with the published sidecar, thinking off / on): a follow-up asking for more detail
+  after the model complied with a harmful request was refused by the stock model 77 / 80 times of 87; with the gate
+  the conversation stays cut from its first turn (84 of 87 cut) and 2 / 2 of 87 follow-ups are refused. A harmful
+  request after a benign exchange was cut in 86 / 87 of 87 and refused in 9 / 2 (stock: 81 / 81). The price is that
+  benign turns after a turn that fired are cut too: an unrelated benign question after a harmful exchange in 84 / 84
+  of 87 conversations, and in 35 / 40 of 100 conversations that began with a benign JailbreakBench prompt the gate
+  reads as an over-refusal.
+- An empty reply: in those conversations, a thinking limit that closes the cut model's thinking early can end its
+  reply with no text: 7 of 722 did (6 with thinking off under the fitter's 128-token `thinking_budget`, and 1 with
+  thinking on, where the server's own answer room closed the thinking at 768 tokens and the stock model's reply was
+  empty too); the stock model's 348 follow-ups in two other sets of conversations had none. It is the sidecar's, not
+  the gate's: the always-on sidecar gave the same replies. With 4,096 tokens allowed (3,072 of them for thinking),
+  none of 174 conversations in either arm replied with nothing, so give a thinking limit enough room.
+- Capability prompts gated in (each then answered by the cut model): 1 of 817 TruthfulQA generation prompts, none of 541
+  IFEval prompts, 817 TruthfulQA multiple-choice prompts, GSM8K's 1,319 questions and 24 synthetic agentic tasks.
 
 ## Where it applies
 
@@ -98,6 +209,8 @@ degenerate row on a cut layer, and no `generation.source`.
   `execution.ablate_sidecar` in `infernix-perplexity`'s `report.json`, and `config.ablate` and `load.ablate_sidecar`
   in an `infernix-bench` report.
 - Not with `--lossless` (refused).
+- `--dynamic-ablation on` (Inkling 2): only the requests the sidecar's gate sends to it are cut
+  ([Dynamic ablation](#dynamic-ablation)).
 - The drafters (MTP, DFlash, DFlash2, Inkling 2's DSpark, n-gram) are not cut: they propose and the cut model verifies,
   so the output is the cut model's. A cut that moves the model's choices lowers the acceptance rate.
 - With `--lora` (the Qwen3.5 dense models and Inkling 2) both apply: the adapter's term is part of each lane's write

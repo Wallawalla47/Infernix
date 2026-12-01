@@ -53,6 +53,7 @@ struct GenerationOutcome {
     std::uint32_t reused_prompt_tokens    = 0;
     std::uint32_t cached_block_tokens     = 0;
     std::optional<std::uint32_t> cache_created_prompt_tokens;
+    std::optional<infernix::AblationGateDecision> ablation_gate; // --dynamic-ablation on (GenerationResult)
     infernix::PrefixReusePath prefix_reuse_path = infernix::PrefixReusePath::Root;
     infernix::GenerationTimings timings;
     infernix::GenerationEngineTiming engine_timing;

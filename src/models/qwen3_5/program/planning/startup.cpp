@@ -620,7 +620,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         const models::AblateSidecarBinding* ablate = parameters.model.ablate();
         const auto reserve_cut_output = [&](WorkspaceLayoutBuilder& at, std::size_t layer,
                                             models::AblateParameters::Lane lane) {
-            if (ablate != nullptr && ablate->sidecar.alpha_for(static_cast<std::uint32_t>(layer), lane) != 0.0F) {
+            if (ablate != nullptr && ablate->sidecar.lane_cut(static_cast<std::uint32_t>(layer), lane)) {
                 (void)at.alloc(DType::BF16, {dimension(config.hidden_size), last});
             }
         };

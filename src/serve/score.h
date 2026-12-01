@@ -59,6 +59,8 @@ struct ScoreOutcome {
     // ScoreRequest::hidden_states: [layers][hidden_size] layer-major (ScoreResult::hidden_states); empty otherwise.
     std::vector<float> hidden_states;
     std::uint32_t hidden_state_layers = 0;
+    // --dynamic-ablation on, a templated prompt: the gate's decision (the response's `ablation_gate`); unset otherwise.
+    std::optional<infernix::AblationGateDecision> ablation_gate;
 };
 
 // Validates the whole body before anything runs: an unknown field, a missing choice or an

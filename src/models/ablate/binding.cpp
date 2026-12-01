@@ -1,43 +1,64 @@
 #include "models/ablate/binding.h"
 
 #include <cstddef>
+#include <cstdio>
 #include <string>
 
 namespace infernix::models {
 namespace {
 
-// "8-47" for a contiguous run of cut layers, "8-20, 30" otherwise; "none" when the lane is uncut.
-std::string layer_ranges(const artifact::AblateSidecar& sidecar, const artifact::AblateSidecar::Lane lane) {
+// "8-47" for a contiguous run of the layers `pick` holds, "8-20, 30" otherwise; empty when it holds none.
+template <class Pick> std::string layer_ranges(const std::uint32_t n_layers, const Pick& pick) {
     std::string out;
     std::uint32_t l = 0;
-    while (l < sidecar.n_layers) {
-        if (sidecar.alpha_for(l, lane) == 0.0F) {
+    while (l < n_layers) {
+        if (!pick(l)) {
             ++l;
             continue;
         }
         const std::uint32_t first = l;
-        while (l < sidecar.n_layers && sidecar.alpha_for(l, lane) != 0.0F) { ++l; }
+        while (l < n_layers && pick(l)) { ++l; }
         if (!out.empty()) { out += ", "; }
         out += std::to_string(first);
         if (l - 1 != first) { out += "-" + std::to_string(l - 1); }
     }
-    return out.empty() ? "none" : out;
+    return out;
+}
+
+// "16 layers (8-23)", "16 layers (8-23; per pass on 8-17)" or "0 layers (none)".
+std::string lane_summary(const artifact::AblateSidecar& sidecar, const artifact::AblateSidecar::Lane lane) {
+    const std::string cut = layer_ranges(sidecar.n_layers, [&](std::uint32_t l) { return sidecar.lane_cut(l, lane); });
+    const std::string per_pass =
+        layer_ranges(sidecar.n_layers, [&](std::uint32_t l) { return sidecar.per_pass(l, lane); });
+    return std::to_string(sidecar.layers_cut(lane)) + " layers (" + (cut.empty() ? "none" : cut) +
+           (per_pass.empty() ? "" : "; per pass on " + per_pass) + ")";
 }
 
 } // namespace
 
-AblateSidecarBinding bind_ablate(const std::filesystem::path& path, std::uint32_t layers, std::uint32_t hidden_size) {
-    return AblateSidecarBinding{.path = path, .sidecar = artifact::AblateSidecar::load(path, layers, hidden_size)};
+AblateSidecarBinding bind_ablate(const std::filesystem::path& path, std::uint32_t layers, std::uint32_t hidden_size,
+                                 const std::span<const std::uint32_t> layer_passes) {
+    return AblateSidecarBinding{.path    = path,
+                                .sidecar = artifact::AblateSidecar::load(path, layers, hidden_size, layer_passes)};
 }
 
 std::string AblateSidecarBinding::describe() const {
     using Lane = artifact::AblateSidecar::Lane;
     std::string line = std::string(sidecar.per_layer_direction ? "a per-layer direction" : "one shared direction") +
-                       ", attn lane " + std::to_string(sidecar.layers_cut(Lane::Attn)) + " layers (" +
-                       layer_ranges(sidecar, Lane::Attn) + "), mlp lane " +
-                       std::to_string(sidecar.layers_cut(Lane::Mlp)) + " layers (" + layer_ranges(sidecar, Lane::Mlp) +
-                       ")";
+                       ", attn lane " + lane_summary(sidecar, Lane::Attn) + ", mlp lane " +
+                       lane_summary(sidecar, Lane::Mlp);
     if (!sidecar.generation.empty()) { line += "; " + sidecar.generation; }
+    if (const auto& gate = sidecar.gate) {
+        char tau[96];
+        std::snprintf(tau, sizeof(tau), "thresholds %.6g (thinking off) / %.6g (on)", gate->threshold_off,
+                      gate->threshold_on);
+        const std::string layers = gate->layers.size() == 1
+                                       ? "layer " + std::to_string(gate->layers.front())
+                                       : "layers " + std::to_string(gate->layers.front()) + "-" +
+                                             std::to_string(gate->layers.back()) + " (" +
+                                             std::to_string(gate->layers.size()) + ")";
+        line += "; gate: " + layers + ", " + tau + " (" + gate->calibration + ")";
+    }
     return line;
 }
 

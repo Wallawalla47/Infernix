@@ -361,6 +361,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--chat-template FILE` | use a local Jinja template | artifact template |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: its `sidecar.json`, with the direction file it names beside it. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
+| `--dynamic-ablation on\|off` | `on` (Inkling 2, a sidecar with a `gate`): the prompt runs on the stock model unless the gate, read at the end of each of its user messages, sends it to the cut ([Dynamic ablation](ablate.md#dynamic-ablation)); `off`: `--ablate` cuts every prompt | `off` |
 | `--no-thinking` | disable thinking | template default |
 | `--thinking-budget N` | positive model-origin thinking-token cap; omitted means unlimited | unset |
 | `--reasoning-loop off\|stop\|conclude` | end the reply or close the thinking when it keeps repeating whole passages, or one line with only its numbers changing (Inkling 2 has no guard and refuses `stop` and `conclude` at startup) | `off` |

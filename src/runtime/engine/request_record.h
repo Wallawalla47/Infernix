@@ -252,6 +252,7 @@ struct RequestRecord {
     std::optional<std::uint32_t> cache_created_prompt_tokens;
     std::optional<PromptReadout> readout;
     std::vector<ConstrainedDraw> constrained_draws;
+    std::optional<AblationGateDecision> ablation_gate; // --dynamic-ablation (the Program's finish or abort)
 
     std::mutex mutex;
     std::condition_variable cv;

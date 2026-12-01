@@ -547,22 +547,28 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->token_ids     = std::move(rendered.ids);
     data->tools         = impl_->tool_names(input.options);
     data->answer_opened = input.options.open_answer;
+    data->gateable      = input.options.continuation != PromptContinuationMode::NextTurnHistory;
+    // The rendered effort (context()): "none" for an explicit none, or thinking turned off without an effort.
+    data->gate_thinking = input.options.reasoning_effort ? *input.options.reasoning_effort != ReasoningEffort::None
+                                                         : input.options.enable_thinking != false;
     // The prefix cache's keys: each image's content key accumulated into every block at or past its first token's.
     {
         namespace pc         = runtime::prefix_cache;
         const std::size_t blocks = data->token_ids.size() / pc::kBlockTokens;
         if (!data->images.empty()) {
+            // The cumulative key of the images through each one, and then each block's: the last image begun before its end.
+            std::uint64_t through = 0;
+            for (const PromptImage& image : data->images) {
+                check_control(control);
+                through = image_prefix_key(through, image);
+                data->image_prefix_keys.push_back(through);
+            }
             data->block_extras.resize(blocks);
-            std::uint64_t cumulative = 0;
-            std::size_t next         = 0;
+            std::size_t next = 0;
             for (std::size_t block = 0; block < blocks; ++block) {
                 const std::uint64_t end = static_cast<std::uint64_t>(block + 1) * pc::kBlockTokens;
-                while (next < data->images.size() && data->images[next].first_token < end) {
-                    check_control(control);
-                    cumulative = image_prefix_key(cumulative, data->images[next]);
-                    ++next;
-                }
-                data->block_extras[block] = cumulative;
+                while (next < data->images.size() && data->images[next].first_token < end) { ++next; }
+                data->block_extras[block] = next == 0 ? 0 : data->image_prefix_keys[next - 1];
             }
         }
         data->block_hashes = pc::block_lookup_hashes(data->token_ids, data->block_extras);

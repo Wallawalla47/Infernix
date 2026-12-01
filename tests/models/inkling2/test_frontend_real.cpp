@@ -390,6 +390,21 @@ int main() {
             }
             check(placed && count == 16, "each image's placeholder expands to its cells' tokens after <|content_image|>");
             check(images.size() == 2 && images[0].first_token < images[1].first_token, "images keep their order");
+            // The key of the images through each (what --dynamic-ablation's decision keys add): its image and every one
+            // before it.
+            {
+                const std::vector<std::uint64_t>& keys = prepared.data().image_prefix_keys;
+                PromptInput other = pictures;
+                other.messages.back().parts.back().media = media_of(0); // another second image
+                const std::vector<std::uint64_t> second = seeing.prepare(other).data().image_prefix_keys;
+                other = pictures;
+                other.messages.back().parts.front().media = media_of(1); // another first image
+                const std::vector<std::uint64_t> first = seeing.prepare(other).data().image_prefix_keys;
+                check(keys.size() == 2 && second.size() == 2 && first.size() == 2 && keys[0] != keys[1] &&
+                          second[0] == keys[0] && second[1] != keys[1] && first[0] != keys[0] && first[1] != keys[1],
+                      "an image key covers its image and the ones before it");
+                check(seeing.prepare(question).data().image_prefix_keys.empty(), "a text prompt has no image keys");
+            }
             const infernix::PromptSummary summary = prepared.summary();
             check(summary.has_media && summary.media.size() == 2 && summary.media[0].width == 83 &&
                       summary.media[0].height == 57,

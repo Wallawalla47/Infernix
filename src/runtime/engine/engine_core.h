@@ -1031,6 +1031,11 @@ private:
         result.timings                 = request->generation_timings;
         result.timings.prepare_seconds = request->prepare_seconds;
         result.speculative             = std::move(request->speculative_stats);
+        result.ablation_gate           = request->ablation_gate;
+        if (request->ablation_gate) {
+            ++cumulative_stats_.ablation_gate_probes;
+            if (request->ablation_gate->cut) { ++cumulative_stats_.ablation_gate_cuts; }
+        }
         result.expert_cache            = request->expert_cache;
         result.cache_created_prompt_tokens = request->cache_created_prompt_tokens;
         result.thinking                = request->output.thinking_stats();
@@ -1153,6 +1158,7 @@ private:
                 note_device_error_after_release(aborted.device_error);
                 request->generation_timings = aborted.timings;
                 request->speculative_stats  = std::move(aborted.speculative);
+                if constexpr (requires { aborted.ablation_gate; }) { request->ablation_gate = aborted.ablation_gate; }
             }
             complete_error(request, failure);
             remove_completed_slot(lane);
@@ -1241,6 +1247,7 @@ private:
             request->generation_timings = finished.timings;
             request->speculative_stats  = std::move(finished.speculative);
             request->constrained_draws  = std::move(finished.constrained_draws);
+            if constexpr (requires { finished.ablation_gate; }) { request->ablation_gate = finished.ablation_gate; }
             request->expert_cache                = finished.expert_cache;
             request->cache_created_prompt_tokens = finished.cache_created_prompt_tokens;
             request->terminal_reason.reset();
@@ -1293,6 +1300,7 @@ private:
             note_device_error_after_release(aborted.device_error);
             request->generation_timings = aborted.timings;
             request->speculative_stats  = std::move(aborted.speculative);
+            if constexpr (requires { aborted.ablation_gate; }) { request->ablation_gate = aborted.ablation_gate; }
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             if (auto published = commit_output(lane, request, true)) {
                 append_output(request, std::move(*published));
@@ -1664,10 +1672,22 @@ private:
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
+        // A Program that rewinds a prompt after the unit (Inkling 2's --dynamic-ablation: a gated prompt prefilled again
+        // with the cut) takes those positions back, so the prompt's progress, the scheduler's remaining work and the
+        // final computed count follow the pass that completes it.
+        bool rewound = false;
+        if constexpr (requires { progress.rewound_prompt_tokens; }) {
+            if (progress.rewound_prompt_tokens > request->computed_prompt_tokens ||
+                (progress.complete && progress.rewound_prompt_tokens != 0)) {
+                throw std::logic_error("prefill unit rewound more than the request computed, or completed");
+            }
+            request->computed_prompt_tokens -= progress.rewound_prompt_tokens;
+            rewound = progress.rewound_prompt_tokens != 0;
+        }
         if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
             throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
         }
-        if (progress.processed_prompt_tokens != 0) {
+        if (progress.processed_prompt_tokens != 0 || rewound) {
             request->last_progress = Clock::now();
             publish_prompt_progress(request);
             publish_progress_observation(request);

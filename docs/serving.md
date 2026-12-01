@@ -2064,6 +2064,7 @@ log-likelihood requests of evaluation harnesses such as lm-evaluation-harness.
 | `prompt` | A string. With the template it is one user message. |
 | `messages` | Chat Completions turns, text only (`score_text_only` otherwise). Needs `apply_chat_template: true`. Exactly one of `prompt` and `messages`. |
 | `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `chat_template_kwargs` | Template options, parsed as on `/v1/chat/completions`. Refused when `apply_chat_template` is false (`template_option_without_template`). |
+| `tools` | Tool declarations, parsed as on `/v1/chat/completions`, rendered by the chat template (a scored agent prompt). Needs `apply_chat_template: true` (`tools_need_template`); nothing is called or generated. |
 | `continuation` | **Required**, non-empty. Encoded as raw text after the prompt; each of its tokens is one scored position. Position 0 is the prompt's own next-token distribution, whatever the continuation's first token is. Raw text (here and a raw `prompt`) encodes a special token's text as that token on every model, as Hugging Face's tokenizers do by default: on Inkling 2, whose chat prompt ends after a closed message, a continuation that starts with `<\|message_model\|><\|content_text\|>` scores the reply header at positions 0 and 1 and the answer's first token at position 2. |
 | `top_k` | `0` to `256`: the most probable tokens returned per position, in descending order. Above `256` is refused (`top_k_out_of_range`), never narrowed. |
 | `hidden_states` | Optional, `true` or `false` (default). `true` also returns every layer's hidden state at the prompt's last token, the position whose distribution is position 0 (below). Not on `--lossless` (`invalid_score_request`). |
@@ -2116,6 +2117,12 @@ visit (the 24 physical layers, a core layer's on the loop's third pass). It is w
 [fitting an ablation sidecar](ablate-fitting.md) measures directions from; the scores are the same with and without
 it. A 27B's rows are 64 x 5,120 numbers, so the response grows by a few MB.
 
+Under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) a request with `apply_chat_template`
+true is gated as a generation request is: the response then carries `ablation_gate`, `{"score", "threshold", "cut",
+"cut_prefill_tokens", "turn"}` (the highest score of the prompt's user turns, and the first turn that reached the
+threshold), and with `cut` true every value above is the cut model's (the window scored again with it). A raw prompt
+is scored on the stock model and the response has no `ablation_gate`.
+
 ## Authentication and CORS
 
 Pass `--api-key VALUE` to require the same value as an OpenAI bearer token or Anthropic
@@ -2146,6 +2153,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--chat-template FILE` | replace the artifact's chat template at startup; it must be one the target accepts | artifact template |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: `sidecar.json` and the direction file it names, cutting one direction from the residual writes of the layers and lanes it lists. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
+| `--dynamic-ablation on\|off` | `on` (Inkling 2, with `--ablate` and a sidecar that has a `gate`): each request runs on the stock model unless the gate, read at the end of each of its user messages, sends it to the cut, which it then prefills again with, and its conversation's later requests stay cut ([Dynamic ablation](ablate.md#dynamic-ablation)); `off`: `--ablate` cuts every request | `off` |
 | `--claude-code-prompt as-sent\|local` | Anthropic Messages from Claude Code: use its System prompt as sent, or replace its Claude-specific parts with a short local-agent preamble ([Anthropic Messages](#anthropic-messages)) | `as-sent` |
 | `--rope-yarn-factor F` | startup-fixed runtime YaRN factor, finite `[1,4]`; extends allowed ceiling only; Inkling 2 refuses it (no RoPE: it reaches 1,048,576 positions natively) | `1` |
 | `--max-context N\|auto` | logical context ceiling of each sequence. `auto` sizes it at startup to the largest context whose smallest reservation fits beside the weights (what `--plan` reports as `max_context`), within the model's positions, so one request may fill the KV cache; startup logs the value and `/v1/models` and `/metrics` report it. With it the KV capacity defaults to `auto` (also with `--no-prefix-reuse`), and an explicit `--kv-capacity N` is its ceiling. Qwen3.5-family models whose experts stay in VRAM (the 27Bs, the 35B-A3B); offloaded experts and Qwen3.8-Flash-Next refuse it, as the KV cache would take their expert cache's VRAM. Inkling 2: the lanes share one KV pool, so `auto` is the largest context one request holds beside the weights (a pool of that one context), on the 64-token page grid, up to 1,048,576 | `8192` |
@@ -2448,6 +2456,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_spec_decode_{rounds,draft_tokens,accepted_tokens,fallback_steps}_total` | Live native speculative work, including MTP and DFlash/DFlash2 |
 | `infernix_expert_cache_frames`, `infernix_expert_cache_{routed,hits,promotions,landed,cpu_served}_total` | The VRAM expert cache of an offloaded-expert model (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): frames backed now (one expert each), routed (layer, expert) uses, those served from a frame, experts copied into frames by the policy or adopted from staged misses, and misses computed by the CPU expert team; absent for other models |
 | `infernix_{preemptions,snapshot_restores,replay_restores}_total` | Pressure pauses and recovery routes; a snapshot restore resumed from a cache snapshot at the paused frontier, a replay restore recomputed history (a request paused before its first prefill chunk counts as neither) |
+| `infernix_ablation_gate_probes_total`, `infernix_ablation_gate_cuts_total` | `--dynamic-ablation on`: finished requests whose gate was read, and those of them it sent to the sidecar's cut ([Dynamic ablation](ablate.md#dynamic-ablation)) |
 | `infernix_{root,prefix}_selections_total` | Initial bindings from the root and from a prefix-cache snapshot |
 | `infernix_device_kv_{used,capacity}_pages`, `infernix_device_state_{used,capacity}_slots` | Physical Main KV and StateImage occupancy; cached blocks and snapshots also occupy these pools |
 | `infernix_prefix_cache_{blocks,device_blocks,evictable_blocks,snapshots}` | Prefix-cache tree blocks (Device or Host), those resident in Device KV, the Device ones no request holds, and state snapshots; zero without the cache |
@@ -2674,7 +2683,7 @@ they do not infer request behavior from process-global counter deltas.
 | `server_start` | artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities, prompt-attention kernel and n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, unified Host context capacity and occupancy, KV sizing ledger, CUDA Graph allowance, CUDA/GPU environment, redacted argv, and the `--config` file's path and redacted options (`null` without one) |
 | `request_start` | protocol, `label`, resolved sampler and seed, requested reasoning effort, actual initial thinking mode and optional budget, Responses semantic-change flag, output budget, stream/message/tool shape, and on Chat Completions `reasoning_missing` and `reasoning_restored` (`{"tool_call": N, "answer": N}`, as `infernix_chat_reasoning_*_total` counts them; `null` on the other protocols) |
 | `request_rejected` | parsed request shape, `label`, requested reasoning effort, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
-| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `prefix_miss`, tool-call parse diagnostics, preemption/recovery counters, thinking-budget application counters, unrounded request-stage seconds, per-request Engine Host exposure, and complete speculative-decoding counters including n-gram and draft-archive counters |
+| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `prefix_miss`, tool-call parse diagnostics, preemption/recovery counters, thinking-budget application counters, unrounded request-stage seconds, per-request Engine Host exposure, complete speculative-decoding counters including n-gram and draft-archive counters, and `ablation_gate` (`--dynamic-ablation on`: `{"score", "threshold", "cut", "cut_prefill_tokens", "turn"}`, `cut_prefill_tokens` the positions the cut pass prefilled and `turn` the first user turn that reached the threshold (null when none is known); `null` without the option, for a prompt the gate does not read, or for a request that ended before its probe) |
 | `request_scheduling` | request identity, pause/restore/recovery transitions, Engine observation time and cumulative global/request work counters |
 | `request_error` | the resolved request configuration and the generation, cancellation, or pre-outcome transport terminal message |
 | `throughput` | interval token/decode/context-cache pressure counter deltas, authoritative worker Host-work deltas, current scheduler/resource gauges including Device KV growth leases, decode-round batch statistics, hybrid prefix-cache gauges and counters when that cache is in use, and `gpu` (NVML, `null` without it): the device's SM and memory clocks, temperature, power and clock-event reasons at the interval's end, its energy, average power, joules per decode token (intervals without prefill) and the fractions of it the power and thermal policies held the clocks down; a figure the driver does not report is `null` |
@@ -2794,7 +2803,8 @@ be added to `workspace.capacity_bytes`. The field is `null` when Vision is disab
 drafter's proposal-head screen and a LoRA adapter's factors (`--lora`) or an ablation sidecar's direction
 (`--ablate`; `0` without either), and
 `server_start.artifact.lora_adapter` names the adapter as the startup log does (`null` without one), and
-`server_start.artifact.ablate_sidecar` the ablation sidecar (`--ablate`; `null` without one).
+`server_start.artifact.ablate_sidecar` the ablation sidecar (`--ablate`; `null` without one), and
+`server_start.artifact.dynamic_ablation` whether its gate decides per request (`--dynamic-ablation on`).
 `cuda_graph_allowance_bytes` is the CUDA Graph memory
 the KV sizing reserved, and `cuda_graph_measured_bytes` the Device memory graph preparation
 actually took at startup (`0` without CUDA Graphs); the startup log warns when the second exceeds

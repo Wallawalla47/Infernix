@@ -17,6 +17,7 @@ struct Options {
     std::filesystem::path artifact_path;
     std::filesystem::path lora_path; // --lora: EngineOptions::lora_path
     std::filesystem::path ablate_sidecar_path; // --ablate: EngineOptions::ablate_sidecar_path
+    bool dynamic_ablation = false;             // --dynamic-ablation on: EngineOptions::dynamic_ablation
     std::filesystem::path chat_template_path;
     std::filesystem::path ngram_volume_path;
     NgramResidency ngram_residency = NgramResidency::Auto;

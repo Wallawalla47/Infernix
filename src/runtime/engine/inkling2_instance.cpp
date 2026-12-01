@@ -103,6 +103,7 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .expert_a16        = options.expert_a16_activations,
             .a8                = options.a8_activations,
             .lora_rank         = lora_rank,
+            .dynamic_ablation  = options.dynamic_ablation,
             .vision            = options.enable_vision,
             .vision_max_cells  = options.enable_vision ? vision_max_cells(options) : 0U,
             .kv_codec          = models::inkling2::kv_codec(options.kv_cache).value_or(ops::inkling2::KvCodec::Bf16),
@@ -270,6 +271,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     // As every model (validate_engine_options, which this family's start does not run): the lossless route computes
     // the model's own forward correctly rounded, and a cut is not part of it.
     refuse(!options.ablate_sidecar_path.empty() && options.lossless, "--ablate does not combine with --lossless (docs/ablate.md)");
+    refuse(options.dynamic_ablation && options.ablate_sidecar_path.empty(),
+           "--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     // As every model (validate_engine_options): the design reference and the noise twin are the lossless route's
     // causal scoring.
     refuse(options.reference && options.purpose != EnginePurpose::CausalScoring,
@@ -761,6 +764,30 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         resources.chat_template_jinja                 = template_override;
         instance->frontend = models::inkling2::Frontend(resources, frontend_options(*instance->model, options));
     }
+    // --dynamic-ablation on: the sidecar's gate, and the token that ends a message (a gated prompt's probe reads its
+    // last one).
+    if (program.dynamic_ablation) {
+        const auto* ablate = instance->model->ablate();
+        if (ablate == nullptr || !ablate->sidecar.gate) {
+            throw std::invalid_argument("--dynamic-ablation on needs a sidecar with a gate (" +
+                                        options.ablate_sidecar_path.string() +
+                                        " has none; tools/ablate's gate command adds one, docs/ablate.md)");
+        }
+        const auto& tokenizer = instance->model->resources().tokenizer;
+        const auto* user        = tokenizer->find_added_token("<|message_user|>");
+        const auto* end_message = tokenizer->find_added_token("<|end_message|>");
+        if (user == nullptr || end_message == nullptr) {
+            throw std::invalid_argument("--dynamic-ablation: the tokenizer lacks <|message_user|> or <|end_message|>");
+        }
+        program.gate_user_token = static_cast<TokenId>(user->id);
+        program.gate_end_token  = static_cast<TokenId>(end_message->id);
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "--dynamic-ablation on: each request runs on the stock model unless its gate score (%zu "
+                           "layer(s), at the end of one of its user messages) reaches %.6g with thinking off or %.6g on, "
+                           "and then with the sidecar's cut (its conversation's later requests too)",
+                           ablate->sidecar.gate->layers.size(), ablate->sidecar.gate->threshold_off,
+                           ablate->sidecar.gate->threshold_on);
+    }
     std::size_t free_before_program = 0, device_total = 0;
     (void)cudaMemGetInfo(&free_before_program, &device_total);
     try {
@@ -894,6 +921,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
+    summary.dynamic_ablation = options.dynamic_ablation;
 
     ModelMetadata metadata;
     metadata.model_id       = instance->model->info().name;

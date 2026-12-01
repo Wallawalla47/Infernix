@@ -136,13 +136,13 @@ struct Parameters {
     std::optional<DFlash2Operands> dflash2; // --spec dflash2
     std::optional<VisionOperands> vision;   // --vision
     std::optional<LoraParameters> lora;     // --lora (docs/lora.md): the adapter's device factors
-    std::optional<AblateParameters> ablate; // --ablate (docs/ablate.md): the direction's device copy, each layer's cuts
+    std::optional<AblateParameters> ablate; // --ablate (docs/ablate.md): the direction's device copy, each visit's cuts
 
-    // A lane's cut at `layer` (a physical layer, the same on every pass): inactive without --ablate or where the sidecar
-    // leaves the lane uncut.
-    [[nodiscard]] ops::inkling2::ResidualCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane) const noexcept {
+    // A lane's cut on `visit` (its layer's alpha on that pass, TextConfig::visit_layer and visit_pass): inactive without
+    // --ablate or where the sidecar leaves the lane uncut on that pass.
+    [[nodiscard]] ops::inkling2::ResidualCut ablate_cut(std::uint32_t visit, AblateParameters::Lane lane) const noexcept {
         if (!ablate) { return {}; }
-        const ops::DirectionCut cut = ablate->cut(layer, lane);
+        const ops::DirectionCut cut = ablate->cut(visit, lane);
         return {cut.direction, cut.alpha};
     }
     // The device bytes of the adapter factors and the sidecar's direction (MemorySummary::adapter_bytes).
@@ -150,5 +150,8 @@ struct Parameters {
         return (lora ? lora->factors.bytes : 0) + (ablate ? ablate->direction.bytes : 0);
     }
 };
+
+// --ablate: the forward's visits in order, each its layer and pass (the cuts' order, AblateParameters::cuts).
+[[nodiscard]] std::vector<AblateVisit> ablate_visits(const TextConfig& c);
 
 } // namespace infernix::models::inkling2

@@ -390,12 +390,20 @@ __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& m
     if (writes_ring(map, col)) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
 }
 
+// --dynamic-ablation: whether the column's lane is cut (ResidualCut::lane_on; null: every column). One CTA a column, so
+// the choice is uniform over the CTA and cut8's reduction stays convergent. Read after pdl::enter: the byte is written
+// on the stream between calls.
+__device__ __forceinline__ bool lane_cut_on(const std::uint8_t* lane_on, const Column& col) {
+    return lane_on == nullptr || lane_on[col.lane] != 0;
+}
+
 // mlp_tail in the entry's cut instances (--ablate): the conv's output is cut before the add, the ring keeping the uncut
-// combined output. A function of its own, so the plain instances' code is mlp_tail's alone.
+// combined output. A function of its own, so the plain instances' code is mlp_tail's alone. `on` false
+// (--dynamic-ablation, an uncut lane): no cut at all, the plain tail's arithmetic.
 template <bool Fast = false>
 __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
                                              const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
-                                             float (&out)[8], const float* direction, float alpha,
+                                             float (&out)[8], const float* direction, float alpha, bool on,
                                              float (*scratch)[1][kWarpsH]) {
     float x[4][8];
     combine_rows(rows.e, x[0]);
@@ -409,7 +417,7 @@ __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMa
     }
     float m[8];
     conv8<Fast>(w, x, m);
-    cut8(m, direction, alpha, scratch);
+    if (on) { cut8(m, direction, alpha, scratch); }
     float cand[8];
     unpack8(rows.cand, cand);
 #pragma unroll
@@ -637,7 +645,8 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
     if (tail) {
         if constexpr (kCut) {
             __shared__ float s_cut[1][kWarpsH];
-            mlp_tail_cut<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha, &s_cut);
+            mlp_tail_cut<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha,
+                               lane_cut_on(a.tail_cut.lane_on, col), &s_cut);
         } else {
             mlp_tail<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h);
         }
@@ -800,7 +809,7 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
     if (writes_ring(a.map, col)) { store8(ring_row(a.ring, col.lane, col.pos) + c, x[0]); }
     if constexpr (kCut) {
         __shared__ float s_cut[1][kWarpsH];
-        cut8(attn, cut_d.d, a.cut.alpha, &s_cut);
+        if (lane_cut_on(a.cut.lane_on, col)) { cut8(attn, cut_d.d, a.cut.alpha, &s_cut); }
     }
 
     float cand[8];

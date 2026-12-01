@@ -11,7 +11,8 @@
 //
 // Also: a tiny alpha (1e-30) keeps every plain bit (a cut too small to move an element); the conv ring holds the uncut
 // input (the cut acts after the ring's store); a column's bits equal the same column computed alone (one column, its
-// own position, with the earlier columns' ring history).
+// own position, with the earlier columns' ring history); --dynamic-ablation's lane mask leaves an off lane's columns
+// with the plain instance's bits (signed zeros included) and an on lane's with the cut's (lane_case).
 
 #include "infernix/ops/inkling2_visit.h"
 #include "ops/common/canonical_math.h"
@@ -81,24 +82,29 @@ std::vector<float> unit_direction(std::mt19937& gen) {
     return v;
 }
 
-// One lane's columns at positions 0 .. T - 1: the column map, a zero ring and the other device operands.
+// `lanes` lanes' columns (T / lanes each, consecutive, at positions 0 ..): the column map, a zero ring a lane and the
+// other device operands.
 struct Fixture {
-    int T;
+    int T, lanes;
     std::int32_t *lane, *position, *first;
     std::uint16_t *conv, *o, *h, *norm, *experts, *ring, *x, *tail_out;
     float *cand, *query, *direction;
     std::vector<std::uint16_t> o_host;
     std::vector<std::uint16_t> experts_host;
 
-    Fixture(int columns, std::mt19937& gen) : T(columns) {
+    Fixture(int columns, std::mt19937& gen, int lane_count = 1) : T(columns), lanes(lane_count) {
         lane     = dalloc<std::int32_t>(T);
         position = dalloc<std::int32_t>(T);
-        first    = dalloc<std::int32_t>(1);
-        up(lane, std::vector<std::int32_t>(T, 0));
-        std::vector<std::int32_t> pos(T);
-        for (int t = 0; t < T; ++t) { pos[t] = t; }
+        first    = dalloc<std::int32_t>(lanes);
+        const int per_lane = T / lanes;
+        std::vector<std::int32_t> lane_of(T), pos(T);
+        for (int t = 0; t < T; ++t) {
+            lane_of[t] = t / per_lane;
+            pos[t]     = t % per_lane;
+        }
+        up(lane, lane_of);
         up(position, pos);
-        up(first, std::vector<std::int32_t>{0});
+        up(first, std::vector<std::int32_t>(lanes, 0));
         conv  = dalloc<std::uint16_t>(4 * kH);
         up(conv, random_bf16(4 * kH, 0.1F, gen));
         o     = dalloc<std::uint16_t>(static_cast<std::size_t>(T) * kH);
@@ -111,7 +117,7 @@ struct Fixture {
         experts = dalloc<std::uint16_t>(static_cast<std::size_t>(T) * moe::kTopK * kH);
         experts_host = random_bf16(static_cast<std::size_t>(T) * moe::kTopK * kH, 0.5F, gen);
         up(experts, experts_host);
-        ring     = dalloc<std::uint16_t>(static_cast<std::size_t>(ik::kRingPositions) * kH);
+        ring     = dalloc<std::uint16_t>(static_cast<std::size_t>(lanes) * ik::kRingPositions * kH);
         x        = dalloc<std::uint16_t>(static_cast<std::size_t>(T) * kH);
         tail_out = dalloc<std::uint16_t>(static_cast<std::size_t>(T) * kH);
         cand     = dalloc<float>(static_cast<std::size_t>(T) * kH);
@@ -130,8 +136,9 @@ struct Fixture {
         }
     }
     void clear_ring() const {
-        cuda_check(cudaMemset(ring, 0, static_cast<std::size_t>(ik::kRingPositions) * kH * 2), "ring");
+        cuda_check(cudaMemset(ring, 0, static_cast<std::size_t>(lanes) * ik::kRingPositions * kH * 2), "ring");
     }
+    [[nodiscard]] std::size_t ring_elements() const { return static_cast<std::size_t>(lanes) * ik::kRingPositions * kH; }
     [[nodiscard]] ik::ColumnMap map() const { return {lane, position, first, T}; }
     [[nodiscard]] ik::Ring ring_view() const { return {ring, kH, std::int64_t{ik::kRingPositions} * kH}; }
 };
@@ -277,6 +284,85 @@ void column_case(std::uint32_t seed) {
     if (std::memcmp(alone.data(), all.data(), alone.size() * 4) != 0) { fail("a column alone differs", 0, -1); }
 }
 
+// --dynamic-ablation's lane mask (ResidualCut::lane_on): in a call of several lanes, a column whose lane is off equals
+// the plain instance's column bit for bit (every output the kernel writes: cand and x for mlp_entry, the tail's output
+// and the final norm's for final_mix; the ring in every case) and a column whose lane is on the unmasked cut's.
+void lane_case(bool boundary, std::uint32_t seed) {
+    constexpr int kLanes = 4, kPerLane = 3, T = kLanes * kPerLane;
+    std::mt19937 gen(seed);
+    Fixture f(T, gen, kLanes);
+    const std::vector<std::uint8_t> on_host{1, 0, 0, 1};
+    std::uint8_t* on = dalloc<std::uint8_t>(kLanes);
+    up(on, on_host);
+    const auto lane_on = [&](int t) { return on_host[static_cast<std::size_t>(t / kPerLane)] != 0; };
+    const std::size_t n = static_cast<std::size_t>(T) * kH;
+
+    struct Outputs {
+        std::vector<float> cand;
+        std::vector<std::uint16_t> x, tail, ring;
+    };
+    const auto run_mlp = [&](const ik::ResidualCut* cut) {
+        f.clear_ring();
+        if (cut == nullptr) {
+            ik::mlp_entry(mlp_args(f, boundary), nullptr);
+        } else {
+            ik::MlpEntryCutArgs c;
+            static_cast<ik::MlpEntryArgs&>(c) = mlp_args(f, boundary);
+            c.cut                              = *cut;
+            ik::mlp_entry(c, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize(), "mlp_entry");
+        return Outputs{down(f.cand, n), down(f.x, n), {}, down(f.ring, f.ring_elements())};
+    };
+    ik::FinalArgs a;
+    a.columns  = T;
+    a.map      = f.map();
+    a.tail     = {f.experts, f.cand, f.conv, f.ring_view()};
+    a.tail_out = f.tail_out;
+    a.query    = f.query;
+    a.norm     = f.norm;
+    a.out      = f.x;
+    const auto run_final = [&](const ik::ResidualCut* cut) {
+        f.clear_ring();
+        cuda_check(cudaMemset(f.cand, 0, n * 4), "cand");
+        if (cut == nullptr) {
+            ik::final_mix(a, nullptr);
+        } else {
+            ik::final_mix(a, *cut, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize(), "final_mix");
+        return Outputs{{}, down(f.x, n), down(f.tail_out, n), down(f.ring, f.ring_elements())};
+    };
+    const ik::ResidualCut all{f.direction, 1.5F};
+    const ik::ResidualCut masked{f.direction, 1.5F, on};
+    const auto same_column = [&](const auto& got, const auto& want, int t, const char* what) {
+        const std::size_t b = static_cast<std::size_t>(t) * kH;
+        if (std::memcmp(got.data() + b, want.data() + b, kH * sizeof(got[0])) != 0) { fail(what, t, -1); }
+    };
+    for (const bool tail : {false, true}) {
+        const Outputs plain = tail ? run_final(nullptr) : run_mlp(nullptr);
+        const Outputs cut   = tail ? run_final(&all) : run_mlp(&all);
+        const Outputs mask  = tail ? run_final(&masked) : run_mlp(&masked);
+        for (int t = 0; t < T; ++t) {
+            const Outputs& want = lane_on(t) ? cut : plain;
+            if (tail) {
+                same_column(mask.tail, want.tail, t, "a masked column's tail output differs");
+            } else {
+                same_column(mask.cand, want.cand, t, "a masked column's cand differs");
+            }
+            same_column(mask.x, want.x, t, "a masked column's normed output differs");
+        }
+        if (mask.ring != plain.ring) { fail("the ring does not hold the uncut input", -1, -1); }
+        // The case is live: the cut moves lane 0's columns.
+        bool moved = false;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(kPerLane) * kH; ++i) {
+            moved = moved || (tail ? cut.tail[i] != plain.tail[i] : cut.cand[i] != plain.cand[i]);
+        }
+        if (!moved) { fail("the cut moved nothing on an on lane (dead case)", -1, -1); }
+    }
+    cudaFree(on);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(inkling2_visit_cut) {
@@ -287,6 +373,8 @@ INFERNIX_OP_TEST(inkling2_visit_cut) {
         tail_case(T, seed++);
     }
     column_case(seed++);
+    lane_case(true, seed++);
+    lane_case(false, seed++);
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

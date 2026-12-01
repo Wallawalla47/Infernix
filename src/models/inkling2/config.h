@@ -84,6 +84,12 @@ struct TextConfig {
     [[nodiscard]] bool in_core(std::uint32_t layer) const noexcept {
         return layer >= loop.core_start && layer < loop.core_end;
     }
+    // How many times one forward runs each layer: the core's `passes`, 1 elsewhere ([num_hidden_layers]).
+    [[nodiscard]] std::vector<std::uint32_t> layer_passes() const {
+        std::vector<std::uint32_t> out(num_hidden_layers, 1U);
+        for (std::uint32_t l = loop.core_start; l < loop.core_end && l < num_hidden_layers; ++l) { out[l] = loop.passes; }
+        return out;
+    }
 };
 
 // The DSpark drafter (design §13): DFlash-style block layers over context features, then the Markov RNN head.

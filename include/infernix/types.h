@@ -738,6 +738,10 @@ struct EngineOptions {
     // per-layer alpha tables. Empty (no --ablate): nothing loads, nothing hooks, behavior
     // byte-identical to the standard engine.
     std::filesystem::path ablate_sidecar_path;
+    // --dynamic-ablation on (Inkling 2, with a gated sidecar; docs/ablate.md): each request runs on the stock model
+    // unless the sidecar's gate, read at the end of each of its prompt's user messages, sends it to the cut
+    // (GenerationResult::ablation_gate), which the conversation then keeps. Off: --ablate cuts every request.
+    bool dynamic_ablation = false;
     NgramResidency ngram_residency = NgramResidency::Auto;
     // Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): the saved expert-cache state, read at
     // startup to fill the VRAM expert cache before the first request (warm start), written at stop and
@@ -2057,6 +2061,23 @@ struct ExpertCacheTotals {
     std::uint64_t cpu_served = 0; // misses computed by the CPU expert team
 };
 
+// --dynamic-ablation on (docs/ablate.md): a request's refusal-gate decision. The gate scores each of the prompt's user
+// turns at its end on the stock model (an agent's tool turns follow the user turn they serve); `score` is the highest,
+// and the request ran with the sidecar's cut when it reached the threshold of the request's form, one turn that does
+// keeping the conversation cut. It prefilled `cut_prefill_tokens` prompt positions again with the cut (the prompt past
+// the cut state the prefix cache held). The request's computed_prefill_tokens counts the prompt once, as the cut pass
+// completed it; the server's prefill counters count both passes. A probe that read a non-finite hidden state adds
+// nothing (and warns); a request whose every turn did reports a NaN score and runs stock.
+struct AblationGateDecision {
+    double score                     = 0.0; // the highest score of the prompt's user turns (NaN: none finite)
+    double threshold                 = 0.0;
+    bool cut                         = false;
+    std::uint32_t cut_prefill_tokens = 0;
+    // The first user turn whose score reached the threshold (by its index among the prompt's user messages, 0 the
+    // first): none for a stock request, and for a cut one whose earlier turns the decision table no longer holds.
+    std::optional<std::uint32_t> turn;
+};
+
 struct GenerationResult {
     // Unique within this Engine instance; diagnostic correlation only.
     std::uint64_t engine_request_id = 0;
@@ -2097,6 +2118,9 @@ struct GenerationResult {
     // One entry per generated token of a constrained request, in output order.
     std::vector<ConstrainedDraw> constrained_draws;
     std::optional<ConstraintObservation> constraint;
+    // --dynamic-ablation on: the request's gate decision; absent without the option, for a prompt the gate does not
+    // read (raw tokens) and for a request that ended before its probe.
+    std::optional<AblationGateDecision> ablation_gate;
 };
 
 struct ArenaMemorySummary {
@@ -2143,6 +2167,12 @@ struct ScoreOptions {
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.
     bool argmax_only = false;
+    // The prompt part (tokens before first_target) is a chat template's rendering (/v1/score's apply_chat_template):
+    // under --dynamic-ablation on its gate reads the end of each of its user messages and decides whether the window is
+    // scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt is scored on the stock model.
+    // `prompt_thinking`: the rendering's thinking switch (the gate's threshold for that form).
+    bool prompt_templated = false;
+    bool prompt_thinking  = false;
 };
 
 inline constexpr std::uint32_t kMaximumScoreLogitPositions = 256;
@@ -2166,6 +2196,9 @@ struct ScoreResult {
     // Empty otherwise.
     std::vector<float> hidden_states;
     std::uint32_t hidden_state_layers = 0; // hidden_states' rows (0 when empty)
+    // --dynamic-ablation on, a templated prompt (ScoreOptions::prompt_templated): its gate decision; with cut true
+    // every value above is the cut model's.
+    std::optional<AblationGateDecision> ablation_gate;
 };
 
 // Offloaded routed experts (Qwen3.5-122B-A10B): the VRAM expert cache's frames now and at startup,
@@ -2445,6 +2478,9 @@ struct RuntimeStats {
     std::uint64_t computed_prefill_tokens = 0;
     // Tokens committed by decode rounds; the first token emitted by prefill is excluded.
     std::uint64_t committed_decode_tokens = 0;
+    // --dynamic-ablation on: finished requests whose gate was read, and those of them it sent to the cut.
+    std::uint64_t ablation_gate_probes = 0;
+    std::uint64_t ablation_gate_cuts   = 0;
     // Decode batch executions and the sum of their batch sizes.
     std::uint64_t decode_rounds             = 0;
     std::uint64_t decode_row_rounds         = 0;
@@ -2718,6 +2754,8 @@ struct LoadSummary {
     // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar.json>: <format, direction, lanes cut,
     // provenance>" (the startup log's line); empty without one.
     std::string ablate_sidecar;
+    // EngineOptions::dynamic_ablation: the sidecar's cut applies only to the requests its gate sends to it.
+    bool dynamic_ablation = false;
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;

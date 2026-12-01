@@ -555,6 +555,21 @@ int main() {
                           done.at("request").at("response_id") == "chatcmpl_wire_471",
                       "terminal log cannot be joined to the same public request and response");
     failures += check(done.at("prefix_miss").is_null(), "a request without a miss record logged one");
+    // --dynamic-ablation: null without a gate decision; the decision's fields with one.
+    failures += check(done.at("ablation_gate").is_null(), "a request without a gate decision logged one");
+    GenerationOutcome gated = outcome;
+    gated.ablation_gate     = infernix::AblationGateDecision{.score = 4.5, .threshold = 4.0772, .cut = true,
+                                                             .cut_prefill_tokens = 37, .turn = 2};
+    const Json gate = Json::parse(format_request_done_json("serve-test", 3000, context, gated)).at("ablation_gate");
+    failures += check(gate.at("score") == 4.5 && gate.at("threshold") == 4.0772 && gate.at("cut") == true &&
+                          gate.at("cut_prefill_tokens") == 37 && gate.at("turn") == 2,
+                      "the gate decision lost its fields");
+    gated.ablation_gate->turn = std::nullopt; // stock, or a cut whose firing turn is not known
+    failures += check(Json::parse(format_request_done_json("serve-test", 3000, context, gated))
+                          .at("ablation_gate")
+                          .at("turn")
+                          .is_null(),
+                      "a gate decision without a turn logged one");
     GenerationOutcome missed = outcome;
     missed.prefix_miss       = PrefixMiss{.kind                      = PrefixMiss::Kind::Diverged,
                                           .earlier_engine_request_id = 990,

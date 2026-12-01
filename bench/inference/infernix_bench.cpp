@@ -246,6 +246,7 @@ int main(int argc, char** argv) {
         engine_options.artifact_path   = options.artifact_path;
         engine_options.lora_path       = options.lora_path;
         engine_options.ablate_sidecar_path = options.ablate_sidecar_path;
+        engine_options.dynamic_ablation    = options.dynamic_ablation;
         engine_options.device          = options.device;
         engine_options.max_context     = max_context;
         engine_options.max_concurrency = options.concurrency;
@@ -317,6 +318,7 @@ int main(int argc, char** argv) {
         env.expert_stripe_path           = options.expert_stripe_path;
         env.lora_path                    = options.lora_path;
         env.ablate_sidecar_path          = options.ablate_sidecar_path;
+        env.dynamic_ablation             = options.dynamic_ablation;
         env.expert_state                 = options.expert_state_off           ? std::string("off")
                                            : options.expert_state_path.empty() ? std::string("calibrated")
                                                                                : options.expert_state_path;

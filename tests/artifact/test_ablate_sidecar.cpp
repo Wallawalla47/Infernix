@@ -49,15 +49,19 @@ void write_json(const std::filesystem::path& dir, const std::string& body) {
     out << body;
 }
 
-// Returns the loader's exception text, or "" when it accepted the sidecar.
-std::string try_load(const std::filesystem::path& dir, AblateSidecar& out) {
+// Returns the loader's exception text, or "" when it accepted the sidecar. `passes` is each layer's pass count on a
+// looped model (empty: every layer runs once).
+std::string try_load(const std::filesystem::path& dir, AblateSidecar& out, const std::vector<std::uint32_t>& passes = {}) {
     try {
-        out = AblateSidecar::load(dir / "sidecar.json", kLayers, kH);
+        out = AblateSidecar::load(dir / "sidecar.json", kLayers, kH, passes);
         return {};
     } catch (const std::exception& error) {
         return error.what();
     }
 }
+
+// A looped model of kLayers layers: layers 1 and 2 run three times, 0 and 3 once.
+const std::vector<std::uint32_t> kLooped = {1, 3, 3, 1};
 
 bool threw(const std::string& message, const std::string& want, const std::string& label) {
     const bool ok = message.find(want) != std::string::npos;
@@ -337,6 +341,180 @@ int main() {
                               "generation":{"source":"test"},"alpha_attn_per_layer":{"1":1.0}})");
         threw(try_load(t.dir, s), "not found", "a missing direction file fails the boot, never a silent no-op");
     }
+
+    // --- per-pass alphas on a model that runs layers more than once ------------------------------
+    std::printf("\nper-pass alphas (layers 1 and 2 run three times)\n");
+    using Lane = AblateSidecar::Lane;
+    {
+        Scratch t("passes");
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":")" + d +
+                            R"(","direction_dtype":"float32","direction_dim":8,
+                               "generation":{"source":"test"},
+                               "alpha_attn_per_layer":{"0":0.5,"1":1.25},
+                               "alpha_mlp_per_layer":{"1":[0.0,0.25,1.5],"2":[0,0,0],"3":2.0}})");
+        const std::string err = try_load(t.dir, s, kLooped);
+        check(err.empty(), "lists of one alpha a pass load on looped layers" + (err.empty() ? "" : "  [got: " + err + "]"));
+        check(s.passes == kLooped, "the sidecar keeps each layer's pass count");
+        check(s.alpha_for(1, Lane::Attn, 0) == 1.25F && s.alpha_for(1, Lane::Attn, 1) == 1.25F &&
+                  s.alpha_for(1, Lane::Attn, 2) == 1.25F,
+              "a number on a looped layer cuts every pass with it");
+        check(!s.per_pass(1, Lane::Attn), "and is not per pass");
+        check(s.alpha_for(1, Lane::Mlp, 0) == 0.0F && s.alpha_for(1, Lane::Mlp, 1) == 0.25F &&
+                  s.alpha_for(1, Lane::Mlp, 2) == 1.5F,
+              "a list gives each pass its own alpha, in pass order");
+        check(s.per_pass(1, Lane::Mlp) && s.lane_cut(1, Lane::Mlp), "a list whose first pass is 0 still cuts the layer");
+        check(!s.lane_cut(2, Lane::Mlp) && !s.layer_cut(2), "an all-zero list leaves the layer uncut");
+        check(s.layers_cut(Lane::Mlp) == 2 && s.layers_cut(Lane::Attn) == 2, "layers_cut counts a layer cut on any pass");
+        check(s.alpha_for(3, Lane::Mlp, 0) == 2.0F && s.alpha_for(3, Lane::Mlp, 1) == 0.0F,
+              "a layer run once has one pass");
+    }
+    {
+        Scratch t("passes-shared");
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":")" + d +
+                            R"(","direction_dtype":"float32","direction_dim":8,
+                               "generation":{"source":"test"},"alpha_per_layer":{"2":[1.0,0.0,0.5]}})");
+        const std::string err = try_load(t.dir, s, kLooped);
+        check(err.empty() && s.alpha_for(2, Lane::Attn, 2) == 0.5F && s.alpha_for(2, Lane::Mlp, 2) == 0.5F &&
+                  s.alpha_for(2, Lane::Mlp, 1) == 0.0F,
+              "alpha_per_layer takes a list for both lanes" + (err.empty() ? "" : "  [got: " + err + "]"));
+    }
+    {
+        // Row 1 is the per-layer stack's degenerate row; layer 1's mlp lane cuts its last pass only.
+        Scratch t("passes-row");
+        std::vector<float> rows(static_cast<std::size_t>(kLayers) * kH, 0.0F);
+        for (std::uint32_t r = 0; r < kLayers; ++r) {
+            if (r != 1) { rows[static_cast<std::size_t>(r) * kH + r] = 1.0F; }
+        }
+        {
+            std::ofstream out(t.dir / "stack.f32.bin", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(float)));
+        }
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":"stack.f32.bin","direction_layout":"per_layer",
+                              "direction_dtype":"float32","direction_dim":8,"generation":{"source":"test"},
+                              "alpha_mlp_per_layer":{"1":[0,0,1.0]}})");
+        threw(try_load(t.dir, s, kLooped), "degenerate",
+              "a layer cut on one pass only reads its row: a degenerate row is refused, not served uncut");
+    }
+    {
+        Scratch t("passes-once");
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":")" + d +
+                            R"(","direction_dtype":"float32","direction_dim":8,
+                               "generation":{"source":"test"},"alpha_mlp_per_layer":{"3":[1.0]}})");
+        threw(try_load(t.dir, s, kLooped), "runs once", "a list on a layer the model runs once is refused");
+        threw(try_load(t.dir, s), "runs once", "a list on a model without a loop is refused");
+    }
+    {
+        Scratch t("passes-length");
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":")" + d +
+                            R"(","direction_dtype":"float32","direction_dim":8,
+                               "generation":{"source":"test"},"alpha_mlp_per_layer":{"1":[1.0,1.0]}})");
+        threw(try_load(t.dir, s, kLooped), "runs 3 times", "a list of the wrong length is refused");
+    }
+    {
+        Scratch t("passes-range");
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":")" + d +
+                            R"(","direction_dtype":"float32","direction_dim":8,
+                               "generation":{"source":"test"},"alpha_mlp_per_layer":{"1":[1.0,-0.5,1.0]}})");
+        threw(try_load(t.dir, s, kLooped), "pass 2", "a list's out-of-range alpha is refused by its pass");
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":")" + d +
+                            R"(","direction_dtype":"float32","direction_dim":8,
+                               "generation":{"source":"test"},"alpha_mlp_per_layer":{"1":[1.0,"x",1.0]}})");
+        threw(try_load(t.dir, s, kLooped), "not a number", "a list's non-number is refused");
+    }
+
+    // --- the refusal gate (--dynamic-ablation) -------------------------------------------------
+    std::printf("\ngate\n");
+    // Gate rows: `rows` rows unit length as written (norm 1 to FP32), the last scaled by `scale`; `floats` overrides the
+    // file's size.
+    const auto write_gate_row = [](const std::filesystem::path& dir, const std::string& name, float scale,
+                                   std::size_t floats = 2 * kH) {
+        std::vector<float> v(floats, 0.0F);
+        for (std::size_t r = 0; r * kH < floats; ++r) {
+            const float k = (r + 1) * kH >= floats ? scale : 1.0F;
+            v[r * kH + r % kH]       = 0.6F * k;
+            if (r * kH + (r + 1) % kH < floats) { v[r * kH + (r + 1) % kH] = -0.8F * k; }
+        }
+        std::ofstream out(dir / name, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(float)));
+    };
+    const auto gate_json = [](const std::string& d, const std::string& gate) {
+        return R"({"format":"ablate-direction-v2","direction_file":")" + d +
+               R"(","direction_dtype":"float32","direction_dim":8,"generation":{"source":"test"},
+                  "alpha_mlp_per_layer":{"1":1.0},"gate":)" + gate + "}";
+    };
+    {
+        Scratch t("gate");
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_gate_row(t.dir, "gate.f32.bin", 1.0F);
+        write_json(t.dir, gate_json(d, R"({"layers":[1,3],"weights":[0.25,0.5],"thresholds":{"off":0.42,"on":0.49},
+                                            "direction_file":"gate.f32.bin",
+                                            "calibration":"4th-lowest of 87 harmful prompts a form"})"));
+        const std::string err = try_load(t.dir, s);
+        check(err.empty() && s.gate.has_value(), "a gate loads" + (err.empty() ? "" : "  [got: " + err + "]"));
+        if (s.gate) {
+            check(s.gate->layers == std::vector<std::uint32_t>{1, 3} && s.gate->weights == std::vector<double>{0.25, 0.5},
+                  "its layers and weights as written");
+            check(s.gate->threshold(false) == 0.42 && s.gate->threshold(true) == 0.49,
+                  "its thresholds by form (thinking off, on)");
+            check(s.gate->direction.size() == 2 * kH && s.gate->direction[0] == 0.6F && s.gate->direction[1] == -0.8F &&
+                      s.gate->direction[kH + 1] == 0.6F,
+                  "its rows as stored (never renormalized: the fitter's scores are the engine's)");
+            check(s.gate->calibration == "4th-lowest of 87 harmful prompts a form", "its calibration note");
+        }
+    }
+    {
+        Scratch t("no-gate");
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_json(t.dir, R"({"format":"ablate-direction-v2","direction_file":")" + d +
+                            R"(","direction_dtype":"float32","direction_dim":8,"generation":{"source":"test"},
+                               "alpha_mlp_per_layer":{"1":1.0}})");
+        const std::string err = try_load(t.dir, s);
+        check(err.empty() && !s.gate.has_value(), "a sidecar without a gate has none");
+    }
+    struct GateRefusal {
+        const char* tag;
+        const char* gate;
+        const char* want;
+        const char* label;
+        float scale = 1.0F;
+        std::size_t floats = 2 * kH;
+    };
+#define GATE_REST R"(,"weights":[1,1],"thresholds":{"off":1,"on":2},"direction_file":"gate.f32.bin","calibration":"c"})"
+    for (const GateRefusal& r : {
+             GateRefusal{"gate-layer", R"({"layers":[1,4])" GATE_REST, "gate.layers", "a gate layer past the model is refused"},
+             GateRefusal{"gate-layer-neg", R"({"layers":[-1,1])" GATE_REST, "gate.layers", "a negative gate layer is refused"},
+             GateRefusal{"gate-layer-order", R"({"layers":[2,1])" GATE_REST, "gate.layers",
+                         "gate layers out of order (or repeated) are refused"},
+             GateRefusal{"gate-weights", R"({"layers":[1,2],"weights":[1],"thresholds":{"off":1,"on":2},"direction_file":"gate.f32.bin","calibration":"c"})",
+                         "gate.weights", "a gate with a weight missing is refused"},
+             GateRefusal{"gate-threshold", R"({"layers":[1,2],"weights":[1,1],"thresholds":{"off":1},"direction_file":"gate.f32.bin","calibration":"c"})",
+                         "gate.thresholds", "a gate without a threshold for each form is refused"},
+             GateRefusal{"gate-calibration", R"({"layers":[1,2],"weights":[1,1],"thresholds":{"off":1,"on":2},"direction_file":"gate.f32.bin"})",
+                         "gate.calibration", "a gate that does not say how its thresholds were chosen is refused"},
+             GateRefusal{"gate-key", R"({"layers":[1,2],"weights":[1,1],"thresholds":{"off":1,"on":2},"direction_file":"gate.f32.bin","calibration":"c","tau":2})",
+                         "unknown key 'gate.tau'", "an unknown gate key is refused by name"},
+             GateRefusal{"gate-path", R"({"layers":[1,2],"weights":[1,1],"thresholds":{"off":1,"on":2},"direction_file":"../gate.f32.bin","calibration":"c"})",
+                         "beside sidecar.json", "a gate row elsewhere is refused"},
+             GateRefusal{"gate-missing", R"({"layers":[1,2],"weights":[1,1],"thresholds":{"off":1,"on":2},"direction_file":"none.f32.bin","calibration":"c"})",
+                         "not found", "a missing gate row is refused"},
+             GateRefusal{"gate-size", R"({"layers":[1,2])" GATE_REST, "expected",
+                         "a gate row file of another size than one row a layer is refused", 1.0F, 3 * kH},
+             GateRefusal{"gate-unit", R"({"layers":[1,2])" GATE_REST, "unit length",
+                         "a gate row that is not unit length is refused (not normalized behind the fit)", 1.001F},
+             GateRefusal{"gate-type", R"(3)", "gate must be an object", "a gate that is not an object is refused"},
+         }) {
+        Scratch t(r.tag);
+        const std::string d = write_direction(t.dir, "d.f32.bin", 1);
+        write_gate_row(t.dir, "gate.f32.bin", r.scale, r.floats);
+        write_json(t.dir, gate_json(d, r.gate));
+        threw(try_load(t.dir, s), r.want, r.label);
+    }
+#undef GATE_REST
 
     std::printf("\n%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

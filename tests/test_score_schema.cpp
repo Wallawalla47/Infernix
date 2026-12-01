@@ -103,6 +103,19 @@ void test_refusals() {
     body["enable_thinking"] = false;
     check(api_code(body) == "template_option_without_template",
           "a template option without the template is refused");
+    // Tools are the chat template's: parsed as a chat request's, refused without the template.
+    const Json tool = Json{{"type", "function"},
+                           {"function", Json{{"name", "read_file"},
+                                             {"description", "reads a file"},
+                                             {"parameters", Json{{"type", "object"}, {"properties", Json::object()}}}}}};
+    Json with_tools       = templated();
+    with_tools["tools"]   = Json::array({tool});
+    const ScoreRequest t = parse_score_request(with_tools);
+    check(t.chat.tools.size() == 1 && t.chat.tools.front().name == "read_file", "tools reach the chat request");
+    with_tools["apply_chat_template"] = false;
+    with_tools.erase("enable_thinking");
+    check(api_code(with_tools) == "tools_need_template" || api_code(with_tools) == "messages_need_template",
+          "tools without the template are refused");
 
     body          = raw();
     body["top_k"] = infernix::kMaximumScoreTopTokens + 1;
@@ -180,6 +193,15 @@ void test_response() {
     const Json templated_body     = make_score_response("qwen", outcome);
     check(templated_body["chat_template_applied"] == true && templated_body["enable_thinking"] == false,
           "a templated score states its thinking switch");
+    // --dynamic-ablation: ablation_gate only with a decision.
+    check(!templated_body.contains("ablation_gate"), "no ablation_gate without a gate decision");
+    outcome.ablation_gate = infernix::AblationGateDecision{.score = 1.5, .threshold = 2.0, .cut = false};
+    const Json gate       = make_score_response("qwen", outcome)["ablation_gate"];
+    check(gate["score"] == 1.5 && gate["threshold"] == 2.0 && gate["cut"] == false && gate["turn"].is_null(),
+          "the gate decision's fields");
+    outcome.ablation_gate->cut  = true;
+    outcome.ablation_gate->turn = 3;
+    check(make_score_response("qwen", outcome)["ablation_gate"]["turn"] == 3, "the turn that cut the request");
 }
 
 } // namespace

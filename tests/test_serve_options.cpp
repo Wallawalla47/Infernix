@@ -642,6 +642,25 @@ int main() {
                       "--ablate and --context-cost-presets did not each keep their own path");
     failures += check(parse({"infernix-serve", "model.ninfer"}).ablate_sidecar_path.empty(),
                       "--ablate is not off by default");
+    // --dynamic-ablation: off by default; on and off parse (the Engine refuses on without --ablate), anything else is
+    // refused.
+    failures += check(!parse({"infernix-serve", "model.ninfer"}).dynamic_ablation &&
+                          parse({"infernix-serve", "model.ninfer", "--ablate", "refusal/sidecar.json",
+                                 "--dynamic-ablation", "on"})
+                              .dynamic_ablation &&
+                          !parse({"infernix-serve", "model.ninfer", "--dynamic-ablation", "on", "--dynamic-ablation",
+                                  "off"})
+                               .dynamic_ablation,
+                      "--dynamic-ablation must default to off and parse on and off");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--dynamic-ablation", "auto"});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        failures += check(rejected, "--dynamic-ablation must refuse a value other than on or off");
+    }
 
     const ServeOptions thinking_budget =
         parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "37"});

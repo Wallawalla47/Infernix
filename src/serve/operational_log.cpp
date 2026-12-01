@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -252,6 +253,13 @@ OperationalRecord render_request_done(const RequestLogContext& context,
             << " in cached blocks, no state to resume";
     }
     out << ')';
+    // --dynamic-ablation on: a request the gate sent to the cut says so (a stock one says nothing).
+    if (outcome.ablation_gate && outcome.ablation_gate->cut) {
+        char gate[64];
+        std::snprintf(gate, sizeof(gate), " | ablated (gate %.3g >= %.3g)", outcome.ablation_gate->score,
+                      outcome.ablation_gate->threshold);
+        out << gate;
+    }
     // A large re-prefill's cause (prefix_miss.h): the client changed the history, or the cache lost it.
     if (outcome.prefix_miss) {
         const PrefixMiss& miss = *outcome.prefix_miss;

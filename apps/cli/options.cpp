@@ -86,6 +86,7 @@ constexpr std::array kCliOptions{
     CliOption{"--chat-template"},
     CliOption{"--lora"},
     CliOption{"--ablate"},
+    CliOption{"--dynamic-ablation"},
     CliOption{"--ngram-volume"},
     CliOption{"--ngram-residency"},
     CliOption{"--expert-state"},
@@ -200,7 +201,8 @@ std::string usage_text(const char* argv0) {
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
-           "       [--chat-template FILE] [--lora PATH] [--ablate FILE] [--ngram-volume FILE]\n"
+           "       [--chat-template FILE] [--lora PATH] [--ablate FILE] [--dynamic-ablation on|off]\n"
+           "       [--ngram-volume FILE]\n"
            "       [--ngram-residency auto|ram|volume]\n"
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a16-activations]\n"
            "       [--a8-activations] [--q8-weights]\n"
@@ -414,6 +416,10 @@ std::string usage_text(const char* argv0) {
            "  --ablate FILE            apply an ablation sidecar at runtime: its sidecar.json,\n"
            "                           the direction file beside it; every model; refused\n"
            "                           with --lossless (docs/ablate.md)\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, a sidecar with a gate): the prompt runs\n"
+           "                           on the stock model unless the gate, read at the end of one\n"
+           "                           of its user messages, sends it to the cut; off (default):\n"
+           "                           --ablate cuts every request (docs/ablate.md)\n"
            "  --lm-head-draft          use the optimized proposal head\n"
            "  --spec-min-p P           mtp (on Qwen3.8-Flash-Next with a fixed --draft-tokens N\n"
            "                           only), Qwen3.8-Flash-Next dflash2: one-request rounds\n"
@@ -510,6 +516,10 @@ Options parse_options(int argc, char** argv) {
             options.lora_path = value(arg);
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value(arg);
+        } else if (arg == "--dynamic-ablation") {
+            const std::string mode = value(arg);
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            options.dynamic_ablation = mode == "on";
         } else if (arg == "--ngram-volume") {
             options.ngram_volume_path = value(arg);
         } else if (arg == "--ngram-residency") {

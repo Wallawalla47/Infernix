@@ -574,6 +574,7 @@ std::string format_server_start_json(
                                                           {"ablate_sidecar", load.ablate_sidecar.empty()
                                                                                  ? Json(nullptr)
                                                                                  : Json(load.ablate_sidecar)},
+                                                          {"dynamic_ablation", load.dynamic_ablation},
                                                           {"load_seconds", load.load_seconds},
                                                           {"upload_seconds", load.upload_seconds}};
     const infernix::ContextCacheOptions& cache       = engine_options.context_cache;
@@ -780,6 +781,16 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
                                          {"scheduling", scheduling_json(outcome.scheduling)},
                                          {"admission", admission_json(outcome.admission)}};
     record["prefix_miss"] = prefix_miss_json(outcome.prefix_miss);
+    // --dynamic-ablation on: the request's gate (null without the option, for raw tokens, or before its probe).
+    // `turn`: the user turn whose score cut the request (its index among the prompt's user messages), or null.
+    record["ablation_gate"] =
+        outcome.ablation_gate
+            ? Json{{"score", outcome.ablation_gate->score},
+                   {"threshold", outcome.ablation_gate->threshold},
+                   {"cut", outcome.ablation_gate->cut},
+                   {"cut_prefill_tokens", outcome.ablation_gate->cut_prefill_tokens},
+                   {"turn", outcome.ablation_gate->turn ? Json(*outcome.ablation_gate->turn) : Json(nullptr)}}
+            : Json(nullptr);
     // Only a request whose diagnosis gave up says so, so every other record stays as it was.
     if (outcome.prefix_miss_diagnostic_failed) {
         record["prefix_miss_diagnostic_failed"] = true;

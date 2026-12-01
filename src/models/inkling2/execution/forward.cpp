@@ -470,13 +470,48 @@ void Forward::set_hidden_capture(std::uint16_t* rows, std::int32_t column) {
     hidden_counts_.assign(c_.num_hidden_layers, 0);
 }
 
+void Forward::set_gate_capture(std::span<const std::uint32_t> layers, std::vector<GateColumn> columns) {
+    if (layers.empty() || columns.empty() ||
+        std::any_of(layers.begin(), layers.end(), [&](std::uint32_t l) { return l >= c_.num_hidden_layers; })) {
+        throw std::invalid_argument("inkling2 forward: a gate capture's layers and columns");
+    }
+    for (const GateColumn& g : columns) {
+        if (g.column < 0 || g.host == nullptr) { throw std::invalid_argument("inkling2 forward: a gate capture's column"); }
+    }
+    gate_layers_.assign(layers.begin(), layers.end());
+    gate_columns_  = std::move(columns);
+    gate_captured_ = 0;
+}
+
 void Forward::capture_hidden(std::uint32_t visit, const std::uint16_t* rows, cudaStream_t stream) {
     const std::uint32_t layer = c_.visit_layer(visit);
     if (c_.in_core(layer) && c_.visit_pass(visit) + 1 != c_.loop.passes) { return; } // the core's last pass only
-    CUDA_CHECK(cudaMemcpyAsync(hidden_rows_ + static_cast<std::size_t>(layer) * kH,
-                               rows + static_cast<std::size_t>(hidden_column_) * kH, static_cast<std::size_t>(kH) * 2,
-                               cudaMemcpyDeviceToDevice, stream));
-    ++hidden_counts_[layer];
+    if (hidden_rows_ != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(hidden_rows_ + static_cast<std::size_t>(layer) * kH,
+                                   rows + static_cast<std::size_t>(hidden_column_) * kH, static_cast<std::size_t>(kH) * 2,
+                                   cudaMemcpyDeviceToDevice, stream));
+        ++hidden_counts_[layer];
+    }
+    if (!gate_columns_.empty()) {
+        const auto at = std::find(gate_layers_.begin(), gate_layers_.end(), layer);
+        if (at != gate_layers_.end()) {
+            const auto slot = static_cast<std::size_t>(at - gate_layers_.begin());
+            for (const GateColumn& g : gate_columns_) {
+                CUDA_CHECK(cudaMemcpyAsync(g.host + slot * kH, rows + static_cast<std::size_t>(g.column) * kH,
+                                           static_cast<std::size_t>(kH) * 2, cudaMemcpyDeviceToHost, stream));
+                ++gate_captured_;
+            }
+        }
+    }
+}
+
+ik::ResidualCut Forward::ablate_cut(std::uint32_t visit, AblateParameters::Lane lane) const noexcept {
+    ik::ResidualCut cut = p_.ablate_cut(visit, lane);
+    if (gate_mask_ != nullptr) {
+        if (!cut_call_) { return {}; }
+        cut.lane_on = gate_mask_;
+    }
+    return cut;
 }
 
 void Forward::embed(cudaStream_t stream) {
@@ -620,9 +655,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         e.x8_stride = k2_words;
         for (int i = 0; i < 3; ++i) { e.x8[i] = e.x[i] != nullptr ? k2_x8(i) : nullptr; }
     }
-    // --ablate: the tail's post-MLP conv output is the previous visit's layer's mlp lane.
-    if (const ik::ResidualCut cut = v > 0 ? p_.ablate_cut(c_.visit_layer(v - 1), AblateParameters::Lane::Mlp)
-                                          : ik::ResidualCut{};
+    // --ablate: the tail's post-MLP conv output is the previous visit's mlp lane.
+    if (const ik::ResidualCut cut = v > 0 ? ablate_cut(v - 1, AblateParameters::Lane::Mlp) : ik::ResidualCut{};
         cut.active()) {
         ik::EntryCutArgs cut_args;
         static_cast<ik::EntryArgs&>(cut_args) = e;
@@ -632,7 +666,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         ik::visit_entry(e, stream);
     }
     mark("visit_entry");
-    if (hidden_rows_ != nullptr && v > 0) { capture_hidden(v - 1, in.tail_out, stream); }
+    if (capturing() && v > 0) { capture_hidden(v - 1, in.tail_out, stream); }
     if (b_.features != nullptr) { tap(v, h, stream); } // h: the partial block sum entering the visit
     if (messages) {
         // K1b: the three kinds' gate projections (one launch for the downs, one for forget and gain), then the gating
@@ -834,8 +868,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         m.x    = xm;
         m.rows = rows;
     }
-    // --ablate: the post-attention conv's output is this layer's attn lane.
-    if (const ik::ResidualCut cut = p_.ablate_cut(layer, AblateParameters::Lane::Attn); cut.active()) {
+    // --ablate: the post-attention conv's output is this visit's attn lane.
+    if (const ik::ResidualCut cut = ablate_cut(v, AblateParameters::Lane::Attn); cut.active()) {
         ik::MlpEntryCutArgs cut_args;
         static_cast<ik::MlpEntryArgs&>(cut_args) = m;
         cut_args.cut                             = cut;
@@ -933,13 +967,13 @@ void Forward::finish(const StateView& s, const FinalInputs& in, cudaStream_t str
     f.query    = p_.output_query;
     f.norm     = p_.final_norm;
     f.out      = b_.final_hidden;
-    if (const ik::ResidualCut cut = p_.ablate_cut(c_.visit_layer(last), AblateParameters::Lane::Mlp); cut.active()) {
+    if (const ik::ResidualCut cut = ablate_cut(last, AblateParameters::Lane::Mlp); cut.active()) {
         ik::final_mix(f, cut, stream);
     } else {
         ik::final_mix(f, stream);
     }
     mark("final_mix");
-    if (hidden_rows_ != nullptr) { capture_hidden(last, in.tail_out, stream); }
+    if (capturing()) { capture_hidden(last, in.tail_out, stream); }
     if (b_.features != nullptr) { tap(c_.visits(), b_.final_hidden, stream); }
     // The head over the requested columns only (a prefill chunk needs none, or its last).
     head(head_first, head_columns < 0 ? columns_ - head_first : head_columns, stream);

@@ -88,6 +88,10 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (!options.ablate_sidecar_path.empty() && options.lossless) {
         throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
     }
+    // --dynamic-ablation: Inkling 2's Program gates its lanes (its start does not run this validation).
+    if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop) {
+        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 only (docs/ablate.md)");
+    }
     // An automatic context takes all the VRAM the KV pool may have: offloaded experts size their cache from what
     // the fixed allocations leave, so it would starve the expert cache.
     if (options.max_context_auto) {
@@ -290,6 +294,9 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
         out += ";ablate=" + stamp(options.ablate_sidecar_path) + "|" +
                stamp(artifact::AblateSidecar::direction_path(options.ablate_sidecar_path));
     }
+    // --dynamic-ablation: stock requests' state under the plain keys and cut requests' under the cut's, where an
+    // always-on cut keeps cut state under the plain keys (the gate's own row and threshold change no cached bits).
+    if (options.dynamic_ablation) { out += ";dynamic_ablation"; }
     // Tail skip leaves experts out of decode and verification rounds, so the KV and state those rounds wrote
     // (endpoints, continued turns) differ from what a run without it computes, and the reverse.
     if (options.expert_tail_skip != 0) { out += ";tail_skip=" + std::to_string(options.expert_tail_skip); }

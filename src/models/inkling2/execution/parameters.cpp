@@ -316,7 +316,13 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (w.dflash2) { dflash2 = dflash2_operands(model, *w.dflash2, *model.config().dflash2); }
     if (w.vision) { vision = vision_operands(model, *w.vision); }
     lora   = prepare_lora(model.lora(), c, model.options().lossless);
-    ablate = prepare_ablate(model.ablate(), c.num_hidden_layers, c.hidden_size);
+    ablate = prepare_ablate(model.ablate(), c.num_hidden_layers, c.hidden_size, ablate_visits(c));
+}
+
+std::vector<AblateVisit> ablate_visits(const TextConfig& c) {
+    std::vector<AblateVisit> out(c.visits());
+    for (std::uint32_t v = 0; v < c.visits(); ++v) { out[v] = {.layer = c.visit_layer(v), .pass = c.visit_pass(v)}; }
+    return out;
 }
 
 } // namespace infernix::models::inkling2

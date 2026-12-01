@@ -68,6 +68,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--embedding-host", false},
     ServeOptionArity{"--context-cost-presets"},
     ServeOptionArity{"--ablate"},
+    ServeOptionArity{"--dynamic-ablation"},
     ServeOptionArity{"--log-stats-interval-ms"},
     ServeOptionArity{"--log-colours"},
     ServeOptionArity{"--log-stats-panel"},
@@ -492,6 +493,12 @@ std::string serve_usage_text(const char* argv0) {
            "                             its attention and/or MLP residual writes. Absent:\n"
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, with --ablate and a sidecar gate): each\n"
+           "                             request runs on the stock model unless the gate, read\n"
+           "                             at the end of one of its user messages, sends it to\n"
+           "                             the cut (it then prefills again with the cut, and the\n"
+           "                             conversation stays cut); off (default): --ablate cuts\n"
+           "                             every request (docs/ablate.md)\n"
            "  --rope-yarn-factor F       runtime YaRN context extension factor, finite [1,4]\n"
            "                             (default 1); startup-fixed, extends the allowed\n"
            "                             ceiling only, not --max-context\n"
@@ -1068,6 +1075,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = require_value("--ablate");
             if (options.ablate_sidecar_path.empty()) { throw std::invalid_argument("--ablate must not be empty"); }
+        } else if (arg == "--dynamic-ablation") {
+            const std::string mode = require_value("--dynamic-ablation");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            options.dynamic_ablation = mode == "on";
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));

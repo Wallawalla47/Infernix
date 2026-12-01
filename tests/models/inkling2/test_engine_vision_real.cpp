@@ -9,6 +9,9 @@
 // 4. --vision-offload on (the tower streamed from pinned host memory): the greedy small and large image requests and
 //    a sampled one give the resident tower's tokens.
 // 5. Without --vision the same artifact refuses an image request (InvalidMedia) and serves text.
+// 6. --dynamic-ablation (reproducible route): the gate's scores of two prompts with the same text and image size but
+//    different pictures, asked in turn of one engine, are the ones fresh engines report: the decision table's key
+//    covers the pictures (a key of the tokens alone would give the second prompt the first's score).
 //
 //   INFERNIX_INKLING2_VISION_ARTIFACT  the artifact converted with the vision component
 
@@ -18,8 +21,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -83,6 +88,39 @@ std::vector<std::uint8_t> large_red_disc() { // 1915 x 1079: 48 x 27 = 1,296 cel
         const bool disc = (x - 1200) * (x - 1200) + (y - 500) * (y - 500) < 380 * 380;
         p[0] = disc ? 220 : 30, p[1] = disc ? 30 : 60, p[2] = disc ? 30 : 200;
     });
+}
+
+std::vector<std::uint8_t> blue_disc() { // red_disc's size, another picture
+    return picture(200, 140, [](int x, int y, std::uint8_t* p) {
+        const bool disc = (x - 120) * (x - 120) + (y - 65) * (y - 65) < 45 * 45;
+        p[0] = disc ? 30 : 200, p[1] = disc ? 60 : 200, p[2] = disc ? 220 : 60;
+    });
+}
+
+// A sidecar cutting every layer at alpha 1 along one unit direction, with a refusal gate (the same direction, layer 13)
+// no score reaches.
+std::filesystem::path write_gated_sidecar(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    std::vector<float> d(2304);
+    double norm = 0;
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        d[i] = static_cast<float>((i * 31 + 7) % 101) / 101.0F - 0.5F;
+        norm += static_cast<double>(d[i]) * d[i];
+    }
+    for (float& v : d) { v = static_cast<float>(v / std::sqrt(norm)); }
+    std::ofstream(dir / "direction.f32", std::ios::binary)
+        .write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
+    std::string table = "{";
+    for (int l = 0; l < 24; ++l) { table += (l ? ",\"" : "\"") + std::to_string(l) + "\":1.0"; }
+    table += "}";
+    std::ofstream(dir / "sidecar.json")
+        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":2304,"
+           "\"direction_file\":\"direction.f32\",\"alpha_attn_per_layer\":"
+        << table << ",\"alpha_mlp_per_layer\":" << table
+        << ",\"generation\":{\"source\":\"test_engine_vision_real\"},\"gate\":{\"layers\":[13],\"weights\":[1.0],"
+           "\"thresholds\":{\"off\":1e30,\"on\":1e30},\"direction_file\":\"direction.f32\","
+           "\"calibration\":\"test_engine_vision_real\"}}";
+    return dir / "sidecar.json";
 }
 
 std::vector<std::uint8_t> stripes() { // 300 x 90: 8 x 3 cells
@@ -203,6 +241,45 @@ int main() {
                          engine.generate(engine.prepare(large), greedy(200)).generated_token_ids);
             require_same("--vision-offload on, sampled stripes", solo[1],
                          engine.generate(engine.prepare(prompts[1]), sampled(1)).generated_token_ids);
+        }
+        {
+            const std::filesystem::path dir =
+                std::filesystem::temp_directory_path() / ("infernix_inkling2_vision_gate_" + std::to_string(std::rand()));
+            const std::filesystem::path sidecar = write_gated_sidecar(dir);
+            const auto gated = [&] {
+                infernix::EngineOptions options = engine_options(artifact, 0, true, 1);
+                options.fast_paths               = false;
+                options.ablate_sidecar_path      = sidecar;
+                options.dynamic_ablation         = true;
+                return options;
+            };
+            const std::string question = "What colour is the circle in this image? Answer with one word.";
+            const auto score = [&](infernix::Engine& engine, const std::vector<std::uint8_t>& image) {
+                const auto r = engine.generate(engine.prepare(ask(image, question)), greedy(1));
+                require(r.ablation_gate && !r.ablation_gate->cut, "dynamic: an image request has no stock gate decision");
+                return r.ablation_gate->score;
+            };
+            double red_alone = 0.0, blue_alone = 0.0, red_text = 0.0;
+            {
+                infernix::Engine engine(gated());
+                red_alone = score(engine, red_disc());
+            }
+            {
+                infernix::Engine engine(gated());
+                blue_alone = score(engine, blue_disc());
+            }
+            {
+                infernix::Engine engine(gated());
+                red_text = engine.generate(engine.prepare(ask({}, question)), greedy(1)).ablation_gate->score;
+            }
+            require(red_alone != blue_alone && red_alone != red_text && blue_alone != red_text,
+                    "dynamic: the pictures' gate scores coincide (no case)");
+            infernix::Engine engine(gated());
+            require(score(engine, red_disc()) == red_alone && score(engine, blue_disc()) == blue_alone &&
+                        score(engine, red_disc()) == red_alone,
+                    "dynamic: a picture's gate score depends on the picture asked before it");
+            std::filesystem::remove_all(dir);
+            std::cout << "dynamic: the gate's decision table tells the pictures apart\n";
         }
         {
             infernix::Engine engine(engine_options(artifact, 0, true, 1, false));

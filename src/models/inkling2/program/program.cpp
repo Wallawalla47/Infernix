@@ -1,6 +1,7 @@
 #include "models/inkling2/program/program.h"
 
 #include "core/arena.h"
+#include "core/content_hash.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/layout.h"
@@ -41,6 +42,8 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <list>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -59,6 +62,13 @@ struct ConstraintPlan {
     std::uint64_t serial = 0;
 };
 
+// --dynamic-ablation: one user message's end in a prompt (the <|end_message|> that closes it), with the decision table's
+// key of the prompt through it.
+struct GateTurn {
+    std::uint32_t position = 0;
+    std::uint64_t key      = 0;
+};
+
 struct BasePlanImpl {
     std::shared_ptr<const ConstraintPlan> constraint; // null: unconstrained
     std::vector<TokenId> tokens;
@@ -69,6 +79,20 @@ struct BasePlanImpl {
     bool reuse = false;
     std::vector<std::uint64_t> block_hashes, block_extras;
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
+    // --dynamic-ablation: the ends of the prompt's user messages, ascending (the gate reads the stock model there), each
+    // with the decision table's key of the prompt through it: none for a prompt the gate never reads (raw tokens, no
+    // user message, the Engine's next-turn history pass), which runs stock. A request is cut when the highest of its
+    // turns' scores reaches the threshold of its form, so one turn that does keeps the conversation cut. The table
+    // holds, per turn, the highest score of the turns through it (a function of the prompt's tokens alone): the deepest
+    // turn it knows gives gate_base; the turns from gate_first on are not known. A request they decide (every turn known,
+    // or gate_base already at the threshold) probes nothing; a cut one binds on the cut's keys at once.
+    std::vector<GateTurn> gate_turns;
+    std::size_t gate_first  = 0;                                      // the first turn the table does not know
+    double gate_base        = -std::numeric_limits<double>::infinity(); // the highest score of the turns before it
+    bool gate_decided       = false; // gate_turns all known, or gate_base at the threshold
+    bool gate_cut           = false; // ... and the decision (block_hashes/extras are then the cut's)
+    std::optional<std::uint32_t> gate_trigger; // ... the first turn at the threshold (none: an entry before it is gone)
+    bool gate_thinking      = true;  // the request's form for the thresholds (PreparedPromptData::gate_thinking)
 };
 
 // A snapshot source quoted for an admission (Program::hybrid_sources): its snapshot, frontier and anchor path.
@@ -390,6 +414,26 @@ struct Lane {
         std::uint64_t saves = 0; // the cache file's saves at the binding (prefix_saves_)
         std::uint32_t deepest_capture = 0; // the deepest frontier the lane's own accepted captures took
     } prefix;
+    // --dynamic-ablation (docs/ablate.md): Undecided while a user turn of the prompt is still to be probed, then Stock or
+    // Cut, committed request state (a pause keeps it; a resume probes only the turns still pending). Stock without the
+    // option or a user message. The stock prefill probes the pending turns in order (`gate_pending` front first): each
+    // score raises `gate_max` (the highest score so far, from the table's known turns on) and is recorded; the first that
+    // reaches the threshold cuts the request at once (the conversation's earlier turn that would have cut it), and the
+    // last below it is stock. `gate_trigger`: the first user turn that reached the threshold, by its index among the
+    // prompt's user messages (none for a stock request, and for one the table cut whose earlier entries it no longer
+    // holds). A request its turns decided (gate_decided) reports gate_max.
+    enum class Gate : std::uint8_t { Stock, Undecided, Cut } gate = Gate::Stock;
+    std::vector<GateTurn> gate_pending;
+    std::size_t gate_probed_turns = 0; // probed turns so far: the index of the next pending one
+    bool gate_decided = false;         // the decision is made (table or probe): the result reports it
+    bool gate_thinking = true;         // its form: which of the gate's thresholds applies
+    double gate_max    = -std::numeric_limits<double>::infinity();
+    std::optional<std::uint32_t> gate_trigger;
+    std::vector<runtime::prefix_cache::TapHint> tap_hints;
+    // A Cut request's second prefill (restart_cut, which rewinds `counted` to its start, so its calls are timed and
+    // reported as any prompt's): the positions it computed (AblationGateDecision::cut_prefill_tokens).
+    bool gate_recompute               = false;
+    std::uint32_t gate_prefill_tokens = 0;
 };
 
 // A paused request (Program::start_pause): the lane's request as the pause left it (its pins and pages released), the
@@ -425,6 +469,24 @@ public:
                                                           o_.bf16_logits);
         } else if (o_.causal_scoring) { // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
             score_hidden_ = DeviceBuffer(static_cast<std::size_t>(c_.num_hidden_layers) * c_.hidden_size * 2);
+        }
+        if (o_.dynamic_ablation) {
+            // The gate's one byte a lane (ResidualCut::lane_on), every lane stock until a probe cuts it, and the probe's
+            // pinned rows ([lanes][H] BF16) the host scores.
+            const auto* ablate = p_.model.ablate();
+            if (o_.lossless || ablate == nullptr || !ablate->sidecar.gate || !p_.ablate || o_.gate_end_token < 0 ||
+                o_.gate_user_token < 0) {
+                throw std::invalid_argument("Inkling 2: --dynamic-ablation on needs --ablate with a gated sidecar, off "
+                                            "the lossless route");
+            }
+            gate_ = &*ablate->sidecar.gate;
+            if (gate_->direction.size() != gate_->layers.size() * c_.hidden_size || gate_->weights.size() != gate_->layers.size()) {
+                throw std::logic_error("Inkling 2: the gate's rows");
+            }
+            gate_mask_ = DeviceBuffer(align_256(lanes_.size()));
+            gate_mask_.fill(0);
+            gate_host_.emplace(lanes_.size() * gate_->layers.size() * c_.hidden_size * 2);
+            forward_.set_gate_mask(static_cast<const std::uint8_t*>(gate_mask_.p));
         }
         images_ = DeviceBuffer(static_cast<std::size_t>(layout.lane_words) * 2 * lanes_.size());
         if (o_.window_codec != ops::inkling2::KvCodec::Bf16) {
@@ -622,6 +684,36 @@ public:
         base->block_hashes = std::move(data->block_hashes);
         base->block_extras = std::move(data->block_extras);
         base->tap_hints    = std::move(data->tap_hints);
+        // --dynamic-ablation: the gate reads the end of every user message (tool results, an assistant prefill or the
+        // answer's opener are not the user's): one that reaches the threshold keeps the conversation cut. The turns a
+        // recent request probed (the table) decide without a probe: all of them, or one of them at the threshold.
+        if (gate_ != nullptr && data->gateable) {
+            base->gate_thinking = data->gate_thinking;
+            base->gate_turns    = gate_turns(base->tokens, n, data->image_prefix_keys, base->images.get());
+            if (!base->gate_turns.empty()) {
+                for (std::size_t t = base->gate_turns.size(); t > 0; --t) {
+                    if (const std::optional<double> score = gate_table_.find(base->gate_turns[t - 1].key)) {
+                        base->gate_base  = *score;
+                        base->gate_first = t;
+                        break;
+                    }
+                }
+                base->gate_cut = base->gate_first > 0 && base->gate_base >= gate_->threshold(base->gate_thinking);
+                base->gate_decided = base->gate_cut || base->gate_first == base->gate_turns.size();
+                // The first turn that fired, from the table's highest scores through each (the report's `turn`).
+                for (std::size_t t = 0; base->gate_cut && t < base->gate_first && !base->gate_trigger; ++t) {
+                    const std::optional<double> score = gate_table_.find(base->gate_turns[t].key);
+                    if (!score) { break; }
+                    if (*score >= gate_->threshold(base->gate_thinking)) {
+                        base->gate_trigger = static_cast<std::uint32_t>(t);
+                    }
+                }
+                if (base->gate_cut && base->reuse) { // the cut's keys from the start (restart_cut's re-keying)
+                    base->block_extras = cut_extras(base->block_extras, n);
+                    base->block_hashes = runtime::prefix_cache::block_lookup_hashes(base->tokens, base->block_extras);
+                }
+            }
+        }
         base->summary.prompt_tokens           = n;
         base->summary.requested_output_tokens = options.requested_output_tokens;
         const std::uint32_t capacity_output   = o_.max_context - n + 1U;
@@ -645,9 +737,21 @@ public:
         }
         return out;
     }
-    static std::vector<runtime::prefix_cache::TapExclusion> exclusions(const BasePlanImpl& b) { return image_spans(b.images); }
     static bool excluded(std::span<const runtime::prefix_cache::TapExclusion> spans, std::uint32_t frontier) {
         return std::any_of(spans.begin(), spans.end(), [&](const auto& s) { return frontier > s.begin && frontier < s.end; });
+    }
+
+    // --dynamic-ablation: the next user message's end a lane still probes (a snapshot past it holds no probe column).
+    static std::optional<std::uint32_t> undecided_gate(const Lane& lane) {
+        return lane.gate == Lane::Gate::Undecided && !lane.gate_pending.empty()
+                   ? std::optional<std::uint32_t>(lane.gate_pending.front().position)
+                   : std::nullopt;
+    }
+    // The same of a planned request: none once the table decided it.
+    static std::optional<std::uint32_t> undecided_gate(const BasePlanImpl& b) {
+        return b.gate_decided || b.gate_first >= b.gate_turns.size()
+                   ? std::nullopt
+                   : std::optional<std::uint32_t>(b.gate_turns[b.gate_first].position);
     }
 
     // Admission's sources: the snapshot the cost model chooses (the deepest worth restoring, outside every image), then
@@ -679,8 +783,16 @@ public:
         }
         root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
         const auto spans = image_spans(r != nullptr ? r->lane.images : b.images);
+        // --dynamic-ablation: a request still to be probed computes its gate position itself (a state past it holds no
+        // probe column).
+        const std::optional<std::uint32_t> gate_limit =
+            r != nullptr ? undecided_gate(r->lane) : undecided_gate(b);
+        // A Cut request (a resume, or a fresh one the table decided) never binds a snapshot within the first block
+        // (keyed by its tokens alone, so it may be a stock request's; capture_tap takes no such snapshot for a Cut one).
+        const bool cut = r != nullptr ? r->lane.gate == Lane::Gate::Cut : b.gate_cut;
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return excluded(spans, c.frontier) || c.filling_blocks != 0;
+            return excluded(spans, c.frontier) || c.filling_blocks != 0 || (gate_limit && c.frontier > *gate_limit) ||
+                   (cut && c.path_blocks == 0);
         });
         std::optional<std::size_t> picked;
         if (r != nullptr) {
@@ -755,7 +867,9 @@ public:
         for (std::uint32_t i = 0; i < lanes_.size(); ++i) {
             const Lane& lane = lanes_[i];
             if (!lane.bound || lane.replay || !lane.prefix.reuse || lane.processed >= lane.prompt_tokens) { continue; }
-            const std::uint32_t limit = std::min<std::uint32_t>(n - 1U, lane.prompt_tokens - 1U);
+            // A request to be probed resumes at or before its next user message's end (sources' gate_limit).
+            const std::uint32_t limit = std::min<std::uint32_t>(
+                {n - 1U, lane.prompt_tokens - 1U, undecided_gate(b).value_or(n - 1U)});
             const auto equal          = static_cast<std::uint32_t>(
                 std::mismatch(b.tokens.begin(), b.tokens.begin() + limit, lane.tokens.begin()).first - b.tokens.begin());
             std::size_t blocks = equal / pc::kBlockTokens;
@@ -948,11 +1062,26 @@ public:
             lane.prefix.saves  = prefix_saves_;
             lane.prefix.hashes = b.block_hashes;
             lane.prefix.extras = b.block_extras;
+            lane.gate_thinking     = b.gate_thinking;
+            lane.gate_max          = b.gate_base;
+            lane.gate_pending      = {b.gate_turns.begin() + static_cast<std::ptrdiff_t>(b.gate_first), b.gate_turns.end()};
+            lane.gate_probed_turns = b.gate_first;
+            lane.gate_trigger      = b.gate_trigger;
+            lane.gate_decided      = b.gate_decided;
+            if (b.gate_decided) { // the table decided it: no probe
+                lane.gate           = b.gate_cut ? Lane::Gate::Cut : Lane::Gate::Stock;
+                lane.gate_recompute = b.gate_cut; // its prefill is the cut's (AblationGateDecision::cut_prefill_tokens)
+                lane.gate_pending.clear();
+            } else {
+                lane.gate = lane.gate_pending.empty() ? Lane::Gate::Stock : Lane::Gate::Undecided;
+            }
+            if (gate_) { lane.tap_hints = b.tap_hints; }
         }
         lane.bound     = true;
         lane.epoch     = ++epoch_;
         lane.processed = 0;
         lane.replay    = false;
+        set_gate_byte(idx, lane.gate == Lane::Gate::Cut); // a resumed Cut request is cut from its first call
         clear_unpackable(lane_id.value);
         if (lane.penalties && r != nullptr) {
             rebuild_counts(idx);
@@ -960,11 +1089,7 @@ public:
             CUDA_CHECK(cudaMemsetAsync(lane_counts(idx), 0, static_cast<std::size_t>(vocab_) * 4, device_.stream));
         }
         if (quote == nullptr) {
-            // A fresh state: the conv rings' history before position 0 is zero, and the window's rows are rewritten.
-            CUDA_CHECK(cudaMemsetAsync(static_cast<std::uint16_t*>(images_.p) +
-                                           static_cast<std::size_t>(lane_id.value) * forward_.layout().lane_words,
-                                       0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));
-            clear_windows(static_cast<std::size_t>(lane_id.value));
+            zero_lane_state(idx); // a fresh state
         } else {
             bind_snapshot(idx, *quote, k);
             (void)pins.release(); // the lane's now (released with it)
@@ -990,7 +1115,11 @@ public:
                 for (const pc::MatchCandidate& c : match.candidates) { lane.prefix.frontiers.push_back(c.frontier); }
             }
         } else if (lane.prefix.reuse) {
-            plan_lane_taps(idx, b);
+            // The lane's own keys (a resumed Cut request's are the cut's; a fresh lane's are its admission's).
+            plan_lane_taps(idx, std::span<const TokenId>(lane.tokens.data(), lane.prompt_tokens), lane.prefix.hashes,
+                           lane.prefix.extras, gate_ ? std::span<const runtime::prefix_cache::TapHint>(lane.tap_hints)
+                                                     : std::span<const runtime::prefix_cache::TapHint>(b.tap_hints),
+                           lane.images);
         }
         binding_ = lane_id.value;
         BindingReservation out;
@@ -1065,16 +1194,19 @@ public:
         prefix_->counters().reused_tokens += quote.frontier;
     }
 
-    // The lane's taps (tap_planner.h): past its base, outside its images, away from the snapshots on its path.
-    void plan_lane_taps(std::uint32_t idx, const BasePlanImpl& b) {
+    // The lane's taps (tap_planner.h): past its base, outside its images, away from the snapshots on its path. The
+    // prompt's tokens and keys: its admission's, or a Cut restart's (restart_cut).
+    void plan_lane_taps(std::uint32_t idx, std::span<const TokenId> tokens, std::span<const std::uint64_t> hashes,
+                        std::span<const std::uint64_t> extras, std::span<const runtime::prefix_cache::TapHint> hints,
+                        const std::shared_ptr<const std::vector<PromptImage>>& images) {
         Lane& lane = lanes_[idx];
         namespace pc = runtime::prefix_cache;
-        const auto n = static_cast<std::uint32_t>(b.tokens.size());
-        const pc::MatchResult match = prefix_->index().match(b.tokens, b.block_hashes, b.block_extras, n);
+        const auto n = static_cast<std::uint32_t>(tokens.size());
+        const pc::MatchResult match = prefix_->index().match(tokens, hashes, extras, n);
         lane.prefix.frontiers.clear();
         for (const pc::MatchCandidate& c : match.candidates) { lane.prefix.frontiers.push_back(c.frontier); }
-        const auto spans = exclusions(b);
-        lane.prefix.taps = pc::plan_taps(n, lane.prefix.base, b.tap_hints, lane.prefix.frontiers, spans, prefix_->taps());
+        const auto spans = image_spans(images);
+        lane.prefix.taps = pc::plan_taps(n, lane.prefix.base, hints, lane.prefix.frontiers, spans, prefix_->taps());
         // Cached blocks past the lane's base with no state to resume at their end: another prompt shares them and
         // diverged there (one document, another question), so the next prompt diverging at or past that end would
         // prefill from the base again. An exact boundary tap at the matched path's end serves it (in-flight coalescing's
@@ -1171,8 +1303,10 @@ public:
     void pause_keys(Lane& lane) {
         namespace pc    = runtime::prefix_cache;
         Lane::Prefix& p = lane.prefix;
-        // Never 0 (no key yet) and never an image key: the high bit set, the prompt's length mixed in below it.
+        // Never 0 (no key yet) and never an image key: the high bit set, the prompt's length mixed in below it, and
+        // (--dynamic-ablation) whether the request is cut: a cut request's decode-route state is never a stock one's.
         p.salt = (std::uint64_t{1} << 63U) | ((0x6465636f64650000ULL ^ (std::uint64_t{lane.prompt_tokens} * 0x9E3779B97F4A7C15ULL)) >> 1U);
+        if (lane.gate == Lane::Gate::Cut) { p.salt = (std::uint64_t{1} << 63U) | (cut_extra(p.salt) >> 1U); }
         p.extras.resize(p.hashes.size(), 0U);
         const std::size_t blocks = lane.tokens.size() / pc::kBlockTokens;
         while (p.hashes.size() < blocks) {
@@ -1345,6 +1479,12 @@ public:
             if (tap.position + capture_reach() < lane.processed + chunk) { chunk = tap.position - lane.processed; }
             break;
         }
+        // --dynamic-ablation: a unit holds at most one pending user message's end (its probe is the call's), so a unit
+        // ends at the first it would pass (the next unit starts at the position after it).
+        if (const std::optional<std::uint32_t> p = undecided_gate(lane);
+            p && *p >= lane.processed && *p < lane.processed + chunk) {
+            chunk = *p - lane.processed + 1U;
+        }
         return chunk;
     }
 
@@ -1436,6 +1576,7 @@ public:
             Lane& lane = lanes_[u.index];
             settle_prefill_events(lane, false);
             u.timed = lane.processed + u.chunk > lane.counted;
+            if (lane.gate_recompute) { lane.gate_prefill_tokens += u.chunk; }
             if (u.timed) {
                 u.events = take_timing_pair();
                 lane.prefill_events.push_back(u.events);
@@ -1445,28 +1586,53 @@ public:
         for (const Unit& u : units) {
             if (u.timed) { CUDA_CHECK(cudaEventRecord(u.events[0], device_.stream)); }
         }
+        // --dynamic-ablation: the undecided lanes whose gate position the call holds probe it (gate_row(slot)).
+        std::vector<std::uint32_t> probed; // lane indices, in slot order
+        std::vector<Forward::GateColumn> gate_columns;
+        const GateCaptureGuard gate_guard{forward_};
+        for (const Unit& u : units) {
+            if (const std::optional<std::uint32_t> column = probe_column(lanes_[u.index], u.chunk)) {
+                gate_columns.push_back({static_cast<std::int32_t>(u.column + *column),
+                                        gate_row(static_cast<std::uint32_t>(probed.size()))});
+                probed.push_back(u.index);
+            }
+        }
+        if (!gate_columns.empty()) { forward_.set_gate_capture(gate_->layers, std::move(gate_columns)); }
         run_forward(0, 0, [&] {
             for (const Unit& u : units) {
                 const Lane& lane = lanes_[u.index];
                 overlay_images(lane.images, lane.processed, u.chunk, u.column);
             }
         });
+        forward_.clear_gate_capture();
         if (drafter_) { drafter_->append(0, static_cast<std::int32_t>(call.tokens.size()), device_.stream); }
         if (dflash2_) {
             for (const Unit& u : units) {
                 dflash2_->context(static_cast<std::int32_t>(u.column), static_cast<std::int32_t>(u.chunk), device_.stream);
             }
         }
+        // The probes decide before the heads: a Cut lane's prompt is not complete (it prefills again with the cut).
+        if (!probed.empty()) { (void)decide_gates(probed); }
+        const auto restarting = [&](const Unit& u) {
+            return std::find(probed.begin(), probed.end(), u.index) != probed.end() &&
+                   lanes_[u.index].gate == Lane::Gate::Cut;
+        };
         PrefillGroupProgress out;
         std::vector<std::int32_t> heads;
         for (std::uint32_t i = 0; i < units.size(); ++i) {
-            if (!units[i].last) { continue; }
+            if (!units[i].last || restarting(units[i])) { continue; }
             heads.push_back(static_cast<std::int32_t>(units[i].column + units[i].chunk - 1));
             out.completed.push_back(i);
         }
         if (!heads.empty()) { forward_.head_rows(heads, device_.stream); }
         for (const Unit& u : units) {
             if (u.timed) { CUDA_CHECK(cudaEventRecord(u.events[1], device_.stream)); }
+        }
+        if (std::any_of(units.begin(), units.end(), restarting)) {
+            // restart_cut settles its lane's events, whose ends follow the heads queued above.
+            const auto wait = Clock::now();
+            CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            wait_ns_ += elapsed_ns(wait);
         }
         for (const Unit& u : units) {
             Lane& lane = lanes_[u.index];
@@ -1480,7 +1646,11 @@ public:
                          .prefix_reuse_path = lane.reused_prompt != 0 ? PrefixReusePath::HybridSnapshot : PrefixReusePath::Root};
             p.processed_prompt_tokens = lane.processed > lane.counted ? lane.processed - lane.counted : 0U;
             lane.counted              = std::max(lane.counted, lane.processed);
-            p.complete                = u.last;
+            p.complete                = u.last && !restarting(u);
+            if (restarting(u)) {
+                p.rewound_prompt_tokens = restart_cut(u.index);
+                p.capacity_released     = true;
+            }
             out.lanes.push_back(std::move(p));
         }
         if (!out.completed.empty()) {
@@ -1539,20 +1709,26 @@ public:
         // of (a prompt resumed below its paused frontier), as its tokens are not counted again.
         settle_prefill_events(lane, false);
         const bool timed = lane.processed + chunk > lane.counted;
+        if (lane.gate_recompute) { lane.gate_prefill_tokens += chunk; }
         // Held by the lane at once, so a call that throws returns them with it (an unrecorded end reads no time).
         std::array<cudaEvent_t, 2> events{};
         if (timed) {
             events = take_timing_pair();
             lane.prefill_events.push_back(events);
         }
+        // --dynamic-ablation: the chunk holding an undecided lane's gate position probes it (the stock model's state).
+        const std::optional<std::uint32_t> gate_column = probe_column(lane, chunk);
+        const GateCaptureGuard gate_guard{forward_};
         if (lossless_) {
             if (timed) { CUDA_CHECK(cudaEventRecord(events[0], device_.stream)); }
             run_lossless(index, call, last);
         } else {
             upload(call);
             if (timed) { CUDA_CHECK(cudaEventRecord(events[0], device_.stream)); }
+            if (gate_column) { forward_.set_gate_capture(gate_->layers, {{static_cast<std::int32_t>(*gate_column), gate_row(0)}}); }
             run_forward(static_cast<std::int32_t>(chunk) - 1, last ? 1 : 0,
                         [&] { overlay_images(lane.images, lane.processed, chunk); });
+            forward_.clear_gate_capture();
             if (drafter_) { drafter_->append(0, static_cast<std::int32_t>(chunk), device_.stream); } // its context rows
             if (dflash2_) { dflash2_->context(0, static_cast<std::int32_t>(chunk), device_.stream); }
         }
@@ -1570,6 +1746,15 @@ public:
         // paused frontier reports nothing until it passes it again.
         out.processed_prompt_tokens = lane.processed > lane.counted ? lane.processed - lane.counted : 0U;
         lane.counted                = std::max(lane.counted, lane.processed);
+        // The probe decides before anything is sampled: a Cut request prefills its prompt again with the cut (its
+        // stock pass's blocks and snapshots are the cache's), and the Engine sees a prompt not yet complete.
+        if (gate_column && decide_gates({&index, 1}) != 0) {
+            out.rewound_prompt_tokens = restart_cut(index);
+            out.capacity_released = true;
+            out.timing            = timing_since(start);
+            lane.prefill_ns += elapsed_ns(start);
+            return out;
+        }
         out.complete                = last;
         if (last) {
             const std::uint64_t transaction = ++transaction_;
@@ -1823,7 +2008,8 @@ public:
         out.constrained_draws     = std::move(lanes_[index].constraint_trace);
         CommitRowResult stats;
         speculative_of(lanes_[index], stats);
-        out.speculative = std::move(stats.speculative);
+        out.speculative   = std::move(stats.speculative);
+        out.ablation_gate = gate_decision(lanes_[index]);
         report_rounds(lanes_[index]);
         // The prompt tokens past the reused prefix that this request's accepted captures made reusable for a later
         // request (Anthropic's cache_creation_input_tokens), as the other families report them.
@@ -1845,9 +2031,21 @@ public:
         out.status                = runtime::ConsumeStatus::Consumed;
         CommitRowResult stats;
         speculative_of(lanes_[index], stats);
-        out.speculative = std::move(stats.speculative);
+        out.speculative   = std::move(stats.speculative);
+        out.ablation_gate = gate_decision(lanes_[index]);
         release(index);
         return out;
+    }
+
+    // --dynamic-ablation: a decided request's decision (none before it, or without a user message): the highest score of
+    // its turns (NaN when no turn's was finite), and the probed turn that cut it (none when the table decided).
+    [[nodiscard]] std::optional<AblationGateDecision> gate_decision(const Lane& lane) const noexcept {
+        if (gate_ == nullptr || !lane.gate_decided) { return std::nullopt; }
+        return AblationGateDecision{.score = std::isfinite(lane.gate_max) ? lane.gate_max
+                                                                          : std::numeric_limits<double>::quiet_NaN(),
+                                    .threshold = gate_->threshold(lane.gate_thinking),
+                                    .cut = lane.gate == Lane::Gate::Cut, .cut_prefill_tokens = lane.gate_prefill_tokens,
+                                    .turn = lane.gate_trigger};
     }
 
     // A draft as the host stages it into the verify call, whatever drafted it (DSpark's Markov steps, the DFlash2
@@ -1957,23 +2155,54 @@ public:
             }
             return out;
         }
-        CUDA_CHECK(cudaMemsetAsync(images_.p, 0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));
-        clear_windows(0);
-        clear_unpackable(0);
-        release_pages(0); // a failed window's pages
-        reserve_pages(0, lane_pages()); // lane 0 maps its pages as the window's calls reach them
         // ScoreOptions::prompt_hidden_states: the call holding the last prompt position captures its column.
         if (options.prompt_hidden_states && score_hidden_.p == nullptr) {
             throw std::invalid_argument("Inkling 2: hidden states need a scoring Program off the lossless route");
         }
+        // --dynamic-ablation: a templated prompt's gate reads every user message's end before the scored range, in order;
+        // the window starts stock, and the first turn whose score reaches the threshold scores it again from position 0 with
+        // lane 0's byte on (no scored position precedes the probe's call, so nothing read is discarded). The table is not
+        // used: a scored prompt's turns are probed from the prompt itself. Its highest score, the probed turn that cut it.
+        std::vector<GateTurn> gate_turns_at;
+        if (gate_ != nullptr && options.prompt_templated) { gate_turns_at = gate_turns(tokens, first_target, {}, nullptr); }
+        std::size_t gate_next = 0;
+        double gate_max       = -std::numeric_limits<double>::infinity();
+        std::optional<std::uint32_t> gate_trigger;
         bool hidden_captured = false;
         // A failed forward leaves no capture armed for the calls that follow (as Flash-Next's scoring).
         struct Disarm {
             Forward& forward;
-            ~Disarm() { forward.clear_hidden_capture(); }
-        } disarm{forward_};
+            bool& cut;
+            ~Disarm() {
+                forward.clear_hidden_capture();
+                forward.clear_gate_capture();
+                cut = false;
+            }
+        } disarm{forward_, score_cut_};
+        score_cut_ = false;
+        for (bool window_done = false; !window_done;) {
+        window_done     = true;
+        out             = ScoreResult{};
+        next_logits     = 0;
+        hidden_captured = false;
+        CUDA_CHECK(cudaMemsetAsync(images_.p, 0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));
+        clear_windows(0);
+        clear_unpackable(0);
+        release_pages(0); // a failed window's pages, or the stock pass of a window the gate cut
+        reserve_pages(0, lane_pages()); // lane 0 maps its pages as the window's calls reach them
+        set_gate_byte(0, score_cut_);
         for (std::uint32_t at = 0; at < n - 1;) {
-            const std::uint32_t chunk = std::min<std::uint32_t>(o_.prefill_chunk, n - 1 - at);
+            std::uint32_t chunk = std::min<std::uint32_t>(o_.prefill_chunk, n - 1 - at);
+            // A call holds at most one pending user turn's end (gate_turns_at), so it ends at the first it would pass.
+            const bool turn_pending = !score_cut_ && gate_next < gate_turns_at.size();
+            if (turn_pending) {
+                const std::uint32_t p = gate_turns_at[gate_next].position;
+                if (p >= at && p < at + chunk) { chunk = p - at + 1U; }
+            }
+            const std::optional<std::uint32_t> probe_at =
+                turn_pending && gate_turns_at[gate_next].position >= at && gate_turns_at[gate_next].position < at + chunk
+                    ? std::optional<std::uint32_t>(gate_turns_at[gate_next].position)
+                    : std::nullopt;
             CallPlan call;
             call.first  = {0};
             call.prompt = true;
@@ -1992,8 +2221,34 @@ public:
                 forward_.set_hidden_capture(static_cast<std::uint16_t*>(score_hidden_.p),
                                             static_cast<std::int32_t>(first_target - 1 - at));
             }
+            if (probe_at) {
+                forward_.set_gate_capture(gate_->layers, {{static_cast<std::int32_t>(*probe_at - at), gate_row(0)}});
+            }
             // The final mix; the head runs below a slice of logits rows at a time.
             run_forward(from, 0, [&] { overlay_images(images, at, chunk); });
+            forward_.clear_gate_capture();
+            if (probe_at) {
+                if (forward_.gate_captured() != gate_->layers.size()) {
+                    throw std::logic_error("Inkling 2: the gate probe's rows were not captured once per layer");
+                }
+                CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+                check_moe_error();
+                const double score = gate_score(gate_row(0));
+                if (std::isfinite(score)) {
+                    gate_max = std::max(gate_max, score);
+                } else {
+                    warn_gate_score();
+                }
+                gate_trigger = static_cast<std::uint32_t>(gate_next);
+                ++gate_next;
+                if (gate_max >= gate_->threshold(options.prompt_thinking)) { // one turn's is enough
+                    forward_.clear_hidden_capture();
+                    score_cut_  = true;
+                    window_done = false;
+                    break;
+                }
+                gate_trigger = std::nullopt;
+            }
             if (capture_hidden) {
                 forward_.clear_hidden_capture();
                 const auto& counts = forward_.hidden_counts();
@@ -2029,6 +2284,13 @@ public:
                 consume(at + static_cast<std::uint32_t>(c), forward_.buffers().logits + static_cast<std::size_t>(slice) * vocab_);
             }
             at += chunk;
+        }
+        }
+        if (gate_ != nullptr && options.prompt_templated && gate_next > 0) { // at least one turn was probed
+            out.ablation_gate = AblationGateDecision{
+                .score = std::isfinite(gate_max) ? gate_max : std::numeric_limits<double>::quiet_NaN(),
+                .threshold = gate_->threshold(options.prompt_thinking), .cut = score_cut_,
+                .cut_prefill_tokens = score_cut_ ? n - 1 : 0U, .turn = score_cut_ ? gate_trigger : std::nullopt};
         }
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         release_pages(0);
@@ -2169,6 +2431,326 @@ private:
             unpackable_seen_[index] = kNoPosition;
         }
     }
+    // A root start's lane state: the conv rings' history before position 0 zero, and the window's rows rewritten.
+    void zero_lane_state(std::uint32_t index) {
+        CUDA_CHECK(cudaMemsetAsync(static_cast<std::uint16_t*>(images_.p) +
+                                       static_cast<std::size_t>(index) * forward_.layout().lane_words,
+                                   0, static_cast<std::size_t>(forward_.layout().lane_words) * 2, device_.stream));
+        clear_windows(static_cast<std::size_t>(index));
+    }
+
+    // ---------------------------------------------------------------- --dynamic-ablation (docs/ablate.md)
+    // Lane `index`'s cut byte (ResidualCut::lane_on), on the compute stream before its next call.
+    void set_gate_byte(std::uint32_t index, bool cut) {
+        if (gate_mask_.p == nullptr) { return; }
+        CUDA_CHECK(cudaMemsetAsync(static_cast<std::uint8_t*>(gate_mask_.p) + index, cut ? 1 : 0, 1, device_.stream));
+    }
+    // Clears the forward's gate capture when a prefill call leaves, a throw included (no later call copies a stale column).
+    struct GateCaptureGuard {
+        Forward& forward;
+        ~GateCaptureGuard() { forward.clear_gate_capture(); }
+    };
+    // The probe's pinned rows of slot `slot` ([gate layers][H] BF16).
+    [[nodiscard]] std::uint16_t* gate_row(std::uint32_t slot) const {
+        return static_cast<std::uint16_t*>(gate_host_->data()) +
+               static_cast<std::size_t>(slot) * gate_->layers.size() * c_.hidden_size;
+    }
+    // The column of a prefill unit of `chunk` positions that holds an undecided lane's gate position, or none.
+    [[nodiscard]] std::optional<std::uint32_t> probe_column(const Lane& lane, std::uint32_t chunk) const {
+        if (gate_ == nullptr) { return std::nullopt; }
+        const std::optional<std::uint32_t> p = undecided_gate(lane);
+        if (!p || *p < lane.processed || *p >= lane.processed + chunk) { return std::nullopt; }
+        return *p - lane.processed;
+    }
+    // A probe's score: for each gate layer in order, its row's dot with the layer's BF16 output summed in FP64 in index
+    // order (each product exact), times its weight, added in FP64 (tools/ablate's calibration computes the same sums).
+    [[nodiscard]] double gate_score(const std::uint16_t* rows) const {
+        double score = 0.0;
+        for (std::size_t i = 0; i < gate_->layers.size(); ++i) {
+            const float* d          = gate_->direction.data() + i * c_.hidden_size;
+            const std::uint16_t* x  = rows + i * c_.hidden_size;
+            double dot              = 0.0;
+            for (std::uint32_t h = 0; h < c_.hidden_size; ++h) {
+                const std::uint32_t bits = std::uint32_t{x[h]} << 16U;
+                float v                  = 0.0F;
+                std::memcpy(&v, &bits, sizeof(v));
+                dot += static_cast<double>(d[h]) * static_cast<double>(v);
+            }
+            score += gate_->weights[i] * dot;
+        }
+        return score;
+    }
+    // The decisions of the lanes the call just run probed (lane lanes[s]'s row at gate_row(s)): the stream is
+    // synchronized, each lane's gate committed (Cut when its score reaches the threshold). Returns how many were cut.
+    std::uint32_t decide_gates(std::span<const std::uint32_t> lanes) {
+        if (forward_.gate_captured() != lanes.size() * gate_->layers.size()) {
+            throw std::logic_error("Inkling 2: the gate probe's rows were not captured once per lane and layer");
+        }
+        const auto wait = Clock::now();
+        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+        wait_ns_ += elapsed_ns(wait);
+        // A stalled MoE call left wrong expert output (finish_sample's check): no decision is read from it.
+        check_moe_error();
+        std::uint32_t cut = 0;
+        for (std::size_t s = 0; s < lanes.size(); ++s) {
+            Lane& lane           = lanes_[lanes[s]];
+            const GateTurn turn  = lane.gate_pending.front();
+            const double score   = gate_score(gate_row(static_cast<std::uint32_t>(s)));
+            lane.gate_pending.erase(lane.gate_pending.begin());
+            const std::size_t index = lane.gate_probed_turns++;
+            // A turn's score is a function of the prompt's tokens through it, and so is the highest of the turns': the
+            // table keeps that (a NaN adds nothing: a non-finite hidden state never reaches a threshold).
+            if (std::isfinite(score)) {
+                lane.gate_max = std::max(lane.gate_max, score);
+                record_gate(turn.key, lane.gate_max);
+            } else {
+                warn_gate_score();
+            }
+            if (lane.gate_max >= gate_->threshold(lane.gate_thinking)) {
+                lane.gate         = Lane::Gate::Cut; // one turn's is enough: the conversation stays cut
+                lane.gate_trigger = static_cast<std::uint32_t>(index);
+                lane.gate_decided = true;
+            } else if (lane.gate_pending.empty()) {
+                lane.gate         = Lane::Gate::Stock;
+                lane.gate_decided = true;
+            }
+            cut += lane.gate == Lane::Gate::Cut ? 1U : 0U;
+        }
+        return cut;
+    }
+    // A probe that read a non-finite hidden state (the prompt's own activations): the request runs stock and its
+    // decision reports the score as it is (a null in the request log).
+    void warn_gate_score() const {
+        if (o_.diagnostics.callback) {
+            o_.diagnostics.callback(Diagnostic{.level   = DiagnosticLevel::Warning,
+                                               .message = "Inkling 2: --dynamic-ablation read a non-finite gate score; "
+                                                          "the request runs on the stock model"});
+        }
+    }
+    // A Cut block key's extra: the frontend's (image keys, 0 without images) mixed with the cut's tag, so a cut request's
+    // blocks and snapshots are never a stock request's and the reverse (splitmix64's finalizer).
+    static std::uint64_t cut_extra(std::uint64_t extra) noexcept {
+        std::uint64_t z = extra ^ 0x6375742d67617465ULL; // "cut-gate"
+        z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31U);
+    }
+    // A prompt of `tokens` tokens' cut extras: one a full block, each the frontend's (0 without images) tagged.
+    static std::vector<std::uint64_t> cut_extras(std::vector<std::uint64_t> extras, std::uint32_t tokens) {
+        extras.resize(tokens / runtime::prefix_cache::kBlockTokens, 0U);
+        for (std::uint64_t& e : extras) { e = cut_extra(e); }
+        return extras;
+    }
+    // The ends of a prompt of n tokens' user messages, ascending (each opened by <|message_user|> and ended by the first
+    // <|end_message|> after it, before the next one), with their keys: FNV-1a over the prompt's ids through the end (the
+    // same tokens, the same key; not a function of what else ran), then the position; an image whose first token is at or
+    // before it adds the cumulative key of every such image (the frontend's). `image_keys`: one an image, in prompt order,
+    // the cumulative key through it; empty without images.
+    [[nodiscard]] std::vector<GateTurn> gate_turns(std::span<const TokenId> tokens, std::uint32_t n,
+                                                   std::span<const std::uint64_t> image_keys,
+                                                   const std::vector<PromptImage>* images) const {
+        std::vector<GateTurn> out;
+        std::uint64_t h    = 0xcbf29ce484222325ULL;
+        std::size_t image  = 0;
+        bool open          = false;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            h ^= static_cast<std::uint32_t>(tokens[i]);
+            h *= 0x100000001b3ULL;
+            if (tokens[i] == o_.gate_user_token) { open = true; }
+            if (!open || tokens[i] != o_.gate_end_token) { continue; }
+            open = false;
+            std::uint64_t key = h ^ (std::uint64_t{i} * 0x9E3779B97F4A7C15ULL);
+            if (images != nullptr) {
+                while (image < images->size() && (*images)[image].first_token <= i) { ++image; }
+                if (image > 0) {
+                    key ^= image_keys[image - 1];
+                    key *= 0x100000001b3ULL;
+                }
+            }
+            out.push_back({i, key});
+        }
+        return out;
+    }
+    // The decision table: the highest score of a prompt's user turns through one (a function of its tokens alone), by the
+    // prompt's key through it. A lookup counts as a use: the least recently used is forgotten past kEntries.
+    class GateTable {
+    public:
+        static constexpr std::size_t kEntries = 16384;
+        std::optional<double> find(std::uint64_t key) {
+            const auto it = map_.find(key);
+            if (it == map_.end()) { return std::nullopt; }
+            order_.splice(order_.end(), order_, it->second.order);
+            return it->second.score;
+        }
+        void put(std::uint64_t key, double score) {
+            const auto [it, added] = map_.try_emplace(key, Entry{score, order_.end()});
+            if (!added) {
+                it->second.score = score; // the same prompt through the same turn: the same value
+                order_.splice(order_.end(), order_, it->second.order);
+                return;
+            }
+            order_.push_back(key);
+            it->second.order = std::prev(order_.end());
+            if (order_.size() > kEntries) {
+                map_.erase(order_.front());
+                order_.pop_front();
+            }
+        }
+
+        // Every entry, least recently used first.
+        template <class Visit>
+        void for_each(const Visit& visit) const {
+            for (const std::uint64_t key : order_) { visit(key, map_.at(key).score); }
+        }
+        [[nodiscard]] std::size_t size() const noexcept { return order_.size(); }
+
+    private:
+        struct Entry {
+            double score = 0.0;
+            std::list<std::uint64_t>::iterator order;
+        };
+        std::unordered_map<std::uint64_t, Entry> map_;
+        std::list<std::uint64_t> order_;
+    };
+    void record_gate(std::uint64_t key, double score) { gate_table_.put(key, score); }
+    // The table as the prefix cache file keeps it (--prefix-cache-file): the gate's digest (a score depends on its layers,
+    // weights and rows, not on its thresholds), the count, then each turn's key and score, least recently used first.
+    // Empty without --dynamic-ablation.
+    [[nodiscard]] std::vector<std::byte> gate_scores() const {
+        std::vector<std::byte> out;
+        if (gate_ == nullptr) { return out; }
+        const auto append = [&out](const auto& value) {
+            const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+            out.insert(out.end(), bytes, bytes + sizeof(value));
+        };
+        append(gate_digest());
+        append(static_cast<std::uint64_t>(gate_table_.size()));
+        gate_table_.for_each([&](std::uint64_t key, double score) {
+            append(key);
+            append(score);
+        });
+        return out;
+    }
+    // The scores a prefix cache file kept, into the (new) table; bytes of another gate, or that are not this layout,
+    // are ignored.
+    void take_gate_scores(std::span<const std::byte> bytes) noexcept {
+        constexpr std::size_t kHead  = 2 * sizeof(std::uint64_t);
+        constexpr std::size_t kEntry = 2 * sizeof(std::uint64_t);
+        if (gate_ == nullptr || bytes.size() < kHead || (bytes.size() - kHead) % kEntry != 0) { return; }
+        std::uint64_t digest = 0, count = 0;
+        std::memcpy(&digest, bytes.data(), sizeof(digest));
+        std::memcpy(&count, bytes.data() + sizeof(digest), sizeof(count));
+        if (digest != gate_digest() || count != (bytes.size() - kHead) / kEntry || count > GateTable::kEntries) { return; }
+        try {
+            for (std::uint64_t i = 0; i < count; ++i) {
+                std::uint64_t key = 0;
+                double score      = 0.0;
+                std::memcpy(&key, bytes.data() + kHead + i * kEntry, sizeof(key));
+                std::memcpy(&score, bytes.data() + kHead + i * kEntry + sizeof(key), sizeof(score));
+                if (std::isfinite(score)) { gate_table_.put(key, score); }
+            }
+        } catch (...) {} // no memory for a table entry: the turns are probed again
+    }
+    [[nodiscard]] std::uint64_t gate_digest() const {
+        std::vector<std::byte> bytes;
+        const auto append = [&bytes](const void* data, std::size_t size) {
+            const auto* first = static_cast<const std::byte*>(data);
+            bytes.insert(bytes.end(), first, first + size);
+        };
+        append(gate_->layers.data(), gate_->layers.size() * sizeof(gate_->layers[0]));
+        append(gate_->weights.data(), gate_->weights.size() * sizeof(gate_->weights[0]));
+        append(gate_->direction.data(), gate_->direction.size() * sizeof(gate_->direction[0]));
+        return content_hash(bytes.data(), bytes.size());
+    }
+    // A request its probe cut, in place (the Engine keeps its sequence): its stock pass's pins, captures and pages go
+    // (its blocks and landed snapshots stay the cache's: the stock model's state), its keys become the cut's, its state
+    // a root start's (or an earlier cut turn's snapshot) with its lane's byte on, and it prefills its prompt again from
+    // there. Its admission terms (reused_prompt) stay; the positions the Engine was told of go back to where the cut
+    // pass starts (PrefillProgress::rewound_prompt_tokens, the return value), so the Engine sees the same prompt, not yet
+    // complete, and the cut pass's progress. The caller synchronized the stream (decide_gates).
+    [[nodiscard]] std::uint32_t restart_cut(std::uint32_t index) {
+        namespace pc = runtime::prefix_cache;
+        Lane& lane   = lanes_[index];
+        settle_prefill_events(lane, true);
+        const bool reuse                  = lane.prefix.reuse;
+        std::vector<std::uint64_t> extras = lane.prefix.extras;
+        release_prefix(index);
+        release_pages(index);
+        const std::span<const TokenId> prompt(lane.tokens.data(), lane.prompt_tokens);
+        lane.prefix.reuse  = reuse && prefix_ != nullptr && !prefix_failed_;
+        lane.prefix.saves  = prefix_saves_;
+        lane.prefix.extras = cut_extras(std::move(extras), lane.prompt_tokens);
+        lane.prefix.hashes = pc::block_lookup_hashes(prompt, lane.prefix.extras);
+        lane.prefix.base   = 0;
+        lane.processed     = 0;
+        lane.replay        = false;
+        lane.gate_recompute = true;
+        set_gate_byte(index, true);
+        clear_unpackable(index);
+        if (lane.penalties) {
+            CUDA_CHECK(cudaMemsetAsync(lane_counts(index), 0, static_cast<std::size_t>(vocab_) * 4, device_.stream));
+        }
+        // An earlier cut turn's state (a conversation the gate cut before) serves as a resume's would; else a root start.
+        if (!(lane.prefix.reuse && bind_cut_source(index))) { zero_lane_state(index); }
+        if (lane.prefix.reuse) {
+            plan_lane_taps(index, prompt, lane.prefix.hashes, lane.prefix.extras, lane.tap_hints, lane.images);
+        }
+        const std::uint32_t told = lane.counted;
+        lane.counted             = std::max(lane.processed, lane.reused_prompt);
+        return told > lane.counted ? told - lane.counted : 0U;
+    }
+
+    // restart_cut's source: the deepest cut snapshot the cache holds for the lane's prompt, on its cut keys, never
+    // root-anchored (a snapshot within the first block is keyed by its tokens alone, so it may be a stock request's),
+    // outside the prompt's images, with its image and path in the cache's Device or Host tier (an SSD-only one is not
+    // promoted here), bound with the pages the pool gives now (none taken from other lanes). False: nothing bound.
+    [[nodiscard]] bool bind_cut_source(std::uint32_t index) {
+        namespace pc = runtime::prefix_cache;
+        Lane& lane   = lanes_[index];
+        if (!prefix_ || prefix_failed_) { return false; }
+        prefix_->poll();
+        pc::PrefixCacheIndex& cache = prefix_->index();
+        const std::span<const TokenId> prompt(lane.tokens.data(), lane.prompt_tokens);
+        const pc::MatchResult match = cache.match(prompt, lane.prefix.hashes, lane.prefix.extras, lane.prompt_tokens);
+        const auto spans = image_spans(lane.images);
+        const pc::MatchCandidate* best = nullptr;
+        for (const pc::MatchCandidate& c : match.candidates) {
+            if (c.path_blocks == 0 || c.filling_blocks != 0 || c.ssd_bytes != 0 || c.ssd_only_blocks != 0 ||
+                excluded(spans, c.frontier) || c.frontier >= lane.prompt_tokens) {
+                continue;
+            }
+            if (best == nullptr || c.frontier > best->frontier) { best = &c; }
+        }
+        if (best == nullptr || !cache.valid(best->snapshot)) { return false; }
+        QuoteImpl quote;
+        quote.snapshot = best->snapshot;
+        quote.frontier = best->frontier;
+        quote.path.assign(match.path.begin(), match.path.begin() + best->path_blocks);
+        const std::uint32_t k     = quote.frontier / pc::kBlockTokens;
+        const pc::SnapshotView view = cache.snapshot(quote.snapshot);
+        if (view.frontier != quote.frontier || quote.path.size() != k || view.host != pc::CopyState::Resident ||
+            k == 0 || view.anchor != quote.path.back()) {
+            return false;
+        }
+        std::uint32_t host_only = 0;
+        for (const pc::NodeRef node : quote.path) {
+            if (!cache.valid(node)) { return false; }
+            const pc::NodeView n = cache.node(node);
+            if (n.device == pc::CopyState::Filling || (n.device != pc::CopyState::Resident && n.host != pc::CopyState::Resident)) {
+                return false;
+            }
+            host_only += n.device != pc::CopyState::Resident ? 1U : 0U;
+        }
+        pc::PathPin pins(cache, quote.path); // held through the room-making below
+        const std::uint64_t end = std::min<std::uint64_t>(lane.prompt_tokens, std::uint64_t{quote.frontier} + o_.prefill_chunk);
+        const std::uint32_t own  = pages_through(end) > k ? pages_through(end) - k : 0U;
+        const std::uint32_t need = own + host_only;
+        if (pool_->available_pages() < need && (!room_possible(index, need) || !make_room(need))) { return false; }
+        reserve_pages(index, own);
+        bind_snapshot(index, quote, k);
+        (void)pins.release(); // the lane's now (released with it)
+        return true;
+    }
     static GenerationTimings timings(const Lane& lane) {
         GenerationTimings out;
         // The prompt calls' device time (settle_prefill_events); host time only for a request with none timed (one
@@ -2192,6 +2774,13 @@ private:
     // queue without a host wait between them). `map` (every call but a graph's capture, whose lanes are free) first maps
     // the pages the call's columns write (map_call_pages).
     void upload(const CallPlan& call, bool map = true) {
+        // --dynamic-ablation: whether the call runs the cut instances (run_forward).
+        if (gate_ != nullptr) {
+            call_cut_ = o_.causal_scoring ? score_cut_
+                                          : std::any_of(call.lane.begin(), call.lane.end(), [&](std::int32_t l) {
+                                                return lanes_[static_cast<std::size_t>(l)].gate == Lane::Gate::Cut;
+                                            });
+        }
         if (map) {
             map_call_pages(call);
             if (prefix_) { order_after_cache(call); }
@@ -2368,7 +2957,10 @@ public:
                                                                   const StartupObserver& observer) {
         if (!prefix_) { return {.message = "the prefix cache is not enabled"}; }
         if (path.empty()) { throw std::invalid_argument("prefix cache file path is empty"); }
-        runtime::prefix_cache::PersistResult loaded = prefix_->load(path, fingerprint, observer);
+        // The turn scores of --dynamic-ablation come back with the cache (gate_scores): the conversations it holds need no
+        // probe of the turns they were read for.
+        runtime::prefix_cache::PersistResult loaded = prefix_->load(
+            path, fingerprint, observer, [this](std::span<const std::byte> bytes) { take_gate_scores(bytes); });
         prefix_file_         = path;
         prefix_fingerprint_  = std::move(fingerprint);
         prefix_saved_writes_ = prefix_->counters().host_write_bytes;
@@ -2386,7 +2978,8 @@ public:
         // Withdrawn entries another lane pinned until now never reach the file (hybrid-prefix-cache-spec §7.8).
         if (!prefix_withdrawal_.empty()) { (void)prefix_->index().withdraw(prefix_withdrawal_); }
         const std::uint64_t written                 = prefix_->counters().host_write_bytes;
-        runtime::prefix_cache::PersistResult saved = prefix_->save(prefix_file_, prefix_fingerprint_, abandoned);
+        runtime::prefix_cache::PersistResult saved =
+            prefix_->save(prefix_file_, prefix_fingerprint_, abandoned, gate_scores());
         if (saved.ok) {
             prefix_saved_writes_ = written;
             ++prefix_saves_;
@@ -2412,7 +3005,8 @@ public:
                 ~Ended() { control.end(saved); }
             } ended{control};
             prefix_shutdown_save_ =
-                prefix_->save(prefix_file_, prefix_fingerprint_, CancellationView([&control] { return control.abandoned(); }));
+                prefix_->save(prefix_file_, prefix_fingerprint_, CancellationView([&control] { return control.abandoned(); }),
+                              gate_scores());
             ended.saved = prefix_shutdown_save_->ok;
         } catch (const std::exception& error) {
             prefix_shutdown_save_ = runtime::prefix_cache::PersistResult{.message = error.what()};
@@ -2717,6 +3311,9 @@ private:
         Lane::Prefix& p  = lane.prefix;
         const std::uint32_t k = F / pc::kBlockTokens;
         if (p.path.size() < k) { return; } // its blocks are not all published (cannot happen past publish_prefill)
+        // --dynamic-ablation: a snapshot within the first block is keyed by its tokens alone (no block key carries the
+        // cut's tag), so a Cut request takes none: a stock request could bind it.
+        if (k == 0 && lane.gate == Lane::Gate::Cut) { return; }
         prefix::PrefixCache::Capture c;
         c.id       = ++capture_ids_;
         c.anchor   = k > 0 ? p.path[k - 1] : pc::NodeRef{};
@@ -2827,6 +3424,13 @@ private:
     // The Forward over the uploaded call, its head over columns [head_first, head_first + head_columns); `after_embed`
     // (a prompt chunk's images) runs between the embedding and the first visit.
     void run_forward(std::int32_t head_first, std::int32_t head_columns, const std::function<void()>& after_embed = {}) {
+        if (gate_ != nullptr) {
+            // --dynamic-ablation: the cut instances when a lane of the call is cut or a graph captures it (any lanes
+            // replay it; each column reads its lane's byte), else the plain ones: a stock call costs nothing.
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(device_.stream, &capture));
+            forward_.set_cut_call(call_cut_ || capture != cudaStreamCaptureStatusNone);
+        }
         forward_.embed(device_.stream);
         if (after_embed) { after_embed(); }
         for (std::uint32_t v = 0; v < c_.visits(); ++v) { forward_.visit(v, view_, device_.stream); }
@@ -4320,6 +4924,14 @@ private:
     std::vector<Lane> lanes_;
     DeviceBuffer images_, counts_, configs_, positions_, sampled_, gathered_;
     DeviceBuffer score_hidden_; // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
+    // --dynamic-ablation: the sidecar's gate, the lanes' cut bytes, the probe's pinned rows ([lanes][H] BF16), whether
+    // the uploaded call holds a cut lane (upload) and a scoring window's choice.
+    const artifact::AblateSidecar::Gate* gate_ = nullptr;
+    GateTable gate_table_; // record_gate: the highest score of a prompt's user turns through one, by its key
+    DeviceBuffer gate_mask_;
+    std::optional<PinnedHostBuffer> gate_host_;
+    bool call_cut_  = false;
+    bool score_cut_ = false;
     StateView view_;
     WorkspaceArena sampling_;
     PinnedHostBuffer host_;
@@ -4573,6 +5185,8 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     if (options.causal_scoring && !options.lossless) {
         out.workspace += detail::align_256(std::uint64_t{config.text.num_hidden_layers} * config.text.hidden_size * 2);
     }
+    // --dynamic-ablation: the lanes' cut bytes (ProgramImpl::gate_mask_).
+    if (options.dynamic_ablation) { out.workspace += detail::align_256(lanes); }
     out.graph_bound = static_cast<std::uint32_t>(lanes * (lanes + 1) / 2);
     if (options.use_cuda_graph && !options.causal_scoring && !options.lossless) {
         // The decode graphs and their forward-only forms; with a drafter a verify graph per (lane, 2-8 columns, sampled or

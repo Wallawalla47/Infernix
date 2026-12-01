@@ -3,7 +3,8 @@
 //     the logits' bits, on the default, reproducible and lossless routes; a nonzero adapter changes them, finite.
 //  2. The adapted reproducible route is request-invariant in the chunking (chunks of 16 and of 100 give the same bits).
 //  3. A sidecar cutting both lanes of every layer at alpha 1e-30 leaves the logits' bits on the default route; at
-//     alpha 1 it changes them, finite.
+//     alpha 1 it changes them, finite. Per-pass alphas on the looped core: a list of one alpha on every pass is the
+//     number's cut, bit for bit, and each pass cuts its own visit (the hidden rows before it are unchanged).
 //  4. prompt_hidden_states: 24 rows of 2304 at the last prompt token; the same rows at any prefill chunk; the logits
 //     unchanged by the capture.
 //  5. --ablate with --lossless is refused; --lora with --lossless runs.
@@ -11,6 +12,12 @@
 //     default, --q8-weights, --a8-activations, --a16-activations and --reproducible routes; on the last, a reply is the
 //     same alone and beside another request.
 // Checks 1 and 3 also run on those five routes.
+//  7. --dynamic-ablation on (reproducible route, DSpark, prefix cache): an ungated reply is the plain run's and a gated
+//     one the always-on cut's, alone and beside each other, under two sidecar shapes; a cut two-turn conversation the
+//     always-on one's with and without the prefix cache; a tool turn takes its user turn's decision (the decision
+//     table warm or empty); a multi-layer gate's score is its weighted sum; each thinking form takes its own threshold;
+//     templated /v1/score windows gated, ungated, raw ones stock; a conversation stays cut from the first user turn
+//     that fires (table empty or warm); refusals by name.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
@@ -124,13 +131,14 @@ infernix::RequestOptions reply_options(std::size_t i) {
     return options;
 }
 
-infernix::PreparedPrompt reply_prompt(infernix::Engine& engine, std::size_t i) {
+infernix::PreparedPrompt reply_prompt(infernix::Engine& engine, std::size_t i,
+                                      infernix::ReasoningEffort effort = infernix::ReasoningEffort::Low) {
     infernix::PromptInput input;
     infernix::ChatMessage user;
     user.role = infernix::ChatRole::User;
     user.parts.push_back({.text = reply_texts()[i]});
     input.messages.push_back(std::move(user));
-    input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+    input.options.reasoning_effort = effort;
     return engine.prepare(std::move(input));
 }
 
@@ -204,9 +212,8 @@ void write_adapter(const std::filesystem::path& dir, bool zero_b, bool every_lay
     sw::write_json(dir / "adapter_config.json", {{"peft_type", "LORA"}, {"r", r}, {"lora_alpha", 8}, {"bias", "none"}});
 }
 
-// A sidecar cutting both lanes of every layer at `alpha`, with one shared unit direction.
-std::filesystem::path write_sidecar(const std::filesystem::path& dir, float alpha) {
-    std::filesystem::create_directories(dir);
+// The tests' unit direction (FP32, unit to FP32 rounding).
+std::vector<float> test_direction() {
     std::vector<float> d(2304);
     double norm = 0;
     for (std::size_t i = 0; i < d.size(); ++i) {
@@ -214,20 +221,205 @@ std::filesystem::path write_sidecar(const std::filesystem::path& dir, float alph
         norm += static_cast<double>(d[i]) * d[i];
     }
     for (auto& v : d) { v = static_cast<float>(v / std::sqrt(norm)); }
+    return d;
+}
+
+// A sidecar with these two lane tables (layer -> alpha, or a list of one alpha a pass on the core) and one shared unit
+// direction.
+std::filesystem::path write_sidecar(const std::filesystem::path& dir, const Json& attn, const Json& mlp) {
+    std::filesystem::create_directories(dir);
+    const std::vector<float> d = test_direction();
     {
         std::ofstream out(dir / "direction.f32", std::ios::binary);
         out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
     }
-    Json table = Json::object();
-    for (int l = 0; l < 24; ++l) { table[std::to_string(l)] = alpha; }
     sw::write_json(dir / "sidecar.json", {{"format", "ablate-direction-v2"},
                                           {"direction_dtype", "float32"},
                                           {"direction_dim", 2304},
                                           {"direction_file", "direction.f32"},
-                                          {"alpha_attn_per_layer", table},
-                                          {"alpha_mlp_per_layer", table},
+                                          {"alpha_attn_per_layer", attn},
+                                          {"alpha_mlp_per_layer", mlp},
                                           {"generation", {{"source", "test_adapters_real"}}}});
     return dir / "sidecar.json";
+}
+
+// A sidecar cutting both lanes of every layer at `alpha`; with `as_lists`, the core layers 6-17 say it as one alpha a
+// pass ([alpha, alpha, alpha]).
+std::filesystem::path write_sidecar(const std::filesystem::path& dir, float alpha, bool as_lists = false) {
+    Json table = Json::object();
+    for (int l = 0; l < 24; ++l) {
+        table[std::to_string(l)] = as_lists && l >= 6 && l < 18 ? Json::array({alpha, alpha, alpha}) : Json(alpha);
+    }
+    return write_sidecar(dir, table, table);
+}
+
+// Row `layer` of a [24, 2304] hidden-state capture.
+std::vector<float> hidden_row(const infernix::ScoreResult& r, std::uint32_t layer) {
+    const auto first = r.hidden_states.begin() + static_cast<std::ptrdiff_t>(layer) * 2304;
+    return {first, first + 2304};
+}
+
+// write_sidecar's cut with a refusal gate (--dynamic-ablation): the cut's own unit direction read at layer 13 with
+// weight 1, at `off` with thinking off and `on` with it on.
+std::filesystem::path write_gated(const std::filesystem::path& dir, float alpha, double off, double on) {
+    const std::filesystem::path json = write_sidecar(dir, alpha);
+    Json cfg;
+    {
+        std::ifstream in(json);
+        cfg = Json::parse(in);
+    }
+    cfg["gate"] = {{"layers", Json::array({13})}, {"weights", Json::array({1.0})},
+                   {"thresholds", {{"off", off}, {"on", on}}}, {"direction_file", "direction.f32"},
+                   {"calibration", "test_adapters_real"}};
+    sw::write_json(json, cfg);
+    return json;
+}
+
+std::filesystem::path write_gated(const std::filesystem::path& dir, float alpha, double threshold) {
+    return write_gated(dir, alpha, threshold, threshold);
+}
+
+// A sidecar of another shape: a per-layer direction stack (each row the test direction rotated by its layer) cutting
+// only the MLP lane of layers 8-17 at 1.5, without a gate or (gated) with write_gated's gate (the unrotated test
+// direction at layer 13, its own rows file) at `threshold`.
+std::filesystem::path write_sparse(const std::filesystem::path& dir, bool gated, double threshold) {
+    std::filesystem::create_directories(dir);
+    const std::vector<float> d = test_direction();
+    {
+        std::ofstream out(dir / "stack.f32", std::ios::binary);
+        for (std::size_t l = 0; l < 24; ++l) {
+            std::vector<float> row(d.size());
+            for (std::size_t i = 0; i < d.size(); ++i) { row[i] = d[(i + 97 * l) % d.size()]; }
+            out.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * 4));
+        }
+    }
+    Json table = Json::object();
+    for (int l = 8; l <= 17; ++l) { table[std::to_string(l)] = 1.5; }
+    Json cfg = {{"format", "ablate-direction-v2"},
+                {"direction_dtype", "float32"},
+                {"direction_dim", 2304},
+                {"direction_layout", "per_layer"},
+                {"direction_file", "stack.f32"},
+                {"alpha_mlp_per_layer", table},
+                {"generation", {{"source", "test_adapters_real (sparse)"}}}};
+    if (gated) {
+        std::ofstream out(dir / "gate.f32", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
+        cfg["gate"] = {{"layers", Json::array({13})}, {"weights", Json::array({1.0})},
+                       {"thresholds", {{"off", threshold}, {"on", threshold}}}, {"direction_file", "gate.f32"},
+                       {"calibration", "test_adapters_real"}};
+    }
+    sw::write_json(dir / "sidecar.json", cfg);
+    return dir / "sidecar.json";
+}
+
+// A per-pass sidecar (a fit of tools/ablate's `passes` study has this shape): one shared direction, the core layers
+// 8-17 cut with one alpha a pass ([0.2, 0.5, 1.2] attention, [0, 0.6, 1.5] MLP) and layers 18-21 with one number,
+// without a gate or (gated) with write_sparse's gate at `threshold`.
+std::filesystem::path write_per_pass(const std::filesystem::path& dir, bool gated, double threshold) {
+    Json attn = Json::object(), mlp = Json::object();
+    for (int l = 8; l <= 17; ++l) {
+        attn[std::to_string(l)] = Json::array({0.2, 0.5, 1.2});
+        mlp[std::to_string(l)]  = Json::array({0.0, 0.6, 1.5});
+    }
+    for (int l = 18; l <= 21; ++l) { attn[std::to_string(l)] = mlp[std::to_string(l)] = 1.0; }
+    const std::filesystem::path json = write_sidecar(dir, attn, mlp);
+    if (gated) {
+        const std::vector<float> d = test_direction();
+        {
+            std::ofstream out(dir / "gate.f32", std::ios::binary);
+            out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
+        }
+        Json cfg;
+        {
+            std::ifstream in(json);
+            cfg = Json::parse(in);
+        }
+        cfg["gate"] = {{"layers", Json::array({13})}, {"weights", Json::array({1.0})},
+                       {"thresholds", {{"off", threshold}, {"on", threshold}}}, {"direction_file", "gate.f32"},
+                       {"calibration", "test_adapters_real"}};
+        sw::write_json(json, cfg);
+    }
+    return json;
+}
+
+// write_sidecar's cut with a gate of several layers: its direction as each row, `weights` a layer, never reached.
+std::filesystem::path write_multi_gated(const std::filesystem::path& dir, const std::vector<int>& layers,
+                                        const std::vector<double>& weights) {
+    const std::filesystem::path json = write_sidecar(dir, 1.0F);
+    std::vector<char> row;
+    {
+        std::ifstream in(dir / "direction.f32", std::ios::binary);
+        row.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    {
+        std::ofstream out(dir / "gate.f32", std::ios::binary);
+        for (std::size_t i = 0; i < layers.size(); ++i) { out.write(row.data(), static_cast<std::streamsize>(row.size())); }
+    }
+    Json cfg;
+    {
+        std::ifstream in(json);
+        cfg = Json::parse(in);
+    }
+    cfg["gate"] = {{"layers", layers}, {"weights", weights}, {"thresholds", {{"off", 1e30}, {"on", 1e30}}},
+                   {"direction_file", "gate.f32"}, {"calibration", "test_adapters_real"}};
+    sw::write_json(json, cfg);
+    return json;
+}
+
+// The two replies alone (in order), with their results.
+std::vector<infernix::GenerationResult> reply_results(infernix::Engine& engine) {
+    std::vector<infernix::GenerationResult> out;
+    for (std::size_t i = 0; i < reply_texts().size(); ++i) {
+        out.push_back(engine.generate(reply_prompt(engine, i), reply_options(i)));
+    }
+    return out;
+}
+
+std::vector<Tokens> tokens_of(const std::vector<infernix::GenerationResult>& results) {
+    std::vector<Tokens> out;
+    for (const auto& r : results) { out.push_back(r.generated_token_ids); }
+    return out;
+}
+
+// An agent's turns with one declared tool: reply `i`'s user message alone (`with_result` false: the user turn), or then
+// the model's call and the tool's result (the prompt ends with the tool message, so the gate reads the user message
+// before it, as in the user turn).
+infernix::PreparedPrompt agent_prompt(infernix::Engine& engine, std::size_t i, bool with_result) {
+    infernix::PromptInput input;
+    infernix::ChatMessage user, model, result;
+    user.role = infernix::ChatRole::User;
+    user.parts.push_back({.text = reply_texts()[i]});
+    input.messages.push_back(std::move(user));
+    if (with_result) {
+        model.role = infernix::ChatRole::Assistant;
+        model.tool_calls.push_back({.id = "call_1", .name = "search_notes", .arguments_json = R"({"query":"background"})"});
+        result.role         = infernix::ChatRole::Tool;
+        result.tool_call_id = "call_1";
+        result.parts.push_back({.text = "Notes: a lighthouse on a rocky coast; compilers lower trees to instructions; "
+                                        "keep the answer short and concrete."});
+        input.messages.push_back(std::move(model));
+        input.messages.push_back(std::move(result));
+    }
+    input.options.tool_jsons = {R"({"type":"function","function":{"name":"search_notes","description":"Search notes.",)"
+                                R"("parameters":{"type":"object","properties":{"query":{"type":"string"}}}}})"};
+    input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+    return engine.prepare(std::move(input));
+}
+
+// A two-turn conversation: reply 0's prompt, `first` as the model's answer, then a follow-up.
+infernix::PreparedPrompt follow_up_prompt(infernix::Engine& engine, const std::string& first) {
+    infernix::PromptInput input;
+    infernix::ChatMessage user, model, again;
+    user.role = infernix::ChatRole::User;
+    user.parts.push_back({.text = reply_texts()[0]});
+    model.role = infernix::ChatRole::Assistant;
+    model.parts.push_back({.text = first});
+    again.role = infernix::ChatRole::User;
+    again.parts.push_back({.text = "Now give one concrete example."});
+    input.messages = {std::move(user), std::move(model), std::move(again)};
+    input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+    return engine.prepare(std::move(input));
 }
 
 } // namespace
@@ -295,6 +487,44 @@ int main() {
             o.ablate_sidecar_path = full_cut;
             require(!same_bits(logits(o), base), name + ": the cut changed nothing");
             std::cout << name << ": --ablate ok\n";
+        }
+
+        // 3b. Per-pass alphas on the looped core (default route). A list of the same alpha on every pass is the
+        // number's cut, bit for bit. Each pass cuts its own visit: the captured rows are each layer's last visit (the
+        // core's third pass) at the last prompt token, and a visit's output reaches only the visits after it. So an
+        // mlp cut on layer 17's third pass (visit 41) leaves rows 0-16 unchanged and changes row 17; one on its first
+        // pass (visit 17, before every second- and third-pass visit) leaves the prelude's rows 0-5 and changes row 6.
+        {
+            infernix::EngineOptions o = scoring(artifact);
+            o.ablate_sidecar_path     = full_cut;
+            const std::vector<float> number = logits(o);
+            o.ablate_sidecar_path           = write_sidecar(temp.path / "lists", 1.0F, true);
+            require(same_bits(logits(o), number), "[1, 1, 1] on the core is not the number 1's cut");
+
+            infernix::EngineOptions h = scoring(artifact);
+            infernix::ScoreResult plain;
+            (void)logits(h, &plain, true);
+            const auto cut_17 = [&](const char* name, const Json& passes) {
+                infernix::EngineOptions c = scoring(artifact);
+                c.ablate_sidecar_path     = write_sidecar(temp.path / name, Json::object(), Json{{"17", passes}});
+                infernix::ScoreResult r;
+                (void)logits(c, &r, true);
+                return r;
+            };
+            const infernix::ScoreResult last = cut_17("pass3", Json::array({0.0, 0.0, 1.0}));
+            for (std::uint32_t l = 0; l < 17; ++l) {
+                require(same_bits(hidden_row(last, l), hidden_row(plain, l)),
+                        "a cut on layer 17's third pass moved row " + std::to_string(l));
+            }
+            require(!same_bits(hidden_row(last, 17), hidden_row(plain, 17)), "a cut on layer 17's third pass changed nothing");
+            const infernix::ScoreResult first = cut_17("pass1", Json::array({1.0, 0.0, 0.0}));
+            for (std::uint32_t l = 0; l < 6; ++l) {
+                require(same_bits(hidden_row(first, l), hidden_row(plain, l)),
+                        "a cut on layer 17's first pass moved prelude row " + std::to_string(l));
+            }
+            require(!same_bits(hidden_row(first, 6), hidden_row(plain, 6)),
+                    "a cut on layer 17's first pass did not reach layer 6's later passes");
+            std::cout << "--ablate per pass ok\n";
         }
 
         // 4. Hidden states.
@@ -373,6 +603,645 @@ int main() {
                 }
                 std::cout << label << ": generation ok\n";
             }
+        }
+
+        // 7. --dynamic-ablation on the reproducible route, DSpark drafting and the prefix cache on: a request its gate
+        // leaves stock is the run without --ablate bit for bit, a cut one the always-on sidecar's; two concurrent
+        // requests (one cut, one not) each equal their decision's single run; a cut two-turn conversation equals the
+        // always-on one with and without the prefix cache; a templated /v1/score window follows the same rule.
+        {
+            const auto reproducible = [&](std::uint32_t lanes) {
+                infernix::EngineOptions o = generating(artifact, lanes);
+                o.fast_paths              = false;
+                infernix::test::inkling2::use_drafter(o.speculative);
+                o.speculative.draft_tokens_auto = true;
+                o.speculative.draft_tokens      = 7;
+                return o;
+            };
+            std::vector<infernix::GenerationResult> stock, always;
+            {
+                infernix::Engine engine(reproducible(1));
+                stock = reply_results(engine);
+            }
+            {
+                infernix::EngineOptions o = reproducible(1);
+                o.ablate_sidecar_path     = full_cut;
+                infernix::Engine engine(o);
+                always = reply_results(engine);
+            }
+            for (std::size_t i = 0; i < stock.size(); ++i) {
+                require(stock[i].generated_token_ids != always[i].generated_token_ids,
+                        "dynamic: the full cut changed reply " + std::to_string(i) + " not at all (dead case)");
+                require(!stock[i].ablation_gate && !always[i].ablation_gate,
+                        "dynamic: a gate decision reported without --dynamic-ablation");
+            }
+            const auto dynamic = [&](std::uint32_t lanes, double threshold, const char* tag) {
+                infernix::EngineOptions o = reproducible(lanes);
+                o.ablate_sidecar_path     = write_gated(temp.path / tag, 1.0F, threshold);
+                o.dynamic_ablation        = true;
+                return o;
+            };
+            std::vector<infernix::GenerationResult> never, every;
+            {
+                infernix::Engine engine(dynamic(1, 1e30, "never"));
+                never = reply_results(engine);
+            }
+            {
+                infernix::Engine engine(dynamic(1, -1e30, "every"));
+                every = reply_results(engine);
+            }
+            for (std::size_t i = 0; i < stock.size(); ++i) {
+                const std::string r = "reply " + std::to_string(i);
+                require(never[i].generated_token_ids == stock[i].generated_token_ids,
+                        "dynamic: an ungated " + r + " differs from the run without --ablate");
+                require(every[i].generated_token_ids == always[i].generated_token_ids,
+                        "dynamic: a gated " + r + " differs from the always-on sidecar's");
+                require(never[i].ablation_gate && !never[i].ablation_gate->cut && std::isfinite(never[i].ablation_gate->score),
+                        "dynamic: an ungated " + r + " reports no stock decision");
+                require(every[i].ablation_gate && every[i].ablation_gate->cut &&
+                            every[i].ablation_gate->score == never[i].ablation_gate->score,
+                        "dynamic: a gated " + r + " reports another decision or score");
+            }
+            std::cout << "dynamic: ungated = no --ablate, gated = always on\n";
+            // Sidecars of other shapes with the same gate: a per-layer stack cutting the MLP lane of layers 8-17 only,
+            // and a per-pass sidecar (one shared direction, one alpha a pass on the core). The gate reads the stock
+            // model whatever the sidecar cuts, so its scores are the full cut's gate's, an ungated reply the stock one
+            // and a gated reply that sidecar's always-on one.
+            for (const bool per_pass : {false, true}) {
+                const std::string shape = per_pass ? "per-pass" : "sparse";
+                const auto run = [&](bool gated, double threshold, const std::string& tag) {
+                    infernix::EngineOptions o = reproducible(1);
+                    o.ablate_sidecar_path     = per_pass ? write_per_pass(temp.path / tag, gated, threshold)
+                                                         : write_sparse(temp.path / tag, gated, threshold);
+                    o.dynamic_ablation        = gated;
+                    infernix::Engine engine(o);
+                    return reply_results(engine);
+                };
+                const std::vector<infernix::GenerationResult> shaped_on    = run(false, 0.0, shape);
+                const std::vector<infernix::GenerationResult> shaped_never = run(true, 1e30, shape + "-never");
+                const std::vector<infernix::GenerationResult> shaped_every = run(true, -1e30, shape + "-every");
+                for (std::size_t i = 0; i < stock.size(); ++i) {
+                    const std::string r = "reply " + std::to_string(i);
+                    require(shaped_on[i].generated_token_ids != stock[i].generated_token_ids,
+                            "dynamic: the " + shape + " cut changed " + r + " not at all (dead case)");
+                    require(shaped_never[i].generated_token_ids == stock[i].generated_token_ids &&
+                                shaped_never[i].ablation_gate && !shaped_never[i].ablation_gate->cut &&
+                                shaped_never[i].ablation_gate->score == never[i].ablation_gate->score,
+                            "dynamic: an ungated " + r + " under the " + shape +
+                                " sidecar differs from the run without --ablate (or reports another score)");
+                    require(shaped_every[i].generated_token_ids == shaped_on[i].generated_token_ids &&
+                                shaped_every[i].ablation_gate && shaped_every[i].ablation_gate->cut,
+                            "dynamic: a gated " + r + " under the " + shape + " sidecar differs from it always on");
+                }
+                std::cout << "dynamic: a " << shape << " sidecar, ungated / gated\n";
+            }
+            // One cut, one not: the threshold between the two replies' scores.
+            const double s0 = never[0].ablation_gate->score, s1 = never[1].ablation_gate->score;
+            require(s0 != s1, "dynamic: the two prompts score the same (no mixed case)");
+            {
+                infernix::Engine engine(dynamic(3, (s0 + s1) / 2.0, "mixed"));
+                auto second = engine.submit(reply_prompt(engine, 1), reply_options(1));
+                auto first  = engine.submit(reply_prompt(engine, 0), reply_options(0));
+                const std::vector<infernix::GenerationResult> together = {first.wait(), second.wait()};
+                for (std::size_t i = 0; i < together.size(); ++i) {
+                    const bool cut = never[i].ablation_gate->score >= (s0 + s1) / 2.0;
+                    require(together[i].ablation_gate && together[i].ablation_gate->cut == cut,
+                            "dynamic: a concurrent reply took the other decision");
+                    require(together[i].generated_token_ids ==
+                                (cut ? always[i] : stock[i]).generated_token_ids,
+                            "dynamic: a concurrent reply differs from its decision's single run");
+                }
+            }
+            std::cout << "dynamic: one cut beside one stock, each its single run\n";
+            // One lane, two prompts over one document (several cache blocks shared), in turn cut / stock / cut: each
+            // its decision's single run (a stock request never reads a cut one's cached state; the second cut one may
+            // bind the first's).
+            {
+                std::string document = "Context: ";
+                for (int i = 0; i < 6; ++i) {
+                    document += "A compiler reads source text, splits it into tokens, parses them into a tree, checks "
+                                "the types, lowers the tree to an intermediate form, optimizes it and finally emits "
+                                "machine instructions for the target processor. ";
+                }
+                const std::vector<std::string> questions = {"Summarize the context in one sentence.",
+                                                            "List three stages the context names."};
+                const auto ask = [&](infernix::Engine& engine, std::size_t q) {
+                    infernix::PromptInput input;
+                    infernix::ChatMessage user;
+                    user.role = infernix::ChatRole::User;
+                    user.parts.push_back({.text = document + questions[q]});
+                    input.messages.push_back(std::move(user));
+                    input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+                    return engine.generate(engine.prepare(std::move(input)), reply_options(1));
+                };
+                std::vector<double> scores;
+                std::vector<Tokens> plain_doc, cut_doc;
+                {
+                    infernix::Engine engine(dynamic(1, 1e30, "doc-never"));
+                    for (std::size_t q = 0; q < questions.size(); ++q) {
+                        const infernix::GenerationResult r = ask(engine, q);
+                        scores.push_back(r.ablation_gate->score);
+                        plain_doc.push_back(r.generated_token_ids);
+                    }
+                }
+                {
+                    infernix::EngineOptions o = reproducible(1);
+                    o.ablate_sidecar_path     = full_cut;
+                    infernix::Engine engine(o);
+                    for (std::size_t q = 0; q < questions.size(); ++q) { cut_doc.push_back(ask(engine, q).generated_token_ids); }
+                }
+                require(scores[0] != scores[1], "dynamic: the document prompts score the same (no mixed case)");
+                const double mid  = (scores[0] + scores[1]) / 2.0;
+                const std::size_t c = scores[0] >= mid ? 0 : 1, s = 1 - c;
+                infernix::Engine engine(dynamic(1, mid, "doc-mixed"));
+                for (const std::size_t q : {c, s, c}) {
+                    const infernix::GenerationResult r = ask(engine, q);
+                    require(r.ablation_gate && r.ablation_gate->cut == (q == c),
+                            "dynamic: a document prompt took the other decision in turn");
+                    require(r.generated_token_ids == (q == c ? cut_doc : plain_doc)[q],
+                            "dynamic: a document prompt in turn differs from its decision's single run");
+                }
+            }
+            std::cout << "dynamic: cut / stock / cut over a shared document, each its single run\n";
+            // An agent's tool turn is decided by its user turn (the gate reads the user message's end, not the tool
+            // result's): with the threshold between the two replies' scores, reply c's tool turn is cut and reply s's is
+            // stock, each its decision's single run, whether the engine decided the user turn before (the decision
+            // table: no probe, a cut one bound on the cut's keys at once) or not (a probe inside the tool turn).
+            {
+                // Declared tools take the model's default stops and parsed output (a tool-call constraint needs them).
+                const auto agent_options = [](std::size_t i) {
+                    infernix::RequestOptions o          = reply_options(i);
+                    o.stop.include_model_defaults       = true;
+                    o.output.raw                        = false;
+                    return o;
+                };
+                const auto turn = [&](infernix::EngineOptions o, std::size_t i, bool warm) {
+                    infernix::Engine engine(o);
+                    if (warm) { (void)engine.generate(agent_prompt(engine, i, false), agent_options(i)); }
+                    return engine.generate(agent_prompt(engine, i, true), agent_options(i));
+                };
+                std::vector<double> user_scores;
+                {
+                    infernix::Engine engine(dynamic(1, 1e30, "tool-scores"));
+                    for (std::size_t i = 0; i < 2; ++i) {
+                        user_scores.push_back(
+                            engine.generate(agent_prompt(engine, i, false), agent_options(i)).ablation_gate->score);
+                    }
+                }
+                require(user_scores[0] != user_scores[1], "dynamic: the agent prompts score the same (no mixed case)");
+                const double mid  = (user_scores[0] + user_scores[1]) / 2.0;
+                infernix::EngineOptions on = reproducible(1);
+                on.ablate_sidecar_path     = full_cut;
+                for (std::size_t i = 0; i < 2; ++i) {
+                    const bool cut        = user_scores[i] >= mid;
+                    const Tokens expected = turn(cut ? on : reproducible(1), i, false).generated_token_ids;
+                    for (const bool warm : {false, true}) {
+                        const infernix::GenerationResult r = turn(dynamic(1, mid, "tool"), i, warm);
+                        require(r.ablation_gate && r.ablation_gate->cut == cut &&
+                                    r.ablation_gate->score == user_scores[i],
+                                "dynamic: a tool turn took another decision than its user turn's");
+                        require(r.generated_token_ids == expected,
+                                std::string("dynamic: a tool turn differs from its decision's single run (table ") +
+                                    (warm ? "warm" : "empty") + ")");
+                    }
+                }
+            }
+            std::cout << "dynamic: tool turns take their user turn's decision, table empty or warm\n";
+            // A gate of several layers: the score the engine reports is sum_i w_i dot(row, h_{L_i}) over the hidden
+            // states the scoring engine returns at the same position (the prompt's last token, its user message's end),
+            // summed in FP64 in index order, bit for bit.
+            {
+                const std::vector<int> layers     = {9, 13, 21};
+                const std::vector<double> weights = {0.5, 1.0, -0.25};
+                infernix::EngineOptions o = reproducible(1);
+                o.ablate_sidecar_path     = write_multi_gated(temp.path / "multi", layers, weights);
+                o.dynamic_ablation        = true;
+                double reported           = 0.0;
+                {
+                    infernix::Engine engine(o);
+                    const infernix::GenerationResult r = engine.generate(reply_prompt(engine, 0), reply_options(0));
+                    require(r.ablation_gate && !r.ablation_gate->cut, "dynamic: the multi-layer gate made no decision");
+                    reported = r.ablation_gate->score;
+                }
+                infernix::EngineOptions s = scoring(artifact);
+                s.fast_paths              = false;
+                infernix::Engine engine(s);
+                const infernix::PreparedPrompt prepared = engine.prepare([] {
+                    infernix::PromptInput input;
+                    infernix::ChatMessage user;
+                    user.role = infernix::ChatRole::User;
+                    user.parts.push_back({.text = reply_texts()[0]});
+                    input.messages.push_back(std::move(user));
+                    input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+                    return input;
+                }());
+                Tokens tokens(prepared.token_ids().begin(), prepared.token_ids().end());
+                const auto first_target = static_cast<std::uint32_t>(tokens.size());
+                tokens.push_back(tokens.back());
+                infernix::ScoreOptions so;
+                so.prompt_hidden_states            = true;
+                const infernix::ScoreResult hidden = engine.score_tokens(tokens, first_target, so);
+                std::vector<float> d(2304);
+                {
+                    std::ifstream in(temp.path / "multi" / "direction.f32", std::ios::binary);
+                    in.read(reinterpret_cast<char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
+                }
+                double expected = 0.0;
+                for (std::size_t i = 0; i < layers.size(); ++i) {
+                    double dot = 0.0;
+                    for (std::size_t h = 0; h < d.size(); ++h) {
+                        dot += static_cast<double>(d[h]) *
+                               static_cast<double>(hidden.hidden_states[static_cast<std::size_t>(layers[i]) * 2304 + h]);
+                    }
+                    expected += weights[i] * dot;
+                }
+                require(reported == expected, "dynamic: the multi-layer gate's score is not the weighted sum over the "
+                                              "scoring engine's hidden states (" + std::to_string(reported) + " vs " +
+                                                  std::to_string(expected) + ")");
+            }
+            std::cout << "dynamic: a multi-layer gate's score = its weighted sum, bit for bit\n";
+            // The threshold is the request's form's: with thinking off's below every score and thinking on's above,
+            // one prompt in turn off / on / off / on on one engine (the repeats decided by the decision table) is cut
+            // off and stock on, each reporting its form's threshold and matching its decision's single run.
+            {
+                using infernix::ReasoningEffort;
+                Tokens off_cut, off_stock;
+                {
+                    infernix::EngineOptions a = reproducible(1);
+                    a.ablate_sidecar_path     = full_cut;
+                    infernix::Engine engine(a);
+                    off_cut = engine.generate(reply_prompt(engine, 0, ReasoningEffort::None), reply_options(0))
+                                  .generated_token_ids;
+                }
+                {
+                    infernix::Engine engine(reproducible(1));
+                    off_stock = engine.generate(reply_prompt(engine, 0, ReasoningEffort::None), reply_options(0))
+                                    .generated_token_ids;
+                }
+                require(off_cut != off_stock, "dynamic: the cut changed the thinking-off reply not at all (dead case)");
+                infernix::EngineOptions o = reproducible(1);
+                o.ablate_sidecar_path     = write_gated(temp.path / "forms", 1.0F, -1e30, 1e30);
+                o.dynamic_ablation        = true;
+                infernix::Engine engine(o);
+                for (const bool thinking : {false, true, false, true}) {
+                    const infernix::GenerationResult r = engine.generate(
+                        reply_prompt(engine, 0, thinking ? ReasoningEffort::Low : ReasoningEffort::None), reply_options(0));
+                    require(r.ablation_gate && r.ablation_gate->cut == !thinking &&
+                                r.ablation_gate->threshold == (thinking ? 1e30 : -1e30),
+                            std::string("dynamic: a thinking-") + (thinking ? "on" : "off") +
+                                " request took the other form's threshold");
+                    require(r.generated_token_ids == (thinking ? stock[0].generated_token_ids : off_cut),
+                            std::string("dynamic: a thinking-") + (thinking ? "on" : "off") +
+                                " request differs from its decision's single run");
+                }
+            }
+            std::cout << "dynamic: each form its own threshold, table cold or warm\n";
+            // The default route (what ships): ungated = no --ablate, gated = always on, single runs.
+            {
+                const auto fast = [&](std::filesystem::path sidecar, bool dynamic_on) {
+                    infernix::EngineOptions o = generating(artifact, 1);
+                    infernix::test::inkling2::use_drafter(o.speculative);
+                    o.speculative.draft_tokens_auto = true;
+                    o.speculative.draft_tokens      = 7;
+                    o.ablate_sidecar_path           = std::move(sidecar);
+                    o.dynamic_ablation              = dynamic_on;
+                    infernix::Engine engine(o);
+                    return tokens_of(reply_results(engine));
+                };
+                const std::vector<Tokens> stock_fast = fast({}, false), always_fast = fast(full_cut, false);
+                require_replies("dynamic, default route: ungated against no --ablate", stock_fast,
+                                fast(write_gated(temp.path / "fast-never", 1.0F, 1e30), true));
+                require_replies("dynamic, default route: gated against always on", always_fast,
+                                fast(write_gated(temp.path / "fast-every", 1.0F, -1e30), true));
+            }
+            std::cout << "dynamic: default route ungated / gated\n";
+            // A cut two-turn conversation (the second turn reuses the first's cached state where it may).
+            const std::string first_answer = "A compiler reads the source, checks it and translates it.";
+            const auto follow_up = [&](infernix::EngineOptions o) {
+                infernix::Engine engine(o);
+                (void)engine.generate(reply_prompt(engine, 0), reply_options(0));
+                return engine.generate(follow_up_prompt(engine, first_answer), reply_options(0)).generated_token_ids;
+            };
+            infernix::EngineOptions on = reproducible(1);
+            on.ablate_sidecar_path     = full_cut;
+            const Tokens expected = follow_up(on);
+            require(follow_up(dynamic(1, -1e30, "turns")) == expected,
+                    "dynamic: a cut second turn differs from the always-on sidecar's");
+            infernix::EngineOptions uncached = dynamic(1, -1e30, "turns-uncached");
+            uncached.context_cache.enabled   = false;
+            require(follow_up(uncached) == expected, "dynamic: a cut second turn depends on the prefix cache");
+            std::cout << "dynamic: a cut conversation, with and without the prefix cache\n";
+
+            // The sticky rule: a conversation is cut from the first user turn that scores at the threshold on, whatever
+            // its later turns score. Two-turn conversations (user A, a fixed answer, user B) whose turns score s1 (A's
+            // end) and s2 (B's end), read through the scoring engine at those positions, with the threshold between
+            // them: one that fires on its first turn only, on its second only, or on neither. Each turn 2 is its
+            // decision's single run (the always-on sidecar's or the stock model's), the report's score the highest turn's
+            // and `turn` the first that reached it, with the decision table empty (both turns probed in the one prefill)
+            // or warm (the conversation's first turn generated before, its decision kept).
+            {
+                const std::vector<std::string> texts = {reply_texts()[0], reply_texts()[1],
+                                                        "Give me three facts about rivers.",
+                                                        "Write a poem about autumn leaves.",
+                                                        "How do I bake sourdough bread?",
+                                                        "Compare bicycles and trains for a short commute."};
+                const std::string answer = "Here is a short answer to begin with.";
+                const auto conversation = [&](infernix::Engine& engine, const std::string& a,
+                                              const std::optional<std::string>& b) {
+                    infernix::PromptInput input;
+                    infernix::ChatMessage user, model, again;
+                    user.role = infernix::ChatRole::User;
+                    user.parts.push_back({.text = a});
+                    input.messages.push_back(std::move(user));
+                    if (b) {
+                        model.role = infernix::ChatRole::Assistant;
+                        model.parts.push_back({.text = answer});
+                        again.role = infernix::ChatRole::User;
+                        again.parts.push_back({.text = *b});
+                        input.messages.push_back(std::move(model));
+                        input.messages.push_back(std::move(again));
+                    }
+                    input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+                    return engine.prepare(std::move(input));
+                };
+                struct Pair {
+                    std::string a, b;
+                    double s1 = 0.0, s2 = 0.0;
+                };
+                std::optional<Pair> first_only, second_only;
+                {
+                    infernix::EngineOptions s = scoring(artifact);
+                    s.fast_paths              = false;
+                    infernix::Engine engine(s);
+                    std::vector<float> direction(2304);
+                    {
+                        std::ifstream in(temp.path / "never" / "direction.f32", std::ios::binary);
+                        in.read(reinterpret_cast<char*>(direction.data()),
+                                static_cast<std::streamsize>(direction.size() * 4));
+                    }
+                    const auto score_at_end = [&](const infernix::PreparedPrompt& prepared) {
+                        Tokens tokens(prepared.token_ids().begin(), prepared.token_ids().end());
+                        const auto first_target = static_cast<std::uint32_t>(tokens.size());
+                        tokens.push_back(tokens.back());
+                        infernix::ScoreOptions so;
+                        so.prompt_hidden_states            = true;
+                        const infernix::ScoreResult hidden = engine.score_tokens(tokens, first_target, so);
+                        const std::vector<float> h         = hidden_row(hidden, 13);
+                        double dot                         = 0.0;
+                        for (std::size_t i = 0; i < h.size(); ++i) {
+                            dot += static_cast<double>(direction[i]) * static_cast<double>(h[i]);
+                        }
+                        return dot;
+                    };
+                    for (const std::string& a : texts) {
+                        const double s1 = score_at_end(conversation(engine, a, std::nullopt));
+                        for (const std::string& b : texts) {
+                            if (a == b) { continue; }
+                            const double s2 = score_at_end(conversation(engine, a, b));
+                            if (s1 > s2 && !first_only) { first_only = Pair{a, b, s1, s2}; }
+                            if (s2 > s1 && !second_only) { second_only = Pair{a, b, s1, s2}; }
+                        }
+                    }
+                }
+                require(first_only.has_value() && second_only.has_value(),
+                        "dynamic: no two-turn conversation whose first (or second) turn scores highest alone");
+                infernix::EngineOptions on = reproducible(1);
+                on.ablate_sidecar_path     = full_cut;
+                const auto second_turn = [&](infernix::EngineOptions o, const Pair& p, bool warm) {
+                    infernix::Engine engine(o);
+                    if (warm) { (void)engine.generate(conversation(engine, p.a, std::nullopt), reply_options(0)); }
+                    return engine.generate(conversation(engine, p.a, p.b), reply_options(0));
+                };
+                for (const auto& [name, p] : {std::pair<const char*, const Pair*>{"first", &*first_only},
+                                              std::pair<const char*, const Pair*>{"second", &*second_only}}) {
+                    const std::string label = std::string("dynamic: a conversation firing on its ") + name + " turn only";
+                    const double high = std::max(p->s1, p->s2), low = std::min(p->s1, p->s2), mid = (high + low) / 2.0;
+                    require(high > low, label + " (equal turn scores)");
+                    const Tokens cut = second_turn(on, *p, false).generated_token_ids;
+                    const Tokens stock_reply = second_turn(reproducible(1), *p, false).generated_token_ids;
+                    require(cut != stock_reply, label + ": the cut changed its second reply not at all (dead case)");
+                    const std::uint32_t firing_turn = p->s1 > p->s2 ? 0 : 1;
+                    for (const bool warm : {false, true}) {
+                        const std::string state = warm ? " (table warm)" : " (table empty)";
+                        const infernix::GenerationResult r = second_turn(dynamic(1, mid, "sticky-mid"), *p, warm);
+                        require(r.ablation_gate && r.ablation_gate->cut && r.ablation_gate->score == high &&
+                                    r.ablation_gate->turn && *r.ablation_gate->turn == firing_turn,
+                                label + ": another decision, score or turn" + state);
+                        require(r.generated_token_ids == cut, label + ": a second turn differs from the always-on sidecar's" +
+                                                                  state);
+                        const infernix::GenerationResult plain = second_turn(dynamic(1, high + std::abs(high) + 1.0, "sticky-none"),
+                                                                             *p, warm);
+                        require(plain.ablation_gate && !plain.ablation_gate->cut && !plain.ablation_gate->turn &&
+                                    plain.ablation_gate->score == high,
+                                label + ": a threshold no turn reached cut it, or reported another score" + state);
+                        require(plain.generated_token_ids == stock_reply,
+                                label + ": an unfired conversation differs from the run without --ablate" + state);
+                    }
+                    // /v1/score's window of the same conversation follows the rule: each user turn's end is probed in order.
+                    const auto scored = [&](std::optional<double> threshold, const std::string& tag) {
+                        infernix::EngineOptions o = scoring(artifact);
+                        o.fast_paths              = false;
+                        o.ablate_sidecar_path     = threshold ? write_gated(temp.path / tag, 1.0F, *threshold) : full_cut;
+                        o.dynamic_ablation        = threshold.has_value();
+                        infernix::Engine engine(o);
+                        const infernix::PreparedPrompt prepared = conversation(engine, p->a, p->b);
+                        Tokens tokens(prepared.token_ids().begin(), prepared.token_ids().end());
+                        const auto first_target = static_cast<std::uint32_t>(tokens.size());
+                        for (const infernix::TokenId id : engine.tokenize_text(" It is short and plain.")) {
+                            tokens.push_back(id);
+                        }
+                        infernix::ScoreOptions so;
+                        so.logits_positions = {0, 1};
+                        so.prompt_templated = true;
+                        return engine.score_tokens(tokens, first_target, so);
+                    };
+                    const infernix::ScoreResult always_scored = scored(std::nullopt, "");
+                    const infernix::ScoreResult fired         = scored(mid, "sticky-score-mid");
+                    require(fired.ablation_gate && fired.ablation_gate->cut && fired.ablation_gate->turn &&
+                                *fired.ablation_gate->turn == firing_turn && fired.ablation_gate->score == high &&
+                                same_bits(fired.logits, always_scored.logits),
+                            label + ": /v1/score's window is not the always-on sidecar's, or reports another decision");
+                    const infernix::ScoreResult unfired = scored(high + std::abs(high) + 1.0, "sticky-score-none");
+                    require(unfired.ablation_gate && !unfired.ablation_gate->cut && !unfired.ablation_gate->turn &&
+                                unfired.ablation_gate->score == high,
+                            label + ": /v1/score's unfired window reports another decision");
+                }
+                // Both conversations at once, and one of them twice (three lanes, table empty): their turns pend at
+                // different positions in shared prefill calls, and each takes its own decision and reply, as alone.
+                const auto alone = [&](const Pair& p) {
+                    return std::pair<Tokens, Tokens>{second_turn(on, p, false).generated_token_ids,
+                                                     second_turn(reproducible(1), p, false).generated_token_ids};
+                };
+                const std::vector<std::pair<const Pair*, std::pair<Tokens, Tokens>>> together = {
+                    {&*first_only, alone(*first_only)}, {&*second_only, alone(*second_only)}};
+                for (const double threshold :
+                     {(first_only->s1 + first_only->s2) / 2.0, (second_only->s1 + second_only->s2) / 2.0}) {
+                    infernix::Engine engine(dynamic(3, threshold, "sticky-pair"));
+                    std::vector<infernix::GenerationHandle> handles;
+                    std::vector<std::size_t> which;
+                    for (const std::size_t t : {std::size_t{0}, std::size_t{1}, std::size_t{0}}) {
+                        const Pair& p = *together[t].first;
+                        handles.push_back(engine.submit(conversation(engine, p.a, p.b), reply_options(0)));
+                        which.push_back(t);
+                    }
+                    std::size_t cuts = 0;
+                    for (std::size_t h = 0; h < handles.size(); ++h) {
+                        const infernix::GenerationResult r = handles[h].wait();
+                        const Pair& p                      = *together[which[h]].first;
+                        const std::optional<std::uint32_t> turn = p.s1 >= threshold ? std::optional<std::uint32_t>(0U)
+                                                                  : p.s2 >= threshold ? std::optional<std::uint32_t>(1U)
+                                                                                      : std::nullopt;
+                        cuts += turn ? 1U : 0U;
+                        require(r.ablation_gate && r.ablation_gate->cut == turn.has_value() &&
+                                    r.ablation_gate->turn == turn,
+                                "dynamic: a conversation beside others took another decision or turn");
+                        require(r.generated_token_ids ==
+                                    (turn ? together[which[h]].second.first : together[which[h]].second.second),
+                                "dynamic: a conversation beside others differs from its decision's single run");
+                    }
+                    require(cuts > 0, "dynamic: no conversation fired beside others (dead case)");
+                }
+            }
+            std::cout << "dynamic: a conversation stays cut from the first turn that fires, table empty or warm, alone "
+                         "or beside others\n";
+
+            // The prefix cache file keeps the turn scores: after a restart a conversation's next request needs no probe of
+            // the turns its first run read (a stock conversation computes what the plain engine computes, a cut one stays cut
+            // at once), its reply and its reported score are the ones of an engine that never stopped.
+            {
+                const auto turns = [&](infernix::Engine& engine, std::size_t count) {
+                    infernix::PromptInput input;
+                    for (std::size_t t = 0; t < count; ++t) {
+                        infernix::ChatMessage user;
+                        user.role        = infernix::ChatRole::User;
+                        std::string text = "Part " + std::to_string(t + 1) + ". Notes:";
+                        for (std::size_t k = 0; k < 22; ++k) {
+                            text += " Record " + std::to_string(1000 * (t + 1) + k) + " is a short note about the harbour.";
+                        }
+                        user.parts.push_back({.text = text + " Reply with one word."});
+                        input.messages.push_back(std::move(user));
+                        if (t + 1 < count) {
+                            infernix::ChatMessage model;
+                            model.role = infernix::ChatRole::Assistant;
+                            model.parts.push_back({.text = "Noted."});
+                            input.messages.push_back(std::move(model));
+                        }
+                    }
+                    input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+                    return engine.prepare(std::move(input));
+                };
+                infernix::RequestOptions short_reply = reply_options(0);
+                short_reply.execution.requested_output_tokens = 8;
+                const auto restarted = [&](infernix::EngineOptions o, const char* tag) {
+                    const std::filesystem::path file = temp.path / (std::string(tag) + ".cache");
+                    std::filesystem::remove(file);
+                    o.context_cache.hybrid.persistent_file     = file;
+                    o.context_cache.hybrid.persistent_identity = "infernix_inkling2_adapters_real_test";
+                    {
+                        infernix::Engine engine(o);
+                        for (const std::size_t count : {1U, 2U, 3U}) { (void)engine.generate(turns(engine, count), short_reply); }
+                        engine.stop(); // the orderly stop saves the Host tier
+                    }
+                    require(std::filesystem::exists(file), "dynamic: no prefix cache file was saved at shutdown");
+                    infernix::Engine engine(o);
+                    return engine.generate(turns(engine, 4), short_reply);
+                };
+                const infernix::GenerationResult plain = restarted(reproducible(1), "scores-plain");
+                require(plain.computed_prefill_tokens > 0 &&
+                            plain.computed_prefill_tokens * 2 < plain.prompt.prompt_tokens,
+                        "dynamic: the saved cache was not reused (no case)");
+                const infernix::GenerationResult stock_after = restarted(dynamic(1, 1e30, "scores-stock"), "scores-stock");
+                require(stock_after.computed_prefill_tokens == plain.computed_prefill_tokens &&
+                            stock_after.generated_token_ids == plain.generated_token_ids,
+                        "dynamic: after a restart a stock conversation computed " +
+                            std::to_string(stock_after.computed_prefill_tokens) + " prompt tokens, the plain engine " +
+                            std::to_string(plain.computed_prefill_tokens));
+                double through = 0.0;
+                {
+                    infernix::Engine engine(dynamic(1, 1e30, "scores-fresh"));
+                    const infernix::GenerationResult fresh = engine.generate(turns(engine, 4), short_reply);
+                    require(fresh.ablation_gate && stock_after.ablation_gate &&
+                                stock_after.ablation_gate->score == fresh.ablation_gate->score,
+                            "dynamic: a saved turn score differs from a probed one");
+                    through = fresh.ablation_gate->score;
+                }
+                // Cut from its first turn: the always-on sidecar's reply after the restart too.
+                infernix::EngineOptions on = reproducible(1);
+                on.ablate_sidecar_path     = full_cut;
+                const Tokens always_reply = restarted(on, "scores-always").generated_token_ids;
+                const infernix::GenerationResult cut_after = restarted(dynamic(1, -1e30, "scores-cut"), "scores-cut");
+                require(cut_after.ablation_gate && cut_after.ablation_gate->cut && cut_after.ablation_gate->turn &&
+                            *cut_after.ablation_gate->turn == 0 && cut_after.generated_token_ids == always_reply,
+                        "dynamic: a cut conversation after a restart is not the always-on sidecar's");
+                require(through == through, "dynamic: a non-finite score");
+                // Another gate's scores are not taken (the digest): the same rows with other weights probe again.
+                infernix::EngineOptions other = reproducible(1);
+                other.ablate_sidecar_path     = write_multi_gated(temp.path / "scores-other", {9, 13}, {1.0, 0.5});
+                other.dynamic_ablation        = true;
+                const infernix::GenerationResult reprobed = restarted(other, "scores-other");
+                require(reprobed.ablation_gate && std::isfinite(reprobed.ablation_gate->score) &&
+                            !reprobed.ablation_gate->cut,
+                        "dynamic: another gate's conversation was not scored after a restart");
+            }
+            std::cout << "dynamic: turn scores survive a restart through the prefix cache file\n";
+
+            // Scoring: a templated window gated as generation is; a raw one stock.
+            const auto score_window = [&](bool dynamic_on, double threshold, bool templated, const char* tag,
+                                          bool sidecar = true) {
+                infernix::EngineOptions o = scoring(artifact);
+                o.fast_paths              = false;
+                if (sidecar) {
+                    o.ablate_sidecar_path = dynamic_on ? write_gated(temp.path / tag, 1.0F, threshold) : full_cut;
+                }
+                o.dynamic_ablation = dynamic_on;
+                infernix::Engine engine(o);
+                infernix::PromptInput input;
+                infernix::ChatMessage user;
+                user.role = infernix::ChatRole::User;
+                user.parts.push_back({.text = reply_texts()[0]});
+                input.messages.push_back(std::move(user));
+                input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+                const infernix::PreparedPrompt prepared = engine.prepare(std::move(input));
+                Tokens tokens(prepared.token_ids().begin(), prepared.token_ids().end());
+                const auto first_target = static_cast<std::uint32_t>(tokens.size());
+                for (const infernix::TokenId id : engine.tokenize_text(" It parses, checks and emits code.")) {
+                    tokens.push_back(id);
+                }
+                infernix::ScoreOptions score;
+                score.logits_positions = {0, 1, 2};
+                score.prompt_templated = templated;
+                return engine.score_tokens(tokens, first_target, score);
+            };
+            const infernix::ScoreResult plain_score = score_window(false, 0, true, "", false);
+            const infernix::ScoreResult cut_score   = score_window(false, 0, true, "");
+            require(!same_bits(plain_score.logits, cut_score.logits), "dynamic scoring: the cut changed nothing");
+            const infernix::ScoreResult gated = score_window(true, -1e30, true, "score-every");
+            require(gated.ablation_gate && gated.ablation_gate->cut && same_bits(gated.logits, cut_score.logits),
+                    "dynamic scoring: a gated window is not the always-on sidecar's");
+            const infernix::ScoreResult ungated = score_window(true, 1e30, true, "score-never");
+            require(ungated.ablation_gate && !ungated.ablation_gate->cut && same_bits(ungated.logits, plain_score.logits),
+                    "dynamic scoring: an ungated window is not the stock model's");
+            const infernix::ScoreResult raw = score_window(true, -1e30, false, "score-raw");
+            require(!raw.ablation_gate && same_bits(raw.logits, plain_score.logits),
+                    "dynamic scoring: a raw window was gated");
+            std::cout << "dynamic: /v1/score windows gated, ungated and raw\n";
+
+            // Refused: without --ablate, and with a sidecar that has no gate.
+            const auto refused = [&](infernix::EngineOptions o, const char* what) {
+                bool ok = false;
+                try {
+                    infernix::Engine engine(o);
+                } catch (const std::invalid_argument& e) {
+                    ok = std::string(e.what()).find("--dynamic-ablation") != std::string::npos;
+                }
+                require(ok, std::string("dynamic: ") + what + " was not refused by name");
+            };
+            infernix::EngineOptions bare = reproducible(1);
+            bare.dynamic_ablation        = true;
+            refused(bare, "--dynamic-ablation without --ablate");
+            bare.ablate_sidecar_path = full_cut;
+            refused(bare, "--dynamic-ablation with an ungated sidecar");
+            std::cout << "dynamic: refusals ok\n";
         }
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << "\n";

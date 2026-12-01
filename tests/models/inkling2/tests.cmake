@@ -153,6 +153,11 @@ infernix_add_test(infernix_inkling2_lora_binding_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_binding.cpp"
   LIBRARIES infernix_model_loading infernix::json)
 
+# --ablate: each of the forward's 48 visits takes its layer's alpha on its own pass (host only).
+infernix_add_test(infernix_inkling2_ablate_visits_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ablate_visits.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+
 # --lora and --ablate through the scoring Engine on a real artifact (generated adapter and sidecar): a zero adapter's and
 # a tiny cut's logits bit for bit the plain model's on every route, the adapted route chunk-invariant, the hidden states'
 # capture; skips without INFERNIX_INKLING2_ARTIFACT.

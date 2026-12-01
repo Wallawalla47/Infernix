@@ -736,21 +736,26 @@ pc::PersistBinding PrefixCache::persist_binding() {
 }
 
 pc::PersistResult PrefixCache::save(const std::filesystem::path& path, std::string_view fingerprint,
-                                    const CancellationView& abandoned) {
+                                    const CancellationView& abandoned, std::vector<std::byte> extra) {
     if (!captures_.empty() || !writes_.empty() || restore_.open || !landing_.empty()) {
         throw std::logic_error("Inkling 2 prefix cache save requires idle transfers");
     }
     // A kept SSD tier's copies are named by the file: every transfer lands before (the file then makes them durable).
     if (ssd_ && ssd_->kept()) { ssd_->drain(*index_); }
-    return pc::save_prefix_cache(*index_, persist_binding(), path, fingerprint, abandoned);
+    pc::PersistBinding binding = persist_binding();
+    binding.extra              = std::move(extra);
+    return pc::save_prefix_cache(*index_, binding, path, fingerprint, abandoned);
 }
 
 pc::PersistResult PrefixCache::load(const std::filesystem::path& path, std::string_view fingerprint,
-                                    const StartupObserver& observer) {
+                                    const StartupObserver& observer,
+                                    std::function<void(std::span<const std::byte>)> take_extra) {
     if (index_->stats().nodes != 0 || index_->stats().snapshots != 0) {
         throw std::logic_error("Inkling 2 prefix cache load requires an empty cache");
     }
-    pc::PersistResult out = pc::load_prefix_cache(*index_, persist_binding(), path, fingerprint, observer);
+    pc::PersistBinding binding = persist_binding();
+    binding.take_extra         = std::move(take_extra);
+    pc::PersistResult out = pc::load_prefix_cache(*index_, binding, path, fingerprint, observer);
     // Partially restored entries may hold unread slab bytes: drop them all.
     if (!out.ok && (index_->stats().nodes != 0 || index_->stats().snapshots != 0)) { clear(); }
     return out;

@@ -239,13 +239,16 @@ public:
 
     // ---- persistence (runtime/prefix_cache/persist_file.h) ------------------------------------
     // Writes every Host-backed snapshot and its block path to `path` (through `path.tmp`). Requires idle transfers.
+    // `extra`: the Program's own bytes the file keeps beside the index (persist_file.h, PersistBinding::extra).
     [[nodiscard]] runtime::prefix_cache::PersistResult save(const std::filesystem::path& path,
                                                             std::string_view fingerprint,
-                                                            const CancellationView& abandoned);
+                                                            const CancellationView& abandoned,
+                                                            std::vector<std::byte> extra = {});
     // Rebuilds a saved cache into this empty cache when the fingerprint and geometry match.
-    [[nodiscard]] runtime::prefix_cache::PersistResult load(const std::filesystem::path& path,
-                                                            std::string_view fingerprint,
-                                                            const StartupObserver& observer);
+    // `take_extra` gets the file's own bytes once it loaded (it must not throw).
+    [[nodiscard]] runtime::prefix_cache::PersistResult load(
+        const std::filesystem::path& path, std::string_view fingerprint, const StartupObserver& observer,
+        std::function<void(std::span<const std::byte>)> take_extra = {});
 
     // PrefixIndexBackend
     void release_device_block(std::uint32_t device_id) noexcept override;

@@ -128,9 +128,15 @@ void visit_entry(const EntryArgs& args, cudaStream_t stream);
 // --ablate (docs/ablate.md): a unit direction and its strength. A cut write y (a BF16 conv output) becomes
 // y - fl32(alpha c) d in FP32, c = d . y summed in the pinned order (visit_math.h: one CTA a column), each element one
 // FMA and unrounded: the residual sum it joins keeps its one BF16 rounding. A column's bits depend only on that column.
+//
+// --dynamic-ablation on: `lane_on` (null: every column is cut) is one byte a lane ([max lanes], device memory), read
+// after the kernel's dependency wait; a column whose lane's byte is 0 skips the cut entirely (no dot, no FMA), so its
+// bits are the plain instance's. The byte changes only between calls (on the call's stream), so captured graphs read
+// the current lanes' choice.
 struct ResidualCut {
-    const float* direction = nullptr; // FP32 [H], unit length, 16-byte aligned
-    float alpha            = 0.0F;    // in (0, 4]
+    const float* direction      = nullptr; // FP32 [H], unit length, 16-byte aligned
+    float alpha                 = 0.0F;    // in (0, 4]
+    const std::uint8_t* lane_on = nullptr;
     [[nodiscard]] bool active() const noexcept { return direction != nullptr && alpha != 0.0F; }
 };
 

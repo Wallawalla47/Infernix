@@ -510,7 +510,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->config  = parse_config(reader.directory(), options);
     if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text); }
     if (!options.ablate.empty()) {
-        out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
+        // The looped core's layers run once a pass: the sidecar may give each pass its own alpha.
+        const std::vector<std::uint32_t> passes = out->config.text.layer_passes();
+        out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size,
+                                  passes);
     }
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config.text);

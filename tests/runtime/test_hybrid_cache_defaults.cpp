@@ -529,6 +529,11 @@ int main() {
         failures += check(plain != cut, "--ablate left the saved prefix cache's fingerprint unchanged");
         failures += check(cut != recut, "a changed direction file left the saved prefix cache's fingerprint unchanged");
         failures += check(cut.find("d.f32.bin") != std::string::npos, "the fingerprint does not name the direction file");
+        // --dynamic-ablation keeps cut state under the cut's keys where an always-on cut keeps it under the plain keys:
+        // a cache saved always-on is not one under the gate, nor the reverse.
+        options.dynamic_ablation  = true;
+        const std::string dynamic = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+        failures += check(dynamic != recut, "--dynamic-ablation left the saved prefix cache's fingerprint unchanged");
         std::filesystem::remove_all(dir);
     }
     // --no-cuda-graph: Qwen3.8-Flash-Next's Program reads no use_cuda_graph, so its generation start refuses the flag
@@ -584,6 +589,20 @@ int main() {
             rejected = std::string(error.what()).find("--lossless") != std::string::npos;
         }
         failures += check(rejected, "--ablate with --lossless was not refused at validation");
+        // --dynamic-ablation: Inkling 2's Program gates its lanes; the families this validation serves refuse it.
+        options.lossless         = false;
+        options.dynamic_ablation = true;
+        for (const auto architecture : {infernix::models::Architecture::Qwen3_5, infernix::models::Architecture::Qwen3_5Moe,
+                                        infernix::models::Architecture::Qwen4Exp}) {
+            bool refused = false;
+            try {
+                infernix::runtime::validate_engine_options(options, architecture,
+                                                           architecture == infernix::models::Architecture::Qwen4Exp);
+            } catch (const std::invalid_argument& error) {
+                refused = std::string(error.what()).find("--dynamic-ablation") != std::string::npos;
+            }
+            failures += check(refused, "--dynamic-ablation was not refused by name on a model that does not gate");
+        }
     }
     // --draft-tokens auto on a Qwen3.5 artifact with offloaded experts: MTP keeps its drafter (its gated
     // drafts beat plain decode there), DFlash2 decodes without one (no policy beat plain decode); a fixed

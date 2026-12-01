@@ -17,7 +17,7 @@ using Json = RequestJson;
 // Template options that only mean something when the template renders the prompt.
 constexpr std::array<std::string_view, 4> kTemplateFields{"enable_thinking", "preserve_thinking",
                                                           "chat_template_kwargs", "reasoning_effort"};
-constexpr std::array<std::string_view, 7> kScoreFields{"model",        "prompt", "messages",
+constexpr std::array<std::string_view, 8> kScoreFields{"model",        "prompt", "messages", "tools",
                                                        "apply_chat_template", "continuation",
                                                        "top_k", "hidden_states"};
 
@@ -90,6 +90,10 @@ ScoreRequest parse_score_request(const Json& body) {
                             std::string(field), "template_option_without_template");
             }
         }
+        if (present(body, "tools")) { // the template renders the declarations
+            bad_request("tools are rendered by the chat template: apply_chat_template must be true", "tools",
+                        "tools_need_template");
+        }
     } else {
         // The Chat Completions parser, so the turns and template options mean exactly what they
         // mean on /v1/chat/completions.
@@ -104,6 +108,7 @@ ScoreRequest parse_score_request(const Json& body) {
             const std::string key(field);
             if (body.contains(key)) { chat[key] = body.at(key); }
         }
+        if (present(body, "tools")) { chat["tools"] = body.at("tools"); } // declared tools render as on chat
         request.chat = parse_chat_completion_request(chat, RequestLimits{}).generation;
         if (request.chat.media_item_count() != 0) {
             bad_request("scoring takes text only", "messages", "score_text_only");
@@ -158,6 +163,15 @@ RequestJson make_score_response(const std::string& model, const ScoreOutcome& ou
             rows.push_back(Json(std::vector<float>(first, first + static_cast<std::ptrdiff_t>(width))));
         }
         body["hidden_states"] = std::move(rows);
+    }
+    // --dynamic-ablation on: the templated prompt's gate (present only then): with cut true the scores are the cut's.
+    if (outcome.ablation_gate) {
+        body["ablation_gate"] = Json{{"score", outcome.ablation_gate->score},
+                                     {"threshold", outcome.ablation_gate->threshold},
+                                     {"cut", outcome.ablation_gate->cut},
+                                     {"cut_prefill_tokens", outcome.ablation_gate->cut_prefill_tokens},
+                                     {"turn", outcome.ablation_gate->turn ? Json(*outcome.ablation_gate->turn)
+                                                                          : Json(nullptr)}};
     }
     body["usage"]["prompt_tokens"]       = outcome.prompt_tokens;
     body["usage"]["continuation_tokens"] = outcome.positions.size();

@@ -577,6 +577,7 @@ std::string usage_text(std::string_view program) {
         << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
         << "  --lora <path>              Qwen3.5 dense and Inkling 2: a LoRA adapter applied at runtime (PEFT directory)\n"
         << "  --ablate <path>            an ablation sidecar applied at runtime, every model (sidecar.json)\n"
+        << "  --dynamic-ablation on|off  Inkling 2, a gated sidecar: each prompt stock unless its gate sends it to the cut\n"
         << "  --spec-min-p <p>           MTP (Flash-Next: fixed --draft-tokens only), Flash-Next DFlash2\n"
         << "                             draft-confidence gate 0..1 (default 0: every draft)\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 0)\n"
@@ -816,6 +817,10 @@ BenchOptions parse_args(int argc, char** argv) {
             options.lora_path = value("--lora");
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value("--ablate");
+        } else if (arg == "--dynamic-ablation") {
+            const std::string mode = value("--dynamic-ablation");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            options.dynamic_ablation = mode == "on";
         } else if (arg == "--spec-min-p") {
             options.speculative.draft_min_p = product::parse_draft_min_p(value("--spec-min-p"));
         } else if (arg == "--ngram-draft-tokens") {
@@ -1145,6 +1150,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_state=" << env.expert_state
         << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
         << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
+        << " dynamic_ablation=" << (env.dynamic_ablation ? "on" : "off")
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
         << " ngram_residency=" << ngram_residency_name(env.ngram_residency)
         << " expert_stripe=" << (env.expert_stripe_path.empty() ? "none" : env.expert_stripe_path)
@@ -1316,6 +1322,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"expert_state\": \"" << json_escape(env.expert_state) << "\",\n"
         << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
         << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
+        << "    \"dynamic_ablation\": " << (env.dynamic_ablation ? "true" : "false") << ",\n"
         << "    \"ngram_volume\": \"" << json_escape(env.ngram_volume_path) << "\",\n"
         << "    \"ngram_residency\": \"" << ngram_residency_name(env.ngram_residency) << "\",\n"
         << "    \"expert_stripe\": \"" << json_escape(env.expert_stripe_path) << "\",\n"

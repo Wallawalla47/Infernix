@@ -223,6 +223,10 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
     COUNTER(decode_rounds, "decode_rounds_total", "Decode batch executions.");
     COUNTER(decode_row_rounds, "decode_row_rounds_total", "Sum of decode batch sizes.");
     COUNTER(preemptions, "preemptions_total", "Resource-pressure pauses.");
+    COUNTER(ablation_gate_probes, "ablation_gate_probes_total",
+            "Finished requests whose --dynamic-ablation gate was read.");
+    COUNTER(ablation_gate_cuts, "ablation_gate_cuts_total",
+            "Finished requests the --dynamic-ablation gate sent to the sidecar's cut.");
     COUNTER(snapshot_restores, "snapshot_restores_total",
             "Restores from a prefix-cache snapshot at the paused frontier.");
     COUNTER(replay_restores, "replay_restores_total", "Recovery operations that rebuild history.");

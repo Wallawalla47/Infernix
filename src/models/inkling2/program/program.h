@@ -221,6 +221,9 @@ public:
 
 struct PrefillProgress {
     runtime::BeginSummary summary;
+    // --dynamic-ablation: the prompt positions the Engine was told of that the unit's gate sent back to be prefilled
+    // again with the cut (taken off the request's computed prompt before processed_prompt_tokens is added).
+    std::uint32_t rewound_prompt_tokens   = 0;
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
     bool capacity_released                = false;
@@ -267,6 +270,7 @@ struct FinishResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
     SpeculativeStats speculative;
+    std::optional<AblationGateDecision> ablation_gate; // --dynamic-ablation: the request's gate, once probed
     std::vector<ConstrainedDraw> constrained_draws;
     std::optional<ExpertCacheStats> expert_cache;
     std::optional<std::uint32_t> cache_created_prompt_tokens;
@@ -277,6 +281,7 @@ struct AbortResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
     SpeculativeStats speculative;
+    std::optional<AblationGateDecision> ablation_gate;
     std::exception_ptr device_error;
 };
 
@@ -335,6 +340,13 @@ struct ProgramOptions {
     bool a8                     = false;
     // --lora: the adapter's padded rank (0: none), which sizes its per-call workspace on the route the Program runs.
     std::uint32_t lora_rank     = 0;
+    // --dynamic-ablation on (with --ablate and a sidecar gate, docs/ablate.md): each request starts stock; its gate scores
+    // at its user messages' ends (the gate layers' outputs, on a stock prefill) decide whether its lane is cut: the first
+    // that reaches the threshold cuts it, and a cut request prefills again with the cut. Off: --ablate cuts every request.
+    // A user message: `gate_user_token` <|message_user|> opens it, `gate_end_token` <|end_message|> ends it.
+    bool dynamic_ablation       = false;
+    TokenId gate_user_token     = -1;
+    TokenId gate_end_token      = -1;
     // --vision (the tower bound in the Parameters): the tower's buffers for images of up to vision_max_cells cells.
     bool vision                    = false;
     std::uint32_t vision_max_cells = 0;
