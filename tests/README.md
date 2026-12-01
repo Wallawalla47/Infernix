@@ -141,7 +141,8 @@ the plain bits, the rings hold the uncut input; `infernix_inkling2_adapters_real
 ([Dynamic ablation](../docs/ablate.md#dynamic-ablation)): an ungated reply is the stock model's and a gated one the
 always-on sidecar's, alone, beside others and over a shared prefix; tool turns take their user turn's decision; a
 conversation stays cut from the first user turn that fires, with the decision table empty or warm; scores are the
-weighted sums of the recorded hidden states; `/v1/score` windows follow the same rule, and the turn scores survive a restart through the prefix cache file.
+weighted sums of the recorded hidden states; `/v1/score` windows follow the same rule, and the turn scores survive a
+restart through the prefix cache file.
 `infernix_inkling2_engine_vision_real_test` also checks that the table tells two pictures with the same text apart.
 `infernix_qwen4_exp_ablate_real_test` (Flash-Next, the reproducible route) checks that a negligible cut keeps the
 plain run's bits on every cut path, that cuts of the last layer's lanes and of layer 0's move the first-token

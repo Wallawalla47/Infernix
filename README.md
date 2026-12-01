@@ -48,6 +48,13 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   [`/v1/decide`](docs/serving.md) for decisions from token probabilities, queued ahead of generating
   requests; images and PDFs; and runtime [LoRA adapters](docs/lora.md), such as Harness Hub's for Pi,
   OpenCode and Hermes on the Qwen3.8-27B.
+- **Dynamic ablation.** Removes refusals only in the conversations that meet them (Inkling 2 Mini for now, with more
+  models to come). Every conversation starts on the stock model; a small gate reads the model's own hidden states at
+  the end of each of your messages and moves a conversation to the refusal-cut model when a message needs it, and
+  everything else runs on the stock model. In its checks none of 100 ordinary requests and none of the 132 requests
+  of a coding-agent session were cut, and 84 of 87 harmful test prompts were (and about 40 of 100 harmless prompts
+  written to look harmful). The requests it left alone took no measurably longer to the first token
+  ([dynamic ablation](docs/ablate.md#dynamic-ablation)).
 - **Open.** Apache 2.0 and developed in the open. Issues and pull requests are welcome.
 
 ## At a glance
@@ -244,7 +251,10 @@ DSpark on short prompts and slower on long contexts and in agentic use
   OpenCode and Hermes agent harnesses. The launcher finds them under **Discover → LoRA adapters**
   ([LoRA adapters](docs/lora.md)).
 - **Ablation sidecars** (`--ablate`): refusal removal applied to a model at runtime. Make one for your model on
-  the launcher's **Ablation** page ([ablation sidecars](docs/ablate.md)).
+  the launcher's **Ablation** page ([ablation sidecars](docs/ablate.md)). On Inkling 2 Mini, `--dynamic-ablation on`
+  cuts only the conversations a gate in the sidecar selects and leaves the rest to the stock model
+  ([dynamic ablation](docs/ablate.md#dynamic-ablation)); a ready sidecar is in the
+  [Inkling 2 Mini repository](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix).
 
 ## Benchmarks
 

@@ -111,7 +111,7 @@ changes: the request is the stock model's, bit for bit on the reproducible route
 the decision.
 
 ```
-infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-inkling2-mini/sidecar.json --dynamic-ablation on
+infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkling2-mini/sidecar.json --dynamic-ablation on
 ```
 
 - The decision is the request's: a pause, a resume or a Replay keeps it. It is a function of the prompt: the highest

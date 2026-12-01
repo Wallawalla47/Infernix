@@ -13,7 +13,9 @@ Anthropic Messages) with DSpark or [DFlash2](#dflash2-drafting) drafting, images
 cache, and [constrained output and tool calls](#constrained-output-and-tool-calls).
 `infernix-perplexity` scores it, on the default route or with `--lossless`, and `infernix-serve` answers
 [`/v1/decide`](serving.md#decisions)'s readout questions (each prompt ends with the answer's opener, so the model answers
-without thinking first). It takes [LoRA adapters](lora.md#inkling-2) and [ablation sidecars](ablate.md). Several features
+without thinking first). It takes [LoRA adapters](lora.md#inkling-2) and [ablation sidecars](ablate.md), and
+`--dynamic-ablation on` cuts only the conversations a sidecar's gate selects
+([dynamic ablation](ablate.md#dynamic-ablation)). Several features
 of the Qwen models are [not available on Inkling yet](#not-supported-yet), among them video.
 
 **Engine version:** this model needs a build from `main` at `a487ad24f` or later, or a Windows release after
