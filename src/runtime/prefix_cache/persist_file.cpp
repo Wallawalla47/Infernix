@@ -3,14 +3,15 @@
 // the same code). Nothing in it is trusted unless the fingerprint (artifact, KV and state formats,
 // binary) and the binding's Host geometry match; a damaged or foreign file loads nothing.
 //
-// Layout (version 6): the head, a whole number of 4 KiB blocks, then the Host slab bytes of every block
+// Layout (version 8): the head, a whole number of 4 KiB blocks, then the Host slab bytes of every block
 // and snapshot that has them, in table order, so the file is a whole number of 4 KiB blocks and every
 // slab starts on one. The head holds the header (the family's magic, version, the head's size,
 // fingerprint, geometry, the SSD section's flag and the SSD tier's slab count, the counts), the block
 // table (parents first; each with its family word, whether the file holds its Host slab and that slab's
 // content hash, and its SSD slab and hash), the snapshot table (retained snapshots first, then superseded
 // ones oldest first; each with its kind, hits, flags, SSD slabs and hashes, its family meta and its Host
-// slabs' content hashes), the end mark, and zeros up to the next 4 KiB. The tables come first so a Host
+// slabs' content hashes), the family's own bytes (PersistBinding::extra), the end mark, the head's own hash, and
+// zeros up to the next 4 KiB. The tables come first so a Host
 // tier smaller than the file can choose what to restore before reading any slab.
 //
 // Both directions move the slabs between the drive and the Host tier's page-locked memory unbuffered
@@ -47,7 +48,7 @@
 namespace infernix::runtime::prefix_cache {
 namespace {
 
-constexpr std::uint32_t kVersion      = 7; // 7: the head carries its own hash after the footer
+constexpr std::uint32_t kVersion      = 8; // 7: the head carries its own hash after the footer; 8: the family's bytes
 constexpr std::array<char, 8> kFooter = {'N', 'I', 'N', 'F', 'P', 'C', 'E', 'D'};
 constexpr std::int32_t kRootIndex     = -1;
 constexpr std::uint32_t kNone         = kNoId;
@@ -391,6 +392,9 @@ PersistResult save_prefix_cache(const PrefixCacheIndex& index, const PersistBind
                 for (const std::uint32_t slab_id : view.host_slabs) { host_slab(slab_id); }
             }
         }
+        if (binding.extra.size() > kMaxExtraBytes) { throw std::logic_error("the prefix cache file's family bytes exceed their bound"); }
+        table.value(static_cast<std::uint32_t>(binding.extra.size()));
+        table.bytes(binding.extra.data(), binding.extra.size());
         table.bytes(kFooter.data(), kFooter.size());
         table.value(static_cast<std::uint32_t>(nodes.size()));
         table.value(static_cast<std::uint32_t>(snapshots.size()));
@@ -617,6 +621,10 @@ PersistResult load_prefix_cache(PrefixCacheIndex& index, const PersistBinding& b
                                            .superseded = snapshot.superseded,
                                            .host       = snapshot.host};
         }
+        const auto extra_bytes = reader.value<std::uint32_t>();
+        if (extra_bytes > kMaxExtraBytes) { throw std::runtime_error("prefix cache file tables are damaged"); }
+        std::vector<std::byte> extra(extra_bytes);
+        reader.bytes(extra.data(), extra.size());
         std::array<char, 8> footer{};
         reader.bytes(footer.data(), footer.size());
         if (footer != kFooter || reader.value<std::uint32_t>() != node_count ||
@@ -765,6 +773,7 @@ PersistResult load_prefix_cache(PrefixCacheIndex& index, const PersistBinding& b
                           " Host bytes did not match their saved hash; dropped with what resumed through them";
         }
         phase->complete(bytes_read);
+        if (binding.take_extra) { binding.take_extra(extra); }
     } catch (const std::exception& error) {
         if (phase) { phase->complete(bytes_read); }
         // Partially restored entries may hold unread slab bytes: the caller drops them all.

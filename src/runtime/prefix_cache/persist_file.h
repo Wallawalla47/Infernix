@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,9 @@ namespace infernix::runtime::prefix_cache {
 // family supplies its file kind, its Host geometry (compared byte for byte), the slab addresses, and
 // what it keeps beside the index: one word per block (Qwen3.8-Flash-Next's MTP continuation token) and
 // fixed-size meta per snapshot (its state image header, kept beside an SSD copy).
+// The family's own bytes in a file (PersistBinding::extra) at most.
+inline constexpr std::size_t kMaxExtraBytes = std::size_t{1} << 20U;
+
 struct PersistBinding {
     std::array<char, 8> magic{};
     std::vector<std::byte> geometry;
@@ -38,6 +42,11 @@ struct PersistBinding {
     // A kept SSD tier (SsdTier::kept): the copies it holds are saved by reference, with their hashes,
     // and taken back at a load when the tier reopened the previous run's file.
     SsdTier* ssd = nullptr;
+    // Bytes of the family's own beside the index (Inkling 2's --dynamic-ablation turn scores), kept in the head under
+    // its hash, at most kMaxExtraBytes: `extra` goes into a save, and a load hands the saved bytes (empty without any)
+    // to `take_extra` once the file proved sound and the cache is restored. It must not throw.
+    std::vector<std::byte> extra;
+    std::function<void(std::span<const std::byte>)> take_extra; // empty: ignored
 };
 
 // Every Host-backed (and with a kept SSD tier, SSD-backed) snapshot and the block path it anchors on,

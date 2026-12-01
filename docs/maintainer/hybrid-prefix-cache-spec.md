@@ -468,12 +468,14 @@ directory, or `--host-cache-mib 0`, so an unusable location fails before any cac
   and expert tail skip settings, the product binary's identity — build id plus executable size
   and time, so any rebuild invalidates it — and the GPU's name, compute capability and SM count)
   and its Host geometry equal the running Engine's, and
-  its size matches its tables. The file (format 6, one layout and one implementation for every
+  its size matches its tables. The file (format 8, one layout and one implementation for every
   binding, `runtime/prefix_cache/persist_file.h`; each family supplies its file kind, its Host
   geometry, a word per block — Qwen3.8-Flash-Next's `mtp_next` — and fixed-size meta per snapshot —
   its state image header) holds the header, the block table, the snapshot table (each snapshot's
-  kind, hits and superseded flag, and the content hash of every Host slab the file holds) and the
-  end mark, padded to 4 KiB, and only then the slab bytes, each slab on a 4 KiB boundary, so the
+  kind, hits and superseded flag, and the content hash of every Host slab the file holds), the
+  family's own bytes (at most 1 MiB; Inkling 2 keeps the turn scores of `--dynamic-ablation` there,
+  under the gate's digest, so another gate's scores are ignored) and the end mark, under the head's
+  hash, padded to 4 KiB, and only then the slab bytes, each slab on a 4 KiB boundary, so the
   loader chooses before it reads any slab and reads them unbuffered straight into the Host tier's
   memory (eight reads of up to 8 MiB in flight, consecutive slabs of one chunk as one read, each
   slab hashed on its read's thread). An entry with a slab whose bytes are not the saved ones is

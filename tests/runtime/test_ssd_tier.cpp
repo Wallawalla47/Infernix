@@ -21,9 +21,12 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <new>
+#include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -808,6 +811,49 @@ void test_file_round_trip(const std::filesystem::path& directory) {
     }
 }
 
+// The family's own bytes (PersistBinding::extra): a load hands back what a save kept, once, and none when the file is
+// another's, damaged or held none; a save refuses more than their bound.
+void test_file_extra(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    const std::filesystem::path file = directory / "extra.bin";
+    std::vector<std::byte> bytes(5000);
+    for (std::size_t i = 0; i < bytes.size(); ++i) { bytes[i] = pattern(77, i); }
+    Backend backend;
+    PrefixCacheIndex index(config(), backend);
+    (void)publish(index, backend, 41, 2);
+    const auto slab  = [&](std::uint32_t id) { return backend.slab(id); };
+    const auto write = [&](std::vector<std::byte> extra) {
+        PersistBinding binding = host_binding(slab, 4);
+        binding.extra          = std::move(extra);
+        return save_prefix_cache(index, binding, file, "fp", {});
+    };
+    const auto read = [&](const char* fingerprint) {
+        std::optional<std::vector<std::byte>> got;
+        Backend other;
+        PrefixCacheIndex fresh(config(), other);
+        PersistBinding binding = host_binding([&](std::uint32_t id) { return other.slab(id); }, 4);
+        binding.take_extra     = [&](std::span<const std::byte> in) { got.emplace(in.begin(), in.end()); };
+        (void)load_prefix_cache(fresh, binding, file, fingerprint, {});
+        return got;
+    };
+    require(write(bytes).ok, "a file with the family's bytes is saved");
+    require(read("fp") == bytes, "the family's bytes come back as they were saved");
+    require(!read("another"), "a file of another fingerprint gives no bytes");
+    // A changed byte of them: the head's hash no longer matches and nothing loads.
+    std::ifstream in(file, std::ios::binary);
+    std::vector<char> whole((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    const auto* first = reinterpret_cast<const char*>(bytes.data());
+    const auto at = std::search(whole.begin(), whole.end(), first, first + 64);
+    require(at != whole.end(), "the bytes are in the head");
+    flip_byte(file, static_cast<std::uint64_t>(at - whole.begin()) + 40);
+    require(!read("fp"), "a file whose bytes changed gives none");
+    require(write({}).ok && read("fp") && read("fp")->empty(), "a file without any gives empty bytes");
+    std::vector<std::byte> oversized(kMaxExtraBytes + 1);
+    const PersistResult refused = write(std::move(oversized));
+    require(!refused.ok && !refused.message.empty(), "bytes past the bound are refused");
+}
+
 // A Host slab whose bytes changed on the drive (§5.5): its content hash no longer matches, and the entry
 // it belongs to is dropped while the rest of the file loads; damage to the tables refuses the whole file.
 void test_file_damage(const std::filesystem::path& directory) {
@@ -956,6 +1002,7 @@ int main() {
         test_refused_submit(directory / "refused");
         test_refused_promotion(directory / "refused-promotion");
         test_file_round_trip(directory / "file");
+        test_file_extra(directory / "extra");
         test_file_damage(directory / "damage");
         test_restore_without_ssd(directory / "no-ssd");
         Backend backend;
