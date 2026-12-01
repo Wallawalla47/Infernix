@@ -336,7 +336,7 @@ struct ProgramOptions {
     bool shortlist_head         = false;
     bool expert_a16             = false;
     // --a8-activations (with the 8-bit weights it implies): 8-bit activations in the attention projections, the head
-    // and the NVFP4 layers' routed experts, in every call (Forward's a8; the experts' ExpertActivation::A8).
+    // and the NVFP4 layers' routed experts (Forward's a8; the experts' ExpertActivation::A8, two-term 4-bit rows in prompt calls).
     bool a8                     = false;
     // --lora: the adapter's padded rank (0: none), which sizes its per-call workspace on the route the Program runs.
     std::uint32_t lora_rank     = 0;

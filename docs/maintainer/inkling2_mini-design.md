@@ -1223,14 +1223,11 @@ experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two c
     43 %, the int8 pipe 41 %, issue 47 % with two warps a scheduler).
   - The NVFP4 layers' routed experts: W4A8 instead of the checkpoint's four-over-six W4A4 (`ExpertActivation::A8`,
     the `w4a4_sparse_moe.h` contract): per 16-block in order `acc = fma(P_b S_b, d_s, acc)`, then
-    `bf16(fl32(fl32(acc 2^-10) m))`, `m = amax_w / denominator`; the narrow kernels (decode, verification) and the
-    prompt route's grouped GEMM (`wide_expert_a8.cuh` with this model's epilogues) give an entry the same bits.
-    Residency (ncu 2026-11-23): the narrow gate/up reads the columns' A8 x rows through L1 rather than staging them
+    `bf16(fl32(fl32(acc 2^-10) m))`, `m = amax_w / denominator`, in the narrow kernels (decode, verification); prompt
+    calls take sums of two 4-bit values (§14.1). Residency (ncu 2026-11-23): the narrow gate/up reads the columns' A8 x rows through L1 rather than staging them
     (21 KB a CTA, 16 warps an SM, as the native core's), the narrow down runs 8 row groups a CTA over one h staging (8
     warps an SM; 4 before); experts op bench, cold, bytes a second: 1,248 -> 1,332 GB/s at 3 columns, 1,349 -> 1,426
-    at 8 (the checkpoint's native core 1,514 / 1,612: A8's two FFMAs a 16-block per output keep it ~12 % below). The
-    prompt GEMM runs `ScheduleA8Tall` (256 rows, 3 stages, one CTA of 16 consumer warps an SM; Flash-Next keeps 128
-    rows, 2 stages, 2 CTAs): 4,096 columns 4,040 -> 3,693 us (141 TOPS; the FP4 GEMM 1,789 us, 292 TOPS).
+    at 8 (the checkpoint's native core 1,514 / 1,612: A8's two FFMAs a 16-block per output keep it ~12 % below).
   - Unchanged, as Basalt: the MXFP8 experts (W8A8 already; Basalt requantizes them to Q8_0, a lossy weight change not
     taken here), the message gates and the router (16-bit activations; Basalt FP32), the attention arithmetic.
   - The 8-bit inputs are written by the kernels that produce the BF16 ones, so a call launches no encoder for them:
@@ -1671,6 +1668,28 @@ route.
   take them). With the straight-line math below
   the whole package against the build before it (the same hashes): 4,096 columns 200.7 → 193.1 ms, 2,048 107.4 → 103.3; served
   (infernix_bench, INT8 KV, DSpark, pp4096 + 256) prefill 20,115 → 20,918 tok/s, decode 262.9 → 269.0; 64K prefill 13,960 → 14,390.
+  Under `--a16-activations` the NVFP4 layers take the BF16 x and h themselves (`b16.cu`, 2026-12-01, the owner's decision on the measurements
+  below): a grouped GEMM on BF16 tensor cores whose consumers form the exact weights c·S (2 and 4 significant bits) in BF16 by one packed
+  multiply of the code bits, per output one chain over K's 16-blocks in order with FP32 accumulation (FP64 oracle: the op test's bound is half a
+  BF16 ulp plus (K/16 + 5) 2^-23 Σ|wh|, its outputs' rms error within 1.1x of the exact limb route's). Under `--a8-activations` they run
+  as sums of two FP4 terms a value (`wide.cu` two_terms, 2026-12-01): a row's 16-blocks, times fl32(2688 / amax), as two NVFP4 blocks, the second
+  encoding what the first left (two E4M3 scales of max|rem| / 6, E2M1 codes), through the block-scaled `mxf4nvf4` GEMM of the checkpoint layers with
+  a second term a K64 step, the producer warp's scale table (64-column tiles, two stages) or, up to 128 columns, 16-column tiles
+  (four stages, no table). Every width runs one arithmetic (A16: 16-column tiles up to 256 columns, 64-column above; A8: 16 up to 128),
+  the same bits at each, so a prompt column's outputs do not depend on the call; replies keep the exact limbs (A16) or the 8-bit codes (A8), as the
+  prompt and decode routes already differ by contract. They replaced the limb and 8-bit grouped GEMMs, which gave the decode kernels' bits.
+  Prompt calls (forward test, INT8 pools, ABBA): A16 4,096 columns 386.5 → 280.9 ms, 512 79.5 → 58.8, 64 43.0 → 28.8, 1 10.7 → 10.2, 3,968 after
+  32,768 positions 440.1 → 350.3; A8 (two terms against the previous tree's 8-bit experts) 4,096 columns 271.3 → 203.2 ms (-25.1 %), 512 58.4 → 44.2, 64 26.6 → 21.4,
+  8 14.7 → 13.2, 1 11.0 → 9.7, 3,968 after 32,768 positions 344.5 → 274.9; against the BF16-activation form measured in between
+  4,096 265.2 → 203.3, 256 40.6 → 33.0, 128 28.4 → 24.3, 64 23.5 → 21.5, 8 13.3 → 13.2, 4 11.8 → 12.0, 1 9.4 → 9.6 (+2.3 %, its worst width). The
+  A16 and A8 times include the prompt attention's relative-vector change (below: about 1.2 ms at 4,096 columns, 5 ms after 32,768 positions) and the maps. Quality against the correctly rounded reference (611 chunks, 155,805 positions,
+  BF16 KV and logits): A16 mean KLD 0.010281 → 0.010377 (+9.6e-5, 95 % [2.1e-5, 1.7e-4]: +0.93 %; the default route reads 0.013704), A8 with
+  two terms 0.010671 against 0.010652 with BF16 activations (+1.9e-5 [-7.9e-5, +1.2e-4]) and 0.010661 with the 8-bit ones. The two
+  terms' rms error is 0.85 % of a row (one four-over-six term 8 %, 8-bit codes a 32-slice 0.5-0.7 %). Only the narrow route encodes h now, so a
+  4,096-column engine's workspace loses the limb rows (A16: 105 MiB of h rows, 26 of x rows and the 61 MiB of block-scaled planes no A16
+  call reads; A8 loses 39 MiB of 8-bit h rows and gains 61 MiB of two-term planes).
+  The grouped GEMMs' tensor maps are one device copy a workspace (2026-12-01, `resident_descriptors`; no staging kernel and no encoding a
+  visit; same bits): default route 1 column 10.95 → 10.81 ms (-1.3 %), 64 -0.6 %, 4,096 -0.2 %.
 - **Attention.** `attention_prompt`: the decode route's prologue, then a CTA of 12 warps per (64 columns, KV head) over
   each row's fixed absolute 64-key units in ascending order: S = q kᵀ by BF16 MMA, the decode route's bias (the fma fold
   over r P, from a per-unit shared copy of the table's columns), online softmax in base 2, p rounded to FP16 for P V by
@@ -1688,7 +1707,7 @@ route.
 branch a range check, a sigmoid sign, a tanh range and a division's slow path, so lanes that disagree run both sides and no two
 pairs of a thread overlap. `swiglu_batch.cuh` forms the same value without them: one `exp` serves both signs of the sigmoid
 (`exp_c` at -|g|), tanh's two ranges and its ±1 are selects, and the divisions are refined reciprocals with one correction (an
-infinite input and -0 kept); the prompt gate/up epilogues (A4, A8, A16, the MXFP8 and MXFP8-A16 grouped kernels) issue a
+infinite input and -0 kept); the prompt gate/up epilogues (A4, BF16, the MXFP8 and MXFP8-A16 grouped kernels) issue a
 thread's loads together, then one block of straight-line math, then the valid columns' stores, and the decode expert kernels use it
 too. A bank's softcaps other than 4 and 25 (the model's) take expert_math.cuh's swiglu: the quotient by the cap is div_rn's only at
 those two (the op test checks all 65,536 gates and ups there against the old factors, and 8M random triples). The four-over-six
@@ -2026,7 +2045,7 @@ component, kept byte for byte after the converter checks it names the processor 
 | `--lora` | a PEFT adapter of the attention and message-gate projections, on every text route ([§11.1](#111-lora-adapters---lora)) |
 | `--ablate` | a direction cut from each layer's attention and MLP writes ([§12](#12-residual-mixing-message-gates-and-short-convolutions)); refused with `--lossless` |
 | `--q8-weights` | approximate 8-bit K2, W_o and head ([§11](#11-dense-projections-and-the-head)); refused with `--reproducible` and `--lossless` |
-| `--a16-activations` | the routed experts on 16-bit activations (`w4a4_sparse_moe.h`'s `ExpertActivation::A16`): NVFP4 layers on Qwen3.8-Flash-Next's exact W4A16 arithmetic (x and h as 21-bit fixed point per column, exact int64 sums, the multiplier fl32(amax / denominator)), MXFP8 layers W8A16 (E4M3 widened exactly to BF16, a block's two MMAs from zero, its power-of-two scale fused); accepted with `--reproducible`; prompt calls of 64 columns or more run grouped GEMMs of the same arithmetic, narrower ones the narrow kernels, both the narrow route's bits (2026-11-30: NVFP4 layers on Qwen3.8-Flash-Next's exact grouped W4A16 GEMM, `wide_expert_a16.cuh`, at Inkling's geometry; MXFP8 layers a grouped W8A16 GEMM sharing the narrow kernels' block arithmetic, `mx_a16_math.cuh`; forward-test prompt calls, INT8 pools: 4,096 columns 1,268 → 388 ms, 512 183 → 80, 128 64 → 49, while 32 columns took 33 ms narrow against 38 grouped; served pp4096 3,337 → 10,737 tok/s, DSpark decode 248 tok/s both); MXFP8 decode at one column runs the separate router and experts. `--a8-activations` ([§11](#11-dense-projections-and-the-head)): 8-bit activations in every call for the dense Q8 matrices and the NVFP4 experts (implies `--q8-weights`); refused with `--reproducible`, `--lossless` and `--a16-activations` |
+| `--a16-activations` | the routed experts on 16-bit activations (`w4a4_sparse_moe.h`'s `ExpertActivation::A16`): NVFP4 layers on Qwen3.8-Flash-Next's exact W4A16 arithmetic (x and h as 21-bit fixed point per column, exact int64 sums, the multiplier fl32(amax / denominator)), MXFP8 layers W8A16 (E4M3 widened exactly to BF16, a block's two MMAs from zero, its power-of-two scale fused); accepted with `--reproducible`; prompt calls run the NVFP4 experts on BF16 activations ([§14.1](#141-chunk-width-invariance), 2026-12-01; the exact limbs in replies alone) and the MXFP8 experts as a grouped W8A16 GEMM sharing the narrow kernels' block arithmetic (`mx_a16_math.cuh`, the narrow route's bits) from 64 columns, narrower ones the narrow kernels; MXFP8 decode at one column runs the separate router and experts. `--a8-activations` ([§11](#11-dense-projections-and-the-head)): 8-bit activations in every call for the dense Q8 matrices and the NVFP4 experts (implies `--q8-weights`); refused with `--reproducible`, `--lossless` and `--a16-activations` |
 
 No family-specific tuning switches ship; experiments use temporary `INFERNIX_TMP_*` switches removed before merge.
 

@@ -69,6 +69,7 @@ struct Bank {
 //     m = fl32(amax_w[e] / denominator) (the weights' c * s * amax / denominator). Exact, so a column's bits depend
 //     on its own inputs alone.
 //   MXFP8 layers: W8A16, x and h BF16 (no rows).
+// (the decode and verify kernels: the prompt route's NVFP4 experts take the BF16 x and h, moe_experts_prompt; under A8 two-term FP4 rows)
 // or, with --a8-activations (EngineOptions::a8_activations; LOSSY), A8 on the NVFP4 layers (the MXFP8 layers keep
 // their checkpoint W8A8): x (K = H) and h (K = I) each quantized per 32-element slice s to int8 codes q with an FP32
 // scale d_s (ops/ggml/ggml_a8.h's codec, the dense projections' too), P_b = sum_j c2(w) q_j the exact int32 product
@@ -76,8 +77,8 @@ struct Bank {
 //   acc = +0; for b = 0 .. K/16 - 1 in order: acc = fma(P_b * S_b, d_s(b), acc)   (P_b * S_b exact)
 //   y   = bf16(fl32(fl32(acc * 2^-10) * m))                                         (nvfp4_a8::row_output)
 // with S_b = canon::e4m3_scaled of the block's scale word and m = fl32(amax_w[e] / denominator), A16's multiplier:
-// the wide 8-bit route's arithmetic (ops/offloaded_sparse_moe/cuda/wide_expert_a8.cuh), so every route that takes it
-// gives an entry the same bits. h = the BF16 softcapped SwiGLU times gamma, as on every route, then its slices.
+// the same bits in every decode and verify kernel; the prompt route takes two-term FP4 rows (moe_experts_prompt). h = the BF16
+// softcapped SwiGLU times gamma, as on every route, then its slices.
 enum class ExpertActivation : std::uint8_t { Checkpoint, A16, A8 };
 
 // The NVFP4 checkpoint arithmetic's core in the decode and verify kernels (the header's NVFP4 contract; no effect on
@@ -93,7 +94,7 @@ inline constexpr std::int32_t kA8HRowBytes = 1152 + 1152 / 8; // 1,296
 
 // The columns' x (the MoE mixer's output). Checkpoint: rows [T][row_bytes(H)], and for NVFP4 each row's amax [T].
 // A16: x16, the BF16 rows [T][H]; NVFP4 layers also rows as limb rows [T][kA16XRowBytes] and emax [T] their exponents.
-// A8 (NVFP4 layers): rows as A8 rows [T][kA8XRowBytes].
+// A8 (NVFP4 layers): rows as A8 rows [T][kA8XRowBytes]. The prompt route reads x16 alone under A16 and A8.
 struct Activations {
     const std::uint8_t* rows    = nullptr;
     const float* amax           = nullptr;
@@ -129,21 +130,25 @@ struct Workspace {
     std::uint16_t* h          = nullptr; // [capacity * kTopK][I] BF16
     std::uint32_t* h_amax     = nullptr; // [capacity * kTopK]: binary32 bits of max |h| (NVFP4)
     std::uint8_t* h_rows      = nullptr; // [capacity * kTopK][row_bytes(I)]
-    // A16 NVFP4 (a workspace carved for A16): h as limb rows [capacity * kTopK][kA16HRowBytes], their exponent a16_emax
-    // of h_amax's BF16 bits.
+    // A16 NVFP4 (a workspace carved for A16): the narrow route's h as limb rows [min(capacity, kMaxColumns) * kTopK]
+    // [kA16HRowBytes], their exponent a16_emax of h_amax's BF16 bits.
     std::uint8_t* h_limbs     = nullptr;
-    // A8 NVFP4 (a workspace carved for A8): h as A8 rows [capacity * kTopK][kA8HRowBytes].
+    // A8 NVFP4 (a workspace carved for A8): the narrow route's h as A8 rows [min(capacity, kMaxColumns) * kTopK][kA8HRowBytes].
     std::uint8_t* h_a8        = nullptr;
     // [1]: kErrorDownStalled once a down CTA's wait for its job made no progress for 2 s (zero: no error).
     std::uint32_t* error      = nullptr;
     // [10]: moe_single's counters (router CTAs, finished CTAs, each job's gate/up row groups), reset by its last CTA.
     std::uint32_t* single     = nullptr;
     // The prompt route's planes (moe_experts_prompt): every dispatched entry's A4(x) and A4(h) rows in dispatch order
-    // (the grouped GEMM's tensor-map layout: kPromptXRowBytes and kPromptHRowBytes a row), its work tiles and each
-    // job's record.
+    // (the grouped GEMM's tensor-map layout: kPromptXRowBytes and kPromptHRowBytes a row; none in a workspace carved for
+    // A16, whose prompt calls quantize no row), its work tiles and each job's record.
     std::uint8_t* x_plane             = nullptr; // [capacity * kTopK][kPromptXRowBytes]
     std::uint8_t* h_plane             = nullptr; // [capacity * kTopK][kPromptHRowBytes]
-    std::int32_t* tiles               = nullptr; // [2 * (E + capacity * kTopK / 64 + 1)]
+    // A workspace carved for A8: the planes' rows hold two terms (2 x the row bytes), each entry's position and the columns'
+    // largest |x|.
+    std::int32_t* slots               = nullptr; // [capacity * kTopK]
+    float* x_amax                     = nullptr; // [capacity]
+    std::int32_t* tiles               = nullptr; // [2 * (E + capacity * kTopK / 16 + 1)]
     std::int32_t* pass_tiles          = nullptr; // [2]
     const std::uint8_t** job_records  = nullptr; // [E]
 };
@@ -170,7 +175,7 @@ void moe_route(const std::uint16_t* x, std::int32_t columns, const std::uint16_t
     return Routing{workspace.routed, workspace.gamma};
 }
 
-// A workspace for calls of up to `capacity` columns (1..kMaxCapacity); with A16 also the h limb rows.
+// A workspace for calls of up to `capacity` columns (1..kMaxCapacity); with A16 or A8 also the narrow route's h rows.
 [[nodiscard]] std::size_t workspace_bytes(std::int32_t experts, std::int32_t intermediate,
                                          std::int32_t capacity = kMaxColumns,
                                          ExpertActivation activation = ExpertActivation::Checkpoint);
@@ -186,7 +191,8 @@ void moe_dispatch(const Routing& routing, std::int32_t columns, std::int32_t exp
 // A8: the columns' x (BF16 [T][H]) as A8 rows [T][kA8XRowBytes] (Activations::rows).
 void moe_encode_a8(const std::uint16_t* x, std::int32_t columns, std::uint8_t* rows, cudaStream_t stream);
 
-// The routed experts of the dispatched entries: outputs BF16 [columns * kTopK][H]. A8 (NVFP4 layers) at any width.
+// The routed experts of the dispatched entries: outputs BF16 [columns * kTopK][H]. NVFP4 layers under A16 and A8: at most
+// kMaxColumns columns.
 void moe_experts(const Activations& x, const Routing& routing, const Bank& bank, const Workspace& workspace,
                  std::uint16_t* outputs, cudaStream_t stream);
 
@@ -241,12 +247,16 @@ void moe_select(const float* logits, std::int32_t columns, const float* bias, st
 // products in its own fixed K order (the exact sum up to the accumulation's rounding) and rs the narrow route's row
 // scale; h and its four-over-six rows as the narrow route forms them. MXFP8 layers: a
 // grouped GEMM on block-scaled FP8 tensor cores (mma mxf8f6f4, UE8M0 per 32), each output the FP32 sum over K's
-// 32-blocks in ascending order, g, u = bf16(acc), h's MXFP8 groups as the narrow route's, y = bf16(acc). A8 (NVFP4
-// layers): the A8 order above on int8 tensor cores (ops/offloaded_sparse_moe/cuda/wide_expert_a8.cuh's grouped GEMM),
-// so its outputs are moe_experts' A8 bits. A16: NVFP4 layers the exact A16 sums above on int8 tensor cores
-// (ops/offloaded_sparse_moe/cuda/wide_expert_a16.cuh's grouped GEMM), MXFP8 layers a grouped GEMM of the narrow
-// kernels' W8A16 chains (w4a4_sparse_moe/mx_a16_math.cuh), so its outputs are moe_experts' A16 bits. Outputs as
-// moe_experts'.
+// 32-blocks in ascending order, g, u = bf16(acc), h's MXFP8 groups as the narrow route's, y = bf16(acc). NVFP4
+// layers under A16: the BF16 x and h themselves on BF16 tensor cores (w4a4_sparse_moe/b16.cu): per output one chain
+// over K's 16-blocks in order from +0, acc the hardware's FP32 accumulate of the exact weights c S 2^-10 times the BF16
+// row, y = bf16(fl32(acc * fl32(1024 * fl32(amax_w / denominator)))), the same bits at every width. No activation is
+// quantized, so nothing but the FP32 accumulation and the BF16 output rounding differs from the exact sum. MXFP8 layers
+// under A16: a grouped GEMM of the narrow kernels' W8A16 chains (w4a4_sparse_moe/mx_a16_math.cuh), so its outputs are
+// moe_experts' A16 bits. NVFP4 layers under A8: x and h (each BF16) as sums of two FP4 terms (wide.cu two_terms: per 16 elements
+// of the row times fl32(2688 / its amax), two E4M3 scales of max |rem| / 6 and their E2M1 codes, the second term encoding what the
+// first left), the block-scaled GEMM over both terms' codes in K64 steps (a step's two terms in order) as the checkpoint
+// layers', rs = (amax_row * amax_w) * rcp_rn(2688 * denominator); the same bits at every width. Outputs as moe_experts'.
 void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank& bank, const Workspace& workspace,
                         std::uint16_t* outputs, cudaStream_t stream);
 

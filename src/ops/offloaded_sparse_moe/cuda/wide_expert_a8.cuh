@@ -66,12 +66,8 @@ struct ScheduleA8T {
     static_assert(kRowStride % 16 == 0 && kUnitRunBytes % 16 == 0 && kWarpRows == 16 && kRowGroups <= 32);
 };
 
-// Two CTAs of 8 consumer warps an SM, 2 stages (Flash-Next's offloaded experts).
+// Two CTAs of 8 consumer warps an SM, 2 stages.
 using ScheduleA8 = ScheduleA8T<128, 2, 2>;
-// One CTA of 16 consumer warps an SM, 3 stages (Inkling 2's prompt route; ncu 2026-11-23: under ScheduleA8 its
-// consumers waited on a stage's data in ~20 % of their samples): twice the bytes in flight an SM, each activation
-// stage read by 16 warps.
-using ScheduleA8Tall = ScheduleA8T<256, 3, 1>;
 
 template <class S>
 struct StorageA8T {
@@ -84,8 +80,6 @@ struct StorageA8T {
 using StorageA8 = StorageA8T<ScheduleA8>;
 
 static_assert(ScheduleA8::kMinBlocksPerSm * (sizeof(StorageA8) + 1024) <= 102400, "two A8 CTAs must fit an SM");
-static_assert(ScheduleA8Tall::kMinBlocksPerSm * (sizeof(StorageA8T<ScheduleA8Tall>) + 1024) <= 102400,
-              "a tall A8 CTA must fit an SM");
 
 // A consumer thread's accumulators: acc[m][r][v] holds token tile_column(m, v) and weight row
 // row_block * kBlockRows + 16 warp_n + 8 r + 2 tig + (v & 1) (rows 2i and 2i + 1: gate_i and up_i of the gate/up

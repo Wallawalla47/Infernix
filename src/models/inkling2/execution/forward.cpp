@@ -26,9 +26,10 @@ constexpr std::int32_t kTaps     = ik::kKvHeads * 4;
 constexpr std::int32_t kSlice    = 8; // projection columns a call: the BF16 skinny route, whose column bits never
                                       // depend on the call's width
 constexpr std::int32_t kD        = ik::kHeadDim;
-// A16 prompt calls of at least this many columns take the grouped expert GEMMs, narrower ones the narrow kernels
-// (2026-11-30, forward-test prompt calls, INT8 pools: 48 columns 38.2 ms narrow against 42.2 grouped, 64 columns 43.6
-// against 42.7, 96 columns 53.8 against 46.1).
+// A16 prompt calls of at least this many columns take the MXFP8 layers' grouped W8A16 GEMM, narrower ones the narrow kernels,
+// faster there (the same bits either way; 2026-11-30, forward-test prompt calls, INT8 pools, the NVFP4 layers' limb GEMMs
+// moving with them: 48 columns 38.2 ms narrow against 42.2 grouped, 64 columns 43.6 against 42.7, 96 columns 53.8 against
+// 46.1).
 constexpr int kA16GroupedColumns = 64;
 constexpr std::int64_t ring_words(std::int32_t width) { return std::int64_t{ik::kRingPositions} * width; }
 constexpr std::int64_t kWindowWords = std::int64_t{ik::kKvHeads} * ik::kWindowRingPages * ik::kKeyUnit * ik::kHeadDim;
@@ -148,9 +149,12 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     add(b.value_taps, T * kTaps * 2), add(b.attention, T * kQ * 2), add(b.o, row16), add(b.xm, row16);
     const bool a16 = activation == moe::ExpertActivation::A16;
     const bool a8x = activation == moe::ExpertActivation::A8;
-    add(b.rows, T * std::max({moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH),
-                              moe::row_bytes(moe::ExpertFormat::Mxfp8, kH), a16 ? moe::kA16XRowBytes : 0,
-                              a8x ? moe::kA8XRowBytes : 0}));
+    // The experts' rows: the checkpoint's at any width, A16's limb rows and A8's rows in decode and verify calls alone (a prompt call's
+    // NVFP4 experts take the BF16 x under A16 and A8 (A8's two-term rows are made from it), and A16's MXFP8 experts in every call).
+    const std::size_t checkpoint_row = static_cast<std::size_t>(std::max(
+        moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH), moe::row_bytes(moe::ExpertFormat::Mxfp8, kH)));
+    const std::size_t narrow_row = a16 ? moe::kA16XRowBytes : a8x ? moe::kA8XRowBytes : 0;
+    add(b.rows, std::max(a16 ? 0 : T * checkpoint_row, std::size_t{kMaxForwardColumns} * narrow_row));
     add(b.amax, T * 4), add(b.emax, T * 4), add(b.experts, T * moe::kTopK * kH * 2);
     add(b.mixed, 3 * T * kH * 4), add(b.message, 3 * T * kH * 4), add(b.fg, 3 * T * 2 * kH * 4);
     add(b.gate_input, 3 * T * 2 * kH * 2), add(b.z, 3 * T * rank * 2);
@@ -294,6 +298,9 @@ std::vector<std::int32_t> Forward::layout_call(const CallPlan& call) {
     if (T <= 0 || T > capacity_ || B <= 0 || B > max_lanes_ || call.lane.size() != call.tokens.size() ||
         call.position.size() != call.tokens.size()) {
         throw std::invalid_argument("inkling2 forward: a call of 1..capacity columns over the forward's lanes");
+    }
+    if (!call.prompt && activation_ != moe::ExpertActivation::Checkpoint && T > kMaxForwardColumns) { // its experts' rows
+        throw std::invalid_argument("inkling2 forward: a decode or verify call takes at most 128 columns under A16 and A8");
     }
     std::vector<CallLane> lanes;
     std::vector<std::int32_t> starts(static_cast<std::size_t>(B), -1);
@@ -825,25 +832,22 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     project_fused(prompt_, wo, stream);
     mark("w_o");
     if (lora_) { lora_->attention_output(layer, T, b_.attention, b_.o, prompt_, lora_wo, stream); }
-    // The experts' x: the checkpoint's rows, or under A16 an NVFP4 layer's limb rows and an MXFP8 layer's BF16 x alone,
-    // or under A8 an NVFP4 layer's A8 rows (written by the entry from the BF16 x; MXFP8 layers keep their rows).
+    // The experts' x: the checkpoint's rows, or under A16 an MXFP8 layer's BF16 x alone, or on an NVFP4 layer under A16 and
+    // A8 the BF16 x in prompt calls and in decode and verify calls its limb rows (A16) or A8 rows, written by the entry from
+    // the BF16 x.
     const bool a16   = activation_ == moe::ExpertActivation::A16;
     const bool nvfp4 = op.format == moe::ExpertFormat::Nvfp4FourOverSix;
     const bool a8x   = activation_ == moe::ExpertActivation::A8 && nvfp4;
-    const ik::ExpertRows rows = a8x  ? ik::ExpertRows{op.format, b_.rows, nullptr, nullptr, true}
-                              : !a16 ? ik::ExpertRows{op.format, b_.rows, b_.amax}
-                              : nvfp4 ? ik::ExpertRows{op.format, b_.rows, nullptr, b_.emax}
-                                      : ik::ExpertRows{op.format, nullptr, nullptr, nullptr};
-    moe::Activations experts_x{b_.rows, b_.amax, T};
-    if (a16) {
-        experts_x.activation = moe::ExpertActivation::A16;
-        experts_x.rows       = nvfp4 ? b_.rows : nullptr;
-        experts_x.emax       = nvfp4 ? b_.emax : nullptr;
+    const bool x16   = (a16 && !nvfp4) || ((a16 || a8x) && prompt_); // the BF16 x alone
+    const ik::ExpertRows rows = x16   ? ik::ExpertRows{op.format, nullptr, nullptr, nullptr}
+                              : a8x   ? ik::ExpertRows{op.format, b_.rows, nullptr, nullptr, true}
+                              : a16   ? ik::ExpertRows{op.format, b_.rows, nullptr, b_.emax}
+                                      : ik::ExpertRows{op.format, b_.rows, b_.amax};
+    moe::Activations experts_x{x16 ? nullptr : b_.rows, a8x ? nullptr : b_.amax, T};
+    if (a16 || a8x) {
+        experts_x.activation = activation_;
+        experts_x.emax       = a16 && !x16 ? b_.emax : nullptr;
         experts_x.x16        = xm;
-    }
-    if (a8x) {
-        experts_x.activation = moe::ExpertActivation::A8;
-        experts_x.amax       = nullptr;
     }
     ik::MlpEntryArgs m;
     m.columns  = T;
@@ -935,9 +939,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         ik::projections_mma(router, stream);
         moe::moe_select(b_.moe.logits, T, op.router_bias, op.bank.experts, c_.route_scale, b_.moe, stream);
         mark("router");
-        // A16 and A8: the grouped GEMMs of the narrow route's arithmetic (its bits). A16 below kA16GroupedColumns columns:
-        // the narrow kernels, faster there (the same bits either way).
-        if (a16 && T < kA16GroupedColumns) {
+        // MXFP8 layers under A16 below kA16GroupedColumns columns: the narrow kernels, faster there (the same bits).
+        if (a16 && !nvfp4 && T < kA16GroupedColumns) {
             moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
         } else {
             moe::moe_experts_prompt(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);

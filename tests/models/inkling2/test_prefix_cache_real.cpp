@@ -260,7 +260,7 @@ void ram_resize(const std::filesystem::path& artifact) {
 //     A request arriving while a long pass runs is admitted within about one call (the pass yields at its next unit)
 //     and gives an uncached run's tokens too.
 // `route`: 0 the default (INT8 KV, plain decoding), 1 DSpark (auto draft lengths), 2 the reproducible route with
-// --a16-activations (its prompt calls run the narrow kernels).
+// --a16-activations (its prompt calls' NVFP4 experts run on BF16 activations).
 void next_turn(const std::filesystem::path& artifact, int route) {
     std::cout << "next turn (" << (route == 0 ? "default" : route == 1 ? "dspark" : "reproducible") << " route)\n";
     infernix::EngineOptions options = cache_options(artifact, infernix::KvCacheStorage::Int8Group64, 512, 8 * kContext);
@@ -563,7 +563,7 @@ int main() {
             require(resumed.reused_prompt_tokens >= 2048, "host restore: the continuation reused too little");
             require(resumed.generated_token_ids == cold.generated_token_ids, "host restore: the tokens differ from cold");
         }
-        // 8. The other routes: --a16-activations with --reproducible (its prompt calls run the narrow kernels) and
+        // 8. The other routes: --a16-activations with --reproducible (BF16-activation NVFP4 experts in prompt calls) and
         //    --q8-weights: a resume equals a cold run bit for bit there too.
         for (int arm = 0; arm < 2; ++arm) {
             infernix::EngineOptions options = cache_options(artifact, KvCacheStorage::BFloat16, 4096, pool);

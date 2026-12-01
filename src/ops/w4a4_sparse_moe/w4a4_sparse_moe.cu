@@ -914,8 +914,8 @@ __global__ void __launch_bounds__(Shape<G, false>::kDownThreads) down_a16_kernel
 
 // ---------------------------------------------------------------------------- NVFP4 A8 (--a8-activations)
 
-// The header's A8 contract on the narrow route (decode and verification calls of more than one column; moe_single
-// takes one column, the prompt route wide_expert_a8.cuh's grouped GEMM, both with these bits): a warp owns a row group
+// The header's A8 contract on the narrow route (decode and verification calls of more than one column; moe_single takes one
+// column, with these bits; prompt calls run two-term FP4 rows, wide.cu): a warp owns a row group
 // (16 rows: eight intermediates' interleaved gate and up rows, or 16 down rows) over the whole K, in passes of
 // kPass columns, one m16n8k16 s8 MMA per 144-byte unit (lane (g, t): rows g and g + 8 at K 4t .. 4t + 3 of the block,
 // the low and high nibbles of the unit's code word 32t + 4g; column g's codes at the same K), its int32 accumulators
@@ -2018,13 +2018,22 @@ Workspace layout(std::int32_t experts, std::int32_t intermediate, std::int32_t c
     w.h          = reinterpret_cast<std::uint16_t*>(take(m * i * 2));
     w.h_amax     = reinterpret_cast<std::uint32_t*>(take(m * 4));
     w.h_rows     = reinterpret_cast<std::uint8_t*>(take(m * h_row));
-    if (activation == ExpertActivation::A16) { w.h_limbs = reinterpret_cast<std::uint8_t*>(take(m * (i / 64 * 192))); }
-    if (activation == ExpertActivation::A8) { w.h_a8 = reinterpret_cast<std::uint8_t*>(take(m * (i + i / 8))); }
+    // Only the narrow route encodes h (a prompt call's experts take the BF16 h): its widest call's entries.
+    const std::size_t narrow = std::min(c, static_cast<std::size_t>(kMaxColumns)) * kTopK;
+    if (activation == ExpertActivation::A16) { w.h_limbs = reinterpret_cast<std::uint8_t*>(take(narrow * (i / 64 * 192))); }
+    if (activation == ExpertActivation::A8) { w.h_a8 = reinterpret_cast<std::uint8_t*>(take(narrow * (i + i / 8))); }
     w.error      = reinterpret_cast<std::uint32_t*>(take(4));
     w.single     = reinterpret_cast<std::uint32_t*>(take(kSingleCounters * 4));
-    w.x_plane    = reinterpret_cast<std::uint8_t*>(take(m * kPromptXRowBytes));
-    w.h_plane    = reinterpret_cast<std::uint8_t*>(take(m * kPromptHRowBytes));
-    w.tiles      = reinterpret_cast<std::int32_t*>(take(2 * (e + m / 64 + 1) * 4));
+    if (activation != ExpertActivation::A16) { // A16 prompt calls quantize no row; A8's prompt rows hold two terms
+        const std::size_t terms = activation == ExpertActivation::A8 ? 2 : 1;
+        w.x_plane = reinterpret_cast<std::uint8_t*>(take(m * terms * kPromptXRowBytes));
+        w.h_plane = reinterpret_cast<std::uint8_t*>(take(m * terms * kPromptHRowBytes));
+    }
+    if (activation == ExpertActivation::A8) {
+        w.slots  = reinterpret_cast<std::int32_t*>(take(m * 4));
+        w.x_amax = reinterpret_cast<float*>(take(c * 4));
+    }
+    w.tiles      = reinterpret_cast<std::int32_t*>(take(2 * (e + m / 16 + 1) * 4)); // tiles of 16 entries or more
     w.pass_tiles = reinterpret_cast<std::int32_t*>(take(2 * 4));
     w.job_records = reinterpret_cast<const std::uint8_t**>(take(e * sizeof(void*)));
     return w;
@@ -2215,6 +2224,9 @@ void moe_experts(const Activations& x, const Routing& routing, const Bank& bank,
     }
     if (x.columns <= 0 || x.columns > workspace.capacity) {
         throw std::invalid_argument("w4a4_sparse_moe: 1..capacity columns");
+    }
+    if (x.activation != ExpertActivation::Checkpoint && bank.format == ExpertFormat::Nvfp4FourOverSix && x.columns > kMaxColumns) {
+        throw std::invalid_argument("w4a4_sparse_moe: NVFP4 A16 and A8 calls take at most 128 columns (a workspace's h rows)");
     }
     const Args args{x, routing, bank, workspace, outputs};
     // A job per expert with entries: at most min(E, columns * top_k) jobs; CTAs past the job count exit.

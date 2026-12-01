@@ -172,6 +172,39 @@ struct ScheduleWide : ScheduleScaleTable {
         kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4 + kRowGroups * kUnitRunBytes;
 };
 
+// ScheduleScaleTable with Terms A4 terms an element (ScheduleResidual's stages: every term's activation tile beside one weight tile;
+// Inkling 2's 8-bit route): 64-column tiles, two stages, two CTAs an SM. An output's MMA sequence (K64 step by step, the terms in order
+// within a step) is ScheduleResidual's, so its bits are.
+template <int Terms>
+struct ScheduleTerms : ScheduleScaleTable {
+    static_assert(Terms >= 2 && Terms <= kMaxResidualTerms);
+    static constexpr int kTerms  = Terms;
+    static constexpr int kStages = 2;
+    static constexpr std::uint32_t kStageBytes =
+        kTerms * (kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4) + kRowGroups * kUnitRunBytes;
+};
+// The same arithmetic on 16-column token tiles, for calls of few columns (an expert's job holds one or two columns): a stage's
+// activation tiles are a quarter of ScheduleTerms', four stages in flight a CTA, two CTAs an SM (an SM fetches more weight bytes
+// ahead), no scale table (a consumer builds its scales from the stage at once). A call of few columns waits on its fetches. Needs
+// 16-column work tiles and tensor maps of 16-row boxes.
+template <int Terms>
+struct ScheduleTermsNarrow : Schedule {
+    static_assert(Terms >= 2 && Terms <= kMaxResidualTerms);
+    static constexpr int kTerms            = Terms;
+    static constexpr int kBlockTokens      = 16;
+    static constexpr int kStages           = 4;
+    static constexpr int kMinBlocksPerSm   = 2;
+    static constexpr int kWarpsTokens      = 1;
+    static constexpr int kConsumerWarps    = kWarpsTokens * kWarpsRows; // 4
+    static constexpr int kConsumerThreads  = kConsumerWarps * 32;
+    static constexpr int kThreads          = kConsumerThreads + kProducerThreads;
+    static constexpr int kWarpTokens       = kBlockTokens / kWarpsTokens; // 16
+    static constexpr int kMmaTokens        = kWarpTokens / 16;            // 1
+    static constexpr bool kSkipIdleColumns = true;
+    static constexpr std::uint32_t kStageBytes =
+        kTerms * (kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4) + kRowGroups * kUnitRunBytes;
+};
+
 // The scale table of a ScheduleScaleTable CTA, after its Storage in dynamic shared memory: words[stage][row group]
 // [K64 half][row] is row `row`'s scale bytes of the half's units 0, 2, 1, 3 (rg16_fragments' slot-block order) as
 // bytes 0-3; ready[stage] completes when the producer has written the stage's words (one arrival).
@@ -339,10 +372,13 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     __syncthreads();
 
     if constexpr (S::kScaleTable) {
-        static_assert(S::kStages >= 2, "the producer builds a stage's table one stage behind its copies");
+        static_assert(S::kStages >= 2, "a stage fills and its table builds while the consumers read another");
         // The producer warp: lane 0 issues each stage's copies as Schedule's producer does; then the whole warp waits
         // for the previous stage's copies, writes its scale words and releases it on `ready` (one stage behind, so
-        // the copies of the next stages are always in flight).
+        // the copies of the next stages are always in flight). With two stages it waits for the stage it has just issued:
+        // the next one cannot be issued before the consumers release this one's predecessor, so a table one stage behind
+        // would leave them waiting for that release and for the table after it.
+        constexpr int kBehind = S::kStages > 2 ? 1 : 0;
         if (threadIdx.x < S::kProducerThreads) {
             const int lane = static_cast<int>(threadIdx.x);
 #ifdef _WIN32
@@ -403,11 +439,11 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                         }
                     }
                     __syncwarp();
-                    if (it > 0) { build(it - 1); }
+                    if (it >= kBehind) { build(it - kBehind); }
                     ++it;
                 }
             }
-            if (it > 0) { build(it - 1); }
+            if (kBehind > 0 && it > 0) { build(it - 1); }
             return;
         }
     } else if (threadIdx.x < S::kProducerThreads) {

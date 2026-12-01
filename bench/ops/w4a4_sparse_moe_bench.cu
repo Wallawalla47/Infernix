@@ -11,8 +11,9 @@
 //                                  [--warm-experts K [--warm-down]]   (the expert-prefetch sizing: each replay flushes
 //                                  L2, then reads K of the call's routed experts (column 0's first K slots) through L2,
 //                                  gate/up bytes only or with --warm-down the whole record; --layers 1 only)
-//                                  [--activation checkpoint|a8]   (NVFP4: the checkpoint's A4 rows, or --a8-activations'
-//                                  A8 rows (moe_encode_a8 of the columns' x) and h)
+//                                  [--activation checkpoint|a8]   (NVFP4: the checkpoint's A4 rows, or --a8-activations':
+//                                  A8 rows (moe_encode_a8 of the columns' x) and h, or with --part prompt the BF16 x; its
+//                                  --part experts takes at most 128 tokens)
 //
 // Per T: the median and minimum call time, the distinct experts the call reads and their record bytes, and the
 // effective bandwidth over those bytes (the floor a weight-streaming kernel approaches).
@@ -248,8 +249,9 @@ int main(int argc, char** argv) {
             check(cudaMalloc(&d_a8, std::size_t(T) * moe::kA8XRowBytes), "cudaMalloc");
             moe::moe_encode_a8(d_x, T, d_a8, stream);
             check(cudaStreamSynchronize(stream), "encode");
-            act.rows       = d_a8;
+            act.rows       = part == "prompt" ? nullptr : d_a8;
             act.amax       = nullptr;
+            act.x16        = d_x;
             act.activation = moe::ExpertActivation::A8;
         }
         check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "capture");

@@ -1615,9 +1615,9 @@
   "__nv_static__visit_cu__ZN8infernix3ops8inkling2_GLOBAL__N__visit_cu16mlp_entry_kernelILb1ENS1_15MlpEntryCutArgsELb0EEEvT0_": ["p+0x10", "p+0x110", "p+0x18", "p+0x30", "p+0x38", "p+0x8", "p+0xa0"],
   "__nv_static__visit_cu__ZN8infernix3ops8inkling2_GLOBAL__N__visit_cu16mlp_entry_kernelILb1ENS1_15MlpEntryCutArgsELb1EEEvT0_": ["p+0x10", "p+0x110", "p+0x18", "p+0x30", "p+0x38", "p+0x8", "p+0xa0"],
   "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737612route_kernelEPKtiS4_PKfifNS1_9WorkspaceEPi": ["p+0x10"],
-  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb0ELb0ELb0EEEvNS2_10SingleArgsE": ["p+0x148"],
-  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb0ELb0ELb1EEEvNS2_10SingleArgsE": ["p+0x148"],
-  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb0ELb1ELb0EEEvNS2_10SingleArgsE": ["p+0x148"],
-  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb1ELb0ELb0EEEvNS2_10SingleArgsE": ["p+0x148"],
-  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb1ELb0ELb0ELb0EEEvNS2_10SingleArgsE": ["p+0x148"]
+  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb0ELb0ELb0EEEvNS2_10SingleArgsE": ["p+0x158"],
+  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb0ELb0ELb1EEEvNS2_10SingleArgsE": ["p+0x158"],
+  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb0ELb1ELb0EEEvNS2_10SingleArgsE": ["p+0x158"],
+  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb0ELb1ELb0ELb0EEEvNS2_10SingleArgsE": ["p+0x158"],
+  "__nv_static__w4a4_sparse_moe_cu__ZN8infernix3ops8w4a4_moe51_GLOBAL__N__w4a4_sparse_moe_cu_4bae737613single_kernelINS2_7InklingELb1ELb0ELb0ELb0EEEvNS2_10SingleArgsE": ["p+0x158"]
 }

@@ -166,6 +166,11 @@ class TmaDescriptorStaging {
         return device;
     }
 
+    // A device copy of descriptors that never change, written once by a synchronous copy and never rewritten or freed (the copy a
+    // captured launch reads): every launch that uses them, on any stream and eager or captured, reads it, without a staging
+    // kernel. For descriptors that stay the same over many calls (a workspace's planes); each distinct value takes 1.5 KB a copy for good.
+    Descriptor* resident(const Descriptor& descriptors) { return captured(descriptors); }
+
   private:
     static constexpr std::size_t kWords         = sizeof(Descriptor) / sizeof(std::uint64_t);
     static constexpr std::size_t kCapturedChunk = 256;
