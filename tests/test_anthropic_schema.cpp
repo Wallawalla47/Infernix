@@ -159,9 +159,14 @@ int test_envelope_and_field_policy() {
     failures += check(api_param([&] { (void)parse(body); }) == "temperature",
                       "Anthropic temperature range was not enforced");
     body          = base_request();
-    body["top_k"] = 21;
+    body["top_k"] = -2;
     failures += check(api_param([&] { (void)parse(body); }) == "top_k",
-                      "Engine top_k range was not enforced");
+                      "a top_k below -1 was accepted");
+    for (const int accepted : {-1, 0, 20, 21, 64}) {
+        body["top_k"] = accepted;
+        failures += check(parse(body).generation.sampling.top_k == accepted,
+                          "a top_k of -1 or above the sampler's candidates was refused");
+    }
     body                  = base_request();
     body["output_config"] = Json{{"format", Json{{"type", "json_schema"}}}};
     failures += check(api_param([&] { (void)parse(body); }) == "output_config.format.schema",

@@ -369,9 +369,9 @@ The endpoint supports:
   processing without generation. As an extension (OpenAI rejects it), `-1` means no explicit limit:
   the field is treated as omitted, so the other spelling or `--default-max-tokens` applies;
 - `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
-- the compatible `top_k` (`0..20`; 0 is no limit: the whole vocabulary on Inkling 2 with `top_p` 1 and `min_p` 0
-  ([Inkling 2 Mini](inkling2-mini.md)), the 20-candidate cap otherwise and on the other models) and `min_p` (`0..1`)
-  sampler extensions;
+- the compatible `top_k` (0 or -1 is no limit: the whole vocabulary on Inkling 2 with `top_p` 1 and `min_p` 0
+  ([Inkling 2 Mini](inkling2-mini.md)), the 20-candidate cap otherwise and on the other models; a value above 20
+  samples with 20, which the server's log says the first time) and `min_p` (`0..1`) sampler extensions;
 - up to four non-empty stop strings, applied to the answer only: not to reasoning, and not inside a
   tool call the model opened with its `<tool_call>` token (between it and `</tool_call>`), whose
   arguments are the tool's data (as on the Responses and Messages endpoints);
@@ -1562,8 +1562,8 @@ prefill does, and the response has empty `content`, `stop_reason:"max_tokens"`, 
 one token after the prefill, which the response leaves out). A pre-warm cannot stream, use
 `thinking.type:"enabled"` or `output_config.format`, or force a tool call (`tool_choice` `any` or `tool`):
 each is a 400. Put the breakpoint on the last block the sessions share (the system prompt or the
-tools), followed by a short placeholder user message. `temperature`, `top_p`, `top_k`, and
-`stop_sequences` enter Engine execution. A matched custom stop is returned as
+tools), followed by a short placeholder user message. `temperature`, `top_p`, `top_k` (0 or -1 is no limit, and a
+value above 20 samples with 20, as on Chat Completions), and `stop_sequences` enter Engine execution. A matched custom stop is returned as
 `stop_reason:"stop_sequence"` together with the actual `stop_sequence`; context exhaustion returns
 `model_context_window_exceeded`.
 

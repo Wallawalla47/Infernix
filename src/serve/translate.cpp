@@ -43,7 +43,10 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (request.temperature) { sampling.temperature = static_cast<float>(*request.temperature); }
     if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
     if (request.min_p) { sampling.min_p = static_cast<float>(*request.min_p); }
-    if (request.top_k) { sampling.top_k = static_cast<std::int32_t>(*request.top_k); }
+    if (request.top_k) {
+        // -1 is the "no limit" spelling of vLLM, SGLang and Transformers: the Engine's 0.
+        sampling.top_k = static_cast<std::int32_t>(*request.top_k == -1 ? 0 : std::min(*request.top_k, kMaximumTopK));
+    }
     if (request.presence_penalty) {
         sampling.presence_penalty = static_cast<float>(*request.presence_penalty);
     }
@@ -71,8 +74,8 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > 20)) {
-        invalid_sampling("top_k must be in [0,20]", "top_k");
+    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > kMaximumTopK)) {
+        invalid_sampling("top_k must be nonnegative, or -1 for no limit", "top_k");
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");

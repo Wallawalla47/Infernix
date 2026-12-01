@@ -80,6 +80,8 @@ private:
     std::shared_ptr<spdlog::logger> logger_;
     // The first request whose instruction roles the chat template lowered has said so.
     mutable std::atomic<bool> role_lowering_noted_{false};
+    // The first request whose top_k was narrowed has said so.
+    mutable std::atomic<bool> narrowed_top_k_noted_{false};
 };
 
 } // namespace infernix::serve

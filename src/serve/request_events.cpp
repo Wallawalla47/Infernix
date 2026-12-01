@@ -1,5 +1,7 @@
 #include "serve/request_events.h"
 
+#include "serve/translate.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -36,6 +38,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.preserve_thinking_semantic_change = metadata.preserve_thinking_semantic_change;
     context.reasoning                         = metadata.reasoning;
     context.sampling                          = prepared.sampling;
+    if (narrows_top_k(request.sampling)) { context.narrowed_top_k = request.sampling.top_k; }
     context.acquisition_seconds               = prepared.acquisition_seconds;
     context.preparation                       = prepared.preparation;
     context.prompt_tokens = static_cast<std::uint32_t>(std::max(prepared.prompt_tokens, 0));

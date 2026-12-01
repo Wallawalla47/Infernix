@@ -3,6 +3,7 @@
 #include "product/log_colour/log_colour.h"
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
+#include "serve/translate.h"
 
 #include <spdlog/logger.h>
 
@@ -595,6 +596,12 @@ void OperationalLog::request_start(const RequestLogContext& context) const {
                       "tools/chat_templates/qwen3_8.jinja (also in the release zip's chat_templates folder)",
                       context.id, lowered, lowered == 1 ? "message was" : "messages were",
                       lowered == 1 ? "it" : "them");
+    }
+    // Once as well: a client that sends top_k 40 sends it with every request.
+    if (context.narrowed_top_k && !narrowed_top_k_noted_.exchange(true)) {
+        logger_->warn("top_k | req#{}: top_k {} is above the sampler's {} candidates; it samples with top_k {} "
+                      "(said once; later requests above it run the same way)",
+                      context.id, *context.narrowed_top_k, kMaximumTopK, kMaximumTopK);
     }
 }
 

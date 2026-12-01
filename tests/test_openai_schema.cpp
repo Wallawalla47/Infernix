@@ -1033,10 +1033,16 @@ int test_stops_and_ranges() {
         check(api_error([&] { (void)parse(body); }).param == "stop", "empty stop string rejected");
 
     body                                  = base_request();
-    body["top_k"]                         = 21;
+    body["top_k"]                         = -2;
     const GenerationRequest invalid_top_k = parse(body).generation;
     failures += check(api_error([&] { (void)options(invalid_top_k); }).param == "top_k",
                       "Engine translator owns sampler value range");
+    for (const auto& [sent, sampled] : {std::pair{-1, 0}, std::pair{0, 0}, std::pair{20, 20},
+                                         std::pair{21, 20}, std::pair{1000000, 20}}) {
+        body["top_k"] = sent;
+        failures += check(options(parse(body).generation).execution.sampling.top_k == sampled,
+                          "top_k -1 is no limit and values above 20 are 20");
+    }
     body["top_k"]                         = 5;
     body["min_p"]                         = 1.1;
     const GenerationRequest invalid_min_p = parse(body).generation;

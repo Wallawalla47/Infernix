@@ -379,6 +379,32 @@ int main() {
                               text.find("chat template |", first + 1) == std::string::npos,
                           "the chat template role note is missing, unclear or repeated");
     }
+    {
+        // A top_k above the sampler's candidates says so once per process, as a warning; one within them adds nothing.
+        std::ostringstream stream;
+        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(stream);
+        sink->set_pattern("%l %v");
+        auto logger = std::make_shared<spdlog::logger>("operational-test", sink);
+        const OperationalLog log(logger);
+        GenerationRequest wide = request;
+        wide.sampling.top_k    = 20;
+        log.request_start(make_request_log_context(7, "openai_chat_completions", wide, metadata, prepared));
+        wide.sampling.top_k = -1;
+        log.request_start(make_request_log_context(8, "openai_chat_completions", wide, metadata, prepared));
+        failures += check(stream.str().find("top_k |") == std::string::npos,
+                          "a top_k within the sampler's candidates was reported as narrowed");
+        wide.sampling.top_k = 64;
+        const RequestLogContext narrowed =
+            make_request_log_context(9, "openai_chat_completions", wide, metadata, prepared);
+        log.request_start(narrowed);
+        log.request_start(narrowed);
+        logger->flush();
+        const std::string text  = stream.str();
+        const std::size_t first = text.find("warning top_k | req#9: top_k 64 is above the sampler's 20 candidates; it "
+                                            "samples with top_k 20");
+        failures += check(first != std::string::npos && text.find("top_k |", first + 16) == std::string::npos,
+                          "the narrowed top_k note is missing, unclear or repeated");
+    }
     RequestLogContext default_thinking = context;
     default_thinking.requested_reasoning_effort.reset();
     default_thinking.thinking_budget.reset();

@@ -40,6 +40,8 @@ struct RequestLogContext {
     // (serve/reasoning_store.h); unset on the other protocols.
     std::optional<ReasoningRestore> reasoning;
     infernix::ResolvedSamplingParameters sampling;
+    // The request's top_k where it was above the sampler's candidates (narrows_top_k); unset otherwise.
+    std::optional<int> narrowed_top_k;
     double acquisition_seconds = 0.0;
     infernix::PromptPreparationStats preparation;
     // The prepared prompt's tokens and when the server took the request (PreparedRequest::started):
