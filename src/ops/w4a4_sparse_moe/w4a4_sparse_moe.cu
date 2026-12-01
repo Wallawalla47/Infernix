@@ -2036,6 +2036,7 @@ Workspace layout(std::int32_t experts, std::int32_t intermediate, std::int32_t c
     w.tiles      = reinterpret_cast<std::int32_t*>(take(2 * (e + m / 16 + 1) * 4)); // tiles of 16 entries or more
     w.pass_tiles = reinterpret_cast<std::int32_t*>(take(2 * 4));
     w.job_records = reinterpret_cast<const std::uint8_t**>(take(e * sizeof(void*)));
+    w.swiglu     = reinterpret_cast<float*>(take(std::size_t{2} * 65536 * 4));
     return w;
 }
 

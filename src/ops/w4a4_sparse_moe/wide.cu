@@ -3,13 +3,13 @@
 // Inkling's expert geometry) with this Op's own epilogues; the MXFP8 layers as this file's grouped block-scaled FP8
 // GEMM (below).
 //
-//   plan       one CTA: each job's 64-entry tiles (128-entry from kWideTileColumns columns) and its record
+//   plan       one CTA: each job's 64-entry tiles (128-entry from kTallTileColumns columns) and its record
 //   gather x   every dispatched entry's A4(x) row (the MoE mixer's four-over-six codes and scales of its column) in the
 //              GEMM's plane layout, in dispatch order
-//   gate/up    grouped GEMM (ScheduleScaleTable: the producer warp's scale table and idle-column skipping; ScheduleWide
-//              from kWideTileColumns columns: 128-column tiles, half the passes over the weights); epilogue
-//              g, u = bf16(acc * rs), rs the narrow route's row scale, h = the softcapped SwiGLU times gamma into the
-//              entry's BF16 h row
+//   gate/up    grouped GEMM (ScheduleScaleTable: the producer warp's scale table and idle-column skipping; ScheduleWideTall
+//              from kTallTileColumns columns: 128-column tiles over 192 weight rows, two thirds of the activation reads); epilogue
+//              g, u = bf16(acc * rs), rs the narrow route's row scale, h = the softcapped SwiGLU (two table reads of
+//              Workspace::swiglu for the model's caps) times gamma into the entry's BF16 h row
 //   h          a warp per entry: the row's amax, its four-over-six blocks (canon::four_over_six_block, the narrow
 //              route's bits) into the h plane, the amax for the down epilogue
 //   down       grouped GEMM; epilogue y = bf16(acc * rs_h) into the entry's output row
@@ -57,10 +57,11 @@ constexpr int kHCodeBytes   = kInter / 2;   //   576
 constexpr int kHScaleMap    = 80;           // 72 scale bytes; the last 16-byte box reads 8 more inside the row
 constexpr int kRowXBytes    = kHidden / 2 + kHidden / 16; // the MoE mixer's natural x row (codes, then scales)
 constexpr int kTile         = wide::kTileColumns;         // 64
-// Calls of this many columns or more take 128-column tiles (2026-11-30, forward-test prompt calls, INT8 pools: 4,096
-// columns 202.0 -> 200.3 ms, 3,968 (the wave units past 16K positions) 197.7 -> 196.2, 3,072 152.6 -> 152.0, 3,968 after
-// 32,768 positions 277.9 -> 276.4; 2,048 107.2 -> 107.7 and fewer columns slower).
-constexpr int kWideTileColumns = 3072;
+// Calls of this many columns or more take 128-column tiles of 192 weight rows (ScheduleWideTall; 2026-12-01, forward-test prompt calls, INT8 pools,
+// the same hashes, experts in a call: 4,096 columns 55.7 -> 53.3 ms (against the 256-row tiles they replaced; 58.7 before those), 2,048 33.4 ->
+// 31.8, 1,536 28.0 -> 26.7, 3,968 after 32,768 positions 54.3 -> 52.0; against the 64-column tiles 1,024 21.8 -> 21.1, 768 18.5 -> 18.2 with the call
+// unchanged (0.05 %), 512 +0.5 %, 256 +2.7 %, 64 +10 %).
+constexpr int kTallTileColumns = 1024;
 constexpr int kPlanThreads  = 1024;
 constexpr int kGatherThreads = 256;
 constexpr int kHWarps       = 8;
@@ -151,8 +152,21 @@ __device__ __forceinline__ float row_rcp(float denominator) {
     return canon::div_rn(1.0F, canon::mul_rn(static_cast<float>(Unit), denominator));
 }
 
+// swiglu_gate and swiglu_up of every BF16 input (65,536 entries each) for the exact softcaps 4 and 25: detail::swiglu_fast's factors,
+// so a table read gives its bits (Workspace::swiglu: gate, then up).
+
+__global__ void __launch_bounds__(1024) fill_swiglu_tables_kernel(float* tables) {
+    const detail::SwigluCaps caps = detail::swiglu_caps(4.0F, 25.0F);
+    const unsigned i              = blockIdx.x * 1024U + threadIdx.x;
+    const float v                 = canon::bf16_to_f32(static_cast<std::uint16_t>(i));
+    tables[i]                     = detail::swiglu_gate(v, caps);
+    tables[65536U + i]            = detail::swiglu_up(v, caps);
+}
+
+__host__ __device__ __forceinline__ detail::SwigluTables swiglu_tables(const Workspace& ws) { return {ws.swiglu, ws.swiglu + 65536}; }
+
 // g, u = bf16(acc * rs) (rs = (amax_x * amax_w) * rcp), h = swiglu(g, u) * gamma into the entry's BF16 h row.
-template <bool Exact, int Unit = 1536>
+template <bool Exact, int Unit = 1536, int BlockRows = wide::Schedule::kBlockRows>
 struct GateUpEpilogue {
     const std::int32_t* entries;
     const float* x_amax;
@@ -161,11 +175,10 @@ struct GateUpEpilogue {
     const float* denominators;
     float gate_cap, up_cap;
     std::uint16_t* h;
+    detail::SwigluTables tables; // Exact: every BF16 input's factors
 
-    template <int T>
-    __device__ __forceinline__ void operator()(float (&acc)[T][wide::Schedule::kMmaRows][4],
-                                               const wide::TileContext& ctx) const {
-        constexpr int kRows = wide::Schedule::kMmaRows;
+    template <int T, int kRows>
+    __device__ __forceinline__ void operator()(float (&acc)[T][kRows][4], const wide::TileContext& ctx) const {
         const float wa      = w_amax[2 * ctx.expert];
         const float rcp     = row_rcp<Unit>(denominators[0]);
         const detail::SwigluCaps caps = detail::swiglu_caps(gate_cap, up_cap);
@@ -189,28 +202,62 @@ struct GateUpEpilogue {
                 gm[m][half] = gamma[entry[m][half]];
             }
         }
-        std::uint16_t out[T][2][kRows];
+        // The thread's rows four at a time: a chunk's factors live together, not all kRows'.
+        constexpr int kChunk = 4;
 #pragma unroll
-        for (int m = 0; m < T; ++m) {
+        for (int r0 = 0; r0 < kRows; r0 += kChunk) {
+            std::uint16_t out[T][2][kChunk];
+            if constexpr (Exact) {
+                // All loads before the first use: a chunk's factors overlap.
+                float tg[T][2][kChunk], tu[T][2][kChunk];
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
+                for (int m = 0; m < T; ++m) {
 #pragma unroll
-                for (int r = 0; r < kRows; ++r) {
-                    const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], rs[m][half]));
-                    const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs[m][half]));
-                    out[m][half][r]          = detail::swiglu_pick<Exact>(gate, up, gm[m][half], caps);
+                    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                        for (int r = 0; r < kChunk; ++r) {
+                            const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half], rs[m][half]));
+                            const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half + 1], rs[m][half]));
+                            tg[m][half][r]           = tables.gate[gate];
+                            tu[m][half][r]           = tables.up[up];
+                        }
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < T; ++m) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                        for (int r = 0; r < kChunk; ++r) {
+                            out[m][half][r] = canon::f32_to_bf16_rn(
+                                canon::mul_rn(canon::mul_rn(tg[m][half][r], tu[m][half][r]), gm[m][half]));
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int m = 0; m < T; ++m) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                        for (int r = 0; r < kChunk; ++r) {
+                            const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half], rs[m][half]));
+                            const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r0 + r][2 * half + 1], rs[m][half]));
+                            out[m][half][r]          = detail::swiglu_pick<Exact>(gate, up, gm[m][half], caps);
+                        }
+                    }
                 }
             }
-        }
 #pragma unroll
-        for (int m = 0; m < T; ++m) {
+            for (int m = 0; m < T; ++m) {
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                if (ctx.warp_m * 16 * T + m * 16 + ctx.group + 8 * half >= ctx.columns) { continue; }
-                std::uint16_t* row = h + static_cast<std::size_t>(entry[m][half]) * kInter;
+                for (int half = 0; half < 2; ++half) {
+                    if (ctx.warp_m * 16 * T + m * 16 + ctx.group + 8 * half >= ctx.columns) { continue; }
+                    std::uint16_t* row = h + static_cast<std::size_t>(entry[m][half]) * kInter;
 #pragma unroll
-                for (int r = 0; r < kRows; ++r) {
-                    row[(ctx.row_block * wide::Schedule::kBlockRows + wide::tile_row(ctx.warp_n, r, ctx.tig)) / 2] = out[m][half][r];
+                    for (int r = 0; r < kChunk; ++r) {
+                        row[(ctx.row_block * BlockRows + wide::tile_row<kRows>(ctx.warp_n, r0 + r, ctx.tig)) / 2] = out[m][half][r];
+                    }
                 }
             }
         }
@@ -218,7 +265,7 @@ struct GateUpEpilogue {
 };
 
 // y = bf16(acc * rs_h) (rs_h = (amax_h * amax_w) * rcp) into the entry's output row.
-template <int Unit = 1536>
+template <int Unit = 1536, int BlockRows = wide::Schedule::kBlockRows>
 struct DownEpilogue {
     const std::int32_t* entries;
     const std::uint32_t* h_amax;
@@ -226,10 +273,8 @@ struct DownEpilogue {
     const float* denominators;
     std::uint16_t* outputs;
 
-    template <int T>
-    __device__ __forceinline__ void operator()(float (&acc)[T][wide::Schedule::kMmaRows][4],
-                                               const wide::TileContext& ctx) const {
-        constexpr int kRows = wide::Schedule::kMmaRows;
+    template <int T, int kRows>
+    __device__ __forceinline__ void operator()(float (&acc)[T][kRows][4], const wide::TileContext& ctx) const {
         const float wa      = w_amax[2 * ctx.expert + 1];
         const float rcp     = row_rcp<Unit>(denominators[1]);
 #pragma unroll
@@ -241,12 +286,12 @@ struct DownEpilogue {
                 const int entry = entries[ctx.first + column];
                 const float rs  = detail::nvfp4_row_scale(canon::f32_from_bits(h_amax[entry]), wa, rcp);
                 std::uint16_t* out = outputs + static_cast<std::size_t>(entry) * kHidden +
-                                     ctx.row_block * wide::Schedule::kBlockRows;
+                                     ctx.row_block * BlockRows;
 #pragma unroll
                 for (int r = 0; r < kRows; ++r) {
                     const std::uint32_t y0 = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], rs));
                     const std::uint32_t y1 = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs));
-                    *reinterpret_cast<std::uint32_t*>(out + wide::tile_row(ctx.warp_n, r, ctx.tig)) = y0 | (y1 << 16);
+                    *reinterpret_cast<std::uint32_t*>(out + wide::tile_row<kRows>(ctx.warp_n, r, ctx.tig)) = y0 | (y1 << 16);
                 }
             }
         }
@@ -674,7 +719,7 @@ __global__ void __launch_bounds__(kHWarps * 32) quantize_h_a8_kernel(Workspace w
 // 193.6 ms, 3,072 148.0 -> 146.8, 2,048 104.0 -> 103.2; 1,024 and fewer not faster).
 constexpr int kM8Columns    = 2048;
 constexpr int kM8Tile       = 128;
-static_assert(kM8Tile == wide::ScheduleWide::kBlockTokens); // one plan for both
+static_assert(kM8Tile == wide::ScheduleWideTall::kBlockTokens); // one plan for both
 constexpr int kM8RowGroups  = 16;
 constexpr int kM8Stages     = 3;
 constexpr int kM8RowBlocks  = 2304 / (16 * kM8RowGroups); // 9
@@ -1142,19 +1187,23 @@ void grouped_experts(const float* x_amax, const Routing& routing, const Bank& ba
     call.descriptors = &host_descriptors<S::kBlockTokens, S::kTerms>();
 #endif
     if (detail::swiglu_caps_exact(bank.gate_softcap, bank.up_softcap)) {
+        if (ws.swiglu_ready == 0) {
+            throw std::invalid_argument("w4a4_sparse_moe prompt: the workspace's SwiGLU tables are not filled "
+                                        "(moe_fill_swiglu_tables)");
+        }
         wide::launch<wide::Matrix::GateUp, S, G>(call, 0,
-                                                 GateUpEpilogue<true, Unit>{ws.entries, x_amax, routing.gamma, bank.amax, bank.denominators,
-                                                                            bank.gate_softcap, bank.up_softcap, ws.h},
+                                                 GateUpEpilogue<true, Unit, S::kBlockRows>{ws.entries, x_amax, routing.gamma, bank.amax, bank.denominators,
+                                                                            bank.gate_softcap, bank.up_softcap, ws.h, swiglu_tables(ws)},
                                                  stream);
     } else {
         wide::launch<wide::Matrix::GateUp, S, G>(call, 0,
-                                                 GateUpEpilogue<false, Unit>{ws.entries, x_amax, routing.gamma, bank.amax, bank.denominators,
-                                                                             bank.gate_softcap, bank.up_softcap, ws.h},
+                                                 GateUpEpilogue<false, Unit, S::kBlockRows>{ws.entries, x_amax, routing.gamma, bank.amax, bank.denominators,
+                                                                             bank.gate_softcap, bank.up_softcap, ws.h, detail::SwigluTables{}},
                                                  stream);
     }
     check_launch("gate/up");
     encode_h();
-    wide::launch<wide::Matrix::Down, S, G>(call, 0, DownEpilogue<Unit>{ws.entries, ws.h_amax, bank.amax, bank.denominators, outputs}, stream);
+    wide::launch<wide::Matrix::Down, S, G>(call, 0, DownEpilogue<Unit, S::kBlockRows>{ws.entries, ws.h_amax, bank.amax, bank.denominators, outputs}, stream);
     check_launch("down");
 }
 
@@ -1198,6 +1247,14 @@ void detail::plan_prompt_tiles(int tile, const Workspace& ws, const Bank& bank, 
     check_launch("plan");
 }
 
+void moe_fill_swiglu_tables(Workspace& ws, cudaStream_t stream) {
+    if (ws.swiglu == nullptr) { throw std::invalid_argument("w4a4_sparse_moe: a carved workspace"); }
+    fill_swiglu_tables_kernel<<<64, 1024, 0, stream>>>(ws.swiglu);
+    check_launch("SwiGLU tables");
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    ws.swiglu_ready = 1;
+}
+
 void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank& bank, const Workspace& ws,
                         std::uint16_t* outputs, cudaStream_t stream) {
     if (bank.hidden != kHidden || bank.intermediate != kInter || bank.experts <= 0 || bank.experts > 256 ||
@@ -1225,11 +1282,11 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
     }
     const bool exact = detail::swiglu_caps_exact(bank.gate_softcap, bank.up_softcap);
     const int entries = x.columns * kTopK;
-    // The tiles a call's kernels take: 128 entries in calls of kWideTileColumns columns (NVFP4, ScheduleWide) or
+    // The tiles a call's kernels take: 128 entries in calls of kTallTileColumns columns (NVFP4, ScheduleWideTall) or
     // kM8Columns (MXFP8, the pipelined kernel) or more, half the passes over each expert's weights; else 64.
-    const bool wide_tiles = !mx && x.columns >= kWideTileColumns;
+    const bool tall = !mx && x.columns >= kTallTileColumns;
     const bool m8         = !a16 && mx && x.columns >= kM8Columns;
-    detail::plan_prompt_tiles(wide_tiles || m8 ? kM8Tile : kTile, ws, bank, stream);
+    detail::plan_prompt_tiles(tall || m8 ? kM8Tile : kTile, ws, bank, stream);
     if (a16) {
         const MxA16Call call{ws, bank.records, bank.record_stride, x.x16, routing.gamma, bank.gate_softcap, bank.up_softcap,
                              outputs};
@@ -1275,14 +1332,14 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
     gather_x_kernel<<<gather_ctas, kGatherThreads, 0, stream>>>(x.rows, ws, entries);
     check_launch("gather x");
 
-    // Calls of kWideTileColumns columns or more: 128-column tiles (ScheduleWide), planned above, with 128-row tensor-map
-    // boxes; narrower calls 64-column tiles (ScheduleScaleTable).
+    // Calls of kTallTileColumns columns or more: 128-column tiles over 192 rows (ScheduleWideTall), planned above, with 128-row
+    // tensor-map boxes; narrower calls 64-column tiles (ScheduleScaleTable).
     const auto encode_h = [&] {
         quantize_h_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
         check_launch("quantize h");
     };
-    if (wide_tiles) {
-        grouped_experts<wide::ScheduleWide, 1536>(x.amax, routing, bank, ws, outputs, encode_h, stream);
+    if (tall) {
+        grouped_experts<wide::ScheduleWideTall, 1536>(x.amax, routing, bank, ws, outputs, encode_h, stream);
     } else {
         grouped_experts<wide::ScheduleScaleTable, 1536>(x.amax, routing, bank, ws, outputs, encode_h, stream);
     }

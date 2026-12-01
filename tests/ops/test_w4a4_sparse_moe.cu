@@ -540,10 +540,11 @@ Result run(const HostBank& b, const DeviceBank& db, const Call& call, void* work
     std::uint16_t* d_out = nullptr;
     const std::size_t entries = std::size_t(call.columns) * K;
     cuda_check(cudaMalloc(&d_out, entries * H * 2), "cudaMalloc");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, capacity,
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, capacity,
                                                    a8x   ? moe::ExpertActivation::A8
                                                    : a16 ? moe::ExpertActivation::A16
                                                          : moe::ExpertActivation::Checkpoint);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     const moe::Routing routing{d_exp, d_gamma};
     moe::Bank bank;
     bank.records       = db.records;
@@ -1025,7 +1026,8 @@ void mx_a16_case() {
         const std::size_t entries = std::size_t(call.columns) * K;
         std::uint16_t* d_out      = nullptr;
         cuda_check(cudaMalloc(&d_out, entries * H * 2), "cudaMalloc");
-        const moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity, moe::ExpertActivation::A16);
+        moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity, moe::ExpertActivation::A16);
+        moe::moe_fill_swiglu_tables(ws, nullptr);
         moe::Bank bank;
         bank.records       = db.records;
         bank.record_stride = b.stride;
@@ -1098,7 +1100,8 @@ void prompt_case(bool a8) {
     const std::size_t bytes = moe::workspace_bytes(E, I, kCapacity);
     cuda_check(cudaMalloc(&workspace, bytes), "cudaMalloc");
     cuda_check(cudaMemset(workspace, 0, bytes), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     moe::Bank bank;
     bank.records       = db.records;
     bank.record_stride = b.stride;
@@ -1298,7 +1301,8 @@ void router_case() {
     void* workspace    = nullptr;
     cuda_check(cudaMalloc(&workspace, moe::workspace_bytes(E, I)), "cudaMalloc");
     cuda_check(cudaMemset(workspace, 0, moe::workspace_bytes(E, I)), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     std::vector<std::int32_t> routed[2];
     std::vector<float> gamma[2];
     for (int call = 0; call < 2; ++call) {
@@ -1465,7 +1469,8 @@ void single_case(bool a8, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core
     const std::size_t ws_bytes = moe::workspace_bytes(E, I, moe::kMaxColumns, activation);
     cuda_check(cudaMalloc(&workspace, ws_bytes), "cudaMalloc");
     cuda_check(cudaMemset(workspace, 0, ws_bytes), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, moe::kMaxColumns, activation);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, moe::kMaxColumns, activation);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     std::uint16_t *d_ref = nullptr, *d_one = nullptr;
     cuda_check(cudaMalloc(&d_ref, std::size_t(K) * H * 2), "cudaMalloc");
     cuda_check(cudaMalloc(&d_one, std::size_t(K) * H * 2), "cudaMalloc");

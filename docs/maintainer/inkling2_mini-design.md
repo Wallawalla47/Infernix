@@ -1657,10 +1657,18 @@ route.
   banks it matched the exact narrow route on every checked output). Its schedules (2026-11-30, the same bits: the
   forward test's prompt calls hash as before): `ScheduleScaleTable`, the producer warp building each stage's B scale
   words once into a shared table (the consumers' eight scalar loads and six byte_perms per row group and K64 step
-  become two loads) and the consumers skipping 16-column MMA tiles past the tile's valid columns; from 3,072 columns
-  `ScheduleWide`, 128-column work tiles (sixteen consumer warps, one CTA an SM): half the work tiles of an expert's
-  columns, so half the passes over its weights (against `ScheduleScaleTable`: 4,096 columns -0.8 %, 3,968 -0.8 %, 3,072
-  -0.4 %, 2,048 +0.5 %, 512 +4.6 % a call). Measured with the A16 and attention changes beside them, against the build
+  become two loads) and the consumers skipping 16-column MMA tiles past the tile's valid columns; from 1,024 columns
+  `ScheduleWideTall` (2026-12-01; until then `ScheduleWide`, 128-column tiles of 128 rows from 3,072 columns: 4,096 columns
+  -0.8 %, 3,968 -0.8 %, 3,072 -0.4 %, 2,048 +0.5 % against the 64-column tiles): 128-column tiles over 192 weight rows (twelve
+  consumer warps of 32 columns × 64 rows, one CTA an SM), so an expert's columns take half the work tiles and each activation row is
+  read once for 192 rows (12 times over gate/up's 2,304 rows, not the 18 of 128-row tiles). ncu on a 32K prompt, a 4,096-token chunk (22.5 M MMAs in
+  ours and in NInfer's gate/up GEMM, the same work): the tables below took our executed warp instructions from 520 M to 333 M (NInfer 213 M; the 192-row tile not measured), and the
+  kernel is then memory-bound (L2 read throughput 69 %, eligible warps 30 %). A 256-row tile of 16 consumer warps (9 reads of an activation row) leaves
+  96 registers a thread (17 warps) and spills in its K loop: a straight version of it ran 2.3x slower (59 → 134 ms experts), one with one row
+  group's weights at a time and four epilogue rows a chunk beat the 128-row tiles (4,096 columns experts 58.7 → 55.7 ms) but still spilled; the 192-row tile's
+  13 warps leave 128 registers, nothing spills, and it was 1.0-1.9 % faster a call (same hashes: experts of 4,096 columns 55.7 → 53.3 ms,
+  2,048 33.4 → 31.8, 1,536 28.0 → 26.7, 3,968 after 32,768 positions 54.3 → 52.0, 1,024 21.8 → 21.1 against the 64-column tiles; 768 columns' call
+  unchanged, 512 and fewer slower, so they start at 1,024). Measured with the A16 and attention changes beside them, against the build
   before (forward test, INT8 pools, ABBA): 4,096 columns 204.6 → 200.8 ms, 512 44.3 → 43.5, 128 28.0 → 27.7, 4,096
   after 32,768 positions 329.6 → 316.5; BF16 pools there 307.9 → 304.5. The epilogue
   (the SwiGLU's canonical transcendentals, the h and output stores) is ~23 % of a 4,096-column call's experts: knocking
@@ -1720,6 +1728,17 @@ route.
   1,462 MiB at 4,096 against 318 MiB at 512); pp32 / pp128 / pp512: 1,165 / 3,823 / 10,238; `--q8-weights` pp2048
   16,014.5. One prompt call on each route (forward test): 32 columns 26.0 against 32.9 ms on the decode route, 128
   30.0 against 97.9, 512 46.3 against 351.8.
+
+**SwiGLU tables (2026-12-01, the same bits).** The epilogue's two factors are functions of one BF16 value each (gate: softcap(g)
+sigmoid(g), up: softcap(u)), so the prompt gate/up epilogue of the NVFP4 layers (A4 and the A8 two-term rows, the model's caps) reads them from
+[2][65,536] FP32 tables filled once by `swiglu_gate` and `swiglu_up` (`moe_fill_swiglu_tables`, at the Program's start; 512 KiB a
+workspace, part of its planes; a call before it throws): two table reads and two multiplications for a pair's exponentials, tanhs and divisions. The op
+test checks all 131,072 entries against the old factors, and the prompt hashes are unchanged. ncu: the gate/up kernel 520 M → 333 M executed warp
+instructions, 876 → 829 µs. The A16 epilogue (b16.cu) keeps the straight-line math (tables measured: no change at any width), and so do the MXFP8 ones (measured
+only under `--a8-activations`; not on the default route: their spills grew, so they were taken out). Measured
+together with the tall tiles above at 256 rows (the build before → that one, the same hashes at every cell): 4,096 columns 182.0 → 176.7 ms (-2.9 %), 2,048 99.1 → 96.5,
+1,024 60.1 → 59.3, 512 40.5 → 40.1, 64 -0.6 %, 8 14.54 → 14.31, 1 10.70 → 10.62; 3,968 columns after 32,768 positions 245.3 → 240.0 (-2.2 %), after
+118,784 419.9 → 414.7 (-1.2 %).
 
 **Straight-line scalar math (2026-11-30, the same bits on every route).** SASS stall samples of the prompt gate/up GEMM (ncu) put
 43 % of its executed instructions in the epilogue, mostly the SwiGLU's canonical transcendentals compiled a pair at a time behind a

@@ -169,7 +169,8 @@ int main(int argc, char** argv) {
     const int capacity = std::max(moe::kMaxColumns, *std::max_element(tokens.begin(), tokens.end()));
     check(cudaMalloc(&workspace, moe::workspace_bytes(E, I, capacity, activation)), "cudaMalloc");
     check(cudaMemset(workspace, 0, moe::workspace_bytes(E, I, capacity, activation)), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, capacity, activation);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, capacity, activation);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     void* flush = nullptr;
     const std::size_t flush_bytes = std::size_t(256) << 20;
     check(cudaMalloc(&flush, flush_bytes), "cudaMalloc");

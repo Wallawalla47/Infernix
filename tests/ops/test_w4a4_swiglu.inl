@@ -56,6 +56,30 @@ void swiglu_fast_case() {
     compare(4.0F, 25.0F, gate_bad, up_bad, true);
     std::printf("swiglu_fast: softcaps 4 and 25: %d of 65536 gates and %d of 65536 ups differ from the old factors\n", gate_bad, up_bad);
     check(gate_bad == 0 && up_bad == 0, "the branch-free SwiGLU factors differ at the bank's softcaps");
+    { // the tables of a filled workspace (the prompt epilogues read them): every entry the old form's factor, bit for bit
+        void* workspace = nullptr;
+        const std::size_t bytes = moe::workspace_bytes(E, I);
+        cuda_check(cudaMalloc(&workspace, bytes), "cudaMalloc");
+        cuda_check(cudaMemset(workspace, 0, bytes), "cudaMemset");
+        moe::Workspace ws = moe::carve_workspace(workspace, E, I);
+        moe::moe_fill_swiglu_tables(ws, nullptr);
+        std::uint32_t *og, *ng, *ou, *nu;
+        for (std::uint32_t** q : {&og, &ng, &ou, &nu}) { cuda_check(cudaMalloc(q, 65536 * 4), "cudaMalloc"); }
+        swiglu_probe<<<256, 256>>>(4.0F, 25.0F, og, ng, ou, nu);
+        cuda_check(cudaGetLastError(), "swiglu_probe");
+        const auto vog = download(og, 65536), vou = download(ou, 65536);
+        const auto table = download(reinterpret_cast<const std::uint32_t*>(ws.swiglu), 2 * 65536);
+        const auto nan   = [](std::uint32_t b) { return (b & 0x7FFFFFFFU) > 0x7F800000U; };
+        int bad = 0;
+        for (int i = 0; i < 65536; ++i) {
+            bad += (table[i] == vog[i] || (nan(table[i]) && nan(vog[i]))) ? 0 : 1;
+            bad += (table[65536 + i] == vou[i] || (nan(table[65536 + i]) && nan(vou[i]))) ? 0 : 1;
+        }
+        std::printf("swiglu tables: %d of 131072 entries differ from the old factors\n", bad);
+        check(bad == 0, "a SwiGLU table entry differs from the factor it stands for");
+        for (std::uint32_t* q : {og, ng, ou, nu}) { cuda_check(cudaFree(q), "cudaFree"); }
+        cuda_check(cudaFree(workspace), "cudaFree");
+    }
     for (const auto& [g, u] : {std::pair<float, float>{1.0F, 25.0F}, {2.0F, 25.0F}, {7.5F, 30.0F}, {3.0F, 10.0F}, {5.5F, 12.25F}, {0.75F, 100.0F}}) {
         int gb = 0, ub = 0;
         compare(g, u, gb, ub, false);

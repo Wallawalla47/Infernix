@@ -252,6 +252,7 @@ Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int3
     for (auto& [pointer, offset] : slots) { *pointer = base + offset; }
     b_.moe          = moe::carve_workspace(moe_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), capacity, activation);
+    moe::moe_fill_swiglu_tables(b_.moe, nullptr);
     b_.attention_ws = ik::carve_attention_workspace(attention_base, capacity);
     b_.guess        = moe::carve_workspace(guess_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), kGuessColumns);

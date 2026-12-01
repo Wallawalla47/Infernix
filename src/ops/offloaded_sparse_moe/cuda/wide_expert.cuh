@@ -95,7 +95,6 @@ struct Schedule {
     // The B scales read from the staged units by each consumer (rg16_fragments), not from a scale table.
     static constexpr bool kScaleTable = false;
 
-    static_assert(kWarpRows == 32, "a warp's rows are one A4 block of h");
     static_assert(kUnitRunBytes % 16 == 0, "bulk copies move multiples of 16 bytes");
 };
 
@@ -155,19 +154,26 @@ struct ScheduleScaleTable : Schedule {
     static constexpr bool kSkipIdleColumns = true;
     static constexpr bool kScaleTable      = true;
 };
-// ScheduleScaleTable over 128-column token tiles (Inkling 2's prompt calls of 3,072 columns or more, 2026-11-30): half
-// the work tiles of an expert's columns, so half the passes over its weights (a 4,096-column call -0.8 %, 2,048 columns
-// +0.5 %). Sixteen consumer warps of the same 32 x 32 warp tile, one CTA an SM; it needs 128-column work tiles and
-// tensor maps of 128-row boxes. Every output's MMA sequence is Schedule's, so its bits are.
-struct ScheduleWide : ScheduleScaleTable {
+// ScheduleScaleTable over 128-column token tiles and 192-row weight blocks (Inkling 2's prompt calls of 1,024 columns or more, 2026-12-01):
+// half the work tiles of an expert's columns, so half the passes over its weights, and each activation row read once for 192 weight rows
+// instead of 128 (12 times over gate/up's 2,304 rows; 256-row tiles read it 9 times but leave 96 registers a thread, 17 warps, and spilled
+// in their K loop: the 192-row tiles were 1-2 % faster a call everywhere). Twelve consumer warps of 32 columns x 64 rows (three row warps of 64
+// rows, four column warps), one CTA an SM: 13 warps leave 128 registers, and no instance spills. It needs 128-column work tiles and tensor
+// maps of 128-row boxes. Every output's MMA sequence is Schedule's, so its bits are.
+struct ScheduleWideTall : ScheduleScaleTable {
     static constexpr int kBlockTokens     = 128;
+    static constexpr int kBlockRows       = 192;
+    static constexpr int kRowGroups       = kBlockRows / 16; // 12
     static constexpr int kMinBlocksPerSm  = 1;
     static constexpr int kWarpsTokens     = 4;
-    static constexpr int kConsumerWarps   = kWarpsTokens * kWarpsRows;
+    static constexpr int kWarpsRows       = 3;
+    static constexpr int kConsumerWarps   = kWarpsTokens * kWarpsRows; // 12
     static constexpr int kConsumerThreads = kConsumerWarps * 32;
     static constexpr int kThreads         = kConsumerThreads + kProducerThreads;
     static constexpr int kWarpTokens      = kBlockTokens / kWarpsTokens; // 32
     static constexpr int kMmaTokens       = kWarpTokens / 16;            // 2
+    static constexpr int kWarpRows        = kBlockRows / kWarpsRows;     // 64
+    static constexpr int kMmaRows         = kWarpRows / 8;               // 8: four row groups
     static constexpr std::uint32_t kStageBytes =
         kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4 + kRowGroups * kUnitRunBytes;
 };
@@ -250,7 +256,7 @@ struct TileContext {
     int columns;   // valid columns in the tile, 1..64
     int row_block; // 128-row block of the matrix
     int warp_m;    // column half of the tile (32 columns)
-    int warp_n;    // 32-row quarter of the block
+    int warp_n;    // a warp's row range of the block (32 rows; 64 in a tall schedule)
     int group;     // lane / 4
     int tig;       // lane % 4
 };
@@ -260,8 +266,9 @@ struct TileContext {
 // of the tile and matrix row
 //   row_block * 128 + tile_row(warp_n, r, tig) + (v & 1).
 // Rows 2i and 2i + 1 are therefore gate_i and up_i of the gate/up matrix in the same thread.
+template <int R = 4>
 __device__ __forceinline__ int tile_row(int warp_n, int r, int tig) {
-    return (2 * warp_n + (r >> 1)) * 16 + 8 * (r & 1) + 2 * tig;
+    return (R / 2 * warp_n + (r >> 1)) * 16 + 8 * (r & 1) + 2 * tig;
 }
 
 using Accumulators = float[Schedule::kMmaTokens][Schedule::kMmaRows][4];
@@ -554,15 +561,40 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                                                                              (k_tile & 1) * 2 + local_k64];
                     }
                 }
+                // A tall tile (kMmaRows 8): a row group's B fragments and MMAs together, so one group's are live, not four's.
+                if constexpr (S::kMmaRows > 4) {
+#pragma unroll
+                    for (int g = 0; g < S::kMmaRows / 2; ++g) {
+                        unsigned b_fragments[2][2], b_scales[2];
+                        const std::uint8_t* units = shared.b_units[stage] + ((S::kMmaRows / 2) * ctx.warp_n + g) * S::kUnitRunBytes +
+                                                    local_k64 * 4 * static_cast<int>(kUnitBytes);
+                        static_assert(S::kScaleTable && S::kTerms == 1, "the tall tiles take the scale table and one term");
+                        rg16_codes(units, ctx.group, ctx.tig, b_fragments[0], b_fragments[1]);
+                        const std::uint32_t* words = table->words[stage][(S::kMmaRows / 2) * ctx.warp_n + g][local_k64];
+                        b_scales[0] = words[ctx.group];
+                        b_scales[1] = words[ctx.group + 8];
+#pragma unroll
+                        for (int mma_m = 0; mma_m < S::kMmaTokens; ++mma_m) {
+                            if (mma_m >= live_mma) { continue; }
+#pragma unroll
+                            for (int r = 0; r < 2; ++r) {
+                                mma_nvfp4_e4m3(acc[mma_m][2 * g + r][0], acc[mma_m][2 * g + r][1], acc[mma_m][2 * g + r][2],
+                                               acc[mma_m][2 * g + r][3], a_fragments[0][mma_m][0], a_fragments[0][mma_m][1],
+                                               a_fragments[0][mma_m][2], a_fragments[0][mma_m][3], b_fragments[r][0],
+                                               b_fragments[r][1], a_scales[0][mma_m], b_scales[r]);
+                            }
+                        }
+                    }
+                } else {
                 unsigned b_fragments[S::kMmaRows][2];
                 unsigned b_scales[S::kMmaRows];
 #pragma unroll
                 for (int g = 0; g < S::kMmaRows / 2; ++g) {
-                    const std::uint8_t* units = shared.b_units[stage] + (2 * ctx.warp_n + g) * S::kUnitRunBytes +
+                    const std::uint8_t* units = shared.b_units[stage] + ((S::kMmaRows / 2) * ctx.warp_n + g) * S::kUnitRunBytes +
                                                 local_k64 * 4 * static_cast<int>(kUnitBytes);
                     if constexpr (S::kScaleTable) {
                         rg16_codes(units, ctx.group, ctx.tig, b_fragments[2 * g], b_fragments[2 * g + 1]);
-                        const std::uint32_t* words = table->words[stage][2 * ctx.warp_n + g][local_k64];
+                        const std::uint32_t* words = table->words[stage][(S::kMmaRows / 2) * ctx.warp_n + g][local_k64];
                         b_scales[2 * g]     = words[ctx.group];
                         b_scales[2 * g + 1] = words[ctx.group + 8];
                     } else {
@@ -583,6 +615,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                                            b_fragments[r][1], a_scales[term][mma_m], b_scales[r]);
                         }
                     }
+                }
                 }
             }
             fence_reads_before_async_refill(); // the shared reads before the TMA and bulk refills

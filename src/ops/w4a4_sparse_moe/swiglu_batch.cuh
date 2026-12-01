@@ -49,6 +49,13 @@ __device__ __forceinline__ std::uint16_t swiglu_fast(std::uint16_t g, std::uint1
     return canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(a, swiglu_up(canon::bf16_to_f32(u), c)), gamma));
 }
 
+// The two factors' tables of every BF16 input (Workspace::swiglu: the gate's 65,536 FP32 entries, then the up's; for the exact caps,
+// swiglu_gate and swiglu_up of the input: the bits swiglu_fast forms).
+struct SwigluTables {
+    const float* gate = nullptr;
+    const float* up   = nullptr;
+};
+
 // swiglu's bits by the caps' form, chosen at launch (swiglu_caps_exact): straight-line for the exact caps, else the old form.
 template <bool Exact>
 __device__ __forceinline__ std::uint16_t swiglu_pick(std::uint16_t g, std::uint16_t u, float gamma, const SwigluCaps& c) {

@@ -81,7 +81,8 @@ void terms_case() {
     void* workspace = nullptr;
     cuda_check(cudaMalloc(&workspace, bytes), "cudaMalloc");
     cuda_check(cudaMemset(workspace, 0, bytes), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity, moe::ExpertActivation::A8);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity, moe::ExpertActivation::A8);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     struct Out {
         std::vector<std::uint16_t> out, h;
         std::vector<std::uint8_t> x_plane, h_plane;
