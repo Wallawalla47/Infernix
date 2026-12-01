@@ -26,6 +26,10 @@ constexpr std::int32_t kTaps     = ik::kKvHeads * 4;
 constexpr std::int32_t kSlice    = 8; // projection columns a call: the BF16 skinny route, whose column bits never
                                       // depend on the call's width
 constexpr std::int32_t kD        = ik::kHeadDim;
+// A16 prompt calls of at least this many columns take the grouped expert GEMMs, narrower ones the narrow kernels
+// (2026-11-30, forward-test prompt calls, INT8 pools: 48 columns 38.2 ms narrow against 42.2 grouped, 64 columns 43.6
+// against 42.7, 96 columns 53.8 against 46.1).
+constexpr int kA16GroupedColumns = 64;
 constexpr std::int64_t ring_words(std::int32_t width) { return std::int64_t{ik::kRingPositions} * width; }
 constexpr std::int64_t kWindowWords = std::int64_t{ik::kKvHeads} * ik::kWindowRingPages * ik::kKeyUnit * ik::kHeadDim;
 
@@ -897,10 +901,13 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         ik::projections_mma(router, stream);
         moe::moe_select(b_.moe.logits, T, op.router_bias, op.bank.experts, c_.route_scale, b_.moe, stream);
         mark("router");
-        // A16: the narrow kernels at the prompt's width too (exact sums; no A16 grouped GEMM). A8: the grouped 8-bit
-        // GEMM, the narrow route's bits.
-        a16 ? moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream)
-            : moe::moe_experts_prompt(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        // A16 and A8: the grouped GEMMs of the narrow route's arithmetic (its bits). A16 below kA16GroupedColumns columns:
+        // the narrow kernels, faster there (the same bits either way).
+        if (a16 && T < kA16GroupedColumns) {
+            moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        } else {
+            moe::moe_experts_prompt(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        }
     } else if (T == 1 && moe::moe_single_supported(op.bank.format, experts_x.activation)) {
         // One column: the router and the experts in one launch (the same bits).
         moe::moe_single(xm, experts_x, op.router, op.router_bias, c_.route_scale, op.bank, b_.moe, b_.experts, stream);

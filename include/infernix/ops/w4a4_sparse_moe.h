@@ -243,7 +243,10 @@ void moe_select(const float* logits, std::int32_t columns, const float* bias, st
 // grouped GEMM on block-scaled FP8 tensor cores (mma mxf8f6f4, UE8M0 per 32), each output the FP32 sum over K's
 // 32-blocks in ascending order, g, u = bf16(acc), h's MXFP8 groups as the narrow route's, y = bf16(acc). A8 (NVFP4
 // layers): the A8 order above on int8 tensor cores (ops/offloaded_sparse_moe/cuda/wide_expert_a8.cuh's grouped GEMM),
-// so its outputs are moe_experts' A8 bits. A16 takes moe_experts. Outputs as moe_experts'.
+// so its outputs are moe_experts' A8 bits. A16: NVFP4 layers the exact A16 sums above on int8 tensor cores
+// (ops/offloaded_sparse_moe/cuda/wide_expert_a16.cuh's grouped GEMM), MXFP8 layers a grouped GEMM of the narrow
+// kernels' W8A16 chains (w4a4_sparse_moe/mx_a16_math.cuh), so its outputs are moe_experts' A16 bits. Outputs as
+// moe_experts'.
 void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank& bank, const Workspace& workspace,
                         std::uint16_t* outputs, cudaStream_t stream);
 

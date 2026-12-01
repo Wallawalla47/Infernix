@@ -305,7 +305,7 @@ and everything else in BF16 or FP32.
 | (default) | the checkpoint's arithmetic | the reference for speed claims |
 | `--reproducible` | the reproducible route. It refuses the two approximate options below and accepts `--a16-activations` and every KV format | deterministic and request-invariant |
 | `--lossless` | every operation correctly rounded; a lane at a time. Text, `--kv-dtype bf16`, no drafter; refuses `--vision`, `--q8-weights` and `--a16-activations`. Much slower ([definition](maintainer/lossless-route.md)) | depends only on the request and the artifact |
-| `--a16-activations` | the routed experts on 16-bit activations. Prompts run narrower kernels and read much more slowly | changes the output; the default is recommended |
+| `--a16-activations` | the routed experts on 16-bit activations. Prompts read about half as fast as the default's | changes the output; the default is recommended |
 | `--q8-weights` | **approximate**: the attention projections and output head become 8-bit weights at load, leaving about 770 MiB more VRAM for the KV cache. Their activations stay 16-bit and the experts are unchanged | changes the output |
 | `--a8-activations` | **approximate**: includes `--q8-weights`, and runs the NVFP4 experts, attention projections and head on 8-bit activations. The MXFP8 experts keep their 8-bit arithmetic; the message gates and router stay 16-bit | changes the output |
 

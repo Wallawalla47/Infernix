@@ -11,6 +11,8 @@
   "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS0__GLOBAL__N__rg16_linear_cu11DenseMatrixINS4_5DenseILi4304ELi1152EEEEENS4_13DenseEpilogueIS7_Lb1EEEEEvNS2_4CallEiT0_": {"stack": 40, "local": 0, "stl": 10, "ldl": 14},
   "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS0__GLOBAL__N__rg16_linear_cu11DenseMatrixINS4_5DenseILi4608ELi4608EEEEENS4_13DenseEpilogueIS7_Lb0EEEEEvNS2_4CallEiT0_": {"stack": 40, "local": 0, "stl": 10, "ldl": 17},
   "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS0__GLOBAL__N__rg16_linear_cu11DenseMatrixINS4_5DenseILi4608ELi4608EEEEENS4_13DenseEpilogueIS7_Lb1EEEEEvNS2_4CallEiT0_": {"stack": 40, "local": 0, "stl": 10, "ldl": 14},
+  "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS2_9A16MatrixINS1_14ExpertGeometryILi2304ELi1152EEELNS2_6MatrixE0ELb0EEENS0_8w4a4_moe_GLOBAL__N__wide_cu17GateUpA16EpilogueEEEvNS2_4CallEiT0_": {"stack": 32, "local": 0, "stl": 9, "ldl": 13},
+  "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS2_9A16MatrixINS1_14ExpertGeometryILi2304ELi1152EEELNS2_6MatrixE1ELb0EEENS0_8w4a4_moe_GLOBAL__N__wide_cu15DownA16EpilogueEEEvNS2_4CallEiT0_": {"stack": 32, "local": 0, "stl": 9, "ldl": 11},
   "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS2_9A16MatrixINS1_14ExpertGeometryILi2560ELi640EEELNS2_6MatrixE0ELb0EEENS2_17GateUpEpilogueA16IS6_EEEEvNS2_4CallEiT0_": {"stack": 32, "local": 0, "stl": 9, "ldl": 13},
   "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS2_9A16MatrixINS1_14ExpertGeometryILi2560ELi640EEELNS2_6MatrixE0ELb1EEENS2_23SharedGateUpEpilogueA16IS6_EEEEvNS2_4CallEiT0_": {"stack": 32, "local": 0, "stl": 9, "ldl": 13},
   "_ZN8infernix3ops13offloaded_moe4wide18grouped_kernel_a16INS2_9A16MatrixINS1_14ExpertGeometryILi2560ELi640EEELNS2_6MatrixE1ELb0EEENS2_15DownEpilogueA16IS6_EEEEvNS2_4CallEiT0_": {"stack": 40, "local": 0, "stl": 12, "ldl": 16},
@@ -963,8 +965,9 @@
   "__internal_trig_reduction_slowpathd": {"stack": 0, "local": 0, "stl": 2, "ldl": 3},
   "__nv_static__attention_cu__ZN8infernix3ops8inkling245_GLOBAL__N__attention_cu_185238b215prologue_kernelILb1ELi0ELb1ELi0EEEvNS1_13AttentionArgsE": {"stack": 64, "local": 0, "stl": 16, "ldl": 3},
   "__nv_static__attention_cu__ZN8infernix3ops8inkling245_GLOBAL__N__attention_cu_185238b216attention_kernelILb1ELb1ELi0EEEvNS1_13AttentionArgsE": {"stack": 64, "local": 0, "stl": 16, "ldl": 3},
-  "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb0EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 152, "local": 0, "stl": 45, "ldl": 43},
-  "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb1EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 64, "local": 0, "stl": 22, "ldl": 19},
+  "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb0ELb0EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 24, "local": 0, "stl": 5, "ldl": 6},
+  "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb1ELb0EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 24, "local": 0, "stl": 8, "ldl": 6},
+  "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb1ELb1EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 24, "local": 0, "stl": 5, "ldl": 6},
   "__nv_static__column_invariant_cu__ZN8infernix3ops6detail52_GLOBAL__N__column_invariant_cu_5e44c3c622columns_permute_kernelENS2_16PermutationBatchEiib": {"stack": 96, "local": 0, "stl": 12, "ldl": 3},
   "__nv_static__dspark_cu__ZN8infernix3ops8inkling241_GLOBAL__N__dspark_cu_9b90e1f613rotate_kernelENS1_16DSparkRotateArgsE": {"stack": 32, "local": 0, "stl": 16, "ldl": 12},
   "__nv_static__gdn_projected_conv_cu__ZN8infernix3ops6detail_GLOBAL__N__gdn_projected_conv_cu30gdn_projected_conv_tree_kernelILi10240ELi2048ELi2048ELi6144ELi64EEEvPK13__nv_bfloat16S6_S6_PKiS8_PS4_S9_S9_PKNS0_18SpeculativeTreeRowEi": {"stack": 16, "local": 0, "stl": 2, "ldl": 3},
@@ -1077,5 +1080,6 @@
   "__nv_static__sparse_moe_prefill_kernels_cu__ZN8infernix3ops6detail_GLOBAL__N__sparse_moe_prefill_kernels_cu38sparse_moe_prefill_select_count_kernelEPKfPiPfS6_S5_S5_i": {"stack": 64, "local": 0, "stl": 55, "ldl": 35},
   "__nv_static__sparse_moe_small_t_kernels_cu__ZN8infernix3ops6detail_GLOBAL__N__sparse_moe_small_t_kernels_cu28sparse_moe_small_t_s2_kernelILi1EEEvPKfPiPfS7_": {"stack": 64, "local": 0, "stl": 43, "ldl": 32},
   "__nv_static__sparse_moe_small_t_kernels_cu__ZN8infernix3ops6detail_GLOBAL__N__sparse_moe_small_t_kernels_cu28sparse_moe_small_t_s2_kernelILi4EEEvPKfPiPfS7_": {"stack": 64, "local": 0, "stl": 43, "ldl": 32},
-  "__nv_static__vision_cu__ZN8infernix3ops8inkling241_GLOBAL__N__vision_cu_b8dc295824vision_qkv_rotary_kernelEPtPKtPKiNS2_18InverseFrequenciesEii": {"stack": 160, "local": 0, "stl": 21, "ldl": 4}
+  "__nv_static__vision_cu__ZN8infernix3ops8inkling241_GLOBAL__N__vision_cu_b8dc295824vision_qkv_rotary_kernelEPtPKtPKiNS2_18InverseFrequenciesEii": {"stack": 160, "local": 0, "stl": 21, "ldl": 4},
+  "__nv_static__wide_cu__ZN8infernix3ops8w4a4_moe_GLOBAL__N__wide_cu21mx_a16_grouped_kernelILb0EEEvNS2_9MxA16CallE": {"stack": 8, "local": 0, "stl": 2, "ldl": 2}
 }

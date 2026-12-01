@@ -183,7 +183,7 @@ default on the same positions:
   windows with few rows per expert and its calibrated 4-bit scales otherwise, 0.95× (with BF16 KV; 1.01× with its FP8
   sliding windows). The same holds on the prompt path (`--a16-activations` 0.74× there too). It costs speed:
   `--a16-activations` decodes 6 % slower with DSpark (263.7 against 247.5 tok/s, one request, INT8 KV) and reads
-  prompts on its narrow kernels (3.3K tok/s).
+  prompts about half as fast (pp4096 10.7K against 20.1K tok/s).
 - **Inkling 2 Mini with each engine's replay KV.** Infernix's INT8 rows are its BF16 rows within 0.0003; NInfer's FP8
   sliding windows add 0.0006 to both its paths (1.12× and 1.01×). llama.cpp's prompt path sits at honest rounding
   (0.99×). Basalt's prompt row is the first token after a cold prefill, read through a decode window: on those

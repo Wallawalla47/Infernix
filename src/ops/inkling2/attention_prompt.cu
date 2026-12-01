@@ -4,7 +4,7 @@
 //
 // A CTA's 12 warps take 16 rows each (16 consecutive columns of one of the group's 3 query heads). Per unit (K and V
 // pages in a double-buffered cp.async ring, 16-byte chunks XOR-swizzled by row; a quantized pool's codes in a cp.async
-// code stage while the unit before computes, decoded into one tile stage):
+// code stage while the unit before computes, decoded into one tile stage, an int8 G64 pool's by kv_decode8_int8):
 //   bias    the warp's rows' relative bias for the unit's 79 distances, bf16(r . P[:, d]) by m16n8k16 (A the rows' r,
 //           B the table's columns; 0 past distance 1023), staged as BF16 [16][80]
 //   scores  S = q k^T by m16n8k16 in BF16 from zero over the head dimension, s = S * fl32(1/sqrt 128) + bias,
@@ -140,7 +140,9 @@ __device__ __forceinline__ void unrotate_rows(float (&acc)[16][4], int t4) {
 }
 
 // Quantized: the instance for a quantized pool or window ring (attention.cu's split): the BF16 instance has no decoders.
-template <bool Quantized>
+// Int8: an int8 G64 pool or ring's instance, its unit decoded by kv_decode8_int8 (the decode route's int8 instance's
+// decoder: the generic decoder's words, without its per-value integer conversions).
+template <bool Quantized, bool Int8 = false>
 __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const AttentionArgs a, const PromptTiles tiles) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     SharedT<Quantized>& sm = *reinterpret_cast<SharedT<Quantized>*>(smem_raw);
@@ -241,7 +243,24 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
         }
     };
     const auto decode_staged = [&] {
-        if constexpr (Quantized) {
+        if constexpr (Quantized && Int8) {
+            // A thread decodes 8-value pieces, consecutive threads consecutive pieces of a row (a 16-byte chunk each of
+            // the swizzled tile), each plane in its own loop: a row's 128 codes, then its two FP16 group scales.
+            static_assert(kCodeRowBytes >= kD, "an int8 row's codes fit the stage's code rows");
+#pragma unroll 1
+            for (int plane = 0; plane < 2; ++plane) {
+                const std::uint8_t* codes = sm.code + plane * kCodePlane;
+                const std::uint8_t* side  = codes + kKeyUnit * kCodeRowBytes;
+                std::uint16_t* tile       = plane == 0 ? sm.k[0] : sm.v[0];
+                for (int i = tid; i < kKeyUnit * (kD / 8); i += kThreads) {
+                    const int row = i / (kD / 8), piece = i % (kD / 8);
+                    const uint2 c = *reinterpret_cast<const uint2*>(codes + row * kD + 8 * piece);
+                    const std::uint16_t scale = reinterpret_cast<const std::uint16_t*>(side + row * 4)[piece / 8];
+                    *reinterpret_cast<uint4*>(tile + swz(row, 8 * piece)) =
+                        plane == 0 ? detail::kv_decode8_int8<false>(c, scale) : detail::kv_decode8_int8<true>(c, scale);
+                }
+            }
+        } else if constexpr (Quantized) {
             KvView staged = a.kv;
             staged.k      = reinterpret_cast<std::uint16_t*>(sm.code);
             staged.v      = reinterpret_cast<std::uint16_t*>(sm.code + kCodePlane);
@@ -511,16 +530,20 @@ void attention_prompt(const AttentionArgs& a, cudaStream_t stream) {
                                         plain_bytes));
         CUDA_CHECK(cudaFuncSetAttribute(attention_prompt_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         coded_bytes));
+        CUDA_CHECK(cudaFuncSetAttribute(attention_prompt_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        coded_bytes));
         return true;
     }();
     (void)attribute;
     const bool quantized = detail::quantized_pool(a);
+    const bool int8      = a.kv.codec == KvCodec::Int8G64;
     const dim3 grid(static_cast<unsigned>(tiles.count != 0 ? tiles.count : (a.columns + kTileColumns - 1) / kTileColumns),
                     kKvHeads);
     const pdl::LaunchConfig config{grid, dim3(kThreads), static_cast<std::size_t>(quantized ? coded_bytes : plain_bytes),
                                    stream};
-    CUDA_CHECK(quantized ? pdl::launch_consumer(config, attention_prompt_kernel<true>, a, tiles)
-                         : pdl::launch_consumer(config, attention_prompt_kernel<false>, a, tiles));
+    CUDA_CHECK(!quantized ? pdl::launch_consumer(config, attention_prompt_kernel<false>, a, tiles)
+               : int8     ? pdl::launch_consumer(config, attention_prompt_kernel<true, true>, a, tiles)
+                          : pdl::launch_consumer(config, attention_prompt_kernel<true>, a, tiles));
 }
 
 } // namespace infernix::ops::inkling2

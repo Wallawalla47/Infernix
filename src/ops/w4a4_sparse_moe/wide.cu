@@ -3,17 +3,23 @@
 // Inkling's expert geometry) with this Op's own epilogues; the MXFP8 layers as this file's grouped block-scaled FP8
 // GEMM (below).
 //
-//   plan       one CTA: each job's 64-entry tiles and its record
+//   plan       one CTA: each job's 64-entry tiles (128-entry from kWideTileColumns columns) and its record
 //   gather x   every dispatched entry's A4(x) row (the MoE mixer's four-over-six codes and scales of its column) in the
 //              GEMM's plane layout, in dispatch order
-//   gate/up    grouped GEMM; epilogue g, u = bf16(acc * rs), rs the narrow route's row scale, h = the softcapped SwiGLU
-//              times gamma into the entry's BF16 h row
+//   gate/up    grouped GEMM (ScheduleScaleTable: the producer warp's scale table and idle-column skipping; ScheduleWide
+//              from kWideTileColumns columns: 128-column tiles, half the passes over the weights); epilogue
+//              g, u = bf16(acc * rs), rs the narrow route's row scale, h = the softcapped SwiGLU times gamma into the
+//              entry's BF16 h row
 //   h          a warp per entry: the row's amax, its four-over-six blocks (canon::four_over_six_block, the narrow
 //              route's bits) into the h plane, the amax for the down epilogue
 //   down       grouped GEMM; epilogue y = bf16(acc * rs_h) into the entry's output row
 //
 // Every output depends on its own entry's rows and the expert's weights alone (an MMA's output element reads only its
 // row and column, in one fixed K order), so a prompt column's outputs do not depend on the call's other columns.
+//
+// A8 and A16 (NVFP4 layers) run offloaded_sparse_moe's grouped 8-bit and exact A16 GEMMs (wide_expert_a8.cuh,
+// wide_expert_a16.cuh) at Inkling's geometry with this file's epilogues, A16 on the MXFP8 layers this file's grouped
+// W8A16 GEMM (mx_a16_math.cuh's block arithmetic): the narrow route's bits.
 
 #include "infernix/ops/w4a4_sparse_moe.h"
 
@@ -22,9 +28,11 @@
 #include "core/tma_descriptor_staging.cuh"
 #include "ops/ggml/ggml_linear_a8.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.cuh"
+#include "ops/offloaded_sparse_moe/cuda/wide_expert_a16.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert_a8.cuh"
 #include "ops/offloaded_sparse_moe/nvfp4_a8.h"
 #include "ops/w4a4_sparse_moe/expert_math.cuh"
+#include "ops/w4a4_sparse_moe/mx_a16_math.cuh"
 
 #include <cuda_runtime.h>
 
@@ -47,6 +55,10 @@ constexpr int kHCodeBytes   = kInter / 2;   //   576
 constexpr int kHScaleMap    = 80;           // 72 scale bytes; the last 16-byte box reads 8 more inside the row
 constexpr int kRowXBytes    = kHidden / 2 + kHidden / 16; // the MoE mixer's natural x row (codes, then scales)
 constexpr int kTile         = wide::kTileColumns;         // 64
+// Calls of this many columns or more take 128-column tiles (2026-11-30, forward-test prompt calls, INT8 pools: 4,096
+// columns 202.0 -> 200.3 ms, 3,968 (the wave units past 16K positions) 197.7 -> 196.2, 3,072 152.6 -> 152.0, 3,968 after
+// 32,768 positions 277.9 -> 276.4; 2,048 107.2 -> 107.7 and fewer columns slower).
+constexpr int kWideTileColumns = 3072;
 constexpr int kPlanThreads  = 1024;
 constexpr int kGatherThreads = 256;
 constexpr int kHWarps       = 8;
@@ -60,8 +72,9 @@ void check_launch(const char* what) {
     }
 }
 
-// Each job's 64-entry tiles (job, first entry within the job) in job order, every job's record, and the one pass's
+// Each job's Tile-entry tiles (job, first entry within the job) in job order, every job's record, and the one pass's
 // tile range.
+template <int Tile = kTile>
 __global__ void __launch_bounds__(kPlanThreads)
     plan_kernel(Workspace ws, const std::uint8_t* records, std::uint64_t record_stride, int experts) {
     __shared__ int scan[kPlanThreads];
@@ -70,7 +83,7 @@ __global__ void __launch_bounds__(kPlanThreads)
     int n          = 0;
     if (tid < jobs) {
         const int expert = ws.jobs[tid];
-        n                = (ws.offsets[expert + 1] - ws.offsets[expert] + kTile - 1) / kTile;
+        n                = (ws.offsets[expert + 1] - ws.offsets[expert] + Tile - 1) / Tile;
         ws.job_records[tid] = records + static_cast<std::size_t>(expert) * record_stride;
     }
     scan[tid] = n;
@@ -84,7 +97,7 @@ __global__ void __launch_bounds__(kPlanThreads)
     const int first = scan[tid] - n;
     for (int i = 0; i < n; ++i) {
         ws.tiles[2 * (first + i)]     = tid;
-        ws.tiles[2 * (first + i) + 1] = i * kTile;
+        ws.tiles[2 * (first + i) + 1] = i * Tile;
     }
     if (tid == kPlanThreads - 1) {
         ws.pass_tiles[0] = 0;
@@ -285,6 +298,127 @@ struct DownA8Epilogue {
         }
     }
 };
+
+// ---------------------------------------------------------------------------- A16 (--a16-activations), NVFP4 layers
+
+// wide_expert_a16.cuh's exact grouped integer GEMM over Inkling's matrices: x as the columns' limb rows (Activations::
+// rows, by token), h as limb rows in dispatch order (the workspace's h_limbs, encoded from the BF16 h rows the gate/up
+// epilogue writes in dispatch order). Its sums are the narrow route's exact int64 sums and an output their
+// canon::a16_row_output, so an entry's bits are the narrow route's (the header's A16 contract).
+using A16GateUp = wide::A16Matrix<G, wide::Matrix::GateUp>;
+using A16Down   = wide::A16Matrix<G, wide::Matrix::Down>;
+static_assert(wide::A16Planes<G>::kXRowBytes == kA16XRowBytes && wide::A16Planes<G>::kHRowBytes == kA16HRowBytes);
+static_assert(A16GateUp::kRowGroups % wide::ScheduleA16::kRowGroups == 0 &&
+                  A16GateUp::kBlocks % wide::ScheduleA16::kUnitsPerKTile == 0 &&
+                  A16Down::kRowGroups % wide::ScheduleA16::kRowGroups == 0 &&
+                  A16Down::kBlocks % wide::ScheduleA16::kUnitsPerKTile == 0,
+              "whole 128-row blocks and 128-element stages");
+
+// g, u = a16_row_output(S, emax_x, m) with m = fl32(amax_w / denominator) (the narrow route's a16_multiplier), h = the
+// softcapped SwiGLU times gamma into the BF16 h row of the tile column's dispatch position. Sums (wide_expert_a16.cuh):
+// rows 2i and 2i + 1 (gate_i and up_i) in the same thread.
+struct GateUpA16Epilogue {
+    const std::int32_t* entries;
+    const std::int32_t* x_emax; // per token
+    const float* gamma;
+    const float* w_amax;
+    const float* denominators;
+    float gate_cap, up_cap;
+    std::uint16_t* h; // [positions][I]
+
+    __device__ __forceinline__ void operator()(wide::SumsA16& sums, const wide::TileContext& ctx) const {
+        using S       = wide::ScheduleA16;
+        const float m = canon::div_rn(w_amax[2 * ctx.expert], denominators[0]);
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int column = ctx.warp_m * S::kWarpTokens + mt * 16 + ctx.group + 8 * half;
+                if (column >= ctx.columns) { continue; }
+                const int p      = ctx.first + column;
+                const int entry  = entries[p];
+                const int emax   = x_emax[entry / kTopK];
+                const float gm   = gamma[entry];
+                std::uint16_t* hp = h + static_cast<std::size_t>(p) * kInter;
+#pragma unroll
+                for (int r = 0; r < S::kMmaRows; ++r) {
+                    const std::uint16_t gate = canon::a16_row_output(sums[mt][r][2 * half], emax, m);
+                    const std::uint16_t up   = canon::a16_row_output(sums[mt][r][2 * half + 1], emax, m);
+                    hp[(ctx.row_block * S::kBlockRows + wide::a16_tile_row(ctx.warp_n, r, ctx.tig)) / 2] =
+                        detail::swiglu(gate, up, gm, gate_cap, up_cap);
+                }
+            }
+        }
+    }
+};
+
+// y = a16_row_output(S, emax_h, m_down) into the entry's output row (emax_h: the position's, encode_h_a16_kernel's).
+struct DownA16Epilogue {
+    const std::int32_t* entries;
+    const std::int32_t* h_emax; // per position
+    const float* w_amax;
+    const float* denominators;
+    std::uint16_t* outputs;
+
+    __device__ __forceinline__ void operator()(wide::SumsA16& sums, const wide::TileContext& ctx) const {
+        using S       = wide::ScheduleA16;
+        const float m = canon::div_rn(w_amax[2 * ctx.expert + 1], denominators[1]);
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int column = ctx.warp_m * S::kWarpTokens + mt * 16 + ctx.group + 8 * half;
+                if (column >= ctx.columns) { continue; }
+                const int p        = ctx.first + column;
+                const int emax     = h_emax[p];
+                std::uint16_t* out = outputs + static_cast<std::size_t>(entries[p]) * kHidden + ctx.row_block * S::kBlockRows;
+#pragma unroll
+                for (int r = 0; r < S::kMmaRows; ++r) {
+                    const std::uint32_t y0 = canon::a16_row_output(sums[mt][r][2 * half], emax, m);
+                    const std::uint32_t y1 = canon::a16_row_output(sums[mt][r][2 * half + 1], emax, m);
+                    *reinterpret_cast<std::uint32_t*>(out + wide::a16_tile_row(ctx.warp_n, r, ctx.tig)) = y0 | (y1 << 16);
+                }
+            }
+        }
+    }
+};
+
+// A warp per dispatched position: its BF16 h row's exponent key (max |h| as BF16 bits: the narrow route's h_amax >> 16),
+// emax = a16_emax(key), the row's limbs (store_a16_block, blocks l, l + 32, l + 64 on lane l) into h_limbs, emax into
+// the position's word of h_amax. Two passes over the row (the key, then the blocks again from L1), as quantize_h_kernel.
+__global__ void __launch_bounds__(kHWarps * 32) encode_h_a16_kernel(Workspace ws, int positions) {
+    constexpr int kBlocks = kInter / 16; // 72
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int p    = static_cast<int>(blockIdx.x) * kHWarps + static_cast<int>(threadIdx.x) / 32;
+    if (p >= positions) { return; }
+    const std::uint16_t* row = ws.h + static_cast<std::size_t>(p) * kInter;
+    const auto block = [&](int b, std::uint16_t (&v)[16]) {
+        const auto* q = reinterpret_cast<const uint4*>(row + 16 * b);
+        wide::unpack16(q[0], q[1], v);
+    };
+    unsigned key = 0;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int b = lane + 32 * i;
+        if (b >= kBlocks) { continue; }
+        std::uint16_t v[16];
+        block(b, v);
+        key = max(key, wide::a16_key(v));
+    }
+    const int e = wide::a16_emax(__reduce_max_sync(0xFFFFFFFFU, key));
+    std::uint8_t* dst = ws.h_limbs + static_cast<std::size_t>(p) * kA16HRowBytes;
+#pragma unroll 1
+    for (int i = 0; i < 3; ++i) {
+        const int b = lane + 32 * i;
+        if (b >= kBlocks) { continue; }
+        std::uint16_t v[16];
+        block(b, v);
+        wide::store_a16_block(dst, b, v, e);
+    }
+    if (lane == 0) { reinterpret_cast<std::int32_t*>(ws.h_amax)[p] = e; }
+}
+
+// ---------------------------------------------------------------------------- the checkpoint's h, NVFP4 layers
 
 // A warp per dispatched entry: its BF16 h row's amax and four-over-six blocks into the h plane (blocks l, l + 32,
 // l + 64 on lane l), the amax's bits into h_amax for the down epilogue. The amax pass keeps only the magnitudes; the
@@ -503,6 +637,153 @@ __global__ void __launch_bounds__(kHWarps * 32) quantize_h_a8_kernel(Workspace w
     }
 }
 
+// ---------------------------------------------------------------------------- A16 (--a16-activations), MXFP8 layers
+//
+// W8A16 as a grouped GEMM over a8_grouped_kernel's work (a CTA of 8 warps takes 128 rows, a 16-row group a warp, by a
+// tile's 64 entries): B is the entries' BF16 x (by token) or h (by position) staged in shared memory 4 blocks a stage,
+// A each unit's codes as the narrow kernels read them, and per output the narrow kernels' arithmetic (mx_a16_math.cuh):
+// each block's two MMAs from zero, then acc = fma(block, 2^(s - 127), acc); gate/up in kMxA16GateUpChains chains over
+// consecutive K ranges (the narrow kernels' K halves) added in order, down in one chain. So an entry's bits are the
+// narrow route's.
+
+constexpr int kMxBlocks    = 4;                          // K blocks of 32 a stage
+constexpr int kMxRowStride = 2 * 32 * kMxBlocks + 32;    // a staged entry's 256 bytes, padded: conflict-free B reads
+
+struct MxA16Smem {
+    alignas(16) std::uint8_t values[2][kTile][kMxRowStride];
+};
+
+struct MxA16Call {
+    Workspace ws;
+    const std::uint8_t* records;
+    std::uint64_t record_stride;
+    const std::uint16_t* x16; // [T][H]: the columns' BF16 x
+    const float* gamma;
+    float gate_cap, up_cap;
+    std::uint16_t* outputs;
+};
+
+template <bool Down>
+__global__ void __launch_bounds__(kA8Threads, 2) mx_a16_grouped_kernel(const MxA16Call c) {
+    __shared__ __align__(16) MxA16Smem sm;
+    constexpr int kBlocks = Down ? kInter / 32 : kHidden / 32;   // K blocks: 36 or 72
+    constexpr int kStages = kBlocks / kMxBlocks;                 // 9 or 18
+    constexpr int kChains = Down ? 1 : detail::kMxA16GateUpChains;
+    constexpr int kChainStages = kStages / kChains;              // 9: a chain's stages
+    static_assert(kStages % kChains == 0, "whole stages a chain");
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int work = c.ws.pass_tiles[1] * kA8RowBlocks;
+    for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
+        const int tile = w / kA8RowBlocks, rb = w % kA8RowBlocks;
+        const int job = c.ws.tiles[2 * tile], column = c.ws.tiles[2 * tile + 1];
+        const int expert = c.ws.jobs[job];
+        const int first  = c.ws.offsets[expert] + column;
+        const int count  = min(kTile, c.ws.offsets[expert + 1] - first);
+        const int rg     = rb * kA8Warps + warp; // this warp's row group
+        const std::uint8_t* units = c.records + static_cast<std::size_t>(expert) * c.record_stride +
+                                    (Down ? kA8GateUpBytes : 0) + static_cast<std::size_t>(rg) * kBlocks * kA8Unit;
+        // The stage's B: each entry's BF16 values of K blocks 4s .. 4s + 3 (past the tile's entries: its last).
+        const auto stage_b = [&](int buf, int s) {
+            for (int i = tid; i < kTile * 16; i += kA8Threads) {
+                const int e = i / 16, part = i % 16;
+                const int p = first + min(e, count - 1);
+                const std::uint16_t* row = Down ? c.ws.h + static_cast<std::size_t>(p) * kInter
+                                                : c.x16 + static_cast<std::size_t>(c.ws.entries[p] / kTopK) * kHidden;
+                ops::cp_async<16, ops::Cache::cg>(&sm.values[buf][e][16 * part],
+                                                  reinterpret_cast<const std::uint8_t*>(row + 32 * kMxBlocks * s) + 16 * part);
+            }
+            ops::cp_commit();
+        };
+        float acc[kChains][8][4];
+#pragma unroll
+        for (int ch = 0; ch < kChains; ++ch) {
+#pragma unroll
+            for (int n = 0; n < 8; ++n) { acc[ch][n][0] = acc[ch][n][1] = acc[ch][n][2] = acc[ch][n][3] = 0.0F; }
+        }
+        // The warp's unit of K block kb (as the narrow kernels read a unit), loaded one block ahead of its use: two
+        // chains of 32 accumulators leave no registers for a whole stage's units.
+        const auto unit_of = [&](int kb) { return units + static_cast<std::size_t>(kb) * kA8Unit; };
+        uint4 w_next      = __ldcs(reinterpret_cast<const uint4*>(unit_of(0)) + lane);
+        unsigned lo_next  = unit_of(0)[512 + g], hi_next = unit_of(0)[520 + g];
+        __syncthreads(); // the previous work item's last stage is read
+        stage_b(0, 0);
+#pragma unroll
+        for (int ch = 0; ch < kChains; ++ch) {
+#pragma unroll 1
+            for (int cs = 0; cs < kChainStages; ++cs) {
+                const int s = ch * kChainStages + cs, buf = s & 1;
+                if (s + 1 < kStages) {
+                    stage_b(buf ^ 1, s + 1);
+                    ops::cp_wait<1>();
+                } else {
+                    ops::cp_wait<0>();
+                }
+                __syncthreads();
+#pragma unroll
+                for (int b = 0; b < kMxBlocks; ++b) {
+                    const int kb = kMxBlocks * s + b;
+                    const uint4 w = w_next;
+                    const float s_lo = detail::ue8m0_value(lo_next), s_hi = detail::ue8m0_value(hi_next);
+                    if (kb + 1 < kBlocks) {
+                        const std::uint8_t* next = unit_of(kb + 1);
+                        w_next  = __ldcs(reinterpret_cast<const uint4*>(next) + lane);
+                        lo_next = next[512 + g];
+                        hi_next = next[520 + g];
+                    }
+                    const detail::MxA16Fragment f = detail::mx_a16_fragment(w);
+#pragma unroll
+                    for (int n = 0; n < 8; ++n) {
+                        const std::uint8_t* col = sm.values[buf][8 * n + g] + 64 * b;
+                        const uint2 x0 = *reinterpret_cast<const uint2*>(col + 8 * t);
+                        const uint2 x1 = *reinterpret_cast<const uint2*>(col + 32 + 8 * t);
+                        detail::mx_a16_block(f, x0, x1, s_lo, s_hi, acc[ch][n]);
+                    }
+                }
+                __syncthreads(); // the stage is refilled two steps on
+            }
+        }
+        // Accumulator (n, i): row 16 rg + g (+ 8 for i >= 2), entry 8 n + 2 t + (i & 1) of the tile.
+        if constexpr (Down) {
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int e = 8 * n + 2 * t + (i & 1);
+                    if (e >= count) { continue; }
+                    const int entry = c.ws.entries[first + e];
+                    c.outputs[static_cast<std::size_t>(entry) * kHidden + 16 * rg + g + (i < 2 ? 0 : 8)] =
+                        canon::f32_to_bf16_rn(acc[0][n][i]);
+                }
+            }
+        } else {
+            // Row 2j is intermediate j's gate, 2j + 1 its up: even-g lanes hold gates, lane + 4 the matching ups.
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                std::uint16_t y[4], up[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float sum = acc[0][n][i];
+#pragma unroll
+                    for (int ch = 1; ch < kChains; ++ch) { sum = canon::add_rn(sum, acc[ch][n][i]); }
+                    y[i] = canon::f32_to_bf16_rn(sum);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { up[i] = static_cast<std::uint16_t>(__shfl_down_sync(0xFFFFFFFFU, y[i], 4)); }
+                if ((g & 1) != 0) { continue; }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int e = 8 * n + 2 * t + (i & 1);
+                    if (e >= count) { continue; }
+                    const int p = first + e;
+                    const int j = (16 * rg + g + (i < 2 ? 0 : 8)) / 2;
+                    c.ws.h[static_cast<std::size_t>(p) * kInter + j] =
+                        detail::swiglu(y[i], up[i], c.gamma[c.ws.entries[p]], c.gate_cap, c.up_cap);
+                }
+            }
+        }
+    }
+}
+
 int a8_ctas() {
     static const int ctas = [] {
         int device = 0, sms = 0;
@@ -514,20 +795,23 @@ int a8_ctas() {
 }
 
 #ifdef _WIN32
+template <int Box = kTile>
 TmaDescriptorStaging<wide::Descriptors>& descriptor_staging() {
     static TmaDescriptorStaging<wide::Descriptors> staging;
     return staging;
 }
 #else
+template <int Box = kTile>
 wide::Descriptors& host_descriptors() {
     static wide::Descriptors descriptors;
     return descriptors;
 }
 #endif
 
+// The planes' tensor maps, each box S::kBlockTokens rows (the schedule's token tile).
+template <class S = wide::Schedule>
 wide::Descriptors make_descriptors(const Workspace& ws) {
     const auto rows = static_cast<std::uint64_t>(ws.capacity) * kTopK;
-    using S         = wide::Schedule;
     wide::Descriptors d{};
     d.x_codes  = ::infernix::ops::detail::nvfp4_make_tma_2d(ws.x_plane, CU_TENSOR_MAP_DATA_TYPE_UINT8, kXCodeBytes, rows,
                                            kPromptXRowBytes, S::kCodeRowBytes, S::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_64B,
@@ -552,15 +836,54 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
         x.columns <= 0 || x.columns > ws.capacity) {
         throw std::invalid_argument("w4a4_sparse_moe prompt: Inkling 2's [E, 2304, 1152] banks, 1..capacity columns");
     }
-    const bool a8 = x.activation == ExpertActivation::A8;
-    if (x.activation == ExpertActivation::A16 ||
-        (a8 && (bank.format != ExpertFormat::Nvfp4FourOverSix || x.rows == nullptr || ws.h_a8 == nullptr))) {
-        throw std::invalid_argument("w4a4_sparse_moe prompt: the checkpoint's activations, or A8 on an NVFP4 layer with the "
-                                    "columns' A8 rows and a workspace carved for A8 (A16 takes moe_experts)");
+    const bool a8  = x.activation == ExpertActivation::A8;
+    const bool a16 = x.activation == ExpertActivation::A16;
+    const bool mx  = bank.format == ExpertFormat::Mxfp8;
+    if ((a8 && (mx || x.rows == nullptr || ws.h_a8 == nullptr)) ||
+        (a16 && (mx ? x.x16 == nullptr : x.rows == nullptr || x.emax == nullptr || ws.h_limbs == nullptr))) {
+        throw std::invalid_argument("w4a4_sparse_moe prompt: the checkpoint's activations, A8 on an NVFP4 layer with the "
+                                    "columns' A8 rows and a workspace carved for A8, or A16 with the columns' BF16 x "
+                                    "(MXFP8) or limb rows and exponents and a workspace carved for A16 (NVFP4)");
     }
     const int entries = x.columns * kTopK;
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(ws, bank.records, bank.record_stride, bank.experts);
     check_launch("plan");
+    if (a16 && mx) {
+        const MxA16Call call{ws, bank.records, bank.record_stride, x.x16, routing.gamma, bank.gate_softcap, bank.up_softcap,
+                             outputs};
+        mx_a16_grouped_kernel<false><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        check_launch("MXFP8 A16 gate/up");
+        mx_a16_grouped_kernel<true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        check_launch("MXFP8 A16 down");
+        return;
+    }
+    if (a16) {
+        wide::Call call{};
+        call.dispatch.counts    = ws.counts;
+        call.dispatch.offsets   = ws.offsets;
+        call.dispatch.entries   = ws.entries;
+        call.dispatch.jobs      = ws.jobs;
+        call.dispatch.job_count = ws.job_count;
+        call.job_records        = ws.job_records;
+        call.tiles              = ws.tiles;
+        call.pass_tiles         = ws.pass_tiles;
+        call.passes             = 1;
+        call.top_k              = kTopK;
+        call.a16                = true;
+        call.x_limbs            = x.rows;
+        call.h_rows             = ws.h_limbs;
+        const GateUpA16Epilogue gate_up{ws.entries,        x.emax,           routing.gamma, bank.amax, bank.denominators,
+                                        bank.gate_softcap, bank.up_softcap, ws.h};
+        wide::launch_a16<A16GateUp, GateUpA16Epilogue>(call, 0, gate_up, stream);
+        check_launch("A16 gate/up");
+        encode_h_a16_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
+        check_launch("A16 encode h");
+        const DownA16Epilogue down{ws.entries, reinterpret_cast<const std::int32_t*>(ws.h_amax), bank.amax,
+                                   bank.denominators, outputs};
+        wide::launch_a16<A16Down, DownA16Epilogue>(call, 0, down, stream);
+        check_launch("A16 down");
+        return;
+    }
     if (a8) {
         wide::Call call{};
         call.dispatch.counts    = ws.counts;
@@ -604,7 +927,16 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
     gather_x_kernel<<<gather_ctas, kGatherThreads, 0, stream>>>(x.rows, ws, entries);
     check_launch("gather x");
 
-    const wide::Descriptors descriptors = make_descriptors(ws);
+    // Calls of kWideTileColumns columns or more: 128-column tiles (ScheduleWide, planned again with 128-row tensor-map
+    // boxes), half the passes over each expert's weights; narrower calls 64-column tiles (ScheduleScaleTable).
+    const bool wide_tiles = x.columns >= kWideTileColumns;
+    if (wide_tiles) {
+        plan_kernel<wide::ScheduleWide::kBlockTokens><<<1, kPlanThreads, 0, stream>>>(ws, bank.records, bank.record_stride,
+                                                                                       bank.experts);
+        check_launch("plan (128-column tiles)");
+    }
+    const wide::Descriptors descriptors =
+        wide_tiles ? make_descriptors<wide::ScheduleWide>(ws) : make_descriptors(ws);
     wide::Call call{};
     call.dispatch.counts    = ws.counts;
     call.dispatch.offsets   = ws.offsets;
@@ -616,19 +948,33 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
     call.pass_tiles         = ws.pass_tiles;
     call.passes             = 1;
 #ifdef _WIN32
-    call.descriptors = descriptor_staging().stage(descriptors, stream);
+    call.descriptors = wide_tiles ? descriptor_staging<wide::ScheduleWide::kBlockTokens>().stage(descriptors, stream)
+                                  : descriptor_staging().stage(descriptors, stream);
 #else
-    host_descriptors() = descriptors;
-    call.descriptors   = &host_descriptors();
+    if (wide_tiles) {
+        host_descriptors<wide::ScheduleWide::kBlockTokens>() = descriptors;
+        call.descriptors = &host_descriptors<wide::ScheduleWide::kBlockTokens>();
+    } else {
+        host_descriptors() = descriptors;
+        call.descriptors   = &host_descriptors();
+    }
 #endif
     const GateUpEpilogue gate_up{ws.entries,   x.amax,          routing.gamma, bank.amax, bank.denominators,
                                  bank.gate_softcap, bank.up_softcap, ws.h};
-    wide::launch<wide::Matrix::GateUp, wide::Schedule, G>(call, 0, gate_up, stream);
+    if (wide_tiles) {
+        wide::launch<wide::Matrix::GateUp, wide::ScheduleWide, G>(call, 0, gate_up, stream);
+    } else {
+        wide::launch<wide::Matrix::GateUp, wide::ScheduleScaleTable, G>(call, 0, gate_up, stream);
+    }
     check_launch("gate/up");
     quantize_h_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
     check_launch("quantize h");
     const DownEpilogue down{ws.entries, ws.h_amax, bank.amax, bank.denominators, outputs};
-    wide::launch<wide::Matrix::Down, wide::Schedule, G>(call, 0, down, stream);
+    if (wide_tiles) {
+        wide::launch<wide::Matrix::Down, wide::ScheduleWide, G>(call, 0, down, stream);
+    } else {
+        wide::launch<wide::Matrix::Down, wide::ScheduleScaleTable, G>(call, 0, down, stream);
+    }
     check_launch("down");
 }
 

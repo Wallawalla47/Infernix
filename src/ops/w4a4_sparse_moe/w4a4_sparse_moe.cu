@@ -35,6 +35,7 @@
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
 #include "ops/w4a4_sparse_moe/expert_math.cuh"
+#include "ops/w4a4_sparse_moe/mx_a16_math.cuh"
 
 #include <cuda_runtime.h>
 
@@ -1330,14 +1331,8 @@ __global__ void __launch_bounds__(Shape<G, true>::kDownThreads) down_a8_kernel(A
 // ---------------------------------------------------------------------------- MXFP8 A16 (--a16-activations)
 
 // W8A16: one mxfp8_expert_rg16_v1 unit times column g's BF16 values at the unit's 32-block (`col`: the block's first
-// element). Lane (g, t)'s codes (rows g and g + 8, elements 4t..4t+3 and 16+4t..+3) widen exactly to BF16 as two
-// m16n8k16 A fragments (k-step 0: elements 4t..4t+3 in slots 2t, 2t+1, 2t+8, 2t+9; k-step 1: 16 more), the column's
-// values in the same slots; the block's two MMAs run from zero, then acc = fma(block, 2^(s_row - 127), acc) (a power of
-// two: the product is exact). L: the column's load (non-coherent for x, L2 for the h another grid writes).
-__device__ __forceinline__ float ue8m0_value(std::uint32_t e) {
-    return e == 0 ? canon::f32_from_bits(0x00400000U) : e == 255 ? canon::f32_from_bits(0x7FC00000U) : canon::f32_from_bits(e << 23);
-}
-
+// element), mx_a16_math.cuh's block arithmetic (the prompt route's grouped GEMM shares it). L: the column's load
+// (non-coherent for x, L2 for the h another grid writes).
 template <a16::LimbLoad L>
 __device__ __forceinline__ void mx_a16_unit(const std::uint8_t* unit, const std::uint16_t* col, int lane, int g, int t,
                                             float (&c)[4]) {
@@ -1350,15 +1345,8 @@ __device__ __forceinline__ void mx_a16_unit(const std::uint8_t* unit, const std:
         x0 = __ldg(reinterpret_cast<const uint2*>(col + 4 * t));
         x1 = __ldg(reinterpret_cast<const uint2*>(col + 16 + 4 * t));
     }
-    const auto bf = [](unsigned pair) { return ::infernix::ops::detail::fp8_e4m3x2_to_bf16x2_bits(pair); };
-    float d[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    mma_bf16(d[0], d[1], d[2], d[3], bf(w.x), bf(w.y), bf(w.x >> 16), bf(w.y >> 16), x0.x, x0.y);
-    mma_bf16(d[0], d[1], d[2], d[3], bf(w.z), bf(w.w), bf(w.z >> 16), bf(w.w >> 16), x1.x, x1.y);
-    const float s_lo = ue8m0_value(unit[512 + g]), s_hi = ue8m0_value(unit[520 + g]);
-    c[0] = __fmaf_rn(d[0], s_lo, c[0]);
-    c[1] = __fmaf_rn(d[1], s_lo, c[1]);
-    c[2] = __fmaf_rn(d[2], s_hi, c[2]);
-    c[3] = __fmaf_rn(d[3], s_hi, c[3]);
+    detail::mx_a16_block(detail::mx_a16_fragment(w), x0, x1, detail::ue8m0_value(unit[512 + g]),
+                         detail::ue8m0_value(unit[520 + g]), c);
 }
 
 template <class G>
@@ -1372,6 +1360,7 @@ struct GateUpMxA16Smem {
 template <class G>
 __global__ void __launch_bounds__(kGuThreads) gate_up_mx_a16_kernel(Args a) {
     using S = Shape<G, true>;
+    static_assert(kSplit == detail::kMxA16GateUpChains, "the prompt route's grouped W8A16 GEMM keeps these chains");
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm = *reinterpret_cast<GateUpMxA16Smem<G>*>(smem_raw);
     pdl::trigger_dependents();

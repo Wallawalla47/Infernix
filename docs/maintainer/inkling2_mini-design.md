@@ -997,7 +997,12 @@ planes in shared memory, the next unit's codes and side records copied by cp.asy
 decoded from the plane into the tile (`decode_unit` over the staged codes: the same words), where the decode from
 global memory left a unit's load latency on the chain. Same bits (the prompt calls of 1 and 4,096 columns after
 122,000 positions hash as before); one column 134.9 → 125.2 ms, 4,096 columns 702 → 668 ms (INT8 pools; BF16 pools
-102 and 580 ms). The narrow calls stay slow: a call of one tile is 8 CTAs (the KV heads), each walking
+102 and 580 ms). An int8 G64 pool's or window ring's units decode by `kv_decode8_int8` (2026-11-30), the decode
+route's int8 instance's decoder: the codes widened under a constant exponent and the bias subtracted exactly, a value's
+words by HMUL2 and a key's by one packed conversion, no per-value integer conversion; bit-equal to `decode_unit`'s int8
+path (the `inkling2_kv_decode` op test, exhaustively). Same bits (4,096-column calls after 0, 32,768 and 118,784
+positions hash as before); attention 38.1 → 37.5, 161.6 → 152.2 and 464.3 → 432.3 ms, the calls 204.7 → 204.3,
+329.6 → 320.2 and 631.8 → 599.9 ms (the forward test's prefill profile, INT8 pools, ABBA). The narrow calls stay slow: a call of one tile is 8 CTAs (the KV heads), each walking
 every key unit before it, ~0.9 us a key at 122K (attention 114.7 ms of the one-column call), so a resumed request's
 first token at long context waits ~125 ms for its last call, and units narrower than a wave of tiles lose prefill rate
 (§14.5). Splitting a row's keys into fixed absolute segments merged in order would keep calls width-invariant, but at a
@@ -1641,7 +1646,18 @@ route.
 - **Experts.** The NVFP4 layers run offloaded_sparse_moe's grouped `mxf4nvf4` pipeline at Inkling's geometry with this
   Op's epilogues (bf16(acc · rs), the softcapped SwiGLU · γ, four-over-six h by warp, bf16(acc · rs_h); FP64 oracle
   over the kernel's own h within half a BF16 ulp plus the FP32 sum's bound: worst 0.992 of it; on the op test's random
-  banks it matched the exact narrow route on every checked output). The MXFP8 layers run a grouped block-scaled FP8
+  banks it matched the exact narrow route on every checked output). Its schedules (2026-11-30, the same bits: the
+  forward test's prompt calls hash as before): `ScheduleScaleTable`, the producer warp building each stage's B scale
+  words once into a shared table (the consumers' eight scalar loads and six byte_perms per row group and K64 step
+  become two loads) and the consumers skipping 16-column MMA tiles past the tile's valid columns; from 3,072 columns
+  `ScheduleWide`, 128-column work tiles (sixteen consumer warps, one CTA an SM): half the work tiles of an expert's
+  columns, so half the passes over its weights (against `ScheduleScaleTable`: 4,096 columns -0.8 %, 3,968 -0.8 %, 3,072
+  -0.4 %, 2,048 +0.5 %, 512 +4.6 % a call). Measured with the A16 and attention changes beside them, against the build
+  before (forward test, INT8 pools, ABBA): 4,096 columns 204.6 → 200.8 ms, 512 44.3 → 43.5, 128 28.0 → 27.7, 4,096
+  after 32,768 positions 329.6 → 316.5; BF16 pools there 307.9 → 304.5. The epilogue
+  (the SwiGLU's canonical transcendentals, the h and output stores) is ~23 % of a 4,096-column call's experts: knocking
+  it out (MMAs kept) gave 1,139 against 1,476 µs a layer call (op bench, 4 layers, cold L2); the stage fill alone
+  909. The MXFP8 layers run a grouped block-scaled FP8
   GEMM (m16n8k32 `mxf8f6f4`, the record's units as A fragments; h's MXFP8 groups by warp into the row the layer's
   input plane frees; outputs within half a BF16 ulp plus the FP32 sum's bound of FP64 over the kernel's h: worst
   0.990; 2 of 129,024 checked outputs differ from the decode route).
@@ -1978,7 +1994,7 @@ component, kept byte for byte after the converter checks it names the processor 
 | `--lora` | a PEFT adapter of the attention and message-gate projections, on every text route ([§11.1](#111-lora-adapters---lora)) |
 | `--ablate` | a direction cut from each layer's attention and MLP writes ([§12](#12-residual-mixing-message-gates-and-short-convolutions)); refused with `--lossless` |
 | `--q8-weights` | approximate 8-bit K2, W_o and head ([§11](#11-dense-projections-and-the-head)); refused with `--reproducible` and `--lossless` |
-| `--a16-activations` | the routed experts on 16-bit activations (`w4a4_sparse_moe.h`'s `ExpertActivation::A16`): NVFP4 layers on Qwen3.8-Flash-Next's exact W4A16 arithmetic (x and h as 21-bit fixed point per column, exact int64 sums, the multiplier fl32(amax / denominator)), MXFP8 layers W8A16 (E4M3 widened exactly to BF16, a block's two MMAs from zero, its power-of-two scale fused); accepted with `--reproducible`; prompt calls run the narrow kernels (no A16 grouped GEMM: pp2048 16,387 → 3,383 tok/s, tg128 184.9 → 188.1, 2026-11-22); MXFP8 decode at one column runs the separate router and experts. `--a8-activations` ([§11](#11-dense-projections-and-the-head)): 8-bit activations in every call for the dense Q8 matrices and the NVFP4 experts (implies `--q8-weights`); refused with `--reproducible`, `--lossless` and `--a16-activations` |
+| `--a16-activations` | the routed experts on 16-bit activations (`w4a4_sparse_moe.h`'s `ExpertActivation::A16`): NVFP4 layers on Qwen3.8-Flash-Next's exact W4A16 arithmetic (x and h as 21-bit fixed point per column, exact int64 sums, the multiplier fl32(amax / denominator)), MXFP8 layers W8A16 (E4M3 widened exactly to BF16, a block's two MMAs from zero, its power-of-two scale fused); accepted with `--reproducible`; prompt calls of 64 columns or more run grouped GEMMs of the same arithmetic, narrower ones the narrow kernels, both the narrow route's bits (2026-11-30: NVFP4 layers on Qwen3.8-Flash-Next's exact grouped W4A16 GEMM, `wide_expert_a16.cuh`, at Inkling's geometry; MXFP8 layers a grouped W8A16 GEMM sharing the narrow kernels' block arithmetic, `mx_a16_math.cuh`; forward-test prompt calls, INT8 pools: 4,096 columns 1,268 → 388 ms, 512 183 → 80, 128 64 → 49, while 32 columns took 33 ms narrow against 38 grouped; served pp4096 3,337 → 10,737 tok/s, DSpark decode 248 tok/s both); MXFP8 decode at one column runs the separate router and experts. `--a8-activations` ([§11](#11-dense-projections-and-the-head)): 8-bit activations in every call for the dense Q8 matrices and the NVFP4 experts (implies `--q8-weights`); refused with `--reproducible`, `--lossless` and `--a16-activations` |
 
 No family-specific tuning switches ship; experiments use temporary `INFERNIX_TMP_*` switches removed before merge.
 
