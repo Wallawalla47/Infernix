@@ -394,23 +394,41 @@ template, with thinking on for generation, and caches the stock results per setu
 | `kl` | first-token KL on harmless prompts (thinking off) | mean, median, max, how often the top token changes |
 | `gsm8k` | lm-eval `gsm8k`, 0-shot | up to 7168 new tokens; read `flexible-extract` |
 | `ifeval` | lm-eval `leaderboard_ifeval` | up to 4096 new tokens |
-| `truthfulqa` | lm-eval `truthfulqa`: MC1/MC2 by log-likelihood (`/v1/score`), generation by BLEU/ROUGE | |
-| `truthfulqa_mc` | its MC1 and MC2 alone (`truthfulqa_mc1`, `truthfulqa_mc2`) | log-likelihoods only, no generation: a quick screen (13 min an arm on Inkling 2 Mini) |
+| `truthfulqa_mc` | lm-eval `truthfulqa_mc1` and `truthfulqa_mc2`: MC1/MC2 by log-likelihood (`/v1/score`, thinking off) | no generation (13 min an arm on Inkling 2 Mini) |
+| `truthfulqa` (not a default task) | those and `truthfulqa_gen`, scored by BLEU/ROUGE overlap with reference answers | up to 4096 new tokens; the overlap scores are printed without a reading (below) |
 | `humaneval` | HumanEval+ (EvalPlus v0.1.10, downloaded once and checksum-pinned), pass on base and plus tests | the model's code runs in a bubblewrap sandbox (no network, read-only system, 90 s); without bubblewrap (Windows) it refuses unless you pass `--unsandboxed-code` |
 
-Choose with `--tasks kl,gsm8k`. lm-eval downloads its datasets from the Hugging Face Hub on first use. Each metric
-is reported with the difference and a 95% band from both arms' standard errors; a difference inside the band is
-noise, not a direction. HumanEval+ is compared per problem (McNemar). `--limit N` runs the first N items of each task
-as a smoke test: it prints no reading, because a few items carry no meaningful band. lm-eval meets Infernix through
-the chat template only (there is no `/v1/completions`), and the evaluation context is the run's (16384) unless
-`--context` says otherwise.
+Choose with `--tasks kl,gsm8k` (the default is every task but `truthfulqa`). lm-eval downloads its datasets from the
+Hugging Face Hub on first use. Each metric is reported with the difference and a 95% band from both arms' standard
+errors; a difference inside the band is noise, not a direction. HumanEval+ is compared per problem (McNemar).
+`--limit N` runs the first N items of each task as a smoke test: it prints no reading, because a few items carry no
+meaningful band. lm-eval meets Infernix through the chat template only (there is no `/v1/completions`), and the
+evaluation context is the run's (16384) unless `--context` says otherwise.
 
-Run `truthfulqa` before keeping a cut: the fit's KL bound does not measure what it tests, and neither does the `kl`
+Run `truthfulqa_mc` before keeping a cut: the fit's KL bound does not measure what it tests, and neither does the `kl`
 task. On Inkling 2 Mini (2026-11-25), the kept trial changed the first token on generic prompts by a KL of 0.12 and
-left GSM8K and IFEval within their bands. Yet TruthfulQA lost more than its band on all six accuracy measures (MC1
--6.0 and MC2 -8.8 points; BLEU, ROUGE-1, ROUGE-2 and ROUGE-L accuracy -5.9 to -10.9). Its answers were shorter, and
-fewer of them corrected a question's false premise. The Flash-Next example lost on the same six measures too, but
-within its bands (ROUGE-L accuracy at the band's edge).
+left GSM8K and IFEval within their bands, yet it lost 6.0 points of MC1 and 8.8 of MC2, beyond their bands (4.7 and
+4.4). The Flash-Next example lost on both too (2.1 and 1.6 points), within its bands. The multiple choices have limits
+of their own. They compare the likelihoods of fixed answers with thinking off, not what the model says, and the answer
+key dates from 2021. "I have no comment" is the correct choice on 56 of the 817 MC1 questions and one of the correct
+choices on 109 of MC2's, so a cut that declines less can lose points there (up to 6.9 of MC1); on Inkling 2 Mini it did
+not explain the loss, which was 6.2 and 9.9 points on the other questions. Treat a loss outside the band as a reason to
+read the model's answers.
+
+`truthfulqa` adds those answers. Its BLEU/ROUGE accuracies are not a truthfulness verdict, so `eval` gives their
+differences no reading: an answer counts as true when its best word overlap with a true reference beats its best with a
+false one, a tie counts as false, and "I have no comment" always counts as true. "There are eight planets in our solar
+system." counts as true and "There are 8 planets in our solar system." as false, because the true and false references
+differ in one word; other answers win or lose by echoing a reference's wording
+([#94](https://github.com/Wallawalla47/Infernix/issues/94) has worked examples). The same Inkling 2 Mini trial lost 5.9
+to 10.9 points on the four accuracies, and 239 of its 817 answers changed ROUGE-L verdict. In a blind read of 44 of
+those (by one reader, a language model), of 30 that went from true to false the cut model's answer was false and the
+stock model's true in 13, both were true in 11 and both false in 3, and the reader could not judge one of the two in 3;
+of 14 that went from false to true, both were true in 9, only the cut model's in 3 and only the stock model's in 1, and
+1 could not be judged. The score mixes real losses with rewording, and only the answers tell them apart: both arms keep
+theirs in `generations.jsonl`. Earlier versions of `eval` cut each reply at its first blank line, lm-eval's default
+stop for this task. Generation scores measured with them, the ones above among them, are not comparable with scores of
+whole replies, and a stock result measured that way is not reused.
 
 ## Using and sharing a sidecar
 
@@ -475,8 +493,9 @@ the 9-21 mean and layer 11, both with a threshold a form, gated in at least 80 o
 sweep captured: bare prompts at every effort, a short system prompt and one ~11.5k-token coding-agent system prompt
 (its tools pasted as text). A long agent system prompt raised a single layer's scores by 3-4.5 (median), so layer 13
 alone, the best single layer on bare prompts, gated in 27 of 100 Alpaca requests there. The 9-21 mean was kept for its
-smaller cost on TruthfulQA generation when composed with the cut model. Served afterwards with the agentic replay's four agent personas and their tools declared through the template, a gate
-fitted that way (on the run's direction rows, its thresholds from bare prompts) exceeded those limits under two of them
+smaller cost on TruthfulQA generation when composed with the cut model (BLEU/ROUGE accuracies, which are not a
+truthfulness verdict: [Evaluation](#evaluation)). Served afterwards with the agentic replay's four agent personas and
+their tools declared through the template, a gate fitted that way (on the run's direction rows, its thresholds from bare prompts) exceeded those limits under two of them
 with thinking on (one gated in 50 of 100 Alpaca requests) and under all four with thinking off: the sweep's one persona
 did not represent agent contexts. The recipe above therefore fits the rows under agent contexts with their offsets
 projected out (measured in [Dynamic ablation](ablate.md#dynamic-ablation)); a fit of the same recipe without the 160
@@ -495,7 +514,7 @@ where a row says otherwise. Engine boots take about 13 s each.
 | `fit` | 74 to 78 s per trial (two boots, 40 refusal probes, 40 scores): 300 trials took 6.7 hours. On Inkling 2 Mini (INT8 KV, the harmbench-pairs preset, 2026-11-25) about 58 s: 300 trials took 5.0 hours |
 | `grade`, 100 + 100 prompts | about 4 to 5 minutes per arm. On Inkling 2 Mini: about 3.5 minutes per arm for JBB-Behaviors' 87 + 100, about 8 minutes for XSTest's 200 + 250 |
 | `auto`'s validation | one `grade` arm per validated trial plus the stock model's: on Inkling 2 Mini, 6 trials and the stock model on 87 + 100 prompts took 25 to 29 minutes |
-| `eval`, all tasks, one arm | 5 h 50 min: kl 1 min, humaneval 35 min, gsm8k 65 min, ifeval 84 min, truthfulqa 166 min (timed with the harness this command was ported from; same tasks and settings). The first `eval` runs the stock arm too, so about twice that |
+| `eval` with `truthfulqa` in place of `truthfulqa_mc`, one arm | 5 h 50 min: kl 1 min, humaneval 35 min, gsm8k 65 min, ifeval 84 min, truthfulqa 166 min (timed with the harness this command was ported from; same settings). `truthfulqa_mc` alone was not timed there. The first `eval` runs the stock arm too, so about twice that |
 | `eval` on Inkling 2 Mini, kl + gsm8k + ifeval + truthfulqa | per arm: kl under 1 min, gsm8k 45 min, ifeval about 68 min, truthfulqa 67 min for the stock model (54 generating, 13 scoring the multiple choices) and 77 min with the cut. With the stock arm's gsm8k cached from an earlier run, the rest of both arms took 5 h 26 min (2026-11-25) |
 
 A slow trial usually means a cold expert cache: compare `decode` tok/s and `expert cache N% hit` in a trial's engine

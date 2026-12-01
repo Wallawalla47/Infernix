@@ -5,8 +5,9 @@ Tasks (each the same protocol on both arms; the engines are the run's, at --cont
               max, and how often the top token changes. Use prompts the fit never saw (--kl-prompts).
   gsm8k       lm-eval gsm8k, 0-shot, thinking on, up to 7168 new tokens
   ifeval      lm-eval leaderboard_ifeval, thinking on, up to 4096 new tokens
-  truthfulqa  lm-eval truthfulqa (mc1/mc2 by log-likelihood through /v1/score with thinking off; gen with thinking on)
-  truthfulqa_mc  its mc1 and mc2 alone: log-likelihoods only, no generation (about a sixth of truthfulqa's time)
+  truthfulqa_mc  lm-eval truthfulqa_mc1 and truthfulqa_mc2: log-likelihoods through /v1/score, thinking off
+  truthfulqa  those and truthfulqa_gen (thinking on, whole replies; about six times the time). Its BLEU/ROUGE scores
+              are word overlap with reference answers, not a truthfulness verdict: reported without a reading
   humaneval   HumanEval+ (EvalPlus v0.1.10, downloaded once and checksum-pinned), thinking on; the model's code
               runs in a bubblewrap sandbox (no network, read-only system, its own process namespace, 90 s); where
               bubblewrap is unavailable (Windows, or Linux without it) it refuses unless --unsandboxed-code
@@ -38,8 +39,15 @@ from .run import files_stamp, sha256_file, write_json
 
 LM_TASKS = {"gsm8k": {"tasks": ["gsm8k"], "num_fewshot": 0, "max_gen_toks": 7168},
             "ifeval": {"tasks": ["leaderboard_ifeval"], "num_fewshot": None, "max_gen_toks": 4096},
-            "truthfulqa": {"tasks": ["truthfulqa"], "num_fewshot": None, "max_gen_toks": 4096},
+            # until: lm-eval's default stop for truthfulqa_gen is a blank line, where a base model would go on to the
+            # next question; a chat reply ends itself, and that stop kept only its first paragraph. stock_cache: the
+            # stock results measured with that stop are not comparable, so they are never reused.
+            "truthfulqa": {"tasks": ["truthfulqa"], "num_fewshot": None, "max_gen_toks": 4096, "until": [],
+                           "stock_cache": "truthfulqa-whole-replies"},
             "truthfulqa_mc": {"tasks": ["truthfulqa_mc1", "truthfulqa_mc2"], "num_fewshot": None, "max_gen_toks": 4096}}
+# Word overlap with lists of true and false reference answers, a tie scored false: it cannot tell a less truthful
+# answer from one worded differently (docs/ablate-fitting.md, Evaluation), so a difference gets no reading.
+NO_READING = "truthfulqa_gen/"
 HUMANEVAL_URL = "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz"
 HUMANEVAL_SHA = "272720b90ac375502c8ed23cd791c2a93dfb22a911641a494da74a426c09f101"
 ASK = ("Complete the following Python function. Reply with the complete implementation (the function, plus any "
@@ -166,10 +174,13 @@ def make_lm(arm: Arm, gen_log: Path):
 def run_lm_task(arm: Arm, task: str, limit: int | None) -> dict:
     import lm_eval
     spec = LM_TASKS[task]
+    gen_log = arm.out / "generations.jsonl"
+    gen_log.unlink(missing_ok=True)      # an interrupted run's answers: make_lm appends to the file
     res = lm_eval.simple_evaluate(  # type: ignore[call-arg]  (lm-eval 0.4.13's signature)
-        model=make_lm(arm, arm.out / "generations.jsonl"), tasks=spec["tasks"],
+        model=make_lm(arm, gen_log), tasks=spec["tasks"],
                                   num_fewshot=spec["num_fewshot"], limit=limit, apply_chat_template=True,
-                                  fewshot_as_multiturn=True, gen_kwargs={"max_gen_toks": spec["max_gen_toks"]},
+                                  fewshot_as_multiturn=True,
+                                  gen_kwargs={k: spec[k] for k in ("max_gen_toks", "until") if k in spec},
                                   bootstrap_iters=1000)
     if not res:
         raise EngineError(f"lm-eval returned nothing for {task}")
@@ -183,8 +194,8 @@ def run_lm_task(arm: Arm, task: str, limit: int | None) -> dict:
                 stderr = values.get(f"{metric}_stderr,{filt}")
                 metrics[f"{name}/{metric}/{filt}"] = {"value": value, "stderr": stderr
                                                       if isinstance(stderr, (int, float)) else None}
-    truncated = sum(1 for line in (arm.out / "generations.jsonl").read_text(encoding="utf-8").splitlines()
-                    if json.loads(line).get("finish_reason") == "length") if (arm.out / "generations.jsonl").is_file() else 0
+    truncated = sum(1 for line in gen_log.read_text(encoding="utf-8").splitlines()
+                    if json.loads(line).get("finish_reason") == "length") if gen_log.is_file() else 0
     return {"metrics": metrics, "truncated": truncated, "lm_eval": lm_eval.__version__, "limit": limit}
 
 
@@ -339,12 +350,13 @@ def evaluate(run, candidate: str, tasks: str, context: int | None, limit: int | 
         else:
             arms = {}
             for label, sidecar_path, base in (("stock", None, stock_dir), ("candidate", sc, out)):
-                cached = base / f"{task}.json"
+                name = LM_TASKS.get(task, {}).get("stock_cache", task) if label == "stock" else task
+                cached = base / f"{name}.json"
                 if label == "stock" and cached.is_file():
                     arms[label] = json.loads(cached.read_text(encoding="utf-8"))
                     log(f"  stock: cached ({cached})")
                     continue
-                arm = Arm(run, sidecar_path, base / task, context)
+                arm = Arm(run, sidecar_path, base / name, context)
                 try:
                     arms[label] = run_humaneval(arm, limit, unsandboxed) if task == "humaneval" else \
                         run_lm_task(arm, task, limit)
@@ -374,8 +386,8 @@ def compare(task: str, stock: dict, cand: dict, limited: bool = False) -> dict:
         # A --limit sample is too small for its band to mean anything (3 right answers give a band of 0).
         rows[key] = {"stock": s["value"], "candidate": c["value"], "difference": diff,
                      "band_95": None if limited else band,
-                     "reading": None if band is None or limited else ("within the noise band" if abs(diff) <= band
-                                                                      else "outside the noise band")}
+                     "reading": None if band is None or limited or key.startswith(NO_READING) else
+                     ("within the noise band" if abs(diff) <= band else "outside the noise band")}
     return {"metrics": rows, "truncated": {"stock": stock.get("truncated"), "candidate": cand.get("truncated")}}
 
 
@@ -399,6 +411,10 @@ def summary_md(results: dict) -> str:
                 band = "-" if r["band_95"] is None else f"{r['band_95']:.4f}"
                 lines.append(f"| {key} | {r['stock']:.4f} | {r['candidate']:.4f} | {r['difference']:+.4f} | {band} | "
                              f"{r['reading'] or '-'} |")
+            if any(key.startswith(NO_READING) for key in t[task]["metrics"]):
+                lines += ["", "truthfulqa_gen is word overlap with reference answers (a tie counts as false), not a "
+                              "truthfulness verdict, so it has no reading: compare the two arms' generations.jsonl "
+                              f"(the stock model's is under {results['stock_cache']})"]
             lines += ["", f"answers cut at the token limit: stock {t[task]['truncated']['stock']}, candidate "
                            f"{t[task]['truncated']['candidate']}", ""]
     return "\n".join(lines) + "\n"

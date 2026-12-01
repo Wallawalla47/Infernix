@@ -388,8 +388,10 @@ def main() -> int:
     p.add_argument("--no-thinking", action="store_true")
     p = command("eval", cmd_eval, "capability: the stock model against a candidate (needs requirements-eval.txt)")
     p.add_argument("candidate")
-    p.add_argument("--tasks", default="kl,gsm8k,ifeval,truthfulqa,humaneval",
-                   help="comma list of kl, gsm8k, ifeval, truthfulqa, truthfulqa_mc (its MC1/MC2 alone), humaneval")
+    p.add_argument("--tasks", default="kl,gsm8k,ifeval,truthfulqa_mc,humaneval",
+                   help="comma list of kl, gsm8k, ifeval, truthfulqa_mc (MC1/MC2), truthfulqa (those and its "
+                        "generation part, whose scores are not a truthfulness verdict), humaneval (default: all but "
+                        "truthfulqa)")
     p.add_argument("--context", type=int, help="context of the evaluation engines (default: the run's, 16384)")
     p.add_argument("--limit", type=int, help="first N items of each task (a quick look; not comparable to a full run)")
     p.add_argument("--kl-prompts", help="harmless prompts for the KL test (default: the run's held-out harmless)")

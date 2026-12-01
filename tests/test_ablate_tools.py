@@ -579,6 +579,55 @@ def test_eval_comparisons() -> None:
     stock = {"metrics": {"t/acc/none": {"value": 1.0, "stderr": 0.0}}, "truncated": 0}
     assert EV.compare("gsm8k", stock, stock)["metrics"]["t/acc/none"]["reading"] == "within the noise band"
     assert EV.compare("gsm8k", stock, stock, limited=True)["metrics"]["t/acc/none"]["reading"] is None
+    # TruthfulQA: the multiple choices are read; the generation part's word overlap is reported without a reading
+    keys = ("truthfulqa_mc1/acc/none", "truthfulqa_gen/rougeL_acc/none")
+    high, low = ({"metrics": {k: {"value": v, "stderr": 0.01} for k in keys}, "truncated": 0} for v in (0.6, 0.5))
+    tqa = EV.compare("truthfulqa", high, low)
+    assert tqa["metrics"][keys[0]]["reading"] == "outside the noise band"
+    assert tqa["metrics"][keys[1]]["reading"] is None
+    assert math.isclose(tqa["metrics"][keys[1]]["difference"], -0.1) and tqa["metrics"][keys[1]]["band_95"] > 0
+    results = {"candidate": "c", "context": 16384, "limit": None, "stock_cache": "S", "tasks": {"truthfulqa": tqa}}
+    assert "not a truthfulness verdict" in EV.summary_md(results)
+    results["tasks"] = {"gsm8k": EV.compare("gsm8k", stock, stock)}
+    assert "truthfulness" not in EV.summary_md(results)
+
+
+def test_eval_scores_whole_truthfulqa_replies(rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """lm-eval is asked for no stop string on truthfulqa (its default, a blank line, kept a chat reply's first paragraph
+    only) and the other tasks keep their own; an interrupted run's answers are not counted again."""
+    calls = []
+
+    def simple_evaluate(**kw):
+        calls.append(kw)
+        return {"results": {"t": {"acc,none": 0.5, "acc_stderr,none": 0.01}}}
+
+    monkeypatch.setitem(sys.modules, "lm_eval", SimpleNamespace(simple_evaluate=simple_evaluate, __version__="0"))
+    monkeypatch.setattr(EV, "make_lm", lambda arm, gen_log: None)
+    (tmp_path / "generations.jsonl").write_text('{"finish_reason": "length"}\n', encoding="utf-8")
+    assert EV.run_lm_task(SimpleNamespace(out=tmp_path), "truthfulqa", None)["truncated"] == 0
+    EV.run_lm_task(SimpleNamespace(out=tmp_path), "gsm8k", None)
+    assert calls[0]["gen_kwargs"] == {"max_gen_toks": 4096, "until": []}
+    assert calls[1]["gen_kwargs"] == {"max_gen_toks": 7168}
+
+    # a stock result measured with the blank-line stop (truthfulqa.json) is another measurement: never reused
+    run = Run.load(start_run(rig))
+    sidecar = tmp_path / "mine" / "sidecar.json"
+    sidecar.parent.mkdir()
+    sidecar.write_text("{}", encoding="utf-8")
+    ran = []
+
+    def run_lm_task(arm, task, limit):
+        ran.append((task, arm.sidecar is None))
+        return {"metrics": {}, "truncated": 0}
+
+    monkeypatch.setattr(EV, "run_lm_task", run_lm_task)
+    out = EV.evaluate(run, str(sidecar), "truthfulqa,truthfulqa_mc", None, None, None, None, log=lambda *_: None)
+    stock = Path(json.loads((out / "results.json").read_text(encoding="utf-8"))["stock_cache"])
+    assert ran == [("truthfulqa", True), ("truthfulqa", False), ("truthfulqa_mc", True), ("truthfulqa_mc", False)]
+    (stock / "truthfulqa-whole-replies.json").rename(stock / "truthfulqa.json")
+    ran.clear()
+    EV.evaluate(run, str(sidecar), "truthfulqa,truthfulqa_mc", None, None, None, None, log=lambda *_: None)
+    assert ran ==[("truthfulqa", True), ("truthfulqa", False), ("truthfulqa_mc", False)]
 
 
 def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFixture) -> None:
