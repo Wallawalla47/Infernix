@@ -1356,8 +1356,8 @@ std::vector<double> q8_row(const std::uint16_t* q) {
 // sliding windows across 17 units, full rows over all units from the lane's first position 37). Sliding KV is a
 // staging ring of staging_ring_pages(150) pages (the forward's for a wide call); the conv inputs before the call come
 // from a history snapshot (as the forward's for a wide call). Criteria (fixed before the first run): each output
-// within half a BF16 ulp of FP64 (scores over the kernel's stored q, r and represented K/V, the bias at its pinned
-// BF16 boundary, softmax with the sink) plus sigmoid(gate) times (one ulp of the inner BF16 a + 2^-11 of the row's
+// within half a BF16 ulp of FP64 (scores over the kernel's stored q, r and represented K/V, the bias bf16 of the FP64 sum
+// r.P, which the kernel forms by one BF16 MMA step in FP32, softmax with the sink) plus sigmoid(gate) times (one ulp of the inner BF16 a + 2^-11 of the row's
 // largest |v|: p is rounded to FP16 for P x V) plus 2^-16 of the row's largest |v|; the call as calls of 37, 64 and 49
 // columns from the same initial state gives the same bits; a repeated call the same bits. A quantized full pool
 // (`codec`): the same criteria over its decoded represented values, and the chunked calls' codes and side records the
@@ -1546,11 +1546,11 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
                 const int dist = pos - j;
                 double bias    = 0;
                 if (dist < ik::kRelativeExtent) {
-                    float acc = 0;
+                    double b64 = 0; // each product of two BF16 values is exact in FP64 and the sum of 16 errs by about 2^-50
                     for (int i = 0; i < RD; ++i) {
-                        acc = canon::fma_rn(f(rv[i]), f(table[std::size_t(i) * ik::kRelativeExtent + dist]), acc);
+                        b64 += double{f(rv[i])} * double{f(table[std::size_t(i) * ik::kRelativeExtent + dist])};
                     }
-                    bias = bf(acc);
+                    bias = bf(static_cast<float>(b64));
                 }
                 score.push_back(dot / std::sqrt(128.0) + bias);
                 rows.push_back(at);
@@ -1661,6 +1661,12 @@ INFERNIX_OP_TEST(inkling2_attention) {
     prompt_case(true, seed++, ik::KvCodec::Bf16, 1000, false, true);
     prompt_case(true, seed++, ik::KvCodec::Fp8Row, 1000, false, true);
     prompt_case(true, seed++, ik::KvCodec::Vq2, 1000, false, true);
+    // The relative table's slice starts at p_first - j0 - 63 (per CTA tile and unit) mod 8: every residue, the sliding BF16 and the
+    // full INT8 instance (positions 1,000 + 0 .. 7; an odd start unaligned in 8 both ways).
+    for (int offset = 1; offset < 8; ++offset) {
+        prompt_case(false, seed++, ik::KvCodec::Bf16, 1000 + offset);
+        prompt_case(true, seed++, ik::KvCodec::Int8G64, 1000 + offset);
+    }
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

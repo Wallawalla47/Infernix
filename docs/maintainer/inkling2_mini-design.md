@@ -360,7 +360,7 @@ from the first implementation.
 | L16 | Width-dependent routes change bits and broke speculation/plain equality and prefix restores; the exact route's one arithmetic class per width band costs ~10 % at C = 1 on the 27B; Q8 MMA at T = 9-64 was a cliff (FN §19.3.3; [model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)) | one column-invariant schedule per decode Op for T ≤ 16 on the reproducible route; width-specialized routes are fast paths |
 | L17 | Megakernels lost in the model (-1.8 to -9 %) despite microbenchmark wins: the prototype fused only the latency-bound MoE front (mix, router, route, dispatch), serialized the mix and lost the overlap the separate kernels had; co-residency (register-full CTAs, mismatched shared-memory carveouts, 1,024-thread CTAs) (FN §19.3.33-34) | the PDL chain first; a per-visit persistent kernel is an M8 experiment that removes those causes ([§8.5](#85-the-persistent-visit-kernel-experiment)) |
 | L18 | L2 bulk prefetches compete with a kernel's own stream (self-prefetch +29 % slower); weights re-read soon come from L2 at 2.28 TB/s (FN §19.3.20c, §19.3.3) | no next-weight prefetching; the drafter's per-step matrices are sized to stay in L2 ([§13.6](#136-drafter-storage)) |
-| L19 | ~99 KB shared memory per CTA; above ~50 KB a CTA runs alone on its SM (-16..-23 % on a fused gate/up); a 2 KB static `__shared__` dropped a grid to 1 CTA/SM; spills 22-31 % slower; `cp.async.bulk` to `shared::cluster` raised the stack to 14 KB a thread | shared-memory budgets per kernel in §9-§10; `shared::cta` only; spill allowlist entries empty |
+| L19 | ~99 KB shared memory per CTA; above ~50 KB a CTA runs alone on its SM (-16..-23 % on a fused gate/up); a 2 KB static `__shared__` dropped a grid to 1 CTA/SM; spills 22-31 % slower; `cp.async.bulk` to `shared::cluster` raised the stack to 14 KB a thread | shared-memory budgets per kernel in §9-§10; `shared::cta` only; spills only as recorded in `cuda_stack_allowlist.json` (2026-12-01: the prompt attention) |
 | L20 | TMA producers raced generic-proxy readers (19/20 corrupted) without `fence.proxy.async.shared::cta` | every TMA ring fences; qualification runs `verify_repeatable` with a side stream |
 | L21 | On MoE models verifying all drafts every round lost to MTP; a per-request length calibrated by confidence deciles won +8-11 %; device-side IF nodes stopping drafting past the confidence cut +2.2 %; trees and copies lost on the Flash-Next MoE (FN §19.2, [DFlash](dflash.md), [tree verification](tree-verification.md)) | calibrated length from day one; IF nodes for the Markov steps; trees deferred ([§13.4](#134-draft-length-and-verification)) |
 | L22 | Capturing every graph at startup: first request +5.1 % (1.0-1.5 MiB each); idle graphs cost (90 tree graphs, 1.3 %) (FN §19.3.37) | all (B, T) graphs at startup; no graph per unused width |
@@ -986,9 +986,20 @@ prompt attention; longest-first CTA order and proportional shares as the BF16 pr
 width (a width threshold broke prefix restores on Flash-Next: L16).
 
 Built (`attention_prompt.cu`): a CTA per (64 columns, KV head) folds its rows' 64-key units in order, building each
-unit's relative-table slice and the warps' bias fold. A unit whose nearest key is a whole table past the CTA's first
-row (cdmin ≥ 1,024) builds no table and folds no bias, adding +0 as the fold of zeros would (2026-11-26; same bits: the
-forward test's prompt calls of 1, 64 and 4,096 columns after 122,000 positions hash the same with and without it).
+unit's relative-table slice and the warps' biases: bf16 of r P at 8 distances by one m16n8k16 BF16 step (A the 16 rows'
+r, B the table's columns), ten a warp and unit, staged in shared memory (until 2026-12-01 a 16-deep fma fold a (row,
+distance), the decode route's; 41 % of the window kernel's samples in ncu. Measured, forward test, INT8 pools, ABBA:
+4,096 columns at position 0 190.9 → 184.9 ms (attention 36.3 → 30.5), 512 -2.3 %, 3,968 after 32,768 positions 263.8 →
+260.7 (-1.2 %); the prompt route's bits change at the rounding of one bias, the decode route's do not). The unit's slice of
+the table, [16 dims][128 distances], is copied in 16-byte chunks: two aligned chunks of the table shifted by the slice's
+first distance mod 8, a uniform shift by fixed selects (an indexed shift went to local memory: 14 STL / 26 LDL), and
+read by ldmatrix.trans, where a scalar load and store a distance and dim took ~20 % of the window kernel's samples
+(2026-12-01, the same bits: 4,096 columns 184.9 → 182.8, 3,968 after 32,768 positions 260.7 → 251.0; the far units' code changed in the
+same build, so the depth gain is not the table's alone). A unit whose nearest key is a whole table past the CTA's first row (cdmin ≥ 1,024) builds no table and no
+bias, adding +0 as the fold of zeros would (2026-11-26; same bits: the forward test's prompt calls of 1, 64 and 4,096 columns after
+122,000 positions hash the same with and without it). The units of a CTA ascend, so its far units come first: they run in a loop of their
+own, without the bias and table code, before the near units' loop (2026-12-01, the same bits: 3,968 after 32,768 positions 250.7 →
+245.6 (-2.0 %), attention 99.1 → 93.9; 4,096 at position 0 28.5 → 27.8).
 Measured (INT8 pools, RTX 5090): the 4,096-column call 903.8 → 700.2 ms (attention 717 → 513 ms), 64 columns 203.7 →
 153.4, one column 184.8 → 134.9. Served (the owner's configuration, two servers an arm): a cold 122,215-token prompt's
 first token 16.70 → 13.77 s (7,338 → 8,905 tokens a second), a question past a cached 114,688-token snapshot 1,807 →
@@ -1691,11 +1702,13 @@ route.
   The grouped GEMMs' tensor maps are one device copy a workspace (2026-12-01, `resident_descriptors`; no staging kernel and no encoding a
   visit; same bits): default route 1 column 10.95 → 10.81 ms (-1.3 %), 64 -0.6 %, 4,096 -0.2 %.
 - **Attention.** `attention_prompt`: the decode route's prologue, then a CTA of 12 warps per (64 columns, KV head) over
-  each row's fixed absolute 64-key units in ascending order: S = q kᵀ by BF16 MMA, the decode route's bias (the fma fold
-  over r P, from a per-unit shared copy of the table's columns), online softmax in base 2, p rounded to FP16 for P V by
+  each row's fixed absolute 64-key units in ascending order: S = q kᵀ by BF16 MMA, the bias of each (row, distance)
+  by one BF16 MMA step over a per-unit shared copy of the table's columns (until 2026-12-01 the decode route's fma fold, which the decode
+  route keeps), online softmax in base 2, p rounded to FP16 for P V by
   FP16 MMA, FP32 accumulation (FP64 oracle within its stated bound: worst 0.612). The row's relative vector r is read at each unit that
-  has a bias instead of held across the loop (2026-12-01, the same bits): the INT8 full-visit instance's 5 STL / 6 LDL of spills are gone;
-  4,096 columns 192.7 → 191.5 ms, 3,968 after 32,768 positions 269.4 → 264.1 (-2.0 %).
+  has a bias instead of held across the loop (2026-12-01, the same bits): 4,096 columns 192.7 → 191.5 ms, 3,968 after
+  32,768 positions 269.4 → 264.1 (-2.0 %). (The INT8 full-visit instance still spills: 5 STL before its unit loops, 11 LDL, eight of them
+  inside; no cost was measured against the instances without.)
   Two candidate paths (`--fast-path`, off by default; qualification: [model quality 6.7](model-quality.md#67-fast-path-registry)):
   `prompt-int8-scores` (INT8 KV, full visits; a sliding visit keeps the BF16 scores at every width, staged or not): the scores are sums over the key's
   two 64-dim groups of exact int32 dots of the stored key codes and the row's query quantized to int8 per 64 values, so no key is

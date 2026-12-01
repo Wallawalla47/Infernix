@@ -80,7 +80,9 @@ struct SharedT {
     std::uint16_t k[kTiles][kPageElements];
     std::uint16_t v[kTiles][kPageElements];
     std::uint16_t bias[kWarps][16][kBiasColumns];
-    std::uint16_t table[kTableColumns][kRelDim]; // the relative table's columns of the unit's distances, transposed
+    // The relative table's slice of the unit's distances [dim][distance], 16-byte chunks XOR-swizzled by the row (an ldmatrix.trans reads 8 of 16 dims
+    // of 8 distances).
+    alignas(16) std::uint16_t table[kRelDim][kTableColumns];
     alignas(16) std::uint8_t code[Quantized ? 2 * kCodePlane : 16];
     alignas(16) float key_scale[Q8 ? kKeyUnit : 1][2]; // Q8: the unit's keys' group scales
 };
@@ -88,6 +90,10 @@ static_assert(sizeof(SharedT<false>) <= 99 * 1024 && sizeof(SharedT<true>) <= 99
 
 // Element (row, column) of a swizzled page: 16-byte chunk (column / 8) XOR (row & 7).
 __device__ __forceinline__ int swz(int row, int col) { return row * kD + (((col >> 3) ^ (row & 7)) << 3) + (col & 7); }
+// Element (dim, distance) of the relative table's slice (SharedT::table).
+__device__ __forceinline__ int table_swz(int dim, int distance) {
+    return dim * kTableColumns + (((distance >> 3) ^ (dim & 7)) << 3) + (distance & 7);
+}
 
 __device__ __forceinline__ unsigned pack_bf16(std::uint16_t lo, std::uint16_t hi) {
     return static_cast<unsigned>(lo) | (static_cast<unsigned>(hi) << 16);
@@ -237,10 +243,9 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
     const int w_hi = wpos_last / kKeyUnit;
 
     // q of the warp's rows as A fragments (8 k16 steps of the head dimension; Q8: 4 k32 steps of its codes, with the rows' group
-    // factors w_g); r of row (lane & 15) for the bias.
+    // factors w_g).
     unsigned qa[Q8 ? 4 : 8][4];
     float qw[2][2] = {};
-    const std::uint16_t* rp = a.ws.r + (static_cast<std::size_t>(min(wc0 + (ln & 15), last_col)) * kHeads + head) * kRelDim;
     if constexpr (Q8) {
 #pragma unroll
         for (int hr = 0; hr < 2; ++hr) {
@@ -386,7 +391,9 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
             load_unit(0, lo);
         }
     }
-    for (int unit = lo; unit <= hi; ++unit) {
+    // A unit's work, `Far` for a unit whose nearest distance is past the relative table (no table, no bias): the units ascend, so a CTA's far
+    // units come first.
+    const auto run_unit = [&]<bool Far>(const int unit) {
         int stage = 0;
         if constexpr (Quantized) {
             __syncthreads(); // the tile holds this unit; every reader of the code stage is done
@@ -403,48 +410,74 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
         }
         // The relative table's columns for this unit's distances cdmin .. cdmin + 127 (cdmin = p_first - j0 - 63),
         // transposed; zero past the table. A unit whose nearest distance is past the table (far: every key of it at
-        // least kRelativeExtent before the CTA's first row) has each bias the fma fold of zeros, +0: it builds no table
-        // and folds no bias, the same bits (CTA-uniform; units ascend, so the far ones come first and no later unit
+        // least kRelativeExtent before the CTA's first row) has each bias the zero product's +0: it builds no table
+        // and no bias, the same bits (CTA-uniform; units ascend, so the far ones come first and no later unit
         // reads a table a far one skipped).
         const int j0 = unit * kKeyUnit, cdmin = p_first - j0 - 63;
-        const bool far = cdmin >= kRelativeExtent;
+        constexpr bool far = Far; // cdmin >= kRelativeExtent (far_unit)
         if (!far) {
-            for (int i = tid; i < kTableColumns * kRelDim; i += kThreads) {
-                const int dim = i / kTableColumns, dl = i % kTableColumns, d = cdmin + dl;
-                sm.table[dl][dim] = d >= 0 && d < kRelativeExtent ? __ldg(a.layer.relative_table + dim * kRelativeExtent + d)
-                                                                   : std::uint16_t{0};
+            // The slice in 16-byte chunks of 8 distances, each two aligned chunks of the table (0 past it) shifted by the slice's first
+            // distance's offset in its chunk of 8 (cdmin, anywhere, not a multiple of 8; a uniform shift over the CTA).
+            const int shift = cdmin & 7, base = (cdmin - shift) / 8;
+            const auto chunk_of = [&](int dim, int q) {
+                return q >= 0 && q < kRelativeExtent / 8
+                           ? __ldg(reinterpret_cast<const uint4*>(a.layer.relative_table + dim * kRelativeExtent + 8 * q))
+                           : make_uint4(0U, 0U, 0U, 0U);
+            };
+            for (int i = tid; i < kRelDim * (kTableColumns / 8); i += kThreads) {
+                const int dim = i / (kTableColumns / 8), chunk = i % (kTableColumns / 8);
+                const uint4 lo = chunk_of(dim, base + chunk), hi = shift != 0 ? chunk_of(dim, base + chunk + 1) : lo;
+                // Words `shift` BF16 lanes on: by 2 words (shift & 4), 1 word (shift & 2), half a word (shift & 1), selects of a uniform
+                // value (not an indexed array: that goes to local memory).
+                const std::uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                std::uint32_t y[5];
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const std::uint32_t a = (shift & 4) != 0 ? w[j + 2] : w[j];
+                    const std::uint32_t b = (shift & 4) != 0 ? w[j + 3 < 8 ? j + 3 : 7] : w[j + 1 < 8 ? j + 1 : 7];
+                    y[j] = (shift & 2) != 0 ? b : a;
+                }
+                std::uint32_t out[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { out[j] = (shift & 1) != 0 ? (y[j] >> 16) | (y[j + 1] << 16) : y[j]; }
+                *reinterpret_cast<uint4*>(sm.table[dim] + 8 * (chunk ^ (dim & 7))) = make_uint4(out[0], out[1], out[2], out[3]);
             }
             __syncthreads();
         }
         if (warp_live && unit >= w_lo && unit <= w_hi) {
-            // The warp's bias for distances wdmin .. wdmin + 79 (wdmin = wpos0 - j0 - 63; row r, key c: index r - c + 63)
-            // in the decode route's arithmetic: bf16 of the fma fold of r[i] P[i][d] over i in order. Lane l: row l & 15,
-            // indices (l >> 4) + 2k.
+            // The warp's bias for distances wdmin .. wdmin + 79 (wdmin = wpos0 - j0 - 63; row r, key c: index r - c + 63): bf16
+            // of r P[:, d], one m16n8k16 step (A the 16 rows' r, B 8 distances of the table's columns; FP32 accumulation from
+            // zero). An element reads only its own row and distance, so its bits do not depend on the call's width.
             const int off = wc0 - c0;
-            // r of the lane's row (BF16 pairs), read at each unit with a bias: near ones alone, so no register holds it across the far
-            // units.
-            std::uint32_t rrow[kRelDim / 2] = {};
             if (!far) {
-                const uint4 r0 = *reinterpret_cast<const uint4*>(rp), r1 = *(reinterpret_cast<const uint4*>(rp) + 1);
-                rrow[0] = r0.x, rrow[1] = r0.y, rrow[2] = r0.z, rrow[3] = r0.w, rrow[4] = r1.x, rrow[5] = r1.y, rrow[6] = r1.z, rrow[7] = r1.w;
-            }
-            for (int idx = far ? kBiasColumns : ln >> 4; idx < kBiasColumns - 1; idx += 2) {
-                const uint4* col = reinterpret_cast<const uint4*>(sm.table[off + idx]);
-                const uint4 w0 = col[0], w1 = col[1];
-                const std::uint32_t words[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-                float acc16 = 0.0F;
+                // r of the rows as the A fragment (a row's BF16 pair at dims 2 t4 and 8 + 2 t4), read at each near unit so no
+                // register holds it across the far ones.
+                const std::uint16_t* p0 = a.ws.r + (static_cast<std::size_t>(min(wc0 + g, last_col)) * kHeads + head) * kRelDim;
+                const std::uint16_t* p1 = a.ws.r + (static_cast<std::size_t>(min(wc0 + g + 8, last_col)) * kHeads + head) * kRelDim;
+                const unsigned ra0 = *reinterpret_cast<const unsigned*>(p0 + 2 * t4), ra1 = *reinterpret_cast<const unsigned*>(p1 + 2 * t4);
+                const unsigned ra2 = *reinterpret_cast<const unsigned*>(p0 + 8 + 2 * t4), ra3 = *reinterpret_cast<const unsigned*>(p1 + 8 + 2 * t4);
 #pragma unroll
-                for (int i = 0; i < kRelDim; ++i) {
-                    const std::uint32_t wv = words[i / 2];
-                    const float pv = canon::f32_from_bits((i & 1) != 0 ? (wv & 0xFFFF0000U) : (wv << 16));
-                    const float rv = canon::f32_from_bits((i & 1) != 0 ? (rrow[i / 2] & 0xFFFF0000U) : (rrow[i / 2] << 16));
-                    acc16 = canon::fma_rn(rv, pv, acc16);
+                for (int pair = 0; pair < kBiasColumns / 16; ++pair) {
+                    // ldmatrix x4 trans: dims 0 .. 15 (lane & 15) of distances off + 16 pair + 8 (lane >> 4) .. + 7 (b[0], b[1] the first n8 tile's,
+                    // b[2], b[3] the second's).
+                    unsigned b[4];
+                    ldmatrix_x4_t(b[0], b[1], b[2], b[3], smem_addr(sm.table[0] + table_swz(ln & 15, off + 16 * pair + 8 * (ln >> 4))));
+                    float c[2][4] = {};
+                    mma_bf16(c[0][0], c[0][1], c[0][2], c[0][3], ra0, ra1, ra2, ra3, b[0], b[1]);
+                    mma_bf16(c[1][0], c[1][1], c[1][2], c[1][3], ra0, ra1, ra2, ra3, b[2], b[3]);
+#pragma unroll
+                    for (int tile = 0; tile < 2; ++tile) {
+#pragma unroll
+                        for (int hr = 0; hr < 2; ++hr) {
+                            *reinterpret_cast<unsigned*>(&sm.bias[warp][g + 8 * hr][8 * (2 * pair + tile) + 2 * t4]) =
+                                pack_bf16(canon::f32_to_bf16_rn(c[tile][2 * hr]), canon::f32_to_bf16_rn(c[tile][2 * hr + 1]));
+                        }
+                    }
                 }
-                sm.bias[warp][ln & 15][idx] = canon::f32_to_bf16_rn(acc16);
             }
             __syncwarp();
             // Scores: 8 key tiles of 8.
-            const std::uint16_t* ks = sm.k[stage];
+            [[maybe_unused]] const std::uint16_t* ks = sm.k[stage];
             float sc[8][4];
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
@@ -583,7 +616,11 @@ __global__ void __launch_bounds__(kThreads, 1) attention_prompt_kernel(const Att
                 decode_staged();
             }
         }
-    }
+    };
+    const auto far_unit = [&](int unit) { return p_first - unit * kKeyUnit - 63 >= kRelativeExtent; };
+    int unit            = lo;
+    for (; unit <= hi && far_unit(unit); ++unit) { run_unit.template operator()<true>(unit); }
+    for (; unit <= hi; ++unit) { run_unit.template operator()<false>(unit); }
     pdl::trigger_dependents();
     if (!warp_live) { return; }
     if constexpr (Quantized) {
@@ -671,6 +708,9 @@ void attention_prompt(const AttentionArgs& a, cudaStream_t stream) {
     (void)attribute;
     const bool quantized = detail::quantized_pool(a);
     const bool int8      = a.kv.codec == KvCodec::Int8G64;
+    if (reinterpret_cast<std::uintptr_t>(a.layer.relative_table) % 16 != 0) {
+        throw std::invalid_argument("inkling2 attention_prompt: the relative table needs 16-byte alignment");
+    }
     // The int8 scores read a full visit's pool. A sliding visit is staged as BF16 in a wide call and reads its own ring in a narrow one, so
     // a window's rows keep the BF16 scores at every width. PV16 runs in every instance.
     const bool q8 = int8 && a.layer.full && a.int8_scores;
