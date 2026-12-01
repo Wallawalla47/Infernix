@@ -36,6 +36,9 @@
 #include "ops/offloaded_sparse_moe/nvfp4_a8.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
+#include "ops/w4a4_sparse_moe/expert_math.cuh"
+#include "ops/w4a4_sparse_moe/swiglu_batch.cuh"
+#include "ops/common/four_over_six.cuh"
 
 #include <cuda_runtime.h>
 
@@ -57,6 +60,19 @@ namespace {
 
 constexpr int E = 128, H = 2304, I = 1152, K = moe::kTopK;
 int g_failures = 0;
+
+// The softcaps of the banks the cases build (a CapsGuard sets others: the SwiGLU instances the launches pick by the caps).
+float g_gate_cap = 4.0F, g_up_cap = 25.0F;
+struct CapsGuard {
+    CapsGuard(float gate, float up) {
+        g_gate_cap = gate;
+        g_up_cap   = up;
+    }
+    ~CapsGuard() {
+        g_gate_cap = 4.0F;
+        g_up_cap   = 25.0F;
+    }
+};
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -256,12 +272,12 @@ std::vector<double> down64(const HostBank& b, const Matrix& dn, int e, const std
 
 std::uint16_t swiglu(std::uint16_t g, std::uint16_t u, float gamma) {
     const float gate = canon::bf16_to_f32(g), up = canon::bf16_to_f32(u);
-    const float a    = canon::mul_rn(canon::softcap_c(gate, 4.0F), canon::sigmoid_c(gate));
-    return canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(a, canon::softcap_c(up, 25.0F)), gamma));
+    const float a    = canon::mul_rn(canon::softcap_c(gate, g_gate_cap), canon::sigmoid_c(gate));
+    return canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(a, canon::softcap_c(up, g_up_cap)), gamma));
 }
 
 double swiglu64(double g, double u, double gamma) {
-    return 4.0 * std::tanh(g / 4.0) / (1.0 + std::exp(-g)) * 25.0 * std::tanh(u / 25.0) * gamma;
+    return g_gate_cap * std::tanh(g / g_gate_cap) / (1.0 + std::exp(-g)) * g_up_cap * std::tanh(u / g_up_cap) * gamma;
 }
 
 EntryResult oracle(const HostBank& b, const Matrix& gu, const Matrix& dn, int e, const QuantRow& x, float gamma) {
@@ -538,6 +554,8 @@ Result run(const HostBank& b, const DeviceBank& db, const Call& call, void* work
     bank.experts       = E;
     bank.hidden        = H;
     bank.intermediate  = I;
+    bank.gate_softcap  = g_gate_cap;
+    bank.up_softcap    = g_up_cap;
     moe::moe_dispatch(routing, call.columns, E, ws, nullptr);
     moe::moe_experts(act, routing, bank, ws, d_out, nullptr);
     cuda_check(cudaDeviceSynchronize(), "moe call");
@@ -720,6 +738,8 @@ void a8_case() {
         bank.experts       = E;
         bank.hidden        = H;
         bank.intermediate  = I;
+        bank.gate_softcap  = g_gate_cap;
+        bank.up_softcap    = g_up_cap;
         const moe::Routing routing{d_exp, d_gamma};
         moe::Activations act{d_a8, nullptr, call.columns};
         act.activation = moe::ExpertActivation::A8;
@@ -876,6 +896,8 @@ void a16_case() {
         bank.experts       = E;
         bank.hidden        = H;
         bank.intermediate  = I;
+        bank.gate_softcap  = g_gate_cap;
+        bank.up_softcap    = g_up_cap;
         const moe::Routing routing{d_exp, d_gamma};
         moe::Activations act{d_rows, nullptr, call.columns};
         act.activation = moe::ExpertActivation::A16;
@@ -1140,6 +1162,8 @@ void mx_a16_case() {
         bank.experts       = E;
         bank.hidden        = H;
         bank.intermediate  = I;
+        bank.gate_softcap  = g_gate_cap;
+        bank.up_softcap    = g_up_cap;
         const moe::Routing routing{d_exp, d_gamma};
         moe::Activations act{nullptr, nullptr, call.columns};
         act.activation = moe::ExpertActivation::A16;
@@ -1211,6 +1235,8 @@ void prompt_case(bool a8) {
     bank.experts       = E;
     bank.hidden        = H;
     bank.intermediate  = I;
+    bank.gate_softcap  = g_gate_cap;
+    bank.up_softcap    = g_up_cap;
     struct Out {
         std::vector<std::uint16_t> out, h;
         std::vector<std::uint8_t> plane;
@@ -1345,13 +1371,15 @@ void prompt_case(bool a8) {
         const Out alone = run_prompt(one, false);
         for (int i = 0; i < K * H; ++i) { alone_differ += alone.out[i] != got.out[std::size_t(t) * K * H + i] ? 1 : 0; }
     }
-    // A 4,096-column call (NVFP4: 128-column tiles; experts 0-3 take jobs of 4,096 entries): sampled columns give the
-    // bits they get alone (64-column tiles).
-    int big_alone_differ = 0;
-    {
-        const Call big = make_call(kCapacity, 17, 1.0F);
+    // Wider calls (NVFP4: 128-column tiles from 3,072 columns; MXFP8: the pipelined kernel from its threshold; experts 0-3 take
+    // jobs of the call's columns, so their last tiles are partial: 76, 2 and 4 entries): sampled columns give the bits they
+    // get alone (64-column tiles).
+    int big_alone_differ = 0, big_columns = 0;
+    for (const int width : {1100, 2050, 3076, kCapacity}) {
+        const Call big = make_call(width, 17U + static_cast<std::uint32_t>(width), 1.0F);
         const Out all  = run_prompt(big, false);
-        for (const int t : {0, 1000, 2047, 4095}) {
+        for (int n = 0; n < 12; ++n) {
+            const int t = n * (width - 1) / 11;
             Call one;
             one.columns = 1;
             one.x       = {big.x[t]};
@@ -1359,18 +1387,19 @@ void prompt_case(bool a8) {
             one.gamma.assign(big.gamma.begin() + t * K, big.gamma.begin() + (t + 1) * K);
             const Out alone = run_prompt(one, false);
             for (int i = 0; i < K * H; ++i) { big_alone_differ += alone.out[i] != all.out[std::size_t(t) * K * H + i] ? 1 : 0; }
+            ++big_columns;
         }
     }
     std::printf("%s prompt route (300 columns): h vs FP64 worst %.3e (criterion 2^-6 = %.3e); outputs vs FP64 over the "
                 "kernel's h worst %.3f of the bound (criterion 1); %d outputs of 5 columns differ from the columns alone; "
-                "%ld of %ld checked outputs differ from the narrow route (reported); a 4,096-column call: %d outputs of 4 "
-                "columns differ from the columns alone\n",
+                "%ld of %ld checked outputs differ from the narrow route (reported); calls of 1,100, 2,050, 3,076 and 4,096 columns: %d "
+                "outputs of %d columns differ from the columns alone\n",
                 a8 ? "MXFP8" : "NVFP4", worst_h, std::ldexp(1.0, -6), worst_y, alone_differ, narrow_differ, checked,
-                big_alone_differ);
+                big_alone_differ, big_columns);
     check(worst_h <= std::ldexp(1.0, -6), "prompt route: h is further from FP64 than its criterion");
     check(worst_y <= 1.0, "prompt route: an output is outside its bound from FP64 over the kernel's h");
     check(alone_differ == 0, "prompt route: a column's outputs depend on the call's other columns");
-    check(big_alone_differ == 0, "prompt route: a column of a 4,096-column call differs from the column alone");
+    check(big_alone_differ == 0, "prompt route: a column of a wide call differs from the column alone");
     for (void* p : {static_cast<void*>(db.records), static_cast<void*>(db.amax), static_cast<void*>(db.den), workspace}) {
         cuda_check(cudaFree(p), "cudaFree");
     }
@@ -1549,6 +1578,8 @@ void single_case(bool a8, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core
     bank.experts       = E;
     bank.hidden        = H;
     bank.intermediate  = I;
+    bank.gate_softcap  = g_gate_cap;
+    bank.up_softcap    = g_up_cap;
     std::mt19937 rng(a8 ? 97 : 47);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::vector<std::uint16_t> w(std::size_t(E) * H);
@@ -1823,6 +1854,10 @@ void native_core_case() {
 
 } // namespace
 
+#include "ops/test_w4a4_swiglu.inl"
+#include "ops/test_w4a4_quant.inl"
+#include "ops/test_canon_fast.inl"
+
 INFERNIX_OP_TEST(w4a4_sparse_moe) {
     native_core_case();
     router_case();
@@ -1837,8 +1872,22 @@ INFERNIX_OP_TEST(w4a4_sparse_moe) {
     a16_case();
     a8_case();
     mx_a16_case();
+    swiglu_fast_case();
+    quant_hw_case();
+    canon_fast_case();
     prompt_case(false);
     prompt_case(true);
+    { // softcaps other than the model's 4 and 25: the launches take the other SwiGLU instances (swiglu_caps_exact false)
+        const CapsGuard caps(3.0F, 20.0F);
+        std::printf("softcaps 3 and 20:\n");
+        bank_case(false);
+        bank_case(true);
+        a16_case();
+        a8_case();
+        mx_a16_case();
+        prompt_case(false);
+        prompt_case(true);
+    }
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

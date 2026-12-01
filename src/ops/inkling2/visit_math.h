@@ -3,11 +3,15 @@
 // The scalar arithmetic of Inkling 2's visit chain (docs/maintainer/inkling2_mini-design.md §2.5; the pinned orders of
 // .local NUMERICS "Reduction orders" become the reproducible route's bits): host and device give the same bits, so the
 // tests' emulations and the kernels share one definition. Only IEEE binary32 operations with round-to-nearest-even and
-// explicit fma are used (host translation units compile with -ffp-contract=off).
+// explicit fma are used (host translation units compile with -ffp-contract=off); on the device `Fast` (narrow calls: the
+// visit kernels of visit.cu choose it by width) takes canonical_fast.cuh's straight-line forms of them, the same bits.
 
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/inkling2_visit.h"
 #include "ops/common/canonical_math.h"
+#if defined(__CUDACC__)
+#    include "ops/common/canonical_fast.cuh"
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -51,26 +55,46 @@ INFERNIX_VISIT_HD float tau(std::int32_t position, float alpha = kLogScalingAlph
 
 // A static short conv of one channel: x[0] the current value, x[1..3] the values 1..3 positions back (0 before the
 // sequence or the lane's first position); w[lag] lag-major. fold over lags 3, 2, 1, 0 by fma, then (acc + x) / sqrt(5).
+template <bool Fast = false>
 INFERNIX_VISIT_HD float conv_static(const float (&w)[4], const float (&x)[4]) {
     float acc = 0.0F;
     acc       = canon::fma_rn(w[3], x[3], acc);
     acc       = canon::fma_rn(w[2], x[2], acc);
     acc       = canon::fma_rn(w[1], x[1], acc);
     acc       = canon::fma_rn(w[0], x[0], acc);
-    return canon::div_rn(canon::add_rn(acc, x[0]), 2.2360679774997896964F); // fl32(sqrt 5)
+    const float v = canon::add_rn(acc, x[0]);
+#if defined(__CUDA_ARCH__)
+    if constexpr (Fast) {
+        constexpr float kSqrt5 = 2.2360679774997896964F; // fl32(sqrt 5)
+        return canon::div_const(v, kSqrt5, 1.0F / kSqrt5);
+    }
+#endif
+    return canon::div_rn(v, 2.2360679774997896964F); // fl32(sqrt 5)
 }
 
 // The full layers' dynamic conv: per lag the static tap plus the column's tap of the channel's head, then the fold,
 // then (acc + x) / 3.
+template <bool Fast = false>
 INFERNIX_VISIT_HD float conv_dynamic(const float (&w)[4], const float (&tap)[4], const float (&x)[4]) {
     float acc = 0.0F;
 #pragma unroll
     for (int lag = 3; lag >= 0; --lag) { acc = canon::fma_rn(canon::add_rn(w[lag], tap[lag]), x[lag], acc); }
-    return canon::div_rn(canon::add_rn(acc, x[0]), 3.0F);
+    const float v = canon::add_rn(acc, x[0]);
+#if defined(__CUDA_ARCH__)
+    if constexpr (Fast) { return canon::div_const(v, 3.0F, 1.0F / 3.0F); }
+#endif
+    return canon::div_rn(v, 3.0F);
 }
 
 // A loop message gate's update of one channel: (1 - tanh(f)) x + tanh(g) m, each operation rounded, in that order.
+template <bool Fast = false>
 INFERNIX_VISIT_HD float message_gate(float x, float m, float f, float g) {
+#if defined(__CUDA_ARCH__)
+    if constexpr (Fast) {
+        const float keep = canon::mul_rn(canon::add_rn(1.0F, -canon::tanh_fast(f)), x);
+        return canon::add_rn(keep, canon::mul_rn(canon::tanh_fast(g), m));
+    }
+#endif
     const float keep = canon::mul_rn(canon::add_rn(1.0F, -canon::tanh_c(f)), x);
     return canon::add_rn(keep, canon::mul_rn(canon::tanh_c(g), m));
 }

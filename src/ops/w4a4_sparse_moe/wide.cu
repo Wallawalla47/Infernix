@@ -30,9 +30,11 @@
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert_a16.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert_a8.cuh"
+#include "ops/common/four_over_six.cuh"
 #include "ops/offloaded_sparse_moe/nvfp4_a8.h"
 #include "ops/w4a4_sparse_moe/expert_math.cuh"
 #include "ops/w4a4_sparse_moe/mx_a16_math.cuh"
+#include "ops/w4a4_sparse_moe/swiglu_batch.cuh"
 
 #include <cuda_runtime.h>
 
@@ -144,6 +146,7 @@ __global__ void __launch_bounds__(kGatherThreads)
 }
 
 // g, u = bf16(acc * rs) (rs = (amax_x * amax_w) * rcp), h = swiglu(g, u) * gamma into the entry's BF16 h row.
+template <bool Exact>
 struct GateUpEpilogue {
     const std::int32_t* entries;
     const float* x_amax;
@@ -159,22 +162,49 @@ struct GateUpEpilogue {
         constexpr int kRows = wide::Schedule::kMmaRows;
         const float wa      = w_amax[2 * ctx.expert];
         const float rcp     = detail::nvfp4_rcp(denominators[0]);
+        const detail::SwigluCaps caps = detail::swiglu_caps(gate_cap, up_cap);
+        // Straight-line code for the thread's 2 T columns (the column's loads issued together, an idle column reading the
+        // last one's), every pair's math interleaved, then the stores of the valid columns.
+        int entry[T][2];
+        float rs[T][2], gm[T][2];
 #pragma unroll
         for (int m = 0; m < T; ++m) {
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int column = ctx.warp_m * 16 * T + m * 16 + ctx.group + 8 * half;
-                if (column >= ctx.columns) { continue; }
-                const int entry = entries[ctx.first + column];
-                const float rs  = detail::nvfp4_row_scale(x_amax[entry / kTopK], wa, rcp);
-                const float g   = gamma[entry];
-                std::uint16_t* row = h + static_cast<std::size_t>(entry) * kInter;
+                entry[m][half]   = entries[ctx.first + min(column, ctx.columns - 1)];
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < T; ++m) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                rs[m][half] = detail::nvfp4_row_scale(x_amax[entry[m][half] / kTopK], wa, rcp);
+                gm[m][half] = gamma[entry[m][half]];
+            }
+        }
+        std::uint16_t out[T][2][kRows];
+#pragma unroll
+        for (int m = 0; m < T; ++m) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
 #pragma unroll
                 for (int r = 0; r < kRows; ++r) {
-                    const int i = (ctx.row_block * wide::Schedule::kBlockRows + wide::tile_row(ctx.warp_n, r, ctx.tig)) / 2;
-                    const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], rs));
-                    const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs));
-                    row[i] = detail::swiglu(gate, up, g, gate_cap, up_cap);
+                    const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], rs[m][half]));
+                    const std::uint16_t up   = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs[m][half]));
+                    out[m][half][r]          = detail::swiglu_pick<Exact>(gate, up, gm[m][half], caps);
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < T; ++m) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                if (ctx.warp_m * 16 * T + m * 16 + ctx.group + 8 * half >= ctx.columns) { continue; }
+                std::uint16_t* row = h + static_cast<std::size_t>(entry[m][half]) * kInter;
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    row[(ctx.row_block * wide::Schedule::kBlockRows + wide::tile_row(ctx.warp_n, r, ctx.tig)) / 2] = out[m][half][r];
                 }
             }
         }
@@ -238,6 +268,7 @@ struct A8Shape {
 
 // g, u = nvfp4_a8::row_output(acc, m) with m = fl32(amax_w / denominator), h = the softcapped SwiGLU times gamma into
 // the BF16 h plane row of the tile column's dispatch position.
+template <bool Exact>
 struct GateUpA8Epilogue {
     const std::int32_t* entries;
     const float* gamma;
@@ -249,21 +280,38 @@ struct GateUpA8Epilogue {
     __device__ __forceinline__ void operator()(wide::AccumulatorsA8& acc, const wide::TileContext& ctx) const {
         using S       = wide::ScheduleA8Tall;
         const float m = canon::div_rn(w_amax[2 * ctx.expert], denominators[0]);
+        const detail::SwigluCaps caps = detail::swiglu_caps(gate_cap, up_cap);
+        float gm[S::kMmaTokens][2];
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                gm[mt][half] = gamma[entries[ctx.first + min(wide::a8_tile_column(ctx, mt, half), ctx.columns - 1)]];
+            }
+        }
+        std::uint16_t out[S::kMmaTokens][2][S::kMmaRows];
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                for (int r = 0; r < S::kMmaRows; ++r) {
+                    const std::uint16_t gate = offloaded_moe::nvfp4_a8::row_output(acc[mt][r][2 * half], m);
+                    const std::uint16_t up   = offloaded_moe::nvfp4_a8::row_output(acc[mt][r][2 * half + 1], m);
+                    out[mt][half][r]         = detail::swiglu_pick<Exact>(gate, up, gm[mt][half], caps);
+                }
+            }
+        }
 #pragma unroll
         for (int mt = 0; mt < S::kMmaTokens; ++mt) {
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int column = wide::a8_tile_column(ctx, mt, half);
                 if (column >= ctx.columns) { continue; }
-                const int p      = ctx.first + column;
-                const float gm   = gamma[entries[p]];
-                std::uint16_t* hp = h + static_cast<std::size_t>(p) * kInter;
+                std::uint16_t* hp = h + static_cast<std::size_t>(ctx.first + column) * kInter;
 #pragma unroll
                 for (int r = 0; r < S::kMmaRows; ++r) {
-                    const std::uint16_t gate = offloaded_moe::nvfp4_a8::row_output(acc[mt][r][2 * half], m);
-                    const std::uint16_t up   = offloaded_moe::nvfp4_a8::row_output(acc[mt][r][2 * half + 1], m);
-                    hp[(ctx.row_block * S::kBlockRows + 16 * ctx.warp_n + 8 * r + 2 * ctx.tig) / 2] =
-                        detail::swiglu(gate, up, gm, gate_cap, up_cap);
+                    hp[(ctx.row_block * S::kBlockRows + 16 * ctx.warp_n + 8 * r + 2 * ctx.tig) / 2] = out[mt][half][r];
                 }
             }
         }
@@ -317,6 +365,7 @@ static_assert(A16GateUp::kRowGroups % wide::ScheduleA16::kRowGroups == 0 &&
 // g, u = a16_row_output(S, emax_x, m) with m = fl32(amax_w / denominator) (the narrow route's a16_multiplier), h = the
 // softcapped SwiGLU times gamma into the BF16 h row of the tile column's dispatch position. Sums (wide_expert_a16.cuh):
 // rows 2i and 2i + 1 (gate_i and up_i) in the same thread.
+template <bool Exact>
 struct GateUpA16Epilogue {
     const std::int32_t* entries;
     const std::int32_t* x_emax; // per token
@@ -329,23 +378,48 @@ struct GateUpA16Epilogue {
     __device__ __forceinline__ void operator()(wide::SumsA16& sums, const wide::TileContext& ctx) const {
         using S       = wide::ScheduleA16;
         const float m = canon::div_rn(w_amax[2 * ctx.expert], denominators[0]);
+        const detail::SwigluCaps caps = detail::swiglu_caps(gate_cap, up_cap);
+        int entry[S::kMmaTokens][2], emax[S::kMmaTokens][2];
+        float gm[S::kMmaTokens][2];
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int column = ctx.warp_m * S::kWarpTokens + mt * 16 + ctx.group + 8 * half;
+                entry[mt][half]  = entries[ctx.first + min(column, ctx.columns - 1)];
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                emax[mt][half] = x_emax[entry[mt][half] / kTopK];
+                gm[mt][half]   = gamma[entry[mt][half]];
+            }
+        }
+        std::uint16_t out[S::kMmaTokens][2][S::kMmaRows];
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                for (int r = 0; r < S::kMmaRows; ++r) {
+                    const std::uint16_t gate = canon::a16_row_output(sums[mt][r][2 * half], emax[mt][half], m);
+                    const std::uint16_t up   = canon::a16_row_output(sums[mt][r][2 * half + 1], emax[mt][half], m);
+                    out[mt][half][r]         = detail::swiglu_pick<Exact>(gate, up, gm[mt][half], caps);
+                }
+            }
+        }
 #pragma unroll
         for (int mt = 0; mt < S::kMmaTokens; ++mt) {
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int column = ctx.warp_m * S::kWarpTokens + mt * 16 + ctx.group + 8 * half;
                 if (column >= ctx.columns) { continue; }
-                const int p      = ctx.first + column;
-                const int entry  = entries[p];
-                const int emax   = x_emax[entry / kTopK];
-                const float gm   = gamma[entry];
-                std::uint16_t* hp = h + static_cast<std::size_t>(p) * kInter;
+                std::uint16_t* hp = h + static_cast<std::size_t>(ctx.first + column) * kInter;
 #pragma unroll
                 for (int r = 0; r < S::kMmaRows; ++r) {
-                    const std::uint16_t gate = canon::a16_row_output(sums[mt][r][2 * half], emax, m);
-                    const std::uint16_t up   = canon::a16_row_output(sums[mt][r][2 * half + 1], emax, m);
-                    hp[(ctx.row_block * S::kBlockRows + wide::a16_tile_row(ctx.warp_n, r, ctx.tig)) / 2] =
-                        detail::swiglu(gate, up, gm, gate_cap, up_cap);
+                    hp[(ctx.row_block * S::kBlockRows + wide::a16_tile_row(ctx.warp_n, r, ctx.tig)) / 2] = out[mt][half][r];
                 }
             }
         }
@@ -466,7 +540,7 @@ __global__ void __launch_bounds__(kHWarps * 32, 3) quantize_h_kernel(Workspace w
             x[2 * j]     = canon::f32_from_bits(w[j] << 16);
             x[2 * j + 1] = canon::f32_from_bits(w[j] & 0xFFFF0000U);
         }
-        const canon::FourOverSixBlock q = canon::four_over_six_block(x, r);
+        const canon::FourOverSixBlock q = canon::four_over_six_block_hw(x, r);
         const int position = wide::plane_block(b);
         *reinterpret_cast<uint2*>(dst + 8 * position) = plane_codes(q.code);
         dst[kHCodeBytes + position]                    = q.scale_word;
@@ -508,7 +582,7 @@ struct A8Call {
     std::uint16_t* outputs;
 };
 
-template <bool Down>
+template <bool Down, bool Exact>
 __global__ void __launch_bounds__(kA8Threads, 2) a8_grouped_kernel(const A8Call c) {
     __shared__ __align__(16) A8Smem sm;
     constexpr int kBlocks   = Down ? kInter / 32 : kHidden / 32; // K blocks: 36 or 72
@@ -568,9 +642,8 @@ __global__ void __launch_bounds__(kA8Threads, 2) a8_grouped_kernel(const A8Call 
             for (int b = 0; b < kA8Blocks; ++b) {
 #pragma unroll
                 for (int n = 0; n < 8; ++n) {
-                    const std::uint8_t* col = sm.codes[buf][8 * n + g] + 32 * b;
-                    const unsigned b0 = *reinterpret_cast<const unsigned*>(col + 4 * t);
-                    const unsigned b1 = *reinterpret_cast<const unsigned*>(col + 16 + 4 * t);
+                    unsigned b0, b1; // the entry's bytes 4t .. 4t + 3 and 16 + 4t .. of the block: two 8 x 16-byte rows by one ldmatrix
+                    ops::ldmatrix_x2(b0, b1, ops::smem_addr(sm.codes[buf][8 * n + (lane & 7)] + 32 * b + 16 * ((lane >> 3) & 1)));
                     mma_fp8_e4m3_block_scaled<0, 0>(acc[n][0], acc[n][1], acc[n][2], acc[n][3], a[b].x, a[b].y, a[b].z,
                                                      a[b].w, b0, b1, sfa[b], sm.scales[buf][8 * n + g][b]);
                 }
@@ -592,22 +665,42 @@ __global__ void __launch_bounds__(kA8Threads, 2) a8_grouped_kernel(const A8Call 
             }
         } else {
             // Row 2j is intermediate j's gate, 2j + 1 its up: even-g lanes hold gates, lane + 4 the matching ups.
+            std::uint16_t y[8][4], up[8][4];
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
-                std::uint16_t y[4], up[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { y[i] = canon::f32_to_bf16_rn(acc[n][i]); }
+                for (int i = 0; i < 4; ++i) { y[n][i] = canon::f32_to_bf16_rn(acc[n][i]); }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { up[i] = static_cast<std::uint16_t>(__shfl_down_sync(0xFFFFFFFFU, y[i], 4)); }
-                if ((g & 1) != 0) { continue; }
+                for (int i = 0; i < 4; ++i) { up[n][i] = static_cast<std::uint16_t>(__shfl_down_sync(0xFFFFFFFFU, y[n][i], 4)); }
+            }
+            if ((g & 1) == 0) {
+                const detail::SwigluCaps caps = detail::swiglu_caps(c.gate_cap, c.up_cap);
+                int entry[8][2];
+                float gm[8][2];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int e = 8 * n + 2 * t + (i & 1);
-                    if (e >= count) { continue; }
-                    const int entry = c.ws.entries[first + e];
-                    const int j     = (16 * rg + g + (i < 2 ? 0 : 8)) / 2;
-                    c.ws.h[static_cast<std::size_t>(entry) * kInter + j] =
-                        detail::swiglu(y[i], up[i], c.gamma[entry], c.gate_cap, c.up_cap);
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) { entry[n][b] = c.ws.entries[first + min(8 * n + 2 * t + b, count - 1)]; }
+                }
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) { gm[n][b] = c.gamma[entry[n][b]]; }
+                }
+                std::uint16_t hv[8][4];
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps); }
+                }
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (8 * n + 2 * t + (i & 1) >= count) { continue; }
+                        const int j = (16 * rg + g + (i < 2 ? 0 : 8)) / 2;
+                        c.ws.h[static_cast<std::size_t>(entry[n][i & 1]) * kInter + j] = hv[n][i];
+                    }
                 }
             }
         }
@@ -637,6 +730,226 @@ __global__ void __launch_bounds__(kHWarps * 32) quantize_h_a8_kernel(Workspace w
     }
 }
 
+// ---------------------------------------------------------------------------- MXFP8, the pipelined GEMM of wide calls
+//
+// a8_grouped_kernel's MMAs (a CTA's 16 row groups of 16 rows by the tile's entries, K's 32-blocks in order from +0, the same
+// A fragment of the records' units and B of the entries' codes: the same bits) as a producer / consumer pipeline over 128-entry
+// tiles: 16 consumer warps (a 16-row group each) read weight units and code rows from shared-memory stages of 64 K that the
+// producer warp fills (the units by cp.async.bulk, the code rows by cp.async, whose sources are 8-byte aligned), 3 stages in
+// flight, one CTA an SM. The 128-entry tile reads an expert's weights half as often as a8_grouped_kernel's 64. Persistent
+// CTAs, as the other prompt GEMMs; kM8Columns columns or more. A warp skips the 8-entry groups past the tile's entries.
+
+// The calls of this many columns or more (2026-11-30, forward test, INT8 pools, ABBA, same bits: 4,096 columns 195.4 ->
+// 193.6 ms, 3,072 148.0 -> 146.8, 2,048 104.0 -> 103.2; 1,024 and fewer not faster).
+constexpr int kM8Columns    = 2048;
+constexpr int kM8Tile       = 128;
+static_assert(kM8Tile == wide::ScheduleWide::kBlockTokens); // one plan for both
+constexpr int kM8RowGroups  = 16;
+constexpr int kM8Stages     = 3;
+constexpr int kM8RowBlocks  = 2304 / (16 * kM8RowGroups); // 9
+constexpr int kM8RowStride  = 80;                         // a staged entry row: 64 codes, the 4-byte word of its scales, 12 free
+constexpr int kM8UnitRun    = 2 * kA8Unit;                // a row group's units of one stage
+constexpr int kM8Threads    = (kM8RowGroups + 1) * 32;
+
+struct M8Smem {
+    alignas(128) std::uint8_t rows[kM8Stages][kM8Tile * kM8RowStride];
+    alignas(128) std::uint8_t units[kM8Stages][kM8RowGroups * kM8UnitRun];
+    alignas(8) std::uint64_t full[kM8Stages];
+    alignas(8) std::uint64_t empty[kM8Stages];
+};
+static_assert(sizeof(M8Smem) + 1024 <= 102400 && kM8RowStride % 8 == 0 && kM8UnitRun % 16 == 0);
+
+// The calling thread's cp.async copies so far complete, then it arrives (without incrementing the barrier's pending count, so
+// a barrier initialised for such a producer counts every such arrival).
+__device__ __forceinline__ void cp_async_mbarrier_arrive_noinc(std::uint64_t* barrier) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(barrier)) : "memory");
+}
+
+template <bool Down, bool Exact>
+__global__ void __launch_bounds__(kM8Threads, 1) m8_grouped_kernel(const A8Call c) {
+    constexpr int kK       = Down ? kInter : kHidden;
+    constexpr int kBlocksK = kK / 32;  // 36 or 72 units a row group
+    constexpr int kStagesK = kK / 64;  // 18 or 36 stages
+    extern __shared__ __align__(128) unsigned char m8_shared[];
+    auto& sm       = *reinterpret_cast<M8Smem*>(m8_shared);
+    const int work = c.ws.pass_tiles[1] * kM8RowBlocks;
+    if (static_cast<int>(blockIdx.x) >= work) { return; }
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int s = 0; s < kM8Stages; ++s) {
+            // full: every producer lane's copies (an arrival each) and the weight units' transfer (an arrival with its bytes).
+            cta_mbarrier_init(&sm.full[s], 33);
+            cta_mbarrier_init(&sm.empty[s], kM8RowGroups);
+        }
+        cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 32) { // the producer warp
+        const int lane = static_cast<int>(threadIdx.x);
+        int it         = 0;
+        for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
+            const int tile = w / kM8RowBlocks, rb = w % kM8RowBlocks;
+            const int job = c.ws.tiles[2 * tile], column = c.ws.tiles[2 * tile + 1];
+            const int expert = c.ws.jobs[job];
+            const int first  = c.ws.offsets[expert] + column;
+            const int count  = min(kM8Tile, c.ws.offsets[expert + 1] - first);
+            const std::uint8_t* matrix = c.records + static_cast<std::size_t>(expert) * c.record_stride + (Down ? kA8GateUpBytes : 0) +
+                                         static_cast<std::size_t>(rb) * kM8RowGroups * kBlocksK * kA8Unit;
+            const std::uint8_t* rows[kM8Tile / 32];
+#pragma unroll
+            for (int i = 0; i < kM8Tile / 32; ++i) {
+                const int col = lane + 32 * i;
+                rows[i]       = nullptr;
+                if (col < count) {
+                    const int p = first + col;
+                    rows[i]     = Down ? c.ws.x_plane + static_cast<std::size_t>(p) * kPromptXRowBytes
+                                       : c.x_rows + static_cast<std::size_t>(c.ws.entries[p] / kTopK) * kA8XRowBytes;
+                }
+            }
+#pragma unroll 1
+            for (int s = 0; s < kStagesK; ++s, ++it) {
+                const int stage = it % kM8Stages;
+                if (lane == 0) {
+                    cta_mbarrier_wait(&sm.empty[stage], 1U ^ ((static_cast<unsigned>(it) / kM8Stages) & 1U));
+                    cta_mbarrier_arrive_expect_tx(&sm.full[stage], static_cast<std::uint32_t>(kM8RowGroups * kM8UnitRun));
+                }
+                __syncwarp();
+                // The stage's 64 codes of each entry and the word holding its two UE8M0 bytes (2 s and 2 s + 1 of the row's scales;
+                // the word is the one their pair falls in).
+#pragma unroll
+                for (int i = 0; i < kM8Tile / 32; ++i) {
+                    if (rows[i] == nullptr) { continue; }
+                    std::uint8_t* dst = sm.rows[stage] + (lane + 32 * i) * kM8RowStride;
+#pragma unroll
+                    for (int part = 0; part < 8; ++part) { ops::cp_async<8>(dst + 8 * part, rows[i] + 64 * s + 8 * part); }
+                    ops::cp_async<4>(dst + 64, rows[i] + (Down ? kA8HScales : kHidden) + 4 * (s >> 1));
+                }
+                if (lane < kM8RowGroups) {
+                    wide::bulk_load(sm.units[stage] + lane * kM8UnitRun,
+                                    matrix + (static_cast<std::size_t>(lane) * kBlocksK + 2 * s) * kA8Unit, kM8UnitRun, &sm.full[stage]);
+                }
+                cp_async_mbarrier_arrive_noinc(&sm.full[stage]);
+            }
+        }
+        return;
+    }
+
+    const int consumer = static_cast<int>(threadIdx.x) - 32;
+    const int lane = consumer & 31, warp = consumer >> 5, g = lane >> 2, t = lane & 3;
+    int it = 0;
+#pragma unroll 1
+    for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
+        const int tile = w / kM8RowBlocks, rb = w % kM8RowBlocks;
+        const int job = c.ws.tiles[2 * tile], column = c.ws.tiles[2 * tile + 1];
+        const int expert = c.ws.jobs[job];
+        const int first  = c.ws.offsets[expert] + column;
+        const int count  = min(kM8Tile, c.ws.offsets[expert + 1] - first);
+        const int live   = min((count + 7) / 8, kM8Tile / 8); // the 8-entry groups holding an entry (warp-uniform)
+        const int rg     = rb * kM8RowGroups + warp;
+        float acc[kM8Tile / 8][4];
+#pragma unroll
+        for (int n = 0; n < kM8Tile / 8; ++n) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0F; }
+#pragma unroll 1
+        for (int s = 0; s < kStagesK; ++s, ++it) {
+            const int stage = it % kM8Stages;
+            cta_mbarrier_wait(&sm.full[stage], (static_cast<unsigned>(it) / kM8Stages) & 1U);
+            const std::uint8_t* rows = sm.rows[stage];
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const std::uint8_t* unit = sm.units[stage] + warp * kM8UnitRun + b * kA8Unit;
+                const uint4 a      = *reinterpret_cast<const uint4*>(unit + 16 * lane);
+                const unsigned sfa = unit[512 + ((t & 1) != 0 ? g + 8 : g)];
+#pragma unroll
+                for (int n = 0; n < kM8Tile / 8; ++n) {
+                    if (n >= live) { continue; }
+                    // B by one ldmatrix: a thread's two words are its entry's bytes 4t .. 4t + 3 and 16 + 4t .. of the block (rows of 16 bytes
+                    // by lane: lanes 0-7 give the first half's rows, 8-15 the second's), the two LDS.32 of a8_grouped_kernel's form.
+                    unsigned b0, b1;
+                    ops::ldmatrix_x2(b0, b1, ops::smem_addr(rows + (8 * n + (lane & 7)) * kM8RowStride + 32 * b + 16 * ((lane >> 3) & 1)));
+                    const unsigned sfb = rows[(8 * n + g) * kM8RowStride + 64 + 2 * (s & 1) + b];
+                    mma_fp8_e4m3_block_scaled<0, 0>(acc[n][0], acc[n][1], acc[n][2], acc[n][3], a.x, a.y, a.z, a.w, b0, b1, sfa, sfb);
+                }
+            }
+            fence_reads_before_async_refill();
+            __syncwarp();
+            if (lane == 0) { cta_mbarrier_arrive(&sm.empty[stage]); }
+        }
+        // Accumulator (n, i): row 16 rg + g (+ 8 for i >= 2), entry 8 n + 2 t + (i & 1) of the tile.
+        if constexpr (Down) {
+#pragma unroll
+            for (int n = 0; n < kM8Tile / 8; ++n) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int e = 8 * n + 2 * t + (i & 1);
+                    if (e >= count) { continue; }
+                    const int entry = c.ws.entries[first + e];
+                    c.outputs[static_cast<std::size_t>(entry) * kHidden + 16 * rg + g + (i < 2 ? 0 : 8)] = canon::f32_to_bf16_rn(acc[n][i]);
+                }
+            }
+        } else {
+            // Row 2j is intermediate j's gate, 2j + 1 its up: even-g lanes hold gates, lane + 4 the matching ups; four groups of
+            // 8 entries at a time (the loads together, the math, the stores).
+            const detail::SwigluCaps caps = detail::swiglu_caps(c.gate_cap, c.up_cap);
+#pragma unroll
+            for (int quarter = 0; quarter < 4; ++quarter) {
+                const int n0 = 4 * quarter;
+                std::uint16_t y[4][4], up[4][4];
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { y[n][i] = canon::f32_to_bf16_rn(acc[n0 + n][i]); }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { up[n][i] = static_cast<std::uint16_t>(__shfl_down_sync(0xFFFFFFFFU, y[n][i], 4)); }
+                }
+                if ((g & 1) == 0) {
+                    int entry[4][2];
+                    float gm[4][2];
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                        for (int b = 0; b < 2; ++b) { entry[n][b] = c.ws.entries[first + min(8 * (n0 + n) + 2 * t + b, count - 1)]; }
+                    }
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                        for (int b = 0; b < 2; ++b) { gm[n][b] = c.gamma[entry[n][b]]; }
+                    }
+                    std::uint16_t hv[4][4];
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) { hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps); }
+                    }
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            if (8 * (n0 + n) + 2 * t + (i & 1) >= count) { continue; }
+                            const int j = (16 * rg + g + (i < 2 ? 0 : 8)) / 2;
+                            c.ws.h[static_cast<std::size_t>(entry[n][i & 1]) * kInter + j] = hv[n][i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool Down, bool Exact>
+void launch_m8(const A8Call& call, cudaStream_t stream) {
+    static const bool configured = [] {
+        CUDA_CHECK(cudaFuncSetAttribute(m8_grouped_kernel<Down, Exact>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(sizeof(M8Smem))));
+        CUDA_CHECK(cudaFuncSetAttribute(m8_grouped_kernel<Down, Exact>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+        return true;
+    }();
+    (void)configured;
+    const int ctas = wide::persistent_ctas() / wide::Schedule::kMinBlocksPerSm; // one an SM
+    m8_grouped_kernel<Down, Exact><<<ctas, kM8Threads, sizeof(M8Smem), stream>>>(call);
+}
+
+
 // ---------------------------------------------------------------------------- A16 (--a16-activations), MXFP8 layers
 //
 // W8A16 as a grouped GEMM over a8_grouped_kernel's work (a CTA of 8 warps takes 128 rows, a 16-row group a warp, by a
@@ -663,7 +976,7 @@ struct MxA16Call {
     std::uint16_t* outputs;
 };
 
-template <bool Down>
+template <bool Down, bool Exact>
 __global__ void __launch_bounds__(kA8Threads, 2) mx_a16_grouped_kernel(const MxA16Call c) {
     __shared__ __align__(16) MxA16Smem sm;
     constexpr int kBlocks = Down ? kInter / 32 : kHidden / 32;   // K blocks: 36 or 72
@@ -757,27 +1070,41 @@ __global__ void __launch_bounds__(kA8Threads, 2) mx_a16_grouped_kernel(const MxA
             }
         } else {
             // Row 2j is intermediate j's gate, 2j + 1 its up: even-g lanes hold gates, lane + 4 the matching ups.
+            std::uint16_t y[8][4], up[8][4];
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
-                std::uint16_t y[4], up[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     float sum = acc[0][n][i];
 #pragma unroll
                     for (int ch = 1; ch < kChains; ++ch) { sum = canon::add_rn(sum, acc[ch][n][i]); }
-                    y[i] = canon::f32_to_bf16_rn(sum);
+                    y[n][i] = canon::f32_to_bf16_rn(sum);
                 }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { up[i] = static_cast<std::uint16_t>(__shfl_down_sync(0xFFFFFFFFU, y[i], 4)); }
-                if ((g & 1) != 0) { continue; }
+                for (int i = 0; i < 4; ++i) { up[n][i] = static_cast<std::uint16_t>(__shfl_down_sync(0xFFFFFFFFU, y[n][i], 4)); }
+            }
+            if ((g & 1) == 0) {
+                const detail::SwigluCaps caps = detail::swiglu_caps(c.gate_cap, c.up_cap);
+                float gm[8][2];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int e = 8 * n + 2 * t + (i & 1);
-                    if (e >= count) { continue; }
-                    const int p = first + e;
-                    const int j = (16 * rg + g + (i < 2 ? 0 : 8)) / 2;
-                    c.ws.h[static_cast<std::size_t>(p) * kInter + j] =
-                        detail::swiglu(y[i], up[i], c.gamma[c.ws.entries[p]], c.gate_cap, c.up_cap);
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) { gm[n][b] = c.gamma[c.ws.entries[first + min(8 * n + 2 * t + b, count - 1)]]; }
+                }
+                std::uint16_t hv[8][4];
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { hv[n][i] = detail::swiglu_pick<Exact>(y[n][i], up[n][i], gm[n][i & 1], caps); }
+                }
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (8 * n + 2 * t + (i & 1) >= count) { continue; }
+                        const int j = (16 * rg + g + (i < 2 ? 0 : 8)) / 2;
+                        c.ws.h[static_cast<std::size_t>(first + 8 * n + 2 * t + (i & 1)) * kInter + j] = hv[n][i];
+                    }
                 }
             }
         }
@@ -845,15 +1172,28 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
                                     "columns' A8 rows and a workspace carved for A8, or A16 with the columns' BF16 x "
                                     "(MXFP8) or limb rows and exponents and a workspace carved for A16 (NVFP4)");
     }
+    const bool exact = detail::swiglu_caps_exact(bank.gate_softcap, bank.up_softcap);
     const int entries = x.columns * kTopK;
-    plan_kernel<<<1, kPlanThreads, 0, stream>>>(ws, bank.records, bank.record_stride, bank.experts);
+    // The tiles a call's kernels take: 128 entries in calls of kWideTileColumns columns (NVFP4, ScheduleWide) or
+    // kM8Columns (MXFP8, the pipelined kernel) or more, half the passes over each expert's weights; else 64.
+    const bool wide_tiles = !a8 && !a16 && !mx && x.columns >= kWideTileColumns;
+    const bool m8         = !a8 && !a16 && mx && x.columns >= kM8Columns;
+    if (wide_tiles || m8) {
+        plan_kernel<kM8Tile><<<1, kPlanThreads, 0, stream>>>(ws, bank.records, bank.record_stride, bank.experts);
+    } else {
+        plan_kernel<<<1, kPlanThreads, 0, stream>>>(ws, bank.records, bank.record_stride, bank.experts);
+    }
     check_launch("plan");
     if (a16 && mx) {
         const MxA16Call call{ws, bank.records, bank.record_stride, x.x16, routing.gamma, bank.gate_softcap, bank.up_softcap,
                              outputs};
-        mx_a16_grouped_kernel<false><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        if (exact) {
+            mx_a16_grouped_kernel<false, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        } else {
+            mx_a16_grouped_kernel<false, false><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        }
         check_launch("MXFP8 A16 gate/up");
-        mx_a16_grouped_kernel<true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        mx_a16_grouped_kernel<true, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
         check_launch("MXFP8 A16 down");
         return;
     }
@@ -872,9 +1212,15 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
         call.a16                = true;
         call.x_limbs            = x.rows;
         call.h_rows             = ws.h_limbs;
-        const GateUpA16Epilogue gate_up{ws.entries,        x.emax,           routing.gamma, bank.amax, bank.denominators,
-                                        bank.gate_softcap, bank.up_softcap, ws.h};
-        wide::launch_a16<A16GateUp, GateUpA16Epilogue>(call, 0, gate_up, stream);
+        if (exact) {
+            const GateUpA16Epilogue<true> gate_up{ws.entries,        x.emax,           routing.gamma, bank.amax, bank.denominators,
+                                                  bank.gate_softcap, bank.up_softcap, ws.h};
+            wide::launch_a16<A16GateUp, GateUpA16Epilogue<true>>(call, 0, gate_up, stream);
+        } else {
+            const GateUpA16Epilogue<false> gate_up{ws.entries,        x.emax,           routing.gamma, bank.amax, bank.denominators,
+                                                   bank.gate_softcap, bank.up_softcap, ws.h};
+            wide::launch_a16<A16GateUp, GateUpA16Epilogue<false>>(call, 0, gate_up, stream);
+        }
         check_launch("A16 gate/up");
         encode_h_a16_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
         check_launch("A16 encode h");
@@ -899,9 +1245,15 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
         call.a8                 = true;
         call.x_limbs            = x.rows;
         call.h_rows             = ws.h_a8;
-        const GateUpA8Epilogue gate_up{ws.entries,       routing.gamma,  bank.amax, bank.denominators,
-                                       bank.gate_softcap, bank.up_softcap, ws.h};
-        wide::launch_a8<A8Shape<wide::Matrix::GateUp>, GateUpA8Epilogue, wide::ScheduleA8Tall>(call, 0, gate_up, stream);
+        if (exact) {
+            const GateUpA8Epilogue<true> gate_up{ws.entries,       routing.gamma,  bank.amax, bank.denominators,
+                                                 bank.gate_softcap, bank.up_softcap, ws.h};
+            wide::launch_a8<A8Shape<wide::Matrix::GateUp>, GateUpA8Epilogue<true>, wide::ScheduleA8Tall>(call, 0, gate_up, stream);
+        } else {
+            const GateUpA8Epilogue<false> gate_up{ws.entries,       routing.gamma,  bank.amax, bank.denominators,
+                                                  bank.gate_softcap, bank.up_softcap, ws.h};
+            wide::launch_a8<A8Shape<wide::Matrix::GateUp>, GateUpA8Epilogue<false>, wide::ScheduleA8Tall>(call, 0, gate_up, stream);
+        }
         check_launch("A8 gate/up");
         // h's BF16 plane (dispatch order) as A8 rows, by the codec the x rows took.
         const Tensor h(ws.h, DType::BF16, {kInter, entries});
@@ -915,11 +1267,28 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
     if (bank.format == ExpertFormat::Mxfp8) {
         const A8Call call{ws, bank.records, bank.record_stride, x.rows, routing.gamma, bank.gate_softcap, bank.up_softcap,
                           outputs};
-        a8_grouped_kernel<false><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        if (m8) {
+            if (exact) {
+                launch_m8<false, true>(call, stream);
+            } else {
+                launch_m8<false, false>(call, stream);
+            }
+            check_launch("MXFP8 pipelined gate/up");
+            quantize_h_a8_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
+            check_launch("MXFP8 quantize h");
+            launch_m8<true, true>(call, stream);
+            check_launch("MXFP8 pipelined down");
+            return;
+        }
+        if (exact) {
+            a8_grouped_kernel<false, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        } else {
+            a8_grouped_kernel<false, false><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        }
         check_launch("MXFP8 gate/up");
         quantize_h_a8_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
         check_launch("MXFP8 quantize h");
-        a8_grouped_kernel<true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
+        a8_grouped_kernel<true, true><<<a8_ctas(), kA8Threads, 0, stream>>>(call);
         check_launch("MXFP8 down");
         return;
     }
@@ -927,14 +1296,8 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
     gather_x_kernel<<<gather_ctas, kGatherThreads, 0, stream>>>(x.rows, ws, entries);
     check_launch("gather x");
 
-    // Calls of kWideTileColumns columns or more: 128-column tiles (ScheduleWide, planned again with 128-row tensor-map
-    // boxes), half the passes over each expert's weights; narrower calls 64-column tiles (ScheduleScaleTable).
-    const bool wide_tiles = x.columns >= kWideTileColumns;
-    if (wide_tiles) {
-        plan_kernel<wide::ScheduleWide::kBlockTokens><<<1, kPlanThreads, 0, stream>>>(ws, bank.records, bank.record_stride,
-                                                                                       bank.experts);
-        check_launch("plan (128-column tiles)");
-    }
+    // Calls of kWideTileColumns columns or more: 128-column tiles (ScheduleWide), planned above, with 128-row tensor-map
+    // boxes; narrower calls 64-column tiles (ScheduleScaleTable).
     const wide::Descriptors descriptors =
         wide_tiles ? make_descriptors<wide::ScheduleWide>(ws) : make_descriptors(ws);
     wide::Call call{};
@@ -959,12 +1322,19 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
         call.descriptors   = &host_descriptors();
     }
 #endif
-    const GateUpEpilogue gate_up{ws.entries,   x.amax,          routing.gamma, bank.amax, bank.denominators,
-                                 bank.gate_softcap, bank.up_softcap, ws.h};
-    if (wide_tiles) {
-        wide::launch<wide::Matrix::GateUp, wide::ScheduleWide, G>(call, 0, gate_up, stream);
+    const auto launch_gate_up = [&](const auto& gate_up) {
+        if (wide_tiles) {
+            wide::launch<wide::Matrix::GateUp, wide::ScheduleWide, G>(call, 0, gate_up, stream);
+        } else {
+            wide::launch<wide::Matrix::GateUp, wide::ScheduleScaleTable, G>(call, 0, gate_up, stream);
+        }
+    };
+    if (exact) {
+        launch_gate_up(GateUpEpilogue<true>{ws.entries, x.amax, routing.gamma, bank.amax, bank.denominators, bank.gate_softcap,
+                                            bank.up_softcap, ws.h});
     } else {
-        wide::launch<wide::Matrix::GateUp, wide::ScheduleScaleTable, G>(call, 0, gate_up, stream);
+        launch_gate_up(GateUpEpilogue<false>{ws.entries, x.amax, routing.gamma, bank.amax, bank.denominators, bank.gate_softcap,
+                                             bank.up_softcap, ws.h});
     }
     check_launch("gate/up");
     quantize_h_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);

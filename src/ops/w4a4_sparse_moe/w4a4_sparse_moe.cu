@@ -26,6 +26,7 @@
 #include "ops/common/a4_mma.cuh"
 #include "ops/common/a4_native.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/common/four_over_six.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/ggml/ggml_a8_mma.cuh"
@@ -35,6 +36,7 @@
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
 #include "ops/w4a4_sparse_moe/expert_math.cuh"
+#include "ops/w4a4_sparse_moe/swiglu_batch.cuh"
 #include "ops/w4a4_sparse_moe/mx_a16_math.cuh"
 
 #include <cuda_runtime.h>
@@ -99,7 +101,10 @@ struct Shape {
 
 __device__ __forceinline__ float bf16f(std::uint16_t v) { return canon::bf16_to_f32(v); }
 
-using detail::swiglu;
+// detail::swiglu's bits (swiglu_batch.cuh), straight-line at the model's softcaps.
+__device__ __forceinline__ std::uint16_t swiglu(std::uint16_t g, std::uint16_t u, float gamma, float gate_cap, float up_cap) {
+    return detail::swiglu_any(g, u, gamma, gate_cap, up_cap);
+}
 
 __device__ __forceinline__ std::uint64_t global_ns() {
     std::uint64_t now;
@@ -590,10 +595,10 @@ __global__ void __launch_bounds__(kGuThreads) gate_up_a4_kernel(Args a) {
             }
         }
         const float other = __shfl_xor_sync(0xFFFFFFFFU, mag, 1);
-        const canon::FourOverSixWords words = canon::four_over_six_words(other > mag ? other : mag, row);
+        const canon::FourOverSixWords words = canon::four_over_six_words_hw(other > mag ? other : mag, row);
         std::uint8_t c6[8], c4[8];
-        const float e6 = canon::four_over_six_half(xv, words.six, row, c6);
-        const float e4 = canon::four_over_six_half(xv, words.four, row, c4);
+        const float e6 = canon::four_over_six_half_hw(xv, words.six, row, c6);
+        const float e4 = canon::four_over_six_half_hw(xv, words.four, row, c4);
         const float p6 = __shfl_xor_sync(0xFFFFFFFFU, e6, 1), p4 = __shfl_xor_sync(0xFFFFFFFFU, e4, 1);
         const float err6 = half == 0 ? canon::add_rn(e6, p6) : canon::add_rn(p6, e6);
         const float err4 = half == 0 ? canon::add_rn(e4, p4) : canon::add_rn(p4, e4);
@@ -1906,10 +1911,10 @@ __global__ void __launch_bounds__(kSingleThreads, 1) single_kernel(const SingleA
                 }
             }
             const float other = __shfl_xor_sync(0xFFFFFFFFU, mag, 1);
-            const canon::FourOverSixWords words = canon::four_over_six_words(other > mag ? other : mag, fos);
+            const canon::FourOverSixWords words = canon::four_over_six_words_hw(other > mag ? other : mag, fos);
             std::uint8_t c6[8], c4[8];
-            const float e6 = canon::four_over_six_half(xv, words.six, fos, c6);
-            const float e4 = canon::four_over_six_half(xv, words.four, fos, c4);
+            const float e6 = canon::four_over_six_half_hw(xv, words.six, fos, c6);
+            const float e4 = canon::four_over_six_half_hw(xv, words.four, fos, c4);
             const float p6 = __shfl_xor_sync(0xFFFFFFFFU, e6, 1), p4 = __shfl_xor_sync(0xFFFFFFFFU, e4, 1);
             const float err6 = half == 0 ? canon::add_rn(e6, p6) : canon::add_rn(p6, e6);
             const float err4 = half == 0 ? canon::add_rn(e4, p4) : canon::add_rn(p4, e4);

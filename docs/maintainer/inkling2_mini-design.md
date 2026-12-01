@@ -1657,10 +1657,20 @@ route.
   after 32,768 positions 329.6 → 316.5; BF16 pools there 307.9 → 304.5. The epilogue
   (the SwiGLU's canonical transcendentals, the h and output stores) is ~23 % of a 4,096-column call's experts: knocking
   it out (MMAs kept) gave 1,139 against 1,476 µs a layer call (op bench, 4 layers, cold L2); the stage fill alone
-  909. The MXFP8 layers run a grouped block-scaled FP8
+  909 (the epilogue's share before the straight-line SwiGLU below). The MXFP8 layers run a grouped block-scaled FP8
   GEMM (m16n8k32 `mxf8f6f4`, the record's units as A fragments; h's MXFP8 groups by warp into the row the layer's
   input plane frees; outputs within half a BF16 ulp plus the FP32 sum's bound of FP64 over the kernel's h: worst
-  0.990; 2 of 129,024 checked outputs differ from the decode route).
+  0.990; 2 of 129,024 checked outputs differ from the decode route). Calls of 2,048 columns or more (`kM8Columns`, 2026-11-30) run
+  the same MMAs as a producer / consumer pipeline over 128-entry tiles (`m8_grouped_kernel`: 16 consumer warps, a 16-row group each, read
+  the units and code rows of 64 K a stage from shared memory, three stages in flight, one CTA an SM; a producer warp copies the units by
+  cp.async.bulk and the code rows, 8-byte aligned, by cp.async), same bits: 4,096 columns 195.4 → 193.6 ms a call, 3,072 148.0 →
+  146.8, 2,048 104.0 → 103.2, `--a8-activations` 4,096 273.7 → 271.9, 3,968 after 32,768 positions 272.0 → 270.5; 1,024 and fewer
+  columns gain nothing. Both MXFP8 kernels read their B fragments by one ldmatrix.x2 (2026-12-01) instead of two 4-byte loads, the same
+  register contents: ncu put 35 % of the pipelined kernel's samples on the shared-memory queue; 4,096 columns 192.9 → 192.4 ms, 3,072
+  146.5 → 146.1, 2,048 103.4 → 103.1, 1,024 63.25 → 63.11, 128 27.1 → 26.9. Each call plans its tiles once (64 or 128 entries, as its kernels
+  take them). With the straight-line math below
+  the whole package against the build before it (the same hashes): 4,096 columns 200.7 → 193.1 ms, 2,048 107.4 → 103.3; served
+  (infernix_bench, INT8 KV, DSpark, pp4096 + 256) prefill 20,115 → 20,918 tok/s, decode 262.9 → 269.0; 64K prefill 13,960 → 14,390.
 - **Attention.** `attention_prompt`: the decode route's prologue, then a CTA of 12 warps per (64 columns, KV head) over
   each row's fixed absolute 64-key units in ascending order: S = q kᵀ by BF16 MMA, the decode route's bias (the fma fold
   over r P, from a per-unit shared copy of the table's columns), online softmax in base 2, p rounded to FP16 for P V by
@@ -1672,6 +1682,28 @@ route.
   1,462 MiB at 4,096 against 318 MiB at 512); pp32 / pp128 / pp512: 1,165 / 3,823 / 10,238; `--q8-weights` pp2048
   16,014.5. One prompt call on each route (forward test): 32 columns 26.0 against 32.9 ms on the decode route, 128
   30.0 against 97.9, 512 46.3 against 351.8.
+
+**Straight-line scalar math (2026-11-30, the same bits on every route).** SASS stall samples of the prompt gate/up GEMM (ncu) put
+43 % of its executed instructions in the epilogue, mostly the SwiGLU's canonical transcendentals compiled a pair at a time behind a
+branch a range check, a sigmoid sign, a tanh range and a division's slow path, so lanes that disagree run both sides and no two
+pairs of a thread overlap. `swiglu_batch.cuh` forms the same value without them: one `exp` serves both signs of the sigmoid
+(`exp_c` at -|g|), tanh's two ranges and its ±1 are selects, and the divisions are refined reciprocals with one correction (an
+infinite input and -0 kept); the prompt gate/up epilogues (A4, A8, A16, the MXFP8 and MXFP8-A16 grouped kernels) issue a
+thread's loads together, then one block of straight-line math, then the valid columns' stores, and the decode expert kernels use it
+too. A bank's softcaps other than 4 and 25 (the model's) take expert_math.cuh's swiglu: the quotient by the cap is div_rn's only at
+those two (the op test checks all 65,536 gates and ups there against the old factors, and 8M random triples). The four-over-six
+quantizers of h and of the experts' x (`four_over_six.cuh`) use the E2M1 and E4M3 conversion instructions
+(cvt.rn.satfinite): the op test compares every non-NaN binary32 (either operand of the pair; non-negative for E4M3) and 4M
+blocks with the canonical encoders, bit for bit. The prompt and decode expert kernels, `quantize_h`, the visit's x rows and the
+MXFP8 and limb paths are the users; lossless and Flash-Next keep the canonical code. Narrow calls (`kFastColumns` = 256) also
+take straight-line forms of the visit chain's convs, message gates and softmax exponentials (`canonical_fast.cuh`: tanh_fast,
+sigmoid_fast, exp_nonpos and the constant divisions equal the canonical functions on every non-NaN binary32, exhaustively):
+a wide call's uniform branches make them slower there (4,096 columns +0.4 %), a narrow one's latency-bound kernels gain.
+Measured against the build before (forward test, INT8 pools, ABBA, the same hashes): prefill 4,096 columns 200.6 → 194.7 ms, 2,048
+107.4 → 103.7, 512 43.6 → 42.2, 128 27.7 → 27.0, 1 11.8 → 11.0; decode rounds at context 4,096 w1 4.931 → 4.757 ms, w2 6.109 →
+5.948, w4 7.558 → 7.436, w8 9.634 → 9.517. Served (infernix_bench, INT8 KV, DSpark, pp4096 + 256): prefill 20,138 → 20,716
+tok/s, decode 263.1 → 268.5; 64K prefill 13,967 → 14,290. A8 prompts 277.3 → 273.3 ms
+(4,096 columns), A16 388.6 → 385.8. The caps' form is chosen at launch (`swiglu_caps_exact`, kernel instances), not in the kernel.
 
 **The decode route's projections (2026-11-21).** Decode, verification and forced-token calls run the fused projections
 (K2, W_o, the gates' downs and forget/gain; BF16 storage) on `projections_dmma`: K's 32-blocks in S equal runs, each

@@ -106,6 +106,13 @@ Columns the_call() {
     return c;
 }
 
+// the_call's columns and then padding columns (lane -1) up to `columns`: a call of more than 256 columns takes the kernels' wide instances.
+Columns padded_call(int columns) {
+    Columns c = the_call();
+    while (c.size() < columns) { c.lane.push_back(-1), c.pos.push_back(0); }
+    return c;
+}
+
 struct DeviceMap {
     int* lane = nullptr;
     int* pos  = nullptr;
@@ -418,7 +425,7 @@ struct EntryResult {
 
 // Runs visit_entry over the columns `subset` of the call (in that order) as one call, with the device ring `d_ring`.
 EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns& all, const std::vector<int>& subset,
-                      std::uint16_t* d_ring) {
+                      std::uint16_t* d_ring, std::uint16_t* d_history = nullptr) {
     const int T = static_cast<int>(subset.size());
     Columns c;
     c.first = all.first;
@@ -455,7 +462,7 @@ EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns&
     a.columns = T;
     a.map     = map.map();
     if (cfg.tail) {
-        a.tail     = {d_experts, d_cand, d_conv, {d_ring, H, std::int64_t{R} * H}};
+        a.tail     = {d_experts, d_cand, d_conv, {d_ring, H, std::int64_t{R} * H, d_history, std::int64_t{ik::kHistorySlots} * H}};
         a.tail_out = d_tail_out;
     }
     a.input = !cfg.tail || cfg.restart ? d_input : nullptr;
@@ -675,6 +682,59 @@ void entry_case(const EntryConfig& cfg, std::uint32_t seed) {
     cudaFree(d_ring);
 }
 
+// A call of more than 256 columns (the other kernel form) with a history snapshot (as prompt calls pass: a lane of more than 29
+// columns), against the first 64 columns alone in call order (the narrow form).
+Columns wide_call() {
+    Columns c;
+    for (int p = 0; p < 160; ++p) { c.lane.push_back(0), c.pos.push_back(p); }
+    for (int p = 6; p < 106; ++p) { c.lane.push_back(1), c.pos.push_back(p); }
+    for (int p = 140; p < 180; ++p) { c.lane.push_back(2), c.pos.push_back(p); }
+    return c;
+}
+
+void wide_entry_case(const EntryConfig& cfg, std::uint32_t seed) {
+    const Columns call = wide_call();
+    const int T        = call.size();
+    const EntryData d  = entry_data(cfg, T, seed);
+    auto* d_ring       = upload(d.ring);
+    std::vector<int> all(T);
+    for (int t = 0; t < T; ++t) { all[t] = t; }
+    // A lane of more than kMaxLaneColumns columns passes a snapshot of its history rows, which the kernels read after their wait.
+    HostRing ring0 = d.ring;
+    std::vector<std::uint16_t> snapshot(static_cast<std::size_t>(kLanes) * ik::kHistorySlots * H, 0);
+    for (int lane = 0; lane < kLanes; ++lane) {
+        const auto first_column = std::find(call.lane.begin(), call.lane.end(), lane) - call.lane.begin();
+        for (int k = 1; k < 4; ++k) {
+            const int pos = call.pos[first_column] - k;
+            if (pos < call.first[lane]) { continue; }
+            std::copy_n(ring_at(ring0, lane, pos), H, snapshot.data() + (std::size_t(lane) * ik::kHistorySlots + pos % ik::kHistorySlots) * H);
+        }
+    }
+    auto* d_history = upload(snapshot);
+    const EntryResult wide = run_entry(cfg, d, call, all, d_ring, d_history);
+    Tally narrow{"  300 columns against 72 alone"};
+    upload_to(d_ring, d.ring);
+    std::vector<int> alone_columns;
+    for (int t = 0; t < 64; ++t) { alone_columns.push_back(t); } // lane 0
+    for (int t = 160; t < 164; ++t) { alone_columns.push_back(t); } // lane 1's first columns (first = 5: the history row 5)
+    for (int t = 260; t < 264; ++t) { alone_columns.push_back(t); } // lane 2's (history rows 139, 138, 137)
+    for (const int t : alone_columns) {
+        const EntryResult one = run_entry(cfg, d, call, {t}, d_ring);
+        exact(narrow, one.tail_out.data(), wide.tail_out.data() + std::size_t(t) * H, H);
+        if (!cfg.messages) {
+            for (int i = 0; i < 3; ++i) { exact(narrow, one.x[i].data(), wide.x[i].data() + std::size_t(t) * H, H); }
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                exact(narrow, one.gate_input.data() + std::size_t(k) * 2 * H,
+                      wide.gate_input.data() + (std::size_t(k) * T + t) * 2 * H, 2 * H);
+            }
+        }
+    }
+    narrow.report();
+    cudaFree(d_history);
+    cudaFree(d_ring);
+}
+
 // ---------------------------------------------------------------------------- mlp_entry and gate_exit
 
 struct MlpConfig {
@@ -687,8 +747,8 @@ struct MlpConfig {
     bool a8  = false; // the experts' rows as A8 rows
 };
 
-void mlp_case(const MlpConfig& cfg, std::uint32_t seed) {
-    const Columns call = the_call();
+void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
+    const Columns call = columns > 0 ? padded_call(columns) : the_call();
     const int T        = call.size();
     Rng rng(seed);
     const auto o     = rng.bf16(static_cast<std::size_t>(T) * H, 0.5F);
@@ -862,8 +922,7 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed) {
 }
 
 void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format, const char* name, std::uint32_t seed,
-               bool a16 = false, bool a8x = false) {
-    constexpr int T = 7;
+               bool a16 = false, bool a8x = false, int T = 7) {
     Rng rng(seed);
     const int planes = shared_x ? 1 : kinds;
     const auto mixed = rng.f32(static_cast<std::size_t>(planes) * T * H, 1.0F);
@@ -992,6 +1051,10 @@ INFERNIX_OP_TEST(inkling2_visit) {
     entry_case({"visit_entry full, 3 blocks, restart", true, true, false, 3, 3, false}, 23);
     entry_case({"visit_entry sliding messages, 4 blocks", true, false, false, 1, 4, true}, 24);
     entry_case({"visit_entry full messages, 1 block", true, false, false, 3, 1, true}, 25);
+    wide_entry_case({"visit_entry sliding, 2 blocks", true, false, false, 1, 2, false}, 31);
+    wide_entry_case({"visit_entry full, 3 blocks, restart", true, true, false, 3, 3, false}, 32);
+    wide_entry_case({"visit_entry sliding messages, 4 blocks", true, false, false, 1, 4, true}, 33);
+    wide_entry_case({"visit_entry full messages, 1 block", true, false, false, 3, 1, true}, 34);
     mlp_case({"mlp_entry NVFP4, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 31);
     mlp_case({"mlp_entry MXFP8 boundary, 3 blocks", true, 3, false, moe::ExpertFormat::Mxfp8}, 32);
     mlp_case({"mlp_entry messages, 4 blocks", false, 4, true, moe::ExpertFormat::Nvfp4FourOverSix}, 33);
@@ -1000,6 +1063,12 @@ INFERNIX_OP_TEST(inkling2_visit) {
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4", 43);
     gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8", 44);
     mlp_case({"mlp_entry NVFP4 A16, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix, true}, 34);
+    // Calls of more than 256 columns take the kernels' other scalar forms (kFastColumns).
+    mlp_case({"mlp_entry NVFP4, 2 blocks, 300 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 36, 300);
+    mlp_case({"mlp_entry messages, 4 blocks, 300 columns", false, 4, true, moe::ExpertFormat::Nvfp4FourOverSix}, 37, 300);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 300 columns", 47, false, false, 300);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4, 300 columns", 48, false, false, 300);
+    gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8, 300 columns", 49, false, false, 300);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16", 45, true);
     mlp_case({"mlp_entry NVFP4 A8, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix, false, true}, 35);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8", 46, false, true);

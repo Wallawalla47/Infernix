@@ -11,6 +11,7 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/common/four_over_six.cuh"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/inkling2/column.cuh"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
@@ -205,7 +206,7 @@ constexpr int kPartial = kMaxSources - 1;
 
 // src: group A's `blocks` completed blocks at 0 .. blocks - 1 and its partial at kPartial (unused slots zero),
 // group B's sources at kMaxSources ..; normalized in place. Slot order is source order.
-template <int QA, int QB>
+template <int QA, int QB, bool Fast = false>
 __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], int blocks,
                                             const float (&q)[Mix<QA, QB>::kQ][8], float (&out)[Mix<QA, QB>::kQ][8],
                                             float (&s1)[Mix<QA, QB>::kS][kWarpsH],
@@ -254,7 +255,11 @@ __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], in
 #pragma unroll
         for (int s = 0; s < kMax; ++s) {
             if (active(s)) {
-                p[s] = canon::exp_c(canon::add_rn(p[s], -m));
+                if constexpr (Fast) {
+                    p[s] = canon::exp_nonpos(canon::add_rn(p[s], -m));
+                } else {
+                    p[s] = canon::exp_c(canon::add_rn(p[s], -m));
+                }
                 den  = canon::add_rn(den, p[s]);
             }
         }
@@ -284,12 +289,13 @@ using detail::Source;
 using detail::writes_ring;
 
 // The static conv of the thread's 8 channels: taps w[lag][j], values x[lag][j] (lag 0 the current position).
+template <bool Fast = false>
 __device__ __forceinline__ void conv8(const float (&w)[4][8], const float (&x)[4][8], float (&out)[8]) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const float wj[4] = {w[0][j], w[1][j], w[2][j], w[3][j]};
         const float xj[4] = {x[0][j], x[1][j], x[2][j], x[3][j]};
-        out[j]            = conv_static(wj, xj);
+        out[j]            = conv_static<Fast>(wj, xj);
     }
     round8(out);
 }
@@ -360,6 +366,7 @@ __device__ __forceinline__ void ring_history(const Ring& ring, const ColumnMap& 
 
 // The MLP tail of the previous visit for column col: out = bf16(cand + bf16(conv(combined))), the combined output
 // written to the ring. hist: ring_history's rows of tail.ring.
+template <bool Fast = false>
 __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
                                          const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
                                          float (&out)[8]) {
@@ -374,7 +381,7 @@ __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& m
         }
     }
     float m[8];
-    conv8(w, x, m);
+    conv8<Fast>(w, x, m);
     float cand[8];
     unpack8(rows.cand, cand);
 #pragma unroll
@@ -385,6 +392,7 @@ __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& m
 
 // mlp_tail in the entry's cut instances (--ablate): the conv's output is cut before the add, the ring keeping the uncut
 // combined output. A function of its own, so the plain instances' code is mlp_tail's alone.
+template <bool Fast = false>
 __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
                                              const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
                                              float (&out)[8], const float* direction, float alpha,
@@ -400,7 +408,7 @@ __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMa
         }
     }
     float m[8];
-    conv8(w, x, m);
+    conv8<Fast>(w, x, m);
     cut8(m, direction, alpha, scratch);
     float cand[8];
     unpack8(rows.cand, cand);
@@ -492,10 +500,10 @@ __device__ __forceinline__ void quantize_row(const float (&v)[8], const ExpertRo
         // adds the two half-trees, the top level of the block's error tree (canon::four_over_six_block's bits).
         const bool even = (g & 1) == 0;
         const float o   = __shfl_xor_sync(kAll, a, 1);
-        const canon::FourOverSixWords w = canon::four_over_six_words(o > a ? o : a, row);
+        const canon::FourOverSixWords w = canon::four_over_six_words_hw(o > a ? o : a, row);
         std::uint8_t c6[8], c4[8];
-        const float e6 = canon::four_over_six_half(v, w.six, row, c6);
-        const float e4 = canon::four_over_six_half(v, w.four, row, c4);
+        const float e6 = canon::four_over_six_half_hw(v, w.six, row, c6);
+        const float e4 = canon::four_over_six_half_hw(v, w.four, row, c4);
         const float p6 = __shfl_xor_sync(kAll, e6, 1), p4 = __shfl_xor_sync(kAll, e4, 1);
         const float err6 = even ? canon::add_rn(e6, p6) : canon::add_rn(p6, e6);
         const float err4 = even ? canon::add_rn(e4, p4) : canon::add_rn(p4, e4);
@@ -552,7 +560,7 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const std::int32_t* tok
 
 // visit_entry and final_mix. Layer0: the input unmixed; NQ: the attention mix's queries; Messages: loop passes 2-3;
 // Args = EntryCutArgs: the tail's conv output cut (--ablate), a separate instance.
-template <int NQ, bool Messages, bool Layer0, class Args = EntryArgs>
+template <int NQ, bool Messages, bool Layer0, class Args = EntryArgs, bool Fast = false>
 __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
     constexpr bool kCut = std::is_same_v<Args, EntryCutArgs>;
     constexpr int QA = NQ, QB = Messages ? 3 : 0;
@@ -629,9 +637,9 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
     if (tail) {
         if constexpr (kCut) {
             __shared__ float s_cut[1][kWarpsH];
-            mlp_tail_cut(a.tail, a.map, col, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha, &s_cut);
+            mlp_tail_cut<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha, &s_cut);
         } else {
-            mlp_tail(a.tail, a.map, col, c, conv, trows, hist, tail_h);
+            mlp_tail<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h);
         }
         store8(a.tail_out + row, tail_h);
 #pragma unroll
@@ -671,7 +679,7 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
                 }
             }
         }
-        mix_columns<QA, QB>(src, a.blocks.count, q, out, s1, s2);
+        mix_columns<QA, QB, Fast>(src, a.blocks.count, q, out, s1, s2);
     }
 
     float sq[NQ + QB];
@@ -724,7 +732,7 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
 }
 
 // Args = MlpEntryCutArgs: the post-attention conv's output cut (--ablate), a separate instance.
-template <bool Messages, class Args = MlpEntryArgs>
+template <bool Messages, class Args = MlpEntryArgs, bool Fast = false>
 __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
     constexpr bool kCut = std::is_same_v<Args, MlpEntryCutArgs>;
     constexpr int QB = Messages ? 1 : 0;
@@ -788,7 +796,7 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
         }
     }
     float attn[8];
-    conv8(conv, x, attn);
+    conv8<Fast>(conv, x, attn);
     if (writes_ring(a.map, col)) { store8(ring_row(a.ring, col.lane, col.pos) + c, x[0]); }
     if constexpr (kCut) {
         __shared__ float s_cut[1][kWarpsH];
@@ -823,7 +831,7 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
         for (int s = 0; s < 2; ++s) { unpack8(rmsg[s], src[kMaxSources + s]); }
     }
     float out[M::kQ][8];
-    mix_columns<1, QB>(src, a.blocks.count, q, out, s1, s2);
+    mix_columns<1, QB, Fast>(src, a.blocks.count, q, out, s1, s2);
 
     float sq[1 + QB];
 #pragma unroll
@@ -855,6 +863,7 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
 }
 
 // One CTA per (column, kind): a kind's gating and norm need only its own vectors, so the kinds run side by side.
+template <bool Fast = false>
 __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs a) {
     __shared__ float s1[1][kWarpsH];
     __shared__ float s2[kWarpsH];
@@ -876,7 +885,7 @@ __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs 
     load8(fg + c, f);
     load8(fg + kHidden + c, g);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { x[j] = message_gate(xv[j], m[j], f[j], g[j]); }
+    for (int j = 0; j < 8; ++j) { x[j] = message_gate<Fast>(xv[j], m[j], f[j], g[j]); }
     float sq[1] = {fold8(x, x)};
     cta_sum<1>(sq, s1);
     const float r = rms_factor(sq[0], static_cast<float>(kHidden));
@@ -948,6 +957,11 @@ void check_rows(const ExpertRows& rows, const char* op) {
     }
 }
 
+// Calls of at most this many columns take the straight-line forms of the visit's scalar math (canonical_fast.cuh): a narrow call's
+// latency-bound kernels gain (2026-11-30: a decode round at context 4,096 1.0 % at one column), a wide one's do not
+// (4,096 columns +0.4 %).
+constexpr std::int32_t kFastColumns = 256;
+
 pdl::LaunchConfig columns_launch(std::int32_t columns, cudaStream_t stream) {
     return {dim3(static_cast<unsigned>(columns)), dim3(kThreads), 0, stream};
 }
@@ -955,15 +969,27 @@ pdl::LaunchConfig columns_launch(std::int32_t columns, cudaStream_t stream) {
 template <class Args>
 void launch_entry(const Args& a, cudaStream_t stream) {
     const bool messages = a.message_queries != nullptr;
+    const bool fast     = a.columns <= kFastColumns;
     const auto config   = columns_launch(a.columns, stream);
     if (a.queries == nullptr) {
-        CUDA_CHECK(pdl::launch_consumer(config, entry_kernel<1, false, true, Args>, a));
+        CUDA_CHECK(fast ? pdl::launch_consumer(config, entry_kernel<1, false, true, Args, true>, a)
+                        : pdl::launch_consumer(config, entry_kernel<1, false, true, Args, false>, a));
     } else if (a.nq == 1) {
-        CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<1, true, false, Args>, a)
-                            : pdl::launch_consumer(config, entry_kernel<1, false, false, Args>, a));
+        if (fast) {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<1, true, false, Args, true>, a)
+                                : pdl::launch_consumer(config, entry_kernel<1, false, false, Args, true>, a));
+        } else {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<1, true, false, Args, false>, a)
+                                : pdl::launch_consumer(config, entry_kernel<1, false, false, Args, false>, a));
+        }
     } else {
-        CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<3, true, false, Args>, a)
-                            : pdl::launch_consumer(config, entry_kernel<3, false, false, Args>, a));
+        if (fast) {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<3, true, false, Args, true>, a)
+                                : pdl::launch_consumer(config, entry_kernel<3, false, false, Args, true>, a));
+        } else {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<3, true, false, Args, false>, a)
+                                : pdl::launch_consumer(config, entry_kernel<3, false, false, Args, false>, a));
+        }
     }
 }
 
@@ -1076,16 +1102,26 @@ void visit_entry(const EntryCutArgs& a, cudaStream_t stream) {
 void mlp_entry(const MlpEntryArgs& a, cudaStream_t stream) {
     const bool messages = check_mlp_entry(a);
     const auto config   = columns_launch(a.columns, stream);
-    CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryArgs>, a)
-                        : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryArgs>, a));
+    if (a.columns <= kFastColumns) {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryArgs, true>, a)
+                            : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryArgs, true>, a));
+    } else {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryArgs, false>, a)
+                            : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryArgs, false>, a));
+    }
 }
 
 void mlp_entry(const MlpEntryCutArgs& a, cudaStream_t stream) {
     const bool messages = check_mlp_entry(a);
     check_cut(a.cut, "inkling2 mlp_entry");
     const auto config = columns_launch(a.columns, stream);
-    CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryCutArgs>, a)
-                        : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryCutArgs>, a));
+    if (a.columns <= kFastColumns) {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryCutArgs, true>, a)
+                            : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryCutArgs, true>, a));
+    } else {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryCutArgs, false>, a)
+                            : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryCutArgs, false>, a));
+    }
 }
 
 void gate_exit(const GateExitArgs& a, cudaStream_t stream) {
@@ -1107,7 +1143,8 @@ void gate_exit(const GateExitArgs& a, cudaStream_t stream) {
     }
     const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns), static_cast<unsigned>(a.kinds)), dim3(kThreads),
                                    0, stream};
-    CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel, a));
+    CUDA_CHECK(a.columns <= kFastColumns ? pdl::launch_consumer(config, gate_exit_kernel<true>, a)
+                                         : pdl::launch_consumer(config, gate_exit_kernel<false>, a));
 }
 
 namespace {
