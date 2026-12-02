@@ -211,11 +211,36 @@ __device__ __forceinline__ WarpLayout<Threads> warp_layout() {
     }
 }
 
+// warp_layout's tile of warp `warp`, the same layouts. (Its own copy: warp_layout forwarding its warp to this one, or
+// taking it as a parameter, compiled the plane tiles differently, with more spills.)
+template <int Threads, int Layout>
+__device__ __forceinline__ WarpLayout<Threads> warp_layout_of(int warp) {
+    if constexpr (Threads == 256) {
+        if constexpr (Layout == 0) { return {32 * (warp / 4), 16 * (warp % 4), true}; }
+        if constexpr (Layout == 1) { return {16 * (warp / 2), 16 * (warp % 2), true}; }
+        return {16 * (warp / 2), 8 * (warp % 2), true};
+    } else {
+        static_assert(Threads == 512, "tiles of 256 or 512 threads");
+        if constexpr (Layout == 0) { return {16 * (warp / 4), 16 * (warp % 4), true}; }
+        if constexpr (Layout == 1) { return {16 * (warp / 4), 8 * (warp % 4), true}; }
+        return {16 * ((warp % 8) / 2), 8 * (warp % 2), warp < 8};
+    }
+}
+
 // m16 and n8 tiles of a warp of layout Layout.
 template <int Threads, int Layout>
 inline constexpr int kLayoutM = Threads == 256 && Layout == 0 ? 2 : 1;
 template <int Threads, int Layout>
 inline constexpr int kLayoutN = Layout == 0 || (Threads == 256 && Layout == 1) ? 2 : 1;
+
+// The thread's index read anew where used (an opaque read: the compiler neither hoists it nor holds what it derives
+// from an earlier read of threadIdx.x in a register through the K loop, it recomputes them).
+__device__ __forceinline__ int thread_index() {
+    unsigned t;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
+    __builtin_assume(t < 1024U); // as threadIdx.x's range: divisions by powers of two stay shifts
+    return static_cast<int>(t);
+}
 
 template <int Threads = kThreads>
 __device__ __forceinline__ WarpTile warp_tile(int columns) {
@@ -225,6 +250,18 @@ __device__ __forceinline__ WarpTile warp_tile(int columns) {
     if (columns > 32) { return make(warp_layout<Threads, 0>(), kLayoutM<Threads, 0>, kLayoutN<Threads, 0>); }
     if (columns > 16) { return make(warp_layout<Threads, 1>(), kLayoutM<Threads, 1>, kLayoutN<Threads, 1>); }
     return make(warp_layout<Threads, 2>(), kLayoutM<Threads, 2>, kLayoutN<Threads, 2>);
+}
+
+// warp_tile of warp `warp`, for a caller that read its warp afresh (thread_index) so that the compiler does not hold
+// the layout's values from an earlier read through the K loop. (Apart from warp_tile for warp_layout_of's reason.)
+template <int Threads = kThreads>
+__device__ __forceinline__ WarpTile warp_tile_of(int columns, int warp) {
+    const auto make = [](auto layout, int m, int n) {
+        return WarpTile{layout.row0, layout.col0, layout.active ? m : 0, n};
+    };
+    if (columns > 32) { return make(warp_layout_of<Threads, 0>(warp), kLayoutM<Threads, 0>, kLayoutN<Threads, 0>); }
+    if (columns > 16) { return make(warp_layout_of<Threads, 1>(warp), kLayoutM<Threads, 1>, kLayoutN<Threads, 1>); }
+    return make(warp_layout_of<Threads, 2>(warp), kLayoutM<Threads, 2>, kLayoutN<Threads, 2>);
 }
 
 __device__ __forceinline__ int out_row(const WarpTile& w, int lane, int mi, int q) {
@@ -619,6 +656,14 @@ __device__ __forceinline__ void compute_loop(Sm& sm, RowOf row_of, int slices, c
     long long n64[kMTiles][kNTiles][4];
     // Limbs: per limb plane l, the sum of M * block sum l in units of 2^base (row_bases' bound).
     long long nl[3][kMTiles][kNTiles][4];
+    // A 512-thread tile that decodes its stages in the loop or holds them resident (128 registers a thread, its
+    // decode's or stages' addresses live too) spends fewer registers in the loop (kLean): it scales a half-sub
+    // format's products plane by plane. Held through the loop, those registers spilled (the GGUF expert banks'
+    // gate/up tiles); the plane tiles (decoded images, ggml_linear) and smaller tiles keep them, with which they spill
+    // less. The rows' bases stay in registers: read again from sm.base where a block ends and after the loop, they
+    // spilled a word or two less (the resident down tiles, the half-sub gate/up tiles) but cost the widest calls 0.6 to
+    // 1.1 % (2026-12-02).
+    constexpr bool kLean = Threads == 512 && Source != StageSource::kPlane;
     int base[kMTiles][2];
 #pragma unroll
     for (int mi = 0; mi < kMTiles; ++mi) {
@@ -722,7 +767,21 @@ __device__ __forceinline__ void compute_loop(Sm& sm, RowOf row_of, int slices, c
 #pragma unroll
                 for (int nt = 0; nt < kNTiles; ++nt) {
                     if (nt >= kN) { continue; }
-                    if constexpr (kHalfSub<F>) {
+                    if constexpr (kHalfSub<F> && kLean) {
+                        // A limb plane's two products scaled before the next plane's MMAs: eight live products, not
+                        // the 24 of all three planes' MMAs first.
+#pragma unroll
+                        for (int l = 0; l < 3; ++l) {
+                            int p0[4], p1[4];
+                            mma_k16(p0, a.x, a.y, b0[nt][l]); // elements 0-15
+                            mma_k16(p1, a.z, a.w, b1[nt][l]); // elements 16-31
+                            int (&o)[4] = s[l][mi][nt];
+                            o[0] += sc.x * p0[0] + sc.y * p1[0];
+                            o[1] += sc.x * p0[1] + sc.y * p1[1];
+                            o[2] += sc.z * p0[2] + sc.w * p1[2];
+                            o[3] += sc.z * p0[3] + sc.w * p1[3];
+                        }
+                    } else if constexpr (kHalfSub<F>) {
                         int p0[3][4], p1[3][4];
 #pragma unroll
                         for (int l = 0; l < 3; ++l) {

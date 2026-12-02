@@ -491,25 +491,41 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
     extern __shared__ __align__(16) unsigned char tile_shared[];
     auto& sm = *reinterpret_cast<ggml::tile::Shared*>(tile_shared);
     __shared__ std::uint16_t up[kGgmlTileUnits][ggml::tile::kTileColumns];
+    // The CTA's tile and its rows' record, read from shared memory where used (each K unit's row copies; the outputs
+    // after compute): held in registers through the K loop they were spilled to local memory (128 registers a
+    // thread). The barrier publishes thread 0's stores.
+    struct CtaTile {
+        GgmlTile tile;
+        const std::uint8_t* record;
+    };
+    __shared__ CtaTile cta;
     GgmlTile tl;
     if (!ggml_tile_of(dispatch, tiles, first_tile, job_base, jobs, tl)) { return; }
     const std::uint8_t* record = job_records[tl.job];
-    if (record == nullptr) { return; }
-    const int i0        = static_cast<int>(blockIdx.x) * kGgmlTileUnits;
-    const int row_bytes = static_cast<int>(source.ggml.gate_row_bytes);
-    const auto row_of   = [&](int r) {
-        return record +
-               static_cast<std::size_t>(r < kGgmlTileUnits ? i0 + r : moe::kIntermediate + i0 + r - kGgmlTileUnits) * row_bytes;
+    if (record == nullptr) { return; } // CTA-uniform
+    if (threadIdx.x == 0) { cta = {tl, record}; }
+    __syncthreads();
+    const auto row_of = [&](int r) {
+        const int i0 = static_cast<int>(blockIdx.x) * kGgmlTileUnits;
+        return cta.record + static_cast<std::size_t>(r < kGgmlTileUnits ? i0 + r : moe::kIntermediate + i0 + r - kGgmlTileUnits) *
+                                source.ggml.gate_row_bytes;
     };
-    const auto token = [&](int c) { return dispatch.entries[tl.first + min(tl.column0 + c, tl.count - 1)] / top_k; };
     const auto limbs = [&](int c) {
-        return reinterpret_cast<const std::int32_t*>(x_limbs + static_cast<std::size_t>(token(c)) * moe::wide::kA16XRowBytes);
+        const int token = dispatch.entries[tl.first + min(tl.column0 + c, tl.count - 1)] / top_k;
+        return reinterpret_cast<const std::int32_t*>(x_limbs + static_cast<std::size_t>(token) * moe::wide::kA16XRowBytes);
     };
     ggml::tile::Accumulators acc;
-    const int columns = min(ggml::tile::kTileColumns, tl.count - tl.column0);
-    const ggml::tile::WarpTile wt = ggml::tile::warp_tile<kGgmlTileThreads>(columns);
-    ggml::tile::compute<GU, kGgmlTileThreads>(sm, row_of, kGgmlXSlices, limbs, 0, columns, acc);
-    const int lane = threadIdx.x % 32;
+    ggml::tile::compute<GU, kGgmlTileThreads>(sm, row_of, kGgmlXSlices, limbs, 0, min(ggml::tile::kTileColumns, tl.count - tl.column0),
+                                              acc);
+    tl = cta.tile;
+    const auto token = [&](int c) { return dispatch.entries[tl.first + min(tl.column0 + c, tl.count - 1)] / top_k; };
+    // The warp tile from the thread index read afresh: from the prologue's read, the compiler held the narrow layout's
+    // active warps (a predicate) through the K loop, spilled.
+    const int tid = ggml::tile::thread_index();
+    const ggml::tile::WarpTile wt =
+        ggml::tile::warp_tile_of<kGgmlTileThreads>(min(ggml::tile::kTileColumns, tl.count - tl.column0), tid / 32);
+    const int i0   = static_cast<int>(blockIdx.x) * kGgmlTileUnits;
+    const int lane = tid % 32;
 #pragma unroll
     for (int mi = 0; mi < ggml::tile::kMTiles; ++mi) {
 #pragma unroll

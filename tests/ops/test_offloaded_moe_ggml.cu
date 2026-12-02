@@ -753,11 +753,16 @@ void run_stage_decode(QType gu, QType down, std::mt19937& rng) {
     cudaFreeHost(host);
 }
 
-// --bench: one layer call of the real geometry (512 experts, top-10; 4,096 tokens, a prefill chunk of
-// about 80 columns per expert, or a decode or verification width) with every record resident and
-// the model's job bound, timed over repeated moe_experts calls.
-void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 route) {
-    constexpr int experts = 512, top_k = 10, reps = 10;
+// --bench: layer calls of the real geometry (512 experts, top-10) at each token count of `widths` (4,096
+// tokens: a prefill chunk of about 80 columns per expert; a decode or verification width) with every
+// record resident and the model's job bound; each width timed as the median of kBatches batches of kReps
+// moe_experts calls. A pair's records are generated once for all its widths.
+void bench_width(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 route, std::uint8_t* d_frames_base,
+                 std::int32_t* d_frames, moe::ExpertScales* d_scales, std::uint64_t stride, std::uint64_t record, int reps,
+                 int batches);
+
+void bench(QType gu, QType down, const std::vector<int>& widths, std::mt19937& rng, moe::WideA16 route) {
+    constexpr int experts = 512, reps = 10, batches = 7;
     const int H = moe::kHidden, I = moe::kIntermediate;
     const std::uint64_t record = 2ULL * I * row_bytes(gu, H) + static_cast<std::uint64_t>(H) * row_bytes(down, I);
     const std::uint64_t stride = (record + 4095) / 4096 * 4096;
@@ -771,6 +776,22 @@ void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 ro
     std::vector<std::int32_t> frames(experts);
     for (int e = 0; e < experts; ++e) { frames[static_cast<std::size_t>(e)] = e; }
     auto* d_frames = device_copy(frames);
+    std::vector<moe::ExpertScales> scales(experts);
+    auto* d_scales = device_copy(scales);
+    for (const int columns : widths) {
+        bench_width(gu, down, columns, rng, route, d_frames_base, d_frames, d_scales, stride, record, reps, batches);
+    }
+    cudaFree(d_scales);
+    cudaFree(d_frames);
+    cudaFree(d_frames_base);
+}
+
+// One width of bench: its routing, inputs and workspace, then the timed calls.
+void bench_width(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 route, std::uint8_t* d_frames_base,
+                 std::int32_t* d_frames, moe::ExpertScales* d_scales, std::uint64_t stride, std::uint64_t record, int reps,
+                 int batches) {
+    constexpr int experts = 512, top_k = 10;
+    const int H = moe::kHidden, I = moe::kIntermediate;
     std::normal_distribution<float> n(0.0F, 1.0F);
     std::vector<float> logits(static_cast<std::size_t>(experts + 1) * columns);
     for (auto& v : logits) { v = n(rng); }
@@ -799,8 +820,6 @@ void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 ro
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(infernix::ops::offloaded_moe::kFlashNextShape, experts, top_k * columns, columns,
                                                                                   moe::ExpertActivation::kA16, route)),
                "cudaMalloc");
-    std::vector<moe::ExpertScales> scales(experts);
-    auto* d_scales = device_copy(scales);
     std::uint16_t* d_out = nullptr;
     cuda_check(cudaMalloc(&d_out, sizeof(std::uint16_t) * H * top_k * columns), "cudaMalloc");
     // Every expert is resident, so the host records (required by the source) are never read.
@@ -820,24 +839,29 @@ void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 ro
     // The model's job bound: at most one job per routed (column, slot) pair.
     const int max_jobs = std::min(experts, top_k * columns);
     infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr); // warm-up
-    cuda_check(cudaEventRecord(start), "event");
-    for (int r = 0; r < reps; ++r) { infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr); }
-    cuda_check(cudaEventRecord(stop), "event");
-    cuda_check(cudaEventSynchronize(stop), "event");
-    float ms = 0.0F;
-    cuda_check(cudaEventElapsedTime(&ms, start, stop), "event");
-    ms /= reps;
+    std::vector<float> per_call;
+    for (int b = 0; b < batches; ++b) {
+        cuda_check(cudaEventRecord(start), "event");
+        for (int r = 0; r < reps; ++r) { infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr); }
+        cuda_check(cudaEventRecord(stop), "event");
+        cuda_check(cudaEventSynchronize(stop), "event");
+        float ms = 0.0F;
+        cuda_check(cudaEventElapsedTime(&ms, start, stop), "event");
+        per_call.push_back(ms / static_cast<float>(reps));
+    }
+    std::sort(per_call.begin(), per_call.end());
+    const float ms = per_call[per_call.size() / 2];
     const double macs = static_cast<double>(top_k) * columns * (2.0 * I * H + static_cast<double>(H) * I);
     // The route the call's wide jobs took (ggml_expert.cuh launch_expert_pass_ggml's order).
     const char* arm = route != moe::WideA16::kGgmlBf16                       ? "exact"
                       : columns >= moe::wide::kGgmlStageDecodeMinColumns ? "bf16 stage decode"
                                                                              : "exact (below the stage-decode threshold)";
-    std::printf("experts (%d, %d) x %d tokens, %s: %8.3f ms per layer call, %6.1f effective TOPS\n", static_cast<int>(gu),
-                static_cast<int>(down), columns, arm, ms, 2.0 * macs / (ms * 1e-3) / 1e12);
+    std::printf("experts (%d, %d) x %d tokens, %s: %8.3f ms per layer call (median of %d x %d; %.3f-%.3f), %6.1f effective TOPS\n",
+                static_cast<int>(gu), static_cast<int>(down), columns, arm, ms, batches, reps, per_call.front(), per_call.back(),
+                2.0 * macs / (ms * 1e-3) / 1e12);
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
     cudaFree(d_out);
-    cudaFree(d_scales);
     cudaFree(d_workspace);
     cudaFree(d_x);
     cudaFree(d_dispatch);
@@ -845,8 +869,6 @@ void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 ro
     cudaFree(d_weights);
     cudaFree(d_gate);
     cudaFree(d_logits);
-    cudaFree(d_frames);
-    cudaFree(d_frames_base);
 }
 
 } // namespace
@@ -854,16 +876,45 @@ void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 ro
 INFERNIX_OP_TEST(offloaded_moe_ggml) {
     std::mt19937 rng(20261010);
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
-        // --bench [tokens] [bf16]: the exact route and, with bf16, the ggml-bf16-prefill route (the
-        // stage-decode tiles from kGgmlStageDecodeMinColumns columns; narrower calls print as exact).
-        const int columns = argc > 2 ? std::atoi(argv[2]) : 4096;
-        const bool bf16   = argc > 3 && std::strcmp(argv[3], "bf16") == 0;
-        for (const auto& [gu, down] : {std::pair{QType::GGML_IQ2_S, QType::GGML_IQ4_NL}, std::pair{QType::GGML_IQ3_XXS, QType::GGML_IQ4_NL},
-                                       std::pair{QType::GGML_IQ3_S, QType::GGML_IQ4_NL}, std::pair{QType::GGML_IQ3_S, QType::GGML_Q2_0},
-                                       std::pair{QType::GGML_IQ4_XS, QType::GGML_IQ4_NL}}) {
+        // --bench [tokens[,tokens...]] [exact|bf16] [gate_up:down,...]: the exact route and, with bf16, the
+        // ggml-bf16-prefill route too (the stage-decode tiles from kGgmlStageDecodeMinColumns columns; narrower
+        // calls print as exact), for the format pairs given by QType number (default: the five below).
+        std::vector<int> widths;
+        for (const char* p = argc > 2 ? argv[2] : "4096";;) {
+            char* end = nullptr;
+            const long w = std::strtol(p, &end, 10);
+            if (end == p || w <= 0 || (*end != ',' && *end != '\0')) {
+                std::fprintf(stderr, "bench: token counts are positive integers, comma-separated\n");
+                return 2;
+            }
+            widths.push_back(static_cast<int>(w));
+            if (*end == '\0') { break; }
+            p = end + 1;
+        }
+        const bool bf16 = argc > 3 && std::strcmp(argv[3], "bf16") == 0;
+        std::vector<std::pair<QType, QType>> pairs = {
+            {QType::GGML_IQ2_S, QType::GGML_IQ4_NL}, {QType::GGML_IQ3_XXS, QType::GGML_IQ4_NL}, {QType::GGML_IQ3_S, QType::GGML_IQ4_NL},
+            {QType::GGML_IQ3_S, QType::GGML_Q2_0}, {QType::GGML_IQ4_XS, QType::GGML_IQ4_NL}};
+        if (argc > 4) {
+            pairs.clear();
+            for (const char* p = argv[4];;) {
+                char* end = nullptr;
+                const long g = std::strtol(p, &end, 10);
+                const char* colon = end;
+                const long d = *colon == ':' ? std::strtol(colon + 1, &end, 10) : 0;
+                if (colon == p || *colon != ':' || end == colon + 1 || (*end != ',' && *end != '\0')) {
+                    std::fprintf(stderr, "bench: pairs are gate_up:down QType numbers, comma-separated\n");
+                    return 2;
+                }
+                pairs.emplace_back(static_cast<QType>(g), static_cast<QType>(d));
+                if (*end == '\0') { break; }
+                p = end + 1;
+            }
+        }
+        for (const auto& [gu, down] : pairs) {
             try {
-                bench(gu, down, columns, rng, moe::WideA16::kExact);
-                if (bf16) { bench(gu, down, columns, rng, moe::WideA16::kGgmlBf16); }
+                bench(gu, down, widths, rng, moe::WideA16::kExact);
+                if (bf16) { bench(gu, down, widths, rng, moe::WideA16::kGgmlBf16); }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "bench: %s\n", e.what());
                 return 1;
