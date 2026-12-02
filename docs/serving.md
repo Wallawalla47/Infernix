@@ -826,9 +826,18 @@ for the answer, 1,024 leaves 256. It applies to:
   with the default `max_tokens` of 8,192 thinks for at most 6,144 tokens, and one that sends
   32,768 for the full 16,384;
 - a request's own budget at or above its output limit, which the limit would reach first (clients
-  such as Qwen Code send a fixed budget while shrinking `max_tokens` to the context left).
+  such as Qwen Code send a fixed budget while shrinking `max_tokens` to the context left);
+- a request's own budget so close below its output limit that the thinking could not close before
+  it: closing takes the early-close control and one more token (four positions with Inkling 2's
+  canonical close, more with a longer `--thinking-budget-message`). The Anthropic API accepts any
+  budget below `max_tokens`, and Qwen Code's context compaction sends `max_tokens` 20,000 with
+  `budget_tokens` 19,999; such a request thinks for at most 15,000 tokens here instead of being
+  refused.
 
-A request's own budget below its output limit stands as sent. The output limit is `max_tokens`,
+Any other budget of a request's own below its output limit stands as sent. Where there is no answer
+room (below 1,024, or with `--no-thinking-answer-room`), a budget the thinking could not close in
+time, the request's, `--default-thinking-budget` or `--max-thinking-budget`, comes down to the last
+one that can. The output limit is `max_tokens`,
 or the room the prompt leaves in `--max-context` when that is less: a client that sends
 `max_tokens` 32,000 with a 250,000-token prompt at 262,144 context can emit 12,145 tokens, so
 thinking closes after 9,109 rather than running to the end of the context. Below 1,024 the budget
@@ -1578,7 +1587,10 @@ budget (`--default-thinking-budget`, none unless set), as with `adaptive`. Inkli
 or above `max_tokens` is accepted, and the answer room ([Chat Completions](#openai-chat-completions))
 takes its place: the
 output limit would end thinking first, with no answer. Clients such as Qwen Code send a fixed
-budget while shrinking `max_tokens` to the context left. Visible
+budget while shrinking `max_tokens` to the context left. The answer room also takes the place of a
+budget just below `max_tokens` (which the Anthropic API accepts) when it leaves too few tokens to
+close the thinking: Qwen Code's compaction sends `max_tokens` 20,000 with `budget_tokens` 19,999.
+Visible
 Thinking is returned with an opaque compatibility signature; SSE emits its `signature_delta`
 before closing the block. A model that thinks in several blocks (Inkling 2) may think again after
 text: a stream then closes the text block and opens a new Thinking block (and text after it a new text
@@ -2229,7 +2241,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--default-max-tokens N` | output limit when omitted by a request; startup logs an `output limit` note when `--max-context` is at least four times it | `8192` |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests, lowered by the answer room where it would leave the answer less. Inkling 2: every request, `--no-thinking` included (its lowest effort still thinks) | unset |
 | `--max-thinking-budget N` | positive ceiling over every thinking request's budget: a client's own above N (Claude Code sends 31,999), the default above N, and a request with none all think at most N tokens; a lower budget of the request's own, and the answer room, still apply | unset |
-| `--no-thinking-answer-room` | thinking may use all of the output limit (by default, from an output limit of 1,024, it closes early enough to leave a quarter for the answer: with no budget, under `--default-thinking-budget`, or with a request budget at or above the limit; the limit is `max_tokens` or the context the prompt leaves, whichever is less). On Inkling 2 the answer room applies to every request, `--no-thinking` included | answer room on |
+| `--no-thinking-answer-room` | thinking may use all of the output limit (by default, from an output limit of 1,024, it closes early enough to leave a quarter for the answer: with no budget, under `--default-thinking-budget`, or with a request budget at or above the limit or too close below it to close the thinking; the limit is `max_tokens` or the context the prompt leaves, whichever is less). On Inkling 2 the answer room applies to every request, `--no-thinking` included | answer room on |
 | `--thinking-budget-message S` | text committed when a thinking budget ends thinking, replacing Qwen's early-close guidance; the close marker is appended when `S` lacks it, and `S` may contain `</think>` only as that final close and no `<tool_call>` token. Inkling 2: `S`, then the `<|end_message|>` that alone closes its block without one | Qwen guidance |
 | `--reasoning-loop MODE` | `off`, `stop` or `conclude` (Inkling 2 has no guard and refuses the last two at startup): reasoning-loop guard for thinking requests without a token constraint (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
 | `--end-in-thinking MODE` | `refuse` or `allow`: whether a reply may end, or with tools open a call, while its thinking is open (`refuse`: the end-of-turn tokens, and `<tool_call>` when tools are declared, get no probability until the thinking closes; details under [OpenAI Chat Completions](#openai-chat-completions)). On Inkling 2 it applies to every request, `--no-thinking` included (its lowest effort still thinks) | `refuse` |

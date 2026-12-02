@@ -1417,27 +1417,30 @@ int main() {
         failures += check(!no_room.thinking_answer_room && !thinking_answer_room_budget(no_room, 8192),
                           "--no-thinking-answer-room did not let thinking use all of max_tokens");
         // The settled budget: the answer room for a request with none, a cap on
-        // --default-thinking-budget, and in place of a request's own budget at or above its limit.
-        failures += check(settle_thinking_budget(defaults, std::nullopt, 8192) == 6144U &&
-                              !settle_thinking_budget(defaults, std::nullopt, 1023),
+        // --default-thinking-budget, and in place of a request's own budget at or above its limit
+        // or too close below it for the thinking to close. kClose: Inkling 2's canonical close (the block header,
+        // <|end_message|> and one model token; PromptSummary::thinking_close_tokens).
+        constexpr std::uint32_t kClose = 4;
+        failures += check(settle_thinking_budget(defaults, std::nullopt, 8192, kClose) == 6144U &&
+                              !settle_thinking_budget(defaults, std::nullopt, 1023, kClose),
                           "a request without any budget did not get the answer room");
         const auto large_default =
             parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "16384"});
-        failures += check(settle_thinking_budget(large_default, std::nullopt, 8192) == 6144U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, 8192, kClose) == 6144U,
                           "--default-thinking-budget 16384 left no answer at the default max_tokens");
-        failures += check(settle_thinking_budget(large_default, std::nullopt, 32768) == 16384U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, 32768, kClose) == 16384U,
                           "--default-thinking-budget was lowered where it leaves the answer its room");
-        failures += check(settle_thinking_budget(large_default, std::nullopt, 1023) == 16384U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, 1023, kClose) == 16384U,
                           "--default-thinking-budget changed below the answer room's threshold");
         // --max-thinking-budget: the ceiling over a client's own budget, the default and none at all.
         const auto ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "4096"});
         failures += check(ceiling.max_thinking_budget == 4096U &&
                               !parse({"infernix-serve", "model.ninfer"}).max_thinking_budget &&
-                              settle_thinking_budget(ceiling, 31999U, 65536) == 4096U &&
-                              settle_thinking_budget(ceiling, 1000U, 65536) == 1000U &&
-                              settle_thinking_budget(ceiling, std::nullopt, 65536) == 4096U &&
-                              settle_thinking_budget(ceiling, std::nullopt, 1023) == 4096U &&
-                              settle_thinking_budget(ceiling, std::nullopt, 4096) == 3072U,
+                              settle_thinking_budget(ceiling, 31999U, 65536, kClose) == 4096U &&
+                              settle_thinking_budget(ceiling, 1000U, 65536, kClose) == 1000U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 65536, kClose) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 1023, kClose) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 4096, kClose) == 3072U,
                           "--max-thinking-budget did not cap every budget at 4,096 (or leave a lower one)");
         {
             bool rejected = false;
@@ -1448,22 +1451,41 @@ int main() {
             }
             failures += check(rejected, "--max-thinking-budget 0 was accepted");
         }
-        failures += check(settle_thinking_budget(large_default, std::nullopt, long_prompt) == 9109U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, long_prompt, kClose) == 9109U,
                           "--default-thinking-budget ignored the room the context leaves");
-        failures += check(settle_thinking_budget(defaults, 8192U, 8192) == 6144U &&
-                              settle_thinking_budget(large_default, 20000U, 8192) == 6144U,
+        failures += check(settle_thinking_budget(defaults, 8192U, 8192, kClose) == 6144U &&
+                              settle_thinking_budget(large_default, 20000U, 8192, kClose) == 6144U,
                           "a request budget at or above its output limit left no answer");
-        failures += check(settle_thinking_budget(large_default, 7000U, 8192) == 7000U &&
-                              settle_thinking_budget(defaults, 8191U, 8192) == 8191U,
-                          "a request budget below its output limit did not stand as sent");
-        failures += check(settle_thinking_budget(defaults, 20000U, 1023) == 20000U,
+        failures += check(settle_thinking_budget(large_default, 7000U, 8192, kClose) == 7000U &&
+                              settle_thinking_budget(defaults, 8192U - kClose, 8192, kClose) == 8192U - kClose,
+                          "a request budget below its output limit that leaves room to close did not stand as sent");
+        // A budget closer below the limit than its close: the Anthropic API takes any budget below max_tokens, and Qwen
+        // Code's compaction sends max_tokens 20,000 with budget_tokens 19,999. Thinking could not close there (the
+        // Engine refused it with HTTP 400), so the answer room takes its place, as for a budget at the limit.
+        failures += check(settle_thinking_budget(defaults, 8192U - kClose + 1U, 8192, kClose) == 6144U &&
+                              settle_thinking_budget(defaults, 8191U, 8192, kClose) == 6144U &&
+                              settle_thinking_budget(defaults, 19999U, 20000, kClose) == 15000U,
+                          "a request budget that leaves no room to close its thinking did not take the answer room");
+        failures += check(settle_thinking_budget(defaults, 20000U, 1023, kClose) == 20000U,
                           "a request budget changed below the answer room's threshold");
         const auto no_room_default = parse(
             {"infernix-serve", "model.ninfer", "--default-thinking-budget", "16384", "--no-thinking-answer-room"});
-        failures += check(settle_thinking_budget(no_room_default, std::nullopt, 8192) == 16384U &&
-                              settle_thinking_budget(no_room_default, 20000U, 8192) == 20000U &&
-                              !settle_thinking_budget(no_room, std::nullopt, 8192),
+        failures += check(settle_thinking_budget(no_room_default, std::nullopt, 8192, kClose) == 16384U &&
+                              settle_thinking_budget(no_room_default, 20000U, 8192, kClose) == 20000U &&
+                              !settle_thinking_budget(no_room, std::nullopt, 8192, kClose),
                           "--no-thinking-answer-room changed a budget");
+        // Without an answer room (turned off, or an output limit below its threshold), and where a ceiling or the
+        // default lands within the close of the limit, the budget comes down to the last one that closes, never up; a
+        // limit shorter than any close keeps the budget at the limit, which ends thinking first.
+        const auto low_ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "1020"});
+        failures += check(settle_thinking_budget(no_room, 8191U, 8192, kClose) == 8192U - kClose &&
+                              settle_thinking_budget(no_room_default, std::nullopt, 16386, kClose) == 16386U - kClose &&
+                              settle_thinking_budget(defaults, 1020U, 1022, kClose) == 1022U - kClose &&
+                              settle_thinking_budget(low_ceiling, std::nullopt, 1022, kClose) == 1022U - kClose &&
+                              settle_thinking_budget(low_ceiling, std::nullopt, 1023, kClose) == 1019U &&
+                              settle_thinking_budget(low_ceiling, std::nullopt, 1024, kClose) == 768U &&
+                              settle_thinking_budget(no_room, 2U, 3, kClose) == 3U,
+                          "a budget that cannot close was not lowered to the last one that can");
         // Once the prompt is prepared (settle_thinking): a Qwen prompt that does not start in reasoning runs without a
         // budget and one that does settles it, as before; an Inkling 2 prompt opens reasoning in the output, so every
         // request settles one, thinking off included (it runs at effort none with a thinking request's controls).
@@ -1499,6 +1521,15 @@ int main() {
         own.thinking_budget   = 1500;
         settled = settle(own, defaults, inkling);
         failures += check(settled.controls.budget == 1500U, "an Inkling 2 request's own budget did not stand");
+        // The close size comes from the prepared prompt: budget_tokens one below max_tokens takes the answer room.
+        GenerationRequest compaction = turn;
+        compaction.max_tokens        = 20000;
+        compaction.thinking_budget   = 19999;
+        infernix::PromptSummary inkling_close = inkling;
+        inkling_close.thinking_close_tokens   = kClose;
+        settled = settle(compaction, defaults, inkling_close);
+        failures += check(settled.controls.budget == 15000U,
+                          "a budget one below max_tokens did not take the answer room with the prompt's close size");
         settled = settle(off, defaults, inkling);
         failures += check(settled.enabled && settled.controls.budget == 6144U &&
                               settled.effort == infernix::ReasoningEffort::None,

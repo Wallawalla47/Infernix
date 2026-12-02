@@ -648,6 +648,7 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     return impl_->with_frontend([&](const auto& frontend) {
         auto prepared      = frontend.prepare(std::move(input), control);
         PromptSummary info = prepared.summary();
+        info.thinking_close_tokens = frontend.thinking_close_tokens();
         const SamplingMode sampling_mode =
             info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
         if (info.prompt_tokens > impl_->capacity()) {
@@ -671,6 +672,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     return impl_->with_frontend([&](const auto& frontend) {
         auto prepared      = frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
         PromptSummary info = prepared.summary();
+        info.thinking_close_tokens = frontend.thinking_close_tokens();
         if (info.prompt_tokens > impl_->capacity()) {
             throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
         }

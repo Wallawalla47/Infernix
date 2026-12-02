@@ -1990,7 +1990,9 @@ void parse_thinking(const Json& body, GenerationRequest& request) {
             // Unlike the Anthropic API, a budget at or above max_tokens is accepted, and the answer
             // room takes its place (settle_thinking_budget): the output limit would end thinking
             // first, with no answer. Clients such as Qwen Code send a fixed budget while shrinking
-            // max_tokens to the context window left.
+            // max_tokens to the context window left. So does a budget just below max_tokens, which the
+            // Anthropic API accepts but which leaves no room to close the thinking (Qwen Code's
+            // compaction sends max_tokens 20,000 with budget_tokens 19,999).
             request.thinking_budget = static_cast<std::uint32_t>(*budget);
         }
     } else if (type == "between_tools") {

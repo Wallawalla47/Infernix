@@ -1624,6 +1624,11 @@ struct PromptSummary {
     // turn's thinking controls (ThinkingControlOptions) apply to every request. False for the Qwen families, whose
     // prompts start in reasoning exactly when they think.
     bool opens_reasoning        = false;
+    // Output positions a thinking budget needs past itself: what closes a thinking block the budget ends (the
+    // frontend's control, --thinking-budget-message or its canonical one, and Inkling 2's block header) and one model
+    // token after it. A budget that leaves the output limit fewer cannot be honoured: OutputSession's
+    // validate_generation_capacity refuses it, so a server settles budgets with it (settle_thinking_budget).
+    std::uint32_t thinking_close_tokens = 0;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
     // One entry per media item, in prompt order.

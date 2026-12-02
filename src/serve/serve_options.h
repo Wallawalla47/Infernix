@@ -191,8 +191,9 @@ struct ServeOptions {
     // the prompt leaves when that is less), thinking closes early enough to leave a quarter of that
     // limit (at least kThinkingAnswerRoomMinReserve, at most half) for the answer, whether the
     // request has no budget, the server's default_thinking_budget, or a budget of its own at or above
-    // the limit: the limit counts the thinking, so a long thought would otherwise end the request
-    // with no answer. A request's own budget below the limit stands. See settle_thinking_budget.
+    // the limit, or too close below it for the thinking to close (Qwen Code sends max_tokens - 1): the
+    // limit counts the thinking, so a long thought would otherwise end the request with no answer.
+    // Any other budget of the request's own stands. See settle_thinking_budget.
     // --no-thinking-answer-room turns it off.
     bool thinking_answer_room = true;
     // End-of-thinking message fed to the model when it hits the thinking budget; empty
