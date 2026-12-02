@@ -62,9 +62,15 @@ using infernix::Weight;
 
 // The tolerances are the oracle's own sensitivity to its BF16 rounding points (the largest change of an edge and of a
 // confidence between the oracle with and without them, over every position whose 16 candidates it keeps), doubled,
-// with these floors: fixed before any drafter output is judged.
+// with these floors: fixed before any drafter output is judged. An unsaturated confidence (within kOpen of 0 and 1)
+// is judged as log-odds, whose change follows the edges' at any probability (a probability's change shrinks with
+// p (1 - p), so a bound taken over mostly saturated positions is no bound at p = 1/2); its floor is the probability
+// floor's value at p = 1/2. Saturated confidences keep the probability bound. (Log-odds since 2026-12-02: the
+// probability bound came from positions near 0 or 1 and failed a drafter whose kernels were unchanged since it passed.)
 constexpr double kMarginFloor     = 0.02;
 constexpr double kConfidenceFloor = 0.01;
+constexpr double kLogOddsFloor    = 4 * kConfidenceFloor;
+constexpr double kOpen            = 1e-4;
 constexpr int kH = 2304, kTaps = 4, kF = kTaps * kH, kD = 128, kHq = 32, kHk = 8, kI = 6912, kRank = 256;
 constexpr int kW = 8, kK = 7, kC = 16, kWindow = 2048;
 
@@ -526,10 +532,12 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
         }
         return steps;
     };
-    // A step's argmax rank, its margin over the next edge, and the temperature-1 probability of `token` (0 outside).
+    // A step's argmax rank, its margin over the next edge, and the temperature-1 probability of `token` (0 outside) and
+    // its log-odds e_t - log sum_{c != t} e^{e_c} (kept: the token is a candidate).
     struct Reading {
         int best = 0;
-        double margin = 0, confidence = 0;
+        double margin = 0, confidence = 0, log_odds = 0;
+        bool kept = false;
     };
     const auto read = [](const Step& s, int token) {
         Reading r;
@@ -541,10 +549,21 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
         }
         r.margin = s.edges[r.best] - second;
         for (int c = 0; c < kC; ++c) {
-            if (s.tokens[c] == token) { r.confidence = std::exp(s.edges[c] - s.edges[r.best]) / sum; }
+            if (s.tokens[c] != token) { continue; }
+            r.confidence = std::exp(s.edges[c] - s.edges[r.best]) / sum;
+            r.kept       = true;
+            double top   = -1e300, rest = 0;
+            for (int o = 0; o < kC; ++o) {
+                if (o != c) { top = std::max(top, s.edges[o]); }
+            }
+            for (int o = 0; o < kC; ++o) {
+                if (o != c) { rest += std::exp(s.edges[o] - top); }
+            }
+            r.log_odds = s.edges[c] - (top + std::log(rest));
         }
         return r;
     };
+    const auto open = [](double p) { return p >= kOpen && p <= 1.0 - kOpen; };
     std::vector<std::vector<Step>> rounded(kLanes), exact(kLanes);
     for (int lane = 0; lane < kLanes; ++lane) {
         g_round       = true;
@@ -556,7 +575,7 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
     // The tolerances, from the oracle alone: over the candidates both oracles keep (a near-tie in the head's lower ranks
     // reorders or swaps them), the largest edge change, and the drafted token's confidence change. A position whose
     // argmax token the roundings change is not judged.
-    double edge_sensitivity = 0, confidence_sensitivity = 0;
+    double edge_sensitivity = 0, confidence_sensitivity = 0, log_odds_sensitivity = 0;
     int unstable = 0, shared = 0;
     std::vector<std::vector<bool>> stable(kLanes, std::vector<bool>(kK, false));
     for (int lane = 0; lane < kLanes; ++lane) {
@@ -576,27 +595,46 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
             }
             stable[lane][i]        = true;
             confidence_sensitivity = std::max(confidence_sensitivity, std::abs(ra.confidence - rb.confidence));
+            if (ra.kept && rb.kept && open(ra.confidence) && open(rb.confidence)) {
+                log_odds_sensitivity = std::max(log_odds_sensitivity, std::abs(ra.log_odds - rb.log_odds));
+            }
         }
     }
     std::printf("%s: the two oracles share %.1f of 16 candidates a position\n", label.c_str(),
                 static_cast<double>(shared) / (kLanes * kK));
     const double margin_tolerance     = std::max(kMarginFloor, 2.0 * edge_sensitivity);
     const double confidence_tolerance = std::max(kConfidenceFloor, 2.0 * confidence_sensitivity);
-    std::printf("%s: the oracle's rounding sensitivity: edges %.4f, confidence %.4f (%d of %d positions' argmax "
-                "changes); judged margin > %.4f, confidence within %.4f\n",
-                label.c_str(), edge_sensitivity, confidence_sensitivity, unstable, kLanes * kK, margin_tolerance,
-                confidence_tolerance);
+    const double log_odds_tolerance   = std::max(kLogOddsFloor, 2.0 * log_odds_sensitivity);
+    std::printf("%s: the oracle's rounding sensitivity: edges %.4f, confidence %.4f, unsaturated log-odds %.4f (%d of %d "
+                "positions' argmax changes); judged margin > %.4f, log-odds within %.4f (saturated confidence within "
+                "%.4f)\n",
+                label.c_str(), edge_sensitivity, confidence_sensitivity, log_odds_sensitivity, unstable, kLanes * kK,
+                margin_tolerance, log_odds_tolerance, confidence_tolerance);
     int judged = 0, agree = 0, failures = 0;
-    double worst_confidence = 0;
+    double worst_confidence = 0, worst_log_odds = 0;
     for (int lane = 0; lane < kLanes; ++lane) {
         const std::int32_t* drafts = drafter.host_tokens(lane);
         const float* confidence    = drafter.host_probabilities(lane);
         for (int i = 0; i < kK; ++i) {
             if (!stable[lane][i]) { continue; }
-            const Reading r     = read(rounded[lane][i], drafts[i]);
-            const double diff   = std::abs(r.confidence - static_cast<double>(confidence[i]));
-            worst_confidence    = std::max(worst_confidence, diff);
-            if (diff > confidence_tolerance) {
+            const Reading r   = read(rounded[lane][i], drafts[i]);
+            const Reading e   = read(exact[lane][i], drafts[i]);
+            const double p    = static_cast<double>(confidence[i]);
+            const double diff = std::abs(r.confidence - p);
+            worst_confidence  = std::max(worst_confidence, diff);
+            if (r.kept && open(r.confidence) && open(p)) {
+                const double odds = std::abs(r.log_odds - (std::log(p) - std::log1p(-p)));
+                worst_log_odds    = std::max(worst_log_odds, odds);
+                std::printf("  %s lane %d draft %d: confidence %.4f, the oracle's %.4f (exact %.4f); log-odds "
+                            "difference %.4f\n",
+                            label.c_str(), lane, i, p, r.confidence, e.confidence, odds);
+                if (odds > log_odds_tolerance) {
+                    std::printf("FAIL %s lane %d draft %d: log-odds %.4f from the oracle's (confidence %.4f, the "
+                                "oracle's %.4f)\n",
+                                label.c_str(), lane, i, odds, p, r.confidence);
+                    ++failures;
+                }
+            } else if (diff > confidence_tolerance) {
                 std::printf("FAIL %s lane %d draft %d: confidence %.4f, the oracle's %.4f\n", label.c_str(), lane, i,
                             confidence[i], r.confidence);
                 ++failures;
@@ -616,8 +654,9 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
         for (int i = 0; i < kK; ++i) { std::printf(" %d (%.3f)", drafts[i], confidence[i]); }
         std::printf("\n");
     }
-    std::printf("%s: %d of %d judged drafts equal the oracle's argmax; worst confidence difference %.4f\n", label.c_str(),
-                agree, judged, worst_confidence);
+    std::printf("%s: %d of %d judged drafts equal the oracle's argmax; worst confidence difference %.4f, worst unsaturated "
+                "log-odds difference %.4f\n",
+                label.c_str(), agree, judged, worst_confidence, worst_log_odds);
     if (judged == 0) { // counted, so the later checks still run
         std::printf("FAIL %s: no draft position was judged (every margin within the tolerance)\n", label.c_str());
         ++failures;
