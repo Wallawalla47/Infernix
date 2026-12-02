@@ -607,6 +607,65 @@ void run_case(const Case& c, int columns, std::uint32_t seed, bool packed) {
     for (auto* p : wants) { cudaFree(p); }
 }
 
+// Halved inputs (ProjectionArgs::x_tail; the sliding visits' gate downs [64, 4608] x 3, whose inputs share their first half): the same
+// bits as whole [T][K] inputs, at widths of every wide tile shape of few rows.
+void run_halves(int columns, std::uint32_t seed) {
+    constexpr int kK = 4608, kRows = 64, kHalf = kK / 2;
+    std::mt19937 gen(seed);
+    const auto head = random_bf16(static_cast<std::size_t>(columns) * kHalf, 1.0F, gen);
+    ik::ProjectionArgs whole, halved;
+    whole.columns = halved.columns = columns;
+    whole.k = halved.k = kK;
+    auto* d_head = dalloc<std::uint16_t>(static_cast<std::size_t>(columns) * kHalf);
+    cuda_check(cudaMemcpy(d_head, head.data(), head.size() * 2, cudaMemcpyHostToDevice), "upload");
+    std::vector<void*> frees = {d_head};
+    std::vector<std::uint8_t*> outs;
+    for (int i = 0; i < 3; ++i) {
+        const auto tail = random_bf16(static_cast<std::size_t>(columns) * kHalf, 1.0F, gen);
+        std::vector<std::uint16_t> full(static_cast<std::size_t>(columns) * kK);
+        for (int t = 0; t < columns; ++t) {
+            std::copy_n(head.data() + static_cast<std::size_t>(t) * kHalf, kHalf, full.data() + static_cast<std::size_t>(t) * kK);
+            std::copy_n(tail.data() + static_cast<std::size_t>(t) * kHalf, kHalf, full.data() + static_cast<std::size_t>(t) * kK + kHalf);
+        }
+        auto* d_tail = dalloc<std::uint16_t>(tail.size());
+        auto* d_full = dalloc<std::uint16_t>(full.size());
+        cuda_check(cudaMemcpy(d_tail, tail.data(), tail.size() * 2, cudaMemcpyHostToDevice), "upload");
+        cuda_check(cudaMemcpy(d_full, full.data(), full.size() * 2, cudaMemcpyHostToDevice), "upload");
+        auto* w         = dalloc<std::uint16_t>(static_cast<std::size_t>(kRows) * kK);
+        const auto host = random_bf16(static_cast<std::size_t>(kRows) * kK, 0.03F, gen);
+        cuda_check(cudaMemcpy(w, host.data(), host.size() * 2, cudaMemcpyHostToDevice), "upload");
+        whole.x[i]      = d_full;
+        halved.x[i]     = d_head;
+        halved.x_tail[i] = d_tail;
+        for (ik::ProjectionArgs* a : {&whole, &halved}) {
+            ik::ProjectionSegment seg;
+            seg.rows   = kRows;
+            seg.input  = i;
+            seg.weight = w;
+            auto* out  = dalloc<std::uint8_t>(static_cast<std::size_t>(columns) * kRows * 2);
+            seg.out    = out;
+            outs.push_back(out);
+            a->segments[a->count++] = seg;
+            frees.push_back(out);
+        }
+        frees.insert(frees.end(), {d_tail, d_full, w});
+    }
+    ik::projections_mma(whole, nullptr);
+    ik::projections_mma(halved, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "projections_mma halved");
+    long differ = 0;
+    for (int i = 0; i < 3; ++i) {
+        std::vector<std::uint16_t> a(static_cast<std::size_t>(columns) * kRows), b(a.size());
+        cuda_check(cudaMemcpy(a.data(), outs[static_cast<std::size_t>(2 * i)], a.size() * 2, cudaMemcpyDeviceToHost), "download");
+        cuda_check(cudaMemcpy(b.data(), outs[static_cast<std::size_t>(2 * i + 1)], b.size() * 2, cudaMemcpyDeviceToHost), "download");
+        for (std::size_t j = 0; j < a.size(); ++j) { differ += a[j] != b[j] ? 1 : 0; }
+    }
+    std::printf("%-44s MMA  T = %4d: %ld of %d outputs differ from whole inputs\n", "gate downs [64, 4608] x 3, halved inputs", columns, differ,
+                3 * columns * kRows);
+    if (differ != 0) { ++g_failures; }
+    for (void* p : frees) { cudaFree(p); }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(inkling2_projections) {
@@ -651,8 +710,12 @@ INFERNIX_OP_TEST(inkling2_projections) {
     const std::vector<Case> mma_cases = {cases[0], cases[1], cases[2], cases[3],
                                          {"router [128, 2304], FP32 out", 2304, true, {{128, 0}}},
                                          {"head rows [4096, 2304], FP32 out", 2304, true, {{4096, 0}}}};
+    // The tile shapes by width: 16 x 16-output warps up to 256 columns (64 x 32 tiles to 128, 64 x 64 to 256; few-row matrices 64 x 16 with K
+    // stages of 128), W_o in 96 x 96 where its CTAs fill fewer waves, few-row matrices in 16-column tiles (up to 2,048 columns) and 64-column ones above.
+    for (const int columns : {1024, 3072, 3968, 4032, 4096, 8191}) { run_mma(cases[3], columns, seed++); }
+    for (const int columns : {17, 64, 128, 200, 256, 257, 512, 1024, 4032, 8191}) { run_halves(columns, seed++); }
     for (const auto& c : mma_cases) {
-        for (const int columns : {1, 3, 16, 17, 40, 300, 2048}) { run_mma(c, columns, seed++); }
+        for (const int columns : {1, 3, 16, 17, 40, 300, 2048, 64, 128, 129, 200, 256, 257, 1024}) { run_mma(c, columns, seed++); }
         // The decode-width MMA arithmetic (projections_dmma) at decode and verify widths.
         for (const int columns : {1, 2, 3, 8, 9, 16, 17, 40, 128}) { run_mma(c, columns, seed++, ik::projections_dmma, "DMMA"); }
         // The default route's SIMT fold (projections) against the same FP64 oracle: its own bound, (K / 32 + 5) 2^-24

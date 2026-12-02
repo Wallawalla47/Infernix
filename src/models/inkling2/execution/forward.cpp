@@ -86,6 +86,16 @@ void add_segment(ik::ProjectionArgs& args, const Weight& w, std::int32_t input, 
     args.segments[args.count++] = s;
 }
 
+// Whether the down projections of gates first .. first + count - 1 are BF16 matrices a halved input takes (projections_mma's: at most 256
+// rows, K a multiple of 128: 2H).
+bool bf16_down(const LayerOperands& op, int first, int count) {
+    for (int k = first; k < first + count; ++k) {
+        const Weight& w = op.gates.at(static_cast<std::size_t>(k)).down;
+        if (w.qtype != QType::BF16 || w.layout != QuantLayout::Contiguous || w.n > 256) { return false; }
+    }
+    return true;
+}
+
 // The fused projections: a prompt call's on projections_mma, a decode-route call's (decode, verification, forced
 // tokens; any width) on projections_dmma (BF16 or Q8 storage both: one route at every width, since a call's width
 // depends on the other requests); bf16_p12 segments on the fold (projections).
@@ -156,7 +166,10 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     const std::size_t narrow_row = a16 ? moe::kA16XRowBytes : a8x ? moe::kA8XRowBytes : 0;
     add(b.rows, std::max(a16 ? 0 : T * checkpoint_row, std::size_t{kMaxForwardColumns} * narrow_row));
     add(b.amax, T * 4), add(b.emax, T * 4), add(b.experts, T * moe::kTopK * kH * 2);
-    add(b.mixed, 3 * T * kH * 4), add(b.message, 3 * T * kH * 4), add(b.fg, 3 * T * 2 * kH * 4);
+    // The message mixes: a narrow call's rows, a wide call's scales (gate_exit recomputes the mixes).
+    const std::size_t narrow = std::min<std::size_t>(T, ik::kNarrowColumns);
+    add(b.mixed, 3 * T * kH * 4), add(b.message, 3 * narrow * kH * 4), add(b.message_scales, 3 * T * 4 * 4);
+    add(b.fg, 3 * T * 2 * kH * 4);
     add(b.gate_input, 3 * T * 2 * kH * 2), add(b.z, 3 * T * rank * 2);
     if (a8) { add(b.x8, T * a8_column_words() * 4); }
     add(b.final_hidden, row16), add(b.logits, std::size_t{kMaxForwardColumns} * V * 4);
@@ -605,6 +618,17 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     const VisitState& vs      = layout_.visits.at(v);
     const bool messages       = op.messages && pass > 0;
     const std::int32_t T      = columns_;
+    // A wide call's message mixes are recomputed by gate_exit from their scales and sources.
+    const bool wide_messages  = messages && T > ik::kNarrowColumns;
+    // A wide sliding visit's gates: their shared x half is written once (projections' halved inputs; BF16 down weights, no --lora term on them).
+    const bool gate_halves    = wide_messages && prompt_ && !op.full && !lora_ && bf16_down(op, 0, 3);
+    const auto pass_messages  = [&](ik::GateExitArgs& g) {
+        g.message        = wide_messages ? nullptr : b_.message;
+        g.message_scales = wide_messages ? b_.message_scales : nullptr;
+        if (wide_messages) {
+            for (int s = 0; s < 2; ++s) { g.message_sources[s] = in.message_sources[s]; }
+        }
+    };
     const std::size_t TH      = static_cast<std::size_t>(T) * kH;
     const ik::ColumnMap map = column_map();
     const std::uint16_t* h  = in.input;
@@ -649,8 +673,14 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         e.message_sources[0] = in.message_sources[0];
         e.message_sources[1] = in.message_sources[1];
         e.mixed              = b_.mixed;
-        e.message            = b_.message;
-        e.gate_input         = b_.gate_input;
+        e.message            = wide_messages ? nullptr : b_.message;
+        e.message_scales     = wide_messages ? b_.message_scales : nullptr;
+        if (gate_halves) {
+            e.gate_x = b_.gate_input;
+            e.gate_m = b_.gate_input + TH;
+        } else {
+            e.gate_input = b_.gate_input;
+        }
     } else {
         for (int i = 0; i < 3; ++i) { e.norms[i] = op.norms[i]; }
         e.x[0] = b_.x[0];
@@ -686,7 +716,12 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         fg.k                      = static_cast<std::int32_t>(rank);
         fg.fp32_out               = true;
         for (int k = 0; k < 3; ++k) {
-            down.x[k] = b_.gate_input + k * TH * 2;
+            if (gate_halves) {
+                down.x[k]      = b_.gate_input;
+                down.x_tail[k] = b_.gate_input + (1 + k) * TH;
+            } else {
+                down.x[k] = b_.gate_input + k * TH * 2;
+            }
             fg.x[k]   = b_.z + k * T * rank;
             add_segment(down, op.gates[k].down, k, b_.z + k * T * rank);
             add_segment(fg, op.gates[k].forget_gain, k, b_.fg + k * TH * 2);
@@ -701,7 +736,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         g.kinds    = 3;
         g.mixed    = b_.mixed;
         g.shared_x = !op.full;
-        g.message  = b_.message;
+        pass_messages(g);
         g.fg       = b_.fg;
         for (int k = 0; k < 3; ++k) { g.norms[k] = op.norms[k], g.x[k] = b_.x[k]; }
         if (a8_) {
@@ -868,7 +903,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         m.message_sources[0] = in.message_sources[0];
         m.message_sources[1] = in.message_sources[1];
         m.mixed              = b_.mixed;
-        m.message            = b_.message;
+        m.message            = wide_messages ? nullptr : b_.message;
+        m.message_scales     = wide_messages ? b_.message_scales : nullptr;
         m.gate_input         = b_.gate_input;
     } else {
         m.norm = op.mlp_norm;
@@ -904,7 +940,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         g.columns  = T;
         g.kinds    = 1;
         g.mixed    = b_.mixed;
-        g.message  = b_.message;
+        pass_messages(g);
         g.fg       = b_.fg;
         g.norms[0] = op.mlp_norm;
         g.x[0]     = xm;

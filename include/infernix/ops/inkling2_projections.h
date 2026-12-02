@@ -45,6 +45,9 @@ struct ProjectionArgs {
     std::int32_t columns = 0;
     std::int32_t k       = 0;               // a multiple of 8
     const std::uint16_t* x[3] = {};         // BF16 [T][K] each
+    // Input i in two halves (projections_mma's BF16 segments, K a multiple of 128): elements [0, K / 2) at x[i] [T][K / 2] and the rest at
+    // x_tail[i] [T][K / 2] (two inputs may share a half). Null: x[i] is [T][K].
+    const std::uint16_t* x_tail[3] = {};
     bool fp32_out        = false;
     ProjectionSegment segments[kMaxProjectionSegments];
     std::int32_t count   = 0;

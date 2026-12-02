@@ -42,6 +42,9 @@ inline constexpr std::int32_t kRelDim         = 16;
 inline constexpr std::int32_t kRingPositions  = 32;
 inline constexpr std::int32_t kMaxLaneColumns = kRingPositions - 3;
 inline constexpr std::int32_t kMaxSources     = 5; // a mix's sources: <= 4 completed blocks and the partial
+// Calls of at most this many columns take the visit kernels' narrow instances (and write the message mixes to memory); wider
+// calls take the instances that fit two CTAs an SM and may recompute the message mixes (message_scales).
+inline constexpr std::int32_t kNarrowColumns  = 256;
 
 // Each column's lane and absolute position, and each lane's first position (the conv history below it is 0).
 struct ColumnMap {
@@ -121,7 +124,15 @@ struct EntryArgs {
     const std::uint16_t* message_sources[2] = {};
     float* mixed              = nullptr;
     float* message            = nullptr;
+    // Instead of message (calls wider than kNarrowColumns; both sources rows BF16 [T][H]): kind k's message mix is
+    // p1 (r1 s1) + p0 (r0 s0), each operation rounded, with the scales {r0, r1, p0, p1} at message_scales[k][t] (FP32
+    // [3][T][4]); gate_exit recomputes the mix from them and the two sources.
+    float* message_scales     = nullptr;
     std::uint16_t* gate_input = nullptr;
+    // Instead of gate_input (nq == 1: the kinds' gates share their first H inputs, the normed mix): the inputs as two planes,
+    // gate_x BF16 [T][H] once and gate_m BF16 [3][T][H] a kind (the projections' x and x_tail).
+    std::uint16_t* gate_x = nullptr;
+    std::uint16_t* gate_m = nullptr;
 };
 void visit_entry(const EntryArgs& args, cudaStream_t stream);
 
@@ -181,6 +192,7 @@ struct MlpEntryArgs {
     const std::uint16_t* message_sources[2] = {};
     float* mixed              = nullptr;
     float* message            = nullptr;
+    float* message_scales     = nullptr; // as EntryArgs::message_scales (one kind: [1][T][4])
     std::uint16_t* gate_input = nullptr;
 };
 void mlp_entry(const MlpEntryArgs& args, cudaStream_t stream);
@@ -197,7 +209,10 @@ struct GateExitArgs {
     std::int32_t kinds   = 1;          // 3 (attention: q, k, v) or 1 (mlp)
     const float* mixed   = nullptr;    // FP32 [kinds][T][H], or [1][T][H] shared by the kinds (shared_x)
     bool shared_x        = false;
-    const float* message = nullptr;    // FP32 [kinds][T][H]
+    const float* message = nullptr;    // FP32 [kinds][T][H]; or, with message_scales, null: the mix is recomputed
+    // The message mixes' scales ([kinds][T][4], EntryArgs::message_scales) and the two sources (BF16 [T][H]) they scale.
+    const float* message_scales              = nullptr;
+    const std::uint16_t* message_sources[2]  = {};
     const float* fg      = nullptr;    // FP32 [kinds][T][2H]: the forget projection, then the gain projection
     const std::uint16_t* norms[3] = {}; // per kind (a sliding layer passes its one norm three times)
     std::uint16_t* x[3]           = {}; // per kind [T][H]

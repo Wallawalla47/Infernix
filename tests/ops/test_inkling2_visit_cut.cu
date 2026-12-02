@@ -284,11 +284,93 @@ void column_case(std::uint32_t seed) {
     if (std::memcmp(alone.data(), all.data(), alone.size() * 4) != 0) { fail("a column alone differs", 0, -1); }
 }
 
+// visit_entry's tail cut (EntryCutArgs, the lean kernels of calls over kNarrowColumns columns and the narrow ones): with cand = 0 its wide
+// call's tail output against y - alpha (d . y) d (FP64); with a random cand, the wide call against the same columns in two narrow calls (256, then
+// the rest, the ring carried over), plain and cut, layer 0 (no mix queries), one query and three: tail output, x and ring bit for bit.
+void entry_wide_case(std::uint32_t seed) {
+    constexpr int T = 300, kSplit = ik::kNarrowColumns;
+    static_assert(kSplit < T);
+    std::mt19937 gen(seed);
+    Fixture f(T, gen);
+    const std::vector<float> d = down(f.direction, kH);
+    const std::size_t n        = static_cast<std::size_t>(T) * kH;
+    auto* queries = dalloc<float>(std::size_t{3} * kH);
+    std::vector<float> query_host(std::size_t{3} * kH);
+    std::normal_distribution<float> normal(0.0F, 0.02F);
+    for (float& v : query_host) { v = normal(gen); }
+    up(queries, query_host);
+    auto* xs = dalloc<std::uint16_t>(3 * n);
+    auto* zero_cand = dalloc<float>(n);
+    cuda_check(cudaMemset(zero_cand, 0, n * 4), "cand");
+    auto* random_cand = dalloc<float>(n);
+    std::vector<float> cand_host(n);
+    for (float& v : cand_host) { v = normal(gen) * 20.0F; }
+    up(random_cand, cand_host);
+
+    struct Outputs {
+        std::vector<std::uint16_t> tail, x, ring;
+    };
+    const auto run = [&](int nq, const float* cand, const ik::ResidualCut* cut, bool whole) {
+        f.clear_ring();
+        cuda_check(cudaMemset(xs, 0, 3 * n * 2), "x");
+        const std::vector<int> bounds = whole ? std::vector<int>{0, T} : std::vector<int>{0, kSplit, T};
+        for (std::size_t piece = 0; piece + 1 < bounds.size(); ++piece) {
+            const int b = bounds[piece], e = bounds[piece + 1];
+            ik::EntryCutArgs c;
+            c.columns  = e - b;
+            c.map      = {f.lane + b, f.position + b, f.first, e - b};
+            c.tail     = {f.experts + static_cast<std::size_t>(b) * moe::kTopK * kH, const_cast<float*>(cand) + static_cast<std::size_t>(b) * kH,
+                          f.conv, f.ring_view()};
+            c.tail_out = f.tail_out + static_cast<std::size_t>(b) * kH;
+            c.queries  = nq == 0 ? nullptr : queries;
+            c.nq       = nq == 3 ? 3 : 1;
+            for (int i = 0; i < (nq == 3 ? 3 : 1); ++i) {
+                c.norms[i] = f.norm;
+                c.x[i]     = xs + (static_cast<std::size_t>(i) * T + b) * kH;
+            }
+            if (cut == nullptr) {
+                ik::visit_entry(static_cast<const ik::EntryArgs&>(c), nullptr);
+            } else {
+                c.tail_cut = *cut;
+                ik::visit_entry(c, nullptr);
+            }
+            cuda_check(cudaDeviceSynchronize(), "visit_entry");
+        }
+        return Outputs{down(f.tail_out, n), down(xs, 3 * n), down(f.ring, f.ring_elements())};
+    };
+    for (const int nq : {0, 1, 3}) {
+        const Outputs y = run(nq, zero_cand, nullptr, true); // cand = 0: the tail's output is the conv's BF16 output y
+        std::vector<float> y32(y.tail.size());
+        for (std::size_t i = 0; i < y32.size(); ++i) { y32[i] = canon::bf16_to_f32(y.tail[i]); }
+        for (const float alpha : {1.0F, 2.5F}) {
+            const ik::ResidualCut cut{f.direction, alpha};
+            const Outputs got = run(nq, zero_cand, &cut, true);
+            if (got.ring != y.ring) { fail("a wide entry's ring does not hold the uncut input", -1, -1); }
+            std::vector<float> got32(got.tail.size());
+            for (std::size_t i = 0; i < got32.size(); ++i) { got32[i] = canon::bf16_to_f32(got.tail[i]); }
+            for (int t = 0; t < T; ++t) {
+                check_cut(y32.data() + static_cast<std::size_t>(t) * kH, d, alpha, got32.data() + static_cast<std::size_t>(t) * kH, true, t);
+            }
+        }
+        const ik::ResidualCut cut{f.direction, 1.5F};
+        for (const bool with_cut : {false, true}) {
+            const Outputs wide   = run(nq, random_cand, with_cut ? &cut : nullptr, true);
+            const Outputs narrow = run(nq, random_cand, with_cut ? &cut : nullptr, false);
+            if (wide.tail != narrow.tail) { fail("a wide entry's tail output differs from the narrow calls'", -1, nq); }
+            if (wide.x != narrow.x) { fail("a wide entry's x differs from the narrow calls'", -1, nq); }
+            if (wide.ring != narrow.ring) { fail("a wide entry's ring differs from the narrow calls'", -1, nq); }
+            if (with_cut && wide.tail == run(nq, random_cand, nullptr, true).tail) { fail("the cut moved nothing (dead case)", -1, nq); }
+        }
+    }
+    for (void* p : {static_cast<void*>(queries), static_cast<void*>(xs), static_cast<void*>(zero_cand), static_cast<void*>(random_cand)}) { cudaFree(p); }
+}
+
 // --dynamic-ablation's lane mask (ResidualCut::lane_on): in a call of several lanes, a column whose lane is off equals
 // the plain instance's column bit for bit (every output the kernel writes: cand and x for mlp_entry, the tail's output
 // and the final norm's for final_mix; the ring in every case) and a column whose lane is on the unmasked cut's.
-void lane_case(bool boundary, std::uint32_t seed) {
-    constexpr int kLanes = 4, kPerLane = 3, T = kLanes * kPerLane;
+void lane_case(bool boundary, std::uint32_t seed, int per_lane = 3) {
+    constexpr int kLanes = 4;
+    const int kPerLane = per_lane, T = kLanes * kPerLane;
     std::mt19937 gen(seed);
     Fixture f(T, gen, kLanes);
     const std::vector<std::uint8_t> on_host{1, 0, 0, 1};
@@ -367,7 +449,7 @@ void lane_case(bool boundary, std::uint32_t seed) {
 
 INFERNIX_OP_TEST(inkling2_visit_cut) {
     std::uint32_t seed = 20261124;
-    for (const int T : {1, 3, 17}) {
+    for (const int T : {1, 3, 17, 300}) { // 300: the lean wide kernels (kNarrowColumns is 256)
         mlp_case(T, true, seed++);
         mlp_case(T, false, seed++);
         tail_case(T, seed++);
@@ -375,6 +457,9 @@ INFERNIX_OP_TEST(inkling2_visit_cut) {
     column_case(seed++);
     lane_case(true, seed++);
     lane_case(false, seed++);
+    lane_case(true, seed++, 75); // 300 columns: the wide kernels' lane masks
+    lane_case(false, seed++, 75);
+    entry_wide_case(seed++);
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

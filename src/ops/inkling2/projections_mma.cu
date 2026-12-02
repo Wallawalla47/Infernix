@@ -42,6 +42,7 @@ struct MmaSegment {
     const __nv_bfloat16* x;
     void* out;
     std::int32_t rows;
+    const __nv_bfloat16* x_tail = nullptr; // ProjectionArgs::x_tail
     // Q8 storage (Q8_G32_FP16 RowSplit): int8 codes [rows][stride] and FP16 scales [rows][stride / 32].
     const std::uint8_t* codes   = nullptr;
     const std::uint16_t* scales = nullptr;
@@ -63,8 +64,8 @@ struct MmaParams {
     std::int32_t x8_stride = 0; // A8: words between encoded columns
 };
 
-template <int BM, int BN, int WM, int WN, int S, int MinBlocks>
-using Schedule = d::Bf16A16MmaSchedule<BM, BN, 64, WM, WN, S, MinBlocks, Cache::cg, Cache::cg,
+template <int BM, int BN, int WM, int WN, int S, int MinBlocks, int BK = 64>
+using Schedule = d::Bf16A16MmaSchedule<BM, BN, BK, WM, WN, S, MinBlocks, Cache::cg, Cache::cg,
                                        d::Bf16MmaFragmentPipeline::PingPong, d::Bf16MmaRaster::TokenFast,
                                        d::Bf16MmaSwizzle::Xor64>;
 
@@ -220,7 +221,8 @@ __device__ __forceinline__ void store_tile(unsigned char* shared_raw,
     }
 }
 
-template <class Sched, class Out, bool Q8 = false>
+// Halves: every segment's input is in two halves (MmaSegment::x_tail; BF16 segments, K / 2 whole K tiles).
+template <class Sched, class Out, bool Q8 = false, bool Halves = false>
 __global__ void __launch_bounds__(Sched::kThreads, Sched::kMinBlocksPerSm) projections_mma_kernel(const MmaParams p) {
     constexpr int BM = Sched::kBlockRows, BN = Sched::kBlockTokens, BK = Sched::kBlockK, S = Sched::kStages;
     constexpr int THREADS = Sched::kThreads;
@@ -280,6 +282,13 @@ __global__ void __launch_bounds__(Sched::kThreads, Sched::kMinBlocksPerSm) proje
         for (int item = tid; item < BN * (BK / 8); item += THREADS) {
             const int col = item / (BK / 8), kk = (item - col * (BK / 8)) * 8;
             const bool valid = n0 + col < T;
+            if constexpr (Halves) { // elements [0, K / 2) at x, the rest at x_tail
+                const bool tail       = k0 >= K / 2;
+                const std::size_t src = valid ? static_cast<std::size_t>(n0 + col) * (K / 2) + (tail ? k0 - K / 2 : k0) + kk : 0;
+                ops::cp_async_zfill<16, Cache::cg>(&b[col * BK + d::bf16_mma_shared_col<Sched>(col, kk)],
+                                                  (tail ? seg.x_tail : seg.x) + src, valid ? 16 : 0);
+                continue;
+            }
             const std::size_t src = valid ? static_cast<std::size_t>(n0 + col) * K + k0 + kk : 0;
             ops::cp_async_zfill<16, Cache::cg>(&b[col * BK + d::bf16_mma_shared_col<Sched>(col, kk)], seg.x + src,
                                               valid ? 16 : 0);
@@ -331,9 +340,9 @@ __global__ void __launch_bounds__(Sched::kThreads, Sched::kMinBlocksPerSm) proje
     store_tile<Sched, Out>(shared_raw, accum, seg, m0, n0, T);
 }
 
-template <class Sched, class Out, bool Q8 = false>
+template <class Sched, class Out, bool Q8 = false, bool Halves = false>
 void launch(const MmaParams& p, std::int32_t tiles, cudaStream_t stream) {
-    constexpr auto kernel = projections_mma_kernel<Sched, Out, Q8>;
+    constexpr auto kernel = projections_mma_kernel<Sched, Out, Q8, Halves>;
     constexpr int bytes   = shared_bytes<Sched>();
     const int dynamic     = d::prepare_dynamic_shared<bytes, kernel, true>();
     const dim3 grid(static_cast<unsigned>(tiles),
@@ -342,9 +351,31 @@ void launch(const MmaParams& p, std::int32_t tiles, cudaStream_t stream) {
     CUDA_CHECK(pdl::launch_consumer(config, kernel, p));
 }
 
+// A call whose widest matrix has at most this many rows is one of few rows (launch_shape's small tiles).
+constexpr int kSmallRows = 256;
+
+// The GPU's SMs.
+int sm_count() {
+    static const int count = [] {
+        int device = 0, sms = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        return sms;
+    }();
+    return count;
+}
+
 // Tile shapes (the arithmetic is the same in each): wide calls 128 x 64 (BF16) or 128 x 128 (Q8);
 // few-row matrices (<= 256 rows: the gates' downs, the router) 64 x 64 so the launch still fills the GPU; narrow
-// calls (<= 16 columns) 64 rows x 16 columns.
+// calls (<= 16 columns) 64 rows x 16 columns. BF16 calls of at most kFewColumns columns: warps of 16 x 16 outputs (below).
+//
+// A call of few columns has few output tiles: 128 x 64 tiles of four 64 x 32 warps leave most of the GPU's tensor cores idle (a 64-column W_o is
+// 18 CTAs, 72 warps), and each warp's K loop is bound by its own MMAs. Warps of 16 x 16 outputs spread the same outputs over 4-16 times the warps:
+// 64 x 32 tiles of eight warps up to 128 columns, 64 x 64 tiles of sixteen up to 256; the few-row matrices 64 x 16 tiles of four, with K stages of
+// 128 (half the stages' barriers and fetches; K a multiple of 128). Forward test, INT8 KV, RTX 5090, against the tiles before (2026-12-01/02):
+// main matrices 32 columns -14 %, 64 -12.6 %, 128 -8.7 %, 256 -4.1 % (a call); then the few-row ones 64 -8.7 %, 128 -7.5 %, 256 -6.7 %.
+// The same tiles were slower at 512 columns (64 x 32: +3.3 %), and K stages of 128 for the main matrices were not faster at any width.
+constexpr std::int32_t kFewColumns = 256;
 template <class Out, bool Q8 = false>
 void launch_shape(const MmaParams& p, bool small, cudaStream_t stream, std::int32_t& tiles_out,
                   const ProjectionArgs& a) {
@@ -369,6 +400,28 @@ void launch_shape(const MmaParams& p, bool small, cudaStream_t stream, std::int3
     } else if (small) {
         using Sched = Schedule<64, 64, 32, 32, 3, 2>;
         tiles_out   = tiles_for(Sched::kBlockRows, q);
+        if constexpr (!Q8) {
+            const bool halves = p.seg[0].x_tail != nullptr;
+            if (a.columns <= kFewColumns && a.k % 128 == 0) {
+                using Few = Schedule<64, 16, 16, 16, 3, 2, 128>;
+                halves ? launch<Few, Out, Q8, true>(q, tiles_out, stream) : launch<Few, Out, Q8>(q, tiles_out, stream);
+                return;
+            }
+            // Few rows, more than kFewColumns columns: 64-column tiles make fewer CTAs than the GPU has SMs, each bound by its own MMAs. Where 16-column tiles
+            // of the same 64 rows fill at most two thirds of a wave (three CTAs an SM), the columns spread over them (2026-12-01, forward test, INT8 KV: calls of 512 / 1,024 /
+            // 2,048 columns -1.5 / -1.2 / -0.4 %; wider ones read the weights more often than L2 can serve: 4,032 columns, 252 CTAs a kind and more, slower).
+            using Narrow = Schedule<64, 16, 32, 16, 3, 3>;
+            const std::int64_t ctas = std::int64_t{tiles_out} * ((a.columns + 63) / 64);
+            const std::int64_t wide = std::int64_t{tiles_out} * ((a.columns + 15) / 16);
+            if (ctas < sm_count() && wide <= std::int64_t{2} * sm_count()) {
+                halves ? launch<Narrow, Out, Q8, true>(q, tiles_out, stream) : launch<Narrow, Out, Q8>(q, tiles_out, stream);
+                return;
+            }
+            if (halves) {
+                launch<Sched, Out, Q8, true>(q, tiles_out, stream);
+                return;
+            }
+        }
         launch<Sched, Out, Q8>(q, tiles_out, stream);
     } else {
         // BF16: 128 rows x 64 columns of 4 warps (64 x 32), two stages, two CTAs an SM (2026-11-30, forward-test prefill
@@ -376,6 +429,38 @@ void launch_shape(const MmaParams& p, bool small, cudaStream_t stream, std::int3
         // 256 x 128, 128 x 256 and 64 x 128 gained 1.5-2.8 %). Q8: 16 warps of 32 x 32 (each 32-group's sums beside the
         // accumulators), three stages.
         using Sched = std::conditional_t<Q8, Schedule<128, 128, 32, 32, 3, 1>, Schedule<128, 64, 64, 32, 2, 2>>;
+        if constexpr (!Q8) {
+            if (a.columns <= kFewColumns / 2) {
+                using Few = Schedule<64, 32, 16, 16, 3, 2>;
+                tiles_out = tiles_for(Few::kBlockRows, q);
+                launch<Few, Out, Q8>(q, tiles_out, stream);
+                return;
+            }
+            if (a.columns <= kFewColumns) {
+                using Few = Schedule<64, 64, 16, 16, 3, 1>;
+                tiles_out = tiles_for(Few::kBlockRows, q);
+                launch<Few, Out, Q8>(q, tiles_out, stream);
+                return;
+            }
+            // 96 rows x 96 columns where its CTAs fill fewer waves of the GPU (two CTAs an SM) than 128 x 64's: a launch of a few rounds (W_o's 2,304 rows)
+            // leaves a last round partly filled, and its time is the rounds'. The same bits at any tile shape.
+            using Wide = Schedule<96, 96, 48, 48, 2, 2>;
+            MmaParams qw            = p;
+            const std::int32_t main = tiles_for(Sched::kBlockRows, q), wide = tiles_for(Wide::kBlockRows, qw);
+            const auto cost         = [&](std::int32_t rows_tiles, std::int32_t bm, std::int32_t bn) {
+                const std::int64_t ctas  = std::int64_t{rows_tiles} * ((a.columns + bn - 1) / bn);
+                const std::int64_t slots = std::int64_t{2} * sm_count();
+                return (ctas + slots - 1) / slots * bm * bn;
+            };
+            if (cost(wide, Wide::kBlockRows, Wide::kBlockTokens) < cost(main, Sched::kBlockRows, Sched::kBlockTokens)) {
+                tiles_out = wide;
+                launch<Wide, Out, Q8>(qw, wide, stream);
+                return;
+            }
+            tiles_out = main;
+            launch<Sched, Out, Q8>(q, main, stream);
+            return;
+        }
         tiles_out = tiles_for(Sched::kBlockRows, q);
         launch<Sched, Out, Q8>(q, tiles_out, stream);
     }
@@ -959,6 +1044,17 @@ void projections_mma(const ProjectionArgs& a, cudaStream_t stream) {
         }
         p.seg[s] = {reinterpret_cast<const __nv_bfloat16*>(g.weight), reinterpret_cast<const __nv_bfloat16*>(x), g.out,
                     g.rows};
+        if ((a.x_tail[g.input] != nullptr) != (a.x_tail[a.segments[0].input] != nullptr)) {
+            throw std::invalid_argument("inkling2 projections_mma: every input of a call is halved, or none");
+        }
+        if (a.x_tail[g.input] != nullptr) {
+            if (q8 || a8 || a.k % 128 != 0 || a.columns <= 16 || g.rows > kSmallRows ||
+                reinterpret_cast<std::uintptr_t>(a.x_tail[g.input]) % 16 != 0) {
+                throw std::invalid_argument("inkling2 projections_mma: halved inputs take BF16 segments of at most 256 rows, K a multiple "
+                                            "of 128 and 16-byte alignment in calls of more than 16 columns");
+            }
+            p.seg[s].x_tail = reinterpret_cast<const __nv_bfloat16*>(a.x_tail[g.input]);
+        }
         if (q8) {
             p.seg[s].codes  = static_cast<const std::uint8_t*>(g.codes);
             p.seg[s].scales = g.q8_scales;
@@ -967,7 +1063,7 @@ void projections_mma(const ProjectionArgs& a, cudaStream_t stream) {
         widest = std::max(widest, g.rows);
     }
     std::int32_t tiles = 0;
-    const bool small   = widest <= 256;
+    const bool small   = widest <= kSmallRows;
     if (a8) {
         // 8-bit inputs: each input a segment reads encoded once (an input equal to an earlier one shares its codes).
         if (!q8) { throw std::invalid_argument("inkling2 projections_mma: 8-bit inputs (x8) take Q8 segments"); }

@@ -419,13 +419,15 @@ EntryData entry_data(const EntryConfig& cfg, int T, std::uint32_t seed) {
 struct EntryResult {
     std::vector<std::uint16_t> tail_out, x[3], gate_input;
     std::vector<std::uint8_t> x8[3]; // the x outputs' A8 rows (--a8-activations; non-message calls)
-    std::vector<float> mixed, message;
+    std::vector<float> mixed, message, scales;
+    std::vector<std::uint16_t> gate_x, gate_m; // with scales
     HostRing ring;
 };
 
-// Runs visit_entry over the columns `subset` of the call (in that order) as one call, with the device ring `d_ring`.
+// Runs visit_entry over the columns `subset` of the call (in that order) as one call, with the device ring `d_ring`. scales (wide message
+// calls): the message mixes' scales instead of the mixes (EntryArgs::message_scales), and one mix query's gate inputs in halves.
 EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns& all, const std::vector<int>& subset,
-                      std::uint16_t* d_ring, std::uint16_t* d_history = nullptr) {
+                      std::uint16_t* d_ring, std::uint16_t* d_history = nullptr, bool scales = false) {
     const int T = static_cast<int>(subset.size());
     Columns c;
     c.first = all.first;
@@ -457,6 +459,9 @@ EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns&
     auto* d_mixed   = dalloc<float>(std::size_t{3} * T * H);
     auto* d_message = dalloc<float>(std::size_t{3} * T * H);
     auto* d_gate    = dalloc<std::uint16_t>(std::size_t{3} * T * 2 * H);
+    auto* d_scales  = dalloc<float>(std::size_t{3} * T * 4);
+    auto* d_gx      = dalloc<std::uint16_t>(std::size_t(T) * H);
+    auto* d_gm      = dalloc<std::uint16_t>(std::size_t{3} * T * H);
 
     ik::EntryArgs a;
     a.columns = T;
@@ -479,6 +484,11 @@ EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns&
         a.mixed              = d_mixed;
         a.message            = d_message;
         a.gate_input         = d_gate;
+        if (scales) {
+            a.message        = nullptr;
+            a.message_scales = d_scales;
+            if (cfg.nq == 1) { a.gate_x = d_gx, a.gate_m = d_gm, a.gate_input = nullptr; }
+        }
     } else {
         for (int i = 0; i < 3; ++i) {
             a.norms[i] = d_norms[i];
@@ -507,9 +517,12 @@ EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns&
     r.mixed      = download(d_mixed, std::size_t{3} * T * H);
     r.message    = download(d_message, std::size_t{3} * T * H);
     r.gate_input = download(d_gate, std::size_t{3} * T * 2 * H);
+    r.scales     = download(d_scales, std::size_t{3} * T * 4);
+    r.gate_x     = download(d_gx, std::size_t(T) * H);
+    r.gate_m     = download(d_gm, std::size_t{3} * T * H);
     r.ring       = download(d_ring, static_cast<std::size_t>(kLanes) * R * H);
     std::vector<void*> frees = {d_experts, d_cand, d_conv, d_input, d_queries, d_mqueries, d_msrc[0], d_msrc[1],
-                                d_tail_out, d_mixed, d_message, d_gate};
+                                d_tail_out, d_mixed, d_message, d_gate, d_scales, d_gx, d_gm};
     for (auto* p : d_blocks) { frees.push_back(p); }
     for (int i = 0; i < 3; ++i) { frees.push_back(d_norms[i]), frees.push_back(d_x[i]); }
     for (void* p : frees) { cudaFree(p); }
@@ -682,6 +695,14 @@ void entry_case(const EntryConfig& cfg, std::uint32_t seed) {
     cudaFree(d_ring);
 }
 
+// A message mix from its scales {r0, r1, p0, p1} and the two sources: p1 (r1 s1) + p0 (r0 s0), each operation rounded (EntryArgs::message_scales).
+void recompute_message(const float* scales, const std::uint16_t* s0, const std::uint16_t* s1, float* out) {
+    for (int j = 0; j < H; ++j) {
+        out[j] = canon::fma_rn(scales[3], canon::mul_rn(f(s1[j]), scales[1]),
+                               canon::fma_rn(scales[2], canon::mul_rn(f(s0[j]), scales[0]), 0.0F));
+    }
+}
+
 // A call of more than 256 columns (the other kernel form) with a history snapshot (as prompt calls pass: a lane of more than 29
 // columns), against the first 64 columns alone in call order (the narrow form).
 Columns wide_call() {
@@ -731,6 +752,27 @@ void wide_entry_case(const EntryConfig& cfg, std::uint32_t seed) {
         }
     }
     narrow.report();
+    if (cfg.messages) { // the same call writing scales (and, for one query, its gate inputs in halves): the mixes back from them
+        upload_to(d_ring, d.ring);
+        const EntryResult s = run_entry(cfg, d, call, all, d_ring, d_history, true);
+        Tally scaled{"  message scales, 300 columns"};
+        exact(scaled, s.tail_out.data(), wide.tail_out.data(), s.tail_out.size());
+        exact(scaled, s.mixed.data(), wide.mixed.data(), std::size_t(cfg.nq) * T * H);
+        std::vector<float> back(H);
+        for (int k = 0; k < 3; ++k) {
+            for (int t = 0; t < T; ++t) {
+                recompute_message(s.scales.data() + (std::size_t(k) * T + t) * 4, d.msrc[0].data() + std::size_t(t) * H,
+                                  d.msrc[1].data() + std::size_t(t) * H, back.data());
+                exact(scaled, back.data(), wide.message.data() + (std::size_t(k) * T + t) * H, H);
+                if (cfg.nq == 1) {
+                    const std::uint16_t* gi = wide.gate_input.data() + (std::size_t(k) * T + t) * 2 * H;
+                    if (k == 0) { exact(scaled, s.gate_x.data() + std::size_t(t) * H, gi, H); }
+                    exact(scaled, s.gate_m.data() + (std::size_t(k) * T + t) * H, gi + H, H);
+                }
+            }
+        }
+        scaled.report();
+    }
     cudaFree(d_history);
     cudaFree(d_ring);
 }
@@ -820,6 +862,27 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
     const auto message = download(d_message, static_cast<std::size_t>(T) * H);
     const auto gate = download(d_gate, static_cast<std::size_t>(T) * 2 * H);
     const auto ring = download(d_ring, ring0.size());
+    if (cfg.messages && T > ik::kNarrowColumns) { // the same call writing the message scales: the mixes back from them
+        auto* d_scales = dalloc<float>(static_cast<std::size_t>(T) * 4);
+        upload_to(d_ring, ring0);
+        a.message        = nullptr;
+        a.message_scales = d_scales;
+        ik::mlp_entry(a, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "mlp_entry scales");
+        Tally scaled{"  mlp message scales, 300 columns"};
+        const auto mixed2 = download(d_mixed, static_cast<std::size_t>(T) * H);
+        const auto gate2  = download(d_gate, static_cast<std::size_t>(T) * 2 * H);
+        const auto scales = download(d_scales, static_cast<std::size_t>(T) * 4);
+        exact(scaled, mixed2.data(), mixed.data(), mixed.size());
+        exact(scaled, gate2.data(), gate.data(), gate.size());
+        std::vector<float> back(H);
+        for (int t = 0; t < T; ++t) {
+            recompute_message(scales.data() + std::size_t(t) * 4, ms0.data() + std::size_t(t) * H, ms1.data() + std::size_t(t) * H, back.data());
+            exact(scaled, back.data(), message.data() + std::size_t(t) * H, H);
+        }
+        scaled.report();
+        cudaFree(d_scales);
+    }
 
     Tally tally{cfg.name}, ftally{"  (FP32 outputs)"},
         qtally{cfg.a16 ? "  A16 limb rows and exponents (exact encoder)" : "  experts' rows (exact encoders)"};
@@ -922,11 +985,23 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
 }
 
 void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format, const char* name, std::uint32_t seed,
-               bool a16 = false, bool a8x = false, int T = 7) {
+               bool a16 = false, bool a8x = false, int T = 7, bool from_scales = false) {
     Rng rng(seed);
     const int planes = shared_x ? 1 : kinds;
     const auto mixed = rng.f32(static_cast<std::size_t>(planes) * T * H, 1.0F);
-    const auto message = rng.f32(static_cast<std::size_t>(kinds) * T * H, 1.0F);
+    auto message = rng.f32(static_cast<std::size_t>(kinds) * T * H, 1.0F);
+    // from_scales (a wide call): the message mixes are recomputed from their scales and two sources.
+    const auto src0 = rng.bf16(static_cast<std::size_t>(T) * H, 1.0F), src1 = rng.bf16(static_cast<std::size_t>(T) * H, 1.0F);
+    auto scales = rng.f32(static_cast<std::size_t>(kinds) * T * 4, 1.0F);
+    for (float& v : scales) { v = std::fabs(v) + 0.1F; }
+    if (from_scales) {
+        for (int k = 0; k < kinds; ++k) {
+            for (int t = 0; t < T; ++t) {
+                recompute_message(scales.data() + (std::size_t(k) * T + t) * 4, src0.data() + std::size_t(t) * H,
+                                  src1.data() + std::size_t(t) * H, message.data() + (std::size_t(k) * T + t) * H);
+            }
+        }
+    }
     const auto fg = rng.f32(static_cast<std::size_t>(kinds) * T * 2 * H, 1.2F);
     std::vector<std::uint16_t> norms[3];
     for (auto& n : norms) { n = rng.bf16(H, 0.2F, 1.0F); }
@@ -946,6 +1021,15 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
     a.mixed    = d_mixed;
     a.shared_x = shared_x;
     a.message  = d_message;
+    auto* d_scales = upload(scales);
+    auto* d_src0   = upload(src0);
+    auto* d_src1   = upload(src1);
+    if (from_scales) {
+        a.message            = nullptr;
+        a.message_scales     = d_scales;
+        a.message_sources[0] = d_src0;
+        a.message_sources[1] = d_src1;
+    }
     a.fg       = d_fg;
     for (int k = 0; k < kinds; ++k) { a.norms[k] = d_norms[k], a.x[k] = d_x[k]; }
     std::uint8_t* d_x8[3] = {};
@@ -1009,7 +1093,7 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
     tally.report();
     if (rows_too) { qtally.report(); }
     a8t.report();
-    std::vector<void*> frees = {d_mixed, d_message, d_fg, d_rows, d_amax, d_emax};
+    std::vector<void*> frees = {d_mixed, d_message, d_fg, d_rows, d_amax, d_emax, d_scales, d_src0, d_src1};
     for (int k = 0; k < 3; ++k) { frees.push_back(d_norms[k]), frees.push_back(d_x[k]); }
     for (void* p : frees) { cudaFree(p); }
 }
@@ -1069,6 +1153,12 @@ INFERNIX_OP_TEST(inkling2_visit) {
     gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 300 columns", 47, false, false, 300);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4, 300 columns", 48, false, false, 300);
     gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8, 300 columns", 49, false, false, 300);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds from scales, 300 columns", 50, false, false, 300, true);
+    gate_case(3, true, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, shared x, from scales, 300 columns", 51, false, false,
+              300, true);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 300 columns", 52, false, false, 300, true);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16 from scales, 300 columns", 53, true, false, 300, true);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8 from scales, 300 columns", 54, false, true, 300, true);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16", 45, true);
     mlp_case({"mlp_entry NVFP4 A8, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix, false, true}, 35);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8", 46, false, true);

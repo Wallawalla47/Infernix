@@ -115,7 +115,9 @@ struct ForwardBuffers {
     float* amax = nullptr;
     std::int32_t* emax = nullptr;     // A16: the limb rows' exponents
     std::uint16_t* experts = nullptr; // [columns * kTopK][H]
-    float *mixed = nullptr, *message = nullptr, *fg = nullptr; // [3][columns][H], [3][columns][H], [3][columns][2H]
+    // [3][columns][H]; [3][min(columns, kNarrowColumns)][H] (a narrow call's message mixes); [3][columns][4] (a wide
+    // call's, as scales: EntryArgs::message_scales); [3][columns][2H]
+    float *mixed = nullptr, *message = nullptr, *message_scales = nullptr, *fg = nullptr;
     std::uint16_t *gate_input = nullptr, *z = nullptr;          // [3][columns][2H], [3][columns][rank]
     // a8: a call's 8-bit inputs (projections_mma's x8): K2's three ([3][columns][projection_a8_column_words(H)]
     // words), then W_o's and the head's over the same memory; null without a8.

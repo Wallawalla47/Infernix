@@ -329,8 +329,10 @@ __device__ __forceinline__ void qr_scales(const AttentionArgs& a, int head, int 
 // A CTA per (column, KV head): warps 0 and 1 its new K and V rows, warps 2-4 its 3 query heads' q and r into the
 // workspace. Padding columns write zero outputs and nothing else. Encode: a staging ring's view (KvView::encode).
 // Rotated, Form: as new_kv's.
-template <bool Quantized, int Encode, bool Rotated, int Form = 0>
-__global__ void __launch_bounds__(kPrologueThreads) prologue_kernel(const AttentionArgs a) {
+// Blocks: at least that many CTAs an SM (__launch_bounds__): 8 (48 registers, up to 17 words of local memory, no loop inside) in wide calls,
+// which fill the SMs with the prologue's small CTAs; 1 elsewhere (a decode round's latency: no spills).
+template <bool Quantized, int Encode, bool Rotated, int Form = 0, int Blocks = 1>
+__global__ void __launch_bounds__(kPrologueThreads, Blocks) prologue_kernel(const AttentionArgs a) {
     const int t = static_cast<int>(blockIdx.x), kv = static_cast<int>(blockIdx.y);
     const int warp = static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31U);
     const int head = kv * kGroupHeads + (warp - 2);
@@ -959,6 +961,19 @@ void detail::check_attention_args(const AttentionArgs& a) {
     }
 }
 
+namespace {
+
+// Calls of more columns than this take the prologue's dense instance.
+constexpr std::int32_t kDensePrologueColumns = 256;
+
+template <bool Quantized, int Encode, bool Rotated, int Form = 0>
+void launch_prologue(const pdl::LaunchConfig& config, const AttentionArgs& a) {
+    CUDA_CHECK(a.columns > kDensePrologueColumns ? pdl::launch_consumer(config, prologue_kernel<Quantized, Encode, Rotated, Form, 8>, a)
+                                                 : pdl::launch_consumer(config, prologue_kernel<Quantized, Encode, Rotated, Form, 1>, a));
+}
+
+} // namespace
+
 void detail::launch_attention_prologue(const AttentionArgs& a, cudaStream_t stream) {
     const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns), kKvHeads), dim3(kPrologueThreads), 0, stream};
     if (a.kv.encode != KvCodec::Bf16 && (a.kv.encode_codes[0] == nullptr || a.kv.encode_codes[1] == nullptr ||
@@ -966,16 +981,21 @@ void detail::launch_attention_prologue(const AttentionArgs& a, cudaStream_t stre
         throw std::invalid_argument("inkling2 attention: an encoding view needs its code and side planes");
     }
     if (quantized_pool(a)) {
-        CUDA_CHECK(rotated_pool(a)                    ? pdl::launch_consumer(config, prologue_kernel<true, 0, true>, a)
-                   : a.kv.codec == KvCodec::Int8G64    ? pdl::launch_consumer(config, prologue_kernel<true, 0, false, kInt8>, a)
-                   : a.kv.codec == KvCodec::Bf16Packed ? pdl::launch_consumer(config, prologue_kernel<true, 0, false, kBf16p>, a)
-                                                       : pdl::launch_consumer(config, prologue_kernel<true, 0, false>, a));
+        if (rotated_pool(a)) {
+            launch_prologue<true, 0, true>(config, a);
+        } else if (a.kv.codec == KvCodec::Int8G64) {
+            launch_prologue<true, 0, false, kInt8>(config, a);
+        } else if (a.kv.codec == KvCodec::Bf16Packed) {
+            launch_prologue<true, 0, false, kBf16p>(config, a);
+        } else {
+            launch_prologue<true, 0, false>(config, a);
+        }
         return;
     }
     switch (a.kv.encode) { // a staging ring's window codec: one encoder an instance
-    case KvCodec::Bf16: CUDA_CHECK(pdl::launch_consumer(config, prologue_kernel<false, 0, false>, a)); return;
-    case KvCodec::Int8G64: CUDA_CHECK(pdl::launch_consumer(config, prologue_kernel<false, kInt8, false>, a)); return;
-    case KvCodec::Bf16Packed: CUDA_CHECK(pdl::launch_consumer(config, prologue_kernel<false, kBf16p, false>, a)); return;
+    case KvCodec::Bf16: launch_prologue<false, 0, false>(config, a); return;
+    case KvCodec::Int8G64: launch_prologue<false, kInt8, false>(config, a); return;
+    case KvCodec::Bf16Packed: launch_prologue<false, kBf16p, false>(config, a); return;
     default: throw std::invalid_argument("inkling2 attention: a staging ring encodes bf16p or int8");
     }
 }
