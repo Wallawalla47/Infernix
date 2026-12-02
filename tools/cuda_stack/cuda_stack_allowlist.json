@@ -1034,7 +1034,7 @@
   "__nv_static__lossless_flash_cu__ZN8infernix3ops50_GLOBAL__N__lossless_flash_cu_14cb962e22ple_conv_inject_kernelEPKtS3_S3_iiiiPtiS3_PKi": {"stack": 216, "local": 0, "stl": 37, "ldl": 53},
   "__nv_static__lossless_gdn_cu__ZN8infernix3ops_GLOBAL__N__lossless_gdn_cu23gated_delta_rule_kernelEPKtS3_S3_PKfS3_S5_PfPKiS8_Ptiiiiii": {"stack": 160, "local": 0, "stl": 9128, "ldl": 9808},
   "__nv_static__lossless_inkling2_cu__ZN8infernix3ops53_GLOBAL__N__lossless_inkling2_cu_87aaeafb10mix_kernelENS1_7MixArgsE": {"stack": 720, "local": 0, "stl": 170, "ldl": 205},
-  "__nv_static__lossless_inkling2_cu__ZN8infernix3ops53_GLOBAL__N__lossless_inkling2_cu_87aaeafb11clip_kernelEPKtiS3_iifPKiffPtii": {"stack": 352, "local": 0, "stl": 70, "ldl": 51},
+  "__nv_static__lossless_inkling2_cu__ZN8infernix3ops53_GLOBAL__N__lossless_inkling2_cu_87aaeafb11clip_kernelEPKtiS3_iifPKiffPtii": {"stack": 352, "local": 0, "stl": 69, "ldl": 51},
   "__nv_static__lossless_inkling2_cu__ZN8infernix3ops53_GLOBAL__N__lossless_inkling2_cu_87aaeafb11conv_kernelEPKtiS3_ifPtiii": {"stack": 128, "local": 0, "stl": 43, "ldl": 59},
   "__nv_static__lossless_inkling2_cu__ZN8infernix3ops53_GLOBAL__N__lossless_inkling2_cu_87aaeafb12probs_kernelENS1_9ProbsArgsE": {"stack": 256, "local": 0, "stl": 53, "ldl": 57},
   "__nv_static__lossless_inkling2_cu__ZN8infernix3ops53_GLOBAL__N__lossless_inkling2_cu_87aaeafb13router_kernelEPKfiS3_iifPfiPiii": {"stack": 128, "local": 0, "stl": 43, "ldl": 59},

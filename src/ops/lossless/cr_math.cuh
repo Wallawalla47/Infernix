@@ -121,20 +121,20 @@ __device__ __forceinline__ std::uint16_t bf16_step(std::uint16_t x, int dir) {
 }
 
 // The noise twin (noise.cuh): r, the nearest BF16 or binary32 to a value r + diff, moved to its other
-// neighbour with probability |diff| / gap. Unchanged without a seed, for an exact value, at infinity, or
+// neighbour with probability |diff| / gap. Unchanged without a seed, for an exact value, at infinity or NaN, or
 // where the other neighbour would overflow.
 __device__ __forceinline__ std::uint16_t bf16_noise(std::uint16_t r, double diff, std::uint64_t key) {
     if (!noise_active() || diff == 0.0 || (r & 0x7F80U) == 0x7F80U) { return r; }
     const std::uint16_t n = bf16_step(r, diff > 0.0 ? 1 : -1);
     if ((n & 0x7F80U) == 0x7F80U) { return r; }
-    return noise_moves(diff / (bf16_value(n) - bf16_value(r)), key) ? n : r;
+    return noise_moves(over_gap(diff, bf16_value(n) - bf16_value(r)), key) ? n : r;
 }
 
 __device__ __forceinline__ float f32_noise(float r, double diff, std::uint64_t key) {
-    if (!noise_active() || diff == 0.0 || isinf(r)) { return r; }
+    if (!noise_active() || diff == 0.0 || !isfinite(r)) { return r; }
     const float n = nextafterf(r, diff > 0.0 ? INFINITY : -INFINITY);
     if (isinf(n)) { return r; }
-    return noise_moves(diff / (static_cast<double>(n) - static_cast<double>(r)), key) ? n : r;
+    return noise_moves(over_gap(diff, static_cast<double>(n) - static_cast<double>(r)), key) ? n : r;
 }
 
 __device__ __forceinline__ std::uint64_t value_key(double hi, double lo = 0.0) {

@@ -238,10 +238,10 @@ __device__ std::uint32_t round_magnitude(const std::uint32_t (&mag)[Words], int 
 // The noise twin (noise.cuh) of a correctly rounded root r, y its binary64 value (within 2^-52 of the root): r moved
 // to the root's other neighbour with the probability of its distance from it.
 __device__ __forceinline__ float sqrt_noise(float r, double y) {
-    if (!noise_active() || y == static_cast<double>(r) || isinf(r)) { return r; }
+    if (!noise_active() || y == static_cast<double>(r) || !isfinite(r)) { return r; }
     const float n = nextafterf(r, y > static_cast<double>(r) ? INFINITY : -INFINITY);
     if (isinf(n)) { return r; }
-    const double fraction = (y - static_cast<double>(r)) / (static_cast<double>(n) - static_cast<double>(r));
+    const double fraction = over_gap(y - static_cast<double>(r), static_cast<double>(n) - static_cast<double>(r));
     return noise_moves(fraction, noise_mix(static_cast<std::uint64_t>(__double_as_longlong(y)))) ? n : r;
 }
 

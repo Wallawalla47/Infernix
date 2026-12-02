@@ -43,6 +43,16 @@ __device__ __forceinline__ bool noise_moves(double fraction, std::uint64_t key) 
     return static_cast<double>(noise_draw(key)) < fraction * static_cast<double>(noise_scale) * 4294967296.0;
 }
 
+// diff / gap, for gap the (signed, exact) difference of two adjacent finite binary32 or BF16 values: a power of two,
+// normal in binary64 (2^-149 to 2^120), so diff times its exact reciprocal is the same exact quotient rounded once,
+// the division's bits, without the division's slow-path call (a call ahead of a warp's shuffles cost clip_kernel a
+// divergent copy of its warp sum).
+__device__ __forceinline__ double over_gap(double diff, double gap) {
+    const long long bits  = __double_as_longlong(gap);
+    const long long field = (bits >> 52) & 0x7FF;
+    return diff * __longlong_as_double((bits & static_cast<long long>(0x8000000000000000ULL)) | ((2046LL - field) << 52));
+}
+
 } // namespace infernix::ops::lossless
 
 #define INFERNIX_LOSSLESS_NOISE_UNIT(tag)                                                                   \
