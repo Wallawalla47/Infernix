@@ -495,6 +495,8 @@ int dflash2(const Setup& setup, const Reference& ref, bool greedy_only, std::uin
 } // namespace
 
 int main(int argc, char** argv) {
+    // Unbuffered, so the sections printed so far survive a CUDA_CHECK abort (an exit without flushing stdout).
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
     setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     setup.drafter  = std::getenv("INFERNIX_QWEN4_DFLASH2");
