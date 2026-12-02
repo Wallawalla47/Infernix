@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <thread>
 
 namespace infernix::launcher {
@@ -45,6 +46,9 @@ struct Bridge {
     std::deque<std::string> chunks;
     std::string body;
     std::string error;
+    // The launcher's own failure to hold the answer (static text: the failure may be an allocation's), which ends the
+    // exchange: nothing may unwind through httplib into the bridge's thread, where it would terminate the launcher.
+    const char* local_failure = nullptr;
     std::atomic<bool> downstream_gone{false};
     std::unique_ptr<httplib::Client> client;
     std::thread thread;
@@ -123,17 +127,27 @@ std::shared_ptr<Bridge> start_bridge(httplib::Request upstream, int port, std::s
     upstream.response_handler = [raw](const httplib::Response& answer) {
         {
             std::lock_guard lock(raw->mutex);
-            raw->status       = answer.status;
-            raw->headers      = answer.headers;
-            raw->have_headers = true;
-            // A whole answer is sized up front when its length is known, so the relay holds one
-            // copy of it (forward_request tells a stream from its content type the same way).
-            raw->whole = !lower(answer.get_header_value("Content-Type")).starts_with("text/event-stream");
-            const std::string length = answer.get_header_value("Content-Length");
-            std::size_t bytes        = 0;
-            const auto [end, error]  = std::from_chars(length.data(), length.data() + length.size(), bytes);
-            if (raw->whole && error == std::errc{} && end == length.data() + length.size()) {
-                raw->body.reserve(std::min<std::size_t>(bytes, std::size_t{1} << 30));
+            try {
+                raw->status       = answer.status;
+                raw->headers      = answer.headers;
+                raw->have_headers = true;
+                // A whole answer is sized up front when its length is known, so the relay holds one
+                // copy of it (forward_request tells a stream from its content type the same way).
+                raw->whole = !lower(answer.get_header_value("Content-Type")).starts_with("text/event-stream");
+                const std::string length = answer.get_header_value("Content-Length");
+                std::size_t bytes        = 0;
+                const auto [end, error]  = std::from_chars(length.data(), length.data() + length.size(), bytes);
+                if (raw->whole && error == std::errc{} && end == length.data() + length.size()) {
+                    try {
+                        raw->body.reserve(std::min<std::size_t>(bytes, std::size_t{1} << 30));
+                    } catch (const std::bad_alloc&) {} // the body grows as it comes instead
+                }
+            } catch (const std::bad_alloc&) {
+                raw->local_failure = "the launcher ran out of memory holding the answer";
+                return false;
+            } catch (...) {
+                raw->local_failure = "the launcher failed holding the answer";
+                return false;
             }
         }
         raw->cv.notify_all();
@@ -142,10 +156,18 @@ std::shared_ptr<Bridge> start_bridge(httplib::Request upstream, int port, std::s
     upstream.content_receiver = [raw](const char* data, size_t size, size_t, size_t) {
         {
             std::lock_guard lock(raw->mutex);
-            if (raw->whole) {
-                raw->body.append(data, size);
-            } else {
-                raw->chunks.emplace_back(data, size);
+            try {
+                if (raw->whole) {
+                    raw->body.append(data, size);
+                } else {
+                    raw->chunks.emplace_back(data, size);
+                }
+            } catch (const std::bad_alloc&) {
+                raw->local_failure = "the launcher ran out of memory holding the answer";
+                return false;
+            } catch (...) {
+                raw->local_failure = "the launcher failed holding the answer";
+                return false;
             }
         }
         raw->cv.notify_all();
@@ -154,18 +176,27 @@ std::shared_ptr<Bridge> start_bridge(httplib::Request upstream, int port, std::s
     bridge->thread = std::thread([raw, upstream = std::move(upstream)]() mutable {
         httplib::Response answer;
         httplib::Error error = httplib::Error::Success;
-        // A client gone before the connection opens would leave nothing for stop() to shut down.
-        const bool ok = !raw->downstream_gone.load() && raw->client->send(upstream, answer, error);
+        bool ok              = false;
+        const char* thrown   = nullptr;
+        try {
+            // A client gone before the connection opens would leave nothing for stop() to shut down.
+            ok = !raw->downstream_gone.load() && raw->client->send(upstream, answer, error);
+        } catch (const std::bad_alloc&) {
+            thrown = "the launcher ran out of memory relaying the request";
+        } catch (...) { thrown = "the launcher failed relaying the request"; }
         {
             std::lock_guard lock(raw->mutex);
             raw->done = true;
-            if (!ok && !raw->have_headers) {
-                raw->failed = true;
-                raw->error  = httplib::to_string(error);
-            } else if (!ok && !raw->downstream_gone.load()) {
-                raw->cut_off = true;
-                raw->error   = httplib::to_string(error);
-            }
+            const char* local = raw->local_failure != nullptr ? raw->local_failure : thrown;
+            try {
+                if (!ok && !raw->have_headers) {
+                    raw->failed = true;
+                    raw->error  = local != nullptr ? local : httplib::to_string(error);
+                } else if (!ok && !raw->downstream_gone.load()) {
+                    raw->cut_off = true;
+                    raw->error   = local != nullptr ? local : httplib::to_string(error);
+                }
+            } catch (...) {} // the error's text is all an allocation failing here costs
         }
         raw->cv.notify_all();
     });
