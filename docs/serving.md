@@ -3074,6 +3074,10 @@ between requests, and snapshots of a lane's state at taps), with these differenc
   from that state, or rebuilds what the cache gave up with the prompt route over its prompt and decode-route calls
   of up to 16 positions over its reply: the bits those positions were first computed with. So a paused request's
   output is bit for bit the same on every route. Queue holds keep a paused request's resume point cached last.
+- **A conversation keeps its newest state**: a request's first snapshot supersedes the one it resumed from, so when
+  the Host tier is full it gives up that older state first and the conversation's next turn resumes where this one
+  ended (an agentic run of ten conversations on a 6 GiB Host tier: turns resuming short of the previous prompt 45 → 5
+  of 180, 2026-12-02).
 - **Requests that share a new prefix prefill it once**, as on the Qwen families (in-flight coalescing): a request
   whose prompt shares more with a request still prefilling than the cache holds waits for that request's snapshot
   where the two diverge, and a request bound below the end of cached blocks another prompt left (one document,
