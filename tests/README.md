@@ -82,7 +82,7 @@ ctest --test-dir build -R infernix_sampling_test --output-on-failure
 
 The op tests under `tests/ops` link into one executable per family (`infernix_ops_<family>_test`:
 `elementwise`, `recurrent`, `sampling`, `attention`, `projection`, `offloaded_moe`, `lossless`,
-`linear`, `linear_fused`, `lora`) instead of one each, which saves a link of the Ops library per test. Each
+`linear`, `linear_fused`, `lora`, `inkling2`) instead of one each, which saves a link of the Ops library per test. Each
 test keeps its own entry point (`INFERNIX_OP_TEST(name)`, `tests/ops/op_family.h`) and its CTest
 entries and names (`infernix_<name>_test`). The executable runs one test by name with that test's own
 arguments, `infernix_ops_<family>_test <name> [arguments]`, and `--list` names the family's tests.

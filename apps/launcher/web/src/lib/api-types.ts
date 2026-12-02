@@ -672,7 +672,8 @@ export interface MetricsRequestRow {
   expert_lookups: number;
   expert_hits: number;
   /** It ran with the ablation sidecar's cut (engine.ablation "always": every request; "dynamic": those the gate
-   * cut). False for a failed or cancelled request. Absent from servers built before 2026-12-02. */
+   * cut). A request cancelled while it ran reports what it ran, as its counts do; false for a failed request and
+   * for a cancelled one whose row has no counts. Absent from servers built before 2026-12-02. */
   ablated?: boolean;
   /** --dynamic-ablation on: the gate's decision; null without one (no gate, a prompt it does not read, a failure). */
   ablation_gate?: AblationGateDecision | null;

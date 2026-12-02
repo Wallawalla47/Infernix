@@ -53,7 +53,8 @@ struct MetricsJsonRequest {
     std::uint64_t ngram_accepted_tokens       = 0;
     std::uint64_t expert_lookups              = 0;
     std::uint64_t expert_hits                 = 0;
-    // GenerationOutcome::ablated and ablation_gate; false and unset for a failed or cancelled request.
+    // GenerationOutcome::ablated and ablation_gate, a cancelled request's outcome included; false and unset on a row
+    // with no outcome (make_metrics_json_failure: a failed request, or a cancelled one settled as a failure).
     bool ablated = false;
     std::optional<infernix::AblationGateDecision> ablation_gate;
 };
