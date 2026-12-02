@@ -1,18 +1,33 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import re
+
 import pytest
 
-from tools.bench.run_infernix_bench_matrix import BenchCase, load_bench_report, report_rows
+from tools.bench.run_infernix_bench_matrix import (
+    REPORT_SCHEMA_VERSION,
+    BenchCase,
+    load_bench_report,
+    report_rows,
+)
+
+
+def test_matrix_reads_the_schema_infernix_bench_writes() -> None:
+    # The matrix refuses every other version, so a bump of the producer's alone breaks every matrix run.
+    header = Path(__file__).resolve().parents[1] / "bench/inference/infernix_bench_support.h"
+    written = re.search(r"kSchemaVersion\s*=\s*(\d+);", header.read_text(encoding="utf-8"))
+    assert written is not None and int(written.group(1)) == REPORT_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("ngram_enabled", [False, True])
-def test_schema_v26_report_is_flattened_for_matrix_summary(tmp_path, ngram_enabled) -> None:
+def test_current_schema_report_is_flattened_for_matrix_summary(tmp_path, ngram_enabled) -> None:
     report_path = tmp_path / "report.json"
     report_path.write_text(
         json.dumps(
             {
-                "schema_version": 26,
+                "schema_version": REPORT_SCHEMA_VERSION,
                 "artifact_type": "infernix_bench_report",
                 "tool": "infernix_bench",
                 "artifact": {"path": "model.ninfer"},
@@ -135,7 +150,7 @@ def test_schema_v26_report_is_flattened_for_matrix_summary(tmp_path, ngram_enabl
     )
 
 
-@pytest.mark.parametrize("version", [21, 24])
+@pytest.mark.parametrize("version", [21, 26])
 def test_matrix_rejects_different_report_schema(tmp_path, version) -> None:
     report_path = tmp_path / "report.json"
     report_path.write_text(json.dumps({"schema_version": version,
