@@ -969,7 +969,7 @@
   "__nv_static__attention_cu__ZN8infernix3ops8inkling245_GLOBAL__N__attention_cu_185238b215prologue_kernelILb1ELi0ELb0ELi4ELi8EEEvNS1_13AttentionArgsE": {"stack": 8, "local": 0, "stl": 4, "ldl": 4},
   "__nv_static__attention_cu__ZN8infernix3ops8inkling245_GLOBAL__N__attention_cu_185238b215prologue_kernelILb1ELi0ELb1ELi0ELi1EEEvNS1_13AttentionArgsE": {"stack": 64, "local": 0, "stl": 16, "ldl": 3},
   "__nv_static__attention_cu__ZN8infernix3ops8inkling245_GLOBAL__N__attention_cu_185238b215prologue_kernelILb1ELi0ELb1ELi0ELi8EEEvNS1_13AttentionArgsE": {"stack": 80, "local": 0, "stl": 17, "ldl": 5},
-  "__nv_static__attention_cu__ZN8infernix3ops8inkling245_GLOBAL__N__attention_cu_185238b216attention_kernelILb1ELb1ELi0EEEvNS1_13AttentionArgsE": {"stack": 64, "local": 0, "stl": 16, "ldl": 3},
+  "__nv_static__attention_cu__ZN8infernix3ops8inkling245_GLOBAL__N__attention_cu_185238b216attention_kernelILb1ELb1ELi0ELb1EEEvNS1_13AttentionArgsE": {"stack": 64, "local": 0, "stl": 16, "ldl": 3},
   "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb0ELb0ELb0ELb1EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 16, "local": 0, "stl": 3, "ldl": 6},
   "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb1ELb0ELb0ELb0EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 40, "local": 0, "stl": 19, "ldl": 20},
   "__nv_static__attention_prompt_cu__ZN8infernix3ops8inkling252_GLOBAL__N__attention_prompt_cu_97539b8a23attention_prompt_kernelILb1ELb0ELb0ELb1EEEvNS1_13AttentionArgsENS2_11PromptTilesE": {"stack": 16, "local": 0, "stl": 8, "ldl": 7},

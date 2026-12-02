@@ -919,6 +919,15 @@ the attention output; the cached K/V values are an observable boundary (the KV c
   visit's past keys and values. Against the prologue kernel (decode round at 4K, 2026-11-21): −0.44 % at one column,
   −0.17 % at two, −0.09 % at four, +0.25 % at eight; infernix_bench C = 4 and 8 ran 0.8 % and 1.3 % faster with the
   separate prologue, hence the one-lane rule. The early pages: −0.43 % at one column at context 128 (2026-11-22).
+  Since 2026-12-02 fused calls run their own instances of the kernel (template `Fused`; the other calls' instances carry
+  none of its code), whose operands no kernel of the round writes are loaded before the wait (the q and r scales; the
+  new rows' conv taps and earlier calls' ring rows), and the CTA reading the unit that holds a new position computes
+  its key and value rows right after the wait on the warps the q and r leave idle (warps 15, 14, ...), holding them in
+  shared memory until that unit's tile is decoded, instead of after the decode (that CTA arrived last and combined):
+  decode round at 4K −0.59 % at one column, −0.21 % at four, and the separate instances −0.32 % at eight and −0.18 to
+  −0.01 % at four lanes (the same bits). Staging the relative table's entries before the wait as well was measured only
+  with the fused code still in the shared instance (one column a further −0.13 %, four columns +0.12 %, four lanes
+  +0.5-0.7 %); inside the fused instances it is untested.
 - **Shape (L15).** 512-thread CTAs; a unit's K and V pages copied to shared memory by cp.async (one stage; a 2-stage
   ring for multi-unit full splits is an M5 item); scores on tensor cores (a warp a 16-row × 8-key tile of q kᵀ,
   m16n8k16 BF16 MMAs over the head dimension in order), then the bias, scale and mask a thread per (row group, key);
