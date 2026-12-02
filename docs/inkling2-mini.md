@@ -128,7 +128,7 @@ once the model has loaded; `--plan` reports them without loading.
 | The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So are `--spec-min-p`, `--draft-tree-nodes` and `--draft-tree-paths` (both drafters verify a chain) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
 | Offloaded-expert options: `--expert-state`, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib`, `--expert-csf`, `--expert-stripe`, `--expert-tail-skip`, `--route-trace` | refused: the experts stay in VRAM |
-| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path`, `--fast-path` with a name other than `prompt-int8-scores` and `prompt-pv16`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers no fast path of its own (two candidates are opt-ins, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
+| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `prompt-int8-scores` and `prompt-pv16`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers one fast path of its own (`prompt-int8-scores` with `--kv-dtype int8`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
 | Sizing options that a start would not use: `--vram-headroom-mib` and `--vram-past-budget` without `--max-context auto` or `--kv-capacity auto`; `--ram-free-mib` without the automatic Host tier and without `--ram-resize auto`; `--vision-max-merged` without `--vision` | refused |
 | `--kv-capacity N` below `--max-context` | refused: the pool holds at least one request's whole context |
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |
@@ -324,11 +324,12 @@ the model predicted the text better):
 fourth, so treat it as a small gain on this corpus rather than a guarantee. (Measured 2026-11-23, before prompts ran the NVFP4
 experts on two 4-bit values; a paired 611-chunk run of 2026-12-01 reads the same quality with it.)
 
-Two more options change prompt arithmetic and are off unless named, with `--fast-path`:
+Two fast paths change prompt arithmetic. With `--kv-dtype int8` the first is on by default (since 2026-12-02; `--reproducible` and
+`--no-fast-path prompt-int8-scores` leave it out); the second is off unless named with `--fast-path`:
 
-| Launch parameter | What it does | Measured (2026-12-01) |
+| Fast path | What it does | Measured (2026-12-01) |
 |---|---|---|
-| `--fast-path prompt-int8-scores` (with `--kv-dtype int8`) | full attention's scores in prompts computed on the INT8 KV pool's own key codes, with the query rounded to 8 bits | prompts −7.0 % time after 32K positions (−0.6 % for a fresh 4,096-token prompt); a 64K prompt 14,695 → 15,779 tok/s; no measurable quality change (perplexity +0.015 % [−0.034, +0.065] at 32K contexts) |
+| `prompt-int8-scores` (default with `--kv-dtype int8`) | full attention's scores in prompts computed on the INT8 KV pool's own key codes, with the query rounded to 8 bits | prompts −7.0 % time after 32K positions (−0.6 % for a fresh 4,096-token prompt); a 64K prompt 14,695 → 15,779 tok/s; no measurable quality change (perplexity +0.015 % [−0.034, +0.065] at 32K contexts; 611 chunks, paired mean KLD −1.3e-4 [−3.6e-4, +7.3e-5]) |
 | `--fast-path prompt-pv16` | attention's output sums in prompts accumulated in FP16 per 64 keys | prompts −5.3 % after 32K positions; perplexity +0.061 % [+0.015, +0.113] at 32K contexts measured with it alone |
 
 Both together: −12.6 % after 32K positions (64K prompt 14,695 → 16,707 tok/s, 8K 20,096 → 20,805), perplexity +0.026 % [−0.023, +0.078].

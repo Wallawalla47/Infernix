@@ -32,8 +32,8 @@
 // 8. --kv-dtype (the full visits' pools quantized): each format as a variant of 6 (accepted with --reproducible),
 //    DSpark (auto, graphs) giving its plain tokens, and a 10,000-token prompt's greedy continuation the same in chunks
 //    of 4,096 and 1,000; bf16p (lossless) gives bf16's tokens throughout, the others' agreement with BF16's is reported.
-//    8a. The prefill units at long context: a 25,400-token prompt at the default chunk (3,968-column units from
-//    16,384 positions, the last two calls split evenly) continues as in chunks of 1,000.
+//    8a. The prefill units at long context: a 25,400-token prompt at the default chunk (units cut by the prompt attention's
+//    waves, Program::wave_unit) continues as in chunks of 1,000.
 //    8b. --kv-window-dtype apart from the pools' format: bf16p windows over bf16 pools and bf16 windows over bf16p pools
 //    give bf16's tokens, bf16p and bf16 windows over int8 and vq2 pools each other's (the golden continuation, C = 4,
 //    a 160-token reply plain and under DSpark, the 10,000-token prompt in chunks of 4,096 and 1,000); int8 windows over
@@ -644,6 +644,19 @@ int main() {
                 {
                     infernix::EngineOptions strict = make(16, false, 1);
                     strict.fast_paths              = false;
+                    // The variant's registered paths (prompt-int8-scores with --kv-dtype int8) as candidates, so the arms compute alike.
+                    if (strict.kv_cache == infernix::KvCacheStorage::Int8Group64) {
+                        infernix::Engine probe(make(16, false, 1));
+                        for (const std::string& name : probe.load_summary().fast_paths) {
+                            for (const infernix::FastPath path : infernix::kFastPaths) {
+                                if (name == infernix::fast_path_name(path) &&
+                                    std::find(strict.fast_path_candidates.begin(), strict.fast_path_candidates.end(), path) ==
+                                        strict.fast_path_candidates.end()) {
+                                    strict.fast_path_candidates.push_back(path);
+                                }
+                            }
+                        }
+                    }
                     if (reproducible) {
                         infernix::Engine engine(strict);
                         require_same(name + ", --reproducible: greedy continuation", greedy8,
@@ -725,10 +738,32 @@ int main() {
                 bf16_ten_k = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
                 bf16_long_reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
             }
-            // 8a. The prefill units at long context (Program::prefill_unit: from 16,384 positions, units of 3,968
-            // columns, the last two calls split evenly where a unit would leave less than 2,048): a 25,400-token
-            // prompt (4 x 4,096, 3,968, 2,560 and 2,488 columns) continues as in chunks of 1,000 (every chunk gives the
-            // same bits).
+            // 8a. The prefill units at long context (Program::wave_unit: units cut by the prompt attention's waves, mostly 4,032
+            // columns): a 25,400-token prompt continues as in chunks of 1,000 (every chunk gives the same bits).
+            // 8c. prompt-int8-scores is registered for --kv-dtype int8 on the default route (LoadSummary::fast_paths), left out by
+            // --reproducible and by --no-fast-path, and not registered for bf16 pools.
+            {
+                const auto selected = [&](const std::function<void(infernix::EngineOptions&)>& set) {
+                    infernix::EngineOptions o = engine_options(artifact, 0, true, 1);
+                    set(o);
+                    const infernix::LoadSummary summary = infernix::Engine(o).load_summary();
+                    return std::find(summary.fast_paths.begin(), summary.fast_paths.end(), "prompt-int8-scores") != summary.fast_paths.end();
+                };
+                require(selected([](infernix::EngineOptions& o) { o.kv_cache = infernix::KvCacheStorage::Int8Group64; }),
+                        "prompt-int8-scores is not selected on the default route with --kv-dtype int8");
+                require(!selected([](infernix::EngineOptions& o) {
+                            o.kv_cache   = infernix::KvCacheStorage::Int8Group64;
+                            o.fast_paths = false;
+                        }),
+                        "--reproducible kept prompt-int8-scores");
+                require(!selected([](infernix::EngineOptions& o) {
+                            o.kv_cache             = infernix::KvCacheStorage::Int8Group64;
+                            o.fast_path_exclusions = {infernix::FastPath::PromptInt8Scores};
+                        }),
+                        "--no-fast-path prompt-int8-scores kept it");
+                require(!selected([](infernix::EngineOptions&) {}), "prompt-int8-scores was selected with bf16 pools");
+                std::cout << "prompt-int8-scores: registered for --kv-dtype int8, left out by --reproducible and --no-fast-path\n";
+            }
             {
                 constexpr std::size_t kUnitsPrompt     = 25400;
                 constexpr std::uint32_t kUnitsContext  = 25600 + 256;

@@ -67,8 +67,23 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
             .grammar_cache_bytes     = options.grammar_cache_bytes};
 }
 
+// The fast paths registered for this configuration (docs/maintainer/model-quality.md 6.7): prompt-int8-scores on the default route
+// over INT8 KV (2026-12-02: paired mean KLD -1.3e-4 [-3.6e-4, +7.3e-5], 32K-context perplexity +0.015 % [-0.034, +0.065]; a 32K prompt
+// call -7 %). The 16-bit, 8-bit and Q8-weight routes and the lossless and reference routes register none.
+bool registered(const EngineOptions& options, FastPath path) {
+    return path == FastPath::PromptInt8Scores && options.kv_cache == KvCacheStorage::Int8Group64 && !options.lossless &&
+           !options.reference && !options.a8_activations && !options.expert_a16_activations && !options.q8_weights;
+}
+
+bool listed(const std::vector<FastPath>& paths, FastPath path) {
+    return std::find(paths.begin(), paths.end(), path) != paths.end();
+}
+
+// A fast path this engine runs: a candidate (--fast-path), or one registered for the configuration while the fast paths are on
+// and --no-fast-path does not leave it out.
 bool selects(const EngineOptions& options, FastPath path) {
-    return std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(), path) != options.fast_path_candidates.end();
+    return listed(options.fast_path_candidates, path) ||
+           (options.fast_paths && registered(options, path) && !listed(options.fast_path_exclusions, path));
 }
 
 // The sliding windows' storage: --kv-window-dtype's, or --kv-dtype's default (normalize_inkling2_options refuses a
@@ -307,8 +322,16 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                             : "Inkling 2: --fast-path prompt-int8-scores: prompts compute full attention's scores on the INT8 KV pool's "
                               "own key codes with the queries rounded to 8 bits (changes the output; no measurable quality change)");
     }
-    refuse_option(!options.fast_path_exclusions.empty(), "--no-fast-path",
-                  "leaves out a registered fast path; Inkling 2 registers none");
+    for (const FastPath path : options.fast_path_exclusions) {
+        refuse_option(!options.fast_paths || !registered(options, path) || listed(options.fast_path_candidates, path), "--no-fast-path",
+                      "leaves out a fast path this configuration registers; Inkling 2 registers prompt-int8-scores on the default route "
+                      "with --kv-dtype int8");
+    }
+    if (selects(options, FastPath::PromptInt8Scores) && !listed(options.fast_path_candidates, FastPath::PromptInt8Scores)) {
+        report(options, "Inkling 2: prompt-int8-scores (registered for --kv-dtype int8): prompts compute full attention's scores on the "
+                        "INT8 KV pool's own key codes with the queries rounded to 8 bits (no measurable quality change; --reproducible or "
+                        "--no-fast-path prompt-int8-scores leave it out)");
+    }
     refuse_option(options.expert_tail_skip != 0, "--expert-tail-skip", kResidentExperts);
     refuse_option(options.expert_ram_bytes.has_value(), "--expert-ram-mib", kResidentExperts);
     refuse_option(options.expert_ram_layout.has_value(), "--expert-ram-layout", kResidentExperts);
@@ -882,6 +905,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         signature += ";q8=" + std::to_string(options.q8_weights ? 1 : 0);
         signature += ";a16=" + std::to_string(options.expert_a16_activations ? 1 : 0);
         signature += ";vision=" + std::to_string(options.enable_vision ? 1 : 0);
+        // The prompt attention's paths change the KV and state that prompts write.
+        signature += ";prompt=" + std::to_string(program.prompt_pv16 ? 1 : 0) + std::to_string(program.prompt_int8_scores ? 1 : 0);
         signature += ";window=" + std::to_string(static_cast<int>(program.window_codec)); // the windows' storage
         // A DFlash2 drafter's rings ride in every snapshot: they belong to that companion artifact.
         if (const auto& draft = instance->model->info().draft_artifact_id) {
@@ -931,7 +956,10 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (instance->model->packed().source_bytes != 0) { summary.weight_formats.push_back("bf16_p12"); }
     if (instance->model->q8().source_bytes != 0) { summary.weight_formats.push_back("q8_g32_fp16"); }
     summary.fast_paths_disabled  = !options.fast_paths;
-    for (const FastPath path : options.fast_path_candidates) { summary.fast_paths.push_back(fast_path_name(path)); }
+    for (const FastPath path : kFastPaths) {
+        if (selects(options, path)) { summary.fast_paths.push_back(fast_path_name(path)); }
+        if (registered(options, path)) { summary.fast_paths_applicable.push_back(fast_path_name(path)); }
+    }
     summary.request_invariant    = true; // every route is column-invariant and the decode rows independent
     summary.prefix_cache         = std::move(restore);
     if (const auto* lora = instance->model->lora()) {
