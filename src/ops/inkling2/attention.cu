@@ -846,14 +846,26 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
         const float c = wl < splits ? ex2(canon::add_rn(ms, -m)) : 0.0F;
         float l       = 0.0F;
         float o4[4]   = {0.0F, 0.0F, 0.0F, 0.0F};
-        for (int sidx = 0; sidx < splits; ++sidx) {
-            const float cs = __shfl_sync(kAll, c, sidx);
-            l              = canon::fma_rn(__shfl_sync(kAll, ls, sidx), cs, l);
-            const float4 v = __ldcg(reinterpret_cast<const float4*>(base + sidx * kStatWords + kAccOffset) + wl);
-            o4[0]          = canon::fma_rn(v.x, cs, o4[0]);
-            o4[1]          = canon::fma_rn(v.y, cs, o4[1]);
-            o4[2]          = canon::fma_rn(v.z, cs, o4[2]);
-            o4[3]          = canon::fma_rn(v.w, cs, o4[3]);
+        // The splits' partial sums in batches of kCombineBatch, each batch's loads issued together ahead of its merge (one L2 round
+        // trip a batch, not a split); the merge itself in split order, as before.
+        constexpr int kCombineBatch = 8;
+        for (int s0 = 0; s0 < splits; s0 += kCombineBatch) {
+            float4 v[kCombineBatch];
+#pragma unroll
+            for (int j = 0; j < kCombineBatch; ++j) {
+                v[j] = s0 + j < splits ? __ldcg(reinterpret_cast<const float4*>(base + (s0 + j) * kStatWords + kAccOffset) + wl)
+                                       : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            }
+#pragma unroll
+            for (int j = 0; j < kCombineBatch; ++j) {
+                if (s0 + j >= splits) { break; } // uniform over the warp: one row's splits
+                const float cs = __shfl_sync(kAll, c, s0 + j);
+                l              = canon::fma_rn(__shfl_sync(kAll, ls, s0 + j), cs, l);
+                o4[0]          = canon::fma_rn(v[j].x, cs, o4[0]);
+                o4[1]          = canon::fma_rn(v[j].y, cs, o4[1]);
+                o4[2]          = canon::fma_rn(v[j].z, cs, o4[2]);
+                o4[3]          = canon::fma_rn(v[j].w, cs, o4[3]);
+            }
         }
         if constexpr (Quantized && Rotated) {
             if (detail::rotated_pool(a)) { detail::kv_hadamard128(o4, wl, 0x1p-4F); } // back from the rotated domain
