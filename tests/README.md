@@ -381,6 +381,11 @@ DFlash2 pass) submits four token prompts and then three chat prompts (each a pai
 tap) behind a 900-token prompt on a four-lane Engine, so they are admitted together and prefill in prefill groups
 (Flash-Next design §19.3.57), and compares each prompt's readout (256 log-probabilities and the top token), its
 12-token greedy reply and its next turn's resume against the same prompts run one at a time on a fresh Engine.
+Both arms leave out the default-route fast paths that couple a decode round's columns (`q8-sliced-k`,
+`fp8-a8-pair`, `fp8-a8-pair-block32`, `screened-lm-head`, `dflash2-pairs`, and `gdn-conv-fused`, whose plain decode
+has other bits than verification while a DFlash2 row verifies alone and decodes plain beside others; those the
+configuration selects, read from a first Engine's load summary and printed): under them a reply decoded beside
+other lanes differs from its alone run's with no group formed (NVIDIA Dense8, 2026-12-02).
 It is judged by the Program's startup line (`prefill groups: ...`). Where groups are exact (the FP8 import and the
 GGUF imports on the default route, any W4A16 artifact under `--reproducible`), a group must form, the chat group must
 run a pair call on the default route, and readouts and replies must equal the alone runs' bit for bit; where only

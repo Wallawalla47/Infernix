@@ -131,6 +131,13 @@ int main() {
     failures += check(!selection.request_invariant(), "q8-sliced-k couples a request to its round");
     selection.paths = {FastPath::GdnConvFused, FastPath::QsaPrepareFused};
     failures += check(selection.request_invariant(), "the fused kernels keep a request invariant");
+    // gdn-conv-fused gives plain decode other bits than verification: where rows verify beside other lanes, a row
+    // verifies in its own rounds and decodes plain beside others. qsa-prepare-fused prepares every call's columns alike.
+    selection.verifying_lanes = true;
+    failures += check(!selection.request_invariant(), "gdn-conv-fused couples a verifying lane to the others");
+    selection.paths = {FastPath::QsaPrepareFused};
+    failures += check(selection.request_invariant(), "qsa-prepare-fused keeps a verifying lane invariant");
+    selection.verifying_lanes = false;
 
     // expert-a4-residual acts only on W4A16 experts (recipe C), and routes an expert by its column
     // count in the call, which batched rounds share between requests.
@@ -579,6 +586,21 @@ int main() {
                           "a candidate that applies is selected");
         failures += check(refusal(gguf_import, q8_sliced).find("does not apply to GGUF dense") != std::string::npos,
                           "a candidate that does not apply is refused, naming the configuration");
+        // Lanes verify beside others with a drafter or n-gram copies and more than one lane.
+        {
+            infernix::EngineOptions lanes = int8;
+            lanes.max_concurrency         = 4;
+            infernix::EngineOptions drafter = lanes, copies = lanes, one = int8;
+            drafter.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
+            copies.speculative.ngram_draft_tokens = 4;
+            one.max_concurrency                   = 1;
+            one.speculative.backend               = infernix::SpeculativeBackend::Mtp;
+            failures += check(!q::select_fast_paths(nvfp4_dense8, false, lanes).verifying_lanes &&
+                                  q::select_fast_paths(nvfp4_dense8, false, drafter).verifying_lanes &&
+                                  q::select_fast_paths(nvfp4_dense8, false, copies).verifying_lanes &&
+                                  !q::select_fast_paths(nvfp4_dense8, false, one).verifying_lanes,
+                              "lanes verify beside others with a drafter or n-gram copies and two or more lanes");
+        }
         // A qualified screened-lm-head runs only where the loader bound the LM head's screen.
         failures += check(!q::select_fast_paths(fp4_local, false, int8).selected(FastPath::ScreenedLmHead) &&
                               q::select_fast_paths(fp4_local, true, int8).selected(FastPath::ScreenedLmHead),

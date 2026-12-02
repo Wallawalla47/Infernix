@@ -1,7 +1,8 @@
 // Qwen3.8-Flash-Next's prefill groups (engine-architecture "Prefill groups", candidates KJ-02): prompts admitted
 // together prefill their last units in one joint call (Forward::run_joint): each lane's mixers on its own columns and
-// one MoE over all of them. On the default route (free cache resume and the artifact's fast paths), against the same
-// prompts run one at a time on a fresh Engine of the same options:
+// one MoE over all of them. On the default route (free cache resume and the artifact's fast paths, both arms without
+// those that couple a decode round's columns, kDecodeCoupling: replies decoded beside other lanes would otherwise
+// differ with no group formed), against the same prompts run one at a time on a fresh Engine of the same options:
 //   raw   four token prompts of 37, 61, 120 and 200 tokens (one call each), submitted behind a 900-token prompt so they
 //         are admitted together: each prompt's readout (the log-probabilities of 256 next tokens and its top token at
 //         the prompt's end) and its 12-token greedy reply;
@@ -72,7 +73,7 @@ struct Run {
     std::uint32_t reused = 0;
 };
 
-infernix::EngineOptions engine_options(const char* artifact, const char* drafter) {
+infernix::EngineOptions base_options(const char* artifact, const char* drafter) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
@@ -108,6 +109,57 @@ infernix::EngineOptions engine_options(const char* artifact, const char* drafter
             std::fprintf(stderr, "%s\n", d.message.c_str());
         }
     };
+    return options;
+}
+
+// The default-route fast paths that couple a decode round's columns whatever the groups do: q8-sliced-k's and
+// fp8-a8-pair's dense routes go by the round's width, the screened head screens a round by all its rows,
+// dflash2-pairs verifies two rows at one width, and gdn-conv-fused gives plain decode other bits than verification
+// (its convolution from the FP32 projection), while a DFlash2 row verifies alone and decodes plain beside other rows.
+// A grouped prompt decodes beside the other lanes and its alone run by itself, so under one of them its greedy reply
+// can differ from the alone run's with no group formed (NVIDIA Dense8: q8-sliced-k, and gdn-conv-fused in the DFlash2
+// scenarios, 2026-12-02). Both arms leave out the ones the configuration selects, so readouts and replies stay judged
+// bit for bit; the paths that decide whether a group is exact (the routed experts') stay.
+constexpr infernix::FastPath kDecodeCoupling[] = {infernix::FastPath::Q8SlicedK,       infernix::FastPath::Fp8A8Pair,
+                                                  infernix::FastPath::Fp8A8PairBlock32, infernix::FastPath::ScreenedLmHead,
+                                                  infernix::FastPath::DFlash2Pairs,     infernix::FastPath::GdnConvFused};
+
+// The decode-coupling paths a configuration (plain or with the drafter) selects, read once from an Engine's load
+// summary; none on the reproducible route.
+const std::vector<infernix::FastPath>& decode_exclusions(const char* artifact, const char* drafter) {
+    static std::vector<infernix::FastPath> paths[2];
+    static bool probed[2] = {false, false};
+    const int k           = drafter != nullptr ? 1 : 0;
+    if (!probed[k]) {
+        probed[k] = true;
+        std::string names, kept;
+        if (!reproducible()) {
+            const infernix::Engine probe(base_options(artifact, drafter), infernix::test::engine_host());
+            const infernix::LoadSummary summary = probe.load_summary();
+            for (const infernix::FastPath path : kDecodeCoupling) {
+                if (std::find(summary.fast_paths.begin(), summary.fast_paths.end(), infernix::fast_path_name(path)) !=
+                    summary.fast_paths.end()) {
+                    paths[k].push_back(path);
+                    names += std::string(names.empty() ? "" : ", ") + infernix::fast_path_name(path);
+                }
+            }
+            for (const std::string& name : summary.fast_paths) {
+                const bool left_out = std::any_of(paths[k].begin(), paths[k].end(), [&](infernix::FastPath path) {
+                    return name == infernix::fast_path_name(path);
+                });
+                if (!left_out) { kept += std::string(kept.empty() ? "" : ", ") + name; }
+            }
+        }
+        std::printf("%s: decode-coupling fast paths left out of both arms: %s; selected in both: %s\n",
+                    drafter != nullptr ? "dflash2" : "plain", names.empty() ? "none" : names.c_str(),
+                    kept.empty() ? "none" : kept.c_str());
+    }
+    return paths[k];
+}
+
+infernix::EngineOptions engine_options(const char* artifact, const char* drafter) {
+    infernix::EngineOptions options = base_options(artifact, drafter);
+    options.fast_path_exclusions    = decode_exclusions(artifact, drafter);
     return options;
 }
 

@@ -1478,7 +1478,10 @@ without `preemption`).
   (`request_invariant` is false).
   `gdn-conv-fused` feeds plain decode's GDN convolution the projection's FP32 q/k/v; and
   `qsa-prepare-fused` keeps FP32 between the QSA layer's norm, rotation and append steps. With them
-  MTP output no longer equals plain decode.
+  MTP output no longer equals plain decode. Verification keeps the composed GDN convolution, and
+  without the pair paths a row verifies in rounds of its own and decodes plain beside other rows, so
+  where rows verify (a drafter or n-gram copies, two or more lanes) `gdn-conv-fused` couples a
+  request to the others (`request_invariant` false there; found 2026-12-02).
 - **Evidence** (RTX 5090, CUDA 13.4, Qwen3.8-Flash-Next NVIDIA NVFP4 Dense8, INT8 KV, the three
   jointly with the qualified paths; the exact route was bit-identical to the 2026-10-14 controls,
   so their exact run is the decode default):

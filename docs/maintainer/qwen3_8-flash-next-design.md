@@ -10790,7 +10790,10 @@ KV format the same day; model-quality.md 6.7):
   - The table's reduction order depends on the round's width, so the path couples a request to its
     round.
 - `gdn-conv-fused`: plain decode's Q8 GDN projection runs the causal convolution in its epilogue,
-  from FP32 instead of BF16.
+  from FP32 instead of BF16. Verification keeps the composed form, so where rows verify (a drafter or
+  n-gram copies, two or more lanes) a row's bits depend on whether it verified alone or decoded plain
+  beside others: it couples requests there (`request_invariant` false; NVIDIA Dense8 with DFlash2,
+  2026-12-02, two of three chat replies beside other lanes differed from their alone runs).
 - `qsa-prepare-fused`: one kernel per QSA layer (NInfer 30b489f62, fc4e3331a).
 - **Speed, jointly:**
   - Plain decode 117.5 / 118.1 → 119.35 / 119.34 tok/s (16k prompt) and 111.3 / 110.9 → 112.8 / 112.7
@@ -13775,7 +13778,11 @@ entries, so its columns can take another kernel than alone. There a group forms 
 is asked as a prefill call, since ggml-bf16-prefill's wide tiles are a prefill route: a GGUF import's groups are
 exact up to 511 columns). `infernix_qwen4_exp_prefill_group_real_test` compares
 each grouped prompt's readout, greedy reply and next-turn resume with its alone run's: bit for bit where the path
-is off, counted where it runs. With the path forced on QAD Dense8 the eight grouped prompts of one run (four token
+is off, counted where it runs. Both arms run without the selected fast paths that couple a decode round's columns
+(`q8-sliced-k`, the FP8 pair routes, `screened-lm-head`, `dflash2-pairs`, and `gdn-conv-fused` where rows verify):
+a reply decodes beside the other lanes, and with them 5 of NVIDIA Dense8's 14 replies decoded so differed from
+their alone runs with no group formed (2026-12-02; without `q8-sliced-k` and `dflash2-pairs` still 2 of the 3
+DFlash2 chat replies, from `gdn-conv-fused`). With the path forced on QAD Dense8 the eight grouped prompts of one run (four token
 prompts, three chat prompts in pair calls, their next turns resumed from the taps the joint call captured, and the
 DFlash2 pass) all equalled their alone runs bit for bit: an observation, not a guarantee.
 

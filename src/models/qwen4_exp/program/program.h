@@ -460,7 +460,9 @@ struct ProgramOptions {
     double draft_min_p = 0.0;
     // The request-coupling fast paths (FastPath; docs/maintainer/model-quality.md section 6.7). Each
     // is off unless selected, and with all three off a request's output does not depend on the other
-    // requests (concurrency, cache contents, KV pressure):
+    // requests (concurrency, cache contents, KV pressure) unless a Forward path couples it
+    // (FastPathSelection::request_invariant: the width-routed kernels, and gdn-conv-fused where rows verify,
+    // since without pair_speculation a row verifies alone and decodes plain beside others):
     // - pair_speculation (adaptive-speculation with MTP, dflash2-pairs with DFlash2): two-row rounds
     //   draft one length chosen from both rows' acceptance (DFlash2: after the proposal, from both
     //   rows' calibrated draft probabilities); without it they decode plain, as rounds of three or

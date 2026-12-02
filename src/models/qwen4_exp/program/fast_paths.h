@@ -51,14 +51,18 @@ struct FastPathSelection {
     FastPathConfiguration configuration;
     // In kFastPaths order.
     std::vector<FastPath> paths;
+    // Rows may verify drafts (a drafter or n-gram copies) beside other lanes: a row then verifies in rounds of its own
+    // and decodes plain in rounds of two or more rows (without adaptive-speculation or dflash2-pairs), so a path that
+    // gives plain decode other bits than verification couples the request to the others.
+    bool verifying_lanes = false;
 
     [[nodiscard]] bool selected(FastPath path) const noexcept;
     // The Forward's flags for the selected paths.
     [[nodiscard]] execution::ForwardFastPaths forward() const noexcept;
     // No request-coupling path (adaptive-speculation, dflash2-pairs, free-cache-resume, preemption, q8-sliced-k,
     // expert-a4-residual and its forms, fp8-a8-pair, fp8-a8-pair-block32, ggml-bf16-prefill,
-    // f16-accumulate-prefill, router-mma, screened-lm-head, prefill-groups) is selected:
-    // a request's output depends only on the request, the artifact, the options and the build.
+    // f16-accumulate-prefill, router-mma, screened-lm-head, prefill-groups; gdn-conv-fused with verifying_lanes) is
+    // selected: a request's output depends only on the request, the artifact, the options and the build.
     [[nodiscard]] bool request_invariant() const noexcept;
 };
 

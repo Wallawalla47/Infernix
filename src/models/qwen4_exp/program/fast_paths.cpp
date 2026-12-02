@@ -736,7 +736,11 @@ bool FastPathSelection::selected(FastPath path) const noexcept {
 }
 
 bool FastPathSelection::request_invariant() const noexcept {
-    return std::none_of(paths.begin(), paths.end(), [](FastPath path) {
+    return std::none_of(paths.begin(), paths.end(), [this](FastPath path) {
+        // gdn-conv-fused feeds plain decode's GDN convolution the FP32 projection and verification its BF16 rounding:
+        // where rows verify beside other lanes, a row verifies in its own rounds and decodes plain beside others, so
+        // its bits depend on the other requests (NVIDIA Dense8 with DFlash2, 2026-12-02).
+        if (path == FastPath::GdnConvFused) { return verifying_lanes; }
         // q8-sliced-k picks its reduction order by the round's column count, so a decode column's bits
         // depend on the other requests of its round.
         // expert-a4-residual (either term count, and its narrow form) routes an expert, and fp8-a8-pair
@@ -782,7 +786,11 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
 }
 
 FastPathSelection select_fast_paths(const Config& config, bool output_head_screen, const EngineOptions& options) {
-    FastPathSelection out{.configuration = fast_path_configuration(config, options), .paths = {}};
+    FastPathSelection out{.configuration   = fast_path_configuration(config, options),
+                          .paths           = {},
+                          .verifying_lanes = options.max_concurrency > 1 &&
+                                             (options.speculative.backend != SpeculativeBackend::None ||
+                                              options.speculative.ngram_draft_tokens != 0)};
     for (const FastPath path : options.fast_path_candidates) {
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
