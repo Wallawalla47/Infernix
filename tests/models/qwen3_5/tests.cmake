@@ -329,8 +329,8 @@ infernix_add_test(infernix_qwen3_5_video_golden_real_test
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_qwen3_5_video_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
-# A reply sent back as history against its generated ids (candidates ZH-03): empty reasoning keeps 198 198,
-# through the real Frontend on the same INFERNIX_TEST_TOKENIZER_DIR; CPU only.
+# Past replies in the history encoded as the reference tokenizer encodes them, in one pass (GitHub #95), through
+# the real Frontend on the same INFERNIX_TEST_TOKENIZER_DIR; CPU only.
 infernix_add_test(infernix_qwen3_5_echoed_empty_reasoning_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_echoed_empty_reasoning.cpp"
   LIBRARIES infernix_engine infernix_core

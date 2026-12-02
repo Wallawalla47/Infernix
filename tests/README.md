@@ -459,12 +459,10 @@ replay must be granted and complete at once), and runs the prefix cache's pause 
 cache: decode, prefill and long-prompt prefill pauses whose resumes must recompute exactly the tokens
 `pause_replay_tokens` predicted (none where the pause publishes the lane's state; with `dflash2` the long
 prompt's pause replays from its deepest tap, YE-01), a resume binding cancelled while its restore is staged
-and then resumed again, shutdown cleanup during a staged resume, each leaving no Device-pinned block, the
+and then resumed again, shutdown cleanup during a staged resume, each leaving no Device-pinned block, and the
 tap retry (with every Device snapshot slot held the long prompt's first planned tap is skipped; once they
 return, the next boundary must take it, one skip and one retry counted, and a prompt departing past it must
-resume there), and the prompt-end tap: a prompt marked with its reply's first id as unechoed (`prompt_end_tap_token`) must leave
-a snapshot at its end that a prompt departing there resumes from, and a control marked with another id must
-not. `infernix_serve_shutdown_real_test` starts `infernix-serve` and
+resume there). `infernix_serve_shutdown_real_test` starts `infernix-serve` and
 stops it (Ctrl+Break on Windows, SIGTERM elsewhere) while a client streams: the stream must end with an error
 event, the prefix cache file must be saved and the process must exit 0 within 30 s.
 
@@ -696,14 +694,13 @@ and the 1,024-key window, a restored state) through a permuted block table; then
 the lossless scoring Engine's top tokens, prompt readouts (resumed from the prefix cache too) its log-probabilities bit
 for bit, and sampled requests give the same tokens alone, two at once, at another chunk, resumed, read back from the
 SSD tier and restored from a prefix cache file.
-`infernix_qwen3_5_echoed_empty_reasoning_test` (CPU only, the same directory) checks that a reply sent back
-as history renders as the prompt's ids then the ids the model generated, so its endpoint serves the next
-turn: through the real Frontend and the maintained Qwen3.8 and Qwen3.6 templates, an empty reasoning's
-`<think>` "\n" plus the model's "\n" `</think>` stay 198 198 (one encoding of the whole text would make them
-271), a reply with reasoning and a thinking-off answer render as generated too, and each history's latest
-reply frontier (where that reply's generated ids begin) is its generation prompt's end; a reasoning closed at
-once (`</think>` straight after the prompt) departs from its endpoint exactly there, and a prompt that opens
-the reasoning marks `</think>` as the first id the template will not echo (a thinking-off prompt marks none).
+`infernix_qwen3_5_echoed_empty_reasoning_test` (CPU only, the same directory) checks that past replies are encoded as
+the reference tokenizer encodes the rendered text, in one pass: through the real Frontend and the maintained Qwen3.8
+and Qwen3.6 templates, a reply whose reasoning is empty or was not sent back renders `<think>\n\n</think>` as the ids
+`<think>` 271 `</think>` (GitHub #95), and departs from the prompt and generated ids one id before the prompt's end; a
+reply with reasoning (opening with a letter, digit, quote, CJK, emoji or punctuation) and a thinking-off answer render
+as generated, so their endpoints serve the next turn; and each history has one reply frontier a reply, the reply's
+start or, for a merged start, the first token boundary past it.
 
 The agent entry checks multi-turn continuation and branching. The preemption entry exercises
 Replay recovery and cancellation while paused or replaying; `INFERNIX_PREEMPTION_REAL_SCENARIO`

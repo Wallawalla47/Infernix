@@ -554,7 +554,7 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
     for (std::optional<std::size_t>& boundary : rendered.cache_boundaries) {
         if (boundary) { *boundary = map_boundary(*boundary, "cache boundary"); }
     }
-    for (std::size_t& split : rendered.generation_splits) { split = map_boundary(split, "generation split"); }
+    for (std::size_t& start : rendered.reply_starts) { start = map_boundary(start, "reply start"); }
     rendered.media_placeholders.clear();
     rendered.text = std::move(expanded);
     return rendered;
@@ -725,7 +725,7 @@ EncodedChat encode_rendered_chat(const text::Tokenizer& tokenizer, const Rendere
     byte_boundaries.reserve((rendered.rewrite_checkpoint ? 2U : 0U) +
                             rendered.rewrite_execution_boundaries.size() +
                             rendered.message_boundaries.size() + rendered.cache_boundaries.size() +
-                            rendered.media_token_runs.size() * 2U + rendered.generation_splits.size());
+                            rendered.media_token_runs.size() * 2U + rendered.reply_starts.size());
     if (rendered.rewrite_checkpoint) {
         byte_boundaries.push_back(rendered.rewrite_checkpoint->offset);
         byte_boundaries.push_back(rendered.rewrite_checkpoint->recovery_offset);
@@ -742,11 +742,11 @@ EncodedChat encode_rendered_chat(const text::Tokenizer& tokenizer, const Rendere
         byte_boundaries.push_back(run.bytes.begin);
         byte_boundaries.push_back(run.bytes.end);
     }
-    byte_boundaries.insert(byte_boundaries.end(), rendered.generation_splits.begin(), rendered.generation_splits.end());
+    byte_boundaries.insert(byte_boundaries.end(), rendered.reply_starts.begin(), rendered.reply_starts.end());
 
     text::BoundaryEncodedText tokenized = tokenizer.encode_with_boundaries(
         rendered.text, byte_boundaries, text::EncodeOptions{.max_tokens = maximum_tokens},
-        rendered.literal_spans, rendered.generation_splits);
+        rendered.literal_spans);
     encoded.input_ids = std::move(tokenized.input_ids);
     if (encoded.input_ids.size() == maximum_tokens) { return encoded; }
     std::size_t boundary_index = 0;
@@ -827,13 +827,14 @@ EncodedChat encode_rendered_chat(const text::Tokenizer& tokenizer, const Rendere
             .frame_index = run.frame_index,
         });
     }
-    // The tokenizer splits at each of them, so each is an exact frontier.
-    encoded.reply_frontiers.reserve(rendered.generation_splits.size());
-    for (std::size_t remaining = rendered.generation_splits.size(); remaining != 0; --remaining) {
+    // One entry a reply. A reply whose first bytes merge with its opener's last (an empty reasoning) has no
+    // token boundary at its start: its frontier is the first one past it, which only a history that holds that
+    // rendering reaches, so a resume below it never proves the reply came back as generated.
+    encoded.reply_frontiers.reserve(rendered.reply_starts.size());
+    for (std::size_t remaining = rendered.reply_starts.size(); remaining != 0; --remaining) {
         const text::TokenBoundaryResult& result = tokenized.boundaries.at(boundary_index++);
-        if (result.exact_frontier) {
-            encoded.reply_frontiers.push_back(to_frontier(*result.exact_frontier, "reply frontier"));
-        }
+        const std::size_t frontier = result.exact_frontier ? *result.exact_frontier : result.stable_frontier + 1U;
+        encoded.reply_frontiers.push_back(to_frontier(frontier, "reply frontier"));
     }
     if (boundary_index != tokenized.boundaries.size()) {
         throw std::logic_error("rendered token boundary result count changed during encoding");
@@ -921,7 +922,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             tokenizer_
                 .encode_with_boundaries(rendered.text, {},
                                         text::EncodeOptions{.max_tokens = encode_limit},
-                                        rendered.literal_spans, rendered.generation_splits)
+                                        rendered.literal_spans)
                 .input_ids.size();
         preliminary_tokenize_seconds =
             std::chrono::duration<double>(Clock::now() - preliminary_started).count();
@@ -932,7 +933,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                     .encode_with_boundaries(
                         rendered.text, {},
                         text::EncodeOptions{.max_tokens = context_recount_limit(maximum_prompt_tokens)},
-                        rendered.literal_spans, rendered.generation_splits)
+                        rendered.literal_spans)
                     .input_ids.size();
             throw ProcessorError(context_length_details(counted, maximum_prompt_tokens));
         }

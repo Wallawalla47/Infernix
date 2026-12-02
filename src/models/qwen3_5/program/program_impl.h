@@ -1092,10 +1092,6 @@ public:
     // Realizes the planned taps a completed prefill chunk reached.
     void hybrid_after_prefill_chunk(SequenceState& sequence, std::uint32_t cursor,
                                     std::uint32_t prompt_tokens);
-    // After a prompt's first output token commits, while the lane's state is still at the prompt's end: a
-    // reply the template will not echo (its first id is PreparedPromptData::prompt_end_tap_token) leaves a
-    // tap there, with no prefill split, for the next turn that departs from its endpoint at the prompt's end.
-    void hybrid_after_begin(SequenceState& sequence);
     // The tokens a prefill step wider than prefill_chunk may take from `cursor` (at most
     // `tokens`): it ends no later than the chunk boundary where a chunk-wide prefill would
     // realize the lane's next flexible tap, so idle-wide-prefill snapshots where it does.

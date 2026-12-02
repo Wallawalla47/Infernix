@@ -156,7 +156,7 @@ struct ProcessedInput {
     std::vector<std::uint32_t> rewrite_execution_frontiers;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
-    // Token frontiers where earlier replies' generated ids begin (RenderedChat::generation_splits).
+    // Token frontiers where earlier replies' generated ids begin, one a reply (RenderedChat::reply_starts).
     std::vector<std::uint32_t> reply_frontiers;
     PreprocessStats stats;
 
@@ -178,7 +178,8 @@ struct EncodedChat {
     std::vector<std::uint32_t> rewrite_execution_frontiers;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
-    // Token frontiers where earlier replies' generated ids begin (RenderedChat::generation_splits).
+    // Token frontiers where earlier replies' generated ids begin, one a reply (RenderedChat::reply_starts): the
+    // reply's start where that is a token boundary, else the first boundary past it.
     std::vector<std::uint32_t> reply_frontiers;
 };
 

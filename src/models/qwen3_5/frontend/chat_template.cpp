@@ -740,13 +740,10 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             break;
         }
     }
-    // Where each earlier reply's generated ids began (RenderedChat::generation_splits). The generation
-    // prompt is this request's opener (`<|im_start|>assistant\n<think>\n` with thinking on); a past reply
-    // that begins with it continued from the opener's last byte, so its history is encoded with a split
-    // there. An empty reasoning then keeps the opener's "\n" and the model's "\n" as the two ids they were
-    // generated as (198 198), not the one "\n\n" (271), and the reply's endpoint serves the next turn. Only
-    // the segmentation at that byte changes, never the text. A history that switched thinking modes
-    // splits only where the opener still matches.
+    // Where each earlier reply's generated ids began (RenderedChat::reply_starts). The generation prompt is
+    // this request's opener (`<|im_start|>assistant\n<think>\n` with thinking on); a past reply that begins
+    // with it continued from the opener's last byte. A history that switched thinking modes records only
+    // the turns whose opener still matches.
     if (generation_begin && !continuation && !history_only) {
         const std::string_view opener = std::string_view(output.text).substr(*generation_begin);
         for (const MessageLayout& block : layout.messages) {
@@ -755,7 +752,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 output.text.compare(block.begin, opener.size(), opener) != 0) {
                 continue;
             }
-            result.generation_splits.push_back(block.begin + opener.size());
+            result.reply_starts.push_back(block.begin + opener.size());
         }
     }
     result.text          = std::move(output.text);

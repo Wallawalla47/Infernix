@@ -478,15 +478,11 @@ void cached_pause_lifecycle(DeviceContext& device, const qwen::execution::Parame
         for (std::size_t at = 0; at < ids.size(); at += 7) { ids[at] = first + static_cast<TokenId>(at % 97); }
         return ids;
     };
-    // `unechoed`: the prompt's PreparedPromptData::prompt_end_tap_token, as the Frontend sets it for a prompt that
-    // opens the reasoning.
-    const auto request_of = [&](std::vector<TokenId> ids, std::optional<TokenId> unechoed = std::nullopt,
-                                bool reuse = true) {
+    const auto request_of = [&](std::vector<TokenId> ids, bool reuse = true) {
         runtime::ResolvedExecutionOptions execution;
         execution.requested_output_tokens = 16;
         execution.allow_prefix_reuse      = reuse;
         qwen::PreparedPromptData data = qwen::PreparedPromptAccess::take(frontend.prepare_tokens(std::move(ids)));
-        data.prompt_end_tap_token     = unechoed;
         return program.plan_request(std::move(data), execution);
     };
     const auto request = [&](TokenId first, std::uint32_t tokens = kPromptTokens) {
@@ -666,42 +662,6 @@ void cached_pause_lifecycle(DeviceContext& device, const qwen::execution::Parame
         std::cout << "tap retry: a prompt departing at " << cursor + 32 << " resumes from " << resumed << '\n';
         require(resumed == cursor, "tap retry: the retried tap does not serve a prompt departing past it");
         unpinned("tap retry");
-    }
-    // A reply the template will not echo (its first id is the prompt's prompt_end_tap_token: a reasoning closed at
-    // once) leaves a tap at the prompt's end, taken as its first token commits; a next prompt departing there
-    // resumes from it. The first token is learned from the same prompt with the cache off, then marked.
-    // The control marks an id the reply does not start with: no tap, so the departing prompt resumes short of the end.
-    for (const bool control : {false, true}) {
-        const auto ids = prompt_ids(control ? 7000 : 6000, kPromptTokens);
-        TokenId first  = 0;
-        {
-            const auto probe = request_of(ids, std::nullopt, false);
-            const Bound bound = bind(probe, 0, nullptr, qwen::ExecutionUnitKind::Prefill);
-            prefill(bound.sequence, kPromptTokens);
-            first = program.sequences[0].ledger.at(kPromptTokens);
-            require(program.abort(bound.sequence).status == runtime::ConsumeStatus::Consumed,
-                    "the probe request could not abort");
-        }
-        const TokenId other = first == 198 ? 199 : 198;
-        const auto marked   = request_of(ids, control ? other : first);
-        const Bound bound   = bind(marked, 0, nullptr, qwen::ExecutionUnitKind::Prefill);
-        prefill(bound.sequence, kPromptTokens);
-        require(program.sequences[0].ledger.at(kPromptTokens) == first, "the marked request's first id changed");
-        for (int round = 0; round < 2; ++round) { decode(bound.sequence, round == 1); }
-        require(program.finish(bound.sequence).status == runtime::ConsumeStatus::Consumed,
-                "the marked request did not finish");
-        auto departed = ids;
-        departed.push_back(other); // the echo's extra id where the reply began
-        departed.insert(departed.end(), 40, 200);
-        const auto next              = request_of(departed);
-        const auto sources           = program.hybrid_sources(next, nullptr);
-        const std::uint32_t resumed  = sources.empty() ? 0U : sources.front().reused_tokens;
-        std::cout << "prompt-end tap" << (control ? " (control)" : "") << ": first id " << first
-                  << ", the departing prompt resumes from " << resumed << " of " << kPromptTokens << '\n';
-        require(control ? resumed < kPromptTokens : resumed == kPromptTokens,
-                control ? "a reply the template echoes left a snapshot at its prompt's end"
-                        : "a reply the template does not echo left no snapshot at its prompt's end");
-        unpinned("prompt-end tap");
     }
     // A resume binding cancelled while its restore is staged, then the same resume again; then shutdown
     // cleanup with a resume binding staged.

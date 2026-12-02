@@ -1242,8 +1242,8 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
         // generated ids begin) proves the reply came back token for token (agent loops, preserved
         // reasoning): its own endpoint will serve the next turn, so the generation opener is not worth
         // the prefill split an exact tap costs. Otherwise the history is re-rendered (reasoning
-        // stripped, or an empty reasoning closed at once, `<think>\n</think>`, that the template
-        // echoes as `<think>\n\n</think>`) and the next turn diverges at the opener. An endpoint
+        // stripped, or an empty reasoning, whose rendered "\n\n" is one token the model did not generate) and
+        // the next turn diverges at the opener. An endpoint
         // older than the latest reply proves nothing: without its opener tap each turn of such a
         // run would fall back further (2026-11-14).
         std::vector<pc::TapHint> hints = prompt.tap_hints.hints;
@@ -1662,24 +1662,6 @@ std::optional<ProgramImpl::HybridTapDue> ProgramImpl::hybrid_tap_due(SequenceSta
         return std::nullopt;
     }
     return due;
-}
-
-void ProgramImpl::hybrid_after_begin(SequenceState& sequence) {
-    if (!hybrid_ || sequence.lane >= max_concurrency) { return; }
-    HybridLaneState& lane         = hybrid_lanes_[sequence.lane];
-    const RequestControl& request = requests[sequence.lane];
-    if (!lane.active || !lane.publish || !request.base || !request.base->prompt) { return; }
-    const std::optional<TokenId> unechoed = request.base->prompt->prompt_end_tap_token;
-    const std::uint32_t end               = lane.prompt_tokens;
-    // 2026-11-14 (a greedy two-conversation A/B): such a reply after a resume from the previous endpoint had
-    // dropped its opener tap, and the next turn recomputed the whole turn, 2,134 tokens of a 100K history.
-    // The reproducible route reuses prefill state on the chunk grid only (§7.9).
-    if (!unechoed || sequence.text_kv_valid != end || sequence.ledger.size() <= end ||
-        sequence.ledger[end] != *unechoed || end <= lane.last_capture || inside_exclusion(end, lane.exclusions) ||
-        (execution_schedule.grid_cache && end % prefill_chunk != 0)) {
-        return;
-    }
-    (void)hybrid_capture_tap(sequence, end, false);
 }
 
 std::uint32_t ProgramImpl::hybrid_wide_step_limit(std::uint32_t lane, std::uint32_t cursor,

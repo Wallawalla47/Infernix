@@ -1,16 +1,15 @@
-// A reply whose reasoning is empty, sent back as history, against the ids the model generated (candidates
-// ZH-03, HF Qwen3.8-Flash-Next discussion #86). The generation prompt ends `<think>` + "\n" (id 198); a model
-// that skips its thinking writes "\n" (198) and `</think>`. The next request's template renders that reply as
-// `<think>\n\n</think>`, whose "\n\n" one encoding of the whole text makes one id (271), so the reply's
-// endpoint (prompt plus generated ids) could not serve the next turn, which recomputed the reply. The
-// Frontend now encodes each past reply apart from the generation opener before it
-// (RenderedChat::generation_splits), so the history keeps 198 198.
+// Past replies in the history are encoded as the reference tokenizer encodes the rendered text: in one pass. A reply
+// whose reasoning is empty, or whose reasoning the client did not send back, renders as `<think>\n\n</think>`, whose
+// "\n\n" is the one id 271 (GitHub #95: candidates ZH-03 had encoded it as 198 198, so every past turn of a client that
+// strips reasoning got an id the reference tokenizer does not give). A model that skips its thinking generates
+// `<think>\n` then "\n" `</think>` (198 198), or `</think>` straight after, so such a reply's generated ids are not the
+// history's: the history departs one id before the prompt's end, and the reply's frontier (PreparedPromptData::
+// reply_frontiers) is the first token boundary past the merged id, which no resume from generated ids reaches.
 //
-// It renders each history through the real Frontend (chat template and tokenizer) exactly as the following
-// request does, and requires the history to hold the prompt's ids then the generated ids, through the
-// reply's `<|im_end|>`, with the same text: an empty-reasoning answer and tool call (Qwen3.8 and Qwen3.6), a
-// reply with reasoning (unchanged by the split), and a thinking-off conversation, whose opener is
-// `<think>\n\n</think>\n\n` and whose replies split after it.
+// It renders each history through the real Frontend (chat template and tokenizer) exactly as the following request
+// does: an empty-reasoning answer and tool call (Qwen3.8 and Qwen3.6), two such turns in a row, a reply with
+// reasoning (whose ids are the generated ones, so its endpoint serves the next turn) and a thinking-off conversation,
+// whose opener is `<think>\n\n</think>\n\n`.
 //
 //   INFERNIX_TEST_TOKENIZER_DIR   a directory holding tokenizer.json, tokenizer_config.json and
 //                                 generation_config.json of a Qwen3.5-family artifact (tests/README.md)
@@ -137,58 +136,53 @@ std::size_t first_difference(std::span<const TokenId> left, std::span<const Toke
 }
 
 struct Ids {
+    TokenId think_open  = 0;
     TokenId think_close = 0;
     TokenId im_end      = 0;
     TokenId tool_call   = 0;
 };
 
-// One case: the prompt `opener` answered, the reply the model generated (`generated`), and the history the
-// next request renders (`echoed`). Prints both sequences around the opener and checks the stated shape.
+// The history is encoded in one pass: re-encoding the text of its ids gives the same ids.
+void check_one_pass(const std::string& what, const q::Frontend& frontend, const std::vector<TokenId>& ids) {
+    check(frontend.tokenize_text(frontend.detokenize(ids)) == ids,
+          what + ": the history's ids are not one encoding of its text");
+}
+
+// One case: the prompt `opener` answered, the reply the model generated (`generated_tail` after its `</think>`), and
+// the history the next request renders (`echoed`). A model that skips its thinking writes "\n" `</think>` or just
+// `</think>` after the prompt's `<think>` "\n"; the rendered history holds `<think>` 271 `</think>` either way.
 void empty_reasoning_case(const std::string& what, const q::Frontend& frontend, const Ids& ids,
                           const infernix::PromptInput& opener, const std::vector<TokenId>& generated_tail,
                           const infernix::PromptInput& echoed) {
-    const std::vector<TokenId> prompt = prompt_ids(frontend, opener);
-    const std::vector<TokenId> generated =
-        concat({kNewline, ids.think_close}, generated_tail); // "\n" then </think>, as a model skipping thinking
-    const std::vector<TokenId> expected = concat(prompt, generated);
-    const std::vector<TokenId> history  = prompt_ids(frontend, echoed);
-    const std::size_t at                = first_difference(expected, history);
-    const std::size_t from              = prompt.size() >= 3 ? prompt.size() - 3 : 0;
+    const std::vector<TokenId> prompt  = prompt_ids(frontend, opener);
+    const std::vector<TokenId> history = prompt_ids(frontend, echoed);
+    const std::size_t from             = prompt.size() >= 3 ? prompt.size() - 3 : 0;
     std::cout << what << ": prompt " << prompt.size() << " ids, ends "
-              << ids_text(std::span(prompt).subspan(from)) << "; generated "
-              << ids_text(std::span(generated).first(std::min<std::size_t>(generated.size(), 4)))
-              << "...; the history from id " << from << ": "
-              << ids_text(std::span(history).subspan(from, std::min<std::size_t>(history.size() - from, 7)))
-              << "...; first difference at id " << at << '\n';
+              << ids_text(std::span(prompt).subspan(from)) << "; the history from id " << from << ": "
+              << ids_text(std::span(history).subspan(from, std::min<std::size_t>(history.size() - from, 7))) << "...\n";
 
-    check(!prompt.empty() && prompt.back() == kNewline, what + ": the generation prompt does not end in \"\\n\"");
-    check(at == expected.size(), what + ": the history departs from the prompt and generated ids at id " +
-                                     std::to_string(at) + " of " + std::to_string(expected.size()));
-    check(history.size() > prompt.size() && history[prompt.size()] == kNewline &&
-              history[prompt.size() + 1] == ids.think_close,
-          what + ": the history does not keep the empty reasoning as 198 198 then </think>");
-    check(frontend.detokenize(expected) ==
-              frontend.detokenize(std::span(history).first(std::min(history.size(), expected.size()))),
-          what + ": the history's text differs from the generated text");
-    check_latest_frontier(what, frontend, echoed, prompt.size());
-}
+    check(prompt.size() >= 2 && prompt.back() == kNewline && prompt[prompt.size() - 2] == ids.think_open,
+          what + ": the generation prompt does not end in <think> \"\\n\"");
+    const std::size_t merged = prompt.size() - 1; // where the prompt's "\n" merges into the history's "\n\n"
+    check(history.size() > merged + 1 && history[merged] == kDoubleNewline && history[merged + 1] == ids.think_close,
+          what + ": the history does not hold <think> 271 </think>");
+    check_one_pass(what, frontend, history);
 
-// A reasoning closed at once: the model writes `</think>` straight after the prompt's `<think>` "\n", and
-// the template echoes it as `<think>\n\n</think>`, one "\n" more than generated, so the history departs
-// from the reply's endpoint at the prompt's end. That is the latest reply frontier, where the hybrid cache's
-// prompt-end tap (taken for a reply whose first id is the prompt's prompt_end_tap_token) stands.
-void closed_at_once_case(const std::string& what, const q::Frontend& frontend, const Ids& ids,
-                         const infernix::PromptInput& opener, const std::vector<TokenId>& generated_tail,
-                         const infernix::PromptInput& echoed) {
-    const std::vector<TokenId> prompt    = prompt_ids(frontend, opener);
-    const std::vector<TokenId> generated = concat({ids.think_close}, generated_tail);
+    for (const std::vector<TokenId>& head :
+         {std::vector<TokenId>{kNewline, ids.think_close}, std::vector<TokenId>{ids.think_close}}) {
+        const std::vector<TokenId> generated = concat(head, generated_tail);
+        const std::size_t at                 = first_difference(concat(prompt, generated), history);
+        check(at == merged, what + ": the history departs from the generated ids at id " + std::to_string(at) +
+                                ", not one before the prompt's end (" + std::to_string(merged) + ")");
+    }
+    const std::vector<TokenId> generated = concat({kNewline, ids.think_close}, generated_tail);
     const std::vector<TokenId> expected  = concat(prompt, generated);
-    const std::vector<TokenId> history   = prompt_ids(frontend, echoed);
-    const std::size_t at                 = first_difference(expected, history);
-    std::cout << what << ": prompt " << prompt.size() << " ids; first difference at id " << at << '\n';
-    check(at == prompt.size(), what + ": the history departs from the generated ids at id " + std::to_string(at) +
-                                   ", not at the prompt's end " + std::to_string(prompt.size()));
-    check_latest_frontier(what, frontend, echoed, prompt.size());
+    // "\n" "\n" became one id, so the same text is one id shorter in the history.
+    check(history.size() >= expected.size() - 1 &&
+              frontend.detokenize(expected) == frontend.detokenize(std::span(history).first(expected.size() - 1)),
+          what + ": the history's text differs from the generated text");
+    // The reply's frontier lies past the merged id: no resume from generated ids reaches it.
+    check_latest_frontier(what, frontend, echoed, merged + 1);
 }
 
 } // namespace
@@ -224,6 +218,7 @@ int main() {
             if (encoded.size() != 1) { throw std::runtime_error("not one token: " + std::string(text)); }
             return encoded.front();
         };
+        ids.think_open  = single("<think>");
         ids.think_close = single("</think>");
         ids.im_end      = single("<|im_end|>");
         ids.tool_call   = single("<tool_call>");
@@ -243,36 +238,55 @@ int main() {
             const std::vector<TokenId> tail = concat(concat({kDoubleNewline}, frontend.tokenize_text(answer)),
                                                      std::vector<TokenId>{ids.im_end});
             empty_reasoning_case("qwen3_8 answer", frontend, ids, opener, tail, echoed);
-            closed_at_once_case("qwen3_8 answer closed at once", frontend, ids, opener, tail, echoed);
-            // The prompt opens the reasoning, so a reply whose first id is </think> is marked as not echoed.
-            const q::PreparedPrompt prepared = frontend.prepare(opener);
-            const auto mark                  = q::PreparedPromptAccess::view(prepared).prompt_end_tap_token;
-            check(mark && *mark == ids.think_close, "a prompt opening the reasoning does not mark </think> as unechoed");
         }
 
-        // 2. The control: a reply with reasoning, its ids the tokenizer's own segmentation of each part,
-        // renders as generated through its <|im_end|>, so its endpoint serves the next turn.
+        // 1b. Two such turns: one entry each, and every id the one-pass encoding's.
         {
-            const std::string reasoning = "Two plus two is four.";
             infernix::PromptInput opener;
             opener.messages = {message(ChatRole::User, question)};
             infernix::PromptInput echoed;
-            echoed.messages = {message(ChatRole::User, question), message(ChatRole::Assistant, answer, reasoning),
+            echoed.messages = {message(ChatRole::User, question), message(ChatRole::Assistant, answer),
+                               message(ChatRole::User, "And 3+3?"), message(ChatRole::Assistant, "Six."),
                                message(ChatRole::User, "Thanks.")};
+            const std::vector<TokenId> history = prompt_ids(frontend, echoed);
+            check_one_pass("qwen3_8 two turns", frontend, history);
+            check(std::count(history.begin(), history.end(), ids.think_close) == 2,
+                  "two turns: the history does not hold two reasoning closes");
+            const std::vector<std::uint32_t> frontiers = reply_frontiers(frontend, echoed);
+            check(frontiers.size() == 2 && frontiers[0] < frontiers[1],
+                  "two turns: not one ascending reply frontier a reply");
+            check(!frontiers.empty() && frontiers[0] == prompt_ids(frontend, opener).size(),
+                  "two turns: the first reply's frontier is not past its merged id");
+        }
+
+        // 2. The control: a reply with reasoning, its ids the tokenizer's own segmentation of each part, renders as
+        // generated through its <|im_end|>, so its endpoint serves the next turn. Several openings, because the
+        // reply begins right after the prompt's "\n": none of them merges with it.
+        {
+            infernix::PromptInput opener;
+            opener.messages = {message(ChatRole::User, question)};
             const std::vector<TokenId> prompt = prompt_ids(frontend, opener);
-            std::vector<TokenId> generated    = frontend.tokenize_text(reasoning + "\n");
-            generated.push_back(ids.think_close);
-            generated.push_back(kDoubleNewline);
-            generated = concat(std::move(generated), frontend.tokenize_text(answer));
-            generated.push_back(ids.im_end);
-            const std::vector<TokenId> expected = concat(prompt, generated);
-            const std::vector<TokenId> history  = prompt_ids(frontend, echoed);
-            const std::size_t at                = first_difference(expected, history);
-            std::cout << "qwen3_8 control (reasoning \"" << reasoning << "\"): first difference at id " << at << " of "
-                      << expected.size() << " generated-and-prompt ids\n";
-            check(at == expected.size(), "the control reply does not render as generated (first difference at id " +
-                                             std::to_string(at) + ")");
-            check_latest_frontier("qwen3_8 control", frontend, echoed, prompt.size());
+            for (const std::string reasoning :
+                 {"Two plus two is four.", "(a parenthesis)", "\"a quote\"", "42 is the number.", "\u4f60\u597d\uff0c\u4e16\u754c",
+                  "\U0001f642 a face", "- a list item\n- another", "let x = 1"}) {
+                infernix::PromptInput echoed;
+                echoed.messages = {message(ChatRole::User, question),
+                                   message(ChatRole::Assistant, answer, reasoning), message(ChatRole::User, "Thanks.")};
+                std::vector<TokenId> generated = frontend.tokenize_text(reasoning + "\n");
+                generated.push_back(ids.think_close);
+                generated.push_back(kDoubleNewline);
+                generated = concat(std::move(generated), frontend.tokenize_text(answer));
+                generated.push_back(ids.im_end);
+                const std::vector<TokenId> expected = concat(prompt, generated);
+                const std::vector<TokenId> history  = prompt_ids(frontend, echoed);
+                const std::size_t at                = first_difference(expected, history);
+                std::cout << "qwen3_8 control (reasoning " << reasoning.size() << " bytes): first difference at id " << at
+                          << " of " << expected.size() << " generated-and-prompt ids\n";
+                check(at == expected.size(), "the control reply does not render as generated (first difference at id " +
+                                                 std::to_string(at) + ", reasoning " + reasoning + ")");
+                check_one_pass("qwen3_8 control", frontend, history);
+                check_latest_frontier("qwen3_8 control", frontend, echoed, prompt.size());
+            }
         }
 
         // 2b. Thinking off: the opener is `<think>\n\n</think>\n\n` (its "\n\n" one id, as the template wrote
@@ -295,9 +309,7 @@ int main() {
             check(at == expected.size(), "a thinking-off answer does not render as generated (first difference at id " +
                                              std::to_string(at) + ")");
             check_latest_frontier("qwen3_8 thinking off", frontend, echoed, prompt.size());
-            const q::PreparedPrompt prepared = frontend.prepare(opener);
-            check(!q::PreparedPromptAccess::view(prepared).prompt_end_tap_token,
-                  "a thinking-off prompt marks an unechoed first id");
+            check_one_pass("qwen3_8 thinking off", frontend, history);
         }
 
         // 3. Qwen3.8, a tool call with empty reasoning inside a tool loop, with preserve_thinking false: the

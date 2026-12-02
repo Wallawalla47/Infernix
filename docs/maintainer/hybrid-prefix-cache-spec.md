@@ -1051,19 +1051,24 @@ Candidates, in priority order:
   drops.
 - A request that resumed from an endpoint snapshot at or past its latest reply's frontier (where
   that reply's generated ids begin, `PreparedPromptData::reply_frontiers` from the template's
-  `generation_splits`) proves its client echoed that reply token for token (agent loops, preserved
+  `reply_starts`) proves its client echoed that reply token for token (agent loops, preserved
   reasoning), so its own endpoint serves the next turn and the generation opener is not tapped.
   Measured on a tool-calling agent trace (27B NVFP4, INT8 KV, `--preserve-thinking`), the opener
   split cost about 15 ms of a ~70–130 ms turn TTFT. Requests that resumed from a tap, or from an
   endpoint older than the latest reply, keep the exact opener: their history was re-rendered.
-- **A reply the template will not echo** (2026-11-14). A reasoning closed at once (`</think>` straight
-  after the prompt's `<think>` "\n") comes back as `<think>\n\n</think>`, one id more, so the next
-  turn departs from the reply's endpoint exactly at the prompt's end. The Frontend marks a prompt that
-  opens the reasoning with the id that does this (`PreparedPromptData::prompt_end_tap_token`), and
-  when a reply's first committed id is that one the lane takes a tap at the prompt's end at once
-  (`hybrid_after_begin`): its state is still there until the next round, so the tap costs a state copy
-  and no prefill split. On the owner's two-conversation workload (greedy) such a turn had resumed from
-  the turn before it, recomputing 2,134 of a 100,497-token prompt.
+- **A reply the template will not echo.** A reply whose reasoning is empty (closed at once, or a lone "\n"
+  before `</think>`) renders as `<think>\n\n</think>`, whose "\n\n" the one-pass encoding makes one id (271),
+  so the next turn departs from the reply's ids one id before its prompt's end: no snapshot at the prompt's
+  end can serve it. Its frontier (`reply_frontiers`) is the first token boundary past that id, so a request
+  that resumed short of it does not prove an echo and keeps its opener tap. The next turn after such a reply
+  resumes from the generation opener where that request kept one, else from the endpoint the reply's own request
+  resumed from (superseded, so the first to be evicted, but served until then). On the owner's two-conversation
+  workload (greedy, 2026-11-14) such a turn recomputed 2,134 of a 100,497-token prompt; the cost after this change is
+  not measured. From 2026-11-12 to 2026-12-01 the history was encoded apart
+  from the opener (candidates ZH-03), which kept the two ids the model generates and left a prompt-end tap
+  (2026-11-14) to serve a reply closed at once. It was withdrawn: a client that sends no reasoning back renders
+  every past turn this way, and the split gave each of them an id the reference tokenizer does not
+  (GitHub #95).
 - **Forward snapshots** (`plan_taps`' `opener_near_base`, `PlannedTap::forward`; candidates ZK-03; Flash-Next only).
   The proximity rule above left a conversation of short turns that does not echo its generated turns with a
   snapshot only every other turn: the opener sat less than 64 tokens past the base, so the next turn recomputed
@@ -2686,7 +2691,8 @@ upstream offered. The changes, each in the section it concerns:
 - **An endpoint replaces its resume point however close** (§7.7), found by the new pressure test.
 - **The opener tap after an endpoint resume** (§7.1): dropped only when the resumed endpoint covers
   the latest reply (`reply_frontiers`); and a reply whose reasoning closes at once, which the template
-  does not echo, leaves a tap at its prompt's end as its first token commits.
+  did not echo, left a tap at its prompt's end as its first token committed (withdrawn 2026-12-01 with the
+  encoding it depended on: section 7.1, "A reply the template will not echo").
 - **Observability**: `GET /monitor` (serving.md, after NInfer's monitor snapshot), the throughput
   record's pauses, resumes and replayed share, the `req#N done` record's miss kind (the tracker now
   always on), a Debug admission trace, and the `taps_retried` counter.

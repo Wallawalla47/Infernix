@@ -138,9 +138,9 @@ struct RenderedChat {
     std::vector<std::optional<std::size_t>> cache_boundaries;
     // Ascending bytes where an earlier reply's generated ids began: right after this request's own
     // generation opener, at the start of each closed assistant block that begins with that opener. The
-    // ids are encoded apart on each side (candidates ZH-03): a reply this server generated was its
-    // prompt's ids, then the model's from that byte on.
-    std::vector<std::size_t> generation_splits;
+    // text is encoded in one pass, as the reference tokenizer encodes it, so a token may span such a byte
+    // (the "\n\n" of a past turn whose reasoning is empty or was not sent back).
+    std::vector<std::size_t> reply_starts;
 };
 
 class CompiledChatTemplate {
