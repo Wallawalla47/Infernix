@@ -7,7 +7,7 @@ nothing in it is changed). The groups configure its first Qwen3.8-27B, for which
 its first supported model, on which a check of an option that model does not take is skipped by name. Each group starts its own launcher with its memory and logs in a fresh
 temporary folder (printed; removed afterwards unless --keep).
 
-features: model ids, named configurations, environment, the memory breakdown, script export and
+features: model ids, the folder and file picker, named configurations, environment, the memory breakdown, script export and
           import, the fit plan, keep-alive streams while a model loads (OpenAI and Anthropic, a
           failed load, and the server's error answer after the load), model
           routes and the pin, prompt progress, request labels, usage, API keys and sign-in, chats,
@@ -258,6 +258,38 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         # --port overrides the saved port (1234), and the web UI quotes the address actually in use.
         listen = call(port, "GET", "/launcher/api/state")[1].get("listen", {})
         check("the state names the address in use", listen == {"host": "127.0.0.1", "port": port}, str(listen))
+
+    with section("The folder and file picker"):
+        # Browse beside a path box: GET fs lists folders, with files=1 the files after them, and a file's path (one
+        # not written yet too) lists its folder with the file's name as `selected`.
+        picker = data / "picker"
+        (picker / "sub").mkdir(parents=True, exist_ok=True)
+        (picker / "a.json").write_bytes(b"{}\n")
+        (picker / ".hidden.json").write_bytes(b"{}")
+
+        def listing(path: Path, files: bool) -> dict:
+            query = urllib.parse.urlencode({"path": str(path), **({"files": "1"} if files else {})})
+            return call(port, "GET", f"/launcher/api/fs?{query}")[1] or {}
+
+        def shown(found: dict) -> list:
+            return [(entry["kind"], entry["name"], entry.get("size_bytes")) for entry in found.get("entries", [])]
+
+        folders = listing(picker, False)
+        check("a folder listing shows its folders only", shown(folders) == [("dir", "sub", None)], str(shown(folders)))
+        both = listing(picker, True)
+        check("...and with files=1 its files after them, with their sizes (dot files left out)",
+              shown(both) == [("dir", "sub", None), ("file", "a.json", 3)] and both.get("selected") is None,
+              str(shown(both)))
+        chosen = listing(picker / "a.json", True)
+        check("a file's path lists its folder with the file selected",
+              Path(chosen.get("path", "")) == picker and chosen.get("selected") == "a.json" and not chosen.get("error"),
+              str(chosen)[:200])
+        new = listing(picker / "requests.jsonl", True)
+        check("...and so does a file not written yet",
+              Path(new.get("path", "")) == picker and new.get("selected") == "requests.jsonl", str(new)[:200])
+        missing = listing(picker / "no-such-folder" / "a.json", True)
+        check("a path in a folder that does not exist is an error", bool(missing.get("error")) and
+              missing.get("selected") is None, str(missing)[:200])
 
     with section("CORS preflight"):
         # A page on another origin that sends an API key asks for Authorization in its preflight, and a wildcard

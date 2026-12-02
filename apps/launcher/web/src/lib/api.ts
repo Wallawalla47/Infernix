@@ -157,7 +157,7 @@ export const api = {
   cancelDownload: (id: string) => request<unknown>("POST", `downloads/${enc(id)}/cancel`),
   removeDownload: (id: string) => request<unknown>("DELETE", `downloads/${enc(id)}`),
 
-  listDir: (path: string) => request<FsListing>("GET", `fs?path=${enc(path)}`),
+  listDir: (path: string, files = false) => request<FsListing>("GET", `fs?path=${enc(path)}${files ? "&files=1" : ""}`),
   mkdir: (path: string) => request<unknown>("POST", "fs/mkdir", { path }),
 
   serveOptions: () => request<ServeOptions>("GET", "serve/options"),

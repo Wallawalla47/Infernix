@@ -21,6 +21,7 @@ import { toast } from "sonner";
 
 import { PageHeader, SectionCardTitle } from "@/components/common";
 import { CopyButton } from "@/components/CopyButton";
+import { BrowseButton } from "@/components/PathPicker";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -45,6 +46,7 @@ import { setFlag } from "@/lib/args";
 import { formatBytes, formatDateTime, formatEta } from "@/lib/format";
 import { useLibrary, useTakesValue } from "@/lib/hooks";
 import { allConfigs, findConfig } from "@/lib/library";
+import { cleanPath } from "@/lib/utils";
 
 const PHASES: { phase: AblationPhase; label: string }[] = [
   { phase: "doctor", label: "Check" },
@@ -243,7 +245,13 @@ function ToolCard({ state }: { state: AblationState }) {
             onChange={(event) => setPath(event.target.value)}
             aria-label="Python executable"
           />
-          <Button variant="outline" size="sm" disabled={choose.isPending || path.trim() === ""} onClick={() => choose.mutate(path.trim())}>
+          <BrowseButton size="sm" value={path || state.python.chosen || ""} title="Python executable" files={{}} onSelect={setPath} />
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={choose.isPending || cleanPath(path) === ""}
+            onClick={() => choose.mutate(cleanPath(path))}
+          >
             Use this Python
           </Button>
           {state.python.chosen ? (

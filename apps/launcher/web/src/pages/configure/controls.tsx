@@ -5,12 +5,13 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CircleHelp } from "lucide-react";
 
+import { BrowseButton } from "@/components/PathPicker";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/tooltip";
 import { getFlag, getFlagValues, setFlag, setFlagValues, type TakesValue } from "@/lib/args";
-import { cn } from "@/lib/utils";
+import { cleanPath, cn } from "@/lib/utils";
 
 export const UNSET = "__unset__";
 
@@ -25,7 +26,9 @@ interface Base {
 export type Control =
   | (Base & { kind: "switch" })
   | (Base & { kind: "number"; placeholder?: string; min?: number; max?: number; step?: number })
-  | (Base & { kind: "text"; placeholder?: string; mono?: boolean; wide?: boolean })
+  /** `path`: the value is a file the server reads ("file"), a file it writes ("new-file") or a folder: committed
+   * through cleanPath (a pasted "Copy as path" loses its quotes), with Browse beside the box. */
+  | (Base & { kind: "text"; placeholder?: string; mono?: boolean; wide?: boolean; path?: "file" | "new-file" | "folder" })
   | (Base & { kind: "select"; options: { value: string; label: string }[]; unsetLabel: string })
   /** "auto" or a number. */
   | (Base & { kind: "auto"; placeholder?: string; autoDefault?: boolean })
@@ -70,12 +73,13 @@ function Row({
 /** A text box that commits its value on blur or Enter, so typing does not rewrite args per key. `onCommit`
  * returns false when it ignores the text, or a promise that rejects when the save is refused: the box then shows
  * the saved value again (an unchanged value prop would not reset it). Text equal to the value, or already being
- * committed (Enter, then blur), is not committed again. */
+ * committed (Enter, then blur), is not committed again. A `path` box commits its text through cleanPath. */
 export function CommitInput({
   value,
   onCommit,
   placeholder,
   mono = false,
+  path = false,
   type = "text",
   min,
   max,
@@ -88,6 +92,7 @@ export function CommitInput({
   onCommit: (value: string) => unknown;
   placeholder?: string;
   mono?: boolean;
+  path?: boolean;
   type?: "text" | "number";
   min?: number;
   max?: number;
@@ -102,7 +107,7 @@ export function CommitInput({
   latest.current = value;
   const committing = useRef<string | null>(null);
   const commit = () => {
-    const text = local.trim();
+    const text = path ? cleanPath(local) : local.trim();
     if (text === value) {
       if (local !== value) setLocal(value);
       return;
@@ -184,18 +189,36 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
           />
         </Row>
       );
-    case "text":
+    case "text": {
+      const text = typeof current === "string" ? current : "";
+      const box = (
+        <CommitInput
+          value={text}
+          placeholder={control.placeholder ?? "unset"}
+          mono={control.mono}
+          path={control.path !== undefined}
+          ariaLabel={control.label}
+          onCommit={(value) => set(value.length > 0 ? value : null)}
+        />
+      );
       return (
         <Row label={control.label} help={control.help} flag={control.flag} wide={control.wide}>
-          <CommitInput
-            value={typeof current === "string" ? current : ""}
-            placeholder={control.placeholder ?? "unset"}
-            mono={control.mono}
-            ariaLabel={control.label}
-            onCommit={(value) => set(value.length > 0 ? value : null)}
-          />
+          {control.path ? (
+            <div className="flex gap-2">
+              {box}
+              <BrowseButton
+                value={text}
+                title={control.label}
+                files={control.path === "folder" ? undefined : { newFile: control.path === "new-file" }}
+                onSelect={(path) => set(path)}
+              />
+            </div>
+          ) : (
+            box
+          )}
         </Row>
       );
+    }
     case "select": {
       const value = typeof current === "string" ? current : UNSET;
       const known = control.options.some((option) => option.value === value);

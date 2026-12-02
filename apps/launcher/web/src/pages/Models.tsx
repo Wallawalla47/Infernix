@@ -32,7 +32,7 @@ import {
 import { toast } from "sonner";
 
 import { ConfirmDialog, EmptyState, PageHeader } from "@/components/common";
-import { FolderPicker } from "@/components/FolderPicker";
+import { PathPicker } from "@/components/PathPicker";
 import { ModelIdEditor } from "@/components/models/ConfigEditors";
 import {
   adapterDeleteTarget,
@@ -1042,7 +1042,7 @@ export function ModelsPage() {
       {library ? <Folders library={library} /> : null}
       {library ? <Companions library={library} actions={actions} /> : null}
 
-      <FolderPicker
+      <PathPicker
         open={picker}
         onOpenChange={setPicker}
         title="Add a model folder"

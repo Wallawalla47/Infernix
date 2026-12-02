@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, FolderOpen, HardDriveDownload, LoaderCircle, Puzzle, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 
-import { FolderPicker } from "@/components/FolderPicker";
+import { PathPicker } from "@/components/PathPicker";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,7 +22,7 @@ import { api, errorMessage } from "@/lib/api";
 import type { CatalogEntry, DownloadRequest, Library, RepoFile, RepoFileRole, RepoListing } from "@/lib/api-types";
 import { NGRAM_FORMAT_LABELS, formatBytes } from "@/lib/format";
 import { useSettings } from "@/lib/hooks";
-import { baseName, cn, joinPath, sum } from "@/lib/utils";
+import { baseName, cleanPath, cn, joinPath, sum } from "@/lib/utils";
 
 const ROLE_LABEL: Record<RepoFileRole, string> = {
   model: "model",
@@ -134,7 +134,9 @@ export function DownloadDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [ngram, setNgram] = useState<string>(NONE);
   const [withDrafter, setWithDrafter] = useState(false);
-  const [dest, setDest] = useState("");
+  const [destText, setDest] = useState("");
+  // The folder the Save to box names (a pasted "Copy as path" loses its quotes).
+  const dest = cleanPath(destText);
   const [subfolder, setSubfolder] = useState(true);
   const [picker, setPicker] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -428,7 +430,7 @@ export function DownloadDialog({
           <div className="text-sm font-medium">Save to</div>
           <div className="flex gap-2">
             <Input
-              value={dest}
+              value={destText}
               onChange={(event) => setDest(event.target.value)}
               placeholder="Choose a folder"
               className="font-mono text-xs"
@@ -484,7 +486,7 @@ export function DownloadDialog({
           </div>
         </DialogFooter>
 
-        <FolderPicker
+        <PathPicker
           open={picker}
           onOpenChange={setPicker}
           initialPath={dest}

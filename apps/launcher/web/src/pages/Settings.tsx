@@ -30,7 +30,7 @@ import { ModelRoutesCard } from "@/components/admin/ModelRoutesCard";
 import { UpdatesCard } from "@/components/admin/UpdatesCard";
 import { CardIndex, FieldRow, PageHeader, SectionCardTitle } from "@/components/common";
 import { CopyButton } from "@/components/CopyButton";
-import { FolderPicker } from "@/components/FolderPicker";
+import { BrowseButton, PathPicker } from "@/components/PathPicker";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -328,13 +328,22 @@ export function SettingsPage() {
           </CardHeader>
           <CardContent className="divide-y">
             <FieldRow label="Executable" help="Leave empty to use the infernix-serve beside the launcher." stacked>
-              <CommitInput
-                mono
-                value={settings.serve_executable}
-                placeholder="infernix-serve beside the launcher"
-                ariaLabel="infernix-serve executable"
-                onCommit={(text) => commitPatch({ serve_executable: text })}
-              />
+              <div className="flex gap-2">
+                <CommitInput
+                  mono
+                  path
+                  value={settings.serve_executable}
+                  placeholder="infernix-serve beside the launcher"
+                  ariaLabel="infernix-serve executable"
+                  onCommit={(text) => commitPatch({ serve_executable: text })}
+                />
+                <BrowseButton
+                  value={settings.serve_executable}
+                  title="infernix-serve executable"
+                  files={{}}
+                  onSelect={(path) => patch({ serve_executable: path })}
+                />
+              </div>
             </FieldRow>
             <div className="flex items-start gap-2.5 py-3 text-sm">
               {serveOptions.data?.found ? (
@@ -525,6 +534,7 @@ export function SettingsPage() {
               <div className="flex gap-2">
                 <CommitInput
                   mono
+                  path
                   value={settings.download_dir}
                   placeholder="Choose a folder"
                   ariaLabel="Default download folder"
@@ -594,6 +604,7 @@ export function SettingsPage() {
                 <div className="flex gap-2">
                   <CommitInput
                     mono
+                    path
                     value={settings.log_dir}
                     placeholder={logs?.dir ?? "The launcher's folder"}
                     ariaLabel="Log folder"
@@ -829,14 +840,14 @@ export function SettingsPage() {
         </Card>
       </div>
 
-      <FolderPicker
+      <PathPicker
         open={folderPicker}
         onOpenChange={setFolderPicker}
         title="Add a model folder"
         confirmLabel="Add this folder"
         onSelect={(path) => addDir.mutate(path)}
       />
-      <FolderPicker
+      <PathPicker
         open={downloadPicker}
         onOpenChange={setDownloadPicker}
         initialPath={settings.download_dir}
@@ -844,7 +855,7 @@ export function SettingsPage() {
         confirmLabel="Use this folder"
         onSelect={(path) => patch({ download_dir: path })}
       />
-      <FolderPicker
+      <PathPicker
         open={logPicker}
         onOpenChange={setLogPicker}
         initialPath={settings.log_dir || logs?.dir}

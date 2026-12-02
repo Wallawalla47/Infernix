@@ -39,11 +39,13 @@ std::uint64_t query_u64(const Request& request, const char* name, std::uint64_t 
     return value;
 }
 
-// Folder listing for the folder picker.
-Json list_folder(const std::string& path_text) {
+// Folder listing for the folder and file picker. With `files`, the folder's files follow its folders, and a path
+// that is no folder but sits in one (a file, or a file not written yet) lists that folder with its name as
+// `selected`.
+Json list_folder(const std::string& path_text, const bool files) {
     Json entries = Json::array();
     Json out     = {{"path", path_text}, {"parent", nullptr}, {"free_bytes", nullptr}, {"total_bytes", nullptr},
-                    {"error", nullptr}};
+                    {"selected", nullptr}, {"error", nullptr}};
     if (path_text.empty()) {
 #ifdef _WIN32
         const DWORD drives = GetLogicalDrives();
@@ -63,22 +65,49 @@ Json list_folder(const std::string& path_text) {
         out["entries"] = entries;
         return out;
     }
-    const std::filesystem::path path = utf8_path(path_text);
+    std::filesystem::path path = utf8_path(path_text);
     std::error_code error;
-    std::vector<std::pair<std::string, std::filesystem::path>> dirs;
+    if (files) {
+        std::error_code status_error;
+        const std::filesystem::path folder = path.parent_path();
+        if (!std::filesystem::is_directory(path, status_error) && path.has_filename() && !folder.empty() &&
+            folder != path && std::filesystem::is_directory(folder, status_error)) {
+            out["selected"] = path_utf8(path.filename());
+            path            = folder;
+            out["path"]     = path_utf8(path);
+        }
+    }
+    struct Found {
+        std::string name;
+        std::filesystem::path path;
+        std::uint64_t size = 0;
+    };
+    std::vector<Found> dirs;
+    std::vector<Found> found_files;
     for (const auto& entry : std::filesystem::directory_iterator(
              path, std::filesystem::directory_options::skip_permission_denied, error)) {
         std::error_code status_error;
-        if (!entry.is_directory(status_error)) { continue; }
+        const bool is_dir = entry.is_directory(status_error);
+        if (!is_dir && !(files && entry.is_regular_file(status_error))) { continue; }
         const std::string name = path_utf8(entry.path().filename());
         if (name.empty() || name.front() == '.' || name == "$RECYCLE.BIN" || name == "System Volume Information") {
             continue;
         }
-        dirs.emplace_back(name, entry.path());
+        if (is_dir) {
+            dirs.push_back({name, entry.path()});
+        } else {
+            const std::uintmax_t size = entry.file_size(status_error);
+            found_files.push_back({name, entry.path(), status_error ? 0 : static_cast<std::uint64_t>(size)});
+        }
     }
     if (error) { out["error"] = error_text(error); }
-    std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) { return lower(a.first) < lower(b.first); });
-    for (const auto& [name, dir] : dirs) { entries.push_back({{"name", name}, {"path", path_utf8(dir)}, {"kind", "dir"}}); }
+    const auto by_name = [](const Found& a, const Found& b) { return lower(a.name) < lower(b.name); };
+    std::sort(dirs.begin(), dirs.end(), by_name);
+    std::sort(found_files.begin(), found_files.end(), by_name);
+    for (const Found& dir : dirs) { entries.push_back({{"name", dir.name}, {"path", path_utf8(dir.path)}, {"kind", "dir"}}); }
+    for (const Found& file : found_files) {
+        entries.push_back({{"name", file.name}, {"path", path_utf8(file.path)}, {"kind", "file"}, {"size_bytes", file.size}});
+    }
     out["entries"] = entries;
     const std::filesystem::path parent = path.parent_path();
     if (!parent.empty() && parent != path) {
@@ -839,15 +868,17 @@ void Launcher::register_usage_routes(const std::string& api) {
 }
 
 void Launcher::register_fs_routes(const std::string& api) {
-    // Folder picker.
-    server_.Get(api + "/fs", admin([](const Request& q, Response& s) { send_json(s, list_folder(q.get_param_value("path"))); }));
+    // Folder and file picker (files=1 lists files too).
+    server_.Get(api + "/fs", admin([](const Request& q, Response& s) {
+                    send_json(s, list_folder(q.get_param_value("path"), q.get_param_value("files") == "1"));
+                }));
     server_.Post(api + "/fs/mkdir", admin([](const Request& q, Response& s) {
                      const std::string path = trim(json_or<std::string>(body_json(q), "path", ""));
                      if (path.empty()) { throw std::invalid_argument("no folder given"); }
                      std::error_code error;
                      std::filesystem::create_directories(utf8_path(path), error);
                      if (error) { throw std::invalid_argument("cannot create " + path + ": " + error_text(error)); }
-                     send_json(s, list_folder(path));
+                     send_json(s, list_folder(path, false));
                  }));
 }
 

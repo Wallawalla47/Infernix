@@ -35,6 +35,7 @@ import { CopyButton } from "@/components/CopyButton";
 import { ConfigNameEditor, ModelIdEditor } from "@/components/models/ConfigEditors";
 import { ImportScriptDialog } from "@/components/models/ImportScriptDialog";
 import { NewConfigDialog } from "@/components/models/NewConfigDialog";
+import { BrowseButton } from "@/components/PathPicker";
 import { StateBadge, StateDot } from "@/components/StateBadge";
 import { useLoadModel } from "@/components/useModelActions";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -549,37 +550,50 @@ function AdapterField({ model, form, library }: { model: ModelArtifact; form: Fo
       flag="--lora"
       help="A Hugging Face PEFT LoRA adapter for this base model (its folder, or its adapter_model.safetensors with adapter_config.json beside it): plain LoRA on the attention, Gated DeltaNet and MLP projections, up to rank 128; GGUF adapters are not read. The lossless route computes it as PEFT does. Will it fit? asks the server whether it applies it."
     >
-      <Select
-        value={value}
-        onValueChange={(next) => {
-          setTyping(next === OTHER_ADAPTER);
-          if (next !== OTHER_ADAPTER) set(next === UNSET ? null : next);
-        }}
-      >
-        <SelectTrigger aria-label="LoRA adapter">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={UNSET}>None</SelectItem>
-          {fits.map((adapter) => (
-            <SelectItem key={adapter.key} value={adapter.path}>
-              {label(adapter)}
-            </SelectItem>
-          ))}
-          {others.map((adapter) => (
-            <SelectItem key={adapter.key} value={adapter.path}>
-              {label(adapter)}
-            </SelectItem>
-          ))}
-          <SelectItem value={OTHER_ADAPTER}>A folder or file elsewhere…</SelectItem>
-        </SelectContent>
-      </Select>
+      <div className="flex gap-2">
+        <Select
+          value={value}
+          onValueChange={(next) => {
+            setTyping(next === OTHER_ADAPTER);
+            if (next !== OTHER_ADAPTER) set(next === UNSET ? null : next);
+          }}
+        >
+          <SelectTrigger aria-label="LoRA adapter">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={UNSET}>None</SelectItem>
+            {fits.map((adapter) => (
+              <SelectItem key={adapter.key} value={adapter.path}>
+                {label(adapter)}
+              </SelectItem>
+            ))}
+            {others.map((adapter) => (
+              <SelectItem key={adapter.key} value={adapter.path}>
+                {label(adapter)}
+              </SelectItem>
+            ))}
+            <SelectItem value={OTHER_ADAPTER}>A folder or file elsewhere…</SelectItem>
+          </SelectContent>
+        </Select>
+        <BrowseButton
+          value={current}
+          title="LoRA adapter"
+          description="The adapter's adapter_model.safetensors (its adapter_config.json beside it), on the computer running the launcher."
+          files={{ extensions: [".safetensors"] }}
+          onSelect={(path) => {
+            setTyping(false);
+            set(path);
+          }}
+        />
+      </div>
       {other ? (
         <CommitInput
           value={known ? "" : current}
-          onCommit={(text) => set(text.trim().length > 0 ? text.trim() : null)}
+          onCommit={(text) => set(text.length > 0 ? text : null)}
           placeholder="The adapter's folder, or its adapter_model.safetensors"
           mono
+          path
           ariaLabel="LoRA adapter path"
         />
       ) : null}
@@ -629,32 +643,45 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
       flag="--ablate"
       help="An ablation sidecar's sidecar.json, with the direction file it names beside it: a direction removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. A sidecar is fitted to one artifact's activations; one fitted on another conversion of the same model may load (the geometry matches) but was not measured there. The start refuses a malformed sidecar, and --lossless. docs/ablate.md"
     >
-      <Select
-        value={value}
-        onValueChange={(next) => {
-          setTyping(next === OTHER_SIDECAR);
-          if (next !== OTHER_SIDECAR) set(next === UNSET ? null : next);
-        }}
-      >
-        <SelectTrigger aria-label="Ablation sidecar">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={UNSET}>None</SelectItem>
-          {fits.map((sidecar) => (
-            <SelectItem key={sidecar.key} value={sidecar.path}>
-              {label(sidecar)}
-            </SelectItem>
-          ))}
-          <SelectItem value={OTHER_SIDECAR}>A sidecar.json elsewhere…</SelectItem>
-        </SelectContent>
-      </Select>
+      <div className="flex gap-2">
+        <Select
+          value={value}
+          onValueChange={(next) => {
+            setTyping(next === OTHER_SIDECAR);
+            if (next !== OTHER_SIDECAR) set(next === UNSET ? null : next);
+          }}
+        >
+          <SelectTrigger aria-label="Ablation sidecar">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={UNSET}>None</SelectItem>
+            {fits.map((sidecar) => (
+              <SelectItem key={sidecar.key} value={sidecar.path}>
+                {label(sidecar)}
+              </SelectItem>
+            ))}
+            <SelectItem value={OTHER_SIDECAR}>A sidecar.json elsewhere…</SelectItem>
+          </SelectContent>
+        </Select>
+        <BrowseButton
+          value={current}
+          title="Ablation sidecar"
+          description="The sidecar's sidecar.json (its direction file beside it), on the computer running the launcher."
+          files={{ extensions: [".json"] }}
+          onSelect={(path) => {
+            setTyping(false);
+            set(path);
+          }}
+        />
+      </div>
       {other ? (
         <CommitInput
           value={listed ? "" : current}
-          onCommit={(text) => set(text.trim().length > 0 ? text.trim() : null)}
+          onCommit={(text) => set(text.length > 0 ? text : null)}
           placeholder="The sidecar's sidecar.json"
           mono
+          path
           ariaLabel="Ablation sidecar path"
         />
       ) : null}

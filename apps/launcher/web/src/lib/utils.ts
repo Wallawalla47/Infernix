@@ -75,6 +75,13 @@ export function joinPath(dir: string, name: string): string {
   return dir + sep + name;
 }
 
+/** A path as typed or pasted into a box: trimmed, and without the double quotes around it that Windows Explorer's
+ * "Copy as path" adds (no Windows path can hold a `"`, so a surrounding pair is never part of the name). */
+export function cleanPath(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
 export function baseName(path: string): string {
   const parts = path.split(/[\\/]/).filter((part) => part.length > 0);
   return parts.length > 0 ? parts[parts.length - 1] : path;

@@ -1002,16 +1002,22 @@ export interface DownloadRequest {
 export interface FsEntry {
   name: string;
   path: string;
-  kind: "dir" | "drive";
+  /** "file" only in a listing asked with files=1, after the folders. */
+  kind: "dir" | "drive" | "file";
+  /** A file's size. */
+  size_bytes?: number;
 }
 
+/** GET fs?path=P[&files=1]: a folder's folders (and with files=1 its files too). */
 export interface FsListing {
-  /** "" lists the roots (drives on Windows, "/" on Linux). */
+  /** "" lists the roots (drives on Windows, "/" on Linux). With files=1, a P that is no folder but sits in one (a
+   * file, or one not written yet) lists that folder: `path` is the folder and `selected` P's name. */
   path: string;
   parent: string | null;
   entries: FsEntry[];
   free_bytes: number | null;
   total_bytes: number | null;
+  selected: string | null;
   error: string | null;
 }
 

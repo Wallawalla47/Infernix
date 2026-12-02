@@ -215,7 +215,11 @@ drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spe
 the defaults name it (not on the NVFP4 27Bs, whose DFlash2 drafts from the screened full head); the
 **Speculative decoding** select offers DSpine there too. The **LoRA adapter** picker (the dense
 27Bs and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
-picking it warns), or takes a folder or file elsewhere, and writes `--lora`. The full command line is previewed with
+picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
+field and every option that names a file or folder (the chat template, log and cache files, the SSD cache folder)
+have **Browse**, a browser of the folders and files of the computer running the launcher (a file the server writes
+may be given a new name there); a path pasted into a box loses the double quotes around it that Explorer's **Copy as
+path** adds. The full command line is previewed with
 warnings (an option this `infernix-serve` does not have, a missing file, a Flash-Next model without
 a volume). Every option of the installed `infernix-serve --help` is listed in the reference drawer,
 **All options** (read once per build of `infernix-serve`; a `--help` that fails is run again when
