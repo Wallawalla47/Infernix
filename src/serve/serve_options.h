@@ -53,6 +53,12 @@ struct ServeOptions {
     std::string artifact_path;
     // --lora PATH: a LoRA adapter applied at runtime (EngineOptions::lora_path).
     std::filesystem::path lora_path;
+    // --loop-adapter PATH, --loop-passes N (EngineOptions::loop_adapter_path, loop_passes).
+    std::filesystem::path loop_adapter_path;
+    std::uint32_t loop_passes = 0;
+    float loop_cd_omega       = 0; // --loop-cd-omega X (EngineOptions::loop_cd_omega)
+    std::uint32_t loop_default_passes = 0;     // --loop-default-passes N (EngineOptions::loop_default_passes)
+    bool loop_effort_depth            = false; // --loop-effort-depth (EngineOptions::loop_effort_depth)
     std::filesystem::path chat_template_path;
     // --ablate FILE: the ablation sidecar (docs/ablate.md). Empty: byte-identical standard.
     std::filesystem::path ablate_sidecar_path;

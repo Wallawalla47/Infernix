@@ -134,7 +134,7 @@ plan's `error`.
 | `vram.bytes_per_page_group`, `page_group_tokens` | Qwen3.5 family: each further 64-token KV page group's bytes, the capacity curve's slope |
 | `vram.workspace_bytes`, `graph_allowance_bytes` | the Program workspace and the CUDA Graph allowance (Qwen3.8-Flash-Next: the expert cache's reserve for graph executables) |
 | `vram.expert_frames`, `expert_cache_bytes` | offloaded experts: the VRAM expert cache's frames and bytes |
-| `vram.draft_screen_bytes`, `adapter_bytes` | Beside the weights' arena: the Qwen3.5 family's DFlash2 proposal-head screen, and a LoRA adapter's factors (`--lora`, Qwen3.5 dense and Inkling 2) and an ablation sidecar's direction (`--ablate`; their per-call workspace is in `workspace_bytes`); `null` when the start has none |
+| `vram.draft_screen_bytes`, `adapter_bytes` | Beside the weights' arena: the Qwen3.5 family's DFlash2 proposal-head screen, and a LoRA adapter's factors (`--lora`, Qwen3.5 dense and Inkling 2), a loop adapter's factors, entry and mixers (`--loop-adapter`) and an ablation sidecar's direction (`--ablate`; their per-call workspace is in `workspace_bytes`); `null` when the start has none |
 | `vram.headroom_bytes` | VRAM left free for the display and other programs (`--vram-headroom-mib` or the automatic headroom) |
 | `vram.planned_bytes`, `left_bytes` | everything planned on the device (the weights, the draft screen and the adapter, the Program's reservation, the expert cache), and what free VRAM leaves beside it, the headroom and the expert cache's reserve |
 | `ram.total_bytes`, `available_bytes`, `ram_free_bytes` | physical RAM, what is available now, and the reserve (`--ram-free-mib`) |
@@ -897,6 +897,13 @@ tool grammars already withhold it there): a call written inside unclosed thinkin
 vLLM #55420 saw such turns run to the output limit with thousands of calls (about 1 in 150 agentic requests), so
 the model closes its thinking before it calls. `allow` keeps the model's own distribution for both. The output
 changes only where a request would have ended, or opened a call, inside its thinking.
+
+With a loop adapter (`--loop-adapter`), every generation route (`/v1/chat/completions`, `/v1/responses`,
+`/v1/messages`) takes a top-level `loop_passes` (an integer, 1 to `--loop-passes`): the passes over the loop's core this
+request runs. Absent or `null` runs `--loop-default-passes`, or with `--loop-effort-depth` the request's reasoning
+effort's depth; a value above `--loop-passes` is refused with `invalid_prompt`. Rows of different depths never share a
+round, and a depth other than `--loop-passes` keeps prefix-cache states of its own
+([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)).
 
 For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. The selected template
 interprets the other standard values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
@@ -2164,6 +2171,11 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name`, or architecture name |
 | `--any-model-name` | serve OpenAI-route requests whatever non-empty `model` they name, reporting the public model ID (see Chat Completions) | off: other names are 404 `model_not_found` |
 | `--chat-template FILE` | replace the artifact's chat template at startup; it must be one the target accepts | artifact template |
+| `--loop-adapter PATH` | apply a recurrent-depth loop adapter at runtime: the Looped Qwen3.8-27B adapter's folder, or its `ckpt_*.safetensors` with the `.json` of the same name beside it. Qwen3.5 dense models ([Looped Qwen3.8-27B](looped-qwen.md)) | none |
+| `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 |
+| `--loop-default-passes N` | the loop depth of a request that names none in its `loop_passes` field (1 to `--loop-passes`, which is the deepest a request may run) ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)) | `--loop-passes` |
+| `--loop-effort-depth` | a request without `loop_passes` runs the loop depth of its reasoning effort: `minimal`/`low` 1, `medium` 2, `high`/`xhigh`/`max` `--loop-passes`; `none` or no effort the default | off |
+| `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15), for requests that think; a request with thinking off runs without it and shares no cached prefix with one that runs with it ([Looped Qwen3.8-27B](looped-qwen.md)) | 0 (off) |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: `sidecar.json` and the direction file it names, cutting one direction from the residual writes of the layers and lanes it lists. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
 | `--dynamic-ablation on\|off` | `on` (Inkling 2, with `--ablate` and a sidecar that has a `gate`): each request runs on the stock model unless the gate, read at the end of each of its user messages, sends it to the cut, which it then prefills again with, and its conversation's later requests stay cut ([Dynamic ablation](ablate.md#dynamic-ablation)); `off`: `--ablate` cuts every request | `off` |

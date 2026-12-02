@@ -23,6 +23,10 @@ void validate_schema_number_input(const text::ParsedJsonNumbers& parsed);
 void require_bounded_arguments(std::string_view arguments, const std::string& param);
 
 std::optional<int> optional_int(const RequestJson& object, const char* key);
+
+// Every generation route: `loop_passes`, the request's loop depth on a model with a loop adapter (1 .. 8 here; the
+// Engine refuses one above its --loop-passes). Absent or null leaves the server's depth.
+void parse_loop_passes(const RequestJson& body, GenerationRequest& request);
 std::optional<double> optional_number(const RequestJson& object, const char* key);
 bool optional_bool(const RequestJson& object, const char* key, bool fallback);
 enum class JsonFormatProtocol { Chat, Responses, Anthropic };

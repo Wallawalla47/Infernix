@@ -37,14 +37,23 @@ struct LoraLayer {
 // and checked against the configuration's shapes. Refuses modules this route does not adapt (MoE experts, vision, MTP,
 // embeddings and heads), naming them.
 struct LoraBinding {
-    std::shared_ptr<const artifact::PeftLoraAdapter> adapter;
+    // The safetensors file the factors are read from: the PEFT adapter's (--lora), or a loop adapter's
+    // (--loop-adapter, load/loop.h), whose updates are bound as one module per visit and projection.
+    std::shared_ptr<const artifact::SafetensorsFile> file;
+    std::vector<artifact::PeftLoraModule> modules;
+    // Per module (empty, or one value per rank): B's column j multiplied by b_rank_scales[i][j] in FP32 before the
+    // factors' BF16 rounding (a loop adapter's per-pass gate, folded into B). Empty for every --lora module.
+    std::vector<std::vector<float>> b_rank_scales;
     std::vector<LoraLayer> layers; // one per text layer
     // Every module's rank rounded up to a multiple of 16 (ops::LoraAddend::rank): the largest.
     std::uint32_t padded_rank = 0;
+    // The adapter's directory (log and summary), its factors' stored type and the base model it names.
+    std::filesystem::path source;
+    std::string dtype, base_model;
 
-    [[nodiscard]] const artifact::PeftLoraModule& module(std::size_t index) const {
-        return adapter->modules().at(index);
-    }
+    [[nodiscard]] const artifact::PeftLoraModule& module(std::size_t index) const { return modules.at(index); }
+    [[nodiscard]] std::vector<float> read_a(std::size_t index) const { return file->read_f32(module(index).a_tensor); }
+    [[nodiscard]] std::vector<float> read_b(std::size_t index) const;
     // A one-line description for the startup log.
     [[nodiscard]] std::string describe() const;
 };

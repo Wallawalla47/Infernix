@@ -2,6 +2,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/loop_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -38,6 +39,11 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--expert-state"},
     ServeOptionArity{"--chat-template"},
     ServeOptionArity{"--lora"},
+    ServeOptionArity{"--loop-adapter"},
+    ServeOptionArity{"--loop-passes"},
+    ServeOptionArity{"--loop-cd-omega"},
+    ServeOptionArity{"--loop-default-passes"},
+    ServeOptionArity{"--loop-effort-depth", false},
     ServeOptionArity{"--claude-code-prompt"},
     ServeOptionArity{"--rope-yarn-factor"},
     ServeOptionArity{"--max-context"},
@@ -454,6 +460,22 @@ std::string serve_usage_text(const char* argv0) {
            "                             other name is 404 model_not_found)\n"
            "  --chat-template FILE       replace the artifact frontend chat template at\n"
            "                             startup; must match a template the target accepts\n"
+"  --loop-adapter PATH        apply a recurrent-depth loop adapter at runtime (the\n"
+           "                             Looped Qwen3.8-27B adapter's directory or its\n"
+           "                             ckpt_*.safetensors with ckpt_*.json beside it): the\n"
+           "                             core layers run --loop-passes times. Qwen3.5 dense\n"
+           "                             models (docs/looped-qwen.md)\n"
+           "  --loop-passes N            passes over the loop adapter's core (1-8; default 3;\n"
+           "                             1 is the base model)\n"
+           "  --loop-cd-omega X          LoopCD-Hidden on the loop's last pass, weight X\n"
+           "                             (default 0, off; the release uses 0.15): requests\n"
+           "                             that think only\n"
+           "  --loop-default-passes N    passes a request runs when it names none in its\n"
+           "                             loop_passes field (1 to --loop-passes; default\n"
+           "                             --loop-passes, which is the deepest a request may run)\n"
+           "  --loop-effort-depth        a request without loop_passes runs the depth of its\n"
+           "                             reasoning effort: low 1, medium 2, high and above\n"
+           "                             --loop-passes (none or absent: the default)\n"
            "  --lora PATH                apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                             adapter directory (or its adapter_model.safetensors,\n"
            "                             adapter_config.json beside it). Every attention and\n"
@@ -948,6 +970,32 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (arg == "--decision-lanes") {
             options.decision_lanes = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--decision-lanes"), "decision-lanes"));
+            continue;
+        }
+        if (arg == "--loop-adapter") {
+            options.loop_adapter_path = std::filesystem::path(std::string(require_value("--loop-adapter")));
+            if (options.loop_adapter_path.empty()) { throw std::invalid_argument("--loop-adapter must not be empty"); }
+            continue;
+        }
+        if (arg == "--loop-passes") {
+            const std::string passes(require_value("--loop-passes"));
+            if (passes.size() != 1 || passes[0] < '1' || passes[0] > '8') {
+                throw std::invalid_argument("--loop-passes must be 1 to 8");
+            }
+            options.loop_passes = static_cast<std::uint32_t>(passes[0] - '0');
+            continue;
+        }
+        if (arg == "--loop-default-passes") {
+            options.loop_default_passes =
+                product::parse_loop_depth("--loop-default-passes", require_value("--loop-default-passes"));
+            continue;
+        }
+        if (arg == "--loop-effort-depth") {
+            options.loop_effort_depth = true;
+            continue;
+        }
+        if (arg == "--loop-cd-omega") {
+            options.loop_cd_omega = product::parse_loop_cd_omega(require_value("--loop-cd-omega"));
             continue;
         }
         if (arg == "--prefill-groups") {

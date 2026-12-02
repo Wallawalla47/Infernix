@@ -165,7 +165,10 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
                              spec.conv_channels == 10240;
     const bool geometry_36x64 = spec.layers == 36 && spec.qk_heads == 16 && spec.value_heads == 64 &&
                                 spec.conv_channels == 12288;
-    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64;
+    // Qwen3.8-27B with a loop adapter: 48 + 12 (T - 1) GDN layer visits, T = 2 .. 8.
+    const bool looped_27b = spec.layers > 48 && spec.layers <= 48 + 12 * 7 && (spec.layers - 48) % 12 == 0 &&
+                            spec.qk_heads == 16 && spec.value_heads == 48 && spec.conv_channels == 10240;
+    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64 || looped_27b;
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {

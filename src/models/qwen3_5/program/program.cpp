@@ -183,6 +183,8 @@ ReplayProgress Program::advance_replay(SequenceHandle h, runtime::ExecutionTimin
     return impl_->advance_replay(h, t);
 }
 
+std::uint32_t Program::round_group(SequenceHandle s) const { return impl_->round_group(s); }
+
 PendingBatch Program::decode(std::span<const SequenceHandle> s,
                              std::span<const runtime::RoundBudget> b, runtime::ExecutionTiming* t,
                              runtime::TokenMaskProvider* m) {

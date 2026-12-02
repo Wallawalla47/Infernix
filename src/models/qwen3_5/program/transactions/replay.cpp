@@ -127,6 +127,7 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
         throw std::logic_error("replay does not describe a committed recovery frontier");
     }
     require_unit(lane, ExecutionUnitKind::Replay);
+    select_loop_depth(std::span<const std::uint32_t>(&lane, 1));
     const double prior_vision_seconds =
         request.replay && request.replay->vision ? request.replay->vision->elapsed_seconds() : 0.0;
     const auto record_vision_time = [&] {

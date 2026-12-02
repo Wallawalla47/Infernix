@@ -188,6 +188,15 @@ void require_bounded_arguments(std::string_view arguments, const std::string& pa
     }
 }
 
+void parse_loop_passes(const RequestJson& body, GenerationRequest& request) {
+    if (!body.contains("loop_passes") || body.at("loop_passes").is_null()) { return; }
+    const RequestJson& value = body.at("loop_passes");
+    if (!value.is_number_integer() || value.get<std::int64_t>() < 1 || value.get<std::int64_t>() > 8) {
+        bad_request("loop_passes must be an integer from 1 to 8", "loop_passes");
+    }
+    request.loop_passes = static_cast<std::uint32_t>(value.get<std::int64_t>());
+}
+
 [[noreturn]] void bad_request(std::string message, std::string param, std::string code) {
     ApiError error;
     error.status  = 400;

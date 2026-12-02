@@ -299,6 +299,8 @@ struct GenerationRequest {
     std::optional<bool> enable_thinking;      // unset => use the server default
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> reasoning_effort;
+    // The loop depth the request names (loop_passes, infernix::PromptOptions::loop_passes); unset => the server's.
+    std::optional<std::uint32_t> loop_passes;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     infernix::PromptContinuationMode continuation = infernix::PromptContinuationMode::NewAssistantTurn;

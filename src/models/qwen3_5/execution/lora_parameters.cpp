@@ -6,8 +6,10 @@
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/lossless_lora.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,7 +54,7 @@ public:
     // the padded rows staying zero.
     void put_a(std::uint16_t* region, std::uint64_t row0, std::size_t index) const {
         const auto& m              = binding_.module(index);
-        const std::vector<float> a = binding_.adapter->file().read_f32(m.a_tensor);
+        const std::vector<float> a = binding_.read_a(index);
         std::uint16_t* out         = region + row0 * m.in;
         for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(m.rank) * m.in; ++i) { out[i] = bf16_rn(a[i]); }
     }
@@ -62,7 +64,7 @@ public:
     template <class Map>
     void put_b(std::uint16_t* region, std::size_t index, Map dst) const {
         const auto& m              = binding_.module(index);
-        const std::vector<float> b = binding_.adapter->file().read_f32(m.b_tensor);
+        const std::vector<float> b = binding_.read_b(index);
         for (std::uint64_t row = 0; row < m.out; ++row) {
             std::uint16_t* out = region + dst(row) * r_;
             for (std::uint32_t j = 0; j < m.rank; ++j) { out[j] = bf16_rn(b[row * m.rank + j]); }
@@ -186,7 +188,7 @@ std::uint64_t prepare_lossless_lora(const Model& model, TextParameters& text, De
     // Module `index`'s A rows as rows `row0 ..` of the staged site's planes (rows past its rank stay zero).
     const auto put_a = [&](std::int32_t row0, std::size_t index) {
         const auto& m              = binding.module(index);
-        const std::vector<float> a = binding.adapter->file().read_f32(m.a_tensor);
+        const std::vector<float> a = binding.read_a(index);
         std::vector<std::uint16_t> planes;
         if (!ops::lossless_lora_split3(a.data(), m.rank, static_cast<std::int64_t>(m.in), planes)) { refuse_split(m, "lora_A"); }
         // The site's span starts at its A planes.
@@ -195,7 +197,7 @@ std::uint64_t prepare_lossless_lora(const Model& model, TextParameters& text, De
     // Module `index`'s B rows: destination row dst(row) of the staged site's FP32 [*, r] region.
     const auto put_b = [&](std::size_t index, auto dst) {
         const auto& m              = binding.module(index);
-        const std::vector<float> b = binding.adapter->file().read_f32(m.b_tensor);
+        const std::vector<float> b = binding.read_b(index);
         std::vector<std::uint16_t> check;
         if (!ops::lossless_lora_split3(b.data(), static_cast<std::int64_t>(m.out), m.rank, check)) { refuse_split(m, "lora_B"); }
         auto* out = reinterpret_cast<float*>(stage.data() + (staged->b - staged->a));
@@ -345,11 +347,14 @@ std::uint64_t prepare_lossless_lora(const Model& model, TextParameters& text, De
 
 } // namespace
 
-std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
-    const LoraBinding* binding = model.lora();
-    if (binding == nullptr) { return 0; }
-    if (model.options().lossless) { return prepare_lossless_lora(model, text, factors); }
-    const TextConfig& config = model.config().text;
+namespace {
+
+// The factors of `bound`'s layers into `factors` and the sites of `blocks` (one per binding layer); a plan-only model
+// allocates nothing and returns the bytes.
+std::uint64_t prepare_lora_blocks(const Model& model, const LoraBinding& bound, std::vector<BlockParameters>& blocks,
+                                  DeviceBuffer& factors) {
+    const LoraBinding* binding = &bound;
+    const TextConfig& config   = model.config().text;
     const auto h             = static_cast<std::int32_t>(config.hidden_size);
     Packer packer(*binding, config);
     const auto r = static_cast<std::int32_t>(packer.rank());
@@ -541,7 +546,7 @@ std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffe
     for (std::size_t i = 0; i < binding->layers.size(); ++i) {
         const LoraLayer& layer = binding->layers[i];
         const LayerLayout& l   = layout[i];
-        BlockParameters& block = text.layers.at(i);
+        BlockParameters& block = blocks.at(i);
         if (layer.attention_input() || layer.output) {
             auto* attention = std::get_if<AttentionParameters>(&block.mixer);
             if (attention == nullptr) { throw std::logic_error("--lora: attention modules on a non-attention layer"); }
@@ -677,6 +682,171 @@ std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffe
         }
     }
     return resident ? 0 : bytes;
+}
+
+} // namespace
+
+std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
+    const LoraBinding* binding = model.lora();
+    if (binding == nullptr) { return 0; }
+    if (model.options().lossless) { return prepare_lossless_lora(model, text, factors); }
+    return prepare_lora_blocks(model, *binding, text.layers, factors);
+}
+
+std::uint64_t prepare_loop_depth_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
+    const LoopAdapter* adapter = model.loop();
+    if (adapter == nullptr || text.loop_blocks.empty() || adapter->depth_lora.modules.empty()) { return 0; }
+    return prepare_lora_blocks(model, adapter->depth_lora, text.loop_blocks, factors);
+}
+
+std::uint64_t prepare_loop(const Model& model, TextParameters& text, DeviceBuffer& storage) {
+    const LoopAdapter* adapter = model.loop();
+    const TextConfig& config   = model.config().text;
+    if (adapter == nullptr || !config.loop || !config.loop->looping()) { return 0; }
+    const LoopConfig& loop = *config.loop;
+    if (text.layers.size() != loop.stored_layers) {
+        throw std::logic_error("--loop-adapter: the text layers are not the stored layers");
+    }
+    // Each visit runs a copy of its stored layer's operands; prepare_lora then sets the visit's own sites.
+    std::vector<BlockParameters> stored = std::move(text.layers);
+    text.layers.clear();
+    text.layers.reserve(loop.visits.size());
+    for (const LoopVisit& visit : loop.visits) { text.layers.push_back(stored.at(visit.layer)); }
+
+    // The FP32 parameters the entry and mixers read, one region each (256-byte aligned), in a fixed order.
+    const auto h = static_cast<std::int32_t>(config.hidden_size);
+    struct Region {
+        std::string name;
+        std::uint64_t offset = 0; // bytes
+        std::uint64_t elements = 0;
+    };
+    std::vector<Region> regions;
+    std::map<std::string, std::size_t> index;
+    std::uint64_t size = 0;
+    const auto add = [&](const std::string& name) {
+        const std::uint64_t elements = adapter->file->tensor(name).elements();
+        index[name]                  = regions.size();
+        regions.push_back({name, size, elements});
+        size += (elements * 4 + 255) / 256 * 256;
+    };
+    const std::string e = "workspace_entry.";
+    for (const char* name : {"norm_s.weight", "norm_a.weight", "entry_a", "entry_b", "g_state_base", "g_state_pass",
+                             "g_state_rem", "g_mix_base", "g_mix_pass", "g_mix_rem"}) {
+        add(e + name);
+    }
+    const auto mixer_prefix = [&](std::uint32_t layer) {
+        return "core_steps." + std::to_string(layer - loop.core_begin) + ".mixer.";
+    };
+    for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+        for (const char* name : {"norm.weight", "mix_a", "mix_b", "delta_kappa", "dkappa_pass", "dkappa_rem", "gamma",
+                                 "gamma_pass", "gamma_rem"}) {
+            add(mixer_prefix(layer) + name);
+        }
+    }
+    const bool resident = model.weights_resident();
+    if (resident) {
+        storage = DeviceBuffer(size);
+        for (const Region& region : regions) {
+            const std::vector<float> values = adapter->read(region.name);
+            storage.copy_from_host(values.data(), values.size() * sizeof(float), region.offset);
+        }
+    }
+    auto* base = static_cast<std::uint8_t*>(storage.p);
+    // A view of a region from element `first` (null data on a plan-only model): [d0] or [d0, d1].
+    const auto view = [&](const std::string& name, std::int32_t d0, std::int32_t d1 = 0, std::uint64_t first = 0) {
+        const Region& region = regions.at(index.at(name));
+        void* data = base != nullptr ? base + region.offset + first * sizeof(float) : nullptr;
+        return d1 != 0 ? Tensor(data, DType::FP32, {d0, d1}) : Tensor(data, DType::FP32, {d0});
+    };
+    const auto gate = [&](const std::string& prefix, const std::string& pass_name, const std::string& rem_name,
+                          const std::string& base_name, std::uint32_t pass, std::uint32_t depth) {
+        return ops::LoopGateRow{
+            view(prefix + base_name, h),
+            view(prefix + pass_name, h, 0, static_cast<std::uint64_t>(loop.pass_slot(pass)) * h),
+            view(prefix + rem_name, h, 0, static_cast<std::uint64_t>(loop.remaining_slot(pass, depth)) * h)};
+    };
+    // The operands of a later pass's first core visit (the entry) and every later core visit (its mixer) in a run of
+    // `depth` passes, with the gates of that run.
+    const auto entry_at = [&](std::uint32_t pass, std::uint32_t depth) {
+        return LoopEntryParameters{view(e + "norm_s.weight", h),
+                                   view(e + "norm_a.weight", h),
+                                   view(e + "entry_a", 2 * h, static_cast<std::int32_t>(loop.entry_rank)),
+                                   view(e + "entry_b", static_cast<std::int32_t>(loop.entry_rank), h),
+                                   gate(e, "g_state_pass", "g_state_rem", "g_state_base", pass, depth),
+                                   gate(e, "g_mix_pass", "g_mix_rem", "g_mix_base", pass, depth)};
+    };
+    const auto mixer_at = [&](std::uint32_t layer, std::uint32_t pass, std::uint32_t depth) {
+        const std::string m = mixer_prefix(layer);
+        return LoopMixerParameters{view(m + "norm.weight", h),
+                                   view(m + "mix_a", h, static_cast<std::int32_t>(loop.mixer_rank)),
+                                   view(m + "mix_b", static_cast<std::int32_t>(loop.mixer_rank), h),
+                                   gate(m, "dkappa_pass", "dkappa_rem", "delta_kappa", pass, depth),
+                                   gate(m, "gamma_pass", "gamma_rem", "gamma", pass, depth)};
+    };
+    const std::vector<LoopVariant> variants = loop.variants();
+    const auto variant_of = [&](std::uint32_t layer, std::uint32_t pass, std::uint32_t depth) {
+        for (std::size_t i = 0; i < variants.size(); ++i) {
+            if (variants[i].layer == layer && variants[i].pass == pass && variants[i].depth == depth) {
+                return static_cast<std::int32_t>(i);
+            }
+        }
+        throw std::logic_error("--loop-adapter: a shallower request's layer has no depth variant");
+    };
+    LoopParameters out;
+    for (std::uint32_t depth = 1; depth <= loop.passes; ++depth) {
+        LoopDepthParameters& schedule = out.depths.emplace_back();
+        const bool full               = depth == loop.passes;
+        // The prelude, the core's passes in turn (each over every core layer), the coda.
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> order; // (stored layer, pass)
+        for (std::uint32_t layer = 0; layer < loop.core_begin; ++layer) { order.emplace_back(layer, 0U); }
+        for (std::uint32_t pass = 0; pass < depth; ++pass) {
+            for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) { order.emplace_back(layer, pass); }
+        }
+        for (std::uint32_t layer = loop.core_end; layer < loop.stored_layers; ++layer) { order.emplace_back(layer, 0U); }
+        for (const auto [layer, pass] : order) {
+            const bool core = layer >= loop.core_begin && layer < loop.core_end;
+            {
+                LoopStep step;
+                step.visit = loop.visit_at(layer, pass);
+                // A drafter taps a core layer's output at its last pass: the full depth's last-pass visit names it.
+                step.tap = core && pass + 1 == depth ? loop.visit_of(layer) : step.visit;
+                if (!full && ((core && pass >= 1) || (depth == 1 && layer >= loop.core_end && layer < loop.coda_end))) {
+                    step.variant = variant_of(layer, pass, depth);
+                }
+                if (core) {
+                    if (pass == 0) {
+                        step.ops.anchor = layer == loop.core_begin;
+                    } else {
+                        if (layer == loop.core_begin) { step.ops.entry = entry_at(pass, depth); }
+                        step.ops.mixer = mixer_at(layer, pass, depth);
+                    }
+                    // LoopCD-Hidden on the last pass's output, against the previous pass's (still in the mixers'
+                    // operand).
+                    step.ops.contrast = loop.contrasts() && depth >= 2 && pass + 1 == depth && layer + 1 == loop.core_end;
+                }
+                schedule.steps.push_back(std::move(step));
+            }
+        }
+        // Each later pass's mixers, gathered at its entry step (their products together: ops::loop_mix_project).
+        for (std::size_t v = 0; v < schedule.steps.size(); ++v) {
+            LoopVisitParameters& entry = schedule.steps[v].ops;
+            if (!entry.entry) { continue; }
+            std::int32_t rank = 0;
+            for (std::size_t w = v; w < schedule.steps.size() && schedule.steps[w].ops.mixer &&
+                                    (w == v || !schedule.steps[w].ops.entry);
+                 ++w) {
+                entry.pass_mixers.push_back({schedule.steps[w].ops.mixer->norm, schedule.steps[w].ops.mixer->down});
+                rank += schedule.steps[w].ops.mixer->down.ne[1];
+            }
+            out.pass_mixer_rank = std::max(out.pass_mixer_rank, rank);
+        }
+    }
+    // The depth variants' operands: copies of their stored layers (prepare_lora sets their own sites).
+    text.loop_blocks.clear();
+    text.loop_blocks.reserve(variants.size());
+    for (const LoopVariant& variant : variants) { text.loop_blocks.push_back(stored.at(variant.layer)); }
+    text.loop = std::move(out);
+    return resident ? 0 : size;
 }
 
 } // namespace infernix::models::qwen3_5::execution

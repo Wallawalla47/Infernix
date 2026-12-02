@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <regex>
+#include <stdexcept>
 #include <string>
 
 namespace infernix::models::qwen3_5 {
@@ -158,11 +159,30 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
     if (text.attention) { shrinkable(text.attention->query_width(), "the attention output"); }
     if (text.gdn) { shrinkable(text.gdn->value_width(), "the linear-attention output"); }
     if (dense != nullptr) { shrinkable(dense->intermediate_size, "the MLP intermediate"); }
-    binding.adapter = std::move(adapter);
+    binding.modules    = adapter->modules();
+    binding.source     = adapter->weights_path().parent_path();
+    binding.dtype      = adapter->dtype();
+    binding.base_model = adapter->base_model();
+    // The file lives as long as the adapter that owns it.
+    binding.file = std::shared_ptr<const artifact::SafetensorsFile>(adapter, &adapter->file());
     return binding;
 }
 
+std::vector<float> LoraBinding::read_b(std::size_t index) const {
+    std::vector<float> b = file->read_f32(module(index).b_tensor);
+    if (index < b_rank_scales.size() && !b_rank_scales[index].empty()) {
+        const std::vector<float>& scales = b_rank_scales[index];
+        const std::size_t rank           = module(index).rank;
+        if (scales.size() != rank || b.size() % rank != 0) {
+            throw std::logic_error("LoRA binding: a rank scale row does not match module " + module(index).module);
+        }
+        for (std::size_t i = 0; i < b.size(); ++i) { b[i] *= scales[i % rank]; }
+    }
+    return b;
+}
+
 std::string LoraBinding::describe() const {
+    if (modules.empty()) { return "no projections (a single pass runs the base model)"; }
     std::size_t attention = 0, linear = 0, mlp = 0, layers_adapted = 0;
     for (const LoraLayer& layer : layers) {
         attention += (layer.query ? 1 : 0) + (layer.key ? 1 : 0) + (layer.value ? 1 : 0) + (layer.output ? 1 : 0);
@@ -174,7 +194,7 @@ std::string LoraBinding::describe() const {
     std::uint32_t min_rank = 0xFFFFFFFFU, max_rank = 0;
     float min_scale = 0, max_scale = 0;
     bool first = true;
-    for (const auto& m : adapter->modules()) {
+    for (const auto& m : modules) {
         min_rank  = std::min(min_rank, m.rank);
         max_rank  = std::max(max_rank, m.rank);
         min_scale = first ? m.scale : std::min(min_scale, m.scale);
@@ -190,7 +210,7 @@ std::string LoraBinding::describe() const {
                   layers_adapted, max_rank,
                   min_rank != max_rank ? (" (from " + std::to_string(min_rank) + ")").c_str() : "",
                   static_cast<double>(max_scale), min_scale != max_scale ? " (varies)" : "",
-                  adapter->dtype().c_str(), adapter->base_model().empty() ? "unnamed" : adapter->base_model().c_str());
+                  dtype.c_str(), base_model.empty() ? "unnamed" : base_model.c_str());
     return text;
 }
 
