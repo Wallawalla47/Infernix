@@ -1029,11 +1029,26 @@ int main() {
                                 label + ": another decision, score or turn" + state);
                         require(r.generated_token_ids == cut, label + ": a second turn differs from the always-on sidecar's" +
                                                                   state);
+                        // Its passes: the table cut it at admission (the warm-up's first turn fired) in one pass, the cut's;
+                        // otherwise the probe cut it after a stock pass past the cache, and the cut pass started at the root
+                        // (no cut state of the conversation yet). The Engine's computed prompt is the prompt past the cache.
+                        const infernix::AblationGateDecision& g = *r.ablation_gate;
+                        const std::uint32_t suffix = r.prompt.prompt_tokens - r.reused_prompt_tokens;
+                        const bool table_cut       = warm && firing_turn == 0;
+                        require(r.computed_prefill_tokens == suffix &&
+                                    (table_cut ? g.stock_prefill_tokens == 0 && g.cut_prefill_tokens == suffix
+                                               : g.stock_prefill_tokens > 0 && g.stock_prefill_tokens <= suffix &&
+                                                     g.cut_prefill_tokens == r.prompt.prompt_tokens),
+                                label + ": its passes are " + std::to_string(g.stock_prefill_tokens) + " stock and " +
+                                    std::to_string(g.cut_prefill_tokens) + " cut of " +
+                                    std::to_string(r.prompt.prompt_tokens) + " prompt tokens, " +
+                                    std::to_string(r.reused_prompt_tokens) + " reused" + state);
                         const infernix::GenerationResult plain = second_turn(dynamic(1, high + std::abs(high) + 1.0, "sticky-none"),
                                                                              *p, warm);
                         require(plain.ablation_gate && !plain.ablation_gate->cut && !plain.ablation_gate->turn &&
-                                    plain.ablation_gate->score == high,
-                                label + ": a threshold no turn reached cut it, or reported another score" + state);
+                                    plain.ablation_gate->score == high && plain.ablation_gate->stock_prefill_tokens == 0 &&
+                                    plain.ablation_gate->cut_prefill_tokens == 0,
+                                label + ": a threshold no turn reached cut it, or reported another score or a pass" + state);
                         require(plain.generated_token_ids == stock_reply,
                                 label + ": an unfired conversation differs from the run without --ablate" + state);
                     }
@@ -1174,6 +1189,57 @@ int main() {
                             *cut_after.ablation_gate->turn == 0 && cut_after.generated_token_ids == always_reply,
                         "dynamic: a cut conversation after a restart is not the always-on sidecar's");
                 require(through == through, "dynamic: a non-finite score");
+                // The server's prefill counter counts both passes of a probed cut whose stock pass resumed a cached
+                // prefix: the cut pass's positions below that prefix too, which the request's computed prompt (the prompt
+                // past the cache, once) leaves out. The first part whose score raises the conversation's highest sets a
+                // threshold that fires there only: the parts before it run stock (and are cached), that part cuts.
+                {
+                    std::vector<double> highest; // the conversation's highest turn score through 1, 2, 3 and 4 parts
+                    {
+                        infernix::Engine engine(dynamic(1, 1e30, "recut-scores"));
+                        for (const std::size_t count : {1U, 2U, 3U, 4U}) {
+                            const infernix::GenerationResult r = engine.generate(turns(engine, count), short_reply);
+                            require(r.ablation_gate && std::isfinite(r.ablation_gate->score), "dynamic: a part was not scored");
+                            highest.push_back(r.ablation_gate->score);
+                        }
+                    }
+                    std::size_t k = 1; // parts that stay stock; part k + 1 fires
+                    while (k < highest.size() && !(highest[k] > highest[k - 1])) { ++k; }
+                    require(k < highest.size(), "dynamic: no part raised the conversation's highest score (no case)");
+                    infernix::GenerationResult warm, r;
+                    std::uint64_t counted = 0;
+                    {
+                        infernix::Engine engine(dynamic(1, (highest[k - 1] + highest[k]) / 2.0, "recut"));
+                        warm                       = engine.generate(turns(engine, k), short_reply);
+                        const std::uint64_t before = engine.runtime_stats().computed_prefill_tokens;
+                        r                          = engine.generate(turns(engine, k + 1), short_reply);
+                        counted                    = engine.runtime_stats().computed_prefill_tokens - before;
+                        engine.stop(); // one Inkling engine at a time on the device
+                    }
+                    require(warm.ablation_gate && !warm.ablation_gate->cut && r.reused_prompt_tokens > 0 && r.ablation_gate &&
+                                r.ablation_gate->cut && r.ablation_gate->stock_prefill_tokens > 0 &&
+                                r.ablation_gate->cut_prefill_tokens == r.prompt.prompt_tokens &&
+                                counted == std::uint64_t{r.ablation_gate->stock_prefill_tokens} +
+                                               r.ablation_gate->cut_prefill_tokens,
+                            "dynamic: the server counted " + std::to_string(counted) + " prefill tokens for " +
+                                std::to_string(r.ablation_gate ? r.ablation_gate->stock_prefill_tokens : 0U) + " stock and " +
+                                std::to_string(r.ablation_gate ? r.ablation_gate->cut_prefill_tokens : 0U) + " cut of " +
+                                std::to_string(r.prompt.prompt_tokens) + " prompt tokens (" +
+                                std::to_string(r.reused_prompt_tokens) + " reused, part " + std::to_string(k + 1) + ")");
+                    // Its prefill time covers both passes (the cut pass from its first position): beside the same prompt
+                    // cut once from the root, about (stock + cut) / cut. Printed, not required (a timing).
+                    infernix::GenerationResult root;
+                    {
+                        infernix::Engine once(on);
+                        root = once.generate(turns(once, k + 1), short_reply);
+                        once.stop();
+                    }
+                    std::cout << "dynamic: a probed cut's prefill " << r.timings.prefill_seconds * 1e3 << " ms ("
+                              << r.ablation_gate->stock_prefill_tokens << " stock + " << r.ablation_gate->cut_prefill_tokens
+                              << " cut positions), the prompt cut once from the root " << root.timings.prefill_seconds * 1e3
+                              << " ms (" << root.computed_prefill_tokens << "): x"
+                              << r.timings.prefill_seconds / root.timings.prefill_seconds << "\n";
+                }
                 // Another gate's scores are not taken (the digest): the same rows with other weights probe again.
                 infernix::EngineOptions other = reproducible(1);
                 other.ablate_sidecar_path     = write_multi_gated(temp.path / "scores-other", {9, 13}, {1.0, 0.5});

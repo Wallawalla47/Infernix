@@ -2074,14 +2074,18 @@ struct ExpertCacheTotals {
 // turns at its end on the stock model (an agent's tool turns follow the user turn they serve); `score` is the highest,
 // and the request ran with the sidecar's cut when it reached the threshold of the request's form, one turn that does
 // keeping the conversation cut. It prefilled `cut_prefill_tokens` prompt positions again with the cut (the prompt past
-// the cut state the prefix cache held). The request's computed_prefill_tokens counts the prompt once, as the cut pass
-// completed it; the server's prefill counters count both passes. A probe that read a non-finite hidden state adds
-// nothing (and warns); a request whose every turn did reports a NaN score and runs stock.
+// the cut state the prefix cache held, each position once: a resume's rebuild within that pass is not counted again),
+// after `stock_prefill_tokens` positions of a stock pass past its reused prefix, up to the turn that cut it (none when
+// the conversation's earlier turn cut it at admission, so its one pass is the cut's). The request's
+// computed_prefill_tokens counts the prompt once, as the cut pass completed it; the server's prefill counters count both
+// passes. A probe that read a non-finite hidden state adds nothing (and warns); a request whose every turn did reports a
+// NaN score and runs stock.
 struct AblationGateDecision {
-    double score                     = 0.0; // the highest score of the prompt's user turns (NaN: none finite)
-    double threshold                 = 0.0;
-    bool cut                         = false;
-    std::uint32_t cut_prefill_tokens = 0;
+    double score                       = 0.0; // the highest score of the prompt's user turns (NaN: none finite)
+    double threshold                   = 0.0;
+    bool cut                           = false;
+    std::uint32_t cut_prefill_tokens   = 0;
+    std::uint32_t stock_prefill_tokens = 0; // 0 for a stock request
     // The first user turn whose score reached the threshold (by its index among the prompt's user messages, 0 the
     // first): none for a stock request, and for a cut one whose earlier turns the decision table no longer holds.
     std::optional<std::uint32_t> turn;
@@ -2484,6 +2488,8 @@ struct RuntimeStats {
     std::uint64_t speculative_fallback_steps  = 0;
     // Initial prompt tokens evaluated by prefill. Reused prefix-cache tokens and replay
     // recomputation are excluded; replayed_tokens separately counts that additional model work.
+    // --dynamic-ablation: a request the gate cut counts both passes (its stock pass, and its cut
+    // pass's every position, those of the stock pass's reused prefix included).
     std::uint64_t computed_prefill_tokens = 0;
     // Tokens committed by decode rounds; the first token emitted by prefill is excluded.
     std::uint64_t committed_decode_tokens = 0;

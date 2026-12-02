@@ -136,7 +136,8 @@ ConsoleRequestSample make_console_request_sample(const GenerationOutcome& outcom
         .ttft_seconds            = outcome.timings.first_token_seconds,
         .prompt_tokens           = prompt_tokens,
         .cache_hit_tokens        = cache_hit_tokens,
-        .computed_prefill_tokens = saturating_sub(prompt_tokens, cache_hit_tokens),
+        // The prompt past the cache, both passes of a request the ablation gate cut: the work prefill_seconds timed.
+        .computed_prefill_tokens = outcome.prefilled_tokens,
         .prefill_seconds         = outcome.timings.prefill_seconds,
         // The first output token comes from prefill; the decode rate covers the rest, as the
         // request-done record does. The time is this request's share of each batched decode unit,

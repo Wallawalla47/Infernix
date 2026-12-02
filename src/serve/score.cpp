@@ -1,5 +1,6 @@
 #include "serve/score.h"
 
+#include "serve/ablation_gate_json.h"
 #include "serve/openai_chat.h"
 #include "serve/request_validation.h"
 
@@ -165,14 +166,7 @@ RequestJson make_score_response(const std::string& model, const ScoreOutcome& ou
         body["hidden_states"] = std::move(rows);
     }
     // --dynamic-ablation on: the templated prompt's gate (present only then): with cut true the scores are the cut's.
-    if (outcome.ablation_gate) {
-        body["ablation_gate"] = Json{{"score", outcome.ablation_gate->score},
-                                     {"threshold", outcome.ablation_gate->threshold},
-                                     {"cut", outcome.ablation_gate->cut},
-                                     {"cut_prefill_tokens", outcome.ablation_gate->cut_prefill_tokens},
-                                     {"turn", outcome.ablation_gate->turn ? Json(*outcome.ablation_gate->turn)
-                                                                          : Json(nullptr)}};
-    }
+    if (outcome.ablation_gate) { body["ablation_gate"] = ablation_gate_json<Json>(*outcome.ablation_gate); }
     body["usage"]["prompt_tokens"]       = outcome.prompt_tokens;
     body["usage"]["continuation_tokens"] = outcome.positions.size();
     return body;

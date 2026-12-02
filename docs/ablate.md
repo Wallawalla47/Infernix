@@ -138,9 +138,12 @@ infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkl
   request prefills its prompt twice (stock, then cut); the cut pass starts from the deepest cut
   state the prefix cache holds for the prompt (an earlier cut turn of the conversation), so a cut conversation's later
   turns prefill their new tokens twice, not their whole history. The request's `prefill_seconds` counts both passes
-  and its prompt progress restarts with the cut pass; its `computed_prefill_tokens` counts the prompt once (as the cut
-  pass completed it), the server's prefill counters count both passes, and `ablation_gate.cut_prefill_tokens` is the
-  cut pass's positions.
+  (the cut pass's positions below the stock pass's reused prefix included) and its prompt progress restarts with the
+  cut pass; its `computed_prefill_tokens` counts the prompt once (as the cut pass completed it), the server's prefill
+  counters count both passes, `ablation_gate.stock_prefill_tokens` is the stock pass's positions past the reused
+  prefix and `ablation_gate.cut_prefill_tokens` the cut pass's. A request's prefill rate (the console's done line and
+  panel, `/metrics?format=json`'s rows and `session_stats`, the launcher's dashboard) is both passes' positions over
+  both passes' time.
 - Prefix cache: a cut request's blocks and snapshots are keyed apart from stock ones (the cut's tag in each block key;
   a snapshot within the prompt's first 64-token block, keyed by its tokens alone, is never taken or bound for a cut
   request), so a stock request never reads a cut one's state and the reverse. The stock pass of a cut request
@@ -150,9 +153,12 @@ infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkl
   rounding of the threshold may be decided differently on two runs; the reproducible route's decision depends on the
   request alone.
 - The request log's `request_done` record carries `ablation_gate` (`score`, the highest of its turns', `threshold`,
-  `cut`, `cut_prefill_tokens` and `turn`, the first user turn that reached the threshold, counted from 0, null when no
-  one is known; the record is null without the option or for a prompt the gate does not read), the console line says `ablated (gate ...)` for a cut request, and
-  `/metrics` counts `infernix_ablation_gate_probes_total` and `infernix_ablation_gate_cuts_total`.
+  `cut`, `cut_prefill_tokens`, `stock_prefill_tokens` and `turn`, the first user turn that reached the threshold,
+  counted from 0, null when no one is known; the record is null without the option or for a prompt the gate does not
+  read), the console line says `ablated (gate ...)` for a cut request, `/metrics` counts
+  `infernix_ablation_gate_probes_total` and `infernix_ablation_gate_cuts_total`, and `/metrics?format=json` marks each
+  request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option):
+  the [launcher](launcher.md#dashboard)'s **Recent requests** shows them.
 - Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
 - Where the gate comes from: `tools/ablate` writes one into every Inkling 2 sidecar it exports unless told not to
   (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere

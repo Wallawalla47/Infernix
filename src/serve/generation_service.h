@@ -54,6 +54,12 @@ struct GenerationOutcome {
     std::uint32_t cached_block_tokens     = 0;
     std::optional<std::uint32_t> cache_created_prompt_tokens;
     std::optional<infernix::AblationGateDecision> ablation_gate; // --dynamic-ablation on (GenerationResult)
+    // The prompt positions the model computed, the prefix cache's apart: computed_prefill_tokens, or for a request the
+    // gate cut its stock pass's and its cut pass's (AblationGateDecision); Replay's recomputation is not counted.
+    std::uint32_t prefilled_tokens = 0;
+    // It ran with the ablation sidecar's cut (docs/ablate.md): every request under --ablate, under
+    // --dynamic-ablation on those the gate cut.
+    bool ablated = false;
     infernix::PrefixReusePath prefix_reuse_path = infernix::PrefixReusePath::Root;
     infernix::GenerationTimings timings;
     infernix::GenerationEngineTiming engine_timing;
@@ -106,6 +112,14 @@ request_error_to_api_error(const infernix::RequestError& exception,
                            std::string_view constraint_param = "structured_outputs.grammar",
                            std::span<const std::string> tool_schema_params = {},
                            std::uint32_t retry_after_seconds               = 0);
+
+// GenerationOutcome::prefilled_tokens of one generation: its computed prefill, or for a request the gate cut its stock
+// pass's and its cut pass's positions.
+[[nodiscard]] std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) noexcept;
+
+// GenerationOutcome::ablated of one generation: under --dynamic-ablation on its gate's decision (stock when the gate did
+// not read the prompt), otherwise whether `engine` has a sidecar.
+[[nodiscard]] bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine) noexcept;
 
 // The sentence a context-overflow message appends for an aggregate vision overflow
 // (ContextLengthDetails::vision): its counts are image tokens against the per-prompt vision budget.

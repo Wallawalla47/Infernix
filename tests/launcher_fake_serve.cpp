@@ -93,6 +93,13 @@ void log(const char* level, const std::string& message) {
 
 double unix_now() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
+// The protocol as infernix-serve's /metrics?format=json names it (its request log's names), from the stand-in's own.
+const char* metrics_protocol(const std::string& protocol) {
+    if (protocol == "anthropic") { return "anthropic_messages"; }
+    if (protocol == "responses") { return "openai_responses"; }
+    return "openai_chat_completions";
+}
+
 // One finished request's figures (the server's session_stats rows sum them; `requests` rows list them).
 struct Sample {
     std::uint64_t id = 0;
@@ -109,6 +116,11 @@ struct Sample {
     std::uint64_t accepted = 0;
     std::uint64_t lookups  = 0;
     std::uint64_t hits     = 0;
+    // The prompt tokens computed (both passes of a request the gate cut), whether it ran cut, and its gate decision
+    // (--dynamic-ablation on; null otherwise).
+    std::uint64_t prefilled = 0;
+    bool ablated            = false;
+    Json gate               = nullptr;
 };
 
 // A request in the server: its progress, as live.active reports it.
@@ -131,6 +143,9 @@ struct State {
     bool memory  = true; // --fake-no-memory: an older server without the memory breakdown
     bool lora    = false; // --lora: a rank-32 adapter's factors on the device
     bool ablate  = false; // --ablate: a shared direction (a dense 27B's 20 KiB, Flash-Next's 10 KiB)
+    // --dynamic-ablation on: the stand-in's gate cuts a request whose body says "fake-cut" (a stock pass past the cache,
+    // then a cut pass from the root); the others run stock.
+    bool dynamic = false;
     std::uint64_t next_id        = 1;
     std::uint64_t completed      = 0;
     std::uint64_t prefill_tokens = 0;
@@ -158,6 +173,7 @@ Json stats_row(const std::deque<Sample>& samples, std::size_t last) {
         sum.ttft_s += it->ttft_s;
         sum.prompt += it->prompt;
         sum.cached += it->cached;
+        sum.prefilled += it->prefilled;
         sum.prefill_s += it->prefill_s;
         sum.output += it->output;
         sum.decode_s += it->decode_s;
@@ -167,7 +183,7 @@ Json stats_row(const std::deque<Sample>& samples, std::size_t last) {
         sum.hits += it->hits;
     }
     const auto ratio = [](double a, double b) { return b > 0 ? Json(a / b) : Json(nullptr); };
-    const std::uint64_t computed = sum.prompt - sum.cached;
+    const std::uint64_t computed = sum.prefilled; // as the server: both passes of a gated cut
     return {{"requests", count},
             {"ttft_s", count ? Json(sum.ttft_s / static_cast<double>(count)) : Json(nullptr)},
             {"prompt_tokens", sum.prompt},
@@ -274,7 +290,7 @@ Json metrics_json() {
     for (const auto& [id, request] : g_state.active) {
         active.push_back({{"id", id},
                           {"label", request.label.empty() ? Json(nullptr) : Json(request.label)},
-                          {"protocol", request.protocol},
+                          {"protocol", metrics_protocol(request.protocol)},
                           {"phase", request.phase},
                           {"prompt_tokens", request.prompt},
                           {"cached_tokens", request.cached},
@@ -288,19 +304,32 @@ Json metrics_json() {
     for (auto it = g_state.samples.begin() + static_cast<std::ptrdiff_t>(first); it != g_state.samples.end(); ++it) {
         rows.push_back({{"id", it->id},
                         {"time", it->time},
-                        {"protocol", it->protocol},
-                        {"finish", "stop"},
+                        {"protocol", metrics_protocol(it->protocol)},
+                        {"finish", "stop_token"}, // as infernix-serve's finish_reason_name
                         {"label", it->label.empty() ? Json(nullptr) : Json(it->label)},
                         {"prompt_tokens", it->prompt},
                         {"reused", it->cached},
+                        {"prefilled_tokens", it->prefilled},
+                        {"hit_rate", it->prompt > 0 ? Json(static_cast<double>(it->cached) / static_cast<double>(it->prompt))
+                                                    : Json(nullptr)},
                         {"output_tokens", it->output},
                         {"ttft_ms", it->ttft_s * 1000.0},
                         {"prompt_ms", it->prefill_s * 1000.0},
                         {"decode_ms", it->decode_s * 1000.0},
+                        {"prefill_tok_s", it->prefill_s > 0.0 ? Json(static_cast<double>(it->prefilled) / it->prefill_s)
+                                                              : Json(nullptr)},
                         // As infernix-serve: tokens after the first over the decode time.
                         {"decode_tok_s", it->decode_s > 0.0
                                              ? Json(static_cast<double>(it->output > 0 ? it->output - 1 : 0) / it->decode_s)
-                                             : Json(nullptr)}});
+                                             : Json(nullptr)},
+                        {"drafts_offered", it->drafted},
+                        {"drafts_accepted", it->accepted},
+                        {"ngram_drafts", 0},
+                        {"ngram_accepted", 0},
+                        {"expert_lookups", it->lookups},
+                        {"expert_hits", it->hits},
+                        {"ablated", it->ablated},
+                        {"ablation_gate", it->gate}});
     }
     const std::uint64_t running = g_state.active.size();
     Json snapshot = {{"schema", 1},
@@ -313,7 +342,8 @@ Json metrics_json() {
               {"kv", "int8"},
               {"speculative_backend", "dflash2"},
               {"max_context", 262144},
-              {"max_concurrency", 2}}},
+              {"max_concurrency", 2},
+              {"ablation", !g_state.ablate ? Json(nullptr) : Json(g_state.dynamic ? "dynamic" : "always")}}},
             {"live",
              {{"state", running > 0 ? "generating" : "idle"},
               {"running", running},
@@ -366,6 +396,9 @@ struct Generation {
     bool stream = false, progress = false, per_token = false, usage = false;
     std::uint64_t id = 0;
     std::uint64_t prompt = 0, cached = 0;
+    std::uint64_t prefilled = 0; // the prompt past the cache, or a gated cut's two passes
+    bool ablated            = false;
+    Json gate               = nullptr;
     int thinking = 0, answer = 0, emitted = 0;
     Clock::time_point start = Clock::now();
     Clock::time_point first_token{};
@@ -444,6 +477,9 @@ struct Generation {
         sample.prompt    = prompt;
         sample.cached    = cached;
         sample.prefill_s = prefill_s;
+        sample.prefilled = prefilled;
+        sample.ablated   = ablated;
+        sample.gate      = gate;
         sample.ttft_s    = std::chrono::duration<double>(first_token - start).count();
         sample.output    = static_cast<std::uint64_t>(emitted);
         sample.decode_s  = std::max(std::chrono::duration<double>(Clock::now() - first_token).count(), 0.001);
@@ -457,7 +493,7 @@ struct Generation {
         }
         g_state.active.erase(id);
         ++g_state.completed;
-        g_state.prefill_tokens += prompt - cached;
+        g_state.prefill_tokens += prefilled;
         g_state.samples.push_back(sample);
         while (g_state.samples.size() > 1000) { g_state.samples.pop_front(); }
         log("INFO", "req#" + std::to_string(id) + " done | " + protocol + " | prompt " + std::to_string(prompt) +
@@ -494,8 +530,20 @@ std::shared_ptr<Generation> begin_generation(const std::string& protocol, const 
     g->id     = g_state.next_id++;
     // The prompt: about one token per four characters of the request, plus a few thousand.
     g->prompt = body.dump().size() / 4 + 400 + g_state.random() % 4000;
-    g->cached = g->prompt * (g_state.random() % 85) / 100;
-    g->prefill_s = std::min(20.0, static_cast<double>(g->prompt - g->cached) / kPrefillRate);
+    g->cached    = g->prompt * (g_state.random() % 85) / 100;
+    g->prefilled = g->prompt - g->cached;
+    g->ablated   = g_state.ablate && !g_state.dynamic;
+    if (g_state.ablate && g_state.dynamic) {
+        // The stand-in's gate: the first user turn of a prompt that says "fake-cut" fires.
+        const bool fires = body.dump().find("fake-cut") != std::string::npos;
+        const std::uint64_t stock = fires ? g->prompt - g->cached : 0;
+        const std::uint64_t cut   = fires ? g->prompt : 0;
+        g->gate      = {{"score", fires ? 4.2 : 1.3}, {"threshold", 3.0}, {"cut", fires}, {"cut_prefill_tokens", cut},
+                        {"stock_prefill_tokens", stock}, {"turn", fires ? Json(0) : Json(nullptr)}};
+        g->ablated   = fires;
+        g->prefilled = fires ? stock + cut : g->prefilled;
+    }
+    g->prefill_s = std::min(20.0, static_cast<double>(g->prefilled) / kPrefillRate);
     Active active;
     active.id       = g->id;
     active.label    = label;
@@ -780,6 +828,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--ablate") {
             (void)value();
             g_state.ablate = true;
+        } else if (arg == "--dynamic-ablation") {
+            g_state.dynamic = value() == "on";
         } else if (arg == "--log-level") {
             const std::string level = value();
             g_info_logged = level == "trace" || level == "debug" || level == "info";

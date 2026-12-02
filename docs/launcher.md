@@ -144,7 +144,15 @@ One page, top to bottom:
 - **Requests**: per-request TTFT and decode speed, and the coding tools' requests as the launcher
   routed them (by pin, route, name or as the loaded model), with the client and API key and, while
   a long prompt is processed, its progress (tokens processed of the prompt, from the cache and
-  computed).
+  computed). **Recent requests** lists the server's settled requests with their prompt, the share
+  the prefix cache supplied (**Cached**) and the tokens the model computed (**Filled**); for a request
+  the ablation gate cut, **Filled** counts its stock pass and its cut pass, and hovering it splits the
+  two. With an ablation sidecar loaded ([`--ablate`](ablate.md)) the card names the mode: **every
+  request** (the sidecar always on), or **gated** (`--dynamic-ablation on`) with how many of the kept
+  requests the gate cut, and then an **Ablation** column marks each request **cut** or **stock**;
+  hovering gives the gate's score and threshold and the user turn that cut it. The figures come from `requests` and `engine.ablation` in the server's
+  `/metrics?format=json` ([serving](serving.md#json-representation)); an `infernix-serve` built
+  before 2026-12-02 reports neither, and the cells read —.
 - **Console**, at the bottom: the server's log, live, in a resizable box with level filters, search,
   follow and download (the last server's log stays after it stops). **Logs** shows it full height.
 
@@ -733,7 +741,10 @@ that fits up to 225,280 tokens of context. It crashes, locks up or stalls on req
 /fake/crash`, `/fake/hang`, `/fake/stall` on its own port) and fails or overfills its load with
 `--fake-fail-load TEXT` and `--fake-hog-mib N` in the model's parameters; `--fake-experts` there
 makes it an offloaded-expert model (an expert cache, experts in RAM and an SSD tier on the
-dashboard's **Memory**) and `--fake-no-memory` a server too old to report its memory. Its own
+dashboard's **Memory**) and `--fake-no-memory` a server too old to report its memory. With `--ablate FILE`
+it reports the sidecar on every request, and with `--dynamic-ablation on` as well its gate cuts a request whose
+body says `fake-cut` (a stock pass past the cache, then a cut pass from the root), so **Recent requests** shows both
+kinds. Its own
 `--help` lists a
 dozen options, and the Configure form shows a control only for an option the server lists: set
 `INFERNIX_FAKE_SERVE_HELP` to a text file holding a real `infernix-serve --help` and it prints that

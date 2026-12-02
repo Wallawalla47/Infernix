@@ -520,6 +520,7 @@ int main() {
     outcome.timings.total_seconds           = 5.7037035803702;
     outcome.reused_prompt_tokens            = 101;
     outcome.computed_prefill_tokens         = 300;
+    outcome.prefilled_tokens                = 300;
     outcome.prefix_reuse_path               = infernix::PrefixReusePath::HybridSnapshot;
     outcome.engine_timing                   = {
         .queue_wait_seconds                   = 0.001,
@@ -585,10 +586,11 @@ int main() {
     failures += check(done.at("ablation_gate").is_null(), "a request without a gate decision logged one");
     GenerationOutcome gated = outcome;
     gated.ablation_gate     = infernix::AblationGateDecision{.score = 4.5, .threshold = 4.0772, .cut = true,
-                                                             .cut_prefill_tokens = 37, .turn = 2};
+                                                             .cut_prefill_tokens = 37, .stock_prefill_tokens = 12, .turn = 2};
     const Json gate = Json::parse(format_request_done_json("serve-test", 3000, context, gated)).at("ablation_gate");
     failures += check(gate.at("score") == 4.5 && gate.at("threshold") == 4.0772 && gate.at("cut") == true &&
-                          gate.at("cut_prefill_tokens") == 37 && gate.at("turn") == 2,
+                          gate.at("cut_prefill_tokens") == 37 && gate.at("stock_prefill_tokens") == 12 &&
+                          gate.at("turn") == 2 && gate.size() == 6,
                       "the gate decision lost its fields");
     gated.ablation_gate->turn = std::nullopt; // stock, or a cut whose firing turn is not known
     failures += check(Json::parse(format_request_done_json("serve-test", 3000, context, gated))
@@ -629,6 +631,7 @@ int main() {
     cancelled.finish_reason                   = infernix::FinishReason::Cancelled;
     cancelled.completion_tokens               = 0;
     cancelled.computed_prefill_tokens         = 128;
+    cancelled.prefilled_tokens                = 128;
     cancelled.timings.prefill_seconds         = 0.25;
     const Json cancelled_done =
         Json::parse(format_request_done_json("server-test", 123456789, context, cancelled));

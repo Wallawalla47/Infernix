@@ -2463,6 +2463,15 @@ int test_multi_round_cache_creation() {
                           sum.expert_cache->hits == 65 && sum.expert_cache->decode_routed == 44 &&
                           sum.expert_cache->decode_hits == 22,
                       "server tool rounds did not sum their speculative and expert-cache counters");
+    // The dashboard's prefilled tokens are every generation's; a request any of whose generations ran cut ran cut.
+    a.prefilled_tokens = 1380;
+    a.ablated          = true;
+    b.prefilled_tokens = 40;
+    c.prefilled_tokens = 25;
+    const std::vector<ServerToolRound> filled_rounds{ServerToolRound{.outcome = a}, ServerToolRound{.outcome = b}};
+    const GenerationOutcome filled = combine_round_outcomes(filled_rounds, c);
+    failures += check(filled.prefilled_tokens == 1380 + 40 + 25 && filled.ablated,
+                      "server tool rounds did not sum their prefilled tokens or keep the cut");
     return failures;
 }
 

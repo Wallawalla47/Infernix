@@ -11,7 +11,8 @@ features: model ids, the folder and file picker, named configurations, environme
           import, the fit plan, keep-alive streams while a model loads (OpenAI and Anthropic, a
           failed load, and the server's error answer after the load), model
           routes and the pin, prompt progress, request labels, usage, API keys and sign-in, chats,
-          a configuration's idle unload and LoRA adapter folders (about four minutes).
+          a configuration's idle unload, LoRA adapter folders, and Recent requests' prefilled tokens and ablation
+          gate (the stand-in's gate cuts a request that says "fake-cut") (about four minutes).
 watchdog: crash, lock-up, stall, the restart limit, idle servers, loads that do not fit, the RAM
           floor (about 6 GiB of RAM for a few seconds; --skip-ram leaves it out), the event log and
           the request-content log (about three minutes).
@@ -852,6 +853,53 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             check("deleting it removes its files and its emptied folder", status == 200 and not adapter.exists(), str(status))
             check("and the library drops it", wait_for(lambda: not listed(), 30) is True)
         call(port, "PUT", "/launcher/api/settings", {"model_dirs": dirs})
+
+    with section("Recent requests: filled tokens and the ablation gate"):
+        # The server's request rows reach the dashboard unchanged: each one's prefilled tokens and, with an ablation
+        # sidecar, the mode and which requests ran cut. The stand-in's gate cuts a prompt that says "fake-cut" (a
+        # stock pass past the cache, then a cut pass from the root); Usage counts the server's prefilled tokens.
+        name = "an ablation sidecar's gate on the dashboard"
+        if not takes_lora(model):
+            skip(name, f"{model['family']} does not take --ablate")
+        else:
+            sidecar = Path(tempfile.mkdtemp(prefix="infernix-launcher-gate-")) / "sidecar.json"
+            sidecar.write_text("{}", encoding="utf-8")
+            status, gated = call(port, "POST", f"{cfg}/configs",
+                                 {"name": "Gated", "args": fast + ["--ablate", str(sidecar), "--dynamic-ablation", "on"]})
+            gated_id, gated_alias = gated.get("id", ""), gated.get("alias", "")
+            plain = call(port, "POST", "/v1/chat/completions", chat(gated_alias, 8))[0]
+            cut_request = chat(gated_alias, 8)
+            cut_request["messages"][0]["content"] = "fake-cut"
+            cut_status = call(port, "POST", "/v1/chat/completions", cut_request)[0]
+
+            def settled() -> dict | None:
+                status, metrics = call(port, "GET", "/launcher/api/metrics")
+                rows = metrics.get("requests", []) if status == 200 and isinstance(metrics, dict) else []
+                return metrics if len(rows) >= 2 and rows[-1].get("ablated") is True else None
+
+            metrics = wait_for(settled, 15) or {}
+            stock_row, cut_row = (metrics.get("requests") or [{}, {}])[-2:]
+            gate = cut_row.get("ablation_gate") or {}
+            check("the server's ablation mode reaches the dashboard",
+                  status == 200 and plain == 200 and cut_status == 200 and (metrics.get("engine") or {}).get("ablation") == "dynamic",
+                  f"{status} {plain} {cut_status} {(metrics.get('engine') or {}).get('ablation')}")
+            check("...a request the gate let through ran stock, its prefilled tokens the prompt past the cache",
+                  stock_row.get("ablated") is False and (stock_row.get("ablation_gate") or {}).get("cut") is False
+                  and stock_row.get("prefilled_tokens") == stock_row.get("prompt_tokens", 0) - stock_row.get("reused", 0),
+                  str(stock_row)[:240])
+            check("...one it cut ran cut, both passes counted",
+                  cut_row.get("ablated") is True and gate.get("cut") is True
+                  and gate.get("cut_prefill_tokens") == cut_row.get("prompt_tokens")
+                  and cut_row.get("prefilled_tokens") == gate.get("stock_prefill_tokens", 0) + gate.get("cut_prefill_tokens", 0),
+                  str(cut_row)[:240])
+            filled = sum(row.get("prefilled_tokens", 0) for row in (stock_row, cut_row))
+            counted = wait_for(lambda: [r for r in call(port, "GET", "/launcher/api/usage")[1]["rows"]
+                                        if r["config_id"] == gated_id and r["requests"] >= 2], 10) or []
+            check("...and Usage counts the server's prefilled tokens",
+                  len(counted) == 1 and counted[0]["prefill_tokens"] == filled, f"{counted} vs {filled}")
+            call(port, "POST", "/launcher/api/unload", {})
+            wait_for(lambda: instance(port)["state"] == "idle", 30)
+            call(port, "DELETE", f"/launcher/api/models/{gated_id}/config")
 
     code = launcher.stop()
     check("features: an orderly stop", code == 0, str(code))

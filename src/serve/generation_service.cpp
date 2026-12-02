@@ -57,6 +57,18 @@ struct ScoreQueue {
     std::uint64_t next = 0;
 };
 
+std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) noexcept {
+    if (result.ablation_gate && result.ablation_gate->cut) {
+        return result.ablation_gate->stock_prefill_tokens + result.ablation_gate->cut_prefill_tokens;
+    }
+    return result.computed_prefill_tokens;
+}
+
+bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine) noexcept {
+    if (result.ablation_gate) { return result.ablation_gate->cut; }
+    return !engine.ablate_sidecar_path.empty() && !engine.dynamic_ablation;
+}
+
 std::string vision_overflow_note(const infernix::ContextLengthDetails& details) {
     if (!details.vision) { return {}; }
     return " (These are image and video tokens: the prompt's media together exceed the server's per-prompt vision "
@@ -777,6 +789,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.prefix_reuse_path           = result.prefix_reuse_path;
     outcome.speculative                 = std::move(result.speculative);
     outcome.ablation_gate               = result.ablation_gate;
+    outcome.prefilled_tokens            = prefilled_prompt_tokens(result);
+    outcome.ablated                     = ran_ablated(result, engine_->options());
     outcome.expert_cache                = result.expert_cache;
     outcome.ngram_archive               = result.ngram_archive;
     if (prefix_misses_ != nullptr && !prepared.prompt_ids.empty()) {

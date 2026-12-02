@@ -30,6 +30,7 @@ GenerationOutcome outcome(int prompt, std::uint32_t cache_hit, int completion, d
     result.prompt_tokens                   = prompt;
     result.completion_tokens               = completion;
     result.reused_prompt_tokens            = cache_hit;
+    result.prefilled_tokens                = static_cast<std::uint32_t>(prompt) - cache_hit; // as GenerationService::run
     result.timings.first_token_seconds     = ttft;
     result.timings.prefill_seconds         = prefill_seconds;
     result.timings.decode_seconds          = decode_seconds;
@@ -57,6 +58,13 @@ int main() {
     const ConsoleRequestSample sample           = make_console_request_sample(mixed);
     failures += check(sample.computed_prefill_tokens == 400,
                       "computed prefill must exclude cache-hit prompt tokens");
+    // --dynamic-ablation: a request the gate cut prefilled 380 positions stock and 1,000 again with the cut, and its
+    // prefill_seconds timed both: the rate's work is both passes, not the prompt past the cache once.
+    GenerationOutcome cut   = outcome(1000, 600, 101, 0.25, 0.2, 2.0);
+    cut.prefilled_tokens    = 380 + 1000;
+    failures += check(make_console_request_sample(cut).computed_prefill_tokens == 1380 &&
+                          make_console_request_sample(cut).cache_hit_tokens == 600,
+                      "a gated cut's prefill work must count both passes, its cache hit the stock pass's");
     failures += check(sample.decode_tokens == 100,
                       "decode tokens must exclude the first token emitted by prefill");
     failures += check(sample.model_rounds == 20 && sample.model_drafted_tokens == 200 &&

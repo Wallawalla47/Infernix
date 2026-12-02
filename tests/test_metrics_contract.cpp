@@ -65,6 +65,7 @@ int main() {
     outcome.timings.decode_share_seconds        = 1.60;
     outcome.timings.total_seconds               = 1.75;
     outcome.computed_prefill_tokens     = 200;
+    outcome.prefilled_tokens            = 200;
     outcome.reused_prompt_tokens     = 1000;
     outcome.speculative.drafted_tokens    = 80;
     outcome.speculative.accepted_tokens = 60;
@@ -81,6 +82,16 @@ int main() {
     failures += check(root["engine"]["model"] == "qwen3.8-27b-nvfp4", "engine.model");
     failures += check(root["engine"]["kv"] == "nvfp4", "engine.kv");
     failures += check(root["engine"]["max_context"] == 200000, "engine.max_context");
+    failures += check(root["engine"]["ablation"].is_null(), "engine.ablation: null without a sidecar");
+    {
+        MetricsJsonSnapshot always = snapshot;
+        always.ablation            = MetricsAblationMode::Always;
+        MetricsJsonSnapshot gated  = snapshot;
+        gated.ablation             = MetricsAblationMode::Dynamic;
+        failures += check(Json::parse(render_metrics_json(always))["engine"]["ablation"] == "always" &&
+                              Json::parse(render_metrics_json(gated))["engine"]["ablation"] == "dynamic",
+                          "engine.ablation: the sidecar on every request, or on those its gate cuts");
+    }
     failures += check(root["live"]["state"] == "generating", "live.state");
     failures += check(root["live"]["tok_s"].is_null(), "unmeasured rate is null");
     failures += check(root["totals"]["requests"] == 6, "totals include rejected");
@@ -118,6 +129,64 @@ int main() {
     failures += check(row["duration_s"] == 1.75, "row duration");
     failures += check(row["drafts_offered"] == 80 && row["drafts_accepted"] == 60,
                       "row speculative counts");
+    failures += check(row["prefilled_tokens"] == 200, "row prefilled tokens: the prompt past the cache");
+    failures += check(row["ablated"] == false && row["ablation_gate"].is_null(), "row: a stock request, no gate");
+
+    // --dynamic-ablation on: the probe cut a request after its stock pass computed 180 positions past the 1,000
+    // reused; its cut pass prefilled all 1,200 again. The row says it ran cut and counts both passes, never the
+    // Engine's computed 200 (the prompt once) plus the cut pass.
+    {
+        infernix::GenerationResult probed;
+        probed.computed_prefill_tokens = 200;
+        probed.reused_prompt_tokens    = 1000;
+        probed.ablation_gate           = infernix::AblationGateDecision{
+                      .score = 4.5, .threshold = 4.0, .cut = true, .cut_prefill_tokens = 1200, .stock_prefill_tokens = 180, .turn = 3};
+        infernix::EngineOptions dynamic;
+        dynamic.ablate_sidecar_path = "sidecar.json";
+        dynamic.dynamic_ablation    = true;
+        failures += check(prefilled_prompt_tokens(probed) == 1380 && ran_ablated(probed, dynamic),
+                          "a probed cut: both passes, ablated");
+
+        // A later turn of that conversation: the table cuts it at admission, so its one pass is the cut's.
+        infernix::GenerationResult table = probed;
+        table.ablation_gate->cut_prefill_tokens   = 200;
+        table.ablation_gate->stock_prefill_tokens = 0;
+        failures += check(prefilled_prompt_tokens(table) == 200 && ran_ablated(table, dynamic),
+                          "a table cut: one pass");
+
+        infernix::GenerationResult stock = probed;
+        stock.ablation_gate->cut                  = false;
+        stock.ablation_gate->cut_prefill_tokens   = 0;
+        stock.ablation_gate->stock_prefill_tokens = 0;
+        failures += check(prefilled_prompt_tokens(stock) == 200 && !ran_ablated(stock, dynamic),
+                          "a gated stock request: its computed prefill, not ablated");
+
+        infernix::GenerationResult unread = probed; // raw tokens: the gate does not read it, so it runs stock
+        unread.ablation_gate.reset();
+        infernix::EngineOptions always;
+        always.ablate_sidecar_path = "sidecar.json";
+        failures += check(!ran_ablated(unread, dynamic) && ran_ablated(unread, always) &&
+                              !ran_ablated(unread, infernix::EngineOptions{}),
+                          "no gate decision: ablated exactly when the sidecar is always on");
+
+        GenerationOutcome cut = outcome;
+        cut.prefilled_tokens  = prefilled_prompt_tokens(probed);
+        cut.ablated           = true;
+        cut.ablation_gate     = probed.ablation_gate;
+        const Json cut_row    = Json::parse(render_metrics_json([&] {
+                                   MetricsJsonSnapshot s = snapshot;
+                                   s.requests            = {make_metrics_json_request(42, context, cut, 1001.0)};
+                                   return s;
+                               }()))["requests"][0];
+        const Json& gate = cut_row["ablation_gate"];
+        failures += check(cut_row["ablated"] == true && cut_row["prefilled_tokens"] == 1380 && cut_row["reused"] == 1000 &&
+                              gate["cut"] == true && gate["score"] == 4.5 && gate["threshold"] == 4.0 &&
+                              gate["cut_prefill_tokens"] == 1200 && gate["stock_prefill_tokens"] == 180 &&
+                              gate["turn"] == 3,
+                          "a cut row: ablated, both passes, the gate's decision");
+        failures += check(near(cut_row["prefill_tok_s"].get<double>(), 1380.0 / 0.09),
+                          "the row's prefill rate is both passes over both passes' time");
+    }
     // The launcher matches rows to its clients by the label it sent.
     failures += check(row["label"] == "launcher-7", "row carries the request's label");
 
@@ -127,10 +196,10 @@ int main() {
     for (const auto& item : row.items()) { keys.push_back(item.key()); }
     std::sort(keys.begin(), keys.end());
     const std::vector<std::string> expected_keys{
-        "decode_ms", "decode_tok_s", "drafts_accepted", "drafts_offered", "duration_s",
-        "expert_hits", "expert_lookups", "finish", "hit_rate", "id", "label", "ngram_accepted",
-        "ngram_drafts", "output_tokens", "prefill_tok_s", "prompt_ms", "prompt_tokens",
-        "protocol", "reused", "time", "ttft_ms"};
+        "ablated", "ablation_gate", "decode_ms", "decode_tok_s", "drafts_accepted", "drafts_offered",
+        "duration_s", "expert_hits", "expert_lookups", "finish", "hit_rate", "id", "label",
+        "ngram_accepted", "ngram_drafts", "output_tokens", "prefill_tok_s", "prefilled_tokens",
+        "prompt_ms", "prompt_tokens", "protocol", "reused", "time", "ttft_ms"};
     failures += check(keys == expected_keys, "row must carry no prompt or output text");
     failures += check(root["live"]["active"].is_array() && root["live"]["active"].empty(),
                       "live.active is an empty array with nothing in flight");
@@ -187,6 +256,7 @@ int main() {
         GenerationOutcome second       = first;
         second.prompt_tokens           = 800;
         second.reused_prompt_tokens    = 0;
+        second.prefilled_tokens        = 800;
         second.timings.prefill_seconds = 0.31; // the other request's 800 computed tokens
 
         ConsoleStatsPanel stats(nullptr, false);

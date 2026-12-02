@@ -222,7 +222,8 @@ OperationalRecord render_request_rejected(const RequestRejectionLogContext& cont
 
 OperationalRecord render_request_done(const RequestLogContext& context,
                                       const GenerationOutcome& outcome) {
-    const double computed_prefill_tokens = static_cast<double>(outcome.computed_prefill_tokens);
+    // The prefill rate's work: the prompt past the cache, both passes of a request the ablation gate cut.
+    const double computed_prefill_tokens = static_cast<double>(outcome.prefilled_tokens);
     const double decode_tokens =
         outcome.completion_tokens > 0 ? static_cast<double>(outcome.completion_tokens - 1) : 0.0;
     std::ostringstream out;

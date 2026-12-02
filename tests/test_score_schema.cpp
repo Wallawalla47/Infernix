@@ -199,9 +199,13 @@ void test_response() {
     const Json gate       = make_score_response("qwen", outcome)["ablation_gate"];
     check(gate["score"] == 1.5 && gate["threshold"] == 2.0 && gate["cut"] == false && gate["turn"].is_null(),
           "the gate decision's fields");
-    outcome.ablation_gate->cut  = true;
-    outcome.ablation_gate->turn = 3;
-    check(make_score_response("qwen", outcome)["ablation_gate"]["turn"] == 3, "the turn that cut the request");
+    outcome.ablation_gate->cut                  = true;
+    outcome.ablation_gate->turn                 = 3;
+    outcome.ablation_gate->cut_prefill_tokens   = 99;
+    outcome.ablation_gate->stock_prefill_tokens = 40;
+    const Json cut = make_score_response("qwen", outcome)["ablation_gate"];
+    check(cut["turn"] == 3 && cut["cut_prefill_tokens"] == 99 && cut["stock_prefill_tokens"] == 40,
+          "the turn that cut the request, and both passes' positions");
 }
 
 } // namespace

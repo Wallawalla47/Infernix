@@ -225,6 +225,10 @@ struct PrefillProgress {
     // again with the cut (taken off the request's computed prompt before processed_prompt_tokens is added).
     std::uint32_t rewound_prompt_tokens   = 0;
     std::uint32_t processed_prompt_tokens = 0;
+    // --dynamic-ablation: the unit's cut-pass positions below the frontier the Engine was told of (the stock pass's
+    // reused prefix, computed again with the cut): the server's prefill counters count them, the request's computed
+    // prompt does not.
+    std::uint32_t recut_prompt_tokens = 0;
     bool complete                         = false;
     bool capacity_released                = false;
     bool snapshot_published               = false;

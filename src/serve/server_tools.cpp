@@ -41,6 +41,8 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         // response's re-prefilled cached blocks are the summed blocks past the summed reuse.
         total.cached_block_tokens += earlier.cached_block_tokens;
         total.computed_prefill_tokens += earlier.computed_prefill_tokens;
+        total.prefilled_tokens += earlier.prefilled_tokens;
+        total.ablated = total.ablated || earlier.ablated;
         total.timings.prepare_seconds += earlier.timings.prepare_seconds;
         total.timings.vision_seconds += earlier.timings.vision_seconds;
         total.timings.prefill_seconds += earlier.timings.prefill_seconds;

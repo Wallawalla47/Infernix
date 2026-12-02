@@ -373,6 +373,11 @@ struct Lane {
     // told were prefilled (a prompt resumed below its paused frontier reports nothing until it passes it again).
     std::uint32_t reused_prompt = 0;
     std::uint32_t counted       = 0;
+    // The prompt positions whose calls were timed (prefill_events): a call past them is timed, so a prompt resumed below
+    // its paused frontier rebuilds untimed. It moves with `counted`, except that a Cut request's second prefill
+    // (restart_cut) starts it again at that pass's start: the cut pass is timed from its first position, below the
+    // stock pass's reused prefix too, which `counted` cannot go under.
+    std::uint32_t timed = 0;
     runtime::ResolvedExecutionOptions options;
     bool penalties = false;
     // A token constraint: its plan, the round's draw (committed with its token) and the request's draws.
@@ -430,10 +435,13 @@ struct Lane {
     double gate_max    = -std::numeric_limits<double>::infinity();
     std::optional<std::uint32_t> gate_trigger;
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
-    // A Cut request's second prefill (restart_cut, which rewinds `counted` to its start, so its calls are timed and
-    // reported as any prompt's): the positions it computed (AblationGateDecision::cut_prefill_tokens).
+    // A Cut request's second prefill (restart_cut, which starts `timed` again at its start, so its every call is timed,
+    // and tells the Engine of its positions past the reused prefix as any prompt's, and of those below it as
+    // PrefillProgress::recut_prompt_tokens): the positions it computed (AblationGateDecision::cut_prefill_tokens), and those its
+    // stock pass had computed past the reused prefix when the probe cut it (stock_prefill_tokens; 0 when the table did).
     bool gate_recompute               = false;
     std::uint32_t gate_prefill_tokens = 0;
+    std::uint32_t gate_stock_tokens   = 0;
 };
 
 // A paused request (Program::start_pause): the lane's request as the pause left it (its pins and pages released), the
@@ -1059,6 +1067,7 @@ public:
             lane.calibration.reset();
             lane.reused_prompt = frontier;
             lane.counted       = frontier;
+            lane.timed         = frontier;
             lane.prefix.reuse  = b.reuse;
             lane.prefix.saves  = prefix_saves_;
             lane.prefix.hashes = b.block_hashes;
@@ -1597,8 +1606,8 @@ public:
         for (Unit& u : units) {
             Lane& lane = lanes_[u.index];
             settle_prefill_events(lane, false);
-            u.timed = lane.processed + u.chunk > lane.counted;
-            if (lane.gate_recompute) { lane.gate_prefill_tokens += u.chunk; }
+            u.timed = lane.processed + u.chunk > lane.timed;
+            if (lane.gate_recompute) { lane.gate_prefill_tokens += new_positions(lane, u.chunk); }
             if (u.timed) {
                 u.events = take_timing_pair();
                 lane.prefill_events.push_back(u.events);
@@ -1666,8 +1675,10 @@ public:
             p.summary = {.prompt_tokens        = lane.prompt_tokens,
                          .reused_prompt_tokens = lane.reused_prompt,
                          .prefix_reuse_path = lane.reused_prompt != 0 ? PrefixReusePath::HybridSnapshot : PrefixReusePath::Root};
+            p.recut_prompt_tokens     = recut_positions(lane, u.chunk);
             p.processed_prompt_tokens = lane.processed > lane.counted ? lane.processed - lane.counted : 0U;
             lane.counted              = std::max(lane.counted, lane.processed);
+            lane.timed                = std::max(lane.timed, lane.processed);
             p.complete                = u.last && !restarting(u);
             if (restarting(u)) {
                 p.rewound_prompt_tokens = restart_cut(u.index);
@@ -1727,11 +1738,11 @@ public:
             call.lane.push_back(static_cast<std::int32_t>(index));
             call.position.push_back(static_cast<std::int32_t>(lane.processed + i));
         }
-        // The call is timed on the device (prefill_events) unless it only rebuilds positions the Engine was already told
-        // of (a prompt resumed below its paused frontier), as its tokens are not counted again.
+        // The call is timed on the device (prefill_events) unless it only rebuilds positions already timed (a prompt
+        // resumed below its paused frontier), as its tokens are not counted again.
         settle_prefill_events(lane, false);
-        const bool timed = lane.processed + chunk > lane.counted;
-        if (lane.gate_recompute) { lane.gate_prefill_tokens += chunk; }
+        const bool timed = lane.processed + chunk > lane.timed;
+        if (lane.gate_recompute) { lane.gate_prefill_tokens += new_positions(lane, chunk); }
         // Held by the lane at once, so a call that throws returns them with it (an unrecorded end reads no time).
         std::array<cudaEvent_t, 2> events{};
         if (timed) {
@@ -1766,8 +1777,10 @@ public:
                        .prefix_reuse_path = lane.reused_prompt != 0 ? PrefixReusePath::HybridSnapshot : PrefixReusePath::Root};
         // The prompt positions past those the Engine was told of (the Engine sums them): a prompt resumed below its
         // paused frontier reports nothing until it passes it again.
+        out.recut_prompt_tokens     = recut_positions(lane, chunk);
         out.processed_prompt_tokens = lane.processed > lane.counted ? lane.processed - lane.counted : 0U;
         lane.counted                = std::max(lane.counted, lane.processed);
+        lane.timed                  = std::max(lane.timed, lane.processed);
         // The probe decides before anything is sampled: a Cut request prefills its prompt again with the cut (its
         // stock pass's blocks and snapshots are the cache's), and the Engine sees a prompt not yet complete.
         if (gate_column && decide_gates({&index, 1}) != 0) {
@@ -2067,7 +2080,7 @@ public:
                                                                           : std::numeric_limits<double>::quiet_NaN(),
                                     .threshold = gate_->threshold(lane.gate_thinking),
                                     .cut = lane.gate == Lane::Gate::Cut, .cut_prefill_tokens = lane.gate_prefill_tokens,
-                                    .turn = lane.gate_trigger};
+                                    .stock_prefill_tokens = lane.gate_stock_tokens, .turn = lane.gate_trigger};
     }
 
     // A draft as the host stages it into the verify call, whatever drafted it (DSpark's Markov steps, the DFlash2
@@ -2190,6 +2203,7 @@ public:
         std::size_t gate_next = 0;
         double gate_max       = -std::numeric_limits<double>::infinity();
         std::optional<std::uint32_t> gate_trigger;
+        std::uint32_t gate_stock = 0; // the positions the stock pass computed before the probe cut the window
         bool hidden_captured = false;
         // A failed forward leaves no capture armed for the calls that follow (as Flash-Next's scoring).
         struct Disarm {
@@ -2267,6 +2281,7 @@ public:
                     forward_.clear_hidden_capture();
                     score_cut_  = true;
                     window_done = false;
+                    gate_stock  = at + chunk;
                     break;
                 }
                 gate_trigger = std::nullopt;
@@ -2312,7 +2327,8 @@ public:
             out.ablation_gate = AblationGateDecision{
                 .score = std::isfinite(gate_max) ? gate_max : std::numeric_limits<double>::quiet_NaN(),
                 .threshold = gate_->threshold(options.prompt_thinking), .cut = score_cut_,
-                .cut_prefill_tokens = score_cut_ ? n - 1 : 0U, .turn = score_cut_ ? gate_trigger : std::nullopt};
+                .cut_prefill_tokens = score_cut_ ? n - 1 : 0U, .stock_prefill_tokens = score_cut_ ? gate_stock : 0U,
+                .turn = score_cut_ ? gate_trigger : std::nullopt};
         }
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         release_pages(0);
@@ -2718,8 +2734,26 @@ private:
             plan_lane_taps(index, prompt, lane.prefix.hashes, lane.prefix.extras, lane.tap_hints, lane.images);
         }
         const std::uint32_t told = lane.counted;
+        lane.gate_stock_tokens   = told - std::min(told, lane.reused_prompt); // the stock pass's positions, replays apart
         lane.counted             = std::max(lane.processed, lane.reused_prompt);
+        lane.timed               = lane.processed; // the cut pass is timed from its first position
         return told > lane.counted ? told - lane.counted : 0U;
+    }
+
+    // A prompt call's positions (the call just advanced `lane.processed` by `chunk`) that a Cut request's second
+    // prefill computed below the frontier the Engine was told of, and had not computed before in this pass
+    // (PrefillProgress::recut_prompt_tokens). 0 for every other call, whose `timed` and `counted` are equal.
+    // A prompt call's positions (before it advances `lane.processed` by `chunk`) its pass had not computed: those past
+    // the timed mark. A resume's rebuild below the mark computes nothing new (AblationGateDecision::cut_prefill_tokens).
+    [[nodiscard]] static std::uint32_t new_positions(const Lane& lane, std::uint32_t chunk) noexcept {
+        const std::uint32_t end = lane.processed + chunk;
+        return end > lane.timed ? end - std::max(lane.processed, lane.timed) : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t recut_positions(const Lane& lane, std::uint32_t chunk) noexcept {
+        const std::uint32_t from = std::max(lane.processed - chunk, lane.timed);
+        const std::uint32_t to   = std::min(lane.processed, lane.counted);
+        return to > from ? to - from : 0U;
     }
 
     // restart_cut's source: the deepest cut snapshot the cache holds for the lane's prompt, on its cut keys, never

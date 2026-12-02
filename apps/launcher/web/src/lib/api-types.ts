@@ -652,11 +652,16 @@ export interface MetricsRequestRow {
   finish: string;
   duration_s: number;
   prompt_tokens: number;
+  /** Prompt tokens the prefix cache supplied. */
   reused: number;
+  /** Prompt tokens the model computed (not from the prefix cache); for a request the ablation gate cut, its stock
+   * pass's and its cut pass's together. Absent from servers built before 2026-12-02. */
+  prefilled_tokens?: number;
   output_tokens: number;
   ttft_ms: number;
   prompt_ms: number;
   decode_ms: number;
+  /** prefilled_tokens over prompt_ms (both passes of a gated cut over both passes' time). */
   prefill_tok_s: number | null;
   decode_tok_s: number | null;
   hit_rate: number | null;
@@ -666,6 +671,26 @@ export interface MetricsRequestRow {
   ngram_accepted: number;
   expert_lookups: number;
   expert_hits: number;
+  /** It ran with the ablation sidecar's cut (engine.ablation "always": every request; "dynamic": those the gate
+   * cut). False for a failed or cancelled request. Absent from servers built before 2026-12-02. */
+  ablated?: boolean;
+  /** --dynamic-ablation on: the gate's decision; null without one (no gate, a prompt it does not read, a failure). */
+  ablation_gate?: AblationGateDecision | null;
+}
+
+/** --dynamic-ablation on: a request's refusal-gate decision (docs/ablate.md). */
+export interface AblationGateDecision {
+  /** The highest score of the prompt's user turns; null when none was finite. */
+  score: number | null;
+  threshold: number;
+  cut: boolean;
+  /** Prompt positions the cut pass prefilled. */
+  cut_prefill_tokens: number;
+  /** Prompt positions the stock pass prefilled past the cache before the gate cut the request (0 when an earlier
+   * turn of the conversation had cut it, so its one pass is the cut's). */
+  stock_prefill_tokens: number;
+  /** The user turn (by index among the prompt's user messages) whose score cut it; null when not known. */
+  turn: number | null;
 }
 
 export interface MetricsSnapshot {
@@ -680,6 +705,9 @@ export interface MetricsSnapshot {
     speculative_backend: string;
     max_context: number;
     max_concurrency: number;
+    /** The ablation sidecar (--ablate): null without one, "always" on every request, "dynamic" on those its gate
+     * cuts (--dynamic-ablation on). Absent from servers built before 2026-12-02. */
+    ablation?: "always" | "dynamic" | null;
   };
   live: {
     state: "idle" | "reading" | "generating";

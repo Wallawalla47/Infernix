@@ -378,6 +378,9 @@ std::string HttpServer::metrics_json_body() const {
     snapshot.start_time_unix     = metrics_.start_time_seconds();
     snapshot.max_context         = engine.max_context;
     snapshot.max_concurrency     = engine.max_concurrency;
+    snapshot.ablation            = engine.ablate_sidecar_path.empty() ? MetricsAblationMode::None
+                                   : engine.dynamic_ablation          ? MetricsAblationMode::Dynamic
+                                                                      : MetricsAblationMode::Always;
     snapshot.stats               = service_->runtime_stats();
     snapshot.device_memory       = service_->device_memory();
     snapshot.host_memory         = host_memory_snapshot();

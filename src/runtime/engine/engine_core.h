@@ -1658,6 +1658,11 @@ private:
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
+        // Inkling 2's --dynamic-ablation: a cut pass's positions below the prompt frontier the request was admitted at,
+        // computed again: the server's prefill work, not the request's computed prompt.
+        if constexpr (requires { progress.recut_prompt_tokens; }) {
+            cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
+        }
         if (request->background) { next_turn_counters_.tokens += progress.processed_prompt_tokens; }
         if (!request->admitted_begin) {
             throw std::logic_error("prefill progress has no committed admission summary");

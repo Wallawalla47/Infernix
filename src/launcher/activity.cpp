@@ -128,7 +128,10 @@ void Launcher::absorb_metrics(const Json& metrics) {
             sample.failed            = finish == "failed" || finish == "cancelled";
             sample.prompt_tokens     = row.value("prompt_tokens", std::uint64_t{0});
             sample.cached_tokens     = row.value("reused", std::uint64_t{0});
-            sample.prefill_tokens    = sample.prompt_tokens - std::min(sample.cached_tokens, sample.prompt_tokens);
+            // The server's count (both passes of a request its ablation gate cut); a server built before 2026-12-02
+            // reports none, and its prompt past the cache is what it computed.
+            sample.prefill_tokens = row.value(
+                "prefilled_tokens", sample.prompt_tokens - std::min(sample.cached_tokens, sample.prompt_tokens));
             sample.output_tokens     = row.value("output_tokens", std::uint64_t{0});
             sample.prefill_s         = row.value("prompt_ms", 0.0) / 1000.0;
             sample.decode_s          = row.value("decode_ms", 0.0) / 1000.0;

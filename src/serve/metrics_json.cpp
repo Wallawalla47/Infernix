@@ -1,6 +1,7 @@
 #include "serve/metrics_json.h"
 
 #include "product/speculative_options.h"
+#include "serve/ablation_gate_json.h"
 
 #include <nlohmann/json.hpp>
 
@@ -46,6 +47,15 @@ void add_part(Json& parts, const char* key, std::uint64_t bytes, std::optional<s
 }
 
 Json bytes_or_null(std::uint64_t bytes) { return bytes != 0 ? Json(bytes) : Json(nullptr); }
+
+Json ablation_mode_json(MetricsAblationMode mode) {
+    switch (mode) {
+    case MetricsAblationMode::Always: return "always";
+    case MetricsAblationMode::Dynamic: return "dynamic";
+    case MetricsAblationMode::None: break;
+    }
+    return nullptr;
+}
 
 // `memory` (docs/serving.md): what the server holds on the device, in RAM and on the SSD, by part, with the totals the
 // parts are shown against.
@@ -205,7 +215,9 @@ MetricsJsonRequest make_metrics_json_request(std::uint64_t id, const RequestLogC
     row.prompt_tokens           = outcome.prompt_tokens;
     row.cached_prompt_tokens    = std::min<std::uint64_t>(
         outcome.reused_prompt_tokens, prompt_tokens);
-    row.computed_prefill_tokens = outcome.computed_prefill_tokens;
+    row.prefilled_tokens        = outcome.prefilled_tokens;
+    row.ablated                 = outcome.ablated;
+    row.ablation_gate           = outcome.ablation_gate;
     row.output_tokens           = outcome.completion_tokens;
     row.ttft_seconds            = outcome.timings.first_token_seconds;
     row.prefill_seconds         = outcome.timings.prefill_seconds;
@@ -252,7 +264,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
     for (const MetricsJsonRequest& r : s.requests) {
         const double prefill_tps =
             r.prefill_seconds > 0.0
-                ? static_cast<double>(r.computed_prefill_tokens) / r.prefill_seconds
+                ? static_cast<double>(r.prefilled_tokens) / r.prefill_seconds
                 : 0.0;
         const double decode_tps =
             r.decode_seconds > 0.0
@@ -273,6 +285,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
             {"duration_s", r.total_seconds},
             {"prompt_tokens", r.prompt_tokens},
             {"reused", r.cached_prompt_tokens},
+            {"prefilled_tokens", r.prefilled_tokens},
             {"output_tokens", r.output_tokens},
             {"ttft_ms", milliseconds(r.ttft_seconds)},
             {"prompt_ms", milliseconds(r.prefill_seconds)},
@@ -286,6 +299,8 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
             {"ngram_accepted", r.ngram_accepted_tokens},
             {"expert_lookups", r.expert_lookups},
             {"expert_hits", r.expert_hits},
+            {"ablated", r.ablated},
+            {"ablation_gate", r.ablation_gate ? ablation_gate_json<Json>(*r.ablation_gate) : Json(nullptr)},
         });
     }
 
@@ -303,7 +318,8 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
               {"kv", s.kv},
               {"speculative_backend", s.speculative_backend},
               {"max_context", s.max_context},
-              {"max_concurrency", s.max_concurrency}}},
+              {"max_concurrency", s.max_concurrency},
+              {"ablation", ablation_mode_json(s.ablation)}}},
         {"live",
          Json{{"state", state_name(s.stats)},
               {"running", s.stats.running_requests},

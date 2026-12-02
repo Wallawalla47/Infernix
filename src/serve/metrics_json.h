@@ -40,7 +40,8 @@ struct MetricsJsonRequest {
     std::string finish;
     std::int64_t prompt_tokens            = 0;
     std::uint64_t cached_prompt_tokens    = 0;
-    std::uint64_t computed_prefill_tokens = 0;
+    // GenerationOutcome::prefilled_tokens (both passes of a gated cut): the prefill rate's work.
+    std::uint64_t prefilled_tokens        = 0;
     std::int64_t output_tokens            = 0;
     double ttft_seconds                   = 0.0;
     double prefill_seconds                = 0.0;
@@ -52,7 +53,14 @@ struct MetricsJsonRequest {
     std::uint64_t ngram_accepted_tokens       = 0;
     std::uint64_t expert_lookups              = 0;
     std::uint64_t expert_hits                 = 0;
+    // GenerationOutcome::ablated and ablation_gate; false and unset for a failed or cancelled request.
+    bool ablated = false;
+    std::optional<infernix::AblationGateDecision> ablation_gate;
 };
+
+// How the server applies an ablation sidecar (docs/ablate.md): none (no --ablate), to every request (--ablate), or to
+// the requests its gate cuts (--dynamic-ablation on). Rendered as engine.ablation: null, "always" or "dynamic".
+enum class MetricsAblationMode : std::uint8_t { None, Always, Dynamic };
 
 struct MetricsJsonCounts {
     std::uint64_t completed = 0;
@@ -143,6 +151,7 @@ struct MetricsJsonSnapshot {
     double start_time_unix = 0.0;
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 0;
+    MetricsAblationMode ablation  = MetricsAblationMode::None;
     infernix::RuntimeStats stats{};
     // `memory`: the parts are stats.memory; the device's and the host's totals and this process's use are these
     // readings (GenerationBackend::device_memory, host_memory_snapshot), taken with the snapshot.
