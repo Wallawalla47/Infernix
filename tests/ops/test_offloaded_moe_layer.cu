@@ -142,10 +142,14 @@ public:
         cudaFreeHost(ring_);
     }
     [[nodiscard]] infernix::ops::MoeFetchChannel channel(int layer) const { return channel_.channel(layer); }
-    // Before a call, with no request open.
+    // Before a call, with no request open. Returns once the responder's thread has taken the mode up, so nothing it does
+    // in the mode before (a beat, an answer) reaches the call: a thread descheduled between reading the old mode and
+    // beating would otherwise beat into a silent call seconds later, and the silent host then looked stalled.
     void set(Mode mode, std::uint32_t fail_at = 0) {
         fail_at_.store(fail_at);
         mode_.store(mode);
+        const std::uint64_t epoch = epoch_.fetch_add(1) + 1;
+        while (seen_.load() < epoch) { std::this_thread::yield(); }
     }
     // After a call: the records of its request, and how many the device consumed.
     [[nodiscard]] std::uint32_t count() const { return count_.load(); }
@@ -156,16 +160,18 @@ private:
     void run() {
         moe::FetchChannel::Request request;
         while (!stop_.load()) {
-            const Mode mode = mode_.load();
+            const std::uint64_t epoch = epoch_.load(); // before the mode: set() stores the mode first
+            const Mode mode           = mode_.load();
             if (mode != Mode::kSilent) { channel_.beat(); }
             consumed_.store(channel_.consumed());
+            seen_.store(epoch); // after the beat: every beat of an older mode has happened
             if (!channel_.poll(request)) {
                 std::this_thread::yield();
                 continue;
             }
-            requests_.fetch_add(1);
             const auto count = static_cast<std::uint32_t>(request.experts.size());
-            count_.store(count);
+            count_.store(count); // before the request counts: a reader that sees the count rise reads its size
+            requests_.fetch_add(1);
             if (mode == Mode::kSilent || mode == Mode::kStalled) { continue; }
             for (std::uint32_t pair = 0; pair < count; pair += 2) {
                 bool failed = false;
@@ -197,7 +203,7 @@ private:
     moe::FetchChannel channel_;
     std::atomic<Mode> mode_{Mode::kAnswer};
     std::atomic<std::uint32_t> fail_at_{0}, count_{0}, consumed_{0};
-    std::atomic<std::uint64_t> requests_{0};
+    std::atomic<std::uint64_t> requests_{0}, epoch_{0}, seen_{0};
     std::atomic<bool> stop_{false};
     std::thread thread_;
 };
@@ -701,6 +707,9 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         bool csf      = false; // the bank's CSF records (MoeExpertSource::host_csf), expanded as they are staged
         bool tier_csf = false; // with table: the tier's CSF slots (tagged entries, MoeExpertSource::host_csf_pitch)
         bool stall    = false; // a zero down-wait bound (MoeExpertSource::down_ready_timeout_ns; candidates ZF-01)
+        // With a silent fetch host: a 1 ns heartbeat bound, so its silence and its answer bound have both passed at the
+        // first look, as after seconds in which the GPU did not run (shared with other processes).
+        bool instant  = false;
     };
     // Which misses the CPU takes (design §19.3.5 S3): the SSD-only ones first (`ssd`: only the CPU or a fetch can
     // serve them), up to the cap, then want = min(cap - taken, M - M / divisor) of the M host-memory misses; each
@@ -803,6 +812,10 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
                                        .fetch = Responder::Mode::kFail, .fetched = true},
                                 Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2,
                                        .fetch = Responder::Mode::kSilent, .fetched = true},
+                                // The silent host past both of its bounds at once is reported silent, never stalled:
+                                // only the CTA polling the host judges the answer bound, after its poll.
+                                Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2,
+                                       .fetch = Responder::Mode::kSilent, .fetched = true, .instant = true},
                                 Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2,
                                        .fetch = Responder::Mode::kStalled, .fetched = true},
                                 // Split staging (forked calls): alone, with CPU jobs, with landings, with
@@ -895,7 +908,8 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         source.narrow_a16           = narrow;
         source.wide_a16             = wide;
         source.a4_shared_input      = !a16 && shared_input;
-        source.heartbeat_timeout_ns = config.fetch == Responder::Mode::kSilent || config.fetch == Responder::Mode::kStalled
+        source.heartbeat_timeout_ns = config.instant ? 1
+                                      : config.fetch == Responder::Mode::kSilent || config.fetch == Responder::Mode::kStalled
                                           ? kSilentHeartbeatTimeoutNs
                                           : kTestHeartbeatTimeoutNs;
         if (config.service != nullptr) {
@@ -1081,6 +1095,15 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
             continue;
         }
         if (config.fetched) {
+            // A failing, silent or stalled host acknowledges the request on its own thread, which a loaded machine may
+            // run only after the device has failed the call on it (the silent host's 1 s bound): such a call waits
+            // for the acknowledgement before reading the request's size.
+            if (config.fetch != Responder::Mode::kAnswer && error != 0) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                while (responder.requests() == requests_before && std::chrono::steady_clock::now() < until) {
+                    std::this_thread::yield();
+                }
+            }
             // Every fetch-served expert: SSD-only, routed, not taken by a CPU job.
             const bool published = responder.requests() > requests_before;
             const std::uint32_t count = published ? responder.count() : 0;
@@ -1093,7 +1116,8 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
                 std::printf("E=%d T=%d k=%d staging slots %2d (fetch, %s): %u records requested, error word %#x\n",
                             experts, columns, top_k, slots,
                             config.fetch == Responder::Mode::kFail     ? "failing host"
-                            : config.fetch == Responder::Mode::kSilent ? "silent host"
+                            : config.fetch == Responder::Mode::kSilent ? (config.instant ? "silent host, both bounds passed"
+                                                                                         : "silent host")
                                                                        : "stalled host",
                             count, error);
                 if (count > (config.fetch == Responder::Mode::kFail ? 5U : 0U)) {

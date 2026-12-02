@@ -332,7 +332,10 @@ __device__ void poll_fetch(const MoeExpertSource& source, FetchCall* call) {
 // Thread 0 of a stage CTA: waits until record f of the call's request has landed and returns its
 // host address, or null once the request has failed. A host that keeps beating without landing the
 // record fails the request after kHostAnswerBoundFactor heartbeat bounds (kErrorFetchStalled) instead
-// of holding the GPU forever.
+// of holding the GPU forever. That bound is judged by the CTA holding the poller token, after its poll:
+// a host whose heartbeat stood still is reported silent even when both bounds passed at once (a GPU that
+// did not run for seconds, shared with other processes), and only one CTA reports. (Judged by every CTA
+// without the token, one wrote kErrorFetchStalled over the poller's kErrorFetchSilent.)
 __device__ const std::uint8_t* fetch_wait(const MoeExpertSource& source, FetchCall* call, int f) {
     volatile FetchCall* v = call;
     const std::uint64_t entered = global_ns();
@@ -341,14 +344,13 @@ __device__ const std::uint8_t* fetch_wait(const MoeExpertSource& source, FetchCa
         if (static_cast<int>(v->landed) > f) { break; }
         if (atomicCAS(&call->poller, 0U, 1U) == 0U) {
             poll_fetch(source, call);
+            if (v->failed == 0 && static_cast<int>(v->landed) <= f &&
+                global_ns() - entered > offloaded_moe::kHostAnswerBoundFactor * source.heartbeat_timeout_ns) {
+                report_error(source, offloaded_moe::kErrorFetchStalled);
+                v->failed = 1;
+            }
             __threadfence();
             atomicExch(&call->poller, 0U);
-        }
-        if (global_ns() - entered > offloaded_moe::kHostAnswerBoundFactor * source.heartbeat_timeout_ns) {
-            report_error(source, offloaded_moe::kErrorFetchStalled);
-            v->failed = 1;
-            __threadfence();
-            return nullptr;
         }
         __nanosleep(256);
     }
