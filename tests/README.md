@@ -608,8 +608,9 @@ in final hidden rows, last-column logits and state, bit for bit under every pool
 (the Engine's prefill groups); its header says what it reports rather than judges and why.
 `INFERNIX_INKLING2_PROMPT_LANES_PROFILE=n` (with `INFERNIX_INKLING2_PROMPT_WIDTH`, `INFERNIX_INKLING2_CONTEXT`) times
 one prompt call of n lanes against each lane's call alone. `INFERNIX_INKLING2_PACK` loads with the bf16_p12 packing (its bits must not change:
-`INFERNIX_INKLING2_LOGITS_GUARD` compares them); `INFERNIX_INKLING2_Q8` loads with `--q8-weights`' conversion (other
-bits, so the reference criteria do not apply: for its timing, its invariance checks and a census of its FP16 group
+`INFERNIX_INKLING2_LOGITS_GUARD` compares them); `INFERNIX_INKLING2_Q8` loads with `--q8-weights`' conversion and
+`INFERNIX_INKLING2_A8` runs `--a8-activations`, which implies it (8-bit projections: their teacher-forced stages are
+reported rather than held to 2^-5; the greedy continuation and the bit checks are judged; a census of the FP16 group
 scales). `infernix_inkling2_projections_test` (GPU) requires the fused
 projections launch to equal `linear()` bit for bit on one visit's real shapes (and W_o's) at widths 1-300 (past 16
 columns the wide kernel), BF16 and FP32 out, plain and packed (bf16_p12 segments, escapes included); with Q8 storage

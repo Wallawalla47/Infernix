@@ -38,6 +38,12 @@
 //    (and 56, 30 and 1; and 1,500, 1,200 and 900) in one prompt call give each lane's call alone bit for bit (final hidden rows, last-column logits through
 //    Forward::head_rows, the lane's state), under every pool format and the INT8 and bf16p windows.
 //
+// The approximate routes (environment): INFERNIX_INKLING2_Q8 (--q8-weights' conversion) and INFERNIX_INKLING2_A8
+// (--a8-activations, which implies it) round the projections to 8 bits, so 1's stages, within 2^-5 of the reference
+// on the default route's arithmetic, are reported, not judged (the 8-bit projections' outputs read 2-8 x 10^-2:
+// their kernels' criterion is their op test's oracle, infernix_inkling2_projections_test, the route's the quality
+// gate). The greedy continuation (2, 7) and the bit checks (3 to 10) are judged as on the default route.
+//
 // Timing (environment): INFERNIX_INKLING2_PROFILE = width (the captured decode round, INFERNIX_INKLING2_CONTEXT
 // positions before it; INFERNIX_INKLING2_SKELETON = serial or trigger also times the same graph with every kernel
 // empty, = kernel-name parts "a|b" with those kernels empty, = names lists the round's kernels and their node counts);
@@ -210,8 +216,8 @@ ik::KvCodec window_from_env() {
 
 // ---------------------------------------------------------------------------- state
 
-// INFERNIX_INKLING2_A8 (--a8-activations, with the 8-bit weights it implies) or INFERNIX_INKLING2_A16
-// (--a16-activations: the routed experts on 16-bit activations), profiles only: the experts' activations.
+// The experts' activations: INFERNIX_INKLING2_A8 (--a8-activations, with the 8-bit weights it implies: an approximate
+// route, see the header) or INFERNIX_INKLING2_A16 (--a16-activations: the routed experts on 16-bit activations).
 ops::w4a4_moe::ExpertActivation activation_from_env() {
     if (std::getenv("INFERNIX_INKLING2_A8") != nullptr) { return ops::w4a4_moe::ExpertActivation::A8; }
     if (std::getenv("INFERNIX_INKLING2_A16") != nullptr) { return ops::w4a4_moe::ExpertActivation::A16; }
@@ -1490,11 +1496,15 @@ int main() {
         const Reference ref(reference);
         artifact::Reader reader(artifact_path);
         // INFERNIX_INKLING2_PACK: the projections packed to bf16_p12 at load (the same bits: the bit guard holds).
-        // INFERNIX_INKLING2_Q8: --q8-weights' conversion (other bits: the reference criteria do not apply; for its
-        // timing, the invariance checks and the census).
+        // INFERNIX_INKLING2_Q8: --q8-weights' conversion, which INFERNIX_INKLING2_A8 implies (other bits: the stages are
+        // reported, not judged; see the header).
         models::LoadOptions load_options;
         load_options.pack_bf16  = std::getenv("INFERNIX_INKLING2_PACK") != nullptr;
         load_options.q8_weights = std::getenv("INFERNIX_INKLING2_Q8") != nullptr || std::getenv("INFERNIX_INKLING2_A8") != nullptr;
+        const bool approximate  = load_options.q8_weights;
+        if (approximate) {
+            std::printf("approximate route (8-bit weights): the teacher-forced stages are reported, not judged\n");
+        }
         auto model = m::materialize_model(m::plan_load(reader, load_options), device);
         if (model->packed().source_bytes != 0) {
             std::printf("packed %zu matrices at load: %.2f GB of BF16 -> %.2f GB, %llu escapes, %.0f ms\n",
@@ -1520,7 +1530,7 @@ int main() {
             }
         }
         const m::Parameters parameters(*model);
-        // INFERNIX_INKLING2_A8 (profiles only: the reference criteria are the default route's).
+        // INFERNIX_INKLING2_A8: --a8-activations (approximate: see the header).
         const bool a8 = std::getenv("INFERNIX_INKLING2_A8") != nullptr;
         m::Forward forward(parameters, 1, m::kMaxForwardColumns, activation_from_env(), a8, window_from_env());
         State state(forward.layout(), 1, 1, window_from_env());
@@ -1563,7 +1573,8 @@ int main() {
             for (const auto& [name, s] : g_stages) {
                 // The tails cross the experts' 4-bit activation boundary with inputs an ulp apart: reported here,
                 // judged boundary-conditioned (the reference's MoE on the kernel's own x_mlp: .local tools/tail_check.py).
-                const bool judged = name.rfind("tail", 0) != 0;
+                // An approximate route reports every stage.
+                const bool judged = name.rfind("tail", 0) != 0 && !approximate;
                 const bool pass   = !judged || s.worst <= 0x1p-5;
                 ok                = ok && pass;
                 std::printf("%-24s %8ld %8ld %.3e%s\n", name.c_str(), s.columns, s.excluded, s.worst,
