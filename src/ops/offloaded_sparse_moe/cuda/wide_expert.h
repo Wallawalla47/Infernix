@@ -328,6 +328,8 @@ struct Call {
     const ExpertScales* scales                = nullptr;
     const std::uint8_t* const* job_records    = nullptr;
     const std::int32_t* tiles                 = nullptr;
+    // [passes + 1] each pass's first tile; then, for a schedule with kDynamicTiles, [2] the work tiles handed out so far of the call's gate/up
+    // and down launches, zeroed before them.
     const std::int32_t* pass_tiles            = nullptr;
     std::uint8_t* h_plane                     = nullptr;
     std::uint16_t* outputs                    = nullptr; // BF16 [H, entries]

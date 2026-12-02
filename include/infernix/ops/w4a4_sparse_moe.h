@@ -150,7 +150,7 @@ struct Workspace {
     std::int32_t* slots               = nullptr; // [capacity * kTopK]
     float* x_amax                     = nullptr; // [capacity]
     std::int32_t* tiles               = nullptr; // [2 * (E + capacity * kTopK / 16 + 1)]
-    std::int32_t* pass_tiles          = nullptr; // [2]
+    std::int32_t* pass_tiles          = nullptr; // [4]: the pass's tile range, then the grouped GEMMs' gate/up and down tiles handed out
     const std::uint8_t** job_records  = nullptr; // [E]
     // [2][65,536] FP32: the softcapped SwiGLU's two factors of every BF16 input (gate: softcap(g) sigmoid(g), up: softcap(u)) for the
     // model's caps, written once by moe_fill_swiglu_tables (the prompt gate/up epilogues read them: the bits of swiglu_fast; a call before it throws).

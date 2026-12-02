@@ -243,10 +243,12 @@ __device__ void dispatch_block(const std::int32_t* routed, int columns, int expe
     __syncthreads();
 }
 
-constexpr int kDispatchWarps    = kDispatchThreads / 32;
 // Calls dispatching at least this many entries take the segmented form; narrower ones (decode, verification, short
-// prompts) keep the one-warp form, whose fixed cost is smaller there.
-constexpr int kSegmentedEntries = 1024;
+// prompts) keep the one-warp form, whose fixed cost is smaller there. From kWideSegmentedEntries the segmented form has a
+// warp a segment of 32 (1,024 threads), else of 8 (256 threads).
+constexpr int kSegmentedEntries     = 1024;
+constexpr int kWideSegmentedEntries = 8192;
+constexpr int kExpertSlots          = 256; // experts an CTA's threads own
 
 // dispatch_block's result for a wide call (n >= kSegmentedEntries; 2026-11-29: the router stage of a 4,096-column
 // prompt call 13.9 -> 4.3 ms over its 48 visits): counts, offsets, jobs and entries as dispatch_block writes them. Each warp owns
@@ -256,22 +258,31 @@ constexpr int kSegmentedEntries = 1024;
 // and in warp order, so each expert's entries come out in ascending order, as one warp walking all n would write
 // them. One block scan gives each expert its offset and its job index together (count in the low 16 bits,
 // has-entries in the high ones), so no thread walks the experts.
+template <int Warps>
 __device__ void dispatch_block_segmented(const std::int32_t* routed, int columns, int experts, const Workspace& ws) {
-    __shared__ std::int32_t segment_cursor[kDispatchWarps][256]; // per (warp, expert): its count, then its cursor
-    __shared__ std::int32_t warp_sums[kDispatchWarps];
+    constexpr int kThreadsD  = 32 * Warps;
+    constexpr int kSlotWarps = kExpertSlots / 32; // the warps that own experts (the first; a smaller CTA has no others)
+    static_assert(Warps >= kSlotWarps, "a thread an expert");
+    __shared__ std::int32_t segment_cursor[Warps][kExpertSlots]; // per (warp, expert): its count, then its cursor
+    __shared__ std::int32_t warp_sums[kSlotWarps];
     const int tid = static_cast<int>(threadIdx.x), lane = tid % 32, warp = tid / 32, n = columns * kTopK;
-    const int segment = (n + 32 * kDispatchWarps - 1) / (32 * kDispatchWarps) * 32;
+    const int segment = (n + 32 * Warps - 1) / (32 * Warps) * 32;
     const int seg0 = min(n, warp * segment), seg1 = min(n, seg0 + segment);
+    const bool slot = tid < kExpertSlots;
+    if (slot) {
 #pragma unroll
-    for (int w = 0; w < kDispatchWarps; ++w) { segment_cursor[w][tid] = 0; }
+        for (int w = 0; w < Warps; ++w) { segment_cursor[w][tid] = 0; }
+    }
     if (tid < experts) { ws.job_done[tid] = 0U; }
-    for (int i = tid; i < n; i += kDispatchThreads) { ws.h_amax[i] = 0U; }
+    for (int i = tid; i < n; i += kThreadsD) { ws.h_amax[i] = 0U; }
     __syncthreads();
     for (int i = seg0 + lane; i < seg1; i += 32) { atomicAdd(&segment_cursor[warp][routed[i]], 1); }
     __syncthreads();
     int count = 0;
+    if (slot) {
 #pragma unroll
-    for (int w = 0; w < kDispatchWarps; ++w) { count += segment_cursor[w][tid]; }
+        for (int w = 0; w < Warps; ++w) { count += segment_cursor[w][tid]; }
+    }
     const int packed = count | ((count != 0 ? 1 : 0) << 16);
     int inclusive    = packed;
 #pragma unroll
@@ -279,29 +290,33 @@ __device__ void dispatch_block_segmented(const std::int32_t* routed, int columns
         const int v = __shfl_up_sync(0xFFFFFFFFU, inclusive, o);
         if (lane >= o) { inclusive += v; }
     }
-    if (lane == 31) { warp_sums[warp] = inclusive; }
+    if (slot && lane == 31) { warp_sums[warp] = inclusive; }
     __syncthreads();
     int before = 0;
-    for (int w = 0; w < warp; ++w) { before += warp_sums[w]; }
+    if (slot) {
+        for (int w = 0; w < warp; ++w) { before += warp_sums[w]; }
+    }
     const int exclusive = before + inclusive - packed;
     const int offset = exclusive & 0xFFFF, job = exclusive >> 16;
-    if (tid < experts) {
-        ws.counts[tid]  = count;
-        ws.offsets[tid] = offset;
-        if (count != 0) { ws.jobs[job] = tid; }
-    }
-    if (tid == kDispatchThreads - 1) {
-        const int total = before + inclusive; // every expert slot past `experts` has count 0
-        ws.offsets[experts] = total & 0xFFFF;
-        *ws.job_count       = total >> 16;
-    }
-    // Each warp's starting cursor for this thread's expert: the offset, then the earlier segments' counts.
-    int running = offset;
+    if (slot) {
+        if (tid < experts) {
+            ws.counts[tid]  = count;
+            ws.offsets[tid] = offset;
+            if (count != 0) { ws.jobs[job] = tid; }
+        }
+        if (tid == kExpertSlots - 1) {
+            const int total = before + inclusive; // every expert slot past `experts` has count 0
+            ws.offsets[experts] = total & 0xFFFF;
+            *ws.job_count       = total >> 16;
+        }
+        // Each warp's starting cursor for this thread's expert: the offset, then the earlier segments' counts.
+        int running = offset;
 #pragma unroll
-    for (int w = 0; w < kDispatchWarps; ++w) {
-        const int c          = segment_cursor[w][tid];
-        segment_cursor[w][tid] = running;
-        running += c;
+        for (int w = 0; w < Warps; ++w) {
+            const int c            = segment_cursor[w][tid];
+            segment_cursor[w][tid] = running;
+            running += c;
+        }
     }
     __syncthreads();
     // Each segment's entries in ascending order within each expert: 32 entries a step, ranks by matching lanes.
@@ -321,11 +336,11 @@ __device__ void dispatch_block_segmented(const std::int32_t* routed, int columns
     __syncthreads();
 }
 
-template <bool Segmented>
-__global__ void __launch_bounds__(kDispatchThreads) dispatch_kernel(Routing routing, int columns, int experts,
-                                                                     Workspace ws) {
-    if constexpr (Segmented) {
-        dispatch_block_segmented(routing.experts, columns, experts, ws);
+template <int Warps> // 0: the one-warp form; 8 or 32: the segmented one
+__global__ void __launch_bounds__(Warps == 0 ? kDispatchThreads : 32 * Warps) dispatch_kernel(Routing routing, int columns, int experts,
+                                                                                              Workspace ws) {
+    if constexpr (Warps != 0) {
+        dispatch_block_segmented<Warps>(routing.experts, columns, experts, ws);
     } else {
         __shared__ std::int32_t cursor[256];
         dispatch_block(routing.experts, columns, experts, ws, cursor);
@@ -2034,7 +2049,7 @@ Workspace layout(std::int32_t experts, std::int32_t intermediate, std::int32_t c
         w.x_amax = reinterpret_cast<float*>(take(c * 4));
     }
     w.tiles      = reinterpret_cast<std::int32_t*>(take(2 * (e + m / 16 + 1) * 4)); // tiles of 16 entries or more
-    w.pass_tiles = reinterpret_cast<std::int32_t*>(take(2 * 4));
+    w.pass_tiles = reinterpret_cast<std::int32_t*>(take(4 * 4));
     w.job_records = reinterpret_cast<const std::uint8_t**>(take(e * sizeof(void*)));
     w.swiglu     = reinterpret_cast<float*>(take(std::size_t{2} * 65536 * 4));
     return w;
@@ -2107,9 +2122,16 @@ void moe_dispatch(const Routing& routing, std::int32_t columns, std::int32_t exp
     if (columns <= 0 || columns > workspace.capacity || experts <= 0 || experts > 256) {
         throw std::invalid_argument("w4a4_sparse_moe dispatch: 1..capacity columns and at most 256 experts");
     }
-    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(1), dim3(kDispatchThreads), 0, stream},
-                                columns * kTopK >= kSegmentedEntries ? dispatch_kernel<true> : dispatch_kernel<false>,
-                                routing, columns, experts, workspace));
+    const int n = columns * kTopK;
+    const pdl::LaunchConfig narrow{dim3(1), dim3(kDispatchThreads), 0, stream};
+    if (n >= kWideSegmentedEntries) {
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(1), dim3(1024), 0, stream}, dispatch_kernel<32>, routing,
+                                    columns, experts, workspace));
+    } else {
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, narrow,
+                                    n >= kSegmentedEntries ? dispatch_kernel<8> : dispatch_kernel<0>, routing, columns,
+                                    experts, workspace));
+    }
     check_launch("dispatch");
 }
 

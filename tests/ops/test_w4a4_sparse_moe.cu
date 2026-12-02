@@ -1283,6 +1283,58 @@ void prompt_case(bool a8) {
 
 // ---------------------------------------------------------------------------- router
 
+// The dispatch of wide calls (the 8-warp segmented form from 1,024 entries, the 32-warp one from 8,192) against a stable grouping on the host:
+// counts, offsets, entries ascending within each expert, jobs ascending. Skewed routing: some experts take many entries, some none.
+void dispatch_wide_case(int T) {
+    std::mt19937 rng(static_cast<unsigned>(91 + T));
+    std::vector<std::int32_t> experts(std::size_t(T) * K);
+    std::vector<int> pool(E);
+    for (int e = 0; e < E; ++e) { pool[e] = e; }
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    for (int t = 0; t < T; ++t) {
+        for (int j = 0; j < K; ++j) { // distinct experts of a column, the low ids likelier; ids 100 and up are never routed
+            const int limit = std::min(E, 100);
+            const int pick  = j + static_cast<int>(static_cast<double>(limit - j) * u(rng) * u(rng));
+            std::swap(pool[j], pool[std::min(pick, limit - 1)]);
+            experts[std::size_t(t) * K + j] = pool[j];
+        }
+    }
+    std::vector<float> gamma(std::size_t(T) * K, 0.1F);
+    std::int32_t* d_exp = upload(experts);
+    float* d_gamma      = upload(gamma);
+    void* workspace     = nullptr;
+    cuda_check(cudaMalloc(&workspace, moe::workspace_bytes(E, I, T)), "cudaMalloc");
+    cuda_check(cudaMemset(workspace, 0, moe::workspace_bytes(E, I, T)), "cudaMemset");
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, T);
+    moe::moe_dispatch(moe::Routing{d_exp, d_gamma}, T, E, ws, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "dispatch");
+    const auto counts    = download(ws.counts, E);
+    const auto offsets   = download(ws.offsets, E + 1);
+    const auto entries   = download(ws.entries, std::size_t(T) * K);
+    const auto jobs      = download(ws.jobs, E);
+    const auto job_count = download(ws.job_count, 1)[0];
+    std::vector<int> want_counts(E, 0);
+    for (const std::int32_t e : experts) { ++want_counts[e]; }
+    int bad = 0, next = 0;
+    std::vector<int> want_jobs;
+    for (int e = 0; e < E; ++e) {
+        bad += counts[e] != want_counts[e] ? 1 : 0;
+        bad += offsets[e] != next ? 1 : 0;
+        next += want_counts[e];
+        if (want_counts[e] != 0) { want_jobs.push_back(e); }
+    }
+    bad += offsets[E] != T * K || next != T * K ? 1 : 0;
+    std::vector<int> at(offsets.begin(), offsets.begin() + E);
+    for (int i = 0; i < T * K; ++i) { bad += entries[at[experts[i]]++] != i ? 1 : 0; } // the stable order
+    bad += job_count != static_cast<int>(want_jobs.size()) ? 1 : 0;
+    for (std::size_t i = 0; i < want_jobs.size() && bad == 0; ++i) { bad += jobs[i] != want_jobs[i] ? 1 : 0; }
+    std::printf("dispatch: %d columns (%d entries): %d differences from the stable grouping\n", T, T * K, bad);
+    check(bad == 0, "a wide call's dispatch differs from the stable grouping");
+    cudaFree(d_exp);
+    cudaFree(d_gamma);
+    cudaFree(workspace);
+}
+
 void router_case() {
     constexpr int T = 40; // three column tiles of the router's grid
     std::mt19937 rng(23);
@@ -1741,6 +1793,7 @@ void native_core_case() {
 INFERNIX_OP_TEST(w4a4_sparse_moe) {
     native_core_case();
     router_case();
+    for (const int T : {128, 129, 1000, 1024, 1025, 2048, 4096, 4097, 8191}) { dispatch_wide_case(T); }
     single_case(false);
     single_case(false, false, moe::Nvfp4Core::Exact);
     single_case(true);

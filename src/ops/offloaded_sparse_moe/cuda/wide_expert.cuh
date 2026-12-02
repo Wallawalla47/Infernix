@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <stdexcept>
 
 namespace infernix::ops::offloaded_moe::wide {
 
@@ -94,6 +95,10 @@ struct Schedule {
     static constexpr bool kSkipIdleColumns = false;
     // The B scales read from the staged units by each consumer (rg16_fragments), not from a scale table.
     static constexpr bool kScaleTable = false;
+    // The persistent CTAs take their work tiles from a shared counter (after Call::pass_tiles) as they get to them, instead of every gridDim.x-th
+    // one: they end together, where the tiles' costs differ (a scale-table schedule only). Every output is its own tile's, so its bits
+    // do not depend on which CTA computes it.
+    static constexpr bool kDynamicTiles = false;
 
     static_assert(kUnitRunBytes % 16 == 0, "bulk copies move multiples of 16 bytes");
 };
@@ -161,6 +166,8 @@ struct ScheduleScaleTable : Schedule {
 // rows, four column warps), one CTA an SM: 13 warps leave 128 registers, and no instance spills. It needs 128-column work tiles and tensor
 // maps of 128-row boxes. Every output's MMA sequence is Schedule's, so its bits are.
 struct ScheduleWideTall : ScheduleScaleTable {
+    // (Below these calls' 1,024 columns the tiles of a call are too few for the counter to pay: 8 columns +2 % with it, 512 -0.2 %.)
+    static constexpr bool kDynamicTiles   = true;
     static constexpr int kBlockTokens     = 128;
     static constexpr int kBlockRows       = 192;
     static constexpr int kRowGroups       = kBlockRows / 16; // 12
@@ -186,6 +193,8 @@ struct ScheduleTerms : ScheduleScaleTable {
     static_assert(Terms >= 2 && Terms <= kMaxResidualTerms);
     static constexpr int kTerms  = Terms;
     static constexpr int kStages = 2;
+    // Its calls have more than 128 columns (ScheduleTermsNarrow below them), and twice the MMAs a tile: work tiles from the counter.
+    static constexpr bool kDynamicTiles = true;
     static constexpr std::uint32_t kStageBytes =
         kTerms * (kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4) + kRowGroups * kUnitRunBytes;
 };
@@ -220,6 +229,16 @@ struct alignas(128) ScaleTable {
     alignas(8) std::uint64_t ready[S::kStages];
 };
 
+// A kDynamicTiles CTA's tiles in flight, after its scale table: the producer's lane 0 writes tile n's work index into slot n % 4 before it
+// issues the tile's first copies, and the consumers read it once the tile's first stage is full (the mbarrier's release and acquire order
+// the two). At most two tiles are in flight (a stage each past the one the consumers read), a fourth slot is never rewritten while it is read. Index -1 ends the
+// CTA's tiles.
+struct alignas(16) WorkQueue {
+    std::int32_t slots[4];
+};
+template <class S>
+inline constexpr bool kDynamicTilesFit = !S::kDynamicTiles || S::kStages <= 3; // slot n + 4 is free once tile n's last stage is consumed
+
 template <class S>
 using AccumulatorsOf = float[S::kMmaTokens][S::kMmaRows][4];
 
@@ -234,7 +253,7 @@ __host__ __device__ constexpr std::size_t scale_table_offset() {
 template <class S>
 __host__ __device__ constexpr std::size_t shared_bytes_of() {
     if constexpr (S::kScaleTable) {
-        return scale_table_offset<S>() + sizeof(ScaleTable<S>);
+        return scale_table_offset<S>() + sizeof(ScaleTable<S>) + (S::kDynamicTiles ? sizeof(WorkQueue) : 0);
     } else {
         return sizeof(Storage<S>);
     }
@@ -363,6 +382,9 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     extern __shared__ __align__(1024) unsigned char shared_bytes[];
     auto& shared = *reinterpret_cast<Storage<S>*>(shared_bytes);
     [[maybe_unused]] auto* table = reinterpret_cast<ScaleTable<S>*>(shared_bytes + scale_table_offset<S>());
+    [[maybe_unused]] auto* queue =
+        reinterpret_cast<WorkQueue*>(shared_bytes + scale_table_offset<S>() + sizeof(ScaleTable<S>));
+    static_assert(kDynamicTilesFit<S>, "the tile queue's four slots serve schedules of at most three stages");
     const int tile_begin = call.pass_tiles[pass];
     const int work       = (call.pass_tiles[pass + 1] - tile_begin) * kRowBlocks;
     if (static_cast<int>(blockIdx.x) >= work) { return; }
@@ -414,11 +436,26 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                 if (lane == 0) { cta_mbarrier_arrive(&table->ready[stage]); }
             };
             int it = 0;
+            // The tile after tile `w` (or the first, w < 0) this warp works on: the next of the counter's, or every gridDim.x-th one.
+            const auto next_work = [&](int w) {
+                if constexpr (S::kDynamicTiles) {
+                    std::int32_t* const handed_out = const_cast<std::int32_t*>(call.pass_tiles) + call.passes + 1 + (M == Matrix::GateUp ? 0 : 1);
+                    const int next = lane == 0 ? atomicAdd(handed_out, 1) : 0;
+                    return static_cast<int>(__shfl_sync(0xFFFFFFFFU, next, 0));
+                } else {
+                    return w < 0 ? static_cast<int>(blockIdx.x) : w + static_cast<int>(gridDim.x);
+                }
+            };
+            [[maybe_unused]] int slot = 0;
 #pragma unroll 1
-            for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
+            for (int w = next_work(-1); w < work; w = next_work(w)) {
                 const int tile = tile_begin + w / kRowBlocks, row_block = w % kRowBlocks;
                 const int job = call.tiles[2 * tile], column = call.tiles[2 * tile + 1];
                 if (call.job_records[job] == nullptr) { continue; } // skipped in step with the consumers
+                if constexpr (S::kDynamicTiles) {
+                    if (lane == 0) { queue->slots[slot & 3] = w; }
+                    ++slot;
+                }
                 const int row = call.dispatch.offsets[call.dispatch.jobs[job]] + column;
                 const std::uint8_t* matrix = call.job_records[job] + Shape::kOffset +
                                              static_cast<std::size_t>(row_block) * S::kRowGroups * Shape::kBlocks *
@@ -451,6 +488,14 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                 }
             }
             if (kBehind > 0 && it > 0) { build(it - 1); }
+            if constexpr (S::kDynamicTiles) { // the consumers' end: an empty first stage of a tile that is not there
+                if (lane == 0) {
+                    const int stage = it % S::kStages;
+                    cta_mbarrier_wait(&shared.empty[stage], 1U ^ ((static_cast<unsigned>(it) / S::kStages) & 1U));
+                    queue->slots[slot & 3] = -1;
+                    cta_mbarrier_arrive_expect_tx(&shared.full[stage], 0U);
+                }
+            }
             return;
         }
     } else if (threadIdx.x < S::kProducerThreads) {
@@ -514,13 +559,21 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
     const int sfa_row       = ((lane & 1) << 3) | (lane >> 2);
 
     int it = 0;
+    [[maybe_unused]] int slot = 0;
 #pragma unroll 1
-    for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
+    for (int w = static_cast<int>(blockIdx.x); S::kDynamicTiles || w < work; w += static_cast<int>(gridDim.x)) {
+        if constexpr (S::kDynamicTiles) { // the producer's tile n is in flight once its first stage is full
+            cta_mbarrier_wait(&shared.full[it % S::kStages], (static_cast<unsigned>(it) / S::kStages) & 1U);
+            w = queue->slots[slot++ & 3];
+            if (w < 0) { break; }
+        }
         const int tile = tile_begin + w / kRowBlocks;
         ctx.row_block  = w % kRowBlocks;
         const int job = call.tiles[2 * tile], column = call.tiles[2 * tile + 1];
         // The stage's unserved record (kErrorUnservedRecord): skipped in step with the producer above.
-        if (call.job_records[job] == nullptr) { continue; }
+        if constexpr (!S::kDynamicTiles) {
+            if (call.job_records[job] == nullptr) { continue; }
+        }
         ctx.expert    = call.dispatch.jobs[job];
         const int begin = call.dispatch.offsets[ctx.expert];
         ctx.first       = begin + column;
@@ -807,6 +860,8 @@ void launch(const Call& call, std::int32_t pass, const Epilogue& epilogue, cudaS
     }();
     (void)configured;
     const int dynamic = detail::prepare_dynamic_shared<bytes, kernel, true>();
+    // The dispatch zeroes the tile counters of one pass (the words after its tile range).
+    if (S::kDynamicTiles && call.passes != 1) { throw std::logic_error("wide experts: the tile counters serve calls of one pass"); }
     // One resident wave of this schedule's CTAs (persistent_ctas() counts Schedule's).
     const int ctas = persistent_ctas() / Schedule::kMinBlocksPerSm * S::kMinBlocksPerSm;
 #ifdef _WIN32

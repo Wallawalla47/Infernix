@@ -105,6 +105,7 @@ __global__ void __launch_bounds__(kPlanThreads)
     if (tid == kPlanThreads - 1) {
         ws.pass_tiles[0] = 0;
         ws.pass_tiles[1] = scan[tid];
+        ws.pass_tiles[2] = ws.pass_tiles[3] = 0; // the grouped GEMMs' tiles handed out
     }
 }
 
