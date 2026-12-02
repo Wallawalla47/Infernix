@@ -1992,7 +1992,14 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
          at = prefix.find(kToolCallOpen, at + 1)) {
         openers.push_back(at);
     }
-    (void)feed({prefix, openers});
+    try {
+        (void)feed({prefix, openers});
+    } catch (const std::length_error& error) {
+        // The client's prefix, not the model, nests a strict value past the bound: a malformed continuation, refused
+        // as the request's error rather than ending it as a generated one would.
+        throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                           std::string("tool continuation is malformed: ") + error.what());
+    }
     if (stream_) {
         // The call the prefix began streams with the generation's first output, prefix included,
         // so its deltas still concatenate to its arguments.

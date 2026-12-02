@@ -2372,6 +2372,21 @@ int test_argument_nesting_bound() {
         failures += check(refused == (levels > 256),
                           "the constrained decoder did not stop a strict value at 257 levels, or stopped one at 256");
     }
+    // A client's continuation that nests the strict value past the bound is the request's error (a 400), not one the
+    // generation ends with (a length_error reached the server as a 500).
+    for (const int levels : {256, 257}) {
+        fi::ToolCallOutputDecoder decoder(strict, 64);
+        const std::string prefix = "<tool_call>\n<function=store>\n<parameter=list>\n" + std::string(levels, '[');
+        bool refused = false, other = false;
+        try {
+            decoder.initialize_continuation(prefix);
+        } catch (const infernix::RequestError& error) {
+            refused = error.kind() == infernix::RequestErrorKind::InvalidToolConstraint;
+        } catch (const std::exception&) { other = true; }
+        failures += check(!other && refused == (levels > 256),
+                          "a continuation nested " + std::to_string(levels) +
+                              " levels deep was not refused as an invalid tool continuation past 256 levels only");
+    }
     return failures;
 }
 
