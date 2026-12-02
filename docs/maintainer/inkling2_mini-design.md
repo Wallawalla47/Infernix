@@ -1725,7 +1725,7 @@ route.
 - **Measured.** A 2,048-column call (forward test, one eager call): 1,552 ms → 122 ms (16,778 tok/s). Engine
   (infernix_bench, C = 1, RTX 5090, pp2048 / pp10000 tok/s): 9,514 / 8,514 at 512-column chunks, 13,827 / 12,851 at
   1,024, 16,400 / 14,926 at 2,048, 16,387 / 16,312 at 4,096 (the default chunk; a lane's forward buffers take
-  1,462 MiB at 4,096 against 318 MiB at 512); pp32 / pp128 / pp512: 1,165 / 3,823 / 10,238; `--q8-weights` pp2048
+  1,363 MiB at 4,096 (1,462 until 2026-12-01, 14.8) against 312 MiB (318) at 512); pp32 / pp128 / pp512: 1,165 / 3,823 / 10,238; `--q8-weights` pp2048
   16,014.5. One prompt call on each route (forward test): 32 columns 26.0 against 32.9 ms on the decode route, 128
   30.0 against 97.9, 512 46.3 against 351.8.
 
@@ -1752,10 +1752,10 @@ those two (the op test checks all 65,536 gates and ups there against the old fac
 quantizers of h and of the experts' x (`four_over_six.cuh`) use the E2M1 and E4M3 conversion instructions
 (cvt.rn.satfinite): the op test compares every non-NaN binary32 (either operand of the pair; non-negative for E4M3) and 4M
 blocks with the canonical encoders, bit for bit. The prompt and decode expert kernels, `quantize_h`, the visit's x rows and the
-MXFP8 and limb paths are the users; lossless and Flash-Next keep the canonical code. Narrow calls (`kFastColumns` = 256) also
-take straight-line forms of the visit chain's convs, message gates and softmax exponentials (`canonical_fast.cuh`: tanh_fast,
-sigmoid_fast, exp_nonpos and the constant divisions equal the canonical functions on every non-NaN binary32, exhaustively):
-a wide call's uniform branches make them slower there (4,096 columns +0.4 %), a narrow one's latency-bound kernels gain.
+MXFP8 and limb paths are the users; lossless and Flash-Next keep the canonical code. The visit chain's convs, message gates and softmax exponentials
+take straight-line forms too (`canonical_fast.cuh`: tanh_fast,
+sigmoid_fast, exp_nonpos and the constant divisions equal the canonical functions on every non-NaN binary32, exhaustively): narrow calls
+(`kFastColumns` = 256) since 2026-11-30, wide ones in the lean kernels of 14.8 since 2026-12-01 (before, their uniform branches had made them slower: 4,096 columns +0.4 %).
 Measured against the build before (forward test, INT8 pools, ABBA, the same hashes): prefill 4,096 columns 200.6 → 194.7 ms, 2,048
 107.4 → 103.7, 512 43.6 → 42.2, 128 27.7 → 27.0, 1 11.8 → 11.0; decode rounds at context 4,096 w1 4.931 → 4.757 ms, w2 6.109 →
 5.948, w4 7.558 → 7.436, w8 9.634 → 9.517. Served (infernix_bench, INT8 KV, DSpark, pp4096 + 256): prefill 20,138 → 20,716
@@ -1857,23 +1857,30 @@ C = 4; 1,000-token 102.4 / 136.4 -> 107.4 / 107.5 and 170.8 / 272.8 -> 191.4 / 2
 206.6 / 206.6 and 282.6 / 451.8 -> 311.4 / 415.1. The last request's first token comes 8-55 % sooner; from about
 1,000 tokens the mean is 5-22 % later, since the first request now waits for the others' columns.
 
-### 14.7 Prefill units at long context, the prompt attention's launch order and the experts' dispatch
+### 14.7 Prefill units, the prompt attention's launch order and the experts' dispatch
 
 A prompt call's attention launches a CTA per (64 columns, KV head), one CTA an SM (168 registers, ~100 KB of
-shared memory). A 4,096-column call is 512 CTAs on the RTX 5090's 170 SMs: three waves and a fourth of two CTAs.
-Past the first chunks every CTA walks about as many units (a row's keys are the history plus its in-chunk
-triangle), so that fourth wave costs as much as the others. From 16,384 positions on, at the default chunk, a unit
-that does not end the prompt is 3,968 columns (`Program::prefill_unit`): 62 tiles, 496 CTAs in three waves, and 31
-whole tiles of the projections' 128 columns (at 4,032 columns K2 and W_o cost what they cost at 4,096). The last two
-calls split the remainder evenly, in 64s, where a 3,968-column unit would leave less than 2,048. Earlier positions
-keep the 4,096-column chunk: there a call's triangle dominates and an extra call (about 20-25 ms) costs more than
-the waves save. Every chunk gives the same bits, so no output changes.
+shared memory). A 4,096-column call is 512 CTAs on the RTX 5090's 170 SMs: three waves and a fourth of two CTAs; a
+4,032-column one is 504 CTAs, three waves. At the default chunk (2026-12-01) a prompt of more than one call is cut by
+the waves (`Program::wave_unit`; an explicit `--prefill-chunk` is taken as it is, and a tap or a dynamic-ablation turn
+still ends a unit earlier). With `calls` the number of 4,096-column calls the prompt takes: a two-call prompt splits at
+the multiple of 64 columns whose two calls cost the fewest waves (the largest first call of those); a longer one's calls
+before its last are 4,032 columns where that adds no call, or where the waves it saves cost more than the fixed time of
+one call more (25 ms, the time of a 64-column call less its columns') and the last call's waves. A wave at `h` positions
+of history costs 2.0 ms at 0 and 7.0 + 0.73 h / 1,024 ms after it, fitted to one 4,096-column call against a
+4,032-column one (forward test, INT8 KV, ms: 165.1 / 160.8 at history 0, 182.2 / 170.3 at 4,096, 193.3 / 178.1 at
+8,192, 215.4 / 194.8 at 16,384, 261 / 227.8 at 32,768; a 64-column call 24.8). Until 2026-12-01 the unit was 3,968
+columns and only from 16,384 positions on. Every chunk gives the same bits, so no output changes. Measured (slot of
+2026-12-01, RTX 5090, infernix_bench, INT8 KV, the same binary with the old rule and with this one, two runs an arm,
+arms alternated), prefill tok/s by prompt: 4,500 tokens +6.3 %, 8,192 -0.2 %, 9,000 +1.7 %, 12,288 -0.5 % (the same calls;
+within the two base runs' 0.5 % spread), 16,384 -0.1 %, 24,576 +2.1 %, 32,768 +1.25 %, 65,536 +3.1 %.
 
 The CTAs also launch longest tile first, each tile's KV heads together, so a call's waves end on short work; which
-CTA computes a tile changes no bit. The routed experts' dispatch of a call of 1,024 or more entries runs on all
-eight of its CTA's warps (`dispatch_block_segmented`: each warp ranks a contiguous segment of the entries from
-cursors past the earlier segments' counts, so each expert's entries keep their ascending order); narrower calls
-and the fused router keep the one-warp form.
+CTA computes a tile changes no bit. The routed experts' dispatch of a call of 1,024 or more entries runs on
+all its CTA's warps (`dispatch_block_segmented`: eight, and 32 from 8,192 entries (2026-12-01); each warp ranks a contiguous segment
+of the entries from cursors past the earlier segments' counts, so each expert's entries keep their ascending order);
+narrower calls and the fused router keep the one-warp form. Over 32 warps the 4,096-column router stage went 4.32 → 3.51 ms
+(the call -0.7 %, same bits; 1,024 columns -0.6 %, 512 unchanged: it keeps the 8-warp form).
 
 Measured (2026-11-29, RTX 5090). One 4,096-column prompt call (forward test, BF16 pools, alternating arms, the
 logits' and pools' hash equal on both arms in every cell): from position 0 222.7 -> 212.1 ms (the router stage
@@ -1887,10 +1894,71 @@ forms of the unit rule: 4,032 or 3,968 columns from the start (pp8192 -5.3 %: a 
 two calls split evenly from the start (pp8192 -3.6 %), wave units only where they add no call before 8,192 or
 16,384 positions (pp12000 -0.4 %: the shifted columns made a 4,064-column last call, four waves), wave units from
 8,192 positions (pp16384 -0.7 / -0.6 %). Decode is unchanged (forward test captured rounds, main against this
-build: 1 column at 4K +0.04 %, 4 columns -0.01 %, 1 column at 32K +0.04 %). `mlp_entry` at two CTAs an SM
-(96 registers) cut its prompt cost 8.2 -> 6.7 ms a 4,096-column call but spilled (24-56 bytes in three of its four
-instances) and the build with it decoded 0.15-0.19 % slower: not kept; the entry kernel at 96 registers spilled
-more and lost 5 ms.
+build: 1 column at 4K +0.04 %, 4 columns -0.01 %, 1 column at 32K +0.04 %). A register cap alone (`mlp_entry` at two CTAs an SM,
+96 registers) had cut its prompt cost 8.2 -> 6.7 ms a 4,096-column call but spilled (24-56 bytes in three of its four
+instances) and the build with it decoded 0.15-0.19 % slower; the entry kernel at 96 registers spilled more and lost
+5 ms. 14.8's lean wide kernels replaced both attempts (no spills, narrow calls' kernels unchanged).
+
+### 14.8 Occupancy and waves: the prompt call's glue, matrix tiles and work tiles (2026-12-01)
+
+Where a kernel's CTAs an SM and its whole waves over the GPU's 170 SMs decide its time (the same bits at every step; forward test, INT8 KV, ABBA, RTX 5090, hashes of
+the logits and pools compared):
+
+- **Register budget.** The register file holds 16,384 registers an SM sub-partition, so CTAs of 288 threads (9 warps) fit two an SM at 96
+  registers or fewer and three at 72. The visit chain's `entry_kernel` (156 registers) and `mlp_entry_kernel` (106) held one CTA an SM
+  and were latency-bound (31-58 % of DRAM bandwidth, 27-32 % of cycles eligible). Calls of more than 256 columns (`kNarrowColumns`)
+  now run lean forms of them (`entry_wide_kernel`, `mlp_entry_wide_kernel`: source rows kept as raw words until used, one lag's rows at a time,
+  queries one at a time; 72-96 registers, no spills; `__launch_bounds__(288, 2)`, or 3 without message outputs). Narrower calls (decode among them) keep the old ones: the wide-only outputs (message scales, gate inputs in halves) are compiled into the wide
+instances only (`Wide` of `entry_emit`, `mlp_emit` and `gate_exit_kernel`), so the narrow kernels have the instruction counts they had (SASS).
+  A 4,096-column call 174.4 → 172.5 ms, 512 39.9 → 39.4, 3,968 after 32,768 positions 237.8 → 235.8; three CTAs an SM of the entry kernels
+  without messages -0.15 ms more.
+- **Message scales.** A wide prompt call's message mixes are not written any more: their scales {r0, r1, p0, p1} a kind and column are
+  (`message_scales`, [3][T][4] FP32), and `gate_exit` recomputes a mix from the two BF16 sources as `fma(p1, s1 r1, fma(p0, s0 r0, 0))`, which is what the
+  mix kernel computes. It saves the FP32 plane [3][T][H] (about 106 MB of the forward's buffers at 4,096 columns) and its writes and reads: 4,096 columns 171.5 → 167.4 ms,
+  3,968 after 32,768 positions 234.8 → 230.9. Every call of more than 256 columns takes it
+  (`Forward::visit`); narrower ones keep the plane, sized for 256 columns.
+- **Gate inputs in halves.** The three gate downs' inputs [x | m] share x, so the entry kernel writes x once and m three times (`gate_x`, `gate_m`) and
+  `projections_mma` takes each input as two halves (`ProjectionArgs::x_tail`, BF16 segments only: the Q8 instances would have spilled): -0.5 ms at 4,032 columns. Sliding
+  (one-query) visits of prompt calls over 256 columns, with BF16 gate downs and no LoRA adapter.
+- **Order.** `gate_exit` of a wide call walks (column, kind) flat with a column's kinds adjacent and the columns from the last down, so a column's rows are read once for its kinds and
+  the projections' last-written rows first (they are still in L2): 15.87 → 14.97 ms for the message gates, the call -0.9 ms. Its tanh is the
+  straight-line form at every width.
+- **Matrix tiles by waves.** W_o (2,304 rows, K 3,072): 128 x 64 tiles make 1,152 CTAs, 3.39 waves of the 340 slots, four in fact;
+  `projections_mma` takes 96 x 96 tiles where its tiles' waves cost less (rounds x tile cost over `sm_count()`): 4,032:32,768 W_o 15.25 → 12.88 ms (the call -1.1 %),
+  3,968:0 -1.55 %, 3,904:0 -1.7 to -2.7 %. Matrices of few rows (the 64-row gate downs) take 64 x 16 tiles where the 64-column CTAs would fill
+  less than one wave and the 16-column ones at most two: 512 columns -1.5 %, 1,024 -1.2, 2,048 -0.4, 4,032 ±0 (at 64-256 columns the few-column tiles below took over from these, which had
+  measured -2 to -3 % there).
+- **Few-column tiles.** A call of at most 256 columns has few output tiles: 128 x 64 tiles of four 64 x 32 warps leave most tensor cores idle (a 64-column
+  W_o is 18 CTAs, 72 warps of the 680 tensor-core slots) and each warp's K loop is bound by its own MMAs. `projections_mma` gives such BF16 calls warps of
+  16 x 16 outputs: 64 x 32 tiles of eight warps up to 128 columns, 64 x 64 tiles of sixteen up to 256 (`kFewColumns`), and the few-row matrices (the gates'
+  downs, the router) 64 x 16 tiles of four with K stages of 128 (half the stages' barriers and fetches). Each output's MMA chain over K is unchanged, so are its
+  bits. The main matrices' tiles: 32 columns -14 %, 64 -12.6 %, 128 -8.7 %, 256 -4.1 % a call; the few-row ones on top: 64 -8.7 %, 128 -7.5 %, 256 -6.7 %
+  (forward test, INT8 KV, ABBA). Not kept: the same tiles at 512 columns (64 x 32: +3.3 %), K stages of 128 for the main matrices (equal or slower at every
+  width), 128 x 32 tiles of sixteen warps (+6 to +26 %), and deeper K rings for launches of fewer CTAs than SMs (flat: their K loops are not bound by fetch latency).
+- **Dynamic work tiles.** The NVFP4 grouped GEMMs' persistent CTAs (a schedule's `kDynamicTiles`: the 128-column, 192-row tiles of calls of 1,024 columns or more) take
+  their work tiles from an atomic counter, so SMs that finish early take more: SM-active time 89.6 → 93.8 %, 4,096 columns -0.5 %, 2,048 -0.75 %, 1,024 -0.55 %,
+  3,968 after 32,768 positions -0.4 %. Below 1,024 columns the tiles are few and the counter's round trip costs more than it saves (8 columns
+  +2.3 % in the experts with it, 512 -0.2 %), so the smaller schedule keeps static tiles. The A8 two-term tiles (calls of more than 128 columns, twice the MMAs a tile) take them too:
+  A8 256 columns -0.2 %, 512 -0.4 to -0.9, 1,024 -0.3, 4,096 -0.8, 3,968 after 32,768 positions -0.6 % (2026-12-02; 192 columns equal). The counters live behind the tile offsets of the workspace (`pass_tiles`; the
+  two planning words it zeroes) so the shared `Call` and Flash-Next's kernels do not change (their 54 kernels' SASS is identical). Which CTA takes a tile changes no bit.
+- **Prologue.** In calls of more than 256 columns `attention`'s prologue kernel takes eight CTAs an SM (48 registers; 1-17 words of local memory, no loop inside): -0.45 ms. Smaller
+  calls and decode keep the instance without that bound (a round of 4 lanes lost 0.3 % to the spilled one before it was split off).
+
+Against the build before this section (forward test, INT8 KV, ABBA, the same hashes at every cell; 2026-12-02): 4,096 columns 174.4 → 164.0 ms (-6.0 %), 4,032 172.8 → 159.8 (-7.6 %;
+25.2K tok/s), 2,048 94.8 → 88.0 (-7.2 %), 1,024 58.6 → 54.0 (-7.9 %), 512 39.9 → 38.4 (-3.7 %), 256 30.2 → 26.5 (-12.1 %), 200 29.2 → 25.9 (-11.2 %), 128 26.5 → 22.3 (-15.9 %),
+64 24.8 → 19.6 (-21.2 %), 32 23.2 → 17.8 (-23.3 %), 17 21.9 → 16.5 (-24.9 %), 16 and 1 unchanged (their tiles are the decode-width ones), 4,032 after 32,768 positions 239.7 → 226.9 (-5.3 %),
+3,968 after 32,768 237.6 → 225.3 (-5.2 %), 3,968 after 118,784 412.3 → 400.1 (-3.0 %). BF16 KV: 4,096 -6.1 %, 512 -3.4 %, 3,968 after 32,768 -5.1 %. Int8 scores, both arms: 4,096 -6.0 %, 3,968 after 32,768 -5.5 %;
+with PV16 -6.1 / -5.8 %. A16 4,096 -3.3 %, 256 -9.1 %, 64 -20.4 %, 3,968 after 32,768 -3.1 %; A8 4,096 -4.1 %, 256 -7.5 %, 64 -11.1 %, 3,968 after 32,768 -3.2 % (A8's K2 and W_o run the 8-bit tiles, which the
+few-column tiles do not change). The engine (infernix_bench, INT8 KV, one prompt, two runs an arm, ABBA; the unit
+planner of 14.7 included), prefill tok/s: 8K 22,131 → 23,466 (+6.0 %), 16K 20,707 → 21,910 (+5.8 %), 32K 19,005 → 20,336 (+7.0 %), 64K 16,344 → 17,704 (+8.3 %); fp8 KV 32K 18,091 → 19,557 (+8.1 %); short prompts (three runs an arm) 64 tokens 2,664 → 3,426 (+28.6 %), 128 4,964 → 6,021 (+21.3 %), 256 8,543 → 9,699 (+13.5 %),
+512 12,795 → 13,276 (+3.8 %). Decode:
+a captured one-column round at context 4,096 4.760 → 4.762 ms; tokens/s 216.7 → 216.7 at 512 tokens, 210.2 → 210.2 at 4,096 (no drafter).
+
+Tried and not kept (2026-12-01): a register cap on `entry_kernel` as it was (50-113 spilled words: 12.6 → 17.2 ms); L2 prefetch of a later CTA's rows (the entry kernel 10.1 → 11.5-14.1 ms);
+an atomic-free ring of 6 stages and one of 4 for the 192-row expert tiles (the 6 stages flat; 4 stages need 103,568 B of shared memory against 101,376);
+asking for the next tile's counter two stages before a tile ends (so its round trip overlaps them: 4,096 columns +0.2 %, small calls no faster);
+32-column and NVFP4 16-column expert tiles (the 32-column ones slower; 16-column at default widths 64 -0.6 %, 128 +1, 256 +5, 512 +25 %); an L1 prefetch of the bias table (+0.5 ms); transposing the B plane in the producer (37 KB more
+shared memory, does not fit; knock-out ceiling -2.4 ms); 48-column attention tiles; deriving the gate inputs in the down kernel; sub-chunking; a wave's CTAs ordered by KV head (the far kernel is tensor-core-bound).
 
 ---
 

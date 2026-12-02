@@ -1458,23 +1458,44 @@ public:
 
     // ---------------------------------------------------------------- execution
     // A lane's next prefill unit: the prefill chunk, ended at an exact tap the image after the call would not reach
-    // (every chunk gives the same bits). From kWaveUnitFrom positions on, at the default chunk, a unit that does not end
-    // the prompt is kWaveUnit columns, and the last two calls split the remainder evenly (in 64s) where a wave unit
-    // would leave less than kWaveUnitTail: there the prompt attention's cost is the history's, the same for every
-    // tile, and a 4,096-column call's 512 CTAs leave a fourth wave of two CTAs on 170 SMs (one CTA an SM), where 3,968
-    // columns are 496 CTAs in three waves and 31 whole tiles of the projections' 128 columns. Before it a call's
-    // triangle dominates and an extra call costs more than the waves save (engine, 2026-11-29, prefill tok/s against
-    // 4,096-column chunks, BF16 / INT8 KV: pp32768 +1.6 / +2.3 %, pp122880 +10.0 / +11.9 %, pp24576 -0.2 / +0.2 %,
-    // pp16384 and shorter the same calls).
-    static constexpr std::uint32_t kWaveUnit     = 3968;
-    static constexpr std::uint32_t kWaveUnitFrom = 16384;
-    static constexpr std::uint32_t kWaveUnitTail = 2048;
+    // (every chunk gives the same bits). At the default chunk, a prompt of more than one call is cut by the prompt attention's
+    // waves: a call's attention launches 64-column tiles x 8 KV heads of CTAs, one CTA an SM of 170, so 4,096 columns (512 CTAs)
+    // leave a fourth wave of two CTAs where 4,032 (504) take three; a wave costs more with a longer history (wave_ms), and one call more a call's fixed time (2026-12-01, forward test, INT8 KV,
+    // a 4,096-column call against a 4,032-column one: 165.1 against 160.8 ms at history 0, 182.2 against 170.3 at 4,096, 193.3 against 178.1 at 8,192, 215.4 against 194.8 at 16,384, 261 against 227.8 at
+    // 32,768; a 64-column call 24.8 ms; 64 columns cost 2.3 ms of it).
+    static constexpr std::uint32_t kWaveUnit = 4032; // 63 tiles: 504 CTAs, three waves
+    static constexpr std::uint32_t attention_waves(std::uint32_t columns) noexcept { return (8U * ((columns + 63U) / 64U) + 169U) / 170U; }
+    // Milliseconds one more attention wave of a call at `history` positions costs, and one more call.
+    static double wave_ms(std::uint64_t history) noexcept {
+        return history == 0 ? 2.0 : 7.0 + 0.73 * static_cast<double>(history) / 1024.0;
+    }
+    static constexpr double kCallMs = 25.0;
+    // The unit of the default chunk for a lane with `remaining` (more than one chunk) tokens to go after `processed`.
+    static std::uint32_t wave_unit(std::uint64_t processed, std::uint32_t remaining) {
+        constexpr std::uint32_t cap = kDefaultPrefillChunk;
+        const std::uint32_t calls   = (remaining + cap - 1U) / cap; // at least 2
+        if (calls == 2) { // the call after it is the last: the cut that costs the fewest waves, the largest first call of those
+            std::uint32_t best = cap;
+            double best_ms     = 0.0;
+            bool first         = true;
+            for (std::uint32_t c = cap; c + cap >= remaining && c >= 64U; c -= 64U) {
+                const double ms = attention_waves(c) * wave_ms(processed) + attention_waves(remaining - c) * wave_ms(processed + c);
+                if (first || ms < best_ms) { best = c, best_ms = ms, first = false; }
+            }
+            return best;
+        }
+        // Of the calls before the last, how many may be kWaveUnit columns without one more call; the first `forced` may not.
+        const std::uint32_t slack  = calls * cap - remaining;
+        const std::uint32_t spare  = std::min(slack / (cap - kWaveUnit), calls - 1U);
+        const std::uint32_t forced = calls - 1U - spare;
+        double saved               = 0.0;
+        for (std::uint32_t i = 0; i < forced; ++i) { saved += wave_ms(processed + std::uint64_t{i} * cap); }
+        return forced == 0 || saved > kCallMs + wave_ms(processed + remaining) ? kWaveUnit : cap;
+    }
     [[nodiscard]] std::uint32_t prefill_unit(const Lane& lane) const {
         const std::uint32_t remaining = lane.prompt_tokens - lane.processed;
         std::uint32_t chunk           = std::min<std::uint32_t>(o_.prefill_chunk, remaining);
-        if (o_.prefill_chunk == kDefaultPrefillChunk && lane.processed >= kWaveUnitFrom && remaining > chunk) {
-            chunk = remaining - kWaveUnit >= kWaveUnitTail ? kWaveUnit : (remaining / 2 + 63U) / 64U * 64U;
-        }
+        if (o_.prefill_chunk == kDefaultPrefillChunk && remaining > chunk) { chunk = wave_unit(lane.processed, remaining); }
         for (const runtime::prefix_cache::PlannedTap& tap : lane.prefix.taps) {
             if (tap.placement != runtime::prefix_cache::TapPlacement::Exact || tap.position <= lane.processed) { continue; }
             if (tap.position + capture_reach() < lane.processed + chunk) { chunk = tap.position - lane.processed; }
