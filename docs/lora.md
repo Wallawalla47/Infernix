@@ -108,10 +108,17 @@ to `out_proj`'s output, as PEFT adds them.
 
 ## Inkling 2
 
-Inkling 2 Mini takes an adapter on its text layers' linear projections. No public adapter for this model exists yet,
-so the module paths below are derived from the Transformers implementation (`modeling_inkling2_loop.py`) and have not
-been checked against a real adapter's files. Paths start `model.language_model.layers.N.` (or a text-only export's
-`model.layers.N.`):
+Inkling 2 Mini takes an adapter on its text layers' linear projections. The module paths below are the Transformers
+implementation's (`modeling_inkling2_loop.py`), checked on 2026-12-01 against public adapters:
+[harness-hub/Inkling-2-Mini-pi-adapted](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted) (rank 32, its
+q/k/v/o projections) was loaded and its effect on every layer compared with a CPU implementation of PEFT's arithmetic
+on the same weights. Of the 36 repositories on Hugging Face that then held a PEFT adapter of the base model with
+`adapter_config.json` and `adapter_model.safetensors` at their root, the module names in the headers of 11 are all in
+this table. The other 25 name modules this loader refuses: most carry the original checkpoint's names (`attn.wq_du`,
+`attn.wo_ud`, ..., written by other training frameworks), which Infernix does not read, and some adapt the routed
+experts, the output head or token embeddings. Some repositories hold a second copy under other names: in the one above,
+the folder `vllm/` holds the same factors under vLLM's names (refused); give `--lora` the files at the root. Paths
+start `model.language_model.layers.N.` (or a text-only export's `model.layers.N.`):
 
 | Module | Maps | Where |
 |---|---|---|
