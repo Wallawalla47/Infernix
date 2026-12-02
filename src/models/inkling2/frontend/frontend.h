@@ -105,6 +105,9 @@ public:
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
     [[nodiscard]] std::string detokenize(std::span<const TokenId> token_ids) const;
     [[nodiscard]] std::string detokenize_bytes(std::span<const TokenId> token_ids) const;
+    // The output positions a thinking budget needs past itself with this frontend's control (PromptSummary::
+    // thinking_close_tokens; the same count validate_generation_capacity checks).
+    [[nodiscard]] std::uint32_t thinking_close_tokens() const noexcept;
     // The chat's ids and which of them the model writes: every assistant message, from its first <|message_model|>
     // through its <|content_model_end_sampling|> (the template's generation blocks; no other role writes either).
     [[nodiscard]] ChatTokens tokenize_chat(PromptInput input) const;

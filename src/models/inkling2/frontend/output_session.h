@@ -93,6 +93,13 @@ private:
     std::vector<ToolCallDelta> tool_calls_;
 };
 
+// The output positions a thinking budget needs past itself with a control of `control_tokens` (PromptSummary::
+// thinking_close_tokens): the thinking block's two-token header (<|message_model|><|content_thinking|>), which the
+// budget does not count, the control and one model token after it. validate_generation_capacity refuses less.
+[[nodiscard]] constexpr std::uint32_t thinking_close_tokens(std::size_t control_tokens) noexcept {
+    return static_cast<std::uint32_t>(2U + control_tokens + 1U);
+}
+
 class OutputSession {
 public:
     struct Settings {

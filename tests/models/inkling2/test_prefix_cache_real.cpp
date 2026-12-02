@@ -27,6 +27,8 @@
 // 14. Next-turn prefill (INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY runs it alone): the idle pass prefills a finished turn's
 //     history, the next turn resumes at its end as an uncached run, and a request arriving mid-pass is admitted; the
 //     default route, DSpark (auto) and the reproducible route.
+// 15. Lineage supersession (INFERNIX_INKLING2_PREFIX_LINEAGE_ONLY runs it alone): with the Host tier full, a
+//     conversation's third turn resumes at its second turn's snapshot, not at the first one it superseded.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
@@ -375,6 +377,60 @@ void next_turn(const std::filesystem::path& artifact, int route) {
     engine.stop();
 }
 
+// 15. Lineage supersession (hybrid-prefix-cache-spec §9.3; INFERNIX_INKLING2_PREFIX_LINEAGE_ONLY runs it alone): a
+//     continuing turn's first capture supersedes the snapshot it resumed from, so a full Host tier gives that source up
+//     before the lineage's newer state. A Host tier of about two prompts: a 2,000-token prompt (S1), its continuation
+//     by 200 tokens resumed from S1 (S2), then unrelated prompts until the tier evicts its first snapshot; the
+//     conversation's third turn resumes at S2. Without the supersession the source's hit outranked S2, the first
+//     eviction took S2 and the third turn resumed at S1 (agentic sessions resumed turns back, 2026-12-02).
+void lineage(const std::filesystem::path& artifact) {
+    using infernix::KvCacheStorage;
+    // One prompt's Host bytes (its snapshot's image and tail, and its blocks), measured on a probe Engine.
+    std::uint64_t one = 0;
+    {
+        infernix::Engine probe(cache_options(artifact, KvCacheStorage::Int8Group64, 4096, kContext));
+        (void)probe.generate(probe.prepare_tokens(long_prompt(probe, 2000, 71)), infernix::test::resume_probe_request(1, true));
+        one = probe.runtime_stats().hybrid_host_used_bytes;
+        probe.stop();
+    }
+    require(one != 0, "lineage: the probe prompt left nothing on the Host tier");
+    infernix::EngineOptions options = cache_options(artifact, KvCacheStorage::Int8Group64, 4096, kContext);
+    options.context_cache.host_capacity_bytes = static_cast<std::size_t>(one * 5 / 2);
+    infernix::Engine engine(options);
+    Tokens turn = long_prompt(engine, 2000, 71);
+    (void)engine.generate(engine.prepare_tokens(turn), infernix::test::resume_probe_request(1, true));
+    const Tokens second = long_prompt(engine, 200, 500);
+    turn.insert(turn.end(), second.begin(), second.end());
+    const infernix::GenerationResult continued =
+        engine.generate(engine.prepare_tokens(turn), infernix::test::resume_probe_request(1, true));
+    require(continued.reused_prompt_tokens >= 2000 - 64, "lineage: the second turn did not resume from the first");
+    const std::size_t second_turn = turn.size();
+    // Unrelated prompts until the Host tier gives up its first snapshot (the tier's slabs round its size up, so the
+    // count is not fixed): that eviction decides between the source and its successor.
+    const infernix::RuntimeStats before = engine.runtime_stats();
+    infernix::RuntimeStats after        = before;
+    int unrelated                       = 0;
+    for (; unrelated < 8 && after.hybrid_host_snapshot_evictions == before.hybrid_host_snapshot_evictions; ++unrelated) {
+        (void)engine.generate(engine.prepare_tokens(long_prompt(engine, 2000, 900 + unrelated)),
+                              infernix::test::resume_probe_request(1, true));
+        after = engine.runtime_stats();
+    }
+    const Tokens third = long_prompt(engine, 200, 700);
+    turn.insert(turn.end(), third.begin(), third.end());
+    const infernix::GenerationResult resumed =
+        engine.generate(engine.prepare_tokens(turn), infernix::test::resume_probe_request(1, true));
+    std::cout << "lineage: Host tier " << *options.context_cache.host_capacity_bytes / 1048576 << " MiB (one prompt "
+              << one / 1048576 << " MiB); " << unrelated << " unrelated prompt(s) evicted "
+              << after.hybrid_host_snapshot_evictions - before.hybrid_host_snapshot_evictions
+              << " snapshot(s); the third turn reused " << resumed.reused_prompt_tokens << " of " << turn.size()
+              << " tokens (the second turn's prompt: " << second_turn << ")\n";
+    require(after.hybrid_host_snapshot_evictions > before.hybrid_host_snapshot_evictions,
+            "lineage: eight unrelated prompts evicted no snapshot (the Host tier is not full: resize the case)");
+    require(resumed.reused_prompt_tokens + 64 >= second_turn,
+            "lineage: the third turn resumed before the second turn's snapshot (the source outlived its successor)");
+    engine.stop();
+}
+
 int main() {
     try {
         const char* artifact = std::getenv("INFERNIX_INKLING2_ARTIFACT");
@@ -396,6 +452,11 @@ int main() {
         if (std::getenv("INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY") != nullptr) {
             for (int route = 0; route < 3; ++route) { next_turn(artifact, route); }
             std::cout << "PASS (the next-turn case alone)\n";
+            return 0;
+        }
+        if (std::getenv("INFERNIX_INKLING2_PREFIX_LINEAGE_ONLY") != nullptr) {
+            lineage(artifact);
+            std::cout << "PASS (the lineage case alone)\n";
             return 0;
         }
         if (std::getenv("INFERNIX_INKLING2_PREFIX_TIMING") != nullptr) {
@@ -711,6 +772,8 @@ int main() {
         ssd_tier(artifact);
         ram_resize(artifact);
         for (int route = 0; route < 3; ++route) { next_turn(artifact, route); }
+        // 15. Lineage supersession.
+        lineage(artifact);
         std::cout << "PASS\n";
         return 0;
     } catch (const std::exception& e) {

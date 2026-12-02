@@ -94,6 +94,9 @@ public:
     [[nodiscard]] std::string detokenize(std::span<const TokenId> token_ids) const;
     // The same ids decoded without the UTF-8 validation a cut window can fail.
     [[nodiscard]] std::string detokenize_bytes(std::span<const TokenId> token_ids) const;
+    // The output positions a thinking budget needs past itself with this frontend's control (PromptSummary::
+    // thinking_close_tokens; the same count validate_generation_capacity checks).
+    [[nodiscard]] std::uint32_t thinking_close_tokens() const;
     [[nodiscard]] ChatTokens tokenize_chat(PromptInput input) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] OutputSession

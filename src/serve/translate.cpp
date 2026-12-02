@@ -429,12 +429,19 @@ std::optional<std::uint32_t> thinking_answer_room_budget(const ServeOptions& ser
 
 std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
                                                     std::optional<std::uint32_t> request_budget,
-                                                    std::uint32_t output_limit) {
+                                                    std::uint32_t output_limit, std::uint32_t close_tokens) {
+    // A budget below the limit that leaves fewer positions than closing the thinking takes: the request could not
+    // close its thinking there (OutputSession::validate_generation_capacity refuses it).
+    const auto cannot_close = [&](std::uint32_t value) {
+        return value < output_limit && output_limit - value < close_tokens;
+    };
     const std::optional<std::uint32_t> room = thinking_answer_room_budget(server, output_limit);
     std::optional<std::uint32_t> budget;
     if (request_budget) {
-        // The client's own budget stands unless the limit would end thinking before it.
-        budget = room && *request_budget >= output_limit ? room : request_budget;
+        // The client's own budget stands unless the limit would end thinking before it, or before thinking could close
+        // at it: the Anthropic API takes any budget below max_tokens (Qwen Code's compaction sends max_tokens - 1).
+        const bool reaches_limit = *request_budget >= output_limit || cannot_close(*request_budget);
+        budget                   = room && reaches_limit ? room : request_budget;
     } else if (server.default_thinking_budget) {
         // The server's default serves every max_tokens a client sends: it never takes the answer's room.
         budget = room ? std::min(*server.default_thinking_budget, *room) : server.default_thinking_budget;
@@ -444,6 +451,13 @@ std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
     // --max-thinking-budget: the server's ceiling on every budget, a client's own included.
     if (server.max_thinking_budget) {
         budget = budget ? std::min(*budget, *server.max_thinking_budget) : server.max_thinking_budget;
+    }
+    // Where no answer room took its place (--no-thinking-answer-room, an output limit below its threshold) or a ceiling
+    // or default landed there, a budget that cannot close comes down to the last one that can: never up, past what the
+    // client or the ceiling allowed. A limit too short for any close leaves the budget at the limit, which ends
+    // thinking first.
+    if (budget && cannot_close(*budget)) {
+        budget = output_limit > close_tokens ? output_limit - close_tokens : output_limit;
     }
     return budget;
 }
@@ -482,7 +496,8 @@ SettledThinking settle_thinking(const GenerationRequest& request, const ServeOpt
     // would otherwise think to the end of the context.
     out.controls.budget = settle_thinking_budget(
         server, request.thinking_budget,
-        effective_output_limit(requested_output_tokens, max_context, prompt.prompt_tokens));
+        effective_output_limit(requested_output_tokens, max_context, prompt.prompt_tokens),
+        prompt.thinking_close_tokens);
     return out;
 }
 

@@ -824,8 +824,7 @@ void OutputSession::validate_generation_capacity(std::uint32_t effective_output_
     }
     const std::uint64_t remaining =
         static_cast<std::uint64_t>(effective_output_tokens) - *impl_->semantic.budget;
-    const std::uint64_t required =
-        static_cast<std::uint64_t>(impl_->thinking_control_tokens->size()) + 1U;
+    const std::uint64_t required = thinking_close_tokens(impl_->thinking_control_tokens->size());
     if (remaining < required) {
         throw std::invalid_argument(
             "effective output capacity after the thinking budget must fit the complete control "

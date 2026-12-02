@@ -427,8 +427,10 @@ void PrefixCache::poll() {
                                                                        c.capture.tail, std::nullopt, std::move(c.image),
                                                                        c.capture.kind);
         if (result.created) { ++counters_.taps_created; }
-        if (c.capture.supersedes && index_->valid(*c.capture.supersedes) &&
-            (!result.snapshot.valid() || *c.capture.supersedes != result.snapshot)) {
+        // Only a published snapshot replaces the source: a publication that made none leaves the source its lineage's
+        // resume point.
+        if (c.capture.supersedes && result.snapshot.valid() && index_->valid(*c.capture.supersedes) &&
+            *c.capture.supersedes != result.snapshot) {
             (void)index_->supersede(*c.capture.supersedes);
         }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }

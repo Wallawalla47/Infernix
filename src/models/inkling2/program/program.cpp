@@ -411,6 +411,10 @@ struct Lane {
         std::vector<runtime::prefix_cache::PlannedTap> taps;
         std::vector<std::uint32_t> frontiers;
         std::uint32_t base = 0; // the frontier the lane was bound at (0: root)
+        // The snapshot the binding resumed from, until the lane's first accepted capture supersedes it (capture_tap):
+        // it then serves only requests diverging before that capture, so a full Host tier gives it up before the
+        // lineage's newer state (hybrid-prefix-cache-spec §9.3). Empty for a root start or once superseded.
+        std::optional<runtime::prefix_cache::SnapshotRef> resume;
         std::vector<runtime::prefix_cache::NodeRef> published;
         std::vector<std::uint64_t> captures;
         std::optional<prefix::RestoreTicket> restore;
@@ -1055,6 +1059,7 @@ public:
             lane.prefix.path    = {};
             lane.prefix.taps    = {};
             lane.prefix.restore.reset();
+            lane.prefix.resume.reset();
             lane.prefix.capture = 0;
         } else {
             lane               = Lane{};
@@ -1198,6 +1203,7 @@ public:
         kv.mapped           = k + (tail_len != 0 ? 1U : 0U);
         lane.prefix.path    = quote.path;
         lane.prefix.base    = quote.frontier;
+        lane.prefix.resume  = quote.snapshot;
         lane.processed      = quote.frontier;
         index.note_hit(quote.snapshot);
         ++prefix_->counters().admissions;
@@ -2715,6 +2721,7 @@ private:
         release_prefix(index);
         release_pages(index);
         const std::span<const TokenId> prompt(lane.tokens.data(), lane.prompt_tokens);
+        lane.prefix.resume.reset(); // the stock pass's source: the cut pass resumes from its own (bind_cut_source)
         lane.prefix.reuse  = reuse && prefix_ != nullptr && !prefix_failed_;
         lane.prefix.saves  = prefix_saves_;
         lane.prefix.extras = cut_extras(std::move(extras), lane.prompt_tokens);
@@ -3389,10 +3396,19 @@ private:
             if (f < F) { below = std::max(below, f); }
         }
         c.claim = resume_point ? pc::kResumePointClaim : prefix_->index().estimate_priority(below, F, !c.tail.empty());
+        // The lane's first accepted prompt capture supersedes the snapshot it resumed from (as Qwen3.8-Flash-Next's
+        // binding does), once it publishes (PrefixCache::poll): the lineage resumes from the newer state, and the source
+        // serves only a request diverging before it, so it goes first when the Host tier is full. Without this, the
+        // source's hits outranked the new snapshot and a full tier evicted the lineage's newest state at every turn
+        // (agentic sessions resumed turns back, 2026-12-02). The lane's later captures stay retained beside it (where
+        // edits and side calls over the history diverge); a pause's endpoint, keyed for its own resume, supersedes none.
+        const bool supersedes = !resume_point && p.resume.has_value();
+        if (supersedes) { c.supersedes = p.resume; }
         const std::uint64_t id = c.id;
         // The path's Device-only blocks go to the Host tier behind the image (the lane's next call waits only for the
         // image).
         if (prefix_->capture(idx, std::move(c), std::span<const pc::NodeRef>(p.path).first(k), device_.stream)) {
+            if (supersedes) { p.resume.reset(); }
             p.capture = id;
             p.captures.push_back(id);
             p.frontiers.push_back(F);

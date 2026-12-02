@@ -636,6 +636,22 @@ form Qwen3.8-Flash-Next's binding takes:
   instead; the lossless route's model (about 0.27 s a call, 3.1 ms a token and 0.89 us a query-key pair) prefers the
   read at any length.
 - **Queue holds** (spec §9.6): the snapshot each queued request would resume from, a paused one's over its ledger.
+- **Supersession** (spec §9.3, as Qwen3.8-Flash-Next's binding): a request's first accepted prompt capture supersedes
+  the snapshot it resumed from once it publishes, so the conversation's next turn resumes from the newer state and a
+  full Host tier gives up the source first; the request's later taps stay retained beside it, a Boundary shared below
+  is not superseded (the index's rule), and a pause's endpoint supersedes nothing. Until 2026-12-02 the binding set no
+  source: every snapshot stayed retained, the source's hit outranked its successor under GDSF, and with the Host tier
+  full a conversation resumed turns back (one live sub-agent session re-prefilled 22-45K tokens a turn from a snapshot
+  six turns old). Measured (2026-12-02, RTX 5090, INT8 KV, four lanes, a 262,144-token pool and a 6 GiB Host tier;
+  ten conversations at once, four of 20 tool turns and 30 sub-agents of 3-6, ~2.2K-token tool results; one run an arm,
+  untimed beside another session's build): continuing turns that resumed short of the previous prompt 45 → 5 of 180,
+  the tokens they prefilled again 108,628 → 10,766, prompt tokens from cache 84.7 → 87.3 %, the median turn 0.90 →
+  0.64 s. The five left are sub-agents' second turns whose first-turn snapshot, ~2K tokens past the shared system
+  block's, GDSF values below the rest. With a pool the lanes outgrow (131,072 tokens, so cached blocks leave the
+  Device): 45 → 7 turns, 147,770 → 86,878 tokens, median turn 0.83 → 0.67 s; but two long conversations lost their one
+  retained snapshot to GDSF aging between turns and resumed at the shared system block, 35K and 39K tokens back,
+  where before the fix no turn fell back more than ~18K (a lineage kept several retained snapshots). Whether to keep
+  a deeper snapshot of a long lineage is open. The prefix cache test's case 15 checks the order.
 - **In-flight coalescing** (spec §12.2, as the Qwen families coalesce; `await_sibling`, 2026-11-26): a fresh request that
   shares more with a lane still prefilling its prompt than the cache serves now waits (no sources; the Engine quotes
   it again at each of the sibling's prefill boundaries) for that lane's snapshot at their divergence: the block

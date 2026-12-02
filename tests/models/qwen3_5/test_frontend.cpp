@@ -3533,6 +3533,10 @@ int test_thinking_budget_control(const Frontend& frontend) {
         }),
         "planning accepted a capacity that cannot fit control plus a post-close model token");
     session.validate_generation_capacity(static_cast<std::uint32_t>(3 + control.size()));
+    // The close size a server settles budgets with (PromptSummary::thinking_close_tokens) is the room this check asks
+    // past the budget of 2.
+    failures += check(frontend.thinking_close_tokens() == control.size() + 1U,
+                      "thinking_close_tokens is not the control plus one post-close model token");
 
     const auto control_decision = session.preview_control(control, 18);
     failures +=

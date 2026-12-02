@@ -313,6 +313,20 @@ int main() {
               "a required tool choice without tools is refused");
         check(!throws([&] { (void)frontend.make_output_session(plain, {}); }), "the default request is accepted");
         {
+            // The close size a server settles budgets with (PromptSummary::thinking_close_tokens) is the room the output
+            // session's capacity check asks past a budget: the block header, the control (<|end_message|>) and a token.
+            const std::uint32_t close = frontend.thinking_close_tokens();
+            const ink::OutputSession budgeted =
+                frontend.make_output_session(plain, {}, {}, infernix::ThinkingControlOptions{.budget = 1000});
+            check(close == 4U, "the canonical control closes in four positions");
+            check(throws([&] { budgeted.validate_generation_capacity(1000U + close - 1U); }) &&
+                      !throws([&] { budgeted.validate_generation_capacity(1000U + close); }) &&
+                      !throws([&] { budgeted.validate_generation_capacity(1000U); }),
+                  "the capacity check's boundary is not the budget plus thinking_close_tokens");
+            const ink::Frontend messaged(resources, {.thinking_budget_message = "Time to answer."});
+            check(messaged.thinking_close_tokens() > close, "--thinking-budget-message did not lengthen the close");
+        }
+        {
             // A strict tool is accepted (its calls' arguments are constrained to its schema), in the rendered form serve
             // passes (render_tool_definition) and bare, as are strict false and no strict field.
             const auto with_tool = [&](const std::string& tool) {

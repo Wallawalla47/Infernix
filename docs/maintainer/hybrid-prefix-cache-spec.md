@@ -44,6 +44,7 @@ be positive, §17); every other value is derived from the rest of the configurat
 | area | state |
 |---|---|
 | §5 index, §9 eviction (device LRU, host superseded-first then GDSF, dead KV), §7.1 tap planner | implemented; host-only unit tests (`infernix_prefix_cache_index_test`) |
+| §9.3 supersession, Inkling 2's binding | implemented 2026-12-02 as Qwen4Exp's (§17: a request's first capture supersedes the snapshot it resumed from); before it the binding superseded nothing and a full Host tier evicted conversations' newest state ([Inkling design](inkling2_mini-design.md#74-prefix-cache) §7.4, measured there); `infernix_inkling2_prefix_cache_real_test` case 15 |
 | §5.4 automatic Device sizing | implemented: with the cache enabled the Main pool is not clamped to `C·L`, and `infernix-serve` defaults `--kv-capacity` to `auto`, so free VRAM becomes Device block cache |
 | §5.4 unified Host slab pool | implemented: KV blocks, snapshot images (split over slabs) and snapshot tails share one pinned pool; GDSF and the dead-KV sweep decide the split at run time |
 | §6 admission as the Engine's binding transaction | implemented: staging reserves the first unit's Device pages and the state slot, Host restores run on a dedicated restore stream, and completion forks the lane at once; its Device work queues behind the copies it reads, layer by layer (§6.4, §6.5, §12.1). Later units reserve incrementally; preemption recovers by Replay (§9.5) |

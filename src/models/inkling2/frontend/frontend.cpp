@@ -636,6 +636,10 @@ std::string Frontend::detokenize_bytes(std::span<const TokenId> token_ids) const
     return impl_->tokenizer->decode_bytes(token_ids);
 }
 
+std::uint32_t Frontend::thinking_close_tokens() const noexcept {
+    return inkling2::thinking_close_tokens(impl_->thinking_control->size());
+}
+
 ChatTokens Frontend::tokenize_chat(PromptInput input) const {
     Rendered rendered = render(input, std::numeric_limits<std::size_t>::max());
     ChatTokens out;
