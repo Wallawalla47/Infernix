@@ -67,6 +67,12 @@ using infernix::Weight;
 // p (1 - p), so a bound taken over mostly saturated positions is no bound at p = 1/2); its floor is the probability
 // floor's value at p = 1/2. Saturated confidences keep the probability bound. (Log-odds since 2026-12-02: the
 // probability bound came from positions near 0 or 1 and failed a drafter whose kernels were unchanged since it passed.)
+// The log-odds bound is 2 sqrt(2) times the sensitivity, not 2: the drafter's roundings and the rounded oracle's are two
+// independent realizations of the same rounding noise, each about one sensitivity from the exact value, so their
+// difference spreads sqrt(2) times as far as either. (2026-12-02: at twice, one position whose two realizations fell on
+// opposite sides of the exact value, 0.146 apart, failed a bound of 0.123; the drafter's head, candidates and selector
+// were exact on its own final hidden state, which was 0.8 to 1.7 % from the exact oracle's, the rounded oracle's 0.7
+// to 1.3 %.)
 constexpr double kMarginFloor     = 0.02;
 constexpr double kConfidenceFloor = 0.01;
 constexpr double kLogOddsFloor    = 4 * kConfidenceFloor;
@@ -604,7 +610,7 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
                 static_cast<double>(shared) / (kLanes * kK));
     const double margin_tolerance     = std::max(kMarginFloor, 2.0 * edge_sensitivity);
     const double confidence_tolerance = std::max(kConfidenceFloor, 2.0 * confidence_sensitivity);
-    const double log_odds_tolerance   = std::max(kLogOddsFloor, 2.0 * log_odds_sensitivity);
+    const double log_odds_tolerance   = std::max(kLogOddsFloor, 2.0 * std::sqrt(2.0) * log_odds_sensitivity);
     std::printf("%s: the oracle's rounding sensitivity: edges %.4f, confidence %.4f, unsaturated log-odds %.4f (%d of %d "
                 "positions' argmax changes); judged margin > %.4f, log-odds within %.4f (saturated confidence within "
                 "%.4f)\n",

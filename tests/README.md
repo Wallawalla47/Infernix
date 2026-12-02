@@ -658,7 +658,8 @@ BF16, Q8 and NVFP4 weights the oracle decodes on the host; `INFERNIX_INKLING2_DF
 mathematics on the real context features of two of the repository's documents (700 and 2,300 tokens, read from an
 Engine prefill through a test seam): where the oracle's own BF16 roundings leave its argmax and its margin above twice
 their effect, the draft must be its argmax, and the confidence within twice the roundings' effect (as log-odds where it
-lies within 1e-4 of neither 0 nor 1, since a probability's change shrinks near them; saturated, as a probability), with
+lies within 1e-4 of neither 0 nor 1, since a probability's change shrinks near them, and within 2√2 times their effect,
+since the drafter's roundings and the oracle's are two independent realizations of them; saturated, as a probability), with
 the text head and with `--lm-head-draft`. Through the Engine every request (greedy, top-20 and whole-vocabulary sampling, C = 1, 2, 4
 and 8, graphs and eager, with and without `--lm-head-draft`, a prefix-cache resume) must give plain decoding's tokens;
 then acceptance gates: a request beside three others drafts as alone (within 0.05), the commit-written rings serve at
