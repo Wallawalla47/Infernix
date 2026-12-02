@@ -1144,9 +1144,16 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
         i = end;
     }
     if (!ranges.empty()) {
-        releases_.push_back(worker.post([buffer = unpinned_.get(), ranges = std::move(ranges)] {
+        const auto decommit = [buffer = unpinned_.get(), ranges = std::move(ranges)] {
             for (const auto& [offset, length] : ranges) { buffer->decommit(offset, length); }
-        }));
+        };
+        // A job the worker could not take (an allocation failing under the very memory pressure a shrink answers)
+        // runs here instead: the records already left the free list and their keys, so they leave the memory too.
+        std::future<void> job;
+        try {
+            job = worker.post(decommit);
+        } catch (...) { decommit(); }
+        if (job.valid()) { releases_.push_back(std::move(job)); }
     }
     unpinned_decommitted_.insert(unpinned_decommitted_.end(), given.begin(), given.end());
     return released;
@@ -1177,9 +1184,15 @@ std::uint64_t HostExpertTier::shrink_pinned(std::uint64_t bytes, HostMemoryWorke
     if (!memory.empty()) {
         // The device has completed every kernel that read the slots (the caller's guarantee) and the next round reads
         // the record table without them.
-        releases_.push_back(worker.post([release = options_.release, memory = std::move(memory)] {
+        const auto free_chunks = [release = options_.release, memory = std::move(memory)] {
             for (void* p : memory) { release(p); }
-        }));
+        };
+        // A job the worker could not take runs here instead: the chunks already left the tier, so their memory goes.
+        std::future<void> job;
+        try {
+            job = worker.post(free_chunks);
+        } catch (...) { free_chunks(); }
+        if (job.valid()) { releases_.push_back(std::move(job)); }
     }
     if (released > 0) {
         // The ring lost slots: the agent's copy follows (no round is open, so no ticket holds a ring slot).
@@ -1233,26 +1246,36 @@ std::uint64_t HostExpertTier::begin_growth(std::uint64_t bytes, HostMemoryWorker
         asked += take * record;
     }
     if (chunks.empty() && ranges.empty()) { return 0; }
-    growth_pins_chunks_ = !chunks.empty();
-    growth_ = worker.post([allocate = options_.allocate, release = options_.release, chunks = std::move(chunks),
-                           buffer = unpinned_.get(), ranges = std::move(ranges)] {
-        Growth out;
-        for (const auto& [index, length] : chunks) {
-            auto* p = static_cast<std::byte*>(allocate(static_cast<std::size_t>(length)));
-            if (p == nullptr) { break; } // the OS refuses to page-lock more now
-            if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
-                release(p);
-                for (const auto& chunk : out.chunks) { release(chunk.second); } // none is linked
-                throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+    const bool pins_chunks = !chunks.empty();
+    try {
+        growth_ = worker.post([allocate = options_.allocate, release = options_.release, chunks = std::move(chunks),
+                               buffer = unpinned_.get(), ranges = std::move(ranges)] {
+            Growth out;
+            for (const auto& [index, length] : chunks) {
+                auto* p = static_cast<std::byte*>(allocate(static_cast<std::size_t>(length)));
+                if (p == nullptr) { break; } // the OS refuses to page-lock more now
+                if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
+                    release(p);
+                    for (const auto& chunk : out.chunks) { release(chunk.second); } // none is linked
+                    throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+                }
+                out.chunks.emplace_back(index, p);
             }
-            out.chunks.emplace_back(index, p);
-        }
-        for (const Range& range : ranges) {
-            if (!buffer->recommit(range.offset, range.length)) { break; } // the OS refuses to commit more now
-            out.records += range.records;
-        }
-        return out;
-    });
+            for (const Range& range : ranges) {
+                if (!buffer->recommit(range.offset, range.length)) { break; } // the OS refuses to commit more now
+                out.records += range.records;
+            }
+            return out;
+        });
+    } catch (...) {
+        // A growth the worker could not take (an allocation failing under memory pressure) did not start: its records
+        // stay decommitted, as link_growth leaves those of a growth that failed, and the RAM monitor hears that the
+        // tier took nothing (a refused growth: the next attempt waits longer).
+        unpinned_decommitted_.insert(unpinned_decommitted_.end(), recommitting_.begin(), recommitting_.end());
+        recommitting_.clear();
+        return 0;
+    }
+    growth_pins_chunks_ = pins_chunks;
     return asked;
 }
 
