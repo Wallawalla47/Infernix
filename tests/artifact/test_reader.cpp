@@ -195,6 +195,9 @@ void invalid_directories() {
     bad([](Json& root) { root["objects"][1]["offset"] = 4; });
     bad([](Json& root) { root["objects"][2]["id"] = "q5"; });
     bad([](Json& root) { root["files"][1]["path"] = "../other"; });
+#ifdef _WIN32
+    bad([](Json& root) { root["files"][1]["path"] = "C:other"; }); // the C: drive's current folder, not the entry's
+#endif
     bad([](Json& root) { root["files"][1]["payload_bytes"] = 1.5; });
     bad([](Json& root) { root["components"]["text"]["resources"]["tokenizer.json"] = "q5"; });
     rejects([] { (void)parse_json("{\"a\":{\"x\":1,\"x\":2}}", "duplicate"); },

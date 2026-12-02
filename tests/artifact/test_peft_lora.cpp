@@ -255,6 +255,18 @@ void safetensors_validation() {
     rejects([&] { SafetensorsFile f(file); }, "'a'", "shape against bytes");
     write_safetensors(file, two, [](Json& h) { h["a"]["dtype"] = "Q9"; });
     rejects([&] { SafetensorsFile f(file); }, "'a'", "unknown dtype");
+    // Members of the wrong type are refused naming the tensor (nlohmann's type error named neither it nor the file),
+    // and a fractional extent is not truncated to a shape the bytes happen to match (2.5 x 2 read as 2 x 2).
+    write_safetensors(file, two, [](Json& h) { h["a"]["dtype"] = 7; });
+    rejects([&] { SafetensorsFile f(file); }, "'a': dtype is not a string", "a numeric dtype");
+    write_safetensors(file, two, [](Json& h) { h["a"]["shape"] = "2,2"; });
+    rejects([&] { SafetensorsFile f(file); }, "'a': shape is not a list", "a string shape");
+    write_safetensors(file, two, [](Json& h) { h["a"]["shape"] = Json::array({2.5, 2}); });
+    rejects([&] { SafetensorsFile f(file); }, "'a': shape is not a list", "a fractional extent");
+    write_safetensors(file, two, [](Json& h) { h["a"]["shape"] = Json::array({-2, -2}); });
+    rejects([&] { SafetensorsFile f(file); }, "'a': shape is not a list", "a negative extent");
+    write_safetensors(file, two, [](Json& h) { h["b"]["data_offsets"] = Json::array({"16", "24"}); });
+    rejects([&] { SafetensorsFile f(file); }, "'b': data_offsets is not a [begin, end] pair", "string data offsets");
     // A shape whose element count wraps 64 bits (2^62 x 4 F32 elements read as 0) stated with no bytes.
     write_safetensors(file, two, [](Json& h) {
         h["z"] = {{"dtype", "F32"}, {"shape", {std::uint64_t{1} << 62, 4}}, {"data_offsets", {24, 24}}};

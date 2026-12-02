@@ -6,8 +6,8 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -82,23 +82,33 @@ void read_table(const nlohmann::json& table, const std::string& what, const std:
     }
 }
 
+// A direction file's `rows` rows of hidden_size float32 values, refused by its size before any byte is read (a
+// sidecar naming the wrong file, however large, is not read whole first). `what` names the file in the refusals.
+std::vector<float> read_rows(const std::filesystem::path& path, const std::size_t rows, const std::uint32_t hidden_size,
+                             const std::string& what) {
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    std::ifstream bin(path, std::ios::binary);
+    if (error || !bin) { fail(what + " not found: " + path.string()); }
+    const std::size_t want = rows * hidden_size * sizeof(float);
+    if (size != want) {
+        fail(path.filename().string() + " is " + std::to_string(size) + " B, expected " + std::to_string(want) +
+             " B for " + std::to_string(rows) + " row(s) of " + std::to_string(hidden_size) + " float32");
+    }
+    std::vector<float> values(want / sizeof(float));
+    if (!bin.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(want))) {
+        fail(path.filename().string() + " could not be read whole");
+    }
+    return values;
+}
+
 // Reads the direction bytes and normalizes them row by row. A shared direction is one row; a
 // per-layer stack is n_layers rows of hidden_size floats each. `required[r]` says whether row r is
 // read by a cut: a required row that is non-finite or far from unit fails the boot; an unrequired one is
 // zeroed and carried, so a short stack still loads for the layers that do use it.
 void read_direction(const std::filesystem::path& path, const std::uint32_t rows, const std::uint32_t hidden_size,
                     const std::vector<bool>& required, std::vector<float>& d) {
-    std::ifstream bin(path, std::ios::binary);
-    if (!bin) { fail("direction file not found: " + path.string()); }
-    std::vector<char> bytes((std::istreambuf_iterator<char>(bin)), std::istreambuf_iterator<char>());
-    const std::size_t want = static_cast<std::size_t>(rows) * hidden_size * sizeof(float);
-    if (bytes.size() != want) {
-        fail(path.filename().string() + " is " + std::to_string(bytes.size()) + " B, expected " +
-             std::to_string(want) + " B for " + std::to_string(rows) + " row(s) of " +
-             std::to_string(hidden_size) + " float32");
-    }
-    d.resize(want / sizeof(float));
-    std::memcpy(d.data(), bytes.data(), bytes.size());
+    d = read_rows(path, rows, hidden_size, "direction file");
 
     for (std::uint32_t row = 0; row < rows; ++row) {
         const bool required_row = row < required.size() && required[row];
@@ -189,16 +199,7 @@ AblateSidecar::Gate read_gate(const nlohmann::json& g, const std::filesystem::pa
     gate.calibration = g.at("calibration").get<std::string>();
     if (!g.contains("direction_file") || !g.at("direction_file").is_string()) { fail("gate.direction_file must be a string"); }
     const std::filesystem::path path = beside(json_path, g.at("direction_file").get<std::string>(), "gate.direction_file");
-    std::ifstream bin(path, std::ios::binary);
-    if (!bin) { fail("gate direction file not found: " + path.string()); }
-    std::vector<char> bytes((std::istreambuf_iterator<char>(bin)), std::istreambuf_iterator<char>());
-    const std::size_t want = gate.layers.size() * hidden_size * sizeof(float);
-    if (bytes.size() != want) {
-        fail(path.filename().string() + " is " + std::to_string(bytes.size()) + " B, expected " + std::to_string(want) +
-             " B (" + std::to_string(gate.layers.size()) + " row(s) of " + std::to_string(hidden_size) + " float32)");
-    }
-    gate.direction.resize(want / sizeof(float));
-    std::memcpy(gate.direction.data(), bytes.data(), bytes.size());
+    gate.direction = read_rows(path, gate.layers.size(), hidden_size, "gate direction file");
     for (std::size_t r = 0; r < gate.layers.size(); ++r) {
         double norm = 0.0;
         for (std::uint32_t h = 0; h < hidden_size; ++h) {

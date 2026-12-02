@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 from math import prod
+from pathlib import Path
 from typing import ClassVar, Mapping, Sequence, TypeAlias
 
 from .layouts import align_up, encoded_size, get_layout
@@ -272,7 +273,17 @@ def _files(values: object, entry_name: str | None) -> tuple[FileRecord, ...]:
                 raise ArtifactError("files[0].path must be null")
         else:
             name = identifier(name, f"files[{index}].path")
-            if name in (".", "..") or "/" in name or "\\" in name or name in seen:
+            # A name the platform reads as a path is no sibling (Windows: "C:part" is on the C: drive's current
+            # folder), as the C++ reader refuses it too.
+            as_path = Path(name)
+            if (
+                name in (".", "..")
+                or "/" in name
+                or "\\" in name
+                or as_path.anchor
+                or as_path.name != name
+                or name in seen
+            ):
                 raise ArtifactError(
                     f"files[{index}]: invalid or duplicate sibling filename {name!r}"
                 )

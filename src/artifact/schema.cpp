@@ -3,6 +3,7 @@
 #include "core/weight_view.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <set>
 #include <unordered_set>
 
@@ -224,8 +225,12 @@ void parse_files(Directory& out, const Json& files, std::string_view entry_name)
         } else {
             file.path        = require_id(value.at("path"), "file path");
             const auto& path = *file.path;
+            // A name the platform reads as a path is no sibling: Windows joins "C:part" to no folder of the entry's
+            // (the C: drive's current folder instead), as Reader::file_path would.
+            const std::filesystem::path name(path);
             if (path == "." || path == ".." || path.find('/') != std::string::npos ||
-                path.find('\\') != std::string::npos || !names.insert(path).second) {
+                path.find('\\') != std::string::npos || name.has_root_path() || name != name.filename() ||
+                !names.insert(path).second) {
                 throw ArtifactError("invalid or duplicate sibling filename: " + path);
             }
         }

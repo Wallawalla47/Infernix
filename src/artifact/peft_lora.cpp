@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <regex>
 #include <sstream>
@@ -241,6 +242,10 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
                                 "' has lora_A [" + std::to_string(a.shape[0]) + ", " + std::to_string(a.shape[1]) +
                                 "] and lora_B [" + std::to_string(b.shape[0]) + ", " + std::to_string(b.shape[1]) +
                                 "], whose ranks differ");
+        }
+        if (a.shape[0] > std::numeric_limits<std::uint32_t>::max()) { // the narrowing below would read another rank
+            throw ArtifactError("LoRA adapter " + weights.string() + " is refused: module '" + module + "' has rank " +
+                                std::to_string(a.shape[0]) + ", past the 32-bit ranks Infernix reads");
         }
         PeftLoraModule m;
         m.module   = module;

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -85,6 +86,26 @@ def test_single_file_known_header_payload_and_refs(tmp_path):
         assert reader.read_range(reader.payload_bytes, 0) == b""
         with pytest.raises(ArtifactError, match="exceeds payload"):
             reader.read_range(reader.payload_bytes, 1)
+
+
+def test_sibling_name_the_platform_reads_as_a_path_is_refused(tmp_path):
+    path = tmp_path / "large.ninfer"
+    payload = bytes(range(251)) * 110
+    with ArtifactWriter(
+        path,
+        [ResourceSpec("data", len(payload))],
+        components={"text": {"config": {}, "resources": {"data": "data"}}},
+        bindings={},
+        max_file_bytes=12288,
+    ) as writer:
+        writer.write_object("data", (payload,))
+        directory = writer.directory.to_json()
+    directory["files"][1]["path"] = "C:large.ninfer.part-0001"
+    if os.name == "nt":  # the C: drive's current folder there, not the entry's
+        with pytest.raises(ArtifactError, match="sibling filename"):
+            parse_directory(directory, entry_name=path.name)
+    else:  # a file name like any other
+        parse_directory(directory, entry_name=path.name)
 
 
 def test_shards_use_recorded_names_and_open_only_when_needed(tmp_path):

@@ -105,13 +105,18 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path)
             fail("needs dtype, shape and data_offsets");
         }
         SafetensorsTensor tensor;
+        // Each member's type is checked before it is read: nlohmann's own error would name neither the file nor the
+        // tensor, and a fractional extent would be truncated to another shape.
+        if (!entry.at("dtype").is_string()) { fail("dtype is not a string"); }
         tensor.dtype = entry.at("dtype").get<std::string>();
         const std::uint64_t element_bytes = safetensors_dtype_bytes(tensor.dtype);
         if (element_bytes == 0) { fail("unknown dtype " + tensor.dtype); }
+        if (!entry.at("shape").is_array()) { fail("shape is not a list of nonnegative integers"); }
         // The element count is checked as it is formed: a product that wraps would read as a small (or zero) count
         // and pass the data range check below.
         std::uint64_t count = 1;
         for (const auto& extent : entry.at("shape")) {
+            if (!extent.is_number_unsigned()) { fail("shape is not a list of nonnegative integers"); }
             const std::uint64_t value = extent.get<std::uint64_t>();
             if (value != 0 && count > std::numeric_limits<std::uint64_t>::max() / value) {
                 fail("its shape's element count exceeds 64 bits");
@@ -120,7 +125,10 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path)
             tensor.shape.push_back(value);
         }
         const auto& offsets = entry.at("data_offsets");
-        if (!offsets.is_array() || offsets.size() != 2) { fail("data_offsets is not a [begin, end] pair"); }
+        if (!offsets.is_array() || offsets.size() != 2 || !offsets[0].is_number_unsigned() ||
+            !offsets[1].is_number_unsigned()) {
+            fail("data_offsets is not a [begin, end] pair of nonnegative integers");
+        }
         const std::uint64_t begin = offsets[0].get<std::uint64_t>(), end = offsets[1].get<std::uint64_t>();
         if (end < begin || end > data_bytes) { fail("data_offsets lie outside the data section"); }
         if (tensor.elements() > std::numeric_limits<std::uint64_t>::max() / element_bytes ||

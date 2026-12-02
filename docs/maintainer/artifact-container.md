@@ -199,7 +199,9 @@ describe continuation volumes.
 ```
 
 A continuation path is a non-empty file name taken as its original character sequence; it contains no
-`/`, `\\` or U+0000, and the name is not `.` or `..`. Continuation file names are distinct from one
+`/`, `\\` or U+0000, the name is not `.` or `..`, and the reading platform takes it as a file name, not a
+path (on Windows a drive prefix such as `C:part` names a folder on that drive, so such a name is refused
+there). Continuation file names are distinct from one
 another and differ from the name of the entry file being opened. The directory can be moved as a whole.
 
 The numerical example above takes entry_payload_start=65536, so the entry file is exactly
