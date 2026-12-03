@@ -1106,11 +1106,13 @@ INFERNIX_OP_TEST(gated_delta_net) {
     failures += fp16_accumulate_case({"unit beta", 1, 3, 257, true}, 14657U, InputPattern::UnitBeta);
 
     // Call cuts on the prefill chunk grid (multiples of 64) leave both chunked arithmetics' bits unchanged
-    // (split_bits_case): the Flash-Next and 27B geometries, a cut at a chunk boundary and three calls.
+    // (split_bits_case): the Flash-Next and 27B geometries, cuts at 512-multiples and at 64-multiples off them (one
+    // chunk in, and three cuts of which the last leaves one chunk and one token).
     for (const auto arithmetic : {ops::GdnChunkArithmetic::Compensated, ops::GdnChunkArithmetic::Fp16Accumulate}) {
         for (const auto geometry : {Geometry{"flash-next", 16, 32, 2049}, Geometry{"qwen-27b", 16, 48, 2049}}) {
             const Case split_case{geometry.name, geometry.qk_heads, geometry.value_heads, geometry.tokens, true};
-            for (const auto& cuts : {std::vector<int>{1024}, std::vector<int>{512, 1536}}) {
+            for (const auto& cuts : {std::vector<int>{1024}, std::vector<int>{512, 1536}, std::vector<int>{64},
+                                     std::vector<int>{192, 1088, 1984}}) {
                 if (split_bits_case(split_case, cuts, 93000U + geometry.value_heads, arithmetic) != 0) {
                     std::cerr << "GDN split " << geometry.name << ": call cuts on the chunk grid changed the bits\n";
                     ++failures;
