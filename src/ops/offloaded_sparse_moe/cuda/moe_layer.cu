@@ -2215,13 +2215,16 @@ struct CpuPlanShared : CpuPlanColumns<Named> {
     // cpu_plan_body ranks at most kChunks chunks of kThreads jobs: the dispatch's 1,024 experts
     // (moe_dispatch requires at most kDispatchThreads), so every call fits.
     static constexpr int kChunks    = kDispatchThreads / kThreads;
-    int take[kCats + 1], first_slot[kCats + 1];
+    int take[kCats + 1], first_slot[kCats + 1], skip[kCats + 1];
     int slot_first[offloaded_moe::kMaxCpuJobs];         // a chosen job's first dispatch entry
     int chosen;
     // Each (chunk, warp)'s misses of each category, then their exclusive prefix in (chunk, warp)
-    // order; each (chunk, warp)'s host-memory misses; a chosen job's width.
+    // order; each (chunk, warp)'s host-memory misses; per-warp wide (> max_width) pinned GPU misses
+    // for the fused multiplicity planner; a chosen job's width.
     int chunk_misses[kChunks][kWarps][kCats + 1];
     int chunk_host[kChunks][kWarps];
+    int warp_wide_jobs[kWarps];
+    int warp_wide_cols[kWarps];
     std::int8_t slot_width[offloaded_moe::kMaxCpuJobs];
 };
 
@@ -2262,6 +2265,11 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
     const int chunks      = (jobs + kThreads - 1) / kThreads; // at most kChunks (cpu_plan)
     const int max_width   = channel.max_job_columns;
     const int cap = channel.wide_from > 0 && columns >= channel.wide_from ? channel.wide_jobs : channel.max_jobs;
+    // Fused multiplicity-aware greedy PCIe-vs-CPU split (INFERNIX_TMP_MULT_MISS_PLAN): runs in
+    // place inside this same CTA (fused in route_dispatch_plan_kernel up to kRouteDispatchColumns,
+    // or in cpu_plan_kernel for wider decode/verification calls) with no host feeder and no scratch
+    // copy whenever the caller wires plan_cost_params.
+    const bool mult_plan = source.plan_cost_params != nullptr;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (int j = threadIdx.x; j < max_jobs; j += kThreads) { cpu_flags[j] = 0; }
     if constexpr (!Named) {
@@ -2270,6 +2278,7 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
     }
     // A job's category (0: not a CPU candidate) | its rank among its warp's jobs of that category << 8.
     int packed[kChunks];
+    int local_wide_jobs = 0, local_wide_cols = 0;
 #pragma unroll
     for (int q = 0; q < kChunks; ++q) {
         packed[q] = 0;
@@ -2292,6 +2301,29 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                 }
                 if (tail) {
                     cpu_flags[j] = 2;
+                } else if (mult_plan) {
+                    // Live VRAM and pinned-RAM residency come from source.frames and source.host_table.
+                    // Categories 1..kWidths: forced CPU (kHostUnpinned, or SSD without a fetch channel).
+                    // Categories kWidths+1..2*kWidths: pinned RAM misses split greedily by descending multiplicity.
+                    const bool pinned_host = source.host_table == nullptr || source.host_table[expert] != nullptr;
+                    const bool fits_cpu    = count <= max_width && moe::route_count(dispatch, expert) <= moe::kMaxColumns;
+                    if (pinned_host) {
+                        host_miss = true;
+                        if (fits_cpu) {
+                            cat = kWidths + count;
+                        } else {
+                            ++local_wide_jobs;
+                            local_wide_cols += count;
+                        }
+                    } else {
+                        const bool unpinned =
+                            source.plan_tiers != nullptr && expert < offloaded_moe::kPlanExpertsPerLayer &&
+                            source.plan_tiers[expert].tier ==
+                                static_cast<std::uint8_t>(offloaded_moe::ExpertTier::kHostUnpinned);
+                        if ((unpinned || source.fetch.request == nullptr) && fits_cpu) {
+                            cat = count;
+                        }
+                    }
                 } else {
                     const bool ssd = source.host_table != nullptr && source.host_table[expert] == nullptr;
                     host_miss      = !ssd;
@@ -2314,6 +2346,14 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
         if (lane == 0) { sm.chunk_host[q][warp] = __popc(host_ballot); }
         packed[q] = cat | rank << 8;
     }
+    if (mult_plan) {
+        const int wj = __reduce_add_sync(0xFFFFFFFFU, local_wide_jobs);
+        const int wc = __reduce_add_sync(0xFFFFFFFFU, local_wide_cols);
+        if (lane == 0) {
+            sm.warp_wide_jobs[warp] = wj;
+            sm.warp_wide_cols[warp] = wc;
+        }
+    }
     plan_barrier<Named>();
     if (warp == 0) {
         // Lane c in [1, kCats]: category c's counts become exclusive prefixes in (chunk, warp) order
@@ -2329,51 +2369,136 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                 }
             }
         }
-        int misses = 0;
-        for (int i = lane; i < chunks * kWarps; i += 32) { misses += sm.chunk_host[i / kWarps][i % kWarps]; }
-        misses = __reduce_add_sync(0xFFFFFFFFU, misses);
-        int incl = total; // inclusive prefix of the totals over categories (lane 0 holds none)
+        if (mult_plan) {
+            // Store per-category totals into sm.take[1..kCats] for lane 0's greedy cost-equalizing split.
+            if (lane >= 1 && lane <= kCats) { sm.take[lane] = total; }
+            __syncwarp();
+            if (lane == 0) {
+                const offloaded_moe::MissCostParams cfg = *source.plan_cost_params;
+                const int eff_cap     = cfg.max_cpu_jobs != 0 ? min(cap, static_cast<int>(cfg.max_cpu_jobs)) : cap;
+                const int eff_col_cap = cfg.max_cpu_job_columns != 0
+                                            ? min(max_width, static_cast<int>(cfg.max_cpu_job_columns))
+                                            : max_width;
+                const int pcie_cap =
+                    cfg.max_pcie_staged_slots != 0 ? static_cast<int>(cfg.max_pcie_staged_slots) : kDispatchThreads;
+                int wide_jobs = 0, wide_cols = 0;
 #pragma unroll
-        for (int offset = 1; offset < 32; offset <<= 1) {
-            const int v = __shfl_up_sync(0xFFFFFFFFU, incl, offset);
-            if (lane >= offset) { incl += v; }
-        }
-        const int excl    = incl - total;
-        const int ssd     = __shfl_sync(0xFFFFFFFFU, incl, kWidths);
-        const int host    = __shfl_sync(0xFFFFFFFFU, incl, kCats) - ssd;
-        const int n       = min(cap, ssd); // SSD-only, up to the cap
-        const int one     = channel.one_column_divisor_device != nullptr && columns == 1 ? *channel.one_column_divisor_device
-                                                                                         : channel.one_column_divisor;
-        // The link keeps M / one_column_divisor in a one-column call (when set), else (M * share) >> 8 in an assisted
-        // call (at least wide_from columns, when set; share: assist_share, rising from assist_ramp_from columns to
-        // assist_share_wide at max_columns), else (M * wide_share) >> 8 in a call of at least wide_share_from columns,
-        // else (M * pcie_share) >> 8 with a share, else M / pcie_divisor (none for 0).
-        const bool by_one = columns == 1 && one > 0;
-        const bool assist = channel.assist_share > 0 && channel.wide_from > 0 && columns >= channel.wide_from;
-        const bool wide   = channel.wide_share_from > 0 && columns >= channel.wide_share_from;
-        const int ramp    = channel.max_columns - channel.assist_ramp_from;
-        const int share   = channel.assist_ramp_from > 0 && columns > channel.assist_ramp_from && ramp > 0
-                                ? channel.assist_share + (channel.assist_share_wide - channel.assist_share) *
-                                                             (min(columns, channel.max_columns) - channel.assist_ramp_from) / ramp
-                                : channel.assist_share;
-        const int kept    = by_one                     ? misses / one
-                            : assist                   ? (misses * share) >> 8
-                            : wide                     ? (misses * channel.wide_share) >> 8
-                            : channel.pcie_share > 0   ? (misses * channel.pcie_share) >> 8
-                            : channel.pcie_divisor > 0 ? misses / channel.pcie_divisor
-                                                       : 0;
-        const int want    = min(cap - n, misses - kept);
-        if (lane >= 1 && lane <= kWidths) {
-            sm.first_slot[lane] = min(cap, excl);
-            sm.take[lane]       = min(cap, incl) - min(cap, excl);
-        } else if (lane > kWidths && lane <= kCats) {
-            const int before    = excl - ssd, through = incl - ssd;
-            sm.first_slot[lane] = n + min(want, before);
-            sm.take[lane]       = min(want, through) - min(want, before);
-        }
-        if (lane == 0) {
-            sm.chosen  = n + min(want, host);
-            call->jobs = sm.chosen;
+                for (int w = 0; w < kWarps; ++w) {
+                    wide_jobs += sm.warp_wide_jobs[w];
+                    wide_cols += sm.warp_wide_cols[w];
+                }
+                float t_pcie  = static_cast<float>(wide_jobs) * cfg.pcie_expert_us +
+                                static_cast<float>(wide_cols) * cfg.gpu_mma_per_col_us;
+                float t_cpu   = 0.0F;
+                int pcie_used = wide_jobs;
+                int cpu_used  = 0;
+                // Forced CPU misses (kHostUnpinned, or SSD without a fetch channel) pre-load t_cpu.
+                for (int w = 1; w <= kWidths; ++w) {
+                    const int cnt  = sm.take[w];
+                    const int take = w <= eff_col_cap ? min(cnt, eff_cap - cpu_used) : 0;
+                    sm.skip[w]       = 0;
+                    sm.take[w]       = take;
+                    sm.first_slot[w] = cpu_used;
+                    cpu_used += take;
+                    t_cpu += static_cast<float>(take) * (cfg.cpu_base_us + static_cast<float>(w) * cfg.cpu_per_col_us);
+                }
+                // Pinned RAM misses: optimal monotonic cut by column multiplicity.
+                // 1) Fill CPU from lowest multiplicity upward (w = 1..kWidths) up to eff_cap so
+                //    any overflow past eff_cap automatically stays on GPU at the highest widths.
+                // 2) Promote from CPU to GPU in descending multiplicity order (w = kWidths..1)
+                //    while pcie_used < pcie_cap and promoting strictly reduces (or ties) makespan
+                //    max(t_pcie, t_cpu). This guarantees high-m experts are never sent to CPU while
+                //    lower-m tail misses remain on GPU (exact two-machine cut).
+                int cpu_take[kWidths + 1];
+                int pcie_take[kWidths + 1];
+                for (int w = 1; w <= kWidths; ++w) {
+                    const int cnt  = sm.take[kWidths + w];
+                    const int take = w <= eff_col_cap ? min(cnt, eff_cap - cpu_used) : 0;
+                    const int stay = cnt - take;
+                    cpu_take[w]    = take;
+                    pcie_take[w]   = stay;
+                    cpu_used += take;
+                    pcie_used += stay;
+                    t_cpu += static_cast<float>(take) * (cfg.cpu_base_us + static_cast<float>(w) * cfg.cpu_per_col_us);
+                    t_pcie += static_cast<float>(stay) * (cfg.pcie_expert_us + static_cast<float>(w) * cfg.gpu_mma_per_col_us);
+                }
+                for (int w = kWidths; w >= 1; --w) {
+                    const float cost_pcie = cfg.pcie_expert_us + static_cast<float>(w) * cfg.gpu_mma_per_col_us;
+                    const float cost_cpu  = cfg.cpu_base_us + static_cast<float>(w) * cfg.cpu_per_col_us;
+                    while (cpu_take[w] > 0 && pcie_used < pcie_cap && t_cpu > t_pcie) {
+                        const float cur_max  = fmaxf(t_pcie, t_cpu);
+                        const float next_max = fmaxf(t_pcie + cost_pcie, t_cpu - cost_cpu);
+                        if (next_max > cur_max) { break; }
+                        t_pcie += cost_pcie;
+                        t_cpu -= cost_cpu;
+                        --cpu_take[w];
+                        ++pcie_take[w];
+                        ++pcie_used;
+                        --cpu_used;
+                    }
+                }
+                // Assign CPU slots in descending width order (LPT) so workers start wider jobs first.
+                int slot = cpu_used;
+                for (int w = 1; w <= kWidths; ++w) { slot -= cpu_take[w]; } // == forced CPU count
+                for (int w = kWidths; w >= 1; --w) {
+                    const int c      = kWidths + w;
+                    sm.skip[c]       = pcie_take[w];
+                    sm.take[c]       = cpu_take[w];
+                    sm.first_slot[c] = slot;
+                    slot += cpu_take[w];
+                }
+                sm.chosen  = slot;
+                call->jobs = slot;
+            }
+        } else {
+            int misses = 0;
+            for (int i = lane; i < chunks * kWarps; i += 32) { misses += sm.chunk_host[i / kWarps][i % kWarps]; }
+            misses = __reduce_add_sync(0xFFFFFFFFU, misses);
+            int incl = total; // inclusive prefix of the totals over categories (lane 0 holds none)
+#pragma unroll
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const int v = __shfl_up_sync(0xFFFFFFFFU, incl, offset);
+                if (lane >= offset) { incl += v; }
+            }
+            const int excl    = incl - total;
+            const int ssd     = __shfl_sync(0xFFFFFFFFU, incl, kWidths);
+            const int host    = __shfl_sync(0xFFFFFFFFU, incl, kCats) - ssd;
+            const int n       = min(cap, ssd); // SSD-only, up to the cap
+            const int one     = channel.one_column_divisor_device != nullptr && columns == 1 ? *channel.one_column_divisor_device
+                                                                                             : channel.one_column_divisor;
+            // The link keeps M / one_column_divisor in a one-column call (when set), else (M * share) >> 8 in an assisted
+            // call (at least wide_from columns, when set; share: assist_share, rising from assist_ramp_from columns to
+            // assist_share_wide at max_columns), else (M * wide_share) >> 8 in a call of at least wide_share_from columns,
+            // else (M * pcie_share) >> 8 with a share, else M / pcie_divisor (none for 0).
+            const bool by_one = columns == 1 && one > 0;
+            const bool assist = channel.assist_share > 0 && channel.wide_from > 0 && columns >= channel.wide_from;
+            const bool wide   = channel.wide_share_from > 0 && columns >= channel.wide_share_from;
+            const int ramp    = channel.max_columns - channel.assist_ramp_from;
+            const int share   = channel.assist_ramp_from > 0 && columns > channel.assist_ramp_from && ramp > 0
+                                    ? channel.assist_share + (channel.assist_share_wide - channel.assist_share) *
+                                                                 (min(columns, channel.max_columns) - channel.assist_ramp_from) / ramp
+                                    : channel.assist_share;
+            const int kept    = by_one                     ? misses / one
+                                : assist                   ? (misses * share) >> 8
+                                : wide                     ? (misses * channel.wide_share) >> 8
+                                : channel.pcie_share > 0   ? (misses * channel.pcie_share) >> 8
+                                : channel.pcie_divisor > 0 ? misses / channel.pcie_divisor
+                                                           : 0;
+            const int want    = min(cap - n, misses - kept);
+            if (lane >= 1 && lane <= kWidths) {
+                sm.skip[lane]       = 0;
+                sm.first_slot[lane] = min(cap, excl);
+                sm.take[lane]       = min(cap, incl) - min(cap, excl);
+            } else if (lane > kWidths && lane <= kCats) {
+                const int before    = excl - ssd, through = incl - ssd;
+                sm.skip[lane]       = 0;
+                sm.first_slot[lane] = n + min(want, before);
+                sm.take[lane]       = min(want, through) - min(want, before);
+            }
+            if (lane == 0) {
+                sm.chosen  = n + min(want, host);
+                call->jobs = sm.chosen;
+            }
         }
     }
     plan_barrier<Named>();
@@ -2387,12 +2512,13 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
         const int cat = packed[q] & 0xFF;
         if (q >= chunks || cat == 0) { continue; }
         const int rank = (packed[q] >> 8) + sm.chunk_misses[q][warp][cat];
-        if (rank >= sm.take[cat]) { continue; }
+        const int rel  = rank - sm.skip[cat];
+        if (rel < 0 || rel >= sm.take[cat]) { continue; }
         const int j      = q * kThreads + static_cast<int>(threadIdx.x);
         const int expert = dispatch.jobs[j];
         const int first  = dispatch.offsets[expert];
         const int width  = (cat - 1) % kWidths + 1;
-        const int slot   = sm.first_slot[cat] + rank;
+        const int slot   = sm.first_slot[cat] + rel;
         cpu_flags[j]                  = 1;
         call->job[slot]               = j;
         channel.request->expert[slot] = expert;

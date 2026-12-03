@@ -853,6 +853,7 @@ void HostExpertTier::read_records(const std::vector<std::pair<std::uint32_t, std
                 (void)tier_.unhold(key);
                 unpinned_free_.push_back(static_cast<std::uint32_t>(unpinned_of_[key]));
                 unpinned_of_[key] = -1;
+                ++unpinned_generation_;
             } else {
                 tier_.undo_prefill(key);
             }
@@ -1021,6 +1022,7 @@ std::uint32_t HostExpertTier::fill_unpinned(std::span<const std::uint32_t> ranke
         const std::uint32_t index = unpinned_free_.back();
         unpinned_free_.pop_back();
         unpinned_of_[key] = static_cast<std::int32_t>(index);
+        ++unpinned_generation_;
         (void)tier_.hold(key);
         jobs.emplace_back(key, reinterpret_cast<std::uint8_t*>(unpinned_->data()) +
                                    static_cast<std::size_t>(index) * store_.record_bytes());
@@ -1130,6 +1132,7 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
             if (!tier_.unhold(key)) { continue; }
             given.push_back(static_cast<std::uint32_t>(unpinned_of_[key]));
             unpinned_of_[key] = -1;
+            ++unpinned_generation_;
             released += record;
         }
     }
@@ -1542,6 +1545,7 @@ void HostExpertTier::settle_fills() {
             continue;
         }
         unpinned_of_[fill.key] = static_cast<std::int32_t>(fill.record);
+        ++unpinned_generation_;
         ++stats_.record_fills;
     }
     std::sort(unpinned_free_.begin(), unpinned_free_.end(), std::greater<>()); // the lowest is taken first

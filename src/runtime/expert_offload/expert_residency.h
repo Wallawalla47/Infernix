@@ -42,6 +42,7 @@
 #include "core/device.h"
 #include "core/vmm_arena.h"
 #include "core/vram_budget.h"
+#include "infernix/ops/expert_miss_plan.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "runtime/expert_offload/expert_cache.h"
@@ -53,6 +54,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -269,6 +271,22 @@ public:
     // Layer l's host record pointers (device [E]; null entries: SSD-only), or null without a tier.
     [[nodiscard]] const std::uint8_t* const* record_table(std::uint32_t layer) const noexcept;
 
+    // ---- multiplicity miss planner (ops/expert_miss_plan.h; the Program enables it from
+    // INFERNIX_TMP_MULT_MISS_PLAN, before the first round) ----
+    // Device-side tier metadata ([layers][experts] of ExpertTierEntry) for tier mode: cpu_plan_body
+    // reads live VRAM residency from source.frames and live pinned RAM residency from
+    // source.host_table directly, and consults this table only when both are absent to distinguish
+    // pageable unpinned RAM (kHostUnpinned, forced CPU) from SSD-only experts (kSsdTier). Because
+    // unpinned membership changes only on RAM shrink/growth (HostExpertTier::unpinned_generation),
+    // steady-state rounds pay zero per-round rebuild or upload cost. Full mode (tier_ == nullptr)
+    // allocates nothing here because every non-VRAM expert is pinned.
+    void init_mult_plan_table(cudaStream_t compute);
+    [[nodiscard]] bool mult_plan_table() const noexcept { return mult_plan_ && tiers_device_.p != nullptr; }
+    // Device [layers][experts] ExpertTierEntry (null in full mode or before init_mult_plan_table).
+    [[nodiscard]] const ops::offloaded_moe::ExpertTierEntry* mult_plan_tiers() const noexcept {
+        return static_cast<const ops::offloaded_moe::ExpertTierEntry*>(tiers_device_.p);
+    }
+
     // Whether the pools can resize after their first size (VMM).
     [[nodiscard]] bool elastic() const noexcept { return !pools_.empty() && pools_.front().arena != nullptr; }
     [[nodiscard]] std::uint32_t frame_limit() const noexcept;
@@ -286,7 +304,7 @@ public:
     // process's shared system memory use (SpillGuard::end), which page-locked memory raises too.
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept {
         return table_host_.size() + route_host_.size() + landing_host_.size() + landed_host_.size() +
-               records_host_.size();
+               records_host_.size() + tiers_host_.size();
     }
     [[nodiscard]] const std::int32_t* table(std::uint32_t layer) const noexcept;
     // The host copy of every layer's table (I32 [layers][experts]), equal to the device tables
@@ -393,6 +411,9 @@ private:
     [[nodiscard]] std::size_t lend_pool() const noexcept;
     [[nodiscard]] std::uint32_t pool_lendable(const Pool& pool) const noexcept;
     void upload_table(cudaStream_t compute);
+    // The multiplicity planner's tier table: rebuild every entry from the live frame table and the
+    // tier's slots, and upload the pinned mirror (called at a boundary when either changed).
+    void refresh_mult_plan_table(cudaStream_t compute);
     // Returns every reserved landing frame to its pool.
     void release_reservations();
     // Publishes the promotions whose copies have completed.
@@ -537,6 +558,12 @@ private:
     expert_cache::LfruPolicy::Admissible admissible_;
     DeviceBuffer records_device_;       // tier: const uint8_t* [layers][experts]
     PinnedHostBuffer records_host_{1};
+    // Multiplicity planner's unpinned-tier table (ops/expert_miss_plan.h): allocated only in tier
+    // mode when INFERNIX_TMP_MULT_MISS_PLAN is set; refreshed only when unpinned_generation changes.
+    DeviceBuffer tiers_device_;
+    PinnedHostBuffer tiers_host_{1};
+    bool mult_plan_                       = false;
+    std::uint64_t mult_plan_unpinned_gen_ = 0;
     std::vector<std::uint32_t> dirty_;  // keys whose host pointer changed (tier.take_dirty)
     std::vector<std::uint32_t> uses_;   // the round's routed keys (the tier's LFU)
     std::vector<std::uint8_t> queue_pinned_;     // per key: holds the tier's Queue pin

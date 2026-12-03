@@ -108,6 +108,11 @@ public:
     // memory are timed as the team computes them (tier reads excluded). Before set_reference_rates, 1.
     void set_reference_rates(double expert_rate, double column_rate) noexcept { speed_.set_reference(expert_rate, column_rate); }
     [[nodiscard]] double speed_ratio() const noexcept { return speed_.ratio(); }
+    // Optional host-side resolver for tiered jobs whose device record pointer is null (pageable
+    // unpinned RAM records excluded from the device's host_table, e.g., WDDM overflow). Checked on
+    // the service thread before falling back to SSD demand. Set once before the first round runs.
+    using UnpinnedResolver = std::function<const std::uint8_t*(int layer, int expert)>;
+    void set_unpinned_resolver(UnpinnedResolver resolver) { unpinned_resolver_ = std::move(resolver); }
 
 private:
     // The idle waits (idle_wait): the latency a request pays when it arrives at a waiting service without a
@@ -135,6 +140,7 @@ private:
     std::uint32_t* status_ = nullptr; // mapped, beside done_
     std::uint32_t* heartbeat_ = nullptr; // mapped, beside status_: advanced while the service thread lives
     std::uint32_t* sequence_ = nullptr; // device
+    UnpinnedResolver unpinned_resolver_;
     std::atomic<bool> stop_{false};
     // wake() calls the service thread has not seen yet; on Linux also the futex word idle_wait sleeps on.
     mutable std::atomic<std::uint32_t> wakes_{0};

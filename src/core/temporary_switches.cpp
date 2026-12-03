@@ -57,6 +57,11 @@ constexpr Registration kSwitches[] = {
     // returns to the expert frames (models/qwen4_exp/program/program_impl.h apply_vram_target;
     // candidates §8.3 CF-06). Same bits.
     {"INFERNIX_TMP_KV_SHRINK_BUSY", Scope::Qwen4Exp, Kind::Flag},
+    // Offloaded experts: 1 runs the fused tier- and multiplicity-aware greedy PCIe-vs-CPU miss split
+    // inside `moe_route_dispatch_plan` (ops/expert_miss_plan.h, ops/offloaded_sparse_moe/cuda/moe_layer.cu)
+    // for decode and verification rounds (<= 16 columns), calibrated from startup link and CPU rates;
+    // unset: the legacy divisor/share CPU plan runs and every output bit is unchanged.
+    {"INFERNIX_TMP_MULT_MISS_PLAN", Scope::Qwen4Exp, Kind::Flag},
     // Qwen3.5 automatic KV capacity: =<percent> 1..20; idle-wide-prefill may take up to that share of the
     // automatic capacity's pages for its wider prefill buffers and workspace (runtime/engine/model_instance.cpp).
     // Unset: it takes pages only while every lane's full context still fits, so a pool below
