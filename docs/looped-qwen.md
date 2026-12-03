@@ -12,7 +12,7 @@ infernix-serve qwen3_8_27b_plain_nvfp4full-dflash2.infernix --loop-adapter C:\ad
 ```
 
 Every product command takes the three options: `infernix-serve`, `infernix` (CLI) and `infernix-perplexity`, and
-`--loop-default-passes N`; `infernix-serve` also takes `--loop-effort-depth`.
+`--loop-default-passes N`.
 
 ## Per-request depth
 
@@ -21,10 +21,9 @@ N:
 
 - the request field `loop_passes` (an integer, 1 to N) on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`;
   a larger value is refused (400, `invalid_prompt`);
-- without it, with `--loop-effort-depth`, the request's reasoning effort (`reasoning_effort`, Responses'
-  `reasoning.effort`, Anthropic's `output_config.effort`): `minimal` and `low` 1, `medium` 2, `high`, `xhigh` and `max`
-  N; `none` or no effort the default;
-- otherwise `--loop-default-passes` (default N).
+- without it, `--loop-default-passes` (default N).
+
+Reasoning effort never changes the depth: `loop_passes` is the one way a request picks it.
 
 A request of depth d runs the core's passes 0 .. d − 1 over the first visits, then the coda, with the gates of a d-pass
 run: the remaining-pass rows (`T − 1 − p`) are depth d's, so each shallower depth has its own copies of the core's
@@ -45,7 +44,6 @@ Checked on the 5090 (plain Qwen3.8-27B NVFP4, `--loop-passes 3`, 2026-12-02):
 | depth 2 of 3 (`--loop-default-passes 2`) against `--loop-passes 2` | 1.497262 both, identical |
 | depth 1 of 3 against no adapter | 1.490808 both, identical |
 | served depth 1 (eager) against the base server | the same 493-token answer, byte for byte |
-| `reasoning_effort` low / medium / high with `--loop-effort-depth` | the texts of `loop_passes` 1 / 2 / 3 |
 | `loop_passes: 4` | 400 `invalid_prompt` |
 | a 9,856-token prefix at depth 3, then depth 2 | depth 2 reads 0 cached tokens; its second request reads 9,856 |
 | depths 1, 2, 3 at once (production's line, 4 lanes) | all three finish, each in its own rounds |

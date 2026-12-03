@@ -749,11 +749,9 @@ struct EngineOptions {
     // the previous pass's by this weight (RMS-matched) for requests that think; 0 is off. The release uses 0.15.
     float loop_cd_omega = 0;
     // Per-request depth: loop_passes is the deepest a request may run (the visits are allocated for it); a request that
-    // names no depth (its loop_passes field) runs loop_default_passes (0: loop_passes). With loop_effort_depth a
-    // request's reasoning effort names its depth when its field is absent: low 1, medium 2, high and above the deepest,
-    // none or absent the default.
+    // names no depth (its loop_passes field) runs loop_default_passes (0: loop_passes). Reasoning effort never picks
+    // the depth: only loop_passes does.
     std::uint32_t loop_default_passes = 0;
-    bool loop_effort_depth            = false;
     std::filesystem::path chat_template_path;
     // Qwen3.8-Flash-Next's per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;
@@ -1437,7 +1435,7 @@ struct PromptOptions {
     std::optional<bool> enable_thinking;
     std::optional<ReasoningEffort> reasoning_effort;
     // A model with a loop adapter: the passes over its core this request runs (1 .. EngineOptions::loop_passes); unset
-    // runs the Engine's default depth, or its reasoning effort's with EngineOptions::loop_effort_depth.
+    // runs the Engine's default depth (EngineOptions::loop_default_passes).
     std::optional<std::uint32_t> loop_passes;
     std::optional<bool> preserve_thinking;
     // JSON object of template parameters. Unset typed fields leave template defaults intact.

@@ -67,8 +67,8 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
                                     " is refused: Infernix applies loop adapters to the dense Qwen3.5-family models "
                                     "(the 27B) only");
     }
-    if ((options.loop_default_passes != 0 || options.loop_effort_depth) && options.loop_adapter_path.empty()) {
-        throw std::invalid_argument("--loop-default-passes and --loop-effort-depth need a loop adapter (--loop-adapter)");
+    if (options.loop_default_passes != 0 && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-default-passes needs a loop adapter (--loop-adapter)");
     }
     if (options.loop_cd_omega != 0.0F && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-cd-omega needs a loop adapter (--loop-adapter)");
@@ -956,8 +956,7 @@ models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model,
          .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
          .loop_cd                  = model.config().text.loop && model.config().text.loop->contrasts(),
          .loop_max_passes     = model.config().text.loop && model.config().text.loop->looping() ? model.config().text.loop->passes : 0U,
-         .loop_default_passes = model.config().text.loop ? model.config().text.loop->default_passes : 0U,
-         .loop_effort_depth   = options.loop_effort_depth});
+         .loop_default_passes = model.config().text.loop ? model.config().text.loop->default_passes : 0U});
 }
 
 } // namespace

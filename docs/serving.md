@@ -900,8 +900,8 @@ changes only where a request would have ended, or opened a call, inside its thin
 
 With a loop adapter (`--loop-adapter`), every generation route (`/v1/chat/completions`, `/v1/responses`,
 `/v1/messages`) takes a top-level `loop_passes` (an integer, 1 to `--loop-passes`): the passes over the loop's core this
-request runs. Absent or `null` runs `--loop-default-passes`, or with `--loop-effort-depth` the request's reasoning
-effort's depth; a value above `--loop-passes` is refused with `invalid_prompt`. Rows of different depths never share a
+request runs. Absent or `null` runs `--loop-default-passes` (reasoning effort never changes it); a value above
+`--loop-passes` is refused with `invalid_prompt`. Rows of different depths never share a
 round, and a depth other than `--loop-passes` keeps prefix-cache states of its own
 ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)).
 
@@ -2174,7 +2174,6 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--loop-adapter PATH` | apply a recurrent-depth loop adapter at runtime: the Looped Qwen3.8-27B adapter's folder, or its `ckpt_*.safetensors` with the `.json` of the same name beside it. Qwen3.5 dense models ([Looped Qwen3.8-27B](looped-qwen.md)) | none |
 | `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 |
 | `--loop-default-passes N` | the loop depth of a request that names none in its `loop_passes` field (1 to `--loop-passes`, which is the deepest a request may run) ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)) | `--loop-passes` |
-| `--loop-effort-depth` | a request without `loop_passes` runs the loop depth of its reasoning effort: `minimal`/`low` 1, `medium` 2, `high`/`xhigh`/`max` `--loop-passes`; `none` or no effort the default | off |
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15), for requests that think; a request with thinking off runs without it and shares no cached prefix with one that runs with it ([Looped Qwen3.8-27B](looped-qwen.md)) | 0 (off) |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: `sidecar.json` and the direction file it names, cutting one direction from the residual writes of the layers and lanes it lists. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |

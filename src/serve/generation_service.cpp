@@ -414,7 +414,6 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.loop_passes              = options.loop_passes;
     engine_options.loop_cd_omega            = options.loop_cd_omega;
     engine_options.loop_default_passes      = options.loop_default_passes;
-    engine_options.loop_effort_depth        = options.loop_effort_depth;
     engine_options.ablate_sidecar_path      = options.ablate_sidecar_path;
     engine_options.dynamic_ablation         = options.dynamic_ablation;
     engine_options.chat_template_path       = options.chat_template_path;

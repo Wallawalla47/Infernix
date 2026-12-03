@@ -43,7 +43,6 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--loop-passes"},
     ServeOptionArity{"--loop-cd-omega"},
     ServeOptionArity{"--loop-default-passes"},
-    ServeOptionArity{"--loop-effort-depth", false},
     ServeOptionArity{"--claude-code-prompt"},
     ServeOptionArity{"--rope-yarn-factor"},
     ServeOptionArity{"--max-context"},
@@ -473,9 +472,6 @@ std::string serve_usage_text(const char* argv0) {
            "  --loop-default-passes N    passes a request runs when it names none in its\n"
            "                             loop_passes field (1 to --loop-passes; default\n"
            "                             --loop-passes, which is the deepest a request may run)\n"
-           "  --loop-effort-depth        a request without loop_passes runs the depth of its\n"
-           "                             reasoning effort: low 1, medium 2, high and above\n"
-           "                             --loop-passes (none or absent: the default)\n"
            "  --lora PATH                apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                             adapter directory (or its adapter_model.safetensors,\n"
            "                             adapter_config.json beside it). Every attention and\n"
@@ -988,10 +984,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (arg == "--loop-default-passes") {
             options.loop_default_passes =
                 product::parse_loop_depth("--loop-default-passes", require_value("--loop-default-passes"));
-            continue;
-        }
-        if (arg == "--loop-effort-depth") {
-            options.loop_effort_depth = true;
             continue;
         }
         if (arg == "--loop-cd-omega") {

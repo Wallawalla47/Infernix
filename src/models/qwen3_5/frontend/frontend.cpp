@@ -661,8 +661,7 @@ public:
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
           vision_enabled(options.vision_enabled), max_context(options.max_context), loop_cd(options.loop_cd),
-          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes),
-          loop_effort_depth(options.loop_effort_depth) {
+          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
@@ -780,7 +779,6 @@ public:
     bool loop_cd                    = false;
     std::uint32_t loop_max_passes     = 0;
     std::uint32_t loop_default_passes = 0;
-    bool loop_effort_depth            = false;
     std::size_t grammar_cache_bytes = 0;
 
     // The loop depth a prompt runs (FrontendOptions::loop_max_passes; 0 without a loop) and its block keys' mark (the
@@ -793,16 +791,6 @@ public:
             if (depth < 1 || depth > loop_max_passes) {
                 throw std::invalid_argument("loop_passes " + std::to_string(depth) + " is outside 1 to " +
                                             std::to_string(loop_max_passes) + " (the server's --loop-passes)");
-            }
-        } else if (options != nullptr && loop_effort_depth && options->reasoning_effort) {
-            switch (*options->reasoning_effort) {
-            case ReasoningEffort::Minimal:
-            case ReasoningEffort::Low: depth = 1; break;
-            case ReasoningEffort::Medium: depth = std::min(2U, loop_max_passes); break;
-            case ReasoningEffort::High:
-            case ReasoningEffort::XHigh:
-            case ReasoningEffort::Max: depth = loop_max_passes; break;
-            case ReasoningEffort::None: break;
             }
         }
         prompt.loop_passes = depth;
