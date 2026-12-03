@@ -383,15 +383,18 @@ apart; the row-major layout (MMA routes) keeps token-major codes. The shared-mem
 unchanged. The five writers of tiled planes (the quantizer, the residual quantizer, the attention-input and
 dense-MLP norm writers and the SwiGLU planes epilogue) write the padded tokens' codes as zeroes, as they write their
 scales, and the TMA reads them from memory instead of past the map's end; the workspace pads the codes to whole
-256-token tiles, at most 255 tokens x K/2 bytes a plane (2.1 MiB at K = 17408, decode-width workspaces included).
+256-token tiles, at most 255 tokens x K/2 bytes a plane (2.1 MiB at K = 17408, decode-width workspaces included;
+the official artifact's workspace capacity stayed 451.7 MB at 1,024-token chunks).
 Before, the activation codes were about half of the TMA kernel's L2 requests at the 27B's shapes (Nsight Compute).
 Gate/up op bench (a4, [34816,5120], cold L2, A B B A x2): 777-4,096 columns -0.5 to -1.1 % in both blocks, 8,192
 -1.4 / +0.2 %, 16,384 level; output hashes equal. Prefill (official NVFP4 artifact, BF16 KV, `infernix_bench -p N`,
 A B B A x2, prefill tok/s): 1,024 / 1,300 / 2,048 / 2,600 / 4,096 / 8,192 tokens +0.35 / +0.37 / +0.09 / +0.41 /
 +0.26 / +0.04 %, 16,384 +0.13 % (each arm's spread 0.1-0.7 %). Same bits: `infernix-perplexity`'s top-64 tokens
 at every position equal the previous build's at 4,096-, 1,536- and 1,300-token windows (the last two ragged and in
-1,024-token chunks), and on `--reproducible` at 4,096 and 1,300. The attention and GDN input projections' A4 TMA routes,
-which only the all-NVFP4 recipe runs, are checked by their op tests, not end to end.
+1,024-token chunks), and on `--reproducible` at 4,096 and 1,300. Two routes are checked by their op tests only, not
+end to end: the attention and GDN input projections' A4 TMA routes, which only the all-NVFP4 recipe runs, and the
+residual-plane SwiGLU TMA route of verification rounds at 97-128 columns (op test at 97, 112 and 128). Decode was
+not measured; calls under 97 columns read the row-major planes, whose kernels did not change.
 
 MTP is a one-layer predictor conditioned on a final-normalized target hidden state h_t and the
 following token x_(t+1):
