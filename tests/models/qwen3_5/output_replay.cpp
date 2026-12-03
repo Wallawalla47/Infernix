@@ -21,7 +21,9 @@
 // tolerant (Automatic, --tolerant-tool-calls); recorded keeps what the request and the server flags chose.
 // --masks also writes, for the single and rounds partitions of a constrained run, a digest of each position's token
 // mask (asked before each preview with the round's tokens as drafts, as the Engine asks) and counts the masks that
-// refuse their recorded token.
+// refuse their recorded token. A thinking control (a budget's or the loop guard's) is applied as the Engine applies
+// it: its tokens previewed and committed after the round that asked for it, taken from the recorded ids when they
+// hold them and inserted otherwise.
 
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -269,6 +271,8 @@ Json run(const q::Frontend& frontend, const Prepared& prepared, const std::vecto
         remaining = static_cast<std::uint32_t>(ids.size());
         limit     = FinishReason::OutputLimit;
     }
+    // The Engine's admission: a thinking budget must leave room for its control and one model token after it.
+    session.validate_generation_capacity(remaining);
     const bool with_masks = masks && session.constrained() &&
                             (partition == Partition::Single || partition == Partition::Rounds);
 
@@ -284,7 +288,7 @@ Json run(const q::Frontend& frontend, const Prepared& prepared, const std::vecto
             size = std::min<std::size_t>(size, 1 + random() % 16);
         }
         const std::uint32_t model_room = session.model_token_budget_remaining(remaining);
-        if (model_room == 0) { throw std::runtime_error("thinking control pending: not replayed"); }
+        if (model_room == 0) { throw std::runtime_error("no licensed model tokens outside a thinking control"); }
         size = std::min<std::size_t>(size, std::min(model_room, remaining));
         Json round{{"n", size}};
         const infernix::runtime::ReasoningBan ban = session.reasoning_ban();
@@ -326,14 +330,35 @@ Json run(const q::Frontend& frontend, const Prepared& prepared, const std::vecto
         q::PublishedOutput output = session.commit_preview();
         round.update(published(output));
         rounds.push_back(std::move(round));
-        if (decision.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl) {
-            throw std::runtime_error("thinking control applied: not replayed");
-        }
         at += decision.accepted_tokens;
         remaining -= decision.accepted_tokens;
         finished = decision.finish_reason;
         if (finished == FinishReason::None && decision.accepted_tokens != size) {
             throw std::runtime_error("a round accepted part of its tokens without finishing");
+        }
+        if (decision.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl) {
+            // The Engine's next step: the pending control tokens (a thinking budget's or the loop guard's), previewed
+            // and committed as forced tokens. The recorded ids hold them where the server applied the control;
+            // elsewhere (a crafted output) they are inserted, and the ids after them continue the output.
+            const std::span<const TokenId> pending = session.pending_control_tokens();
+            const std::vector<TokenId> control(pending.begin(), pending.end());
+            if (control.empty() || control.size() > remaining) {
+                throw std::runtime_error("thinking control does not fit the budget");
+            }
+            const bool recorded = ids.size() - at >= control.size() &&
+                                  std::equal(control.begin(), control.end(), ids.begin() + static_cast<std::ptrdiff_t>(at));
+            Json applied_round{{"control", control.size()}, {"recorded", recorded}};
+            const infernix::runtime::ReasoningBan control_ban = session.reasoning_ban();
+            applied_round["ban"] =
+                Json::array({control_ban.close, control_ban.ends[0], control_ban.ends[1], control_ban.withheld});
+            const infernix::runtime::OutputDecision applied = session.preview_control(control, remaining);
+            applied_round["a"] = applied.accepted_tokens;
+            if (applied.prefix_execution_split_after) { applied_round["split"] = *applied.prefix_execution_split_after; }
+            q::PublishedOutput control_output = session.commit_preview();
+            applied_round.update(published(control_output));
+            rounds.push_back(std::move(applied_round));
+            if (recorded) { at += control.size(); }
+            remaining -= static_cast<std::uint32_t>(control.size());
         }
     }
     Json result{{"rounds", std::move(rounds)}};
