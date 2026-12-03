@@ -35,6 +35,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -57,6 +58,10 @@ namespace q  = infernix::models::qwen3_5;
 namespace sv = infernix::serve;
 using infernix::FinishReason;
 using infernix::TokenId;
+
+// The time spent in GrammarSession::masks and the positions it filled, over the whole run.
+std::chrono::steady_clock::duration g_mask_time{};
+std::uint64_t g_mask_positions = 0;
 
 std::string read_file(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
@@ -289,7 +294,10 @@ Json run(const q::Frontend& frontend, const Prepared& prepared, const std::vecto
             // Before the preview, as the Engine asks: the round's tokens as drafts, one mask per position (the
             // position after the last token too). Each recorded token must be allowed at its position.
             std::vector<std::uint32_t> words((size + 1) * mask_words);
+            const auto started       = std::chrono::steady_clock::now();
             const std::uint64_t dead = session.grammar_masks(tokens, words);
+            g_mask_time += std::chrono::steady_clock::now() - started;
+            g_mask_positions += size + 1;
             Json digests             = Json::array();
             for (std::size_t position = 0; position < size; ++position) {
                 const std::span<const std::uint32_t> mask(words.data() + position * mask_words, mask_words);
@@ -526,5 +534,10 @@ int main(int argc, char** argv) {
         }
     }
     std::cerr << lines << " cases, " << failures << " runs failed\n";
+    if (g_mask_positions != 0) {
+        // The CPU cost of the masks (matcher and companion), the Engine's per-round grammar work: not in the records.
+        std::cerr << "masks: " << g_mask_positions << " positions, "
+                  << std::chrono::duration<double, std::milli>(g_mask_time).count() << " ms\n";
+    }
     return 0;
 }
