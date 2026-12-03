@@ -1485,6 +1485,18 @@ private:
     // CallFraming's sink: the contract's decisions, and the published arguments.
     [[nodiscard]] bool next_call() const noexcept { return contract_.parallel; }
 
+    // The rest of the grammar's rules (names a call may still give, required parameters, UTF-8, the next call's
+    // token, closing lines a constrained value cannot continue) are its companion's: the masks keep them, and the
+    // decoder reads whatever the framing allows.
+    [[nodiscard]] static bool name(bool, const std::string&) noexcept { return true; }
+    [[nodiscard]] static bool line_text(const std::string&) noexcept { return true; }
+    [[nodiscard]] static bool may_open() noexcept { return true; }
+    [[nodiscard]] static bool may_close() noexcept { return true; }
+    [[nodiscard]] static bool continues() noexcept { return true; }
+    [[nodiscard]] static bool utf8() noexcept { return false; }
+    [[nodiscard]] static bool opener_bytes() noexcept { return true; }
+    [[nodiscard]] static bool spelled_opener() noexcept { return true; }
+
     bool function(std::string& name) {
         tool_ = find_tool_contract(contract_, name);
         if (tool_ == nullptr) { return false; }

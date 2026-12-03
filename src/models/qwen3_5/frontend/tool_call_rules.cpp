@@ -18,18 +18,31 @@ namespace {
 using Contract = ToolCallOutputContract;
 
 // A tool's call as the companion reads it: its parameters in declaration order, which of them have JSON values
-// (Contract::Encoding::Json, delimited lexically as the decoder reads them), whether the tool is strict, and whether
-// its call names only its declared parameters (Contract::declared_names).
+// (Contract::Encoding::Json, delimited lexically as the decoder reads them) and which raw ones are free text
+// (Contract::Parameter::plain), whether the tool is strict (its parameters in declaration order, none required
+// skipped), and whether its call names only its declared parameters (Contract::declared_names).
 struct CallShape {
     std::string name;
     bool strict   = false;
     bool declared = false;
     std::vector<std::string> parameters;
     std::vector<bool> json;
+    std::vector<bool> plain;
+    // A strict call's first required parameter from each index on (parameters.size(): none; one entry past the last
+    // index), and its last required one (-1: none).
+    std::vector<std::size_t> next_required;
+    std::ptrdiff_t last_required = -1;
 
     [[nodiscard]] std::ptrdiff_t index(const std::string& parameter) const {
         const auto found = std::find(parameters.begin(), parameters.end(), parameter);
         return found == parameters.end() ? -1 : found - parameters.begin();
+    }
+    // The parameters a strict call may name after `previous`, [first, second): the later ones up to the first
+    // required one.
+    [[nodiscard]] std::pair<std::size_t, std::size_t> window(std::ptrdiff_t previous) const {
+        const auto begin           = static_cast<std::size_t>(previous + 1);
+        const std::size_t required = next_required[begin];
+        return {begin, required < parameters.size() ? required + 1 : parameters.size()};
     }
 };
 using CallShapes = std::vector<CallShape>;
@@ -47,12 +60,17 @@ void clear(std::span<std::uint32_t> mask, std::int32_t token) noexcept {
 }
 
 // The constrained tool route's reading of the output, beside the grammar's matcher: the reasoning with ReasoningCursor
-// and the calls with CallFraming and the decoder's decisions on names (call_framing.h: an unknown tool, an empty or
-// repeated parameter, a strict tool's undeclared or out-of-order one end the call), as the output session and the
-// decoder read them. A token this reading refuses is masked whatever the grammar admits, so the decoder reads every
-// output the masks allow; the vocabulary's CallFramingTable says how each token reads from the call's framing state,
-// and the tokens it leaves to the call's names are read here. The grammar's reading differs in three places, and this
-// one decides them:
+// and the calls with CallFraming, the decoder's decisions on names (call_framing.h: an unknown tool, an empty or
+// repeated parameter, a strict tool's undeclared or out-of-order one end the call) and the grammar's own rules on
+// what the decoder reads anyway: a function name is a prefix of a tool's; a strict call names a parameter after its
+// last one and skips no required one, and closes only after every required one; a declared call (below) names a
+// declared parameter it has not given; raw values and names are UTF-8 text; the next call opens only with the model's
+// token, which the text after a value's quoted closing lines may not spell either; only a free-text value goes on
+// after those closing lines; inside a call no token without bytes is written, and the turn ends only where the calls
+// may. A token this reading refuses is masked whatever the grammar admits, so the decoder reads every output the
+// masks allow; the vocabulary's CallFramingTable says how each token reads from the call's framing state, its name
+// index gives a finite name set's tokens, and the tokens either leaves to the request's state are read here. The
+// grammar's reading differs in three places, and this one decides them:
 // - `quotes`: in the answer's free text, a `<tool_call>` token inside Markdown code is a quoted example
 //   (MarkdownCodeTracker, as the parser reads it), so the matcher does not see it and the text goes on; elsewhere it
 //   opens a call. Masking the token there instead would change what the model writes.
@@ -67,10 +85,10 @@ class ToolCallRules final : public text::GrammarStateConstraint {
 public:
     ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::int32_t tool_call,
                   const text::ReasoningFraming& reasoning, bool combined, bool parallel, bool quotes,
-                  std::shared_ptr<const CallShapes> shapes)
+                  std::shared_ptr<const CallShapes> shapes, std::vector<std::int32_t> eos)
         : table_(std::move(table)), tool_call_(tool_call), reasoning_close_(reasoning.close_token),
           body_phase_(combined ? Phase::Branch : Phase::Text), parallel_(parallel), quotes_rule_(quotes),
-          shapes_(std::move(shapes)) {
+          shapes_(std::move(shapes)), eos_(std::move(eos)) {
         if (reasoning_close_ && reasoning.separator != kReasoningCloseSeparator) {
             throw std::invalid_argument("the tool grammar's reasoning separator is not Qwen's");
         }
@@ -82,32 +100,42 @@ public:
     void filter(std::span<std::uint32_t> mask) override {
         // Outside a call no token is refused (step()).
         if (cursor_.phase != Phase::Call) { return; }
-        const CallFramingTable::Entry& entry = table_entry();
-        const bool tool_call                 = test(mask, tool_call_);
-        if (entry.allowed_list) {
-            // The literal framing: every token with bytes but the allowed ones is refused.
-            kept_.clear();
-            uncertain_.clear();
-            for (const std::int32_t token : entry.tokens) {
-                if (test(mask, token)) { kept_.push_back(token); }
-            }
-            for (const std::int32_t token : table_->empty_tokens()) {
-                if (test(mask, token)) { kept_.push_back(token); }
-            }
-            for (const std::int32_t token : entry.uncertain) {
-                if (test(mask, token)) { uncertain_.push_back(token); }
-            }
-            std::fill(mask.begin(), mask.end(), 0U);
-            for (const std::int32_t token : kept_) { set(mask, token); }
-            for (const std::int32_t token : uncertain_) {
-                if (reads(token)) { set(mask, token); }
-            }
-        } else {
-            for (const std::int32_t token : entry.tokens) { clear(mask, token); }
-            for (const std::int32_t token : entry.uncertain) {
-                if (test(mask, token) && !reads(token)) { clear(mask, token); }
+        // Inside a call a token without bytes is refused, but the turn's end where the calls may end.
+        ends_.clear();
+        if (may_end(cursor_)) {
+            for (const std::int32_t token : eos_) {
+                if (test(mask, token)) { ends_.push_back(token); }
             }
         }
+        const bool tool_call = test(mask, tool_call_);
+        if (indexed(cursor_)) {
+            filter_names(mask);
+        } else {
+            const CallFramingTable::Entry& entry = table_entry();
+            if (entry.allowed_list) {
+                // Every token with bytes but the allowed ones is refused.
+                kept_.clear();
+                uncertain_.clear();
+                for (const std::int32_t token : entry.tokens) {
+                    if (test(mask, token)) { kept_.push_back(token); }
+                }
+                for (const std::int32_t token : entry.uncertain) {
+                    if (test(mask, token)) { uncertain_.push_back(token); }
+                }
+                std::fill(mask.begin(), mask.end(), 0U);
+                for (const std::int32_t token : kept_) { set(mask, token); }
+                for (const std::int32_t token : uncertain_) {
+                    if (reads(token)) { set(mask, token); }
+                }
+            } else {
+                for (const std::int32_t token : entry.tokens) { clear(mask, token); }
+                for (const std::int32_t token : table_->empty_tokens()) { clear(mask, token); }
+                for (const std::int32_t token : entry.uncertain) {
+                    if (test(mask, token) && !reads(token)) { clear(mask, token); }
+                }
+            }
+        }
+        for (const std::int32_t token : ends_) { set(mask, token); }
         if (tool_call && reads(tool_call_)) {
             set(mask, tool_call_);
         } else {
@@ -150,6 +178,7 @@ private:
         const CallShape* shape  = nullptr; // the call's tool
         std::ptrdiff_t previous = -1;      // a strict call's last parameter index
         bool json               = false;   // the parameter being read has a JSON value
+        bool plain              = true;    // the raw value being read is free text
     };
 
     // The current call's names: a token read for a mask reads the committed ones and keeps its own additions.
@@ -177,13 +206,22 @@ private:
         std::vector<std::string> names;
     };
 
-    // CallFraming's sink: the decoder's decisions on the call's tool and names; the rest only reads.
+    // CallFraming's sink: the decoder's decisions on the call's tool and names, and the grammar's rules; the rest only
+    // reads.
     struct Reader {
         const ToolCallRules& rules;
         Cursor& cursor;
         Names& names;
 
         [[nodiscard]] bool next_call() const noexcept { return rules.parallel_; }
+        [[nodiscard]] bool name(bool function, const std::string& prefix) const {
+            const auto begins = [&](const std::string& name) { return name.starts_with(prefix); };
+            if (function) {
+                return std::any_of(rules.shapes_->begin(), rules.shapes_->end(),
+                                   [&](const CallShape& shape) { return begins(shape.name); });
+            }
+            return rules.next_names(cursor, names, begins);
+        }
         bool function(const std::string& name) {
             cursor.shape    = rules.shape(name);
             cursor.previous = -1;
@@ -193,10 +231,23 @@ private:
         [[nodiscard]] bool takes(const std::string& name) const {
             return takes_parameter(cursor.shape->index(name), given(), name);
         }
+        // The grammar's quoted parameter line names someone: an empty NAME is no line it reads as text.
+        [[nodiscard]] static bool line_text(const std::string& name) noexcept { return !name.empty(); }
+        [[nodiscard]] bool may_open() const {
+            return rules.next_names(cursor, names, [](const std::string&) { return true; });
+        }
+        [[nodiscard]] bool may_close() const noexcept { return rules.may_close(cursor); }
         bool parameter(std::string& name) {
-            const std::ptrdiff_t index = cursor.shape->index(name);
-            if (!admits_parameter(cursor.shape->strict, index, given(), name, cursor.previous)) { return false; }
-            cursor.json = index >= 0 && cursor.shape->json[static_cast<std::size_t>(index)];
+            const CallShape& shape     = *cursor.shape;
+            const std::ptrdiff_t index = shape.index(name);
+            // A strict or declared call names one of the parameters it may name next.
+            if ((shape.strict || shape.declared) &&
+                !rules.next_names(cursor, names, [&](const std::string& next) { return next == name; })) {
+                return false;
+            }
+            if (!admits_parameter(shape.strict, index, given(), name, cursor.previous)) { return false; }
+            cursor.json  = index >= 0 && shape.json[static_cast<std::size_t>(index)];
+            cursor.plain = index < 0 || shape.plain[static_cast<std::size_t>(index)];
             names.added.push_back(std::move(name));
             return true;
         }
@@ -204,6 +255,10 @@ private:
             return [this](const std::string& name) { return names.contains(name); };
         }
         [[nodiscard]] bool json_value() const noexcept { return cursor.json; }
+        [[nodiscard]] bool continues() const noexcept { return cursor.plain; }
+        [[nodiscard]] static bool utf8() noexcept { return true; }
+        [[nodiscard]] static bool opener_bytes() noexcept { return false; }
+        [[nodiscard]] static bool spelled_opener() noexcept { return false; }
         void value_text(std::string_view) const noexcept {}
         void json_text(char) const noexcept {}
         void json_depth(int) const noexcept {}
@@ -220,10 +275,92 @@ private:
         return nullptr;
     }
 
+    // The parameter names the call may give next off a deferred line, when they are a finite set (a strict call's
+    // window, a declared call's declared names not given), each passed to `visit` until it returns true; the result is
+    // whether one did. A call whose names are open takes any name it has not given: true.
+    template <class Visit> bool next_names(const Cursor& cursor, const Names& names, Visit&& visit) const {
+        const CallShape& shape = *cursor.shape;
+        if (shape.strict) {
+            const auto [begin, end] = shape.window(cursor.previous);
+            for (std::size_t at = begin; at < end; ++at) {
+                if (visit(shape.parameters[at])) { return true; }
+            }
+            return false;
+        }
+        if (shape.declared) {
+            for (const std::string& name : shape.parameters) {
+                if (!names.contains(name) && visit(name)) { return true; }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // Whether the call may close: a strict call has given every required parameter.
+    [[nodiscard]] static bool may_close(const Cursor& cursor) noexcept {
+        return !cursor.shape->strict || cursor.shape->last_required <= cursor.previous;
+    }
+
+    // Whether the turn may end: after a complete call, or at the closing lines of a call that may close (no text
+    // after them yet).
+    [[nodiscard]] static bool may_end(const Cursor& cursor) noexcept {
+        return cursor.call.between_calls() ||
+               (cursor.call.closing() && cursor.call.matched() == 0 && may_close(cursor));
+    }
+
+    [[nodiscard]] static bool open_names(const Cursor& cursor) noexcept {
+        return cursor.shape != nullptr && !cursor.shape->strict && !cursor.shape->declared;
+    }
+
+    // Whether the state reads a name of a finite set, whose tokens the name index gives.
+    [[nodiscard]] static bool indexed(const Cursor& cursor) noexcept {
+        const CallFraming::Phase phase = cursor.call.phase();
+        return phase == CallFraming::Phase::FunctionName ||
+               (phase == CallFraming::Phase::ParameterName && !cursor.call.deferred() && !open_names(cursor));
+    }
+
+    // A finite name set's mask: the tokens that keep the name read so far a prefix of one of the names, and those
+    // that complete one with its `>` (read here: they go on past it). Every other token is refused.
+    void filter_names(std::span<std::uint32_t> mask) {
+        const std::vector<std::string>& vocabulary = table_->vocabulary();
+        const std::string& prefix                  = cursor_.call.name();
+        kept_.clear();
+        uncertain_.clear();
+        const auto visit = [&](const std::string& name) {
+            if (!name.starts_with(prefix)) { return false; }
+            rest_.assign(name, prefix.size());
+            rest_.push_back('>');
+            for (std::size_t size = 1; size < rest_.size(); ++size) {
+                for (const std::int32_t token : table_->starting(std::string_view(rest_).substr(0, size))) {
+                    if (vocabulary[static_cast<std::size_t>(token)].size() != size) { break; }
+                    if (test(mask, token)) { kept_.push_back(token); }
+                }
+            }
+            for (const std::int32_t token : table_->starting(rest_)) {
+                if (test(mask, token)) { uncertain_.push_back(token); }
+            }
+            return false; // every name
+        };
+        if (cursor_.call.phase() == CallFraming::Phase::FunctionName) {
+            for (const CallShape& shape : *shapes_) { visit(shape.name); }
+        } else {
+            const Names names{&names_};
+            next_names(cursor_, names, visit);
+        }
+        std::sort(uncertain_.begin(), uncertain_.end());
+        uncertain_.erase(std::unique(uncertain_.begin(), uncertain_.end()), uncertain_.end());
+        std::fill(mask.begin(), mask.end(), 0U);
+        for (const std::int32_t token : kept_) { set(mask, token); }
+        for (const std::int32_t token : uncertain_) {
+            if (reads(token)) { set(mask, token); }
+        }
+    }
+
     // The table's entry for the call's framing state.
     const CallFramingTable::Entry& table_entry() {
-        const CallFramingTable::Key key = table_->normalized(
-            {cursor_.call.key(), parallel_, cursor_.shape != nullptr && cursor_.shape->declared, cursor_.json});
+        const CallFramingTable::Key key = table_->normalized({cursor_.call.key(), parallel_,
+                                                              cursor_.shape != nullptr && cursor_.shape->declared,
+                                                              cursor_.json, cursor_.plain, open_names(cursor_)});
         if (entry_ != nullptr && key == entry_key_) { return *entry_; }
         auto found = entries_.find(key);
         if (found == entries_.end()) { found = entries_.emplace(key, &table_->entry(key)).first; }
@@ -292,7 +429,13 @@ private:
             if (quotes_rule_) { cursor.code.feed(bytes); }
             return true;
         }
-        if (cursor.phase == Phase::Call) { return read_call(cursor, names, bytes, false); }
+        if (cursor.phase == Phase::Call) {
+            // A token without bytes: the turn's end where the calls may end; no other.
+            if (bytes.empty()) {
+                return may_end(cursor) && std::find(eos_.begin(), eos_.end(), token) != eos_.end();
+            }
+            return read_call(cursor, names, bytes, false);
+        }
         // A combined grammar's first byte that is not the `<tool_call>` token begins the JSON answer.
         if (cursor.phase == Phase::Branch && !bytes.empty()) { cursor.phase = Phase::Body; }
         return true;
@@ -315,6 +458,7 @@ private:
     bool parallel_;
     bool quotes_rule_;
     std::shared_ptr<const CallShapes> shapes_;
+    std::vector<std::int32_t> eos_;
     Cursor cursor_;
     std::vector<std::string> names_;
     Snapshot committed_;
@@ -322,9 +466,11 @@ private:
     std::unordered_map<CallFramingTable::Key, const CallFramingTable::Entry*, CallFramingTable::KeyHash> entries_;
     CallFramingTable::Key entry_key_;
     const CallFramingTable::Entry* entry_ = nullptr;
-    // A literal state's mask: the tokens kept, and the uncertain ones to read.
+    // A mask's tokens kept, the uncertain ones to read, and the turn's end tokens kept; a name's rest with its `>`.
     std::vector<std::int32_t> kept_;
     std::vector<std::int32_t> uncertain_;
+    std::vector<std::int32_t> ends_;
+    std::string rest_;
 };
 } // namespace
 
@@ -337,6 +483,14 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
         for (const auto& parameter : tool.parameters) {
             shape.parameters.push_back(parameter.name);
             shape.json.push_back(parameter.encoding == Contract::Encoding::Json);
+            shape.plain.push_back(parameter.plain);
+        }
+        const std::size_t count = tool.parameters.size();
+        shape.next_required.assign(count + 1, count);
+        for (std::size_t at = count; at-- > 0;) {
+            const bool required     = tool.strict && tool.parameters[at].required;
+            shape.next_required[at] = required ? at : shape.next_required[at + 1];
+            if (required && shape.last_required < 0) { shape.last_required = static_cast<std::ptrdiff_t>(at); }
         }
         shapes->push_back(std::move(shape));
     }
@@ -347,7 +501,7 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
     const bool quotes = !contract.required && !json_answer;
     return std::make_unique<ToolCallRules>(std::move(table), tool_call_token, reasoning,
                                            json_answer && !contract.required, contract.parallel, quotes,
-                                           std::move(shapes));
+                                           std::move(shapes), compiler.eos());
 }
 
 } // namespace infernix::models::qwen3_5::frontend

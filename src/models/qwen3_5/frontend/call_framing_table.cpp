@@ -1,33 +1,40 @@
 #include "models/qwen3_5/frontend/call_framing_table.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <string_view>
 
 namespace infernix::models::qwen3_5::frontend {
 namespace {
 using Phase = CallFraming::Phase;
 
-// The reader's side of a table reading: the answers that are not about names come with the key, and a decision on
-// names ends the reading (the token is uncertain).
+// The reader's side of a table reading: the companion's answers that do not depend on the request's names come with
+// the key, and a decision on the names or parameters ends the reading (the token is uncertain).
 struct Probe {
     const CallFramingTable::Key& key;
     bool decided = false;
 
+    bool decide() noexcept {
+        decided = true;
+        return false;
+    }
+
     [[nodiscard]] bool next_call() const noexcept { return key.parallel; }
-    bool function(std::string&) noexcept {
-        decided = true;
-        return false;
-    }
+    // A function name, or a parameter name from a finite set, is the companion's: open names take any prefix.
+    bool name(bool function, const std::string&) noexcept { return function || !key.open ? decide() : true; }
+    bool function(std::string&) noexcept { return decide(); }
     [[nodiscard]] bool defers() const noexcept { return key.declared; }
-    bool takes(const std::string&) noexcept {
-        decided = true;
-        return false;
-    }
-    bool parameter(std::string&) noexcept {
-        decided = true;
-        return false;
-    }
+    bool takes(const std::string&) noexcept { return decide(); }
+    // Not reached: takes() decided first.
+    [[nodiscard]] static bool line_text(const std::string&) noexcept { return true; }
+    bool may_open() noexcept { return decide(); }
+    bool may_close() noexcept { return decide(); }
+    bool parameter(std::string&) noexcept { return decide(); }
     [[nodiscard]] bool json_value() const noexcept { return key.json; }
+    [[nodiscard]] bool continues() const noexcept { return key.plain; }
+    [[nodiscard]] static bool utf8() noexcept { return true; }
+    [[nodiscard]] static bool opener_bytes() noexcept { return false; }
+    [[nodiscard]] static bool spelled_opener() noexcept { return false; }
     void value_text(std::string_view) const noexcept {}
     void json_text(char) const noexcept {}
     void json_depth(int) const noexcept {}
@@ -40,11 +47,16 @@ struct Probe {
 // Which tokens an entry lists (the class comment's universes).
 enum class Family : std::uint8_t { Value, Json, Name, Literal };
 
-Family family(const CallFraming::Key& key) noexcept {
-    if (key.phase == Phase::Value) { return key.json ? Family::Json : Family::Value; }
-    // The call's closing lines that more text follows continue the raw value.
-    if (key.phase == Phase::Opener && key.closing) { return Family::Value; }
-    if (key.phase == Phase::FunctionName || key.phase == Phase::ParameterName) { return Family::Name; }
+constexpr std::uint8_t kValueEndBit = 1;
+constexpr std::uint8_t kJsonEndBit  = 2;
+constexpr std::uint8_t kNameEndBit  = 4;
+
+Family family(const CallFramingTable::Key& key) noexcept {
+    const CallFraming::Key& framing = key.framing;
+    if (framing.phase == Phase::Value) { return framing.json ? Family::Json : Family::Value; }
+    // The call's closing lines that more text follows continue a free-text value.
+    if (framing.phase == Phase::Opener && framing.closing && key.plain) { return Family::Value; }
+    if (framing.phase == Phase::ParameterName) { return Family::Name; }
     return Family::Literal;
 }
 } // namespace
@@ -53,6 +65,9 @@ CallFramingTable::CallFramingTable(std::shared_ptr<const std::vector<std::string
                                    std::int32_t tool_call)
     : vocabulary_(std::move(vocabulary)), tool_call_(tool_call), first_byte_(256) {
     const std::vector<std::string>& vocab = *vocabulary_;
+    ends_.assign(vocab.size(), 0);
+    std::array<std::vector<std::int32_t>, kUtf8States> valid;
+    std::array<std::vector<std::int32_t>, kUtf8States> invalid;
     for (std::size_t id = 0; id < vocab.size(); ++id) {
         const auto token = static_cast<std::int32_t>(id);
         if (token == tool_call_) { continue; }
@@ -62,33 +77,72 @@ CallFramingTable::CallFramingTable(std::shared_ptr<const std::vector<std::string
             continue;
         }
         longest_ = std::max(longest_, static_cast<int>(bytes.size()));
-        if (bytes.find('>') != std::string_view::npos) { value_ends_.push_back(token); }
-        if (bytes.find_first_of("}]\n") != std::string_view::npos) { json_ends_.push_back(token); }
-        if (bytes.find_first_of("<>\r\n") != std::string_view::npos) { name_ends_.push_back(token); }
+        if (bytes.find('>') != std::string_view::npos) {
+            value_ends_.push_back(token);
+            ends_[id] |= kValueEndBit;
+        }
+        if (bytes.find_first_of("}]\n") != std::string_view::npos) {
+            json_ends_.push_back(token);
+            ends_[id] |= kJsonEndBit;
+        }
+        if (bytes.find_first_of("<>\r\n") != std::string_view::npos) {
+            name_ends_.push_back(token);
+            ends_[id] |= kNameEndBit;
+        }
         first_byte_[static_cast<unsigned char>(bytes.front())].push_back(token);
+        sorted_.push_back(token);
+        for (std::uint8_t state = 0; state < kUtf8States; ++state) {
+            (utf8_after(state, bytes) == kUtf8Invalid ? invalid : valid)[state].push_back(token);
+        }
     }
+    for (std::uint8_t state = 0; state < kUtf8States; ++state) {
+        Utf8Tokens& tokens = utf8_[state];
+        tokens.allowed_list = valid[state].size() < invalid[state].size();
+        tokens.tokens       = std::move(tokens.allowed_list ? valid[state] : invalid[state]);
+    }
+    std::sort(sorted_.begin(), sorted_.end(), [&](std::int32_t left, std::int32_t right) {
+        return vocab[static_cast<std::size_t>(left)] < vocab[static_cast<std::size_t>(right)];
+    });
 }
 
 // A token lowers a JSON value's depth by at most its length, so from the longest token's length on, no token reaches
-// below zero or a line break at zero.
+// below zero or a line break at zero. Free text matters only where a raw value goes on or is opened, and open names
+// only where a parameter name is read off a deferred line.
 CallFramingTable::Key CallFramingTable::normalized(Key key) const noexcept {
-    key.framing.depth = std::min(key.framing.depth, longest_);
+    CallFraming::Key& framing = key.framing;
+    framing.depth             = std::min(framing.depth, longest_);
+    const bool raw_value      = framing.closing || framing.deferred || framing.phase == Phase::ValueStart ||
+                           ((framing.phase == Phase::Value || framing.phase == Phase::ValueClose) && !framing.json);
+    if (!raw_value) { key.plain = false; }
+    if ((framing.phase != Phase::ParameterOpen && framing.phase != Phase::ParameterName) || framing.deferred) {
+        key.open = false;
+    }
     return key;
+}
+
+bool CallFramingTable::tabled(const Key& key) noexcept {
+    const CallFraming::Key& framing = key.framing;
+    return framing.phase != Phase::FunctionName &&
+           (framing.phase != Phase::ParameterName || framing.deferred || key.open);
 }
 
 std::size_t CallFramingTable::KeyHash::operator()(const Key& key) const noexcept {
     const CallFraming::Key& framing = key.framing;
     const std::size_t flags = (framing.called ? 1U : 0U) | (framing.closing ? 2U : 0U) | (framing.deferred ? 4U : 0U) |
                               (framing.json ? 8U : 0U) | (framing.quoted ? 16U : 0U) | (framing.escaped ? 32U : 0U) |
-                              (key.parallel ? 64U : 0U) | (key.declared ? 128U : 0U) | (key.json ? 256U : 0U);
+                              (key.parallel ? 64U : 0U) | (key.declared ? 128U : 0U) | (key.json ? 256U : 0U) |
+                              (key.plain ? 512U : 0U) | (key.open ? 1024U : 0U);
     std::size_t hash = static_cast<std::size_t>(framing.phase);
     hash             = hash * 64 + framing.matched;
     hash             = hash * 16 + framing.held;
-    hash             = hash * 512 + flags;
+    hash             = hash * 2048 + flags;
+    hash             = hash * 256 + framing.utf8;
+    hash             = hash * 16 + framing.spelled;
     return hash * 1000003U ^ static_cast<std::size_t>(framing.depth);
 }
 
 const CallFramingTable::Entry& CallFramingTable::entry(const Key& key) const {
+    if (!tabled(key)) { throw std::logic_error("the call framing table has no entry for a name read by the index"); }
     const std::lock_guard lock(mutex_);
     auto found = entries_.find(key);
     if (found == entries_.end()) { found = entries_.emplace(key, make(key)).first; }
@@ -106,14 +160,32 @@ CallFramingTable::Reading CallFramingTable::read(const Key& key, std::string_vie
     return Reading::Allowed;
 }
 
+std::span<const std::int32_t> CallFramingTable::starting(std::string_view prefix) const {
+    const std::vector<std::string>& vocab = *vocabulary_;
+    const auto bytes = [&](std::int32_t token) { return std::string_view(vocab[static_cast<std::size_t>(token)]); };
+    const auto first = std::lower_bound(sorted_.begin(), sorted_.end(), prefix,
+                                        [&](std::int32_t token, std::string_view value) { return bytes(token) < value; });
+    const auto last  = std::upper_bound(first, sorted_.end(), prefix, [&](std::string_view value, std::int32_t token) {
+        return value < bytes(token).substr(0, value.size());
+    });
+    return {first, last};
+}
+
 CallFramingTable::Entry CallFramingTable::make(const Key& key) const {
     Entry entry;
     std::vector<std::int32_t> literal;
     const std::vector<std::int32_t>* universe = &literal;
-    switch (family(key.framing)) {
-    case Family::Value: universe = &value_ends_; break;
+    std::uint8_t mark                         = 0;
+    switch (family(key)) {
+    case Family::Value:
+        universe = &value_ends_;
+        mark     = kValueEndBit;
+        break;
     case Family::Json: universe = &json_ends_; break;
-    case Family::Name: universe = &name_ends_; break;
+    case Family::Name:
+        universe = &name_ends_;
+        mark     = kNameEndBit;
+        break;
     case Family::Literal:
         entry.allowed_list = true;
         for (std::size_t byte = 0; byte < first_byte_.size(); ++byte) {
@@ -122,6 +194,14 @@ CallFramingTable::Entry CallFramingTable::make(const Key& key) const {
             literal.insert(literal.end(), first_byte_[byte].begin(), first_byte_[byte].end());
         }
         break;
+    }
+    if (mark != 0) {
+        // A raw value's or name's tokens outside the universe read by their UTF-8 from the key's state.
+        const Utf8Tokens& text = utf8_[key.framing.utf8];
+        entry.allowed_list     = text.allowed_list;
+        for (const std::int32_t token : text.tokens) {
+            if ((ends_[static_cast<std::size_t>(token)] & mark) == 0) { entry.tokens.push_back(token); }
+        }
     }
     for (const std::int32_t token : *universe) {
         const Reading reading = read(key, (*vocabulary_)[static_cast<std::size_t>(token)]);

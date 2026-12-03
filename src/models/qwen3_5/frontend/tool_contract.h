@@ -41,6 +41,12 @@ struct ToolCallOutputContract {
         Encoding encoding = Encoding::NonStrict;
         // A strict nullable string (RawString with null as a value): the raw text `null` reads as JSON null.
         bool nullable = false;
+        // A strict tool's parameter its prepared schema's root requires (the grammar names it before the call
+        // closes, and names no later parameter before it).
+        bool required = false;
+        // A raw value the grammar reads as free text (a string without a pattern, length bound or members; every
+        // non-strict value): the only kind the whole call's quoted closing lines may continue.
+        bool plain = true;
     };
 
     struct Tool {

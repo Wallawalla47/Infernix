@@ -385,6 +385,8 @@ const std::shared_ptr<const std::vector<std::string>>& GrammarCompiler::vocabula
     return impl_->vocab;
 }
 
+const std::vector<std::int32_t>& GrammarCompiler::eos() const noexcept { return impl_->eos; }
+
 std::shared_ptr<const void>
 GrammarCompiler::derived_data(std::string_view key, const std::function<std::shared_ptr<const void>()>& make) const {
     const std::lock_guard lock(impl_->derived_mutex);

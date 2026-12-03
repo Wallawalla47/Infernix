@@ -357,6 +357,21 @@ std::optional<Json> nullable_text_branches(const Json& source, const Json& docum
     return branches.size() == 1 ? branches[0] : Json{{"anyOf", std::move(branches)}};
 }
 
+// Whether the grammar reads a raw string parameter of this schema as free text: the converter's Qwen XML string
+// (type string, no pattern, no length bound but a minLength of 0, no members or composition) rather than a
+// constrained string. Keywords of other types do not change a string's rule.
+bool free_text(const Json& source, const Json& document) {
+    std::set<std::string> seen;
+    const Json& node = resolve(source, document, seen);
+    if (!node.is_object()) return false;
+    const auto type = node.find("type");
+    if (type == node.end() || (*type != "string" && *type != Json::array({"string"}))) return false;
+    for (const char* key : {"pattern", "maxLength", "enum", "const", "anyOf", "oneOf", "allOf", "$ref"})
+        if (node.contains(key)) return false;
+    const auto minimum = node.find("minLength");
+    return minimum == node.end() || *minimum == 0;
+}
+
 // The grammar's schema document: `document` with its parameter object replaced by `object` (that object
 // with its nullable strings rewritten as raw text). The object is the document's root, or a location the
 // root reaches through a reference or a single allOf: prepare_json_schema's normalized composition makes
@@ -426,13 +441,21 @@ void prepare_strict_parameters(Contract::Tool& tool) {
             grammar_object["properties"][name] = *text;
             rewritten                          = true;
             parameter.nullable                 = true;
+            parameter.plain                    = free_text(*text, document);
         } else if (string && types != type_bit(SchemaType::String)) {
             fail("strict tool '" + tool.name + "' parameter '" + name +
                      "' mixes raw string and JSON value types",
                  parameter_path(tool));
+        } else {
+            parameter.plain = string && free_text(schema, document);
         }
         parameter.encoding = string ? Contract::Encoding::RawString : Contract::Encoding::Json;
         tool.parameters.push_back(std::move(parameter));
+    }
+    if (const auto required = root.find("required"); required != root.end() && required->is_array()) {
+        for (Contract::Parameter& parameter : tool.parameters)
+            parameter.required =
+                std::find(required->begin(), required->end(), Json(parameter.name)) != required->end();
     }
     if (rewritten)
         tool.grammar_schema_json = grammar_document(document, root, std::move(grammar_object)).dump();

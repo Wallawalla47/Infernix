@@ -3,8 +3,10 @@
 // - the table: at every framing state canonical bytes reach (with each answer to the reader's questions that are not
 //   about names), every vocabulary token reads as its entry says, listed or not, from the state's own JSON depth;
 // - the companion: at every token of canonical outputs for several contracts, filtering an all-ones mask leaves
-//   exactly the tokens it accepts there, over the whole vocabulary; and its decisions on names refuse what the
-//   decoder refuses (an unknown tool, a repeated parameter, a strict tool's undeclared or out-of-order one).
+//   exactly the tokens it accepts there, over the whole vocabulary; its decisions on names refuse what the decoder
+//   refuses (an unknown tool, a repeated parameter, a strict tool's undeclared or out-of-order one); and it keeps the
+//   grammar's rules on what the decoder reads anyway (names, required parameters, UTF-8, the next call's token,
+//   constrained values after closing lines, tokens without bytes).
 // Both run on a synthetic vocabulary (every byte, and edge tokens across the framing); with
 // INFERNIX_TEST_TOKENIZER_DIR (tokenizer.json, tokenizer_config.json, generation_config.json), on that tokenizer's
 // vocabulary as well.
@@ -159,33 +161,50 @@ std::optional<Vocabulary> real() {
 
 // --- The table ----------------------------------------------------------------------------------------------------
 
-// The reader's answers that are not about names, as one table key carries them.
+// The reader's answers that do not depend on the request's names, as one table key carries them.
 struct Flags {
     bool parallel = false;
     bool declared = false;
     bool json     = false;
+    bool plain    = false;
+    bool open     = false;
+
+    [[nodiscard]] CallFramingTable::Key key(const CallFraming::Key& framing) const {
+        return {framing, parallel, declared, json, plain, open};
+    }
 };
 
 std::string describe(const CallFraming::Key& key, Flags flags) {
     std::ostringstream out;
     out << "phase " << static_cast<int>(key.phase) << " matched " << key.matched << " held " << key.held << " called "
         << key.called << " closing " << key.closing << " deferred " << key.deferred << " json " << key.json
-        << " quoted " << key.quoted << " escaped " << key.escaped << " depth " << key.depth << " (parallel "
-        << flags.parallel << ", declared " << flags.declared << ", json " << flags.json << ")";
+        << " quoted " << key.quoted << " escaped " << key.escaped << " depth " << key.depth << " utf8 "
+        << static_cast<int>(key.utf8) << " spelled " << static_cast<int>(key.spelled) << " (parallel "
+        << flags.parallel << ", declared " << flags.declared << ", json " << flags.json << ", plain " << flags.plain
+        << ", open " << flags.open << ")";
     return out.str();
 }
 
-// CallFraming's sink while exploring the states: every name is taken, and `take` answers a deferred parameter line.
+// CallFraming's sink while exploring the states: every name is taken, `take` answers a deferred parameter line, and
+// the companion's rules that do not depend on names hold (UTF-8 text, the model's token for the next call).
 struct Explorer {
     Flags flags;
     bool take = false;
 
     [[nodiscard]] bool next_call() const noexcept { return flags.parallel; }
+    [[nodiscard]] static bool name(bool, const std::string&) noexcept { return true; }
     bool function(std::string&) noexcept { return true; }
     [[nodiscard]] bool defers() const noexcept { return flags.declared; }
     [[nodiscard]] bool takes(const std::string&) const noexcept { return take; }
+    [[nodiscard]] static bool line_text(const std::string&) noexcept { return true; }
+    [[nodiscard]] static bool may_open() noexcept { return true; }
+    [[nodiscard]] static bool may_close() noexcept { return true; }
     bool parameter(std::string&) noexcept { return true; }
     [[nodiscard]] bool json_value() const noexcept { return flags.json; }
+    [[nodiscard]] bool continues() const noexcept { return flags.plain; }
+    [[nodiscard]] static bool utf8() noexcept { return true; }
+    [[nodiscard]] static bool opener_bytes() noexcept { return false; }
+    [[nodiscard]] static bool spelled_opener() noexcept { return false; }
     void value_text(std::string_view) const noexcept {}
     void json_text(char) const noexcept {}
     void json_depth(int) const noexcept {}
@@ -194,17 +213,27 @@ struct Explorer {
     void call_end() const noexcept {}
 };
 
-// CallFraming's sink for one token's reading: a decision on names ends it (the companion reads those tokens itself).
+// CallFraming's sink for one token's reading: a decision on names or parameters ends it (the companion reads those
+// tokens itself); the rest answer as the companion does.
 struct Decider {
     Flags flags;
     bool decided = false;
 
+    bool decide() noexcept { return !(decided = true); }
     [[nodiscard]] bool next_call() const noexcept { return flags.parallel; }
-    bool function(std::string&) noexcept { return !(decided = true); }
+    bool name(bool function, const std::string&) noexcept { return function || !flags.open ? decide() : true; }
+    bool function(std::string&) noexcept { return decide(); }
     [[nodiscard]] bool defers() const noexcept { return flags.declared; }
-    bool takes(const std::string&) noexcept { return !(decided = true); }
-    bool parameter(std::string&) noexcept { return !(decided = true); }
+    bool takes(const std::string&) noexcept { return decide(); }
+    [[nodiscard]] static bool line_text(const std::string&) noexcept { return true; }
+    bool may_open() noexcept { return decide(); }
+    bool may_close() noexcept { return decide(); }
+    bool parameter(std::string&) noexcept { return decide(); }
     [[nodiscard]] bool json_value() const noexcept { return flags.json; }
+    [[nodiscard]] bool continues() const noexcept { return flags.plain; }
+    [[nodiscard]] static bool utf8() noexcept { return true; }
+    [[nodiscard]] static bool opener_bytes() noexcept { return false; }
+    [[nodiscard]] static bool spelled_opener() noexcept { return false; }
     void value_text(std::string_view) const noexcept {}
     void json_text(char) const noexcept {}
     void json_depth(int) const noexcept {}
@@ -227,8 +256,7 @@ Reading simulate(CallFraming state, Flags flags, std::string_view bytes) {
 // The `<tool_call>` token is explored at its first byte, `<`.
 std::vector<CallFraming> explore(Flags flags, int max_depth) {
     std::vector<CallFraming> states{CallFraming{}};
-    std::unordered_set<CallFramingTable::Key, CallFramingTable::KeyHash> seen{
-        CallFramingTable::Key{CallFraming{}.key(), flags.parallel, flags.declared, flags.json}};
+    std::unordered_set<CallFramingTable::Key, CallFramingTable::KeyHash> seen{flags.key(CallFraming{}.key())};
     for (std::size_t at = 0; at < states.size(); ++at) {
         for (int byte = 0; byte < 256; ++byte) {
             for (const bool token : {false, true}) {
@@ -238,7 +266,7 @@ std::vector<CallFraming> explore(Flags flags, int max_depth) {
                     Explorer explorer{flags, take};
                     next.step(static_cast<char>(byte), token, explorer);
                     if (next.invalid() || next.key().depth > max_depth) { continue; }
-                    if (seen.insert({next.key(), flags.parallel, flags.declared, flags.json}).second) {
+                    if (seen.insert(flags.key(next.key())).second) {
                         states.push_back(std::move(next));
                     }
                 }
@@ -256,8 +284,10 @@ std::size_t check_table(const Vocabulary& vocabulary, const CallFramingTable& ta
     for (const CallFraming& state : explore(flags, vocabulary.longest + 3)) {
         const CallFraming::Key framing = state.key();
         if (!every_depth && framing.depth > 3 && framing.depth < vocabulary.longest - 2) { continue; }
-        const CallFramingTable::Entry& entry =
-            table.entry(table.normalized({framing, flags.parallel, flags.declared, flags.json}));
+        // A function name, or a parameter name from a finite set, is the companion's name index's (the walks check it).
+        const CallFramingTable::Key key = table.normalized(flags.key(framing));
+        if (!CallFramingTable::tabled(key)) { continue; }
+        const CallFramingTable::Entry& entry = table.entry(key);
         for (std::size_t id = 0; id < vocabulary.tokens.size(); ++id) {
             const auto token = static_cast<std::int32_t>(id);
             if (token == vocabulary.tool_call) { continue; }
@@ -297,14 +327,14 @@ void check_tables(const Vocabulary& vocabulary, bool every_depth) {
     }
     require(table.empty_tokens() == empty, vocabulary.name + ": the table's tokens with no bytes differ");
     std::vector<std::future<std::size_t>> runs;
-    for (int bits = 0; bits < 8; ++bits) {
-        const Flags flags{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0};
+    for (int bits = 0; bits < 32; ++bits) {
+        const Flags flags{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0};
         runs.push_back(std::async(std::launch::async,
                                   [&, flags] { return check_table(vocabulary, table, flags, every_depth); }));
     }
     std::size_t states = 0;
     for (auto& run : runs) { states += run.get(); }
-    require(states > 8 * 40, vocabulary.name + ": too few framing states explored");
+    require(states > 32 * 40, vocabulary.name + ": too few framing states explored");
     std::cout << vocabulary.name << ": table checked at " << states << " states over " << vocabulary.tokens.size()
               << " tokens\n";
 }
@@ -477,12 +507,130 @@ decoded(const std::shared_ptr<const frontend::ToolCallOutputContract>& contract,
     }
 }
 
+// The companion's mask after the walk's `prefix`.
+std::vector<std::uint32_t> mask_after(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler,
+                                      const Walk& walk, std::string_view prefix) {
+    const auto companion = rules(vocabulary, compiler, walk);
+    for (const std::int32_t next : tokenize(vocabulary, prefix)) {
+        advance(*companion, next, walk.what + " '" + escaped(prefix) + "'");
+    }
+    return filtered(vocabulary, *companion);
+}
+
 // Whether the companion's mask allows `token` after the walk's `prefix`.
 bool allowed(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler, const Walk& walk,
              std::string_view prefix, std::int32_t token) {
-    const auto companion = rules(vocabulary, compiler, walk);
-    for (const std::int32_t next : tokenize(vocabulary, prefix)) { advance(*companion, next, walk.what); }
-    return test(filtered(vocabulary, *companion), token);
+    return test(mask_after(vocabulary, compiler, walk, prefix), token);
+}
+
+// A strict tool whose string has a length bound: the grammar reads it as a constrained string, not free text.
+std::shared_ptr<const frontend::ToolCallOutputContract> bounded_contract(const infernix::ToolChoice& choice = {}) {
+    const std::vector<std::string> definitions{
+        Json{{"type", "function"},
+             {"function",
+              {{"name", "short"},
+               {"strict", true},
+               {"parameters",
+                {{"type", "object"},
+                 {"properties", {{"s", {{"type", "string"}, {"maxLength", 8}}}}},
+                 {"required", {"s"}},
+                 {"additionalProperties", false}}}}}}
+            .dump()};
+    return frontend::select_tool_call_contract(frontend::build_tool_call_output_contract(definitions), choice);
+}
+
+// The grammar's rules the companion keeps on what the decoder reads anyway (tool_call_rules.cpp).
+void check_grammar_rules(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler) {
+    const infernix::ToolChoice automatic;
+    const Walk open{"open", contract(false, automatic)};
+    const Walk declared{"declared", contract(true, automatic)};
+    const Walk bounded{"bounded", bounded_contract()};
+    const auto byte          = [&](unsigned char value) { return vocabulary.bytes[value]; };
+    const auto allows        = [&](const Walk& walk, std::string_view prefix, std::int32_t token) {
+        return allowed(vocabulary, compiler, walk, prefix, token);
+    };
+    const std::string call    = "<tool_call>\n<function=call>\n";
+    const std::string note    = "<tool_call>\n<function=note>\n<parameter=a>\nv\n</parameter>\n";
+    const std::string after_x = call + "<parameter=x>\nv\n</parameter>\n";
+
+    // Names: a function name is a prefix of a tool's; a strict call skips no required parameter and names none after
+    // its last; a declared call's first line names a declared parameter; a quoted parameter line names someone.
+    require(allows(open, "<tool_call>\n<function=ca", byte('l')), "a tool name's prefix was refused");
+    require(!allows(open, "<tool_call>\n<function=ca", byte('x')), "a name no tool's begins with was allowed");
+    require(!allows(open, call + "<parameter=", byte('y')), "a strict call skipped a required parameter");
+    require(allows(open, call + "<parameter=", byte('x')), "a strict call's first parameter was refused");
+    const std::string every = after_x + "<parameter=y>\n1\n</parameter>\n<parameter=z>\n{}\n</parameter>\n<";
+    require(!allows(open, every, byte('p')), "a strict call named a parameter after its last");
+    require(allows(open, every, byte('/')), "a strict call that gave every parameter could not close");
+    require(!allows(declared, "<tool_call>\n<function=note>\n<parameter=", byte('z')),
+            "a declared call's first parameter was undeclared");
+    require(allows(declared, "<tool_call>\n<function=note>\n<parameter=", byte('b')),
+            "a declared call's parameter was refused");
+    require(!allows(declared, note + "<parameter=", byte('>')), "an empty quoted parameter line was read as text");
+
+    // Required parameters: no close before them (after a JSON value; after a free-text value `</` may begin closing
+    // lines that go on as its text, and those then only go on).
+    const std::string after_y = after_x + "<parameter=y>\n1\n</parameter>\n";
+    require(!allows(open, after_y + "<", byte('/')), "a strict call closed before its required parameters");
+    require(allows(open, after_x + "<", byte('/')), "closing lines a free-text value may quote were refused");
+    const std::string early = call + "<parameter=x>\nv\n</parameter>\n</function>\n</tool_call>";
+    require(allows(open, early, byte('f')), "closing lines before the required parameters did not go on as text");
+    for (const std::int32_t eos : vocabulary.eos) {
+        require(!allows(open, early, eos), "the turn ended before a strict call's required parameters");
+    }
+    require(!allows(open, early + "\n", vocabulary.tool_call),
+            "the next call's token closed a call before its required parameters");
+
+    // A constrained value does not go on after the whole call's closing lines: the call closes there.
+    const std::string short_call = "<tool_call>\n<function=short>\n<parameter=s>\nab\n</parameter>\n</function>\n</tool_call>";
+    require(!allows(bounded, short_call, byte('f')), "a constrained value went on after its closing lines");
+    require(allows(bounded, short_call, byte('\n')), "the line break after a constrained value's call was refused");
+    require(!allows(bounded, short_call + "\n", byte('f')), "text after a constrained value's call and line break");
+    for (const std::int32_t eos : vocabulary.eos) {
+        require(allows(bounded, short_call, eos), "the turn's end after a constrained value's call was refused");
+    }
+    // Without parallel calls nothing follows that line break: it is refused, and the turn may end.
+    const Walk bounded_single{"bounded single", bounded_contract(required_single())};
+    require(!allows(bounded_single, short_call, byte('\n')), "a line break after the only call was allowed");
+    for (const std::int32_t eos : vocabulary.eos) {
+        require(allows(bounded_single, short_call, eos), "the turn's end after the only call was refused");
+    }
+
+    // UTF-8: raw values and names are text, and a character may stay partial at a token's end.
+    const std::string value = call + "<parameter=x>\n";
+    require(!allows(open, value, byte(0x80)), "a continuation byte began a raw value's character");
+    require(allows(open, value, byte(0xC3)), "a raw value's character lead was refused");
+    require(allows(open, value + "\xC3", byte(0xA9)), "a raw value's character continuation was refused");
+    require(!allows(open, value + "\xC3", byte('\n')), "a raw value ended inside a character");
+    require(!allows(open, value + "\xED", byte(0xA0)), "a surrogate was allowed in a raw value");
+    require(!allows(open, note + "<parameter=", byte(0xFF)), "a byte that is no UTF-8 was allowed in a name");
+
+    // The next call opens only with the model's token, which the text after quoted closing lines may not spell.
+    const std::string whole = note + "</function>\n</tool_call>";
+    require(!allows(open, strict_call("v", "1", "{}") + "\n", byte('<')),
+            "the next call's opener was allowed in ordinary bytes");
+    require(!allows(open, whole + "\n<tool_call", byte('>')),
+            "the next call's opening line was spelled after quoted closing lines");
+    require(allows(open, whole + "\n<tool_call", byte('s')), "text after quoted closing lines was refused");
+    require(allows(open, whole + " <tool_call", byte('>')), "the opener's spelling inside a value's text was refused");
+
+    // An empty value is written `\n\n</parameter>`: after `<parameter=b>\n` the closing lines are the value's text to the
+    // decoder, which cannot finish a call the turn ends in (the grammar alone took them as an empty value and allowed
+    // the end, and the decoder then threw).
+    const std::string misread = note + "<parameter=b>\n</parameter>\n</function>\n</tool_call>";
+    require(!decoded(declared.contract, misread), "the decoder finished a call whose value had no line of its own");
+    for (const std::int32_t eos : vocabulary.eos) {
+        require(!allows(declared, misread, eos), "the turn ended inside a value the decoder reads on");
+    }
+
+    // Inside a call no token without bytes is written (the turn's end among them, where the call cannot end).
+    const std::vector<std::uint32_t> inside = mask_after(vocabulary, compiler, open, value + "v");
+    for (std::size_t id = 0; id < vocabulary.tokens.size(); ++id) {
+        const auto token = static_cast<std::int32_t>(id);
+        if (vocabulary.tokens[id].empty() && token != vocabulary.tool_call) {
+            require(!test(inside, token), "a token without bytes was allowed inside a call: " + std::to_string(id));
+        }
+    }
 }
 
 // The decisions the masks take, as the decoder takes them.
@@ -496,21 +644,27 @@ void check_decisions(const Vocabulary& vocabulary, const infernix::text::Grammar
     const std::string call   = "<tool_call>\n<function=call>\n";
 
     require(allowed(vocabulary, compiler, open, "<tool_call>\n<function=call", close), "a known tool was refused");
-    require(!allowed(vocabulary, compiler, open, "<tool_call>\n<function=nope", close), "an unknown tool was allowed");
+    // An unknown tool: refused at its first byte no tool name continues with, or at its `>`.
+    require(!allowed(vocabulary, compiler, open, "<tool_call>\n<function=no", vocabulary.bytes['p']),
+            "an unknown tool was allowed");
+    require(!allowed(vocabulary, compiler, open, "<tool_call>\n<function=cal", close),
+            "a tool name's prefix was allowed as a tool");
     require(!allowed(vocabulary, compiler, open, note + "<parameter=a", close), "a repeated parameter was allowed");
     require(allowed(vocabulary, compiler, open, note + "<parameter=b", close), "a new parameter was refused");
     require(!allowed(vocabulary, compiler, open, note + "<parameter=", close), "an empty parameter name was allowed");
-    const std::string after_y = call + "<parameter=y>\n1\n</parameter>\n";
-    require(!allowed(vocabulary, compiler, open, after_y + "<parameter=x", close),
+    const std::string after_x = call + "<parameter=x>\nv\n</parameter>\n";
+    const std::string after_y = after_x + "<parameter=y>\n1\n</parameter>\n";
+    // A strict call's names come from its window: refused at their first byte.
+    require(!allowed(vocabulary, compiler, open, after_y + "<parameter=", vocabulary.bytes['x']),
             "a strict tool's out-of-order parameter was allowed");
-    require(!allowed(vocabulary, compiler, open, after_y + "<parameter=w", close),
+    require(!allowed(vocabulary, compiler, open, after_y + "<parameter=", vocabulary.bytes['w']),
             "a strict tool's undeclared parameter was allowed");
     require(allowed(vocabulary, compiler, open, after_y + "<parameter=z", close),
             "a strict tool's next parameter was refused");
 
     // A JSON value ends at its line break; a raw value's text goes on past one.
     const std::int32_t letter = vocabulary.bytes['f'];
-    require(!allowed(vocabulary, compiler, open, call + "<parameter=y>\n42\n", letter),
+    require(!allowed(vocabulary, compiler, open, after_x + "<parameter=y>\n42\n", letter),
             "a JSON value's line break did not end it");
     require(allowed(vocabulary, compiler, open, call + "<parameter=x>\nhi\n", letter),
             "a raw value's line break ended it");
@@ -551,6 +705,7 @@ void check_decisions(const Vocabulary& vocabulary, const infernix::text::Grammar
     for (const std::int32_t eos : vocabulary.eos) {
         require(allowed(vocabulary, compiler, single, single_call, eos), "the turn's end was refused after the call");
     }
+    check_grammar_rules(vocabulary, compiler);
     std::cout << vocabulary.name << ": decisions checked\n";
 }
 

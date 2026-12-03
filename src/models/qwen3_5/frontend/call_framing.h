@@ -21,11 +21,55 @@ inline constexpr std::string_view kCallClose    = "</function>\n</tool_call>";
 // A raw value's terminator and the whole call's closing lines: value text when more text follows.
 inline constexpr std::string_view kQuotedClose = "\n</parameter>\n</function>\n</tool_call>";
 
+// The next call's opening line in ordinary bytes, which the text after a raw value's quoted closing lines may not
+// begin with when the reader says so (the grammar opens the next call there, and only with the model's token).
+inline constexpr std::string_view kSpelledOpener = kCallNextOpener.substr(0, 12);
+
 static_assert(kCallFirstOpener.substr(std::string_view("<tool_call>").size()) == kFunctionOpen);
 static_assert(kCallNextOpener.substr(1) == kCallFirstOpener);
 static_assert(kQuotedClose.substr(0, kValueEnd.size()) == kValueEnd &&
               kQuotedClose.substr(kValueEnd.size(), 1) == std::string_view("\n") &&
               kQuotedClose.substr(kValueEnd.size() + 1) == kCallClose);
+static_assert(kSpelledOpener == std::string_view("\n<tool_call>"));
+
+// UTF-8 read one byte at a time, as the grammar's text is: Unicode scalar values, without overlong forms, surrogates
+// or code points past U+10FFFF. A state says what the next byte may be: kUtf8Boundary between characters, 1-3 more
+// continuation bytes, or the restricted first continuation after E0, ED, F0 and F4 (then 1 or 2 more).
+inline constexpr std::uint8_t kUtf8Boundary = 0;
+inline constexpr std::uint8_t kUtf8States   = 8;
+inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
+
+[[nodiscard]] constexpr std::uint8_t utf8_next(std::uint8_t state, unsigned char byte) noexcept {
+    switch (state) {
+    case 0:
+        if (byte < 0x80U) { return 0; }
+        if (byte >= 0xC2U && byte <= 0xDFU) { return 1; }
+        if (byte == 0xE0U) { return 4; }
+        if (byte == 0xEDU) { return 5; }
+        if (byte >= 0xE1U && byte <= 0xEFU) { return 2; }
+        if (byte == 0xF0U) { return 6; }
+        if (byte >= 0xF1U && byte <= 0xF3U) { return 3; }
+        if (byte == 0xF4U) { return 7; }
+        return kUtf8Invalid;
+    case 1:
+    case 2:
+    case 3: return (byte & 0xC0U) == 0x80U ? static_cast<std::uint8_t>(state - 1) : kUtf8Invalid;
+    case 4: return byte >= 0xA0U && byte <= 0xBFU ? 1 : kUtf8Invalid;
+    case 5: return byte >= 0x80U && byte <= 0x9FU ? 1 : kUtf8Invalid;
+    case 6: return byte >= 0x90U && byte <= 0xBFU ? 2 : kUtf8Invalid;
+    case 7: return byte >= 0x80U && byte <= 0x8FU ? 2 : kUtf8Invalid;
+    default: return kUtf8Invalid;
+    }
+}
+
+// The state after `bytes` from `state` (kUtf8Invalid once one breaks the encoding; a character may stay partial).
+[[nodiscard]] constexpr std::uint8_t utf8_after(std::uint8_t state, std::string_view bytes) noexcept {
+    for (const char byte : bytes) {
+        state = utf8_next(state, static_cast<unsigned char>(byte));
+        if (state == kUtf8Invalid) { break; }
+    }
+    return state;
+}
 
 // The one reader of that framing, shared by the constrained route's decoder (ConstrainedToolStream, which publishes
 // the calls as they are committed) and its grammar companion (ToolCallRules, which reads accepted and lookahead
@@ -41,17 +85,32 @@ static_assert(kQuotedClose.substr(0, kValueEnd.size()) == kValueEnd &&
 //
 // What the framing does not decide, the reader does through its sink:
 //   bool next_call()                     another call may follow a completed one (parallel calls)
+//   bool name(bool function, const std::string& prefix)
+//                                        after each byte of a function name, or of a parameter name off a deferred
+//                                        line: a name the reader takes may begin with PREFIX
 //   bool function(std::string& name)     the call names function NAME; false: not a call the reader takes
 //   bool defers()                        the call's parameter line after a raw value waits for its NAME
 //   bool takes(const std::string& name)  that deferred line's NAME opens the next parameter (else it is text)
+//   bool line_text(const std::string& name)
+//                                        a deferred line whose NAME was not taken is the value's text
+//   bool may_open()                      the call may name another parameter (its `<p`, off a deferred line)
+//   bool may_close()                     the call may close: its `</` (unless closing lines that may continue its
+//                                        last value follow), and the closing lines' decision by the next call's token
 //   bool parameter(std::string& name)    the next parameter is NAME; false: not one the reader takes
 //   bool json_value()                    the parameter's value is JSON rather than raw text
+//   bool continues()                     the raw value may go on after the whole call's closing lines
+//   bool utf8()                          raw values and parameter names are UTF-8 text (else any bytes)
+//   bool opener_bytes()                  the next call's `<tool_call>` may be ordinary bytes, not the model's token
+//   bool spelled_opener()                the text after quoted closing lines may begin with kSpelledOpener's bytes
 //   void value_text(std::string_view)    a raw value's bytes, in order
 //   void json_text(char)                 a JSON value's byte
 //   void json_depth(int)                 a JSON value's nesting after its `{` or `[`
 //   bool json_end()                      the JSON value ended; false: it is not one
 //   void value_end(bool last)            a raw value ended; `last`: the call's closing lines follow it
 //   void call_end()                      the call is complete
+// The decoder answers every question but the names its contract decides with what it reads anyway (any name until its
+// `>`, any bytes); the grammar's companion answers them with the grammar's rules, so the masks keep the grammar's
+// reading of names, required parameters, UTF-8 and the next call's token.
 // NAME arguments are the framing's buffer, which the sink may move from: the framing clears it before reading the
 // next name.
 class CallFraming {
@@ -83,12 +142,14 @@ public:
         bool quoted           = false;
         bool escaped          = false;
         int depth             = 0;
+        std::uint8_t utf8     = kUtf8Boundary; // a raw value's or parameter name's UTF-8 state
+        std::uint8_t spelled  = 0;             // kSpelledOpener's bytes begun after quoted closing lines (0: none)
 
         friend bool operator==(const Key&, const Key&) = default;
     };
 
     [[nodiscard]] Key key() const noexcept {
-        return {phase_, matched_, held_, called_, closing_, deferred_, json_, quoted_, escaped_, depth_};
+        return {phase_, matched_, held_, called_, closing_, deferred_, json_, quoted_, escaped_, depth_, utf8_, spelled_};
     }
 
     // A framing in the state `key` names, before any name byte.
@@ -104,10 +165,16 @@ public:
         framing.quoted_   = key.quoted;
         framing.escaped_  = key.escaped;
         framing.depth_    = key.depth;
+        framing.utf8_     = key.utf8;
+        framing.spelled_  = key.spelled;
         return framing;
     }
 
     [[nodiscard]] Phase phase() const noexcept { return phase_; }
+    // The function or parameter name read so far (in a name's phase).
+    [[nodiscard]] const std::string& name() const noexcept { return name_; }
+    // Whether the parameter line being read follows a raw value's terminator and waits for its name.
+    [[nodiscard]] bool deferred() const noexcept { return deferred_; }
     [[nodiscard]] bool invalid() const noexcept { return phase_ == Phase::Invalid; }
     // Bytes of the current literal matched (the `<` of a parameter or close, the `\n` after a call).
     [[nodiscard]] std::size_t matched() const noexcept { return matched_; }
@@ -133,6 +200,11 @@ public:
                 // After the closing lines: `\n` and the next call's token close the call; other text continues
                 // its last value.
                 if (matched_ == 0 && byte == '\n') {
+                    // The `\n` leads on only to the next call's token or to more of a value the lines may continue.
+                    if (!sink.continues() && !sink.next_call()) {
+                        phase_ = Phase::Invalid;
+                        return;
+                    }
                     matched_ = 1;
                     return;
                 }
@@ -141,7 +213,15 @@ public:
                     return;
                 }
                 if (!token) {
-                    continue_value(byte, sink);
+                    if (sink.continues()) {
+                        continue_value(byte, sink);
+                    } else {
+                        phase_ = Phase::Invalid;
+                    }
+                    return;
+                }
+                if (!sink.may_close()) {
+                    phase_ = Phase::Invalid;
                     return;
                 }
                 closing_ = false;
@@ -150,14 +230,23 @@ public:
             }
             if (called_ && !sink.next_call()) {
                 phase_ = Phase::Invalid;
-            } else if (match(called_ ? kCallNextOpener : kCallFirstOpener, byte)) {
-                phase_ = Phase::FunctionName;
-                name_.clear();
+                return;
+            }
+            {
+                const std::string_view opener = called_ ? kCallNextOpener : kCallFirstOpener;
+                // The opener's `<tool_call>` is the model's token, unless the reader reads its bytes as the call too.
+                if (matched_ == opener.find('<') && !token && !sink.opener_bytes()) {
+                    phase_ = Phase::Invalid;
+                } else if (match(opener, byte)) {
+                    phase_ = Phase::FunctionName;
+                    name_.clear();
+                }
             }
             return;
         case Phase::FunctionName:
             if (byte != '>') {
                 name_.push_back(byte);
+                if (!sink.name(true, name_)) { phase_ = Phase::Invalid; }
             } else {
                 phase_ = sink.function(name_) ? Phase::FunctionEnd : Phase::Invalid;
             }
@@ -174,6 +263,8 @@ public:
                 quoted_  = false;
                 escaped_ = false;
                 depth_   = 0;
+                utf8_    = kUtf8Boundary;
+                spelled_ = 0;
                 phase_   = Phase::Value;
             }
             return;
@@ -186,10 +277,14 @@ public:
                 }
             } else if (byte == kParameterOpen[1]) {
                 // Another parameter: the raw value ended, unless the call's parameter line waits for its name.
-                if (closing_) {
-                    if (sink.defers()) {
-                        deferred_ = true;
-                    } else {
+                if (closing_ && sink.defers()) {
+                    deferred_ = true;
+                } else {
+                    if (!sink.may_open()) {
+                        phase_ = Phase::Invalid;
+                        return;
+                    }
+                    if (closing_) {
                         closing_ = false;
                         sink.value_end(false);
                     }
@@ -197,6 +292,12 @@ public:
                 phase_   = Phase::ParameterOpen;
                 matched_ = 2;
             } else if (byte == kCallClose[1]) {
+                // The call closes here, unless these are closing lines that may continue its last value (then their
+                // decision comes after them).
+                if ((!closing_ || !sink.continues()) && !sink.may_close()) {
+                    phase_ = Phase::Invalid;
+                    return;
+                }
                 phase_   = Phase::CallClose;
                 matched_ = 2;
             } else {
@@ -207,6 +308,7 @@ public:
             if (match(kParameterOpen, byte)) {
                 phase_ = Phase::ParameterName;
                 name_.clear();
+                utf8_ = kUtf8Boundary;
             }
             return;
         case Phase::CallClose:
@@ -220,18 +322,23 @@ public:
             return;
         case Phase::ParameterName:
             if (byte == '>') {
+                if (utf8_ != kUtf8Boundary) { // a name ends between characters
+                    phase_ = Phase::Invalid;
+                    return;
+                }
                 name_parameter(sink);
-            } else if (byte == '<' || byte == '\r' || byte == '\n') {
+            } else if (byte == '<' || byte == '\r' || byte == '\n' || !text_byte(byte, sink)) {
                 phase_ = Phase::Invalid;
             } else {
                 name_.push_back(byte);
+                if (!deferred_ && !sink.name(false, name_)) { phase_ = Phase::Invalid; }
             }
             return;
         case Phase::Value:
             if (json_) {
                 json_byte(byte, sink);
             } else {
-                raw_byte(byte, sink);
+                raw_text_byte(byte, sink);
             }
             return;
         case Phase::ValueClose:
@@ -274,6 +381,10 @@ private:
         if (deferred_) {
             deferred_ = false;
             if (!sink.takes(name_)) {
+                if (!sink.line_text(name_)) {
+                    phase_ = Phase::Invalid;
+                    return;
+                }
                 closing_ = false;
                 held_    = 0;
                 matched_ = 0;
@@ -289,6 +400,34 @@ private:
             sink.value_end(false);
         }
         phase_ = sink.parameter(name_) ? Phase::ValueStart : Phase::Invalid;
+    }
+
+    // A byte of a raw value or a parameter name: false when it breaks UTF-8 text the reader requires.
+    template <class Sink> bool text_byte(char byte, Sink& sink) {
+        if (!sink.utf8()) { return true; }
+        utf8_ = utf8_next(utf8_, static_cast<unsigned char>(byte));
+        return utf8_ != kUtf8Invalid;
+    }
+
+    // A raw value's byte as the reader checks it (UTF-8, and the next call's opening line spelled at the start of the
+    // text after quoted closing lines), then read.
+    template <class Sink> void raw_text_byte(char byte, Sink& sink) {
+        if (!text_byte(byte, sink)) {
+            phase_ = Phase::Invalid;
+            return;
+        }
+        if (spelled_ != 0) {
+            if (byte != kSpelledOpener[spelled_]) {
+                spelled_ = 0;
+            } else if (++spelled_ == kSpelledOpener.size()) {
+                spelled_ = 0;
+                if (!sink.spelled_opener()) {
+                    phase_ = Phase::Invalid;
+                    return;
+                }
+            }
+        }
+        raw_byte(byte, sink);
     }
 
     // A raw value's byte: held while it may begin the terminator.
@@ -344,10 +483,14 @@ private:
         closing_           = false;
         matched_           = 0;
         held_              = 0;
+        spelled_           = 0;
         phase_             = Phase::Value;
         sink.value_text(kQuotedClose);
-        if (newline) { raw_byte('\n', sink); }
-        raw_byte(byte, sink);
+        if (newline) {
+            raw_text_byte('\n', sink);
+            spelled_ = 1; // the text begins with kSpelledOpener's `\n`
+        }
+        raw_text_byte(byte, sink);
     }
 
     Phase phase_          = Phase::Opener;
@@ -360,7 +503,10 @@ private:
     bool quoted_           = false;
     bool escaped_          = false;
     int depth_             = 0;
-    std::string name_;              // the function or parameter name being read
+    std::uint8_t utf8_     = kUtf8Boundary; // a raw value's or parameter name's UTF-8 state (utf8())
+    std::uint8_t spelled_  = 0;             // kSpelledOpener's bytes matched at the start of the text after quoted
+                                            // closing lines (0: no longer its start)
+    std::string name_;                      // the function or parameter name being read
 };
 
 // The decisions on a call's parameter names, taken alike by the constrained route's decoder (ConstrainedToolStream)
