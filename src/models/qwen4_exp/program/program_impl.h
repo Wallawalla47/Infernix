@@ -8183,6 +8183,8 @@ private:
     [[nodiscard]] execution::ForwardBatch walk_batch(std::size_t chunk);
     [[nodiscard]] Tensor walk_residual(std::size_t first, std::size_t end);
     void walk_mixer(std::size_t chunk, std::uint32_t layer);
+    // Whether group `group`'s chunks run layer `layer` K/V-only (Forward::layer_kv_only; ZC-01).
+    [[nodiscard]] bool walk_kv_only(std::size_t group, std::uint32_t layer) const;
     void walk_moe(std::size_t group, std::uint32_t layer);
     // The columns of the span's widest MoE group (walk_.groups).
     [[nodiscard]] std::int32_t walk_widest_group() const noexcept;

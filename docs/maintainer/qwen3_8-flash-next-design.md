@@ -2427,6 +2427,27 @@ carries the tag, as do Q8_0 and BF16 P12 volumes (both came after it):
   releases the layer's ring half); a group of several chunks holds chunks of 256 or more columns only, so the kept
   columns' router takes the group's form. The route log holds -1 for the skipped columns, which the residency and the
   prompt seed skip. A gated call plans no copy-ahead for a trimmed last layer.
+  The walk's earlier groups then run a QSA last layer K/V-only (2026-12-03, candidates ZC-01's Flash-Next half;
+  `ProgramImpl::walk_kv_only`, `Forward::layer_kv_only`): its PLE, attention-half mix, projection and the keys',
+  values', pooled keys' and tails' writes, as `layer_mixer` writes them, and no index query, selection, attention,
+  output gate, output projection or MLP-half mix, since no MoE runs there and no one reads those chunks' final
+  residuals. The last group runs the layer whole: its attention outputs feed the kept columns' shared expert and, on
+  the routes that go by width, their experts' routes. The stored bytes are `layer_mixer`'s, so every route and KV
+  format keeps its bits. It acts only where a walk has two or more groups (prompts past `kWalkMoeColumns`, 32,768
+  columns) and the last layer trims (no MTP cells, no scoring). `--trim-last-layer` also runs walks of two
+  one-chunk groups (1,024 + 1,000, 4,096 + 300 and 3,072 + 4,096 columns) with the earlier group's last layer
+  K/V-only against whole: the logits and every state byte (KV pages, QSA tails, GDN state, PLE history, the vq2 /
+  k4v2 window) equal on NVFP4-QAD Dense8 on the default fast paths (INT8 KV) and the exact routes with router-mma off
+  and on, on its default fast paths with every other KV format (BF16, packed BF16, FP8, NVFP4, k8v4, vq2, k4v2), and
+  on FP4-Local and IQ3_S with INT8 and vq2 KV. The FP8 import's banks need more pinned memory than that test can take
+  on Windows, so the CLI checked it instead. Greedy runs of 32 tokens gave the same ids with the K/V-only groups and
+  without on 40K and 70K chat prompts for NVIDIA Dense8 (INT8 and vq2 KV, no drafter and DFlash2) and on a 40K
+  prompt for the FP8 import (INT8 and vq2 KV). A 128K prompt walks as two spans of 64K (`kWalkMaxTokens`), each with
+  one K/V-only group. Prefill on NVIDIA Dense8 (RTX 5090, INT8 KV, no drafter, `infernix_bench -p 65536,131072 -r 3`,
+  four off/on pairs after a discarded run, 2026-12-03): +0.71 % at 64K (10,870.5 → 10,940.7 tok/s; pairs +0.33 to
+  +0.83 %, spread 0.40 %; the discarded off run read 10,932.6, level with the on arms) and +0.81 % at 128K
+  (10,408.9 → 10,492.0; pairs +0.59 to +0.98 %, spread 0.31 %). Walks of one group (prompts of 32,768 columns or
+  fewer) and MTP prefills, which do not trim, are unchanged.
   `infernix_qwen4_exp_forward_real_test --trim-last-layer` checks it, printing each call's kept columns: plain calls of
   9 to 16,384 columns and pair calls, trimmed against untrimmed, and walks of two chunks (1,024 + 1,000, 4,096 + 300
   and 3,072 + 4,096 columns), trimmed and untrimmed, against the chunk-major calls, on the exact routes with
@@ -9922,6 +9943,34 @@ Results:
 - **Clock caveat.** These runs, and every engine run after 11:44 on 2026-10-06 until the reset, had
   GPU clocks locked near 2.4 GHz (an interrupted ncu session). Same-rig A/B comparisons hold, but
   absolute rates are about 13 % low.
+
+**Tensor-core and occupancy forms (2026-12-03, candidates FC-01).** Op bench throughout: cold L2,
+graph, attention and merge, medians of 50, RTX 5090, two off/on pairs each way.
+- **Tensor-core form, rejected.** Calls of up to 8 columns ran on the prompt kernel's split mode: one
+  64-token split a CTA, the same 33-split partition and merge (so width-invariant), FP64-oracle
+  qualified on all eight storages. It was slower on every storage at one or two columns (+48 to
+  +130 %; INT8 at 8K, W = 1: 16.1 → 30.7 µs), +0 to +33 % at four and +4 to +38 % at eight, except
+  BF16 at eight columns and 8K (−10 %, but +15 % at 128K). The decode kernel's time steps with
+  waves: 66, 132, 264 and 528 CTAs at W = 1, 2, 4 and 8 on 170 SMs, one 512-thread, 128-register CTA
+  an SM (16.4, 16.4, 24.6 and ~42 µs). The split mode fits two CTAs an SM and stays flat to W = 4,
+  but each of its warps converts and multiplies a whole 16-token tile for only 12 query rows, work
+  the prompt kernel spreads over many columns, so each wave takes 2-3× as long.
+- **Two CTAs an SM.** `__launch_bounds__(512, 2)` caps the registers at 64. The one-stage instances
+  for 12 heads a KV head then spill (165-171 local loads and stores) on INT8, FP8, k8v4, BF16,
+  packed BF16, vq2 and k4v2, and ran 2-3× slower; NVFP4's does not spill. Within one wave (W = 1-2)
+  it ran 6-12 % slower at 8K and level at 128K. Past one wave, the NVFP4 decode launch now takes it,
+  with today's instance otherwise. The arithmetic is the same, so the bits are too: `test_qsa`'s
+  oracle cases and its row-alone check put batched calls of 264-528 CTAs (the new instance) against
+  single rows (today's). Measured on a quiet machine, NVFP4 attention changed −7.0 / −4.2 / −7.4 /
+  −9.4 % at 8K and W = 3 / 4 / 5 / 8 (W = 4 inside spread), with the unchanged INT8 control level
+  at 8K. At 128K NVFP4 read −7.2 / −13.3 / −6.7 / −12.0 %, but the INT8 control, whose code did not
+  change, also read −3.7 to −7.6 % at W = 1, 3 and 4 in both runs: about one ~2 µs step of the
+  bench's timer. So the 128K figures overstate by up to that much. Below the 2,048-token budget
+  (dense attention, fewer tokens a split) it was timed too, since the routing acts at every context:
+  NVFP4 at W = 3-8 changed −10 to −13 % at 1K, −8 to −13 % at 2K and −6 to −14 % at 4K, with the
+  INT8 control level at W ≥ 3. W = 1-2 run the same instance in both builds, yet single cells read
+  up to +8 %: one ~1 µs timer step, this bench's floor. The effect on decode end to end was not
+  measured (estimate: ~2 µs × 15 layers a round at W ≥ 3, ~0.3 %).
 
 ### 19.3.15 Every Infernix KV profile on Flash-Next (2026-10-06)
 

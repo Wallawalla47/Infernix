@@ -337,6 +337,13 @@ infernix_add_test(infernix_qwen3_5_echoed_empty_reasoning_test
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_qwen3_5_echoed_empty_reasoning_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Recorded generations (request body + generated ids) through the Qwen output session, CPU only: the stream events
+# and final parse of each, for comparing two builds' readers of the output protocol on a local corpus
+# (output_replay.cpp's header). A maintainer tool, not a registered test.
+add_executable(infernix_output_replay "${CMAKE_CURRENT_LIST_DIR}/output_replay.cpp")
+infernix_test_includes(infernix_output_replay)
+target_link_libraries(infernix_output_replay PRIVATE infernix_serve infernix_engine infernix::json)
+
 infernix_add_test(infernix_tool_call_parser_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../../test_tool_call_parser.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json)

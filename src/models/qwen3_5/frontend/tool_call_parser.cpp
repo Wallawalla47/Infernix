@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "models/qwen3_5/frontend/call_framing.h"
 #include "models/output_text.h"
 #include "text/json_input.h"
 
@@ -22,6 +23,10 @@ using SchemaType          = Contract::SchemaType;
 using TypeSet             = Contract::TypeSet;
 
 constexpr std::string_view kToolClose     = "</tool_call>";
+// The closers of the calls bare markers open (CallMarkers::bare_close names the one for its marker).
+constexpr std::string_view kFunctionClose      = "</function>";
+constexpr std::string_view kInvokeClose        = "</invoke>";
+constexpr std::string_view kFunctionCallsClose = "</function_calls>";
 
 struct RawParameter {
     std::string_view name;
@@ -223,22 +228,6 @@ bool matches_bare_marker(std::string_view text) {
         if (text.starts_with(marker)) { return true; }
     }
     return false;
-}
-
-// The first bare marker at or after `from`, or npos.
-std::size_t find_bare_marker(std::string_view text, std::size_t from) {
-    std::size_t earliest = std::string_view::npos;
-    for (const auto& marker : kBareToolMarkers) {
-        const std::size_t found = text.find(marker, from);
-        if (found < earliest) { earliest = found; }
-    }
-    return earliest;
-}
-
-// The first `<tool_call>` token at or after `from`, or npos. Offsets are ascending.
-std::size_t next_tool_call_token(std::span<const std::size_t> tokens, std::size_t from) {
-    const auto found = std::lower_bound(tokens.begin(), tokens.end(), from);
-    return found == tokens.end() ? std::string_view::npos : *found;
 }
 
 bool valid_function_name(std::string_view name, std::size_t max_name_length) {
@@ -593,7 +582,7 @@ public:
                 bool had_calls = false;
                 for (;;) {
                     skip_format_whitespace(text_, pos);
-                    if (consume(pos, "</function_calls>")) { break; }
+                    if (consume(pos, kFunctionCallsClose)) { break; }
                     if (pos == text_.size()) {
                         // Tolerant: an unclosed wrapper after one or more complete calls is a
                         // truncation; the strict parser keeps the hard structural failure.
@@ -695,7 +684,7 @@ private:
 
     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) {
         std::size_t header_begin = 0;
-        std::string_view fn_close = "</function>";
+        std::string_view fn_close = kFunctionClose;
         // A drifted opener that names no keyword (`<=NAME>`, `<function:NAME>`, a bare `<NAME>`)
         // is a call only for a declared tool; otherwise the region stays text.
         bool declared_only = false;
@@ -716,10 +705,10 @@ private:
         if (opener_at("<function")) {
             // `<function =NAME>` needs no repair: the header's leading whitespace is trimmed.
             header_begin = pos + 9;
-            fn_close = "</function>";
+            fn_close = kFunctionClose;
         } else if (opener_at("<invoke")) {
             header_begin = pos + 7;
-            fn_close = "</invoke>";
+            fn_close = kInvokeClose;
         } else if (tolerant_) {
             // Recover a malformed function opener after any run of leading '<' (dropped or
             // doubled) and a leaked ChatML turn marker:
@@ -743,7 +732,7 @@ private:
                 declared_only = text_[after_kw] == ':';
                 header_begin  = text_[after_kw] == ':' || text_[after_kw] == '=' ? after_kw + 1
                                                                                  : after_kw;
-                fn_close      = kw_len == 8 ? "</function>" : "</invoke>";
+                fn_close      = kw_len == 8 ? kFunctionClose : kInvokeClose;
             } else if (opened && scan < text_.size() && text_[scan] == '=') {
                 declared_only = true;
                 header_begin  = scan + 1;
@@ -1174,46 +1163,74 @@ bool holds_object(const NormalizedParameter& normalized) {
     return normalized.disposition == ParameterNormalization::Emitted && normalized.json_value.starts_with('{');
 }
 
+// One call's arguments JSON, assembled the same way on both routes: by the constrained route's stream as it reads
+// each value (ConstrainedToolStream), and from a parsed region's whole values on the free route
+// (normalize_raw_tool_call). The arguments are `{`, a `"NAME":JSON` pair per published value (a comma before every
+// pair but the first), then `}`. An empty value of a declared type is omitted; a value its declared type refuses, or a
+// name its declared tool does not declare, is a schema mismatch, counted and still published; a call whose only
+// parameter is an undeclared `arguments` holding a JSON object has that object as its arguments (its members follow
+// the call's `{`, so the pieces still concatenate to the arguments).
+class CallArguments {
+public:
+    explicit CallArguments(const Contract::Tool* tool) noexcept : tool_(tool) {}
+
+    // `"NAME":` with its separating comma, for a value whose JSON the caller publishes as it reads it.
+    [[nodiscard]] std::string pair_prefix(std::string_view name) {
+        std::string prefix = first_ ? "" : ",";
+        first_             = false;
+        prefix += encode_json_string(name);
+        prefix.push_back(':');
+        return prefix;
+    }
+
+    // What a whole value adds to the arguments (empty when it is omitted). `parameter`: the contract of the value's
+    // name (null when undeclared); `only`: the value is the call's only parameter and nothing follows it.
+    [[nodiscard]] std::string add(std::string_view name, const Contract::Parameter* parameter,
+                                  const NormalizedParameter& normalized, bool only) {
+        if (only && undeclared_arguments(tool_, name, parameter) && holds_object(normalized)) {
+            unwrapped_ = true;
+            return normalized.json_value.substr(1, normalized.json_value.size() - 2);
+        }
+        if (normalized.disposition == ParameterNormalization::Omitted) {
+            ++omitted_;
+            return {};
+        }
+        if (normalized.disposition == ParameterNormalization::SchemaMismatch ||
+            (tool_ != nullptr && parameter == nullptr)) {
+            ++mismatched_;
+        }
+        return pair_prefix(name) + normalized.json_value;
+    }
+
+    // The call's counts, added to the turn's.
+    void count(ToolCallParseDiagnostics& diagnostics) const noexcept {
+        diagnostics.empty_arguments_omitted += omitted_;
+        diagnostics.schema_mismatch_arguments += mismatched_;
+        diagnostics.arguments_unwrapped += unwrapped_ ? 1U : 0U;
+    }
+
+private:
+    const Contract::Tool* tool_;
+    bool first_               = true;
+    std::uint32_t omitted_    = 0;
+    std::uint32_t mismatched_ = 0;
+    bool unwrapped_           = false;
+};
+
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
                                           ToolCallParseDiagnostics& diagnostics) {
     const Contract::Tool* tool = find_tool_contract(contract, raw.name);
-
-    if (raw.parameters.size() == 1 && tool != nullptr &&
-        undeclared_arguments(tool, raw.parameters.front().name,
-                             find_parameter_contract(*tool, raw.parameters.front().name))) {
-        NormalizedParameter only = normalize_parameter(raw.parameters.front().value, nullptr);
-        if (holds_object(only)) {
-            ++diagnostics.arguments_unwrapped;
-            return GeneratedToolCall{.name = std::string(raw.name), .arguments_json = std::move(only.json_value)};
-        }
-    }
-
-    std::string arguments = "{";
-    bool first            = true;
+    CallArguments arguments(tool);
+    std::string json = "{";
     for (const RawParameter& raw_parameter : raw.parameters) {
         const Contract::Parameter* parameter =
             tool == nullptr ? nullptr : find_parameter_contract(*tool, raw_parameter.name);
-        NormalizedParameter normalized = normalize_parameter(raw_parameter.value, parameter);
-        if (tool != nullptr && parameter == nullptr) {
-            normalized.disposition = ParameterNormalization::SchemaMismatch;
-        }
-        if (normalized.disposition == ParameterNormalization::Omitted) {
-            ++diagnostics.empty_arguments_omitted;
-            continue;
-        }
-        if (normalized.disposition == ParameterNormalization::SchemaMismatch) {
-            ++diagnostics.schema_mismatch_arguments;
-        }
-
-        if (!first) { arguments.push_back(','); }
-        first = false;
-        arguments += encode_json_string(raw_parameter.name);
-        arguments.push_back(':');
-        arguments += normalized.json_value;
+        json += arguments.add(raw_parameter.name, parameter, normalize_parameter(raw_parameter.value, parameter),
+                              raw.parameters.size() == 1);
     }
-    arguments.push_back('}');
-
-    return GeneratedToolCall{.name = std::string(raw.name), .arguments_json = std::move(arguments)};
+    json.push_back('}');
+    arguments.count(diagnostics);
+    return GeneratedToolCall{.name = std::string(raw.name), .arguments_json = std::move(json)};
 }
 
 ParsedToolCallOutput fallback(std::string_view text, ToolCallParseDiagnostics diagnostics = {}) {
@@ -1223,36 +1240,45 @@ ParsedToolCallOutput fallback(std::string_view text, ToolCallParseDiagnostics di
     return out;
 }
 
-// Where a `<tool_call>` spelling that ends right before `at` (only format whitespace between)
-// starts; npos when none does.
-std::size_t wrapper_before(std::string_view text, std::size_t at) {
-    std::size_t end = at;
-    while (end != 0 && is_format_whitespace(text[end - 1])) { --end; }
-    if (end < kToolCallOpen.size() || text.substr(end - kToolCallOpen.size(), kToolCallOpen.size()) != kToolCallOpen) {
+// The candidate call regions of a whole output, in order, as CallMarkers opens them: each next() is the start of the
+// next opener; after a candidate whose region does not parse, retry() declines it and reads on.
+class CallCandidates {
+public:
+    CallCandidates(GeneratedText output, CallMarkers markers) : output_(output), markers_(std::move(markers)) {}
+
+    // The next opener's offset, or npos at the end of the output.
+    std::size_t next() {
+        const std::span<const std::size_t> tokens = output_.tool_call_tokens;
+        for (; pos_ < output_.text.size(); ++pos_) {
+            while (token_ < tokens.size() && tokens[token_] < pos_) { ++token_; }
+            const bool token = token_ < tokens.size() && tokens[token_] == pos_;
+            open_            = markers_.step(output_.text[pos_], token, nullptr);
+            if (open_ == CallMarkers::Open::Token) { return pos_; }
+            if (open_ == CallMarkers::Open::Bare) { return pos_ + 1 - markers_.held_marker(); }
+        }
         return std::string_view::npos;
     }
-    return end - kToolCallOpen.size();
-}
 
-// A bare opener right after a `<tool_call>` spelled with ordinary tokens belongs to that spelled
-// wrapper, which is text.
-bool after_spelled_wrapper(GeneratedText output, std::size_t at) {
-    const std::size_t wrapper = wrapper_before(output.text, at);
-    return wrapper != std::string_view::npos &&
-           !std::binary_search(output.tool_call_tokens.begin(), output.tool_call_tokens.end(), wrapper);
-}
-
-// The first call opener at or after `from`: a `<tool_call>` token, or for free output a bare
-// marker spelled in the text.
-std::size_t next_call_marker(GeneratedText output, const Contract& contract, std::size_t from) {
-    const std::size_t token = next_tool_call_token(output.tool_call_tokens, from);
-    if (contract.constrained) { return token; }
-    std::size_t bare = find_bare_marker(output.text, from);
-    while (bare < token && after_spelled_wrapper(output, bare)) {
-        bare = find_bare_marker(output.text, bare + 1);
+    // Declines the last candidate and returns the next; `bare`: whether bare openers are still candidates.
+    std::size_t retry(bool bare) {
+        if (open_ == CallMarkers::Open::Token) {
+            const std::string_view token = output_.text.substr(pos_, kToolCallOpen.size());
+            markers_.decline(bare, token, nullptr);
+            pos_ += token.size();
+        } else {
+            markers_.decline(bare, {}, nullptr);
+            ++pos_;
+        }
+        return next();
     }
-    return std::min(token, bare);
-}
+
+private:
+    GeneratedText output_;
+    CallMarkers markers_;
+    std::size_t pos_            = 0;
+    std::size_t token_          = 0;
+    CallMarkers::Open open_     = CallMarkers::Open::None;
+};
 
 // The published calls whose arguments leave out a property their declared tool requires (undeclared names under
 // open_names have no schema to read).
@@ -1285,7 +1311,9 @@ void publish_structured_calls(ParsedToolCallOutput& out, const std::vector<RawTo
 ParsedToolCallOutput parse_open_reasoning_calls(GeneratedText reasoning,
                                                 std::size_t max_tool_name_length,
                                                 const Contract& contract) {
-    std::size_t candidate = next_call_marker(reasoning, contract, 0);
+    // Thinking is not read for Markdown code, and every later opener is a candidate.
+    CallCandidates candidates(reasoning, CallMarkers(!contract.constrained, false));
+    std::size_t candidate = candidates.next();
     while (candidate != std::string_view::npos) {
         std::vector<RawToolCall> calls;
         QwenToolRegionParser parser(reasoning.text.substr(candidate), reasoning.tool_call_tokens,
@@ -1297,19 +1325,10 @@ ParsedToolCallOutput parse_open_reasoning_calls(GeneratedText reasoning,
             publish_structured_calls(out, calls, parser.duplicate_parameters_repaired(), contract);
             return out;
         }
-        candidate = next_call_marker(reasoning, contract, candidate + 1);
+        candidate = candidates.retry(!contract.constrained);
     }
     return {};
 }
-
-constexpr std::string_view kFirstOpener   = "<tool_call>\n<function=";
-constexpr std::string_view kNextOpener    = "\n<tool_call>\n<function=";
-constexpr std::string_view kParameterOpen = "<parameter=";
-constexpr std::string_view kValueEnd      = "\n</parameter>";
-constexpr std::string_view kJsonValueEnd  = "</parameter>\n";
-constexpr std::string_view kCallClose     = "</function>\n</tool_call>";
-// A raw value's terminator and the whole call's closing lines: value text when more text follows.
-constexpr std::string_view kQuotedClose = "\n</parameter>\n</function>\n</tool_call>";
 
 // A JSON string's characters without its quotes. Valid UTF-8 escapes character by character, so
 // the pieces of a value concatenate to the encoding of the whole.
@@ -1320,17 +1339,112 @@ void append_json_string_body(std::string& out, std::string_view text) {
 
 } // namespace
 
-// The constrained route's calls, read once as the grammar emits them (its canonical framing, see
-// tool_grammar.cpp): `<tool_call>\n<function=NAME>\n`, `<parameter=NAME>\nVALUE\n</parameter>\n` per
-// parameter, `</function>\n</tool_call>`, and `\n` before the next call. Each call's arguments JSON is
-// published as it is generated, byte for byte the arguments_json of the complete call. A string value
-// streams as its JSON string and a strict JSON value verbatim; a value whose JSON depends on all of it
-// (a non-strict value of a declared non-string type, or of no declared type) is published when it
-// closes. The grammar's companion names each parameter once per call, so a published key never
-// repeats. A raw value that the whole call's closing lines follow stays open until the next byte
-// decides: the next call's token or the end of the output closes the call, other text continues the
-// value (the grammar's reading of a document that quotes them). Only complete calls are returned; an
-// interrupted turn leaves the last call unfinished.
+CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
+    if (token) {
+        // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
+        if (marker_ != 0) { release_held(text); }
+        if (!quoted()) { return Open::Token; }
+        // Quoted: its bytes continue as ordinary text below.
+    }
+    if (marker_ != 0) {
+        held_.push_back(byte);
+        ++marker_;
+        const std::string_view tag = std::string_view(held_).substr(held_.size() - marker_);
+        if (matches_bare_marker(tag)) {
+            // Quoted, or inside a `<tool_call>` that is text: text.
+            if (quoted() || after_text_wrapper()) {
+                release_held(text);
+                return Open::None;
+            }
+            return Open::Bare;
+        }
+        if (is_prefix_of_bare_marker(tag)) { return Open::None; }
+        // Release the bytes before this one; the byte itself may begin the next marker.
+        held_.pop_back();
+        release_held(text);
+    }
+    if (byte == '<' && bare_) {
+        held_.push_back(byte);
+        marker_ = 1;
+    } else if (is_format_whitespace(byte)) {
+        held_.push_back(byte);
+    } else {
+        release_held(text);
+        release(std::string_view(&byte, 1), text);
+    }
+    return Open::None;
+}
+
+void CallMarkers::decline(bool bare, std::string_view token_bytes, std::string* text) {
+    release_held(text);
+    release(token_bytes, text);
+    if (!token_bytes.empty()) { tail_size_ = 0; }
+    bare_ = bare;
+}
+
+std::string CallMarkers::take_held() noexcept {
+    std::string held = std::move(held_);
+    held_.clear();
+    marker_ = 0;
+    return held;
+}
+
+void CallMarkers::release(std::string_view bytes, std::string* text) {
+    if (bytes.empty()) { return; }
+    if (text != nullptr) { text->append(bytes); }
+    if (quotes_) { code_.feed(bytes); }
+    if (bytes.size() >= tail_.size()) {
+        std::copy(bytes.end() - static_cast<std::ptrdiff_t>(tail_.size()), bytes.end(), tail_.begin());
+        tail_size_ = static_cast<std::uint8_t>(tail_.size());
+        return;
+    }
+    const std::size_t keep = std::min<std::size_t>(tail_size_, tail_.size() - bytes.size());
+    if (keep != tail_size_) {
+        std::copy(tail_.begin() + (tail_size_ - keep), tail_.begin() + tail_size_, tail_.begin());
+    }
+    std::copy(bytes.begin(), bytes.end(), tail_.begin() + static_cast<std::ptrdiff_t>(keep));
+    tail_size_ = static_cast<std::uint8_t>(keep + bytes.size());
+}
+
+void CallMarkers::release_held(std::string* text) {
+    release(held_, text);
+    held_.clear();
+    marker_ = 0;
+}
+
+bool CallMarkers::quoted() const {
+    if (!quotes_) { return false; }
+    MarkdownCodeTracker before_marker = code_;
+    before_marker.feed(std::string_view(held_).substr(0, held_.size() - marker_));
+    return before_marker.in_code();
+}
+
+bool CallMarkers::after_text_wrapper() const noexcept {
+    return std::string_view(tail_.data(), tail_size_) == kToolCallOpen;
+}
+
+std::string_view CallMarkers::bare_close() const noexcept {
+    const std::string_view marker = std::string_view(held_).substr(held_.size() - marker_);
+    if (marker.starts_with("<function_calls>")) { return kFunctionCallsClose; }
+    return marker.starts_with("<invoke") ? kInvokeClose : kFunctionClose;
+}
+
+void CallMarkers::enter_call() noexcept {
+    held_.clear();
+    marker_    = 0;
+    tail_size_ = 0;
+}
+
+// The constrained route's calls, read once as the grammar emits them (its canonical framing, read by
+// CallFraming, as the grammar's companion reads it). Each call's arguments JSON is published as it is
+// generated, byte for byte the arguments_json of the complete call. A string value streams as its JSON
+// string and a strict JSON value verbatim; a value whose JSON depends on all of it (a non-strict value of
+// a declared non-string type, or of no declared type) is published when it closes. The grammar's
+// companion names each parameter once per call, so a published key never repeats. A raw value that the
+// whole call's closing lines follow stays open until the next byte decides: the next call's token or the
+// end of the output closes the call, other text continues the value (the grammar's reading of a document
+// that quotes them). Only complete calls are returned; an interrupted turn leaves the last call
+// unfinished.
 class ConstrainedToolStream {
 public:
     enum class Status { Complete, Incomplete, Invalid };
@@ -1342,28 +1456,22 @@ public:
     void feed(std::string_view bytes, std::span<const std::size_t> tokens) {
         auto token = tokens.begin();
         for (std::size_t at = 0; at < bytes.size(); ++at) {
-            if (invalid_) { return; }
+            if (framing_.invalid()) { return; }
             while (token != tokens.end() && *token < at) { ++token; }
-            step(bytes[at], token != tokens.end() && *token == at);
+            framing_.step(bytes[at], token != tokens.end() && *token == at, *this);
         }
         flush_string();
     }
 
     // The end of the output: closing lines still open close their call.
-    void end() {
-        if (closing_ && phase_ == Phase::Opener && !invalid_) {
-            close_value(true);
-            complete_call();
-        }
-    }
+    void end() { framing_.end(*this); }
 
     // Whether a call's closing lines were read and the next byte would decide what they are.
-    [[nodiscard]] bool closing() const noexcept { return closing_ && phase_ == Phase::Opener; }
+    [[nodiscard]] bool closing() const noexcept { return framing_.closing(); }
 
     [[nodiscard]] Status status() const noexcept {
-        if (invalid_) { return Status::Invalid; }
-        return phase_ == Phase::Opener && matched_ == 0 && !closing_ && !calls_.empty() ? Status::Complete
-                                                                                         : Status::Incomplete;
+        if (framing_.invalid()) { return Status::Invalid; }
+        return framing_.between_calls() && !calls_.empty() ? Status::Complete : Status::Incomplete;
     }
 
     [[nodiscard]] std::vector<GeneratedToolCall>& calls() noexcept { return calls_; }
@@ -1371,181 +1479,78 @@ public:
     [[nodiscard]] std::vector<ToolCallDelta> take_deltas() noexcept { return std::exchange(deltas_, {}); }
 
 private:
-    enum class Phase : std::uint8_t {
-        Opener,
-        FunctionName,
-        FunctionEnd,    // the `\n` after the name's `>`
-        Parameters,     // `<`, then `p` opens a parameter and `/` closes the call
-        ParameterOpen,
-        CallClose,
-        ParameterName,
-        ValueStart,     // the `\n` after the name's `>`
-        Value,
-        ValueClose,     // what follows the value's terminator
-    };
+    friend class CallFraming;
     enum class ValueMode : std::uint8_t { String, Json, Buffered };
 
-    // Matches the next byte of `text`; true once all of it has matched.
-    bool match(std::string_view text, char byte) {
-        if (byte != text[matched_]) {
-            invalid_ = true;
-            return false;
-        }
-        if (++matched_ != text.size()) { return false; }
-        matched_ = 0;
+    // CallFraming's sink: the contract's decisions, and the published arguments.
+    [[nodiscard]] bool next_call() const noexcept { return contract_.parallel; }
+
+    bool function(std::string& name) {
+        tool_ = find_tool_contract(contract_, name);
+        if (tool_ == nullptr) { return false; }
+        name_ = std::move(name);
+        start_call();
         return true;
     }
 
-    void step(char byte, bool token) {
-        switch (phase_) {
-        case Phase::Opener:
-            if (closing_) {
-                // After the closing lines: `\n` and the next call's token close the call; other
-                // text continues its last value.
-                if (matched_ == 0 && byte == '\n') {
-                    matched_ = 1;
-                    return;
-                }
-                if (matched_ == 0 && token) { // no value holds the token, and no call follows without `\n`
-                    invalid_ = true;
-                    return;
-                }
-                if (!token) {
-                    continue_value(byte);
-                    return;
-                }
-                close_value(true);
-                complete_call(); // the `\n` already matched the next opener's
-            }
-            if (!calls_.empty() && !contract_.parallel) {
-                invalid_ = true;
-            } else if (match(calls_.empty() ? kFirstOpener : kNextOpener, byte)) {
-                phase_ = Phase::FunctionName;
-                name_.clear();
-            }
-            return;
-        case Phase::FunctionName:
-            if (byte != '>') {
-                name_.push_back(byte);
-                return;
-            }
-            tool_ = find_tool_contract(contract_, name_);
-            if (tool_ == nullptr) {
-                invalid_ = true;
-                return;
-            }
-            start_call();
-            phase_ = Phase::FunctionEnd;
-            return;
-        case Phase::FunctionEnd:
-        case Phase::ValueStart:
-            if (byte != '\n') {
-                invalid_ = true;
-            } else if (phase_ == Phase::FunctionEnd) {
-                phase_ = Phase::Parameters;
-            } else {
-                begin_value();
-            }
-            return;
-        case Phase::Parameters:
-            if (matched_ == 0) {
-                if (byte == '<') {
-                    matched_ = 1;
-                } else {
-                    invalid_ = true;
-                }
-            } else if (byte == kParameterOpen[1]) {
-                // Another parameter: the raw value ended. When the call names only declared parameters,
-                // the name decides whether it did (decide_parameter_line).
-                if (closing_) {
-                    if (declared_) {
-                        deferred_ = true;
-                    } else {
-                        close_value(false);
-                    }
-                }
-                phase_   = Phase::ParameterOpen;
-                matched_ = 2;
-            } else if (byte == kCallClose[1]) {
-                phase_   = Phase::CallClose;
-                matched_ = 2;
-            } else {
-                invalid_ = true;
-            }
-            return;
-        case Phase::ParameterOpen:
-            if (match(kParameterOpen, byte)) {
-                phase_ = Phase::ParameterName;
-                (deferred_ ? candidate_ : name_).clear();
-            }
-            return;
-        case Phase::CallClose:
-            if (match(kCallClose, byte)) {
-                if (closing_) {
-                    phase_ = Phase::Opener; // the next byte decides
-                } else {
-                    complete_call();
-                }
-            }
-            return;
-        case Phase::ParameterName:
-            if (byte == '>') {
-                if (deferred_) {
-                    decide_parameter_line();
-                } else {
-                    end_parameter_name();
-                }
-            } else if (byte == '<' || byte == '\r' || byte == '\n') {
-                invalid_ = true;
-            } else {
-                (deferred_ ? candidate_ : name_).push_back(byte);
-            }
-            return;
-        case Phase::Value: value_byte(byte); return;
-        case Phase::ValueClose:
-            if (match(mode_ == ValueMode::Json ? kJsonValueEnd : std::string_view("\n"), byte)) {
-                phase_ = Phase::Parameters;
-            }
-            return;
+    // A call that names only its declared parameters (Contract::declared_names) decides a parameter line after a
+    // raw value's terminator by its name.
+    [[nodiscard]] bool defers() const noexcept { return declared_; }
+
+    // A name it declares and has not given opens that parameter; any other makes the line the value's text, as
+    // the grammar reads it too.
+    [[nodiscard]] bool takes(const std::string& name) const {
+        return find_parameter_contract(*tool_, name) != nullptr &&
+               std::find(names_.begin(), names_.end(), name) == names_.end();
+    }
+
+    bool parameter(std::string& name) {
+        name_ = std::move(name);
+        if (name_.empty() || std::find(names_.begin(), names_.end(), name_) != names_.end()) { return false; }
+        parameter_ = find_parameter_contract(*tool_, name_);
+        if (tool_->strict) {
+            if (parameter_ == nullptr) { return false; }
+            const auto index = parameter_ - tool_->parameters.data();
+            if (index <= previous_) { return false; }
+            previous_ = index;
+        }
+        names_.push_back(name_);
+        return true;
+    }
+
+    bool json_value() {
+        begin_value();
+        return mode_ == ValueMode::Json;
+    }
+
+    void value_text(std::string_view text) { value_.append(text); }
+
+    void json_text(char byte) {
+        value_.push_back(byte);
+        emit(std::string_view(&byte, 1));
+    }
+
+    // A strict value streams as the model writes it, so the bound ends the request rather than turning the value
+    // into text: its call would otherwise reach a client as a tree too deep to serialize.
+    static void json_depth(int depth) {
+        if (static_cast<std::size_t>(depth) > kMaxArgumentNesting) {
+            throw std::length_error("a tool call's argument nests arrays or objects deeper than " +
+                                    std::to_string(kMaxArgumentNesting) + " levels");
         }
     }
 
-    // After a raw value's terminator, `\n<parameter=` and the name `candidate_` of a call that names only
-    // its declared parameters (Contract::declared_names): a name it declares and has not given opens that
-    // parameter; any other makes the whole line the value's text, as the grammar reads it too.
-    void decide_parameter_line() {
-        deferred_        = false;
-        const bool opens = find_parameter_contract(*tool_, candidate_) != nullptr &&
-                           std::find(names_.begin(), names_.end(), candidate_) == names_.end();
-        if (opens) {
-            close_value(false);
-            name_ = std::move(candidate_);
-            candidate_.clear();
-            end_parameter_name();
-            return;
-        }
-        closing_ = false;
-        held_    = 0;
-        matched_ = 0;
-        value_.append(kValueEnd);
-        value_.push_back('\n');
-        value_.append(kParameterOpen);
-        value_.append(candidate_);
-        value_.push_back('>');
-        candidate_.clear();
-        phase_ = Phase::Value;
-    }
+    [[nodiscard]] bool json_end() const { return Json::accept(value_); }
+
+    void value_end(bool last) { close_value(last); }
+
+    void call_end() { complete_call(); }
 
     void start_call() {
-        call_        = GeneratedToolCall{.name = name_, .arguments_json = {}};
-        declared_    = contract_.declared_names(*tool_);
-        deferred_    = false;
+        call_      = GeneratedToolCall{.name = name_, .arguments_json = {}};
+        declared_  = contract_.declared_names(*tool_);
         names_.clear();
-        previous_    = -1;
-        first_pair_  = true;
-        omitted_     = 0;
-        mismatched_  = 0;
-        unwrapped_   = false;
+        previous_  = -1;
+        arguments_ = CallArguments(tool_);
         deltas_.push_back(ToolCallDelta{.index = static_cast<std::uint32_t>(calls_.size()), .name = name_});
         emit("{");
     }
@@ -1554,42 +1559,8 @@ private:
         emit("}");
         deltas_.back().complete = true;
         calls_.push_back(std::move(call_));
-        diagnostics_.empty_arguments_omitted += omitted_;
-        diagnostics_.schema_mismatch_arguments += mismatched_;
-        diagnostics_.arguments_unwrapped += unwrapped_ ? 1U : 0U;
+        arguments_.count(diagnostics_);
         diagnostics_.structured_call_count = static_cast<std::uint32_t>(calls_.size());
-        phase_ = Phase::Opener;
-    }
-
-    void end_parameter_name() {
-        if (name_.empty() || std::find(names_.begin(), names_.end(), name_) != names_.end()) {
-            invalid_ = true;
-            return;
-        }
-        parameter_ = find_parameter_contract(*tool_, name_);
-        if (tool_->strict) {
-            if (parameter_ == nullptr) {
-                invalid_ = true;
-                return;
-            }
-            const auto index = parameter_ - tool_->parameters.data();
-            if (index <= previous_) {
-                invalid_ = true;
-                return;
-            }
-            previous_ = index;
-        }
-        names_.push_back(name_);
-        phase_ = Phase::ValueStart;
-    }
-
-    // `"name":` with its separating comma.
-    std::string pair_prefix() {
-        std::string prefix = first_pair_ ? "" : ",";
-        first_pair_        = false;
-        prefix += encode_json_string(name_);
-        prefix.push_back(':');
-        return prefix;
     }
 
     void begin_value() {
@@ -1615,118 +1586,31 @@ private:
             mode_ = ValueMode::Buffered;
         }
         value_.clear();
-        held_    = 0;
-        quoted_  = false;
-        escaped_ = false;
-        depth_   = 0;
-        if (mode_ == ValueMode::Json) { emit(pair_prefix()); }
-        if (mode_ == ValueMode::String) { emit(pair_prefix() + "\""); }
-        phase_ = Phase::Value;
-    }
-
-    void value_byte(char byte) {
-        if (mode_ == ValueMode::Json) {
-            // Delimited lexically: a `\n` outside strings at depth 0 ends the value.
-            if (quoted_) {
-                if (escaped_) {
-                    escaped_ = false;
-                } else if (byte == '\\') {
-                    escaped_ = true;
-                } else if (byte == '"') {
-                    quoted_ = false;
-                }
-            } else if (byte == '"') {
-                quoted_ = true;
-            } else if (byte == '{' || byte == '[') {
-                // A strict value streams as the model writes it, so the bound ends the request rather than turning
-                // the value into text: its call would otherwise reach a client as a tree too deep to serialize.
-                if (++depth_ > kMaxArgumentNesting) {
-                    throw std::length_error("a tool call's argument nests arrays or objects deeper than " +
-                                            std::to_string(kMaxArgumentNesting) + " levels");
-                }
-            } else if (byte == '}' || byte == ']') {
-                if (--depth_ < 0) {
-                    invalid_ = true;
-                    return;
-                }
-            } else if (byte == '\n' && depth_ == 0) {
-                if (!Json::accept(value_)) {
-                    invalid_ = true;
-                    return;
-                }
-                phase_ = Phase::ValueClose;
-                return;
-            }
-            value_.push_back(byte);
-            emit(std::string_view(&byte, 1));
-            return;
-        }
-        // A raw value ends at a `\n</parameter>` (`\n` occurs in it only at its start), unless it
-        // begins closing lines that more value text follows: the framing after it decides.
-        if (byte == kValueEnd[held_]) {
-            if (++held_ == kValueEnd.size()) {
-                held_    = 0;
-                closing_ = true;
-                phase_   = Phase::ValueClose;
-            }
-            return;
-        }
-        value_.append(kValueEnd.substr(0, held_));
-        held_ = 0;
-        if (byte == kValueEnd[0]) {
-            held_ = 1;
-        } else {
-            value_.push_back(byte);
-        }
+        if (mode_ == ValueMode::Json) { emit(arguments_.pair_prefix(name_)); }
+        if (mode_ == ValueMode::String) { emit(arguments_.pair_prefix(name_) + "\""); }
     }
 
     // The raw value whose terminator was read ends there; `last`: the call's closing lines follow it.
     void close_value(bool last) {
-        closing_ = false;
         if (mode_ == ValueMode::String) {
             flush_string(true);
             emit("\"");
         } else {
-            const NormalizedParameter normalized = normalize_parameter("\n" + value_ + "\n", parameter_);
-            if (last && names_.size() == 1 && undeclared_arguments(tool_, name_, parameter_) &&
-                holds_object(normalized)) {
-                // The call's only parameter held its whole argument object: its members, after the `{`
-                // the call's arguments began with, so the steps still concatenate to its arguments.
-                unwrapped_ = true;
-                emit(std::string_view(normalized.json_value).substr(1, normalized.json_value.size() - 2));
-            } else if (normalized.disposition == ParameterNormalization::Omitted) {
-                ++omitted_;
-            } else {
-                // A name the declared tool does not declare is a schema mismatch, as normalize_raw_tool_call
-                // counts it on the whole-text route.
-                if (normalized.disposition == ParameterNormalization::SchemaMismatch ||
-                    (tool_ != nullptr && parameter_ == nullptr)) {
-                    ++mismatched_;
-                }
-                emit(pair_prefix() + normalized.json_value);
-            }
+            // The canonical framing is one line break on each side of the value.
+            emit(arguments_.add(name_, parameter_, normalize_parameter("\n" + value_ + "\n", parameter_),
+                                last && names_.size() == 1));
         }
         value_.clear();
-    }
-
-    // The closing lines read since the raw value's terminator are its text, and `byte` (after a
-    // `\n` the next opener would have begun with, when one was read) continues it.
-    void continue_value(char byte) {
-        const bool newline = matched_ != 0;
-        closing_           = false;
-        matched_           = 0;
-        held_              = 0;
-        phase_             = Phase::Value;
-        value_.append(kQuotedClose);
-        if (newline) { value_byte('\n'); }
-        value_byte(byte);
     }
 
     // Publishes a string value's bytes read so far, short of a possible terminator.
     // A feed may end inside a code point (a token can carry part of one), so a trailing incomplete
     // UTF-8 sequence waits for its continuation bytes unless the value has ended (`all`).
     void flush_string(bool all = false) {
-        if ((!all && phase_ != Phase::Value) || mode_ != ValueMode::String || value_.empty()) { return; }
+        if ((!all && framing_.phase() != CallFraming::Phase::Value) || mode_ != ValueMode::String ||
+            value_.empty()) {
+            return;
+        }
         std::size_t complete = value_.size();
         if (!all) {
             std::size_t lead = value_.size();
@@ -1758,30 +1642,18 @@ private:
     }
 
     const Contract& contract_;
-    Phase phase_         = Phase::Opener;
-    std::size_t matched_ = 0;
-    bool invalid_        = false;
-    bool closing_        = false; // a raw value's terminator was read; the framing after it decides
-    bool declared_       = false; // the call names only its declared parameters (Contract::declared_names)
-    bool deferred_       = false; // a parameter line after a raw value's terminator: its name decides
-    std::string name_;      // the function or parameter name being read
-    std::string candidate_; // a deferred parameter line's name
+    CallFraming framing_;
+    bool declared_ = false; // the call names only its declared parameters (Contract::declared_names)
+    std::string name_;      // the function, then the open parameter's name
     const Contract::Tool* tool_           = nullptr;
     const Contract::Parameter* parameter_ = nullptr;
     std::ptrdiff_t previous_              = -1; // a strict call's last parameter index
     std::vector<std::string> names_;            // the current call's parameter names
     GeneratedToolCall call_;                    // the current call, its arguments so far
-    bool first_pair_         = true;
-    std::uint32_t omitted_    = 0;
-    std::uint32_t mismatched_ = 0;
-    bool unwrapped_           = false; // the call's lone `arguments` parameter was its argument object
-    ValueMode mode_          = ValueMode::String;
+    CallArguments arguments_{nullptr};          // the current call's arguments assembly
+    ValueMode mode_ = ValueMode::String;
     // A JSON or buffered value; a string value's bytes not yet published.
     std::string value_;
-    std::size_t held_ = 0; // a raw value's bytes matching its terminator so far
-    bool quoted_      = false;
-    bool escaped_     = false;
-    int depth_        = 0;
     std::vector<GeneratedToolCall> calls_;
     std::vector<ToolCallDelta> deltas_;
     ToolCallParseDiagnostics diagnostics_;
@@ -1793,29 +1665,10 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
                                                  bool tolerant, MarkdownCodeTracker code,
                                                  bool cut_short) {
     const std::string_view source = output.text;
-    // A marker inside Markdown code is a quoted example, never a call, on the constrained route too
-    // (its grammar keeps such a token in the answer text). Candidates only move forward, so the
-    // tracker reads each byte once.
-    std::size_t tracked = 0;
-    const auto quoted   = [&](std::size_t at) {
-        code.feed(source.substr(tracked, at - tracked));
-        tracked = at;
-        return code.in_code();
-    };
-    // A bare opener right after a quoted `<tool_call>` token belongs to that wrapper, which is text,
-    // as after one spelled with ordinary tokens (the streamed decoder sees only the spelling).
-    std::size_t quoted_token = std::string::npos;
-    const auto skipped       = [&](std::size_t at) {
-        const bool token = std::binary_search(output.tool_call_tokens.begin(), output.tool_call_tokens.end(), at);
-        if (!token && quoted_token != std::string::npos && wrapper_before(source, at) == quoted_token) { return true; }
-        if (!quoted(at)) { return false; }
-        if (token) { quoted_token = at; }
-        return true;
-    };
-    std::size_t candidate = next_call_marker(output, contract, 0);
-    while (candidate != std::string::npos && skipped(candidate)) {
-        candidate = next_call_marker(output, contract, candidate + 1);
-    }
+    // A marker inside Markdown code is a quoted example, never a call, on the constrained route too (its grammar
+    // keeps such a token in the answer text); free output also opens calls at bare markers.
+    CallCandidates candidates(output, CallMarkers(!contract.constrained, true, code));
+    std::size_t candidate = candidates.next();
     if (candidate == std::string::npos) { return fallback(source); }
 
     ParsedToolCallOutput out;
@@ -1850,10 +1703,7 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
         }
         // Retries move only to a later `<tool_call>` token: the markup nested inside a failed
         // region (its `<function=...>` or `<invoke>`) must not re-read a truncated call.
-        candidate = next_tool_call_token(output.tool_call_tokens, candidate + 1);
-        while (candidate != std::string::npos && quoted(candidate)) {
-            candidate = next_tool_call_token(output.tool_call_tokens, candidate + 1);
-        }
+        candidate = candidates.retry(false);
     }
     if (accepted == std::string::npos) {
         // No region parsed. A truncated tail that kept no call carries no arguments either, so
@@ -1876,8 +1726,8 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
 
 ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
                                              std::size_t max_tool_name_length, bool tolerant)
-    : contract_(std::move(contract)), max_tool_name_length_(max_tool_name_length),
-      tolerant_(tolerant) {}
+    : contract_(std::move(contract)), markers_(contract_ && !contract_->constrained),
+      max_tool_name_length_(max_tool_name_length), tolerant_(tolerant) {}
 
 ToolCallOutputDecoder::~ToolCallOutputDecoder()                                          = default;
 ToolCallOutputDecoder::ToolCallOutputDecoder(ToolCallOutputDecoder&&) noexcept            = default;
@@ -1907,91 +1757,33 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         return {};
     }
 
-    // Constrained output opens calls only with the token its grammar emits; free output also
-    // reads the bare agent-harness openers by their spelling.
-    const bool bare_markers = !contract_->constrained;
+    // The bytes CallMarkers releases are text; the region it opens starts with the bytes it held. A marker inside
+    // Markdown code is quoted text on both routes: the constrained grammar keeps such a `<tool_call>` token in the
+    // answer text (tool_grammar.cpp).
     std::string visible;
-    // Every published byte also feeds the code tracker; the held whitespace joins it when it is
-    // published, so the tracker always describes the text before the held bytes.
-    const auto publish = [&](std::string_view bytes) {
-        visible.append(bytes);
-        code_.feed(bytes);
-        published_tail_.append(bytes);
-        if (published_tail_.size() > kToolCallOpen.size()) {
-            published_tail_.erase(0, published_tail_.size() - kToolCallOpen.size());
-        }
-    };
-    const auto publish_held = [&] {
-        publish(trailing_whitespace_);
-        trailing_whitespace_.clear();
-        publish(pending_tag_);
-        pending_tag_.clear();
-    };
-    // A marker inside Markdown code is quoted text, on both routes: the constrained grammar keeps
-    // such a `<tool_call>` token in the answer text (tool_grammar.cpp).
-    const auto quoted = [&] {
-        MarkdownCodeTracker before_marker = code_;
-        before_marker.feed(trailing_whitespace_);
-        return before_marker.in_code();
-    };
-    const auto open_region = [&] {
-        region_code_ = code_;
-        tool_region_ = std::move(trailing_whitespace_);
-        trailing_whitespace_.clear();
-        tool_region_.append(pending_tag_);
-        pending_tag_.clear();
-        saw_tool_marker_ = true;
-    };
     auto token = content.tool_call_tokens.begin();
     for (std::size_t index = 0; index < text.size(); ++index) {
         while (token != content.tool_call_tokens.end() && *token < index) { ++token; }
-        if (token != content.tool_call_tokens.end() && *token == index) {
-            // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
-            if (!pending_tag_.empty()) { publish_held(); }
-            if (!quoted()) {
-                open_region();
-                append_region(content, index);
-                // A constrained region opens only at the token its grammar emits.
-                if (contract_->constrained) {
-                    stream_ = std::make_unique<ConstrainedToolStream>(*contract_);
-                    const std::size_t first = region_tool_calls_.front();
-                    std::vector<std::size_t> tokens;
-                    for (const std::size_t at : region_tool_calls_) { tokens.push_back(at - first); }
-                    stream_->feed(std::string_view(tool_region_).substr(first), tokens);
-                }
-                break;
-            }
-            // Quoted: its bytes continue as ordinary text below.
+        const bool at_token = token != content.tool_call_tokens.end() && *token == index;
+        const CallMarkers::Open open = markers_.step(text[index], at_token, &visible);
+        if (open == CallMarkers::Open::None) { continue; }
+        region_code_     = markers_.code();
+        tool_region_     = markers_.take_held();
+        saw_tool_marker_ = true;
+        if (open == CallMarkers::Open::Bare) {
+            append_region(content, index + 1);
+            break;
         }
-
-        const char byte = text[index];
-        if (!pending_tag_.empty()) {
-            pending_tag_.push_back(byte);
-            if (matches_bare_marker(pending_tag_)) {
-                // Quoted, or inside a `<tool_call>` spelled with ordinary tokens: text.
-                if (quoted() || published_tail_ == kToolCallOpen) {
-                    publish_held();
-                    continue;
-                }
-                open_region();
-                append_region(content, index + 1);
-                break;
-            }
-            if (is_prefix_of_bare_marker(pending_tag_)) { continue; }
-            // Publish the bytes before this one; the byte itself may start the next marker.
-            pending_tag_.pop_back();
-            publish_held();
+        append_region(content, index);
+        // A constrained region opens only at the token its grammar emits.
+        if (contract_->constrained) {
+            stream_ = std::make_unique<ConstrainedToolStream>(*contract_);
+            const std::size_t first = region_tool_calls_.front();
+            std::vector<std::size_t> tokens;
+            for (const std::size_t at : region_tool_calls_) { tokens.push_back(at - first); }
+            stream_->feed(std::string_view(tool_region_).substr(first), tokens);
         }
-
-        if (byte == '<' && bare_markers) {
-            pending_tag_.push_back(byte);
-        } else if (is_format_whitespace(byte)) {
-            trailing_whitespace_.push_back(byte);
-        } else {
-            publish(trailing_whitespace_);
-            trailing_whitespace_.clear();
-            publish(std::string_view(&byte, 1));
-        }
+        break;
     }
     const auto suppressed = std::min(continuation_withheld_bytes_, visible.size());
     visible.erase(0, suppressed);
@@ -2030,8 +1822,7 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "tool continuation must contain no completed calls");
     }
-    continuation_withheld_bytes_ =
-        trailing_whitespace_.size() + pending_tag_.size() + tool_region_.size();
+    continuation_withheld_bytes_ = markers_.held().size() + tool_region_.size();
 }
 
 ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reason,
@@ -2085,17 +1876,14 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         // The parser reports the held bytes before the accepted structured region, which are the
         // bytes after an earlier quoted marker that this decoder has not published yet.
         std::string content = std::move(parsed.content);
-        trailing_whitespace_.clear();
+        (void)markers_.take_held();
         tool_region_.clear();
-        pending_tag_.clear();
         return Terminal{.content     = std::move(content),
                         .tool_calls  = std::move(parsed.tool_calls),
                         .diagnostics = parsed.diagnostics};
     }
 
-    std::string tail = std::move(trailing_whitespace_);
-    tail.append(pending_tag_);
-    pending_tag_.clear();
+    std::string tail = markers_.take_held();
     tail += tool_region_;
     tail.erase(0, std::min(continuation_withheld_bytes_, tail.size()));
     continuation_withheld_bytes_ = 0;
