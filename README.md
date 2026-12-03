@@ -160,7 +160,9 @@ quality and speed. To convert your own checkpoints: `python -m tools.convert`
 ### Qwen3.8-Flash-Next
 
 The routed experts (63 GiB at NVFP4, 46.9 GiB at IQ3_S) live in system RAM behind a VRAM cache; an SSD tier
-reads what does not fit.
+reads what does not fit. With less RAM than that, an expert stripe on a second NVMe drive (`--expert-stripe`)
+made agent turns of 3-4K new tokens about a fifth faster at 32 GiB of expert RAM
+([SSD expert tier](docs/qwen3_8-flash-next.md#ssd-expert-tier)).
 
 | Repository | From | Notes |
 |---|---|---|

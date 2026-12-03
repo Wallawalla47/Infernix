@@ -894,7 +894,7 @@ of life, and fails only when one has been silent for 10 s ("the CPU expert servi
 answering" or "the SSD expert tier's read agent stopped answering"); until 2026-10-17 that was 1 s,
 which RAM pressure alone could exceed (FP8 runs at the default headroom failed 8 times in 34).
 
-**Compressed expert scales (`--expert-csf`, default off).** The RAM copies of the NVFP4 routed experts keep their block scales as CSF records: per row group, 16 row bases and a 4-bit offset per block scale, with the rare scales outside a base's window stored apart. Records shrink to 0.947-0.949 of their bytes (about 3 GiB less on Dense8 and FP4-Local), every copy to VRAM and the prefill stream move the compressed bytes and expand them on the GPU, and the CPU computes on them directly; the output bits are the same. On an RTX 5090 (2026-11-09, default RAM layout): prompts of 1,024-4,096 tokens 0.8-4.3 % faster, decode 1.4-2.1 % slower on Dense8 and FP4-Local, because the CPU decodes the scales of the experts it serves.
+**Compressed expert scales (`--expert-csf`, default off).** The RAM copies of the NVFP4 routed experts keep their block scales as CSF records: per row group, 16 row bases and a 4-bit offset per block scale, with the rare scales outside a base's window stored apart. Records shrink to 0.947-0.949 of their bytes (about 3 GiB less on Dense8 and FP4-Local), every copy to VRAM and the prefill stream move the compressed bytes and expand them on the GPU, and the CPU computes on them directly; the output bits are the same. On an RTX 5090 (2026-11-09, default RAM layout): prompts of 1,024-4,096 tokens 0.8-4.3 % faster, decode 1.4-2.1 % slower on Dense8 and FP4-Local, because the CPU decodes the scales of the experts it serves. With the SSD tier it does not fit more experts into RAM (Dense8 at `--expert-ram-mib 32870` holds 12,003 with or without it), and the turns described under the stripe below were level (prefill 0.997-1.005x).
 
 **Expert RAM layout (`--expert-ram-layout exclusive|full`, default `exclusive`).** When VRAM cannot hold
 every routed expert, `exclusive` keeps in RAM only the experts VRAM does not hold, plus copies of the ones a
@@ -927,7 +927,18 @@ infernix-serve <artifact part 1> --expert-stripe D:\stripes\<model>.stripe ...
 
 `--tail-fraction F` (default 0.5) moves more of each record to a faster second drive. Records then
 are read in two parts each, never as runs of neighbouring records. With every expert in RAM the
-stripe is not used. Outputs are the same bits with or without it.
+stripe is not used. Outputs are the same bits with or without it. On an RTX 5090 (2026-12-03,
+`--expert-ram-mib 32870`, a 1 GiB Host tier, the artifact on one Samsung 990 PRO and the stripe on
+another; one conversation from 30K tokens, turns of 3,100-4,400 new tokens, two runs an arm), the
+stripe prefilled the turns 19-26 % faster on Dense8 (2.99-3.07 to 2.22-2.48 s) and 20-27 % faster on
+FP4-Local (3.12-3.25 to 2.33-2.50 s), with the same SSD reads; the 30K opening prompt was 3-5 % faster.
+
+**Expert RAM against the Host tier.** When the experts do not all fit, an explicit
+`--host-context-mib` is set aside before the experts, while `auto` takes what they leave (at least
+1 GiB). In the same setup, 4 GiB more of expert RAM (32 to 36 GiB, 1,549 more experts in RAM)
+prefilled the turns 9-17 % faster, about 0.11 s a turn for each GiB. A larger Host tier instead keeps
+more conversations and longer ones resumable (one conversation of about 65K tokens fills 1 GiB), so
+weigh the two by how many conversations you return to; only the expert side was measured here.
 
 The tier and the n-gram volume read with unbuffered, 4 KiB-aligned I/O. On ZFS (NInfer #404) a
 dataset's `recordsize` (128 KiB by default) is the unit the filesystem reads, so each small read
