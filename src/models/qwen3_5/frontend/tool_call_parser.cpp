@@ -1163,46 +1163,74 @@ bool holds_object(const NormalizedParameter& normalized) {
     return normalized.disposition == ParameterNormalization::Emitted && normalized.json_value.starts_with('{');
 }
 
+// One call's arguments JSON, assembled the same way on both routes: by the constrained route's stream as it reads
+// each value (ConstrainedToolStream), and from a parsed region's whole values on the free route
+// (normalize_raw_tool_call). The arguments are `{`, a `"NAME":JSON` pair per published value (a comma before every
+// pair but the first), then `}`. An empty value of a declared type is omitted; a value its declared type refuses, or a
+// name its declared tool does not declare, is a schema mismatch, counted and still published; a call whose only
+// parameter is an undeclared `arguments` holding a JSON object has that object as its arguments (its members follow
+// the call's `{`, so the pieces still concatenate to the arguments).
+class CallArguments {
+public:
+    explicit CallArguments(const Contract::Tool* tool) noexcept : tool_(tool) {}
+
+    // `"NAME":` with its separating comma, for a value whose JSON the caller publishes as it reads it.
+    [[nodiscard]] std::string pair_prefix(std::string_view name) {
+        std::string prefix = first_ ? "" : ",";
+        first_             = false;
+        prefix += encode_json_string(name);
+        prefix.push_back(':');
+        return prefix;
+    }
+
+    // What a whole value adds to the arguments (empty when it is omitted). `parameter`: the contract of the value's
+    // name (null when undeclared); `only`: the value is the call's only parameter and nothing follows it.
+    [[nodiscard]] std::string add(std::string_view name, const Contract::Parameter* parameter,
+                                  const NormalizedParameter& normalized, bool only) {
+        if (only && undeclared_arguments(tool_, name, parameter) && holds_object(normalized)) {
+            unwrapped_ = true;
+            return normalized.json_value.substr(1, normalized.json_value.size() - 2);
+        }
+        if (normalized.disposition == ParameterNormalization::Omitted) {
+            ++omitted_;
+            return {};
+        }
+        if (normalized.disposition == ParameterNormalization::SchemaMismatch ||
+            (tool_ != nullptr && parameter == nullptr)) {
+            ++mismatched_;
+        }
+        return pair_prefix(name) + normalized.json_value;
+    }
+
+    // The call's counts, added to the turn's.
+    void count(ToolCallParseDiagnostics& diagnostics) const noexcept {
+        diagnostics.empty_arguments_omitted += omitted_;
+        diagnostics.schema_mismatch_arguments += mismatched_;
+        diagnostics.arguments_unwrapped += unwrapped_ ? 1U : 0U;
+    }
+
+private:
+    const Contract::Tool* tool_;
+    bool first_               = true;
+    std::uint32_t omitted_    = 0;
+    std::uint32_t mismatched_ = 0;
+    bool unwrapped_           = false;
+};
+
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
                                           ToolCallParseDiagnostics& diagnostics) {
     const Contract::Tool* tool = find_tool_contract(contract, raw.name);
-
-    if (raw.parameters.size() == 1 && tool != nullptr &&
-        undeclared_arguments(tool, raw.parameters.front().name,
-                             find_parameter_contract(*tool, raw.parameters.front().name))) {
-        NormalizedParameter only = normalize_parameter(raw.parameters.front().value, nullptr);
-        if (holds_object(only)) {
-            ++diagnostics.arguments_unwrapped;
-            return GeneratedToolCall{.name = std::string(raw.name), .arguments_json = std::move(only.json_value)};
-        }
-    }
-
-    std::string arguments = "{";
-    bool first            = true;
+    CallArguments arguments(tool);
+    std::string json = "{";
     for (const RawParameter& raw_parameter : raw.parameters) {
         const Contract::Parameter* parameter =
             tool == nullptr ? nullptr : find_parameter_contract(*tool, raw_parameter.name);
-        NormalizedParameter normalized = normalize_parameter(raw_parameter.value, parameter);
-        if (tool != nullptr && parameter == nullptr) {
-            normalized.disposition = ParameterNormalization::SchemaMismatch;
-        }
-        if (normalized.disposition == ParameterNormalization::Omitted) {
-            ++diagnostics.empty_arguments_omitted;
-            continue;
-        }
-        if (normalized.disposition == ParameterNormalization::SchemaMismatch) {
-            ++diagnostics.schema_mismatch_arguments;
-        }
-
-        if (!first) { arguments.push_back(','); }
-        first = false;
-        arguments += encode_json_string(raw_parameter.name);
-        arguments.push_back(':');
-        arguments += normalized.json_value;
+        json += arguments.add(raw_parameter.name, parameter, normalize_parameter(raw_parameter.value, parameter),
+                              raw.parameters.size() == 1);
     }
-    arguments.push_back('}');
-
-    return GeneratedToolCall{.name = std::string(raw.name), .arguments_json = std::move(arguments)};
+    json.push_back('}');
+    arguments.count(diagnostics);
+    return GeneratedToolCall{.name = std::string(raw.name), .arguments_json = std::move(json)};
 }
 
 ParsedToolCallOutput fallback(std::string_view text, ToolCallParseDiagnostics diagnostics = {}) {
@@ -1518,14 +1546,11 @@ private:
     void call_end() { complete_call(); }
 
     void start_call() {
-        call_       = GeneratedToolCall{.name = name_, .arguments_json = {}};
-        declared_   = contract_.declared_names(*tool_);
+        call_      = GeneratedToolCall{.name = name_, .arguments_json = {}};
+        declared_  = contract_.declared_names(*tool_);
         names_.clear();
-        previous_   = -1;
-        first_pair_ = true;
-        omitted_    = 0;
-        mismatched_ = 0;
-        unwrapped_  = false;
+        previous_  = -1;
+        arguments_ = CallArguments(tool_);
         deltas_.push_back(ToolCallDelta{.index = static_cast<std::uint32_t>(calls_.size()), .name = name_});
         emit("{");
     }
@@ -1534,19 +1559,8 @@ private:
         emit("}");
         deltas_.back().complete = true;
         calls_.push_back(std::move(call_));
-        diagnostics_.empty_arguments_omitted += omitted_;
-        diagnostics_.schema_mismatch_arguments += mismatched_;
-        diagnostics_.arguments_unwrapped += unwrapped_ ? 1U : 0U;
+        arguments_.count(diagnostics_);
         diagnostics_.structured_call_count = static_cast<std::uint32_t>(calls_.size());
-    }
-
-    // `"name":` with its separating comma.
-    std::string pair_prefix() {
-        std::string prefix = first_pair_ ? "" : ",";
-        first_pair_        = false;
-        prefix += encode_json_string(name_);
-        prefix.push_back(':');
-        return prefix;
     }
 
     void begin_value() {
@@ -1572,8 +1586,8 @@ private:
             mode_ = ValueMode::Buffered;
         }
         value_.clear();
-        if (mode_ == ValueMode::Json) { emit(pair_prefix()); }
-        if (mode_ == ValueMode::String) { emit(pair_prefix() + "\""); }
+        if (mode_ == ValueMode::Json) { emit(arguments_.pair_prefix(name_)); }
+        if (mode_ == ValueMode::String) { emit(arguments_.pair_prefix(name_) + "\""); }
     }
 
     // The raw value whose terminator was read ends there; `last`: the call's closing lines follow it.
@@ -1582,24 +1596,9 @@ private:
             flush_string(true);
             emit("\"");
         } else {
-            const NormalizedParameter normalized = normalize_parameter("\n" + value_ + "\n", parameter_);
-            if (last && names_.size() == 1 && undeclared_arguments(tool_, name_, parameter_) &&
-                holds_object(normalized)) {
-                // The call's only parameter held its whole argument object: its members, after the `{`
-                // the call's arguments began with, so the steps still concatenate to its arguments.
-                unwrapped_ = true;
-                emit(std::string_view(normalized.json_value).substr(1, normalized.json_value.size() - 2));
-            } else if (normalized.disposition == ParameterNormalization::Omitted) {
-                ++omitted_;
-            } else {
-                // A name the declared tool does not declare is a schema mismatch, as normalize_raw_tool_call
-                // counts it on the whole-text route.
-                if (normalized.disposition == ParameterNormalization::SchemaMismatch ||
-                    (tool_ != nullptr && parameter_ == nullptr)) {
-                    ++mismatched_;
-                }
-                emit(pair_prefix() + normalized.json_value);
-            }
+            // The canonical framing is one line break on each side of the value.
+            emit(arguments_.add(name_, parameter_, normalize_parameter("\n" + value_ + "\n", parameter_),
+                                last && names_.size() == 1));
         }
         value_.clear();
     }
@@ -1651,11 +1650,8 @@ private:
     std::ptrdiff_t previous_              = -1; // a strict call's last parameter index
     std::vector<std::string> names_;            // the current call's parameter names
     GeneratedToolCall call_;                    // the current call, its arguments so far
-    bool first_pair_          = true;
-    std::uint32_t omitted_    = 0;
-    std::uint32_t mismatched_ = 0;
-    bool unwrapped_           = false; // the call's lone `arguments` parameter was its argument object
-    ValueMode mode_           = ValueMode::String;
+    CallArguments arguments_{nullptr};          // the current call's arguments assembly
+    ValueMode mode_ = ValueMode::String;
     // A JSON or buffered value; a string value's bytes not yet published.
     std::string value_;
     std::vector<GeneratedToolCall> calls_;
