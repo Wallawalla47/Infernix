@@ -4,6 +4,7 @@
 // with the contexts (prompt and output) of the last requests. Its kind shows in the `req#N done`
 // line; the request JSONL records it whole.
 
+#include "infernix/engine.h"
 #include "infernix/types.h"
 
 #include <cstddef>
@@ -73,22 +74,27 @@ public:
     // describes: whatever it cannot carry out (a window text the decoder rejects, a std::exception)
     // costs the record it was building and sets `diagnostic_failed`, and no std::exception escapes.
     // The flag is this request's own: settling holds the tracker's lock throughout. Anything a
-    // decoder throws that is not a std::exception is a programming error and propagates.
+    // decoder throws that is not a std::exception is a programming error and propagates. `media`
+    // are the prompt's media items (PreparedPrompt::media_items): two contexts share a prefix only
+    // up to the first item whose content differs, whose placeholder ids are the same.
     [[nodiscard]] PrefixMissSettlement settle(std::uint64_t engine_request_id,
                                               std::span<const infernix::TokenId> prompt,
                                               std::span<const infernix::TokenId> output,
                                               std::uint32_t reused_tokens,
-                                              std::uint32_t computed_prefill_tokens);
+                                              std::uint32_t computed_prefill_tokens,
+                                              std::span<const infernix::PromptMediaItem> media = {});
 
 private:
     struct Context {
         std::uint64_t engine_request_id = 0;
         std::vector<infernix::TokenId> tokens;
+        std::vector<infernix::PromptMediaItem> media;
     };
 
     [[nodiscard]] PrefixMissWindow window(std::span<const infernix::TokenId> tokens, std::size_t at,
                                           bool& failed) const;
     [[nodiscard]] std::optional<PrefixMiss> diagnose(std::span<const infernix::TokenId> prompt,
+                                                     std::span<const infernix::PromptMediaItem> media,
                                                      std::uint32_t reused_tokens,
                                                      std::uint32_t computed_prefill_tokens,
                                                      bool& failed) const;

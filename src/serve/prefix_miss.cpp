@@ -8,10 +8,23 @@
 namespace infernix::serve {
 namespace {
 
-std::size_t common_prefix(std::span<const infernix::TokenId> a, std::span<const infernix::TokenId> b) {
+// The shared prefix of two contexts: their equal ids, up to the first media item (in either) whose content or place
+// differs, since a picture's placeholder ids are the same whatever the picture.
+std::size_t common_prefix(std::span<const infernix::TokenId> a, std::span<const infernix::PromptMediaItem> a_media,
+                          std::span<const infernix::TokenId> b, std::span<const infernix::PromptMediaItem> b_media) {
     const std::size_t n = std::min(a.size(), b.size());
-    return static_cast<std::size_t>(std::mismatch(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n), b.begin()).first -
-                                    a.begin());
+    std::size_t shared  = static_cast<std::size_t>(
+        std::mismatch(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n), b.begin()).first - a.begin());
+    for (std::size_t i = 0; i < std::max(a_media.size(), b_media.size()); ++i) {
+        const std::size_t first = std::min(i < a_media.size() ? a_media[i].first_token : shared,
+                                           i < b_media.size() ? b_media[i].first_token : shared);
+        if (first >= shared) { break; }
+        if (i >= a_media.size() || i >= b_media.size() || a_media[i].first_token != b_media[i].first_token ||
+            a_media[i].content != b_media[i].content) {
+            return first;
+        }
+    }
+    return shared;
 }
 
 // A window cut can split a multi-byte character: each run of bytes that cannot decode becomes one
@@ -57,6 +70,7 @@ PrefixMissWindow PrefixMissTracker::window(std::span<const infernix::TokenId> to
 // The record explaining `prompt` against the earlier contexts, or none; `failed` is set when a
 // window's text could not be decoded. The caller holds mutex_.
 std::optional<PrefixMiss> PrefixMissTracker::diagnose(std::span<const infernix::TokenId> prompt,
+                                                      std::span<const infernix::PromptMediaItem> media,
                                                       std::uint32_t reused_tokens,
                                                       std::uint32_t computed_prefill_tokens,
                                                       bool& failed) const {
@@ -66,7 +80,7 @@ std::optional<PrefixMiss> PrefixMissTracker::diagnose(std::span<const infernix::
         const Context* best  = nullptr;
         std::size_t shared   = 0;
         for (auto it = contexts_.rbegin(); it != contexts_.rend(); ++it) {
-            const std::size_t n = common_prefix(prompt, it->tokens);
+            const std::size_t n = common_prefix(prompt, media, it->tokens, it->media);
             if (best == nullptr || n > shared) {
                 best   = &*it;
                 shared = n;
@@ -99,19 +113,20 @@ PrefixMissSettlement PrefixMissTracker::settle(std::uint64_t engine_request_id,
                                                std::span<const infernix::TokenId> prompt,
                                                std::span<const infernix::TokenId> output,
                                                std::uint32_t reused_tokens,
-                                               std::uint32_t computed_prefill_tokens) {
+                                               std::uint32_t computed_prefill_tokens,
+                                               std::span<const infernix::PromptMediaItem> media) {
     std::lock_guard lock(mutex_);
     // The diagnosis is optional: whatever it cannot establish costs its record and sets the flag,
     // and the settled request's own context still joins the others for the requests that follow.
     PrefixMissSettlement settled;
     try {
-        settled.miss = diagnose(prompt, reused_tokens, computed_prefill_tokens, settled.diagnostic_failed);
+        settled.miss = diagnose(prompt, media, reused_tokens, computed_prefill_tokens, settled.diagnostic_failed);
     } catch (const std::exception&) {
         settled.miss.reset();
         settled.diagnostic_failed = true;
     }
     try {
-        Context context{.engine_request_id = engine_request_id, .tokens = {}};
+        Context context{.engine_request_id = engine_request_id, .tokens = {}, .media = {media.begin(), media.end()}};
         context.tokens.reserve(prompt.size() + output.size());
         context.tokens.insert(context.tokens.end(), prompt.begin(), prompt.end());
         context.tokens.insert(context.tokens.end(), output.begin(), output.end());

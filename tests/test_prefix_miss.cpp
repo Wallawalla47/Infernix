@@ -151,6 +151,23 @@ int main() {
     const std::vector<TokenId> other = join(run(1000, 100), run(20000, 400));
     check(!tracker.settle(6, other, {}, 0, 500).miss.has_value(), "an unrelated prompt was explained");
 
+    // A picture's placeholder ids are the same whatever the picture: the same ids with another picture share only the
+    // tokens before it and explain nothing; the first picture again is an eviction of its own context.
+    {
+        using infernix::PromptMediaItem;
+        PrefixMissTracker pictures(decode, 3, 100, 4);
+        const std::vector<TokenId> chat = join(join(run(1000, 10), std::vector<TokenId>(400, 77)), run(5000, 20));
+        const std::vector<PromptMediaItem> first{{.first_token = 10, .content = 1}};
+        const std::vector<PromptMediaItem> second{{.first_token = 10, .content = 2}};
+        (void)pictures.settle(1, chat, run(9000, 5), 0, 430, first);
+        check(!pictures.settle(2, chat, {}, 0, 430, second).miss.has_value(),
+              "another picture with the same placeholder ids was explained");
+        const auto again = pictures.settle(3, chat, {}, 0, 430, first).miss;
+        check(again && again->kind == PrefixMiss::Kind::Evicted && again->earlier_engine_request_id == 1 &&
+                  again->common_prefix_tokens == 430,
+              "the same picture again was not an eviction of its own context");
+    }
+
     // Only the last `contexts` are kept: with room for 3, a context two requests back still explains
     // an eviction; with room for 2 it is gone.
     for (const std::size_t room : {3U, 2U}) {

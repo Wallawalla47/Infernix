@@ -152,6 +152,7 @@ struct PreparedRequest {
     // output-overlap figure, and its token ids, for the prefix-miss record; empty otherwise.
     std::vector<std::uint64_t> prompt_4grams;
     std::vector<infernix::TokenId> prompt_ids;
+    std::vector<infernix::PromptMediaItem> prompt_media;
     // With idle-time prefill (HybridPrefixCacheOptions::next_turn_prefill_quiet): the request's lowered
     // text conversation, to which run() appends the reply before handing it to
     // Engine::prefill_next_turn. Unset for requests the next turn cannot follow (media, assistant

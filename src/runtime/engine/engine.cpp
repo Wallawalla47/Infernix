@@ -10,6 +10,7 @@
 #include "core/vram_budget.h"
 #include "infernix/ops/kernel_images.h"
 #include "infernix/ops/lossless_ops.h"
+#include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -250,6 +252,29 @@ const PromptPreparationStats& PreparedPrompt::preparation_stats() const noexcept
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
     if (impl_ == nullptr) { return {}; }
     return std::visit([](const auto& value) { return value.token_ids(); }, impl_->value);
+}
+
+std::vector<PromptMediaItem> PreparedPrompt::media_items() const {
+    std::vector<PromptMediaItem> items;
+    if (impl_ == nullptr) { return items; }
+    if (const auto* qwen = std::get_if<models::qwen3_5::PreparedPrompt>(&impl_->value); qwen != nullptr && *qwen) {
+        // An item's identity: the leading bytes of its encoded bytes' SHA-256.
+        for (const models::qwen3_5::VisionItem& item : models::qwen3_5::PreparedPromptAccess::view(*qwen).vision_items) {
+            if (item.token_spans.empty()) { continue; }
+            std::uint64_t content = 0;
+            std::memcpy(&content, item.content_digest.data(), sizeof(content));
+            items.push_back({.first_token = static_cast<std::uint32_t>(item.token_spans.front().begin), .content = content});
+        }
+    } else if (const auto* inkling = std::get_if<models::inkling2::PreparedPrompt>(&impl_->value);
+               inkling != nullptr && *inkling) {
+        // An image's identity: the prefix-cache key of the images from the first through it.
+        const models::inkling2::PreparedPromptData& data = inkling->data();
+        for (std::size_t i = 0; i < data.images.size(); ++i) {
+            items.push_back({.first_token = data.images[i].first_token,
+                             .content     = i < data.image_prefix_keys.size() ? data.image_prefix_keys[i] : 0});
+        }
+    }
+    return items;
 }
 
 PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }

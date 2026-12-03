@@ -628,6 +628,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         // Engine takes the prompt; and its ids for the prefix-miss record (CF-08).
         if (const auto ids = prompt.token_ids(); !options_.request_log_jsonl.empty()) {
             prepared.prompt_ids.assign(ids.begin(), ids.end());
+            prepared.prompt_media = prompt.media_items();
             if (ids.size() >= 4) {
                 prepared.prompt_4grams.reserve(ids.size() - 3);
                 for (std::size_t i = 0; i + 4 <= ids.size(); ++i) {
@@ -798,7 +799,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         // it gives up on, the finished generation and its own context stay intact.
         auto settlement = prefix_misses_->settle(outcome.engine_request_id, prepared.prompt_ids,
                                                  outcome.generated_token_ids, outcome.reused_prompt_tokens,
-                                                 outcome.computed_prefill_tokens);
+                                                 outcome.computed_prefill_tokens, prepared.prompt_media);
         outcome.prefix_miss                   = std::move(settlement.miss);
         outcome.prefix_miss_diagnostic_failed = settlement.diagnostic_failed;
     }

@@ -2711,7 +2711,8 @@ unspecified. `enable_thinking` records whether the response starts in thinking m
 contexts (prompt and output) of its last 16 requests (with or without the request log: the
 `req#N done` record names a miss's kind too). A request that
 computes at least 4,096 prompt tokens is compared with them, and the context sharing the longest
-prefix with its prompt (`common_prefix_tokens`) decides:
+prefix with its prompt (`common_prefix_tokens`) decides. A shared prefix ends at the first image or
+video whose content differs: its placeholder tokens are the same whatever the picture.
 
 - `kind: "diverged"`: the prompt departs from that context inside it, and they share at least half
   the prompt. The client changed history there (it dropped earlier reasoning, say). `earlier` and

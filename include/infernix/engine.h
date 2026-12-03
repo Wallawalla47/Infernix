@@ -10,6 +10,14 @@
 
 namespace infernix {
 
+// One media item of a prepared prompt: its first token and an identity of its content, equal for equal content. Its
+// placeholder ids are the same whatever the content, so two prompts with equal ids differ from an item whose identity
+// differs.
+struct PromptMediaItem {
+    std::uint32_t first_token = 0;
+    std::uint64_t content     = 0;
+};
+
 class PreparedPrompt {
 public:
     PreparedPrompt() noexcept;
@@ -26,6 +34,8 @@ public:
     // The token ids the Engine will process for this prompt (chat template applied), for
     // measurement tools that score a rendered conversation; empty for an empty prompt.
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
+    // The prompt's media items in prompt order; empty without media.
+    [[nodiscard]] std::vector<PromptMediaItem> media_items() const;
     [[nodiscard]] explicit operator bool() const noexcept;
 
 private:
