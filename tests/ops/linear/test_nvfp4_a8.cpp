@@ -5,7 +5,8 @@
 //     full and with a partly filled last token tile), against an FP64 oracle over the codec: each column encoded on
 //     the host by ops/ggml/ggml_a8.h's own functions (the int8 codes and FP32 slice scales the kernels read), the
 //     weights decoded exactly from their E2M1 codes, E4M3 block scales and matrix coefficient, the products summed
-//     in FP64.
+//     in FP64. Multiplier-form parents (NVIDIA's checkpoints) at every width; ops::linear also with a divisor-form
+//     parent (the coefficient the divisor's reciprocal) at one width of each route.
 //     The kernels add a block's exact P_b S_b times the slice scale into FP32 (one rounding a block) and round the
 //     output once, so the criterion is a BF16 rounding plus an FP32 accumulation bound over the |terms|.
 //   - gdn_input_proj and attn_input_proj (the split QKV/Z and Q/K/gate/V outputs) bit for bit against ops::linear's
@@ -47,6 +48,9 @@ using namespace infernix::test::linear;
 namespace a8 = infernix::ggml::a8;
 
 constexpr float kMultiplier = 7.011777e-02F; // a weight_scale_2 that is not a power of two
+// The divisor form (an "nvfp4" artifact's weight_scale_divisor, the matrix coefficient its reciprocal), which
+// `--a8-activations` also admits: nvfp4_a8_alpha's other branch.
+constexpr float kDivisor = 13.75F;
 
 // The 8-bit codec's view of BF16 columns [K, T] (host, the kernels' own functions).
 struct Encoded {
@@ -98,7 +102,7 @@ struct Reference {
     double y, magnitude;
 };
 
-Reference reference(const HostNvfp4& w, const Encoded& e, int row, int column) {
+Reference reference(const HostNvfp4& w, const Encoded& e, int row, int column, double coefficient = kMultiplier) {
     double sum = 0, magnitude = 0;
     for (int s = 0; s < w.k / 32; ++s) {
         double slice = 0;
@@ -109,7 +113,7 @@ Reference reference(const HostNvfp4& w, const Encoded& e, int row, int column) {
         sum += term;
         magnitude += std::abs(term);
     }
-    return {sum * kMultiplier, magnitude * kMultiplier};
+    return {sum * coefficient, magnitude * coefficient};
 }
 
 bool close(double got, Reference ref) {
@@ -130,20 +134,26 @@ std::vector<int> sampled_rows(int n) {
 
 const std::vector<int> kWidths{1, 3, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 300};
 
-quantized_weight::PackedWeight make_packed(int n, int k, std::uint32_t seed) {
+quantized_weight::PackedWeight make_packed(int n, int k, std::uint32_t seed, bool divisor_form) {
     quantized_weight::PatternedWeightOptions options;
-    options.weight_multiplier = kMultiplier;
-    options.activation_scale  = 0.25F;
+    if (divisor_form) {
+        options.weight_scale_divisor = kDivisor;
+        options.input_scale_divisor  = 2.75F;
+    } else {
+        options.weight_multiplier = kMultiplier;
+        options.activation_scale  = 0.25F;
+    }
     return quantized_weight::make_patterned_weight(QType::NVFP4, n, k, seed, options);
 }
 
-// A multiplier-form NVFP4 parent on the device (its host payload kept for the oracle).
+// An NVFP4 parent on the device, multiplier form unless asked (its host payload kept for the oracle).
 struct DeviceNvfp4 {
     quantized_weight::PackedWeight packed;
     DeviceBuffer payload;
     Weight weight;
 
-    DeviceNvfp4(int n, int k, std::uint32_t seed) : packed(make_packed(n, k, seed)), payload(packed.payload.size()) {
+    DeviceNvfp4(int n, int k, std::uint32_t seed, bool divisor_form = false)
+        : packed(make_packed(n, k, seed, divisor_form)), payload(packed.payload.size()) {
         payload.copy_from_host(packed.payload.data(), payload.bytes);
         weight = packed.device_weight(payload.p);
     }
@@ -169,13 +179,17 @@ std::vector<T> read(const DeviceBuffer& b, std::size_t count) {
     return out;
 }
 
-int run_linear() {
+// Multiplier form at every width; the divisor form at one width of each route (sliced-K, MMA tiles, the ring).
+int run_linear(bool divisor_form) {
     int failures = 0;
-    std::uint32_t seed = 4401U;
+    std::uint32_t seed = divisor_form ? 4451U : 4401U;
+    const std::vector<int> widths = divisor_form ? std::vector<int>{1, 33, 65, 129, 300} : kWidths;
+    const double coefficient      = divisor_form ? 1.0 / static_cast<double>(kDivisor) : kMultiplier;
+    const char* form              = divisor_form ? " (divisor form)" : "";
     for (const auto& [n, k] : {std::pair{14336, 5120}, std::pair{16384, 5120}, std::pair{34816, 5120},
                                std::pair{5120, 6144}, std::pair{5120, 17408}}) {
-        DeviceNvfp4 w(n, k, seed++);
-        const int max = kWidths.back();
+        DeviceNvfp4 w(n, k, seed++, divisor_form);
+        const int max = widths.back();
         const auto x  = make_x(k, max, seed++);
         DeviceBuffer input(x.size() * 2), output(static_cast<std::size_t>(n) * max * 2);
         input.copy_from_host(x.data(), input.bytes);
@@ -183,7 +197,7 @@ int run_linear() {
             ops::linear_workspace_capacity_bytes(QType::NVFP4, n, k, ops::LinearPolicy::A8Only, 1, max), 256));
         const HostNvfp4 host{n, k, &w.packed};
         const auto rows = sampled_rows(n);
-        for (const int t : kWidths) {
+        for (const int t : widths) {
             const Encoded e = encode(x, k, t);
             Tensor tx(input.p, DType::BF16, {k, t});
             Tensor out(output.p, DType::BF16, {n, t});
@@ -194,9 +208,9 @@ int run_linear() {
             int bad = 0;
             for (const int r : rows) {
                 for (int c = 0; c < t; c += (t > 33 ? 7 : 1)) {
-                    const Reference ref = reference(host, e, r, c);
+                    const Reference ref = reference(host, e, r, c, coefficient);
                     if (!close(bf16(got[static_cast<std::size_t>(c) * n + r]), ref) && bad++ == 0) {
-                        std::cerr << "FAIL: NVFP4 A8 linear [" << n << "," << k << "] T=" << t << " row " << r
+                        std::cerr << "FAIL: NVFP4 A8 linear" << form << " [" << n << "," << k << "] T=" << t << " row " << r
                                   << " column " << c << ": " << bf16(got[static_cast<std::size_t>(c) * n + r])
                                   << " against " << ref.y << '\n';
                     }
@@ -390,7 +404,8 @@ INFERNIX_OP_TEST(linear_nvfp4_a8) {
         return failures == 0 ? 77 : 1;
     }
     try {
-        failures += run_linear();
+        failures += run_linear(false);
+        failures += run_linear(true);
         failures += run_swiglu_and_add();
         failures += run_split_outputs();
     } catch (const std::exception& error) {

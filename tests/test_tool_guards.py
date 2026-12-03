@@ -51,3 +51,57 @@ def test_verify_artifact_requires_the_volume_or_an_explicit_skip(monkeypatch: py
     monkeypatch.setattr(sys, "argv", ["verify_artifact", "--model", "m", "--artifact", "a", "--ngram", "v", "--no-ngram"])
     with pytest.raises(SystemExit):
         verify_artifact.main()
+
+
+def test_verify_artifact_fails_when_nothing_was_compared(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An artifact with no expert or tensor to compare, or a volume of which no row was read, is not qualified by the
+    empty comparison: exit 1, while the same run that compared something exits 0."""
+    pytest.importorskip("torch")
+    sys.path.insert(0, str(ROOT))
+    from tools.flash_next import verify_artifact
+
+    class Opened:
+        def __init__(self, *_: object) -> None:
+            self.directory = type("Directory", (), {})()
+            self.directory.components = {"text": {"config": {"ngram_table": {"format": "fp8"}}}}
+            self.directory.bindings = {}
+
+        def __enter__(self) -> "Opened":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    model = type("Model", (), {"parameters": {}})()
+    monkeypatch.setattr(verify_artifact, "SafetensorsSource", Opened)
+    monkeypatch.setattr(verify_artifact, "Artifact", Opened)
+    monkeypatch.setattr(verify_artifact.qwen4_exp, "build_model", lambda *_, **__: model)
+    monkeypatch.setattr(verify_artifact.qwen4_exp, "ngram_table", lambda *_: None)
+
+    # No expert, no tensor, the volume skipped explicitly.
+    monkeypatch.setattr(sys, "argv", ["verify_artifact", "--model", "m", "--artifact", "a", "--no-ngram"])
+    assert verify_artifact.main() == 1
+    # No expert, no tensor, a volume of which no row was read.
+    monkeypatch.setattr(verify_artifact, "verify_ngram", lambda *_: (0, 0))
+    monkeypatch.setattr(sys, "argv", ["verify_artifact", "--model", "m", "--artifact", "a", "--ngram", "v"])
+    assert verify_artifact.main() == 1
+    # Rows read and equal, but still no expert or tensor.
+    monkeypatch.setattr(verify_artifact, "verify_ngram", lambda *_: (5, 0))
+    assert verify_artifact.main() == 1
+    # The control: one equal tensor and the volume's rows read and equal pass.
+    torch = verify_artifact.torch
+
+    class Parameter:
+        source = type("Source", (), {"values": staticmethod(lambda: torch.zeros(4, dtype=torch.bfloat16))})()
+
+    model.parameters = {"text/norm": Parameter()}
+    original_init = Opened.__init__
+
+    def init_with_binding(self: Opened, *args: object) -> None:
+        original_init(self, *args)
+        self.directory.bindings = {"text/norm": object()}
+
+    monkeypatch.setattr(Opened, "__init__", init_with_binding)
+    monkeypatch.setattr(verify_artifact, "_binding_formats", lambda *_: {"bf16"})
+    monkeypatch.setattr(verify_artifact, "_binding_values", lambda *_: ("bf16", torch.zeros(4, dtype=torch.bfloat16)))
+    assert verify_artifact.main() == 0

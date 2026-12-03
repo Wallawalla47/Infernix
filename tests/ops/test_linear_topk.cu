@@ -116,6 +116,69 @@ FixtureWeight make_fp8(QType qtype = QType::FP8_E4M3FN_ROW_BF16) {
     return result;
 }
 
+// NVIDIA's NVFP4-QAD 27B head, stored as NVFP4 (block_scale_k16_m128x4_v1 with an FP32 multiplier) and run as
+// QType::NVFP4: linear's A16 route, then the grouped selection. A zero payload whose winner rows hold the same sixteen
+// codes in every group and an E4M3 scale of 1.0 in their first `factor` groups (0 in the rest), so a winner's logit is
+// exactly factor times its one-group sums: every factor is exact, where an E4M3 scale of 17 is not.
+constexpr float kNvfp4Multiplier = 0.1F; // 24 significant bits, as ModelOpt's weight_scale_2
+
+std::uint8_t nvfp4_code(std::int32_t k) {
+    constexpr std::uint8_t codes[]{1, 2, 3, 4, 5, 6, 7, 2, 3, 1, 4, 6, 2, 5, 3, 7}; // positive E2M1 values
+    return codes[k % 16];
+}
+
+FixtureWeight make_nvfp4() {
+    const std::uint64_t code_bytes   = static_cast<std::uint64_t>(kFullRows) * g_hidden / 2;
+    const std::uint64_t scale_offset = align_up(code_bytes, 256);
+    const std::uint64_t scale_bytes  = static_cast<std::uint64_t>(kFullRows) * g_hidden / 16;
+    FixtureWeight result{DeviceBuffer(static_cast<std::size_t>(scale_offset + scale_bytes + sizeof(float))), {},
+                         scale_offset};
+    result.payload.fill(0);
+    result.payload.copy_from_host(&kNvfp4Multiplier, sizeof(float), static_cast<std::size_t>(scale_offset + scale_bytes));
+    result.weight.payload             = result.payload.p;
+    result.weight.payload_bytes       = result.payload.bytes;
+    result.weight.high_plane_bytes    = 0;
+    result.weight.qtype               = QType::NVFP4;
+    result.weight.layout              = QuantLayout::BlockScaleK16M128x4;
+    result.weight.scale_dtype         = DType::FP8_E4M3FN;
+    result.weight.group_size          = 16;
+    result.weight.group               = 16;
+    result.weight.shape[0]            = kFullRows;
+    result.weight.shape[1]            = g_hidden;
+    result.weight.padded_shape[0]     = kFullRows;
+    result.weight.padded_shape[1]     = g_hidden;
+    result.weight.ndim                = 2;
+    result.weight.qdata               = result.payload.p;
+    result.weight.qhigh               = nullptr;
+    result.weight.scales              = static_cast<std::uint8_t*>(result.payload.p) + scale_offset;
+    result.weight.n                   = kFullRows;
+    result.weight.k                   = g_hidden;
+    result.weight.weight_multiplier   = kNvfp4Multiplier;
+    result.weight.input_scale         = 0.0625F; // the A4 input scale the multiplier form carries; unused on A16
+    result.weight.input_scale_divisor = 16.0F;
+    return result;
+}
+
+// A row of the block-scaled plane (quantized_weight.h's layout): the codes row-major, each 16-value group's E4M3
+// scale in its 128-row x 4-group tile.
+void patch_nvfp4_row(FixtureWeight& fixture, std::int32_t row, int factor) {
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(g_hidden) / 2);
+    for (std::int32_t pair = 0; pair < g_hidden / 2; ++pair) {
+        codes[static_cast<std::size_t>(pair)] =
+            static_cast<std::uint8_t>(nvfp4_code(pair * 2) | (nvfp4_code(pair * 2 + 1) << 4));
+    }
+    fixture.payload.copy_from_host(codes.data(), codes.size(), static_cast<std::size_t>(row) * codes.size());
+    const std::int32_t k_tiles = g_hidden / 64, row_tile = row / 128, row_inner = row % 128;
+    for (std::int32_t tile = 0; tile < k_tiles; ++tile) {
+        std::array<std::uint8_t, 4> words{};
+        for (int lane = 0; lane < 4; ++lane) { words[lane] = tile * 4 + lane < factor ? 0x38 : 0x00; } // 1.0 or 0
+        const std::size_t at = static_cast<std::size_t>(fixture.scale_offset) +
+                               static_cast<std::size_t>(row_tile * k_tiles + tile) * 512U +
+                               static_cast<std::size_t>(row_inner % 32) * 16U + static_cast<std::size_t>(row_inner / 32) * 4U;
+        fixture.payload.copy_from_host(words.data(), words.size(), at);
+    }
+}
+
 const std::array<std::int32_t, 17> kFullWinnerRows{
     3,     127,   511,   512,   1023,   4095,   8191,   15872,  16383,
     16384, 16895, 32767, 65535, 131071, 196607, 247808, 248076,
@@ -214,6 +277,10 @@ std::vector<double> base_scores(QType qtype, const std::vector<std::uint16_t>& h
                     weight =
                         quantized_weight::detail::decode_e4m3fn(fp8_code(k)) *
                         static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(factor))));
+                } else if (qtype == QType::NVFP4) {
+                    weight = k / 16 < factor ? quantized_weight::detail::decode_e2m1(nvfp4_code(k)) *
+                                                   static_cast<double>(kNvfp4Multiplier)
+                                             : 0.0;
                 } else {
                     const int group = k / (qtype == QType::Q8_G32_FP16 ? 32 : 64);
                     const auto scale =
@@ -330,20 +397,23 @@ int verify_zero_ties(const FixtureWeight& fixture, const Tensor* id_map,
 
 int run_full(QType qtype, const char* profile, const DeviceBuffer& hidden,
              const std::vector<double>& base_score) {
-    FixtureWeight fixture =
-        qtype == QType::Q8_G32_FP16 ? make_rowsplit(qtype, kFullRows) : make_fp8(qtype);
-    for (std::size_t index = 0; index < kFullWinnerRows.size(); ++index) {
+    FixtureWeight fixture = qtype == QType::Q8_G32_FP16 ? make_rowsplit(qtype, kFullRows)
+                            : qtype == QType::NVFP4     ? make_nvfp4()
+                                                        : make_fp8(qtype);
+    const auto patch = [&](std::int32_t row, float factor) {
         if (qtype == QType::Q8_G32_FP16) {
-            patch_rowsplit_row(fixture, qtype, kFullWinnerRows[index], factor_for(index));
+            patch_rowsplit_row(fixture, qtype, row, factor);
+        } else if (qtype == QType::NVFP4) {
+            patch_nvfp4_row(fixture, row, static_cast<int>(factor));
         } else {
-            patch_fp8_row(fixture, kFullWinnerRows[index], factor_for(index));
+            patch_fp8_row(fixture, row, factor);
         }
+    };
+    for (std::size_t index = 0; index < kFullWinnerRows.size(); ++index) {
+        patch(kFullWinnerRows[index], factor_for(index));
     }
-    if (qtype == QType::Q8_G32_FP16) {
-        patch_rowsplit_row(fixture, qtype, kFullRows - 1, 64.0F);
-    } else {
-        patch_fp8_row(fixture, kFullRows - 1, 64.0F);
-    }
+    // A row past the valid rows that would win every column.
+    patch(kFullRows - 1, 64.0F);
 
     const auto expected = expected_order(kFullWinnerRows, nullptr);
     const std::size_t capacity =
@@ -591,6 +661,8 @@ INFERNIX_OP_TEST(linear_topk) {
         failures += run_full(QType::FP8_E4M3FN_ROW_BF16, "fp8-full", hidden,
                              base_scores(QType::FP8_E4M3FN_ROW_BF16, host_hidden));
         failures += run_q4(hidden, base_scores(QType::Q4_G64_FP16, host_hidden));
+        // NVIDIA's NVFP4-QAD 27B head (the DFlash2 full head): NVFP4 with an FP32 multiplier.
+        failures += run_full(QType::NVFP4, "nvfp4-full", hidden, base_scores(QType::NVFP4, host_hidden));
         // Qwen3.5-122B-A10B's Q4 proposal head (--lm-head-draft).
         g_hidden = 3072;
         const std::vector<std::uint16_t> mid_hidden = make_hidden();
