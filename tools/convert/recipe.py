@@ -29,6 +29,7 @@ from .methods import (
     PreparedMethod,
     METHODS,
     cast_direct,
+    cast_exact,
     grouped_absmax,
     grouped_mse,
     fp8_row_maxabs,
@@ -410,6 +411,7 @@ class Recipe:
             used.update(names)
         standard = (
             cast_direct,
+            cast_exact,
             grouped_absmax,
             grouped_mse,
             fp8_row_maxabs,

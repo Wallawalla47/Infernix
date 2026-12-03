@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .methods import (
     cast_direct,
+    cast_exact,
     fp8_row_maxabs,
     grouped_absmax,
     grouped_mse,
@@ -350,7 +351,8 @@ def qwen3_8_27b_nvfp4_nvidia_exact(model, recipe, sources):
             or not parameter.projection
             or name.endswith(("/gdn/a_projection", "/gdn/b_projection"))
         ):
-            recipe.assign(name, source=source)
+            # Kept values: a source that would round (an FP32 tensor BF16 cannot hold) fails the conversion.
+            recipe.assign(name, source=source, method=cast_exact)
             continue
         stored = _stored_modelopt_format(model, name, quantized)
         if name == "text/output_head" and stored != "nvfp4":

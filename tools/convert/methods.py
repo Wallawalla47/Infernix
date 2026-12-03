@@ -210,8 +210,10 @@ def bf16_from_float64(values: torch.Tensor) -> torch.Tensor:
     return words.to(torch.int16).view(torch.bfloat16).reshape(values.shape)
 
 
-def cast_direct(request: PrepareRequest) -> PreparedMethod:
-    """Convert values at the explicit target BF16/FP32/INT32 boundary (one rounding from binary64)."""
+def cast_direct(request: PrepareRequest, *, exact: bool = False) -> PreparedMethod:
+    """Convert values at the explicit target BF16/FP32/INT32 boundary (one rounding from binary64).
+    With ``exact`` the conversion must not round: every stored value, widened back, equals its source value
+    (a BF16 source kept or widened, an FP32 source whose values BF16 holds), or the conversion fails."""
     if not isinstance(get_format(request.target.format), DirectFormat):
         raise ValueError("cast_direct requires a direct target format")
     _preflight(request)
@@ -232,12 +234,25 @@ def cast_direct(request: PrepareRequest) -> PreparedMethod:
                     "int32 conversion source is outside the representable range"
                 )
             if values.dtype == torch.float64 and dtype == torch.bfloat16:
-                values = bf16_from_float64(values)
+                stored = bf16_from_float64(values)
             else:
-                values = values.to(dtype=dtype)
-            output.write_values(begin, values)
+                stored = values.to(dtype=dtype)
+            if exact:
+                wide, source = stored.to(torch.float64), values.to(torch.float64)
+                changed = ~((wide == source) | (wide.isnan() & source.isnan()))
+                if bool(changed.any()):
+                    raise ValueError(
+                        f"cast_exact: the {values.dtype} source rounds to {request.target.format} "
+                        f"({int(changed.sum())} values change)"
+                    )
+            output.write_values(begin, stored)
 
     return request.job(produce=produce)
+
+
+def cast_exact(request: PrepareRequest) -> PreparedMethod:
+    """``cast_direct`` for recipes that keep a tensor's value: a conversion that would round fails."""
+    return cast_direct(request, exact=True)
 
 
 def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
@@ -574,6 +589,7 @@ def nvfp4_mse(request: PrepareRequest) -> PreparedMethod:
 
 METHODS: dict[str, Method] = {
     "cast_direct": cast_direct,
+    "cast_exact": cast_exact,
     "grouped_absmax": grouped_absmax,
     "grouped_mse": grouped_mse,
     "grouped_mse_norm": grouped_mse_norm,

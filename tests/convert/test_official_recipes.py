@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tools.convert.methods import cast_direct, grouped_absmax, import_encoded, nvfp4_mse
+from tools.convert.methods import cast_direct, cast_exact, grouped_absmax, import_encoded, nvfp4_mse
 from tools.convert.model import Model, Parameter
 from tools.convert.official_recipes import (
     RECIPES,
@@ -291,7 +291,8 @@ def test_exact_nvidia_recipe_keeps_every_stored_word() -> None:
         assert recipe.policies[(name, "input")] == policy, name
     for name in ("text/token_embedding", f"{LAYER}/gdn/a_projection"):
         (selection,) = recipe.selections[name]
-        assert (selection.format, selection.method) == ("bf16", cast_direct), name  # the stored BF16 values
+        # The stored BF16 values, refused if the source would round (WA-T4).
+        assert (selection.format, selection.method) == ("bf16", cast_exact), name
 
 
 def test_exact_nvidia_recipe_refuses_a_head_it_cannot_run() -> None:

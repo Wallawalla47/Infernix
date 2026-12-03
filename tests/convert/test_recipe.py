@@ -118,6 +118,31 @@ def test_mixed_attention_uses_two_parents_and_distinct_permissions(tmp_path):
         }
 
 
+def test_cast_exact_refuses_a_source_that_would_round(tmp_path):
+    """A kept tensor (cast_exact, the bit-exact recipes' BF16/FP32 tensors) fails on an FP32 source BF16 cannot
+    hold, and stores an FP32 source whose values BF16 holds, or the same source as FP32, word for word."""
+    held = torch.tensor([1.0, -2.5, 0.375, 96.0], dtype=torch.float32).repeat(4, 1)
+    rounds = held.clone()
+    rounds[2, 1] = 1.0 + 2.0**-10  # not a BF16 value: cast_direct would store 1.0
+    for label, values, fmt in (("held", held, "bf16"), ("rounds", rounds, "bf16"), ("wide", rounds, "fp32")):
+        model = Model({"text": {"config": {}}})
+        model.add(Parameter("norm", (4, 4), array_source(values, "norm"), direct_format=fmt))
+        recipe = Recipe(model)
+        recipe.assign("norm", method="cast_exact")
+        prepared = recipe.prepare(device="cpu", rows_per_chunk=4)
+        path = tmp_path / f"{label}.ninfer"
+        if label == "rounds":
+            with pytest.raises(ValueError, match="cast_exact: the torch.float32 source rounds to bf16 \\(1 values"):
+                _write(path, model, prepared)
+            continue
+        _write(path, model, prepared)
+        with Artifact(path) as artifact:
+            ((object_id, begin, end),) = binding_parts(artifact.directory.bindings["norm"], artifact.by_id)
+            dtype = torch.bfloat16 if fmt == "bf16" else torch.float32
+            stored = torch.frombuffer(bytearray(artifact.read_object(object_id)), dtype=dtype)[begin:end]
+            assert torch.equal(stored.to(torch.float64), values.reshape(-1).to(torch.float64)), label
+
+
 def test_row_overrides_preserve_binding_order_and_coverage(tmp_path):
     model = _model(("weight",))
     model.packing_groups = []

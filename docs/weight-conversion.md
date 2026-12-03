@@ -309,7 +309,7 @@ The converter currently writes these formats:
 
 | Format | Built-in method for floating-point input | Import of already encoded input |
 |---|---|---|
-| `bf16`, `fp32`, `int32` | `cast_direct` | Direct words through the source reader |
+| `bf16`, `fp32`, `int32` | `cast_direct`, `cast_exact` | Direct words through the source reader |
 | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | `grouped_absmax` | Supply a custom method/source if needed |
 | `fp8_e4m3fn_row_bf16` | `fp8_row_maxabs` | `import_encoded` |
 | `fp8_e4m3fn_g32_e8m0` (MXFP8) | None | `import_encoded` (ModelOpt MXFP8 sources) |
@@ -325,7 +325,9 @@ max-magnitude target at the same divisor. Both round codes to nearest with ties 
 divisor supplied through `recipe.use`, so for an uncalibrated parent use `A16Only`.
 `import_encoded` preserves compatible code and scale words, including NVFP4's matrix weight divisor.
 It does not dequantize and requantize them. `cast_direct` rounds exact binary64 source values (an
-MXFP8 or weight-only NVFP4 matrix's) to BF16 once, to nearest even.
+MXFP8 or weight-only NVFP4 matrix's) to BF16 once, to nearest even. `cast_exact` converts the same way
+but fails when any stored value differs from its source value, as an FP32 tensor that BF16 cannot hold
+would; the bit-exact NVIDIA 27B recipe (`qwen3_8_27b_nvfp4_nvidia_exact`) stores its kept tensors with it.
 
 The exact numeric and packing rules are in [numeric formats](maintainer/tensor-formats.md) and
 [storage layouts](maintainer/storage-layouts.md). Source format names alone do not establish
