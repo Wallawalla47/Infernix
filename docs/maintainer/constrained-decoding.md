@@ -595,7 +595,9 @@ span is reasoning that passes the same grammar).
 Free reasoning cannot reach a different phase in decoder and matcher: `</think>` spelled with ordinary
 tokens is reasoning in both, and the close token without the separator is refused by the grammar. The
 separator is matched at the byte level after the token, so a token that holds both the end of the
-separator and the start of the content is legal.
+separator and the start of the content is legal. The output session (its channels, its thinking count
+and controls, and the token after which a re-rendered prompt leaves the output) and the tool grammar's
+companion read this framing with the same `ReasoningCursor` (`reasoning_framing.h`).
 
 For example, when a user grammar requires content to start with a space, that space after the
 separator belongs to the content and is kept. JSON mode uses the same boundary rather than relying on
