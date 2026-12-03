@@ -1021,8 +1021,9 @@ private:
     // - in a value framed by its line break, a closer on the line of a nested opener before it closes
     //   that inline pair, so it is value text: a file documenting the call format holds
     //   `<parameter=limit>25</parameter>`, and the model then skips the value's own closer (Strata #5756);
-    // - after such a pair, a line holding only the opener of a parameter the tool declares and the call
-    //   has not given is the call's next parameter: the model skipped the value's closer there;
+    // - after such a pair, or after a line holding only the value's closer without its `>`, a line holding
+    //   only the opener of a parameter the tool declares and the call has not given is the call's next
+    //   parameter: the model skipped the value's closer there, or broke it;
     // - when no closer ends the value, the model skipped it (or its closer lost the `>`): the value ends
     //   at the first later line that opens a parameter the tool declares and the call has not given,
     //   else before the call's own closers, without a trailing closer that lost its `>`.
@@ -1044,9 +1045,10 @@ private:
                 if (framed && scan > first_line && next_parameter == std::string_view::npos &&
                     opens_next_parameter(scan, call, name, tag_end)) {
                     next_parameter = scan;
-                    // The opener alone on its line, as the model frames a parameter.
-                    if (inline_pair && (starts_with_at(text_, tag_end + 1, "\n") ||
-                                        starts_with_at(text_, tag_end + 1, "\r\n"))) {
+                    // The opener alone on its line, as the model frames a parameter, after a nested pair or
+                    // after the value's own closer that lost its `>` on the line before.
+                    if ((inline_pair || lost_closer_before(value_begin, scan, required_close)) &&
+                        (starts_with_at(text_, tag_end + 1, "\n") || starts_with_at(text_, tag_end + 1, "\r\n"))) {
                         break;
                     }
                 }
@@ -1084,6 +1086,17 @@ private:
         const std::size_t broken =
             closer_fragment_length(text_.substr(value_begin, value_end - value_begin), required_close);
         return ValueEnd{.value_end = broken != 0 ? value_end - broken : end, .resume = end, .repaired = true};
+    }
+
+    // Whether the value's text from `value_begin` to the line at `line` ends (format whitespace aside) with a line
+    // holding only the value's closer without its `>`.
+    bool lost_closer_before(std::size_t value_begin, std::size_t line, std::string_view required_close) const {
+        std::size_t end = line;
+        while (end > value_begin && is_format_whitespace(text_[end - 1])) { --end; }
+        const std::string_view before = text_.substr(value_begin, end - value_begin);
+        const std::string_view broken = required_close.substr(0, required_close.size() - 1);
+        return before.size() > broken.size() && before.ends_with(broken) &&
+               before[before.size() - broken.size() - 1] == '\n';
     }
 
     // A parameter opener at `pos` whose `>` is on the same line.

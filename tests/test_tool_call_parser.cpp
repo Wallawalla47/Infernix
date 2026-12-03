@@ -2534,7 +2534,8 @@ Turn turn_on(Route route, const std::shared_ptr<const fi::ToolCallOutputContract
 // closer after an inline nested pair (a file that documents the call format), or its closer loses the
 // `>`. Strict: the region stays text. Tolerant: a closer on the line of a nested opener closes that pair,
 // and a value no closer ends goes on to the call's next declared parameter or its closers (without a
-// closer that lost its `>`), reported as recovered; streamed and whole agree, as does a budget stop
+// closer that lost its `>`, which also ends it before a next declared parameter framed on lines of its
+// own), reported as recovered; streamed and whole agree, as does a budget stop
 // after the call's closers. A quoted unmatched opener keeps SR-07's reading.
 int test_unclosed_values() {
     using Reason            = infernix::ToolCallParseFallbackReason;
@@ -2580,6 +2581,14 @@ int test_unclosed_values() {
          true, std::nullopt},
         {"a closer that lost its >", "<tool_call>\n<function=edit_file>\n<parameter=path>\ndocs/tools.md\n</parameter\n" + tail,
          {path}, true, std::nullopt},
+        {"a closer that lost its >, then the next declared parameter on lines of its own",
+         "<tool_call>\n<function=edit_file>\n<parameter=path>\ndocs/tools.md\n</parameter\n<parameter=new_string>\nhello\n"
+         "</parameter>\n" + tail,
+         {with({{"new_string", "hello"}})}, true, std::nullopt},
+        {"a closer that lost its >, then the next declared parameter inline",
+         "<tool_call>\n<function=edit_file>\n<parameter=path>\ndocs/tools.md\n</parameter\n<parameter=new_string>hello"
+         "</parameter>\n" + tail,
+         {with({{"new_string", "hello"}})}, true, std::nullopt},
         // SR-07: an opener on a line of its own, or in a value written on the opener's line, is quoted.
         {"a multi-line nested opener", head + "<parameter=new_string>\nExample:\n<parameter=limit>\n25\n</parameter>\n" + tail,
          {with({{"new_string", "Example:\n<parameter=limit>\n25"}})}, false, std::nullopt},
