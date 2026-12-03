@@ -1506,7 +1506,10 @@ template rejects them there, Infernix instead renders them under the User role (
 text or position). As in the Anthropic API, a System message with content follows a User message
 (or an Assistant message ending in a server tool's result) and ends `messages` or precedes an
 Assistant message; an empty one that only sets `output_config.effort` may follow any turn, renders
-nothing and sets the reply's effort (the latest one wins over the top-level value).
+nothing and sets the reply's effort (the latest one wins over the top-level value). A System message
+with content may carry `output_config.effort` too, as Claude Code's `per-turn-control` beta sends it
+on its environment message: the content renders where it stands under the placement rule above, and
+the effort counts as an empty one's would. `output_config` on a User or Assistant message is refused.
 
 Mid-conversation tool changes: a System message may also carry `tool_addition` and `tool_removal`
 blocks (Anthropic's `mid-conversation-tool-changes` / `inline-tools` betas; the headers are not

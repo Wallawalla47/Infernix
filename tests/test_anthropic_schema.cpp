@@ -2085,9 +2085,26 @@ int test_mid_conversation_tool_changes() {
     request = parse(body).generation;
     failures += check(request.messages.size() == 3 && request.reasoning_effort == RequestedReasoningEffort::Low,
                       "an effort-only system message was refused, rendered or ignored");
+    // 7. Claude Code's per-turn-control form: the effort on a system message with content (its environment message).
+    //    The content renders where it stands and the effort is the reply's.
     body["messages"][3]["content"] = "an instruction";
+    request                        = parse(body).generation;
+    failures += check(request.messages.size() == 4 && request.messages[3].role == infernix::ChatRole::System &&
+                          !request.messages[3].content.empty() &&
+                          request.messages[3].content[0].text == "an instruction" &&
+                          request.reasoning_effort == RequestedReasoningEffort::Low,
+                      "a system message with content and output_config was refused, dropped or lost its effort");
+    // ... and it keeps a content message's placement: not after an assistant turn.
+    body["messages"] = Json::array({Json{{"role", "user"}, {"content", "hi"}},
+                                    Json{{"role", "assistant"}, {"content", "Hello."}},
+                                    Json{{"role", "system"}, {"content", "an instruction"},
+                                         {"output_config", Json{{"effort", "low"}}}}});
     failures += check(api_param([&] { (void)parse(body); }) == "messages",
-                      "output_config on a system message with content was accepted");
+                      "a content system message with output_config was accepted after an assistant turn");
+    body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "hi"}, {"output_config", Json{{"effort", "low"}}}}});
+    failures += check(api_param([&] { (void)parse(body); }) == "messages",
+                      "output_config on a user message was accepted");
     return failures;
 }
 

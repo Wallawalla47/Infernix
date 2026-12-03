@@ -1226,8 +1226,10 @@ void lower_messages(std::vector<ParsedMessage> messages, GenerationRequest& requ
     }
 }
 
-// An empty system message that only sets output_config.effort from that point (Anthropic's per-message effort): it
-// may follow any turn and renders nothing.
+// A system message carrying output_config sets the reply's effort (Anthropic's per-message effort). An empty one
+// (the published mid-conversation-output-config form) may follow any turn and renders nothing; one with content
+// (Claude Code's per-turn-control form: its environment message carries the effort) renders that content and keeps
+// a content message's placement.
 bool is_effort_only_system_message(const Json& item) {
     if (!item.contains("output_config") || item.at("output_config").is_null()) { return false; }
     const Json& content = item.at("content");
@@ -1257,6 +1259,7 @@ void parse_messages(const Json& body, GenerationRequest& request, const Lowering
     std::vector<ChatRole> roles;
     roles.reserve(messages.size());
     std::vector<bool> effort_only(messages.size(), false);
+    std::vector<bool> sets_effort(messages.size(), false);
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const Json& item = messages[index];
         if (!item.is_object() || !item.contains("role") || !item.at("role").is_string()) {
@@ -1277,10 +1280,11 @@ void parse_messages(const Json& body, GenerationRequest& request, const Lowering
             bad_request("each message must contain content", "messages");
         }
         if (item.contains("output_config") && !item.at("output_config").is_null()) {
-            if (roles.back() != ChatRole::System || !is_effort_only_system_message(item)) {
-                bad_request("output_config is valid only on a system message with empty content", "messages");
+            if (roles.back() != ChatRole::System) {
+                bad_request("output_config is valid only on a system message", "messages");
             }
-            effort_only[index] = true;
+            sets_effort[index] = true;
+            effort_only[index] = is_effort_only_system_message(item);
         }
     }
 
@@ -1318,7 +1322,7 @@ void parse_messages(const Json& body, GenerationRequest& request, const Lowering
         message.role      = role;
         message.turn.role = role;
         if (role == ChatRole::System) {
-            if (effort_only[index]) {
+            if (sets_effort[index]) {
                 const Json& config = messages[index].at("output_config");
                 if (!config.is_object()) { bad_request("output_config must be an object", "messages"); }
                 if (config.contains("effort") && !config.at("effort").is_null()) {
@@ -1329,7 +1333,7 @@ void parse_messages(const Json& body, GenerationRequest& request, const Lowering
                     if (!effort) { bad_request("output_config.effort is not a recognized effort value", "messages"); }
                     message_effort = *effort; // the latest one sets the reply's effort
                 }
-                continue;
+                if (effort_only[index]) { continue; }
             }
             message.turn = context.timeline != nullptr ? context.timeline->system_message(content, index)
                                                        : parse_system_value(content, "messages");
