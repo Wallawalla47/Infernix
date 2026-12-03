@@ -1,7 +1,6 @@
 #include "runtime/expert_offload/expert_residency.h"
 
 #include "runtime/expert_offload/host_expert_tier.h"
-#include "runtime/expert_offload/mult_miss_controller.h"
 
 #include "core/block_copy.h"
 #include "core/copy_batch.h"
@@ -436,15 +435,11 @@ void ExpertResidency::refresh_mult_plan_table(cudaStream_t compute) {
     // per-round rebuilds, refreshing only when HostExpertTier::unpinned_generation() changes.
     for (std::size_t k = 0; k < keys; ++k) {
         const auto key = static_cast<std::uint32_t>(k);
-        auto& entry    = entries[k];
-        entry.reserved = 0;
-        if (const std::int32_t unpinned = tier_->unpinned_of(key); unpinned >= 0) {
-            entry.tier    = static_cast<std::uint8_t>(ops::offloaded_moe::ExpertTier::kHostUnpinned);
-            entry.slot_id = static_cast<std::uint16_t>(unpinned);
-        } else {
-            entry.tier    = static_cast<std::uint8_t>(ops::offloaded_moe::ExpertTier::kSsdTier);
-            entry.slot_id = 0xFFFFu;
-        }
+        entries[k]     = tier_->unpinned_of(key) >= 0
+                             ? ops::offloaded_moe::ExpertTierEntry{
+                                   static_cast<std::uint8_t>(ops::offloaded_moe::ExpertTier::kHostUnpinned)}
+                             : ops::offloaded_moe::ExpertTierEntry{
+                                   static_cast<std::uint8_t>(ops::offloaded_moe::ExpertTier::kSsdTier)};
     }
     upload_pinned(tiers_device_.p, tiers_host_.data(), tiers_device_.bytes, compute);
     mult_plan_unpinned_gen_ = tier_->unpinned_generation();

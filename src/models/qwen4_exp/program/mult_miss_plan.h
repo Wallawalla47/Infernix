@@ -19,9 +19,7 @@ public:
     MultMissPlanBuffers& operator=(const MultMissPlanBuffers&) = delete;
 
     // Pinned mapped 64-byte MissCostParams read by cpu_plan_body inside the captured graph.
-    [[nodiscard]] const ops::offloaded_moe::MissCostParams* cost_params() const noexcept { return params_; }
     [[nodiscard]] ops::offloaded_moe::MissCostParams* cost_params() noexcept { return params_; }
-    [[nodiscard]] runtime::expert_offload::LayerSkewController& skew() noexcept { return skew_; }
 
     // Adjusts pcie_expert_us between rounds from CpuMissService::speed_ratio() (no-op under --reproducible).
     void update_from_cpu_speed(double speed_ratio) { skew_.update_from_cpu_speed_ratio(speed_ratio, params_); }

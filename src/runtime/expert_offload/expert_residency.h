@@ -54,7 +54,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -281,7 +280,6 @@ public:
     // steady-state rounds pay zero per-round rebuild or upload cost. Full mode (tier_ == nullptr)
     // allocates nothing here because every non-VRAM expert is pinned.
     void init_mult_plan_table(cudaStream_t compute);
-    [[nodiscard]] bool mult_plan_table() const noexcept { return mult_plan_ && tiers_device_.p != nullptr; }
     // Device [layers][experts] ExpertTierEntry (null in full mode or before init_mult_plan_table).
     [[nodiscard]] const ops::offloaded_moe::ExpertTierEntry* mult_plan_tiers() const noexcept {
         return static_cast<const ops::offloaded_moe::ExpertTierEntry*>(tiers_device_.p);

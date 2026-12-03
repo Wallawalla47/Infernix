@@ -26,7 +26,6 @@
 #include "models/qwen4_exp/execution/forward.h"
 #include "models/qwen4_exp/program/ngram_tree_testing.h"
 #include "models/qwen4_exp/program/mult_miss_plan.h"
-#include "core/cpu_topology.h"
 #include "models/qwen4_exp/program/prefix/test_taps.h"
 #include "runtime/speculative/draft_length.h"
 #include "models/qwen4_exp/execution/parameters.h"
@@ -4123,8 +4122,7 @@ private:
         const auto& ch0                  = experts.cpu.front();
         const auto calibrated            = runtime::expert_offload::calibrate_mult_cost_params(
             record_bytes, link_bytes_per_second_, cpu_expert_rate(), cpu_column_rate(),
-            /*max_pcie_staged_slots=*/0, static_cast<std::uint16_t>(ch0.max_jobs),
-            static_cast<std::uint16_t>(ch0.max_job_columns));
+            static_cast<std::uint16_t>(ch0.max_jobs), static_cast<std::uint16_t>(ch0.max_job_columns));
         mult_plans_              = std::make_unique<MultMissPlanBuffers>(calibrated, options_.reproducible);
         experts.mult_cost_params = mult_plans_->cost_params();
         if (tier_ != nullptr) {

@@ -2379,8 +2379,6 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                 const int eff_col_cap = cfg.max_cpu_job_columns != 0
                                             ? min(max_width, static_cast<int>(cfg.max_cpu_job_columns))
                                             : max_width;
-                const int pcie_cap =
-                    cfg.max_pcie_staged_slots != 0 ? static_cast<int>(cfg.max_pcie_staged_slots) : kDispatchThreads;
                 int wide_jobs = 0, wide_cols = 0;
 #pragma unroll
                 for (int w = 0; w < kWarps; ++w) {
@@ -2390,7 +2388,6 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                 float t_pcie  = static_cast<float>(wide_jobs) * cfg.pcie_expert_us +
                                 static_cast<float>(wide_cols) * cfg.gpu_mma_per_col_us;
                 float t_cpu   = 0.0F;
-                int pcie_used = wide_jobs;
                 int cpu_used  = 0;
                 // Forced CPU misses (kHostUnpinned, or SSD without a fetch channel) pre-load t_cpu.
                 for (int w = 1; w <= kWidths; ++w) {
@@ -2406,9 +2403,9 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                 // 1) Fill CPU from lowest multiplicity upward (w = 1..kWidths) up to eff_cap so
                 //    any overflow past eff_cap automatically stays on GPU at the highest widths.
                 // 2) Promote from CPU to GPU in descending multiplicity order (w = kWidths..1)
-                //    while pcie_used < pcie_cap and promoting strictly reduces (or ties) makespan
-                //    max(t_pcie, t_cpu). This guarantees high-m experts are never sent to CPU while
-                //    lower-m tail misses remain on GPU (exact two-machine cut).
+                //    while promoting strictly reduces (or ties) makespan max(t_pcie, t_cpu). This
+                //    guarantees high-m experts are never sent to CPU while lower-m tail misses
+                //    remain on GPU (exact two-machine cut).
                 int cpu_take[kWidths + 1];
                 int pcie_take[kWidths + 1];
                 for (int w = 1; w <= kWidths; ++w) {
@@ -2418,14 +2415,13 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                     cpu_take[w]    = take;
                     pcie_take[w]   = stay;
                     cpu_used += take;
-                    pcie_used += stay;
                     t_cpu += static_cast<float>(take) * (cfg.cpu_base_us + static_cast<float>(w) * cfg.cpu_per_col_us);
                     t_pcie += static_cast<float>(stay) * (cfg.pcie_expert_us + static_cast<float>(w) * cfg.gpu_mma_per_col_us);
                 }
                 for (int w = kWidths; w >= 1; --w) {
                     const float cost_pcie = cfg.pcie_expert_us + static_cast<float>(w) * cfg.gpu_mma_per_col_us;
                     const float cost_cpu  = cfg.cpu_base_us + static_cast<float>(w) * cfg.cpu_per_col_us;
-                    while (cpu_take[w] > 0 && pcie_used < pcie_cap && t_cpu > t_pcie) {
+                    while (cpu_take[w] > 0 && t_cpu > t_pcie) {
                         const float cur_max  = fmaxf(t_pcie, t_cpu);
                         const float next_max = fmaxf(t_pcie + cost_pcie, t_cpu - cost_cpu);
                         if (next_max > cur_max) { break; }
@@ -2433,7 +2429,6 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                         t_cpu -= cost_cpu;
                         --cpu_take[w];
                         ++pcie_take[w];
-                        ++pcie_used;
                         --cpu_used;
                     }
                 }

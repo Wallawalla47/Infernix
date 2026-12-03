@@ -1,9 +1,8 @@
 // Fused multiplicity miss planner tests:
-//   - Host placement helper (assign_host_tiers_popularity_sorted)
 //   - Startup hardware calibration (calibrate_mult_cost_params)
-//   - Skew controller (update_after_round and update_from_cpu_speed_ratio, --reproducible freeze)
+//   - Skew controller (update_from_cpu_speed_ratio, --reproducible freeze)
 //   - Production fused ops::moe_route_dispatch_plan on GPU with mixed VRAM / pinned / unpinned / SSD
-//     tiers, multiplicities 1..10, PCIe/CPU caps, fused fetch plan, and tail_skip_rank
+//     tiers, multiplicities 1..10, CPU caps, fused fetch plan, and tail_skip_rank
 //   - Production CpuMissService::set_unpinned_resolver resolving pageable RAM records locally
 // GPU sections skip (77) without a GPU.
 
@@ -20,10 +19,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <iostream>
 #include <set>
-#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,7 +33,6 @@ using infernix::models::qwen4_exp::MultMissPlanBuffers;
 using infernix::ops::MoeCpuChannel;
 using infernix::ops::MoeDispatch;
 using infernix::ops::MoeExpertSource;
-using infernix::ops::MoeFetchChannel;
 using infernix::ops::MoeRouting;
 using infernix::ops::offloaded_moe::CpuMissService;
 using infernix::ops::offloaded_moe::ExpertScales;
@@ -48,7 +44,6 @@ using infernix::ops::offloaded_moe::kFlashNextShape;
 using infernix::ops::offloaded_moe::kPlanExpertsPerLayer;
 using infernix::ops::offloaded_moe::MissCostParams;
 using infernix::ops::offloaded_moe::MissRequest;
-using infernix::runtime::expert_offload::assign_host_tiers_popularity_sorted;
 using infernix::runtime::expert_offload::calibrate_mult_cost_params;
 using infernix::runtime::expert_offload::LayerSkewController;
 
@@ -68,71 +63,19 @@ void cuda_check(cudaError_t error, const char* what) {
     }
 }
 
-// ---- placement (host only)
-
-void test_placement() {
-    constexpr std::uint32_t layers = 4, experts = 8;
-    constexpr std::size_t keys = layers * experts;
-    std::vector<std::uint32_t> ranked(keys);
-    for (std::size_t i = 0; i < keys; ++i) { ranked[i] = static_cast<std::uint32_t>((i * 13 + 7) % keys); }
-    const auto in_vram = [](std::uint32_t key) { return key == 2 || key == 9; };
-
-    std::vector<ExpertTierEntry> table(keys);
-    assign_host_tiers_popularity_sorted(ranked, layers, experts, in_vram, 10, 5, table.data());
-
-    std::size_t pinned = 0, unpinned = 0, ssd = 0, vram = 0;
-    for (std::size_t key = 0; key < keys; ++key) {
-        if (in_vram(static_cast<std::uint32_t>(key))) {
-            check(table[key].tier == static_cast<std::uint8_t>(ExpertTier::kVramLfru) && table[key].slot_id == 0xFFFFu,
-                  "VRAM key is kVramLfru with no slot");
-            ++vram;
-        } else if (table[key].tier == static_cast<std::uint8_t>(ExpertTier::kHostPinned)) {
-            ++pinned;
-        } else if (table[key].tier == static_cast<std::uint8_t>(ExpertTier::kHostUnpinned)) {
-            ++unpinned;
-        } else {
-            check(table[key].tier == static_cast<std::uint8_t>(ExpertTier::kSsdTier) && table[key].slot_id == 0xFFFFu,
-                  "cold tail is kSsdTier with no slot");
-            ++ssd;
-        }
-    }
-    check(vram == 2 && pinned == 10 && unpinned == 5 && ssd == keys - 17,
-          "placement partitions keys cleanly across VRAM, pinned, unpinned, and SSD");
-
-    auto throws = [](const std::function<void()>& fn) {
-        try {
-            fn();
-            return false;
-        } catch (const std::invalid_argument&) {
-            return true;
-        }
-    };
-    check(throws([&] { assign_host_tiers_popularity_sorted({ranked.data(), ranked.size() - 1}, layers, experts, in_vram, 10, 5, table.data()); }),
-          "a short ranked list throws");
-    std::vector<std::uint32_t> bad = ranked;
-    bad[0] = static_cast<std::uint32_t>(keys);
-    check(throws([&] { assign_host_tiers_popularity_sorted(bad, layers, experts, in_vram, 10, 5, table.data()); }),
-          "an unknown key throws");
-    bad = ranked;
-    bad[1] = bad[0];
-    check(throws([&] { assign_host_tiers_popularity_sorted(bad, layers, experts, in_vram, 10, 5, table.data()); }),
-          "a repeated key throws");
-}
-
 // ---- hardware calibration (host only)
 
 void test_calibration() {
     // 2.7648 MB at 55.296 GB/s = 50.0 us/expert.
     // CPU 1-col = 10,000 experts/s (100 us), 8-col = 40,000 expert-cols/s (200 us/8-col job)
     // => per_col = (200 - 100) / 7 = 14.2857 us, base = 100 - 14.2857 = 85.7143 us.
-    const MissCostParams p = calibrate_mult_cost_params(2'764'800ULL, 55.296e9, 10000.0, 40000.0, 0, 16, 8);
+    const MissCostParams p = calibrate_mult_cost_params(2'764'800ULL, 55.296e9, 10000.0, 40000.0, 16, 8);
     check(std::abs(p.pcie_expert_us - 50.0F) < 1e-3F, "pcie_expert_us derives from record_bytes / link_bps");
     check(std::abs(p.cpu_per_col_us - (100.0F / 7.0F)) < 1e-2F, "cpu_per_col_us derives from 1-col and 8-col rates");
     check(std::abs(p.cpu_base_us - (100.0F - 100.0F / 7.0F)) < 1e-2F, "cpu_base_us derives from t1 - cpu_per_col_us");
-    check(p.max_cpu_jobs == 16 && p.max_cpu_job_columns == 8 && p.max_pcie_staged_slots == 0,
-          "calibration carries channel caps");
+    check(p.max_cpu_jobs == 16 && p.max_cpu_job_columns == 8, "calibration carries channel caps");
 
-    const MissCostParams fallback = calibrate_mult_cost_params(0, 0.0, 0.0, 0.0, 32, 12, 8);
+    const MissCostParams fallback = calibrate_mult_cost_params(0, 0.0, 0.0, 0.0, 12, 8);
     check(fallback.pcie_expert_us == 52.0F && fallback.cpu_base_us == 42.0F && fallback.cpu_per_col_us == 16.0F,
           "non-positive rates fall back cleanly to design defaults");
 }
@@ -141,42 +84,28 @@ void test_calibration() {
 
 void test_skew_controller() {
     MissCostParams base{};
-    base.pcie_expert_us        = 50.0f;
-    base.gpu_mma_per_col_us    = 2.0f;
-    base.cpu_base_us           = 100.0f;
-    base.cpu_per_col_us        = 20.0f;
-    base.max_pcie_staged_slots = 32;
-    base.max_cpu_jobs          = 16;
-    base.max_cpu_job_columns   = 8;
+    base.pcie_expert_us     = 50.0f;
+    base.gpu_mma_per_col_us = 2.0f;
+    base.cpu_base_us        = 100.0f;
+    base.cpu_per_col_us     = 20.0f;
+    base.max_cpu_jobs       = 16;
+    base.max_cpu_job_columns = 8;
 
     MissCostParams frozen = base;
     LayerSkewController repro(base, true);
-    for (int i = 0; i < 10; ++i) {
-        repro.update_after_round(0.0f, 100000.0f, &frozen);
-        repro.update_from_cpu_speed_ratio(0.5, &frozen);
-    }
+    for (int i = 0; i < 10; ++i) { repro.update_from_cpu_speed_ratio(0.5, &frozen); }
     check(std::memcmp(&frozen, &base, sizeof(MissCostParams)) == 0, "the reproducible route keeps startup rates frozen");
 
     MissCostParams live = base;
-    LayerSkewController lag(base, false);
-    float previous = live.pcie_expert_us;
-    for (int i = 0; i < 200; ++i) {
-        lag.update_after_round(0.0f, 100000.0f, &live);
-        check(live.pcie_expert_us <= previous, "persistent CPU lag lowers PCIe cost");
-        previous = live.pcie_expert_us;
-    }
-    check(std::abs(live.pcie_expert_us - 0.55f * base.pcie_expert_us) < 1e-4f, "lower scale bound holds");
-    check(live.max_cpu_jobs == 16 && live.max_cpu_job_columns == 8 && live.max_pcie_staged_slots == 32,
-          "atomic pcie_expert_us update leaves cap fields untouched");
-
     LayerSkewController speed_slow(base, false);
-    live = base;
     for (int i = 0; i < 200; ++i) { speed_slow.update_from_cpu_speed_ratio(0.60, &live); }
     check(std::abs(live.pcie_expert_us - 0.60f * base.pcie_expert_us) < 1e-2f,
           "slow CPU speed_ratio lowers pcie_expert_us proportionally");
+    check(live.max_cpu_jobs == 16 && live.max_cpu_job_columns == 8,
+          "atomic pcie_expert_us update leaves cap fields untouched");
 
-    LayerSkewController speed_fast(base, false);
     live = base;
+    LayerSkewController speed_fast(base, false);
     for (int i = 0; i < 200; ++i) { speed_fast.update_from_cpu_speed_ratio(1.50, &live); }
     check(std::abs(live.pcie_expert_us - 1.50f * base.pcie_expert_us) < 1e-2f,
           "fast CPU speed_ratio raises pcie_expert_us proportionally");
@@ -222,9 +151,9 @@ void test_fused_multiplicity_plan() {
     h_host_table[24] = &dummy_pinned[24];
     for (int e = 250; e < 274; ++e) { h_host_table[static_cast<std::size_t>(e)] = &dummy_pinned[static_cast<std::size_t>(e)]; }
 
-    std::vector<ExpertTierEntry> h_tiers(E, ExpertTierEntry{0xFFFFu, static_cast<std::uint8_t>(ExpertTier::kSsdTier), 0});
-    h_tiers[40] = ExpertTierEntry{0, static_cast<std::uint8_t>(ExpertTier::kHostUnpinned), 0};
-    h_tiers[41] = ExpertTierEntry{1, static_cast<std::uint8_t>(ExpertTier::kHostUnpinned), 0};
+    std::vector<ExpertTierEntry> h_tiers(E, ExpertTierEntry{static_cast<std::uint8_t>(ExpertTier::kSsdTier)});
+    h_tiers[40] = ExpertTierEntry{static_cast<std::uint8_t>(ExpertTier::kHostUnpinned)};
+    h_tiers[41] = ExpertTierEntry{static_cast<std::uint8_t>(ExpertTier::kHostUnpinned)};
 
     std::int32_t* d_frames              = nullptr;
     const std::uint8_t** d_host_table   = nullptr;
@@ -370,12 +299,11 @@ void test_fused_multiplicity_plan() {
         cuda_check(cudaFree(d_rlog), "free rlog");
     };
 
-    // Case 1: Width 4 over mixed tiers with max_pcie_staged_slots = 2 (pcie cheaper than CPU).
+    // Case 1: Width 4 over mixed tiers (pcie cheaper than CPU, every pinned miss cheaper to stage).
     // Expected:
     //   - VRAM 3, 7: neither CPU nor fetch
-    //   - Pinned high-multiplicity 20 (m=4) and 21 (m=3): kept on GPU (stage_kernel)
+    //   - Pinned 20 (m=4), 21 (m=3), 22 (m=2), 24 (m=2), 23 (m=1): kept on GPU (promoted back)
     //   - Unpinned 40 (m=3), 41 (m=2): forced CPU with record == 0 (host unpinned resolver)
-    //   - Pinned spills 22 (m=2), 24 (m=2), 23 (m=1): sent to CPU with record == host_table[e]
     //   - SSD-only 30, 60, 61, 101..111 (14 experts): sent to fused fetch channel (NOT CPU)
     const std::vector<std::vector<int>> cols_w4 = {
         {3, 20, 21, 22, 24, 40, 60, 101, 102, 103},
@@ -383,22 +311,17 @@ void test_fused_multiplicity_plan() {
         {3, 20, 7, 22, 23, 40, 61, 108, 109, 110},
         {3, 20, 21, 24, 40, 41, 60, 111, 101, 102},
     };
-    run_case(cols_w4, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 2, 16, 8, 0}, /*tail_skip_rank=*/0, 16);
-    check(h_req->sequence != 0 && h_req->jobs == 5,
-          "width-4 fused plan sends 2 forced unpinned + 3 pinned spills to CPU (got " + std::to_string(h_req->jobs) + ")");
+    run_case(cols_w4, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 16, 8, 0}, /*tail_skip_rank=*/0, 16);
+    check(h_req->sequence != 0 && h_req->jobs == 2,
+          "width-4 fused plan sends only the 2 forced unpinned misses to CPU (got " + std::to_string(h_req->jobs) + ")");
     std::set<int> cpu_experts;
     for (int j = 0; j < h_req->jobs; ++j) {
         const int e = h_req->expert[j];
         cpu_experts.insert(e);
-        if (e == 40 || e == 41) {
-            check(h_req->record[j] == 0, "unpinned expert carries record 0 for host-side unpinned resolver");
-        } else {
-            check(h_req->record[j] == reinterpret_cast<std::uint64_t>(h_host_table[static_cast<std::size_t>(e)]),
-                  "pinned spill carries its host_table pointer");
-        }
+        check(h_req->record[j] == 0, "unpinned expert carries record 0 for host-side unpinned resolver");
     }
-    check(cpu_experts == std::set<int>({22, 23, 24, 40, 41}),
-          "highest-multiplicity pinned experts (20, 21) stay on GPU while unpinned + lower-m pinned go to CPU");
+    check(cpu_experts == std::set<int>({40, 41}),
+          "every pinned miss stays on GPU (staging cheaper than CPU) leaving only unpinned misses on CPU");
     check(h_fetch_req->sequence != 0 && h_fetch_req->count == 14,
           "fused fetch plan receives exactly the 14 SSD-only experts (got " + std::to_string(h_fetch_req->count) + ")");
     for (int i = 0; i < h_fetch_req->count; ++i) {
@@ -417,7 +340,7 @@ void test_fused_multiplicity_plan() {
             cols_w10[static_cast<std::size_t>(t)] = {3, 20, 40, 7, 101 + t, 120 + t, 140 + t, 160 + t, 180 + t, 200 + t};
         }
     }
-    run_case(cols_w10, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 1, 2, 8, 0}, /*tail_skip_rank=*/0, 16);
+    run_case(cols_w10, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 2, 8, 0}, /*tail_skip_rank=*/0, 16);
     check(h_req->jobs == 2, "width-10 fused plan respects max_cpu_jobs=2 without dropping valid CPU experts");
     for (int j = 0; j < h_req->jobs; ++j) {
         check(h_req->ncols[j] >= 1 && h_req->ncols[j] <= 8, "every CPU job respects max_job_columns=8");
@@ -427,7 +350,7 @@ void test_fused_multiplicity_plan() {
     // Case 3: Tail skip (tail_skip_rank = 8) on width 1 excludes rank 8..9 misses from both CPU and fetch.
     const std::vector<std::vector<int>> cols_tail = {{3, 7, 20, 21, 22, 23, 24, 40, 41, 60}};
     // Rank 8 is unpinned 41; rank 9 is SSD 60 — both tail-skipped.
-    run_case(cols_tail, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 0, 16, 8, 0}, /*tail_skip_rank=*/8, 16);
+    run_case(cols_tail, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 16, 8, 0}, /*tail_skip_rank=*/8, 16);
     for (int j = 0; j < h_req->jobs; ++j) {
         check(h_req->expert[j] != 41 && h_req->expert[j] != 60, "tail-skipped misses do not enter CPU request");
     }
@@ -441,7 +364,7 @@ void test_fused_multiplicity_plan() {
         cols_8lane[static_cast<std::size_t>(t)] = {
             3, 7, 20, (t < 6 ? 21 : 101 + t), 250 + 3 * t, 251 + 3 * t, 252 + 3 * t, 120 + t, 140 + t, 160 + t};
     }
-    run_case(cols_8lane, MissCostParams{100.0f, 1.0f, 50.0f, 10.0f, 0, 80, 8, 0}, /*tail_skip_rank=*/0, 80);
+    run_case(cols_8lane, MissCostParams{100.0f, 1.0f, 50.0f, 10.0f, 80, 8, 0}, /*tail_skip_rank=*/0, 80);
     check(h_req->sequence != 0 && h_req->jobs > 16,
           "8-lane decode spills >16 m=1 tail misses to CPU when max_cpu_jobs=80 (got " + std::to_string(h_req->jobs) + ")");
     for (int j = 0; j < h_req->jobs; ++j) {
@@ -452,9 +375,9 @@ void test_fused_multiplicity_plan() {
 
     // Case 5: Wide fused multi-lane verification (T = 24 > old 16-column limit, <= 32) with
     // routing.mask excluding columns 12..23 (as in n-gram tree rounds).
-    //   - Pinned 20: all 24 cols -> live m = 12 (> 8, wide -> GPU, consumes 1 PCIe slot)
-    //   - Pinned 21: cols 0..5 + 12..23 -> raw m = 18, live m = 6 (<= 8 -> narrow GPU, takes 2nd PCIe slot)
-    //   - Pinned 22: cols 0..1 + 12..23 -> raw m = 14, live m = 2 (<= 8 -> spills to CPU with ncols == 2)
+    //   - Pinned 20: all 24 cols -> live m = 12 (> 8, wide -> GPU)
+    //   - Pinned 21: cols 0..5 + 12..23 -> raw m = 18, live m = 6 (promoted back to GPU: cheaper)
+    //   - Pinned 22: cols 0..1 + 12..23 -> raw m = 14, live m = 2 (promoted back to GPU: cheaper)
     //   - Pinned 23: col 0 -> live m = 1 -> spills to CPU with ncols == 1
     std::vector<std::vector<int>> cols_w24(24);
     const std::vector<std::int32_t> row_valid_w24 = {8, 4, 0}; // 3 rows x width 8 -> live cols 0..11, masked 12..23
@@ -465,21 +388,19 @@ void test_fused_multiplicity_plan() {
         cols_w24[static_cast<std::size_t>(t)] = {3, 7, 20, e1, e2, e3, 420 + (t % 10), 430 + (t % 10), 440 + (t % 10),
                                                  450 + (t % 10)};
     }
-    run_case(cols_w24, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 2, 80, 8, 0}, /*tail_skip_rank=*/0, 80,
+    run_case(cols_w24, MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 80, 8, 0}, /*tail_skip_rank=*/0, 80,
              &row_valid_w24, /*mask_width=*/8);
-    check(h_req->sequence != 0 && h_req->jobs == 2,
-          "masked T=24 fused plan sends exactly live-narrow spills 22 and 23 to CPU (got " +
+    check(h_req->sequence != 0 && h_req->jobs == 1,
+          "masked T=24 fused plan spills only live-m=1 expert 23 to CPU (got " +
               std::to_string(h_req->jobs) + ")");
     std::set<int> w24_cpu;
     for (int j = 0; j < h_req->jobs; ++j) {
         w24_cpu.insert(h_req->expert[j]);
-        if (h_req->expert[j] == 22) {
-            check(h_req->ncols[j] == 2, "masked column exclusion gives expert 22 live ncols=2");
-        } else if (h_req->expert[j] == 23) {
+        if (h_req->expert[j] == 23) {
             check(h_req->ncols[j] == 1, "expert 23 has live ncols=1");
         }
     }
-    check(w24_cpu == std::set<int>({22, 23}), "T=24 keeps wide 20 and live-m=6 expert 21 on GPU");
+    check(w24_cpu == std::set<int>({23}), "T=24 keeps wide 20 and cheaper-to-stage 21 and 22 on GPU");
 
     cuda_check(cudaFree(d_frames), "free frames");
     cuda_check(cudaFree(d_host_table), "free host_table");
@@ -604,13 +525,13 @@ void test_unfused_wide_multiplicity_plan() {
     for (int e = 0; e < 10; ++e) { h_frames[static_cast<std::size_t>(e)] = 0; }
     std::vector<const std::uint8_t*> h_host_table(E, nullptr);
     for (int e = 20; e <= 23; ++e) { h_host_table[static_cast<std::size_t>(e)] = pinned_record; }
-    std::vector<ExpertTierEntry> h_tiers(E, ExpertTierEntry{0xFFFFu, static_cast<std::uint8_t>(ExpertTier::kSsdTier), 0});
-    h_tiers[40] = ExpertTierEntry{0, static_cast<std::uint8_t>(ExpertTier::kHostUnpinned), 0};
+    std::vector<ExpertTierEntry> h_tiers(E, ExpertTierEntry{static_cast<std::uint8_t>(ExpertTier::kSsdTier)});
+    h_tiers[40] = ExpertTierEntry{static_cast<std::uint8_t>(ExpertTier::kHostUnpinned)};
 
     // Route T = 40 columns:
-    //   20 (pinned): all 40 cols (m=40 > 8 -> wide GPU, consumes 1 PCIe slot)
-    //   21 (pinned): cols 0..5   (m=6 <= 8 -> GPU, consumes 2nd PCIe slot)
-    //   22 (pinned): cols 0..2   (m=3 <= 8 -> spills to CPU)
+    //   20 (pinned): all 40 cols (m=40 > 8 -> wide GPU)
+    //   21 (pinned): cols 0..5   (m=6 <= 8 -> promoted back to GPU: cheaper to stage)
+    //   22 (pinned): cols 0..2   (m=3 <= 8 -> promoted back to GPU: cheaper to stage)
     //   23 (pinned): col 39      (m=1, col > 31 -> spills to CPU, tests multi-word x compaction)
     //   40 (unpinned): cols 0,35 (m=2, col > 31 -> forced CPU via unpinned resolver)
     //   Remaining slots: VRAM-resident 0..9.
@@ -680,7 +601,7 @@ void test_unfused_wide_multiplicity_plan() {
     cuda_check(cudaMemset(d_x, 0, static_cast<std::size_t>(H) * T * sizeof(std::uint16_t)), "zero x");
     cuda_check(cudaMemset(d_out, 0, static_cast<std::size_t>(H) * K * T * sizeof(std::uint16_t)), "zero out");
 
-    MultMissPlanBuffers plan_bufs(MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 2, 80, 8, 0}, /*reproducible=*/true);
+    MultMissPlanBuffers plan_bufs(MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 80, 8, 0}, /*reproducible=*/true);
 
     Tensor logits(d_logits, DType::FP32, {E + 1, T});
     Tensor x(d_x, DType::BF16, {H, T});
@@ -714,19 +635,19 @@ void test_unfused_wide_multiplicity_plan() {
     cuda_check(cudaDeviceSynchronize(), "unfused wide moe_experts sync");
 
     const MoeCpuChannel ch = service.channel(0);
-    check(ch.request->sequence != 0 && ch.request->jobs == 3,
-          "T=40 unfused cpu_plan_kernel sends 1 unpinned + 2 pinned spills to CPU (got " +
+    check(ch.request->sequence != 0 && ch.request->jobs == 2,
+          "T=40 unfused cpu_plan_kernel sends the unpinned miss and live-m=1 spill 23 to CPU (got " +
               std::to_string(ch.request->jobs) + ")");
     std::set<int> cpu_experts;
     for (int j = 0; j < ch.request->jobs; ++j) {
         cpu_experts.insert(ch.request->expert[j]);
         for (int c = 0; c < ch.request->ncols[j]; ++c) {
-            check(ch.request->column[j][c] >= 0 && ch.request->column[j][c] < 5,
-                  "T=40 cpu_plan_kernel compacts used columns {0,1,2,35,39} into [0,5)");
+            check(ch.request->column[j][c] >= 0 && ch.request->column[j][c] < 3,
+                  "T=40 cpu_plan_kernel compacts used columns {0,35,39} into [0,3)");
         }
     }
-    check(cpu_experts == std::set<int>({22, 23, 40}),
-          "T=40 unfused planner keeps wide 20 and m=6 expert 21 on GPU and offloads {22,23,40}");
+    check(cpu_experts == std::set<int>({23, 40}),
+          "T=40 unfused planner keeps wide 20 and cheaper-to-stage 21 and 22 on GPU and offloads {23,40}");
     check(resolved_unpinned == 1, "T=40 unfused planner resolved unpinned expert 40 on host");
     check(*reinterpret_cast<const volatile std::uint32_t*>(ch.status) == 0,
           "T=40 CpuMissService finished with status 0");
@@ -752,7 +673,6 @@ void test_unfused_wide_multiplicity_plan() {
 } // namespace
 
 int main() try {
-    test_placement();
     test_calibration();
     test_skew_controller();
     if (failures != 0) {

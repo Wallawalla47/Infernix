@@ -256,8 +256,7 @@ public:
         return i >= 0 ? reinterpret_cast<const std::uint8_t*>(unpinned_->data()) + static_cast<std::size_t>(i) * store_.record_bytes()
                       : nullptr;
     }
-    // key's index among the unpinned records, or -1. The multiplicity planner's tier table carries it
-    // as the kHostUnpinned entry's slot id; unpinned_record resolves it back.
+    // key's index among the unpinned records, or -1.
     [[nodiscard]] std::int32_t unpinned_of(std::uint32_t key) const noexcept { return unpinned_of_[key]; }
     // Monotonic counter bumped whenever any unpinned_of_ entry changes (shrink, fill, or undo), so
     // ExpertResidency knows to refresh the multiplicity planner's merged tier table.
