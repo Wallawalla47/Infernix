@@ -933,6 +933,40 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
     }
 }
 
+void Forward::layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& inject) {
+    if (config_.lossless) { throw std::logic_error("Qwen4Exp forward: the lossless route runs no layer walks"); }
+    if (config_.layer_types.at(layer) == MixerKind::Gdn) {
+        throw std::invalid_argument("Qwen4Exp forward: a GDN layer has no K/V-only form");
+    }
+    const auto& block = parameters_.layers[layer];
+    wait_layer(batch, layer);
+    try {
+        auto scope = work_.scope();
+        // layer_mixer_impl's steps, so the stored bytes are its own.
+        if (block.ple) { ple_impl(work_, *block.ple, residual, &batch, call_shape(batch)); }
+        Tensor xa = mix_impl(work_, block.attn_hc, residual, &inject);
+        if (layer > 0) { capture_hidden(batch, layer - 1, xa); }
+        const std::uint32_t compact = config_.compact_layer_indices[layer];
+        scan_layer_                 = layer;
+        const AttentionCall call{.layer            = kv_.layers.at(compact),
+                                 .tails            = state_.qsa_tails.at(compact),
+                                 .key_records      = Tensor{},
+                                 .update_tails     = true,
+                                 .kv_only          = true,
+                                 .positions        = batch.positions,
+                                 .rope_positions   = batch.rope_positions,
+                                 .block_start_rope = batch.block_start_rope,
+                                 .slots            = batch.slots,
+                                 .table_rows       = batch.table_rows,
+                                 .batch            = batch.batch,
+                                 .width            = batch.width};
+        if (batch.verify != nullptr) { throw std::invalid_argument("Qwen4Exp forward: a verification call reads its outputs"); }
+        (void)attention_impl(work_, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), nullptr);
+    } catch (const std::exception&) {
+        runtime::rethrow_with_context("qwen4_exp/layers/" + std::to_string(layer) + ": ");
+    }
+}
+
 void Forward::layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                         Tensor& residual, std::int32_t route_columns, std::int32_t route_skipped,
                         const CallChunks& chunks, TrimmedCall trimmed) {

@@ -23,8 +23,10 @@
 // bit for bit (check_cpu_columns). With --decode-widths it checks that a decode row's bits do not
 // depend on how many rows share the call, 1 to 8, in every block and the logits
 // (check_decode_widths). With --trim-last-layer it checks that a prefill's trimmed last layer
-// (YC-01) gives the untrimmed call's logits bit for bit, in plain and pair calls, and that a layer
-// walk of two chunks, trimmed or not, gives the chunk-major calls' (check_trim_last_layer).
+// (YC-01) gives the untrimmed call's logits bit for bit, in plain and pair calls, that a layer
+// walk of two chunks, trimmed or not, gives the chunk-major calls', and that a trimmed walk of two
+// MoE groups whose earlier group's last layer runs K/V-only (ZC-01) gives the walk's logits and every
+// state byte with that layer whole (check_trim_last_layer).
 // TOKENS is a comma-separated id list, or @FILE holding ids separated by commas or whitespace; the
 // options after a TOKENS apply to it. With --dump-logits the test scores the text teacher-forced
 // instead: it prefills it in chunks of N (default 256) with FP32 logits at every position, writes
@@ -623,6 +625,86 @@ std::vector<float> walk_logits(const q4::execution::Parameters& parameters, Devi
     return to_float(logits, static_cast<std::size_t>(vocab));
 }
 
+// Every state byte a harness holds: its KV pool and tables, QSA tails, GDN state, PLE history and vq2/k4v2 window.
+std::vector<std::uint8_t> harness_state(const Harness& harness) {
+    std::vector<std::uint8_t> bytes;
+    for (const DeviceBuffer* buffer : {&harness.kv_backing, &harness.tails_backing, &harness.state_backing,
+                                       &harness.ple_backing, &harness.window_backing}) {
+        const std::size_t at = bytes.size();
+        bytes.resize(at + buffer->bytes);
+        if (buffer->bytes != 0 && cudaMemcpy(bytes.data() + at, buffer->p, buffer->bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            throw std::runtime_error("state download failed");
+        }
+    }
+    return bytes;
+}
+
+// A trimmed layer walk of two MoE groups, one chunk each, as ProgramImpl::walk_enqueue runs it: each layer's mixer and
+// MoE for chunk 0, then for chunk 1; the last layer's MoE over chunk 1's trailing columns only (Forward::last_layer_kept,
+// TrimmedCall over chunk 1), chunk 0's (an earlier group's) not at all. Chunk 0's last layer runs whole (layer_mixer)
+// or K/V-only (`kv_only`: Forward::layer_kv_only, walk_kv_only). Returns chunk 1's logits; `state` receives every
+// state byte afterwards.
+std::vector<float> walk_groups_logits(const q4::execution::Parameters& parameters, DeviceContext& device,
+                                      const q4::NgramVolume& volume, const std::vector<std::int32_t>& tokens,
+                                      KvCacheStorage kv, q4::execution::ForwardFastPaths fast, std::int32_t w0,
+                                      std::int32_t w1, bool kv_only, std::int32_t& kept,
+                                      std::vector<std::uint8_t>& state) {
+    const auto& c        = parameters.model.config().text;
+    const auto vocab     = static_cast<std::int32_t>(c.vocab_size);
+    const std::int32_t W = w0 + w1, H = static_cast<std::int32_t>(c.hidden_size);
+    const auto S = static_cast<std::int32_t>(c.hc.streams), R = static_cast<std::int32_t>(c.residual_width());
+    Harness harness(parameters, device, std::max<std::int32_t>(256, (W + 63) / 64 * 64), W, 1, kv, fast);
+    auto& f    = *harness.forward;
+    auto call0 = make_call(c, volume, {tokens}, 0, w0, {0}, {0});
+    auto call1 = make_call(c, volume, {tokens}, w0, w1, {0}, {0});
+    call1.batch.trim_last_layer = true;
+    DeviceBuffer residual_buffer(2ULL * R * W), xm_buffer(2ULL * H * W), inject_buffer(4ULL * S * W);
+    Tensor residual(residual_buffer.p, DType::BF16, {R, W}), xm(xm_buffer.p, DType::BF16, {H, W});
+    Tensor inject(inject_buffer.p, DType::FP32, {S, W});
+    Tensor residual0 = residual.slice(1, 0, w0), residual1 = residual.slice(1, w0, w1);
+    Tensor xm0 = xm.slice(1, 0, w0), xm1 = xm.slice(1, w0, w1);
+    Tensor inject0 = inject.slice(1, 0, w0), inject1 = inject.slice(1, w0, w1);
+    f.begin_call(call0.batch, nullptr);
+    f.embed(call0.batch, residual0);
+    f.begin_call(call1.batch, nullptr);
+    f.embed(call1.batch, residual1);
+    const std::uint32_t L = c.num_hidden_layers;
+    kept                  = f.last_layer_kept(w1);
+    if (kept == 0) { throw std::invalid_argument("walk_groups_logits: the last layer does not trim"); }
+    for (std::uint32_t l = 0; l < L; ++l) {
+        const bool last = l + 1 == L;
+        f.begin_call(call0.batch, nullptr);
+        if (last && kv_only) {
+            f.layer_kv_only(l, call0.batch, residual0, inject0);
+        } else {
+            f.layer_mixer(l, call0.batch, residual0, xm0, inject0);
+        }
+        if (!last) {
+            f.begin_call(call0.batch, nullptr);
+            f.layer_moe(l, call0.batch, xm0, inject0, residual0, w0);
+        }
+        f.begin_call(call1.batch, nullptr);
+        f.layer_mixer(l, call1.batch, residual1, xm1, inject1);
+        f.begin_call(call1.batch, nullptr);
+        if (last) {
+            const Tensor xm_kept     = xm1.slice(1, w1 - kept, kept);
+            const Tensor inject_kept = inject1.slice(1, w1 - kept, kept);
+            Tensor residual_kept     = residual1.slice(1, w1 - kept, kept);
+            f.layer_moe(l, call1.batch, xm_kept, inject_kept, residual_kept, w1, w1 - kept, q4::execution::CallChunks{},
+                        q4::execution::TrimmedCall{.shared = &xm1, .routes = &xm1});
+        } else {
+            f.layer_moe(l, call1.batch, xm1, inject1, residual1, w1);
+        }
+    }
+    DeviceBuffer logits(static_cast<std::size_t>(vocab) * sizeof(float));
+    Tensor out(logits.p, DType::FP32, {vocab, 1});
+    f.begin_call(call1.batch, &out);
+    f.finish(call1.batch, residual1, &out);
+    device.synchronize();
+    state = harness_state(harness);
+    return to_float(logits, static_cast<std::size_t>(vocab));
+}
+
 // --trim-last-layer: YC-01's trim (ForwardBatch::trim_last_layer: a prefill's last layer runs its router, routed
 // experts and combine over the trailing columns alone, Forward::last_layer_kept, and its dense shared expert over the
 // whole call) gives the logit column the untrimmed call's bits. Prefills of 9 to 16,384 columns of the text, and pair
@@ -804,6 +886,27 @@ bool check_trim_last_layer(const q4::execution::Parameters& parameters, DeviceCo
                 compare(label + (trim ? ", last layer trimmed, against chunk-major" : ", against chunk-major"), rows,
                         kept);
             }
+        }
+        // ZC-01: a trimmed walk of two MoE groups whose earlier group's last layer runs K/V-only
+        // (Forward::layer_kv_only) against the same walk with that layer whole: the logits and every state byte
+        // (the KV pages, QSA tails, GDN state, PLE history, vq2/k4v2 window) equal.
+        for (const auto [w0, w1] : {std::pair{1024, 1000}, std::pair{4096, 300}, std::pair{3072, 4096}}) {
+            if (w0 + w1 > n) { continue; }
+            if (c.layer_types.back() == q4::MixerKind::Gdn) { break; }
+            std::vector<std::uint8_t> states[2];
+            std::int32_t kept          = 0;
+            std::vector<float> rows[2] = {
+                walk_groups_logits(parameters, device, volume, tokens, kv, fast, w0, w1, false, kept, states[0]),
+                walk_groups_logits(parameters, device, volume, tokens, kv, fast, w0, w1, true, kept, states[1])};
+            const std::string label =
+                mode + ", walk of two groups " + std::to_string(w0) + " + " + std::to_string(w1) + " columns";
+            compare(label + ", earlier group's last layer K/V-only, against whole", rows, kept);
+            std::size_t differing = 0;
+            const bool sized      = states[0].size() == states[1].size();
+            for (std::size_t i = 0; sized && i < states[0].size(); ++i) { differing += states[0][i] != states[1][i]; }
+            std::printf("%s: state bytes %s (%zu of %zu differ)\n", label.c_str(),
+                        sized && differing == 0 ? "equal" : "DIFFER", differing, states[0].size());
+            ok = ok && sized && differing == 0;
         }
     }
     if (compared == 0) { throw std::invalid_argument("--trim-last-layer needs at least 9 tokens"); }

@@ -393,8 +393,24 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     Tensor residual            = walk_residual(c, c + 1);
     forward_->begin_call(fb, nullptr);
     if (l == 0) { forward_->embed(fb, residual); }
-    forward_->layer_mixer(l, fb, residual, xm, inject);
+    if (walk_kv_only(g, l)) {
+        forward_->layer_kv_only(l, fb, residual, inject);
+    } else {
+        forward_->layer_mixer(l, fb, residual, xm, inject);
+    }
     walk_capture(walk_, c, l); // the layer's state (the MoE writes none) at the chunk's end
+}
+
+// ZC-01: with the last layer trimmed (walk_moe's `kept`), a group before the span's last runs no MoE there and no one
+// reads its chunks' final residuals, so a QSA last layer writes only their K/V, pooled keys and tails
+// (Forward::layer_kv_only: layer_mixer's bytes). The last group's attention outputs feed its MoE (the kept columns'
+// shared expert and, on routes that go by width, their experts' routes: TrimmedCall), so they run whole.
+bool ProgramImpl::walk_kv_only(std::size_t g, std::uint32_t l) const {
+    if (l + 1 != c_.num_hidden_layers || !trims_last_layer() || c_.layer_types[l] == MixerKind::Gdn ||
+        walk_.groups[g].second == walk_.widths.size()) {
+        return false;
+    }
+    return forward_->last_layer_kept(walk_.widths.back()) > 0;
 }
 
 std::size_t ProgramImpl::planned_walk() const {

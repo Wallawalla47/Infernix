@@ -2427,6 +2427,27 @@ carries the tag, as do Q8_0 and BF16 P12 volumes (both came after it):
   releases the layer's ring half); a group of several chunks holds chunks of 256 or more columns only, so the kept
   columns' router takes the group's form. The route log holds -1 for the skipped columns, which the residency and the
   prompt seed skip. A gated call plans no copy-ahead for a trimmed last layer.
+  The walk's earlier groups then run a QSA last layer K/V-only (2026-12-03, candidates ZC-01's Flash-Next half;
+  `ProgramImpl::walk_kv_only`, `Forward::layer_kv_only`): its PLE, attention-half mix, projection and the keys',
+  values', pooled keys' and tails' writes, as `layer_mixer` writes them, and no index query, selection, attention,
+  output gate, output projection or MLP-half mix, since no MoE runs there and no one reads those chunks' final
+  residuals. The last group runs the layer whole: its attention outputs feed the kept columns' shared expert and, on
+  the routes that go by width, their experts' routes. The stored bytes are `layer_mixer`'s, so every route and KV
+  format keeps its bits. It acts only where a walk has two or more groups (prompts past `kWalkMoeColumns`, 32,768
+  columns) and the last layer trims (no MTP cells, no scoring). `--trim-last-layer` also runs walks of two
+  one-chunk groups (1,024 + 1,000, 4,096 + 300 and 3,072 + 4,096 columns) with the earlier group's last layer
+  K/V-only against whole: the logits and every state byte (KV pages, QSA tails, GDN state, PLE history, the vq2 /
+  k4v2 window) equal on NVFP4-QAD Dense8 on the default fast paths (INT8 KV) and the exact routes with router-mma off
+  and on, on its default fast paths with every other KV format (BF16, packed BF16, FP8, NVFP4, k8v4, vq2, k4v2), and
+  on FP4-Local and IQ3_S with INT8 and vq2 KV. The FP8 import's banks need more pinned memory than that test can take
+  on Windows, so the CLI checked it instead. Greedy runs of 32 tokens gave the same ids with the K/V-only groups and
+  without on 40K and 70K chat prompts for NVIDIA Dense8 (INT8 and vq2 KV, no drafter and DFlash2) and on a 40K
+  prompt for the FP8 import (INT8 and vq2 KV). A 128K prompt walks as two spans of 64K (`kWalkMaxTokens`), each with
+  one K/V-only group. Prefill on NVIDIA Dense8 (RTX 5090, INT8 KV, no drafter, `infernix_bench -p 65536,131072 -r 3`,
+  four off/on pairs after a discarded run, 2026-12-03): +0.71 % at 64K (10,870.5 → 10,940.7 tok/s; pairs +0.33 to
+  +0.83 %, spread 0.40 %; the discarded off run read 10,932.6, level with the on arms) and +0.81 % at 128K
+  (10,408.9 → 10,492.0; pairs +0.59 to +0.98 %, spread 0.31 %). Walks of one group (prompts of 32,768 columns or
+  fewer) and MTP prefills, which do not trim, are unchanged.
   `infernix_qwen4_exp_forward_real_test --trim-last-layer` checks it, printing each call's kept columns: plain calls of
   9 to 16,384 columns and pair calls, trimmed against untrimmed, and walks of two chunks (1,024 + 1,000, 4,096 + 300
   and 3,072 + 4,096 columns), trimmed and untrimmed, against the chunk-major calls, on the exact routes with

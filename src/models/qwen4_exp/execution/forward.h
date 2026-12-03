@@ -380,6 +380,12 @@ public:
     void layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                    Tensor& residual, std::int32_t route_columns, std::int32_t route_skipped = 0,
                    const CallChunks& chunks = {}, TrimmedCall trimmed = {});
+    // A QSA layer whose outputs no one reads (a trimmed walk's last layer for the chunks before its last MoE group:
+    // ZC-01): layer_mixer's steps up to the attention's K/V, pooled-key and tail writes, which are layer_mixer's
+    // bytes (the same mix, projection and prepare), then nothing more: no selection, attention, output gate or
+    // projection, inject or MLP mix; `residual` keeps the PLE and the attention input's mix only. `inject` is
+    // scratch (FP32 [S, T]). Throws for a GDN layer (its state update is the mixer's whole work).
+    void layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& inject);
     // ForwardBatch::trim_last_layer's width for a call (or a layer walk's chunk) of `columns` columns: 0 when the last
     // layer runs whole (the lossless route, a DFlash2 target layer, the activation scan, or no column to save), else
     // the trailing columns its router, routed experts and combine run over: kRouterMmaMinColumns where the full call's
