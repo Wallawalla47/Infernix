@@ -109,15 +109,19 @@ int run_case(const Weight& weight, const quantized_weight::PackedWeight& host, i
             ops::detail::allocate_nvfp4_a4_workspace(reference_workspace, tokens, kHidden);
         const auto fused_planes =
             ops::detail::allocate_nvfp4_a4_workspace(fused_workspace, tokens, kHidden);
+        // The tiled planes are compared over the layout's padded tokens, whose codes and scales both writers zero
+        // (the fused plane is filled with 0xA5 first).
+        cuda_check(cudaMemset(fused_planes.codes, 0xA5, fused_planes.code_bytes), "poison codes");
+        cuda_check(cudaMemset(fused_planes.scales, 0xA5, fused_planes.scale_bytes), "poison scales");
         ops::detail::launch_nvfp4_a4_quantize(hidden, weight, reference_planes, layout, nullptr);
         ops::detail::launch_nvfp4_attn_input_fused_rmsnorm_quantize(
             residual, gain, kEps, weight.input_scale_divisor, fused_planes, layout, nullptr);
         cuda_synchronize();
         const std::string suffix = " T=" + std::to_string(tokens);
-        failures += compare_bytes("codes" + suffix, reference_planes.codes, fused_planes.codes,
-                                  static_cast<std::size_t>(tokens) * kHidden / 2);
+        const auto padded = static_cast<std::size_t>(ops::detail::nvfp4_a4_padded_tokens(tokens, layout));
+        failures += compare_bytes("codes" + suffix, reference_planes.codes, fused_planes.codes, padded * kHidden / 2);
         failures += compare_bytes("scales" + suffix, reference_planes.scales, fused_planes.scales,
-                                  reference_planes.scale_bytes);
+                                  padded * kHidden / 16);
     }
 
     constexpr int kQRows  = 6144;

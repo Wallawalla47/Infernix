@@ -281,8 +281,8 @@ Prompt calls of 129 columns or more (256 until 2026-11-10) where the MLP runs on
 artifacts' prompt routes) take the same Op's prompt profile (since 2026-11-09): the norm kernel writes the gate/up
 projection's one plane with its scales in the TMA tile's 256-token tiles, the gate/up projection's TMA GEMM encodes
 its SwiGLU product as the down projection's plane (scales row-major to 512 columns, where the down projection runs
-its MMA tiles, 256-token tiles above, where it runs its TMA tile; the padding tokens' scales zeroed as the quantizer
-zeroes them), and the down projection reads it. The bytes are the separate Ops' (op test at 256-2,048 columns; greedy
+its MMA tiles, 256-token tiles above, where it runs its TMA tile; the padding tokens' codes and scales zeroed as the
+quantizer zeroes them), and the down projection reads it. The bytes are the separate Ops' (op test at 256-2,048 columns; greedy
 ids on the NVIDIA and official artifacts at ~2,000 and ~20,000-token prompts identical to the unfused build). Before,
 a 4,096-token prompt spent 4.6 ms in the product's quantizer and 0.8 ms in the input's (63 layers, of 309 ms of
 kernels; Nsight Systems). Prefill (INT8 KV, `infernix_bench -p N -n 1`, ABBA x3, 2026-11-09): NVIDIA NVFP4 pp1024
@@ -374,6 +374,24 @@ arms and all at 40-328 tokens, were 1.0-2.7 ms off their arm's other three). All
 artifact: 129-255 -1.7 to -3.3 %, 264-8,192 0.0 to -1.0 %, 40 / 104 0.0 / -0.2 %. Decode unchanged on all three
 (99.6, 82.8, 86.1 tok/s). Greedy text equals the previous build's at four prompt lengths on each artifact and on
 `--reproducible`.
+
+The A4 TMA routes' activation codes in K-tile-major order (2026-12-03, candidates VF-01). In the tiled scale
+layouts (Tiled128 and Tiled256, the planes the TMA routes read) the activation codes are stored [token tile][K
+column of 128 values][token][64 B] (`nvfp4_tiled_code_offset`, `ops/linear/nvfp4/nvfp4_a4_quantize.cuh`), so a
+stage's TMA box, one K column of a token tile, is one contiguous run instead of a tile's 64-byte rows a row stride
+apart; the row-major layout (MMA routes) keeps token-major codes. The shared-memory image and the bits are
+unchanged. The five writers of tiled planes (the quantizer, the residual quantizer, the attention-input and
+dense-MLP norm writers and the SwiGLU planes epilogue) write the padded tokens' codes as zeroes, as they write their
+scales, and the TMA reads them from memory instead of past the map's end; the workspace pads the codes to whole
+256-token tiles, at most 255 tokens x K/2 bytes a plane (2.1 MiB at K = 17408, decode-width workspaces included).
+Before, the activation codes were about half of the TMA kernel's L2 requests at the 27B's shapes (Nsight Compute).
+Gate/up op bench (a4, [34816,5120], cold L2, A B B A x2): 777-4,096 columns -0.5 to -1.1 % in both blocks, 8,192
+-1.4 / +0.2 %, 16,384 level; output hashes equal. Prefill (official NVFP4 artifact, BF16 KV, `infernix_bench -p N`,
+A B B A x2, prefill tok/s): 1,024 / 1,300 / 2,048 / 2,600 / 4,096 / 8,192 tokens +0.35 / +0.37 / +0.09 / +0.41 /
++0.26 / +0.04 %, 16,384 +0.13 % (each arm's spread 0.1-0.7 %). Same bits: `infernix-perplexity`'s top-64 tokens
+at every position equal the previous build's at 4,096-, 1,536- and 1,300-token windows (the last two ragged and in
+1,024-token chunks), and on `--reproducible` at 4,096 and 1,300. The attention and GDN input projections' A4 TMA routes,
+which only the all-NVFP4 recipe runs, are checked by their op tests, not end to end.
 
 MTP is a one-layer predictor conditioned on a final-normalized target hidden state h_t and the
 following token x_(t+1):

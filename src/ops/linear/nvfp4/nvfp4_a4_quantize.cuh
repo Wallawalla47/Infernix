@@ -26,6 +26,21 @@ __device__ __forceinline__ std::int64_t nvfp4_tiled_scale_offset(int token, int 
            (group - group_tile * kGroupsPerTile);
 }
 
+// The TMA route reads activation codes as one [tile][64-byte] box a 128-element K column. Token-major, each of the
+// box's rows is a separate 64-byte piece at the row stride, two sectors a request. The tiled layouts store the codes
+// K-tile-major instead, [token tile][K column][token][64 bytes], so each box is one contiguous run of whole lines:
+// the same sectors in half the L2 requests (VF-01: the 27B gate/up call at 1,024-4,096 tokens 0.4-1.2 % faster in
+// two orders, 8,192-16,384 level, equal outputs; RTX 5090, 2026-12-03). A group's eight bytes and the box's shared
+// image are unchanged. A ragged count's last tile is padded, its padding's codes written with zeroes as its scales.
+// `group` is the 16-element group (eight code bytes) of a row of `code_bytes_per_row` bytes.
+template <Nvfp4ScaleLayout Layout>
+__device__ __forceinline__ std::int64_t nvfp4_tiled_code_offset(int token, int group, int code_bytes_per_row) {
+    constexpr int kBlockTokens = kNvfp4ScaleTileTokens<Layout>;
+    const int token_tile       = token / kBlockTokens;
+    return (static_cast<std::int64_t>(token_tile) * (code_bytes_per_row / 64) + group / 8) * (kBlockTokens * 64) +
+           static_cast<std::int64_t>(token - token_tile * kBlockTokens) * 64 + (group % 8) * 8;
+}
+
 template <class Geometry, int Threads, Nvfp4ScaleLayout Layout, bool Reciprocal = false>
 __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_quantize_kernel(
     const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
@@ -52,6 +67,8 @@ __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_quantize_kern
             if (pad_token < written_tokens) {
                 const int pad_group = task - pad_token * kGroupsPerRow;
                 scales[nvfp4_tiled_scale_offset<Geometry, Layout>(pad_token, pad_group)] = 0;
+                store_vec(codes + nvfp4_tiled_code_offset<Layout>(pad_token, pad_group, Geometry::kCodeBytesPerRow),
+                          make_uint2(0U, 0U));
             }
         }
         return;
@@ -62,9 +79,11 @@ __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_quantize_kern
     const Nvfp4QuantizedK16 quantized = quantize_nvfp4_k16<Reciprocal>(
         input + static_cast<std::int64_t>(token) * Geometry::kInputRows + group * 16,
         input_scale_divisor);
-    auto* code_destination =
-        codes + static_cast<std::int64_t>(token) * Geometry::kCodeBytesPerRow + group * 8;
-    store_vec(code_destination, make_uint2(quantized.codes_lo, quantized.codes_hi));
+    std::int64_t code_offset = static_cast<std::int64_t>(token) * Geometry::kCodeBytesPerRow + group * 8;
+    if constexpr (Layout != Nvfp4ScaleLayout::RowMajor) {
+        code_offset = nvfp4_tiled_code_offset<Layout>(token, group, Geometry::kCodeBytesPerRow);
+    }
+    store_vec(codes + code_offset, make_uint2(quantized.codes_lo, quantized.codes_hi));
     if constexpr (Layout != Nvfp4ScaleLayout::RowMajor) {
         scales[nvfp4_tiled_scale_offset<Geometry, Layout>(token, group)] = quantized.scale;
     } else {
@@ -72,8 +91,8 @@ __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_quantize_kern
     }
 }
 
-// The A4 residual profile's planes (quantize_nvfp4_terms_k16), each laid out like the A4 plane: codes
-// row-major, scales row-major or tiled (the TMA route, padding zeroed as for one plane).
+// The A4 residual profile's planes (quantize_nvfp4_terms_k16), each laid out like the A4 plane: codes and scales
+// row-major or tiled (the TMA route, padding zeroed as for one plane).
 template <class Geometry, int Threads, int Terms,
           Nvfp4ScaleLayout Layout = Nvfp4ScaleLayout::RowMajor>
 __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_residual_quantize_kernel(
@@ -93,6 +112,9 @@ __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_residual_quan
                 for (int term = 0; term < Terms; ++term) {
                     scales[term * scale_plane +
                            nvfp4_tiled_scale_offset<Geometry, Layout>(pad_token, pad_group)] = 0;
+                    store_vec(codes + term * code_plane +
+                                  nvfp4_tiled_code_offset<Layout>(pad_token, pad_group, Geometry::kCodeBytesPerRow),
+                              make_uint2(0U, 0U));
                 }
             }
         }
@@ -104,10 +126,10 @@ __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_residual_quan
     quantize_nvfp4_terms_k16<Terms>(
         input + static_cast<std::int64_t>(token) * Geometry::kInputRows + group * 16,
         input_scale_divisor, terms);
-    const std::int64_t code_offset =
-        static_cast<std::int64_t>(token) * Geometry::kCodeBytesPerRow + group * 8;
+    std::int64_t code_offset  = static_cast<std::int64_t>(token) * Geometry::kCodeBytesPerRow + group * 8;
     std::int64_t scale_offset = static_cast<std::int64_t>(token) * kGroupsPerRow + group;
     if constexpr (Layout != Nvfp4ScaleLayout::RowMajor) {
+        code_offset  = nvfp4_tiled_code_offset<Layout>(token, group, Geometry::kCodeBytesPerRow);
         scale_offset = nvfp4_tiled_scale_offset<Geometry, Layout>(token, group);
     }
 #pragma unroll

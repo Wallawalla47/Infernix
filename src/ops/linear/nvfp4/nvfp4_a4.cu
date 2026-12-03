@@ -106,13 +106,12 @@ void launch_nvfp4_a4_residual_quantize(const Tensor& x, const Weight& weight,
         workspace.terms != kNvfp4A4ResidualTerms) {
         throw std::invalid_argument("nvfp4 A4 residual: row-major or 128-token tiled planes");
     }
-    const std::size_t tokens = static_cast<std::size_t>(x.ne[1]);
-    const std::size_t scale_tokens =
+    const std::size_t written_tokens =
         layout == Nvfp4ScaleLayout::RowMajor
-            ? tokens
+            ? static_cast<std::size_t>(x.ne[1])
             : static_cast<std::size_t>(nvfp4_a4_padded_tokens(x.ne[1], layout));
-    if (workspace.code_plane < tokens * (static_cast<std::size_t>(weight.k) / 2) ||
-        workspace.scale_plane < scale_tokens * (static_cast<std::size_t>(weight.k) / 16)) {
+    if (workspace.code_plane < written_tokens * (static_cast<std::size_t>(weight.k) / 2) ||
+        workspace.scale_plane < written_tokens * (static_cast<std::size_t>(weight.k) / 16)) {
         throw std::invalid_argument("nvfp4 A4 residual: planes smaller than the call");
     }
     switch (weight.k) {
@@ -146,12 +145,11 @@ void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Work
     // padded token count. Check that here, where the layout is acted on, rather than trust each
     // caller to have sized it that way.
     if (layout != Nvfp4ScaleLayout::RowMajor) {
-        const std::size_t needed =
-            static_cast<std::size_t>(nvfp4_a4_padded_tokens(x.ne[1], layout)) *
-            (static_cast<std::size_t>(weight.k) / 16);
-        if (workspace.scale_bytes < needed) {
+        const auto padded = static_cast<std::size_t>(nvfp4_a4_padded_tokens(x.ne[1], layout));
+        if (workspace.scale_bytes < padded * (static_cast<std::size_t>(weight.k) / 16) ||
+            workspace.code_bytes < padded * (static_cast<std::size_t>(weight.k) / 2)) {
             throw std::invalid_argument(
-                "nvfp4 A4 tiled scales need a plane allocated over whole token tiles");
+                "nvfp4 A4 tiled activations need planes allocated over whole token tiles");
         }
     }
     switch (weight.k) {

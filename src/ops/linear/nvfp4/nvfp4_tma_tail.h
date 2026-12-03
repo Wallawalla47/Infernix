@@ -43,14 +43,15 @@ inline std::int32_t nvfp4_tma_tail(std::int32_t tokens, std::int32_t rows, std::
     return waves(whole + 1) > waves(whole) ? tail : 0;
 }
 
-// The remainder's one-term plane, after the `wide` whole-tile columns: their 256-token tiled scales end where
-// row-major ones for the same columns would, so the remainder's row-major scales follow them and its codes follow
-// theirs, and the two calls share no bytes.
+// The remainder's one-term plane, after the `wide` whole-tile columns: their 256-token tiled codes and scales end
+// where row-major ones for the same columns would, so the remainder's row-major codes and scales follow theirs, and
+// the two calls share no bytes.
 inline Nvfp4A4Workspace nvfp4_a4_tail_plane(Nvfp4A4Workspace planes, std::int32_t input_rows, std::int32_t wide) {
     const std::size_t code_bytes  = static_cast<std::size_t>(wide) * (static_cast<std::size_t>(input_rows) / 2);
     const std::size_t scale_bytes = static_cast<std::size_t>(wide) * (static_cast<std::size_t>(input_rows) / 16);
     planes.codes += code_bytes;
     planes.scales += scale_bytes;
+    planes.code_bytes -= code_bytes;
     planes.scale_bytes -= scale_bytes;
     return planes;
 }

@@ -33,9 +33,9 @@ static_assert(kPairsPerThread == 10);
 // The D=5120 Offset RMSNorm's arithmetic (rmsnorm_cta_bf16x2_kernel<Offset, 256, 10, true, 5120>: its pair
 // ownership, accumulation order, reduction and BF16 rounding), its BF16 row staged in shared memory, then each
 // 16-element group encoded as the A4 quantizers encode it: `Terms` planes as nvfp4_a4_residual_quantize_kernel, one
-// as nvfp4_a4_quantize_kernel (term 0 of quantize_nvfp4_terms_k16 is quantize_nvfp4_k16), scales row-major or in the
-// TMA route's tiles. The bytes of rmsnorm() followed by that quantizer, without the normalized row in global memory.
-// A tiled plane's launch covers its padded tokens: a CTA past the call zeroes its token's scales.
+// as nvfp4_a4_quantize_kernel (term 0 of quantize_nvfp4_terms_k16 is quantize_nvfp4_k16), codes and scales row-major
+// or in the TMA route's tiles. The bytes of rmsnorm() followed by that quantizer, without the normalized row in global
+// memory. A tiled plane's launch covers its padded tokens: a CTA past the call zeroes its token's codes and scales.
 // With StoreNormalized (a LoRA adapter's form, whose shrink reads the normalized row) the staged BF16 row is also
 // stored to `normalized` ([T][5120]): the bytes rmsnorm() writes.
 template <int Terms, Nvfp4ScaleLayout Layout, bool StoreNormalized>
@@ -55,11 +55,21 @@ __device__ __forceinline__ void rmsnorm_a4_quantize_body(
             return nvfp4_tiled_scale_offset<InputGeometry, Layout>(token, group);
         }
     };
+    const auto code_offset = [&](int group) -> std::int64_t {
+        if constexpr (Layout == Nvfp4ScaleLayout::RowMajor) {
+            return static_cast<std::int64_t>(token) * InputGeometry::kCodeBytesPerRow + group * 8;
+        } else {
+            return nvfp4_tiled_code_offset<Layout>(token, group, InputGeometry::kCodeBytesPerRow);
+        }
+    };
     if (token >= tokens) {
         if constexpr (Layout != Nvfp4ScaleLayout::RowMajor) {
             for (int group = thread; group < kGroupsPerRow; group += kBlock) {
 #pragma unroll
-                for (int term = 0; term < Terms; ++term) { scales[term * scale_plane + scale_offset(group)] = 0; }
+                for (int term = 0; term < Terms; ++term) {
+                    store_vec(codes + term * code_plane + code_offset(group), make_uint2(0U, 0U));
+                    scales[term * scale_plane + scale_offset(group)] = 0;
+                }
             }
         }
         return;
@@ -103,12 +113,11 @@ __device__ __forceinline__ void rmsnorm_a4_quantize_body(
     for (int group = thread; group < kGroupsPerRow; group += kBlock) {
         Nvfp4QuantizedK16 terms[Terms];
         quantize_nvfp4_terms_k16<Terms>(staged_bf16 + group * 16, input_scale_divisor, terms);
-        const std::int64_t code_offset =
-            static_cast<std::int64_t>(token) * InputGeometry::kCodeBytesPerRow + group * 8;
+        const std::int64_t code_at  = code_offset(group);
         const std::int64_t scale_at = scale_offset(group);
 #pragma unroll
         for (int term = 0; term < Terms; ++term) {
-            store_vec(codes + term * code_plane + code_offset, make_uint2(terms[term].codes_lo, terms[term].codes_hi));
+            store_vec(codes + term * code_plane + code_at, make_uint2(terms[term].codes_lo, terms[term].codes_hi));
             scales[term * scale_plane + scale_at] = terms[term].scale;
         }
     }
@@ -150,9 +159,10 @@ void launch_rmsnorm_quantize(const Tensor& residual, const Tensor& norm_weight, 
                              Nvfp4A4Workspace planes, cudaStream_t stream, void* normalized = nullptr) {
     const std::int32_t tokens = residual.ne[1];
     const std::int32_t padded = Layout == Nvfp4ScaleLayout::RowMajor ? tokens : nvfp4_a4_padded_tokens(tokens, Layout);
+    const std::size_t code_extent  = Terms > 1 ? planes.code_plane : planes.code_bytes;
     const std::size_t scale_extent = Terms > 1 ? planes.scale_plane : planes.scale_bytes;
     if (residual.ne[0] != InputGeometry::kInputRows || tokens <= 0 || planes.terms != Terms ||
-        (Terms > 1 && planes.code_plane < static_cast<std::size_t>(tokens) * InputGeometry::kCodeBytesPerRow) ||
+        code_extent < static_cast<std::size_t>(padded) * InputGeometry::kCodeBytesPerRow ||
         scale_extent < static_cast<std::size_t>(padded) * InputGeometry::kGroupsPerRow) {
         throw std::invalid_argument("fused rmsnorm A4 quantize: unsupported call or planes too small");
     }

@@ -49,9 +49,9 @@ void launch_nvfp4_linear_swiglu_a4_tma_planes(const Nvfp4A4Operands& p, Nvfp4A4W
                                        SwiGluTokenMajorMmaRows<S>{});
         });
     };
-    if (product.terms != 1 ||
-        product.scale_bytes < static_cast<std::size_t>(nvfp4_a4_padded_tokens(p.tokens)) * (p.rows / 32)) {
-        throw std::invalid_argument("nvfp4 linear_swiglu TMA planes: one plane of the padded tokens' scales");
+    const auto padded = static_cast<std::size_t>(nvfp4_a4_padded_tokens(p.tokens));
+    if (product.terms != 1 || product.scale_bytes < padded * (p.rows / 32) || product.code_bytes < padded * (p.rows / 4)) {
+        throw std::invalid_argument("nvfp4 linear_swiglu TMA planes: one plane of the padded tokens' codes and scales");
     }
     if (product_layout == Nvfp4ScaleLayout::Tiled256) {
         run(std::integral_constant<Nvfp4ScaleLayout, Nvfp4ScaleLayout::Tiled256>{});

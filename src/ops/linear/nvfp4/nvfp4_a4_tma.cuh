@@ -94,16 +94,20 @@ Nvfp4A4TmaDescriptors make_nvfp4_a4_tma_descriptors(const Nvfp4A4Operands& p) {
         static_cast<std::uint64_t>(nvfp4_a4_padded_tokens(p.tokens, Schedule::kScaleLayout) /
                                    tile) *
         (p.k / 256) * 16;
+    // The tiled layouts store codes K-tile-major (nvfp4_tiled_code_offset): the map's rows are the 64-byte K-column
+    // pieces of whole token tiles, [token tile][K column][token], one contiguous box a stage. The padded tokens' codes
+    // are zeroes the quantizer wrote, as their scales.
+    const std::uint64_t code_rows_total =
+        static_cast<std::uint64_t>(nvfp4_a4_padded_tokens(p.tokens, Schedule::kScaleLayout)) * (p.k / 128);
     Nvfp4A4TmaDescriptors d{};
     if constexpr (Schedule::kTerms > 1) {
-        // The residual planes: a token past the call reads zeroes, as in one plane.
         if (p.terms != Schedule::kTerms ||
-            p.code_plane < static_cast<std::int64_t>(p.tokens) * (p.k / 2) ||
+            p.code_plane < static_cast<std::int64_t>(code_rows_total) * 64 ||
             p.scale_plane < static_cast<std::int64_t>(scale_rows) * tile) {
             throw std::invalid_argument("NVFP4 TMA residual planes do not match the call");
         }
-        d.a_codes  = nvfp4_make_tma_planes(const_cast<std::uint8_t*>(p.x), p.k / 2, p.tokens,
-                                           p.k / 2, Schedule::kTerms, p.code_plane, 64, tile,
+        d.a_codes  = nvfp4_make_tma_planes(const_cast<std::uint8_t*>(p.x), 64, code_rows_total, 64,
+                                           Schedule::kTerms, p.code_plane, 64, tile,
                                            CU_TENSOR_MAP_SWIZZLE_64B,
                                            "encode residual activation codes TMA");
         d.a_scales = nvfp4_make_tma_planes(const_cast<std::uint8_t*>(p.x_scales), tile, scale_rows,
@@ -111,9 +115,8 @@ Nvfp4A4TmaDescriptors make_nvfp4_a4_tma_descriptors(const Nvfp4A4Operands& p) {
                                            CU_TENSOR_MAP_SWIZZLE_NONE,
                                            "encode residual activation scales TMA");
     } else {
-        d.a_codes = nvfp4_make_tma_2d(const_cast<std::uint8_t*>(p.x),
-                                      CU_TENSOR_MAP_DATA_TYPE_UINT8, p.k / 2, p.tokens, p.k / 2,
-                                      64, tile, CU_TENSOR_MAP_SWIZZLE_64B,
+        d.a_codes = nvfp4_make_tma_2d(const_cast<std::uint8_t*>(p.x), CU_TENSOR_MAP_DATA_TYPE_UINT8, 64,
+                                      code_rows_total, 64, 64, tile, CU_TENSOR_MAP_SWIZZLE_64B,
                                       "encode activation codes TMA");
         // The quantizer and descriptor agree on both token and group tile dimensions.
         d.a_scales = nvfp4_make_tma_2d(const_cast<std::uint8_t*>(p.x_scales),
@@ -308,13 +311,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                                                           : kTransactionBytes - kScaleBytes);
 
                 auto& tensors = shared.scratch.tensors;
+                // The K-tile-major map's row of this token tile's K column (make_nvfp4_a4_tma_descriptors).
+                const int code_row = (token_begin / Schedule::kBlockTokens * kKTiles + k_tile) * Schedule::kBlockTokens;
 #pragma unroll
                 for (int term = 0; term < Schedule::kTerms; ++term)
                     nvfp4_tma_load_activation<Schedule>(
                         tensors.a_codes[stage] +
                             term * Schedule::kBlockTokens * Schedule::kCodeRowBytes,
-                        &descriptors.a_codes, k_tile * Schedule::kCodeRowBytes, token_begin, term,
-                        &shared.full[stage]);
+                        &descriptors.a_codes, 0, code_row, term, &shared.full[stage]);
 #pragma unroll
                 for (int branch = 0; branch < branches; ++branch)
                     nvfp4_tma_load_2d(tensors.b_codes[stage] +

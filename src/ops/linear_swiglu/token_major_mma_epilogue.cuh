@@ -2,6 +2,7 @@
 
 #include "ops/common/math.cuh"
 #include "ops/linear/common/vector_output.cuh"
+#include "ops/linear/nvfp4/nvfp4_a4_quantize.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 
@@ -109,9 +110,9 @@ struct SwiGluTokenMajorMmaEpilogue {
 // product is encoded as the down projection's A4 activation planes (quantize_nvfp4_terms_k16 with the down
 // projection's activation divisor): the bytes nvfp4_a4_residual_quantize_kernel (Terms > 1) or
 // nvfp4_a4_quantize_kernel (Terms = 1: term 0 is quantize_nvfp4_k16) writes from the stored product, scales row-major
-// or in the TMA route's tiles (`Layout`). A CTA's product rows are 16-aligned whole groups. A tiled plane is read in
-// whole token tiles, so the tokens of a CTA's tile past the call get zero scales, as the quantizer writes them (their
-// codes are past the activation map's rows, which the TMA reads as zeroes).
+// or in the TMA route's tiles (`Layout`, codes K-tile-major as nvfp4_tiled_code_offset). A CTA's product rows are
+// 16-aligned whole groups. A tiled plane is read in whole token tiles, so the tokens of a CTA's tile past the call get
+// zero codes and scales, as the quantizer writes them.
 template <int Terms, Nvfp4ScaleLayout Layout = Nvfp4ScaleLayout::RowMajor>
 struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
     std::uint8_t* codes;
@@ -122,8 +123,17 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
     int down_input_rows; // the product's rows (the down projection's K)
     // A tiled plane's columns from here (a whole-tile boundary) are written row-major instead, for the down
     // projection's MMA call over the remainder past its TMA route's whole tiles (ZK-09, nvfp4_tma_tail.h); their
-    // offsets are then the row-major ones, which start where the whole tiles' tiled scales end.
+    // offsets are then the row-major ones, which start where the whole tiles' tiled codes and scales end.
     int row_major_from = 0x7fffffff;
+
+    // The offset of a group's eight code bytes: K-tile-major in a tiled plane's tiles, else row-major.
+    __device__ __forceinline__ std::int64_t code_offset(int column, int group) const {
+        const int code_bytes_per_row = down_input_rows / 2;
+        if constexpr (Layout != Nvfp4ScaleLayout::RowMajor) {
+            if (column < row_major_from) { return nvfp4_tiled_code_offset<Layout>(column, group, code_bytes_per_row); }
+        }
+        return static_cast<std::int64_t>(column) * code_bytes_per_row + group * 8;
+    }
 
     // nvfp4_tiled_scale_offset's tiles for a K of `groups_per_row` groups, or the row-major offset.
     __device__ __forceinline__ std::int64_t scale_offset(int column, int group, int groups_per_row) const {
@@ -164,10 +174,12 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
             const int group  = (row_begin + local) / 16;
             if (!Full && column >= token_end) { // the same for the quad's lanes
                 if constexpr (Layout != Nvfp4ScaleLayout::RowMajor) {
-                    if (q == 0 && column < row_major_from) {
+                    if (column < row_major_from) {
+                        const std::int64_t code_at = code_offset(column, group) + 2 * q;
 #pragma unroll
                         for (int term = 0; term < Terms; ++term) {
-                            scales[term * scale_plane + scale_offset(column, group, groups_per_row)] = 0;
+                            *reinterpret_cast<std::uint16_t*>(codes + term * code_plane + code_at) = 0;
+                            if (q == 0) { scales[term * scale_plane + scale_offset(column, group, groups_per_row)] = 0; }
                         }
                     }
                 }
@@ -177,11 +189,11 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
             std::uint8_t group_scales[Terms];
             quantize_nvfp4_terms_k16_quad<Terms>(final_tile + token * stride + local + 4 * q, input_scale_divisor, quad,
                                                  group_codes, group_scales);
-            const std::int64_t code_offset = static_cast<std::int64_t>(column) * (down_input_rows / 2) + group * 8 + 2 * q;
-            const std::int64_t scale_at    = scale_offset(column, group, groups_per_row);
+            const std::int64_t code_at  = code_offset(column, group) + 2 * q;
+            const std::int64_t scale_at = scale_offset(column, group, groups_per_row);
 #pragma unroll
             for (int term = 0; term < Terms; ++term) {
-                *reinterpret_cast<std::uint16_t*>(codes + term * code_plane + code_offset) = group_codes[term];
+                *reinterpret_cast<std::uint16_t*>(codes + term * code_plane + code_at) = group_codes[term];
                 if (q == 0) { scales[term * scale_plane + scale_at] = group_scales[term]; }
             }
         }

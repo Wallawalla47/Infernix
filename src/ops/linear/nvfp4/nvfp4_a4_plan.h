@@ -22,11 +22,14 @@ struct Nvfp4A4Workspace {
     // real token count; carrying the size lets the quantizer check that rather than trust that the
     // caller allocated through allocate_nvfp4_a4_workspace.
     std::size_t scale_bytes = 0;
-    // The A4 residual profile stores `terms` row-major planes, plane p at codes + p * code_plane and
+    // The A4 residual profile stores `terms` planes, plane p at codes + p * code_plane and
     // scales + p * scale_plane; A4 has one.
     int terms               = 1;
     std::size_t code_plane  = 0;
     std::size_t scale_plane = 0;
+    // Extent of the code planes, which the tiled layout also writes over whole tiles
+    // (nvfp4_tiled_code_offset).
+    std::size_t code_bytes = 0;
 };
 
 // LinearPolicy::AllowA4Residual's term count. Two terms passed the decode gate with DFlash2 and
@@ -53,28 +56,24 @@ Nvfp4A4Workspace allocate_nvfp4_a4_workspace(Arena& arena, std::int32_t tokens,
     if (terms != 1 && terms != kNvfp4A4ResidualTerms) {
         throw std::invalid_argument("nvfp4 A4 workspace: invalid activation planes");
     }
-    const std::size_t code_bytes =
-        nvfp4_a4_checked_bytes(tokens, static_cast<std::size_t>(input_rows) / 2);
+    // The tiled layout addresses whole tiles of codes and scales, so both planes are allocated for
+    // the padded token count: at most 255 tokens, 2.1 MiB of codes and 0.3 MiB of scales a plane
+    // on the widest registered K, paid whichever layout the quantizer then writes. Either the
+    // row-major (MMA) or a tiled (TMA) layout fits. Each plane's extent is a multiple of 16 bytes
+    // for every K that is a multiple of 256.
+    const std::int32_t padded     = nvfp4_a4_padded_tokens(tokens);
+    const std::size_t code_bytes  = nvfp4_a4_checked_bytes(padded, static_cast<std::size_t>(input_rows) / 2);
+    const std::size_t scale_bytes = nvfp4_a4_checked_bytes(padded, static_cast<std::size_t>(input_rows) / 16);
     if (terms > 1) {
-        // Residual scale planes are allocated over whole tiles like the one-term plane, so either
-        // the row-major (MMA) or the 128-token tiled (TMA) layout fits. Each plane's extent is a
-        // multiple of 16 bytes for every K that is a multiple of 256.
-        const std::size_t scale_plane = nvfp4_a4_checked_bytes(
-            nvfp4_a4_padded_tokens(tokens), static_cast<std::size_t>(input_rows) / 16);
         const DeviceSpan codes  = arena.alloc_bytes(code_bytes * terms, 256);
-        const DeviceSpan scales = arena.alloc_bytes(scale_plane * terms, 256);
+        const DeviceSpan scales = arena.alloc_bytes(scale_bytes * terms, 256);
         return {static_cast<std::uint8_t*>(codes.data), static_cast<std::uint8_t*>(scales.data),
-                scale_plane * terms, terms, code_bytes, scale_plane};
+                scale_bytes * terms, terms, code_bytes, scale_bytes, code_bytes * terms};
     }
-    // The tiled layout addresses whole tiles, so the scale plane is allocated for the padded token
-    // count: at most 255 tokens of scales, under 0.3 MiB on the widest registered K, and paid
-    // whichever layout the quantizer then writes.
-    const std::size_t scale_bytes = nvfp4_a4_checked_bytes(
-        nvfp4_a4_padded_tokens(tokens), static_cast<std::size_t>(input_rows) / 16);
     const DeviceSpan codes  = arena.alloc_bytes(code_bytes, 256);
     const DeviceSpan scales = arena.alloc_bytes(scale_bytes, 256);
     return {static_cast<std::uint8_t*>(codes.data), static_cast<std::uint8_t*>(scales.data),
-            scale_bytes};
+            scale_bytes, 1, 0, 0, code_bytes};
 }
 
 inline std::size_t nvfp4_a4_workspace_capacity_bytes(std::int32_t tokens, std::int32_t input_rows,
@@ -87,8 +86,8 @@ inline std::size_t nvfp4_a4_workspace_capacity_bytes(std::int32_t tokens, std::i
 // reciprocal_quotient selects the reciprocal-multiply quotient formulation. It is measured
 // faster only on latency-bound small grids; callers opt in explicitly per measured route and
 // the default keeps historical division behavior. A workspace with more than one term is quantized
-// as the A4 residual profile (row-major only): plane 0 holds the A4 encoding, and each later plane
-// the NVFP4 encoding of what the earlier ones left.
+// as the A4 residual profile (row-major or 128-token tiled): plane 0 holds the A4 encoding, and each
+// later plane the NVFP4 encoding of what the earlier ones left.
 void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Workspace workspace,
                               Nvfp4ScaleLayout layout, cudaStream_t stream,
                               bool reciprocal_quotient = false);

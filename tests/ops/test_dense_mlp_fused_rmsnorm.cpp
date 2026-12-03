@@ -5,9 +5,9 @@
 // LinearPolicy::AllowA4Residual (verification rounds, 5-96 columns): two row-major planes, every gate/up and down
 // tile, full and ragged, and two widths captured in a CUDA Graph. LinearPolicy::AllowA4 (prompt calls of 129 columns
 // or more): one plane, x's scales in 256-token tiles (the gate/up projection's TMA tile) and the product's in the
-// layout the down projection reads at that width (row-major MMA tiles to 512 columns, 256-token tiles above); the
-// tiled planes are compared over their padded tokens, whose scales both writers zero (the fused planes are filled
-// with 0xA5 first). Three widths also repeat under a side stream's traffic (verify_repeatable).
+// layout the down projection reads at that width (row-major MMA tiles to 512 columns, 256-token tiles above, codes
+// K-tile-major); the tiled planes are compared over their padded tokens, whose codes and scales both writers zero (the
+// fused planes are filled with 0xA5 first). Three widths also repeat under a side stream's traffic (verify_repeatable).
 #include "ops/op_family.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
@@ -64,23 +64,22 @@ int compare_bytes(const std::string& label, const void* reference, const void* f
     return 1;
 }
 
-// The planes' written bytes: each term's codes over `tokens` columns and scales over `scale_tokens` (the padded
-// count for a tiled plane).
+// The planes' written bytes: each term's codes and scales over `written` columns (the padded count for a tiled plane).
 int compare_planes(const std::string& label, const detail::Nvfp4A4Workspace& reference,
-                   const detail::Nvfp4A4Workspace& fused, int tokens, int scale_tokens, int k, int terms) {
+                   const detail::Nvfp4A4Workspace& fused, int written, int k, int terms) {
     int failures = 0;
     for (int term = 0; term < terms; ++term) {
         const std::string suffix = " term " + std::to_string(term);
         failures += compare_bytes(label + " codes" + suffix, reference.codes + term * reference.code_plane,
-                                  fused.codes + term * fused.code_plane, static_cast<std::size_t>(tokens) * k / 2);
+                                  fused.codes + term * fused.code_plane, static_cast<std::size_t>(written) * k / 2);
         failures += compare_bytes(label + " scales" + suffix, reference.scales + term * reference.scale_plane,
-                                  fused.scales + term * fused.scale_plane,
-                                  static_cast<std::size_t>(scale_tokens) * k / 16);
+                                  fused.scales + term * fused.scale_plane, static_cast<std::size_t>(written) * k / 16);
     }
     return failures;
 }
 
-void poison_scales(const detail::Nvfp4A4Workspace& planes) {
+void poison_planes(const detail::Nvfp4A4Workspace& planes) {
+    cuda_check(cudaMemset(planes.codes, 0xA5, planes.code_bytes), "poison codes");
     cuda_check(cudaMemset(planes.scales, 0xA5, planes.scale_bytes), "poison scales");
 }
 
@@ -123,8 +122,8 @@ int run_case(const Weight& gate_up, const Weight& down, int tokens, ops::LinearP
         const auto h_fused = detail::allocate_nvfp4_a4_workspace(reference_workspace, tokens, kIntermediate, terms);
         if (prompt) {
             const auto down_layout = detail::nvfp4_linear_add_a4_scale_layout(tokens);
-            poison_scales(x_fused);
-            poison_scales(h_fused);
+            poison_planes(x_fused);
+            poison_planes(h_fused);
             detail::launch_nvfp4_a4_quantize(hidden, gate_up, x_ref, detail::Nvfp4ScaleLayout::Tiled256, nullptr);
             detail::launch_nvfp4_a4_quantize(product, down, h_ref, down_layout, nullptr);
             detail::launch_nvfp4_rmsnorm_a4_quantize_tiled(reference, gain, kEps, gate_up.input_scale_divisor,
@@ -133,11 +132,10 @@ int run_case(const Weight& gate_up, const Weight& down, int tokens, ops::LinearP
                 detail::nvfp4_a4_operands(gate_up, x_ref, tokens, detail::Nvfp4ScaleLayout::Tiled256), h_fused,
                 down.input_scale_divisor, down_layout, nullptr);
             cuda_synchronize();
-            const int padded      = detail::nvfp4_a4_padded_tokens(tokens);
-            const int down_scales = down_layout == detail::Nvfp4ScaleLayout::RowMajor ? tokens : padded;
-            failures += compare_planes("norm plane" + suffix, x_ref, x_fused, tokens, padded, kHidden, 1);
-            failures += compare_planes("SwiGLU product plane" + suffix, h_ref, h_fused, tokens, down_scales,
-                                       kIntermediate, 1);
+            const int padded       = detail::nvfp4_a4_padded_tokens(tokens);
+            const int down_written = down_layout == detail::Nvfp4ScaleLayout::RowMajor ? tokens : padded;
+            failures += compare_planes("norm plane" + suffix, x_ref, x_fused, padded, kHidden, 1);
+            failures += compare_planes("SwiGLU product plane" + suffix, h_ref, h_fused, down_written, kIntermediate, 1);
         } else {
             detail::launch_nvfp4_a4_quantize(hidden, gate_up, x_ref, detail::Nvfp4ScaleLayout::RowMajor, nullptr);
             detail::launch_nvfp4_a4_quantize(product, down, h_ref, detail::Nvfp4ScaleLayout::RowMajor, nullptr);
@@ -146,9 +144,8 @@ int run_case(const Weight& gate_up, const Weight& down, int tokens, ops::LinearP
             detail::nvfp4_linear_swiglu_a4_residual_planes_launch(gate_up, x_ref, h_fused, down.input_scale_divisor,
                                                                   tokens, nullptr);
             cuda_synchronize();
-            failures += compare_planes("norm planes" + suffix, x_ref, x_fused, tokens, tokens, kHidden, kTerms);
-            failures += compare_planes("SwiGLU product planes" + suffix, h_ref, h_fused, tokens, tokens,
-                                       kIntermediate, kTerms);
+            failures += compare_planes("norm planes" + suffix, x_ref, x_fused, tokens, kHidden, kTerms);
+            failures += compare_planes("SwiGLU product planes" + suffix, h_ref, h_fused, tokens, kIntermediate, kTerms);
         }
     }
     ops::linear_add(product, down, reference, policy, reference_workspace, nullptr);

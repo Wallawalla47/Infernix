@@ -23,9 +23,9 @@ static_assert(kPairsPerThread == 10);
 
 // The sum and Offset epilogue deliberately use the D=5120 RMSNorm launcher's pair ownership,
 // accumulation order, reduction, and BF16 store rounding. The shared row is the exact BF16 image
-// which the standalone quantizer would read from the intermediate global allocation. The scales go
-// to the tiled plane the TMA route reads; a token past the real count is a tile's padding and gets
-// zero scales, as the standalone quantizer writes them. With StoreNormalized (a LoRA adapter's form,
+// which the standalone quantizer would read from the intermediate global allocation. The codes and
+// scales go to the tiled plane the TMA route reads; a token past the real count is a tile's padding
+// and gets zero codes and scales, as the standalone quantizer writes them. With StoreNormalized (a LoRA adapter's form,
 // whose shrink reads h) the staged row is also stored to `normalized` ([T][5120]): the bytes
 // rmsnorm() writes.
 template <Nvfp4ScaleLayout Layout, bool StoreNormalized>
@@ -39,6 +39,8 @@ __device__ __forceinline__ void rmsnorm_nvfp4_quantize_body(
     constexpr int kGroupsPerRow = Geometry::kGroupsPerRow;
     if (token >= tokens) {
         for (int group = thread; group < kGroupsPerRow; group += kBlock) {
+            store_vec(codes + nvfp4_tiled_code_offset<Layout>(token, group, Geometry::kCodeBytesPerRow),
+                      make_uint2(0U, 0U));
             scales[nvfp4_tiled_scale_offset<Geometry, Layout>(token, group)] = 0;
         }
         return;
@@ -83,9 +85,8 @@ __device__ __forceinline__ void rmsnorm_nvfp4_quantize_body(
     for (int group = thread; group < kGroupsPerRow; group += kBlock) {
         const Nvfp4QuantizedK16 quantized =
             quantize_nvfp4_k16(staged_bf16 + group * 16, input_scale_divisor);
-        auto* code_destination =
-            codes + static_cast<std::int64_t>(token) * Geometry::kCodeBytesPerRow + group * 8;
-        store_vec(code_destination, make_uint2(quantized.codes_lo, quantized.codes_hi));
+        store_vec(codes + nvfp4_tiled_code_offset<Layout>(token, group, Geometry::kCodeBytesPerRow),
+                  make_uint2(quantized.codes_lo, quantized.codes_hi));
         scales[nvfp4_tiled_scale_offset<Geometry, Layout>(token, group)] = quantized.scale;
     }
 }
@@ -121,8 +122,9 @@ void launch_quantize(const Tensor& residual, const Tensor& norm_weight, float ep
                      void* normalized) {
     const std::int32_t tokens = residual.ne[1];
     const int padded          = nvfp4_a4_padded_tokens(tokens, Layout);
-    if (static_cast<std::size_t>(padded) * Geometry::kGroupsPerRow > workspace.scale_bytes) {
-        throw std::logic_error("fused rmsnorm NVFP4 quantize: scale plane is too small");
+    if (static_cast<std::size_t>(padded) * Geometry::kGroupsPerRow > workspace.scale_bytes ||
+        static_cast<std::size_t>(padded) * Geometry::kCodeBytesPerRow > workspace.code_bytes) {
+        throw std::logic_error("fused rmsnorm NVFP4 quantize: code or scale plane is too small");
     }
     if (normalized != nullptr) {
         rmsnorm_nvfp4_quantize_store_kernel<Layout><<<padded, kBlock, 0, stream>>>(
