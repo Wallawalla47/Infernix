@@ -124,6 +124,59 @@ private:
     bool escaped_                = false; // the previous byte was a backslash outside a span
 };
 
+// The one reader of where a call opens in generated text: the model's `<tool_call>` token, unless it is quoted in
+// Markdown code; on free output also the wrapper-less agent-harness openers spelled in the text (`<function=`,
+// `<invoke `, `<function_calls>` and their variants), unless quoted in code or right after a `<tool_call>` that is text
+// (spelled with ordinary tokens, or a quoted token), whose wrapper they belong to. Whitespace that may precede a
+// marker is held, so it joins the region a marker opens; bytes that may begin a bare marker are held until the marker
+// is complete or refuted. The streamed decoder, the whole-output parse with its retries and the recovery of calls
+// from open thinking all read openers with it, so every reading opens a call at the same bytes.
+class CallMarkers {
+public:
+    enum class Open : std::uint8_t {
+        None,  // the byte is text, or held
+        Token, // the model's token at this byte opens a call: the region is held(), then this byte onward
+        Bare,  // the bare marker this byte completes opens a call: the region is held(), which ends with the marker
+    };
+
+    // `bare`: read the bare openers (free output). `quotes`: a marker inside Markdown code is text (an answer's; open
+    // thinking is not read for code). `code`: the code state of the text before.
+    explicit CallMarkers(bool bare = false, bool quotes = true, MarkdownCodeTracker code = {}) noexcept
+        : code_(code), bare_(bare), quotes_(quotes) {}
+
+    // The next byte; `token`: the model's `<tool_call>` token starts at it. Bytes it releases as text are appended
+    // to `text` (when not null), in order.
+    Open step(char byte, bool token, std::string* text);
+    // The caller declines the call that just opened (a whole-output parse whose region did not parse): what was held
+    // is text, then `token_bytes`, a declined token's own bytes, which the caller does not step again (a bare
+    // marker's bytes are held already). Openers are then read with `bare`. A declined token is the model's, so the
+    // bare marker right after it is not inside a text wrapper.
+    void decline(bool bare, std::string_view token_bytes, std::string* text);
+
+    // The held bytes: whitespace, then a possible (or, after Open::Bare, the complete) bare marker.
+    [[nodiscard]] std::string_view held() const noexcept { return held_; }
+    [[nodiscard]] std::string take_held() noexcept;
+    // The held bytes that may begin a bare marker.
+    [[nodiscard]] std::size_t held_marker() const noexcept { return marker_; }
+    // The code state of the released text (held bytes excluded).
+    [[nodiscard]] const MarkdownCodeTracker& code() const noexcept { return code_; }
+
+private:
+    void release(std::string_view bytes, std::string* text);
+    void release_held(std::string* text);
+    [[nodiscard]] bool quoted() const;
+    [[nodiscard]] bool after_text_wrapper() const noexcept;
+
+    MarkdownCodeTracker code_;
+    std::string held_;
+    std::size_t marker_ = 0;
+    // The last released bytes, enough to see a `<tool_call>` that is text.
+    std::array<char, 11> tail_{};
+    std::uint8_t tail_size_ = 0;
+    bool bare_              = false;
+    bool quotes_            = true;
+};
+
 // Parse Qwen's XML-like tool-call format. In tolerant mode, a complete function call is
 // recovered even when the model adds malformed wrapper markup, a trailing suffix, or stops at
 // its output budget before the closing tags; the strict parser keeps its all-or-nothing
@@ -159,9 +212,7 @@ public:
     ToolCallOutputDecoder(ToolCallOutputDecoder&&) noexcept;
     ToolCallOutputDecoder& operator=(ToolCallOutputDecoder&&) noexcept;
 
-    [[nodiscard]] bool in_tool_region() const noexcept {
-        return saw_tool_marker_ || !pending_tag_.empty();
-    }
+    [[nodiscard]] bool in_tool_region() const noexcept { return saw_tool_marker_ || markers_.held_marker() != 0; }
     // Feeds the next bytes of the generated content stream; `tool_call_tokens` are relative to
     // this piece. A token's bytes may continue in the next piece.
     [[nodiscard]] std::string feed(GeneratedText content);
@@ -183,16 +234,12 @@ private:
     std::shared_ptr<const ToolCallOutputContract> contract_;
     // The constrained route's calls, read as they arrive from the region's first token.
     std::unique_ptr<ConstrainedToolStream> stream_;
-    std::string trailing_whitespace_;
+    // Where a call opens in the fed text (the bytes it holds publish as text or begin the region).
+    CallMarkers markers_;
     std::string tool_region_;
     // Offsets in tool_region_ at which a `<tool_call>` token starts.
     std::vector<std::size_t> region_tool_calls_;
-    std::string pending_tag_;
-    // The last published bytes, enough to see a `<tool_call>` spelled with ordinary tokens.
-    std::string published_tail_;
-    // The code state of the text fed before the next byte, and of the text before the tool
-    // region (the state its parse starts from).
-    MarkdownCodeTracker code_;
+    // The code state of the text before the tool region (the state its parse starts from).
     MarkdownCodeTracker region_code_;
     std::size_t max_tool_name_length_        = 0;
     bool tolerant_                           = false;

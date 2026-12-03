@@ -226,22 +226,6 @@ bool matches_bare_marker(std::string_view text) {
     return false;
 }
 
-// The first bare marker at or after `from`, or npos.
-std::size_t find_bare_marker(std::string_view text, std::size_t from) {
-    std::size_t earliest = std::string_view::npos;
-    for (const auto& marker : kBareToolMarkers) {
-        const std::size_t found = text.find(marker, from);
-        if (found < earliest) { earliest = found; }
-    }
-    return earliest;
-}
-
-// The first `<tool_call>` token at or after `from`, or npos. Offsets are ascending.
-std::size_t next_tool_call_token(std::span<const std::size_t> tokens, std::size_t from) {
-    const auto found = std::lower_bound(tokens.begin(), tokens.end(), from);
-    return found == tokens.end() ? std::string_view::npos : *found;
-}
-
 bool valid_function_name(std::string_view name, std::size_t max_name_length) {
     if (name.empty() || name.size() > max_name_length) { return false; }
     return std::all_of(name.begin(), name.end(), [](char byte) {
@@ -1224,36 +1208,45 @@ ParsedToolCallOutput fallback(std::string_view text, ToolCallParseDiagnostics di
     return out;
 }
 
-// Where a `<tool_call>` spelling that ends right before `at` (only format whitespace between)
-// starts; npos when none does.
-std::size_t wrapper_before(std::string_view text, std::size_t at) {
-    std::size_t end = at;
-    while (end != 0 && is_format_whitespace(text[end - 1])) { --end; }
-    if (end < kToolCallOpen.size() || text.substr(end - kToolCallOpen.size(), kToolCallOpen.size()) != kToolCallOpen) {
+// The candidate call regions of a whole output, in order, as CallMarkers opens them: each next() is the start of the
+// next opener; after a candidate whose region does not parse, retry() declines it and reads on.
+class CallCandidates {
+public:
+    CallCandidates(GeneratedText output, CallMarkers markers) : output_(output), markers_(std::move(markers)) {}
+
+    // The next opener's offset, or npos at the end of the output.
+    std::size_t next() {
+        const std::span<const std::size_t> tokens = output_.tool_call_tokens;
+        for (; pos_ < output_.text.size(); ++pos_) {
+            while (token_ < tokens.size() && tokens[token_] < pos_) { ++token_; }
+            const bool token = token_ < tokens.size() && tokens[token_] == pos_;
+            open_            = markers_.step(output_.text[pos_], token, nullptr);
+            if (open_ == CallMarkers::Open::Token) { return pos_; }
+            if (open_ == CallMarkers::Open::Bare) { return pos_ + 1 - markers_.held_marker(); }
+        }
         return std::string_view::npos;
     }
-    return end - kToolCallOpen.size();
-}
 
-// A bare opener right after a `<tool_call>` spelled with ordinary tokens belongs to that spelled
-// wrapper, which is text.
-bool after_spelled_wrapper(GeneratedText output, std::size_t at) {
-    const std::size_t wrapper = wrapper_before(output.text, at);
-    return wrapper != std::string_view::npos &&
-           !std::binary_search(output.tool_call_tokens.begin(), output.tool_call_tokens.end(), wrapper);
-}
-
-// The first call opener at or after `from`: a `<tool_call>` token, or for free output a bare
-// marker spelled in the text.
-std::size_t next_call_marker(GeneratedText output, const Contract& contract, std::size_t from) {
-    const std::size_t token = next_tool_call_token(output.tool_call_tokens, from);
-    if (contract.constrained) { return token; }
-    std::size_t bare = find_bare_marker(output.text, from);
-    while (bare < token && after_spelled_wrapper(output, bare)) {
-        bare = find_bare_marker(output.text, bare + 1);
+    // Declines the last candidate and returns the next; `bare`: whether bare openers are still candidates.
+    std::size_t retry(bool bare) {
+        if (open_ == CallMarkers::Open::Token) {
+            const std::string_view token = output_.text.substr(pos_, kToolCallOpen.size());
+            markers_.decline(bare, token, nullptr);
+            pos_ += token.size();
+        } else {
+            markers_.decline(bare, {}, nullptr);
+            ++pos_;
+        }
+        return next();
     }
-    return std::min(token, bare);
-}
+
+private:
+    GeneratedText output_;
+    CallMarkers markers_;
+    std::size_t pos_            = 0;
+    std::size_t token_          = 0;
+    CallMarkers::Open open_     = CallMarkers::Open::None;
+};
 
 // The published calls whose arguments leave out a property their declared tool requires (undeclared names under
 // open_names have no schema to read).
@@ -1286,7 +1279,9 @@ void publish_structured_calls(ParsedToolCallOutput& out, const std::vector<RawTo
 ParsedToolCallOutput parse_open_reasoning_calls(GeneratedText reasoning,
                                                 std::size_t max_tool_name_length,
                                                 const Contract& contract) {
-    std::size_t candidate = next_call_marker(reasoning, contract, 0);
+    // Thinking is not read for Markdown code, and every later opener is a candidate.
+    CallCandidates candidates(reasoning, CallMarkers(!contract.constrained, false));
+    std::size_t candidate = candidates.next();
     while (candidate != std::string_view::npos) {
         std::vector<RawToolCall> calls;
         QwenToolRegionParser parser(reasoning.text.substr(candidate), reasoning.tool_call_tokens,
@@ -1298,7 +1293,7 @@ ParsedToolCallOutput parse_open_reasoning_calls(GeneratedText reasoning,
             publish_structured_calls(out, calls, parser.duplicate_parameters_repaired(), contract);
             return out;
         }
-        candidate = next_call_marker(reasoning, contract, candidate + 1);
+        candidate = candidates.retry(!contract.constrained);
     }
     return {};
 }
@@ -1311,6 +1306,90 @@ void append_json_string_body(std::string& out, std::string_view text) {
 }
 
 } // namespace
+
+CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
+    if (token) {
+        // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
+        if (marker_ != 0) { release_held(text); }
+        if (!quoted()) { return Open::Token; }
+        // Quoted: its bytes continue as ordinary text below.
+    }
+    if (marker_ != 0) {
+        held_.push_back(byte);
+        ++marker_;
+        const std::string_view tag = std::string_view(held_).substr(held_.size() - marker_);
+        if (matches_bare_marker(tag)) {
+            // Quoted, or inside a `<tool_call>` that is text: text.
+            if (quoted() || after_text_wrapper()) {
+                release_held(text);
+                return Open::None;
+            }
+            return Open::Bare;
+        }
+        if (is_prefix_of_bare_marker(tag)) { return Open::None; }
+        // Release the bytes before this one; the byte itself may begin the next marker.
+        held_.pop_back();
+        release_held(text);
+    }
+    if (byte == '<' && bare_) {
+        held_.push_back(byte);
+        marker_ = 1;
+    } else if (is_format_whitespace(byte)) {
+        held_.push_back(byte);
+    } else {
+        release_held(text);
+        release(std::string_view(&byte, 1), text);
+    }
+    return Open::None;
+}
+
+void CallMarkers::decline(bool bare, std::string_view token_bytes, std::string* text) {
+    release_held(text);
+    release(token_bytes, text);
+    if (!token_bytes.empty()) { tail_size_ = 0; }
+    bare_ = bare;
+}
+
+std::string CallMarkers::take_held() noexcept {
+    std::string held = std::move(held_);
+    held_.clear();
+    marker_ = 0;
+    return held;
+}
+
+void CallMarkers::release(std::string_view bytes, std::string* text) {
+    if (bytes.empty()) { return; }
+    if (text != nullptr) { text->append(bytes); }
+    if (quotes_) { code_.feed(bytes); }
+    if (bytes.size() >= tail_.size()) {
+        std::copy(bytes.end() - static_cast<std::ptrdiff_t>(tail_.size()), bytes.end(), tail_.begin());
+        tail_size_ = static_cast<std::uint8_t>(tail_.size());
+        return;
+    }
+    const std::size_t keep = std::min<std::size_t>(tail_size_, tail_.size() - bytes.size());
+    if (keep != tail_size_) {
+        std::copy(tail_.begin() + (tail_size_ - keep), tail_.begin() + tail_size_, tail_.begin());
+    }
+    std::copy(bytes.begin(), bytes.end(), tail_.begin() + static_cast<std::ptrdiff_t>(keep));
+    tail_size_ = static_cast<std::uint8_t>(keep + bytes.size());
+}
+
+void CallMarkers::release_held(std::string* text) {
+    release(held_, text);
+    held_.clear();
+    marker_ = 0;
+}
+
+bool CallMarkers::quoted() const {
+    if (!quotes_) { return false; }
+    MarkdownCodeTracker before_marker = code_;
+    before_marker.feed(std::string_view(held_).substr(0, held_.size() - marker_));
+    return before_marker.in_code();
+}
+
+bool CallMarkers::after_text_wrapper() const noexcept {
+    return std::string_view(tail_.data(), tail_size_) == kToolCallOpen;
+}
 
 // The constrained route's calls, read once as the grammar emits them (its canonical framing, read by
 // CallFraming, as the grammar's companion reads it). Each call's arguments JSON is published as it is
@@ -1574,29 +1653,10 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
                                                  bool tolerant, MarkdownCodeTracker code,
                                                  bool cut_short) {
     const std::string_view source = output.text;
-    // A marker inside Markdown code is a quoted example, never a call, on the constrained route too
-    // (its grammar keeps such a token in the answer text). Candidates only move forward, so the
-    // tracker reads each byte once.
-    std::size_t tracked = 0;
-    const auto quoted   = [&](std::size_t at) {
-        code.feed(source.substr(tracked, at - tracked));
-        tracked = at;
-        return code.in_code();
-    };
-    // A bare opener right after a quoted `<tool_call>` token belongs to that wrapper, which is text,
-    // as after one spelled with ordinary tokens (the streamed decoder sees only the spelling).
-    std::size_t quoted_token = std::string::npos;
-    const auto skipped       = [&](std::size_t at) {
-        const bool token = std::binary_search(output.tool_call_tokens.begin(), output.tool_call_tokens.end(), at);
-        if (!token && quoted_token != std::string::npos && wrapper_before(source, at) == quoted_token) { return true; }
-        if (!quoted(at)) { return false; }
-        if (token) { quoted_token = at; }
-        return true;
-    };
-    std::size_t candidate = next_call_marker(output, contract, 0);
-    while (candidate != std::string::npos && skipped(candidate)) {
-        candidate = next_call_marker(output, contract, candidate + 1);
-    }
+    // A marker inside Markdown code is a quoted example, never a call, on the constrained route too (its grammar
+    // keeps such a token in the answer text); free output also opens calls at bare markers.
+    CallCandidates candidates(output, CallMarkers(!contract.constrained, true, code));
+    std::size_t candidate = candidates.next();
     if (candidate == std::string::npos) { return fallback(source); }
 
     ParsedToolCallOutput out;
@@ -1631,10 +1691,7 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
         }
         // Retries move only to a later `<tool_call>` token: the markup nested inside a failed
         // region (its `<function=...>` or `<invoke>`) must not re-read a truncated call.
-        candidate = next_tool_call_token(output.tool_call_tokens, candidate + 1);
-        while (candidate != std::string::npos && quoted(candidate)) {
-            candidate = next_tool_call_token(output.tool_call_tokens, candidate + 1);
-        }
+        candidate = candidates.retry(false);
     }
     if (accepted == std::string::npos) {
         // No region parsed. A truncated tail that kept no call carries no arguments either, so
@@ -1657,8 +1714,8 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
 
 ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
                                              std::size_t max_tool_name_length, bool tolerant)
-    : contract_(std::move(contract)), max_tool_name_length_(max_tool_name_length),
-      tolerant_(tolerant) {}
+    : contract_(std::move(contract)), markers_(contract_ && !contract_->constrained),
+      max_tool_name_length_(max_tool_name_length), tolerant_(tolerant) {}
 
 ToolCallOutputDecoder::~ToolCallOutputDecoder()                                          = default;
 ToolCallOutputDecoder::ToolCallOutputDecoder(ToolCallOutputDecoder&&) noexcept            = default;
@@ -1688,91 +1745,33 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         return {};
     }
 
-    // Constrained output opens calls only with the token its grammar emits; free output also
-    // reads the bare agent-harness openers by their spelling.
-    const bool bare_markers = !contract_->constrained;
+    // The bytes CallMarkers releases are text; the region it opens starts with the bytes it held. A marker inside
+    // Markdown code is quoted text on both routes: the constrained grammar keeps such a `<tool_call>` token in the
+    // answer text (tool_grammar.cpp).
     std::string visible;
-    // Every published byte also feeds the code tracker; the held whitespace joins it when it is
-    // published, so the tracker always describes the text before the held bytes.
-    const auto publish = [&](std::string_view bytes) {
-        visible.append(bytes);
-        code_.feed(bytes);
-        published_tail_.append(bytes);
-        if (published_tail_.size() > kToolCallOpen.size()) {
-            published_tail_.erase(0, published_tail_.size() - kToolCallOpen.size());
-        }
-    };
-    const auto publish_held = [&] {
-        publish(trailing_whitespace_);
-        trailing_whitespace_.clear();
-        publish(pending_tag_);
-        pending_tag_.clear();
-    };
-    // A marker inside Markdown code is quoted text, on both routes: the constrained grammar keeps
-    // such a `<tool_call>` token in the answer text (tool_grammar.cpp).
-    const auto quoted = [&] {
-        MarkdownCodeTracker before_marker = code_;
-        before_marker.feed(trailing_whitespace_);
-        return before_marker.in_code();
-    };
-    const auto open_region = [&] {
-        region_code_ = code_;
-        tool_region_ = std::move(trailing_whitespace_);
-        trailing_whitespace_.clear();
-        tool_region_.append(pending_tag_);
-        pending_tag_.clear();
-        saw_tool_marker_ = true;
-    };
     auto token = content.tool_call_tokens.begin();
     for (std::size_t index = 0; index < text.size(); ++index) {
         while (token != content.tool_call_tokens.end() && *token < index) { ++token; }
-        if (token != content.tool_call_tokens.end() && *token == index) {
-            // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
-            if (!pending_tag_.empty()) { publish_held(); }
-            if (!quoted()) {
-                open_region();
-                append_region(content, index);
-                // A constrained region opens only at the token its grammar emits.
-                if (contract_->constrained) {
-                    stream_ = std::make_unique<ConstrainedToolStream>(*contract_);
-                    const std::size_t first = region_tool_calls_.front();
-                    std::vector<std::size_t> tokens;
-                    for (const std::size_t at : region_tool_calls_) { tokens.push_back(at - first); }
-                    stream_->feed(std::string_view(tool_region_).substr(first), tokens);
-                }
-                break;
-            }
-            // Quoted: its bytes continue as ordinary text below.
+        const bool at_token = token != content.tool_call_tokens.end() && *token == index;
+        const CallMarkers::Open open = markers_.step(text[index], at_token, &visible);
+        if (open == CallMarkers::Open::None) { continue; }
+        region_code_     = markers_.code();
+        tool_region_     = markers_.take_held();
+        saw_tool_marker_ = true;
+        if (open == CallMarkers::Open::Bare) {
+            append_region(content, index + 1);
+            break;
         }
-
-        const char byte = text[index];
-        if (!pending_tag_.empty()) {
-            pending_tag_.push_back(byte);
-            if (matches_bare_marker(pending_tag_)) {
-                // Quoted, or inside a `<tool_call>` spelled with ordinary tokens: text.
-                if (quoted() || published_tail_ == kToolCallOpen) {
-                    publish_held();
-                    continue;
-                }
-                open_region();
-                append_region(content, index + 1);
-                break;
-            }
-            if (is_prefix_of_bare_marker(pending_tag_)) { continue; }
-            // Publish the bytes before this one; the byte itself may start the next marker.
-            pending_tag_.pop_back();
-            publish_held();
+        append_region(content, index);
+        // A constrained region opens only at the token its grammar emits.
+        if (contract_->constrained) {
+            stream_ = std::make_unique<ConstrainedToolStream>(*contract_);
+            const std::size_t first = region_tool_calls_.front();
+            std::vector<std::size_t> tokens;
+            for (const std::size_t at : region_tool_calls_) { tokens.push_back(at - first); }
+            stream_->feed(std::string_view(tool_region_).substr(first), tokens);
         }
-
-        if (byte == '<' && bare_markers) {
-            pending_tag_.push_back(byte);
-        } else if (is_format_whitespace(byte)) {
-            trailing_whitespace_.push_back(byte);
-        } else {
-            publish(trailing_whitespace_);
-            trailing_whitespace_.clear();
-            publish(std::string_view(&byte, 1));
-        }
+        break;
     }
     const auto suppressed = std::min(continuation_withheld_bytes_, visible.size());
     visible.erase(0, suppressed);
@@ -1811,8 +1810,7 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "tool continuation must contain no completed calls");
     }
-    continuation_withheld_bytes_ =
-        trailing_whitespace_.size() + pending_tag_.size() + tool_region_.size();
+    continuation_withheld_bytes_ = markers_.held().size() + tool_region_.size();
 }
 
 ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reason,
@@ -1866,17 +1864,14 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         // The parser reports the held bytes before the accepted structured region, which are the
         // bytes after an earlier quoted marker that this decoder has not published yet.
         std::string content = std::move(parsed.content);
-        trailing_whitespace_.clear();
+        (void)markers_.take_held();
         tool_region_.clear();
-        pending_tag_.clear();
         return Terminal{.content     = std::move(content),
                         .tool_calls  = std::move(parsed.tool_calls),
                         .diagnostics = parsed.diagnostics};
     }
 
-    std::string tail = std::move(trailing_whitespace_);
-    tail.append(pending_tag_);
-    pending_tag_.clear();
+    std::string tail = markers_.take_held();
     tail += tool_region_;
     tail.erase(0, std::min(continuation_withheld_bytes_, tail.size()));
     continuation_withheld_bytes_ = 0;
