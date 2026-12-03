@@ -9965,8 +9965,12 @@ graph, attention and merge, medians of 50, RTX 5090, two off/on pairs each way.
   −9.4 % at 8K and W = 3 / 4 / 5 / 8 (W = 4 inside spread), with the unchanged INT8 control level
   at 8K. At 128K NVFP4 read −7.2 / −13.3 / −6.7 / −12.0 %, but the INT8 control, whose code did not
   change, also read −3.7 to −7.6 % at W = 1, 3 and 4 in both runs: about one ~2 µs step of the
-  bench's timer. So the 128K figures overstate by up to that much. The effect on decode end to end
-  was not measured (estimate: ~2 µs × 15 layers a round at W ≥ 3, ~0.3 %).
+  bench's timer. So the 128K figures overstate by up to that much. Below the 2,048-token budget
+  (dense attention, fewer tokens a split) it was timed too, since the routing acts at every context:
+  NVFP4 at W = 3-8 changed −10 to −13 % at 1K, −8 to −13 % at 2K and −6 to −14 % at 4K, with the
+  INT8 control level at W ≥ 3. W = 1-2 run the same instance in both builds, yet single cells read
+  up to +8 %: one ~1 µs timer step, this bench's floor. The effect on decode end to end was not
+  measured (estimate: ~2 µs × 15 layers a round at W ≥ 3, ~0.3 %).
 
 ### 19.3.15 Every Infernix KV profile on Flash-Next (2026-10-06)
 
