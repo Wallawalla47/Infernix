@@ -408,8 +408,14 @@ int test_responses(ScriptedBackend& backend, const test::LoopbackServer& server)
     backend.script([](int) { return generation({kResponsesSearch}, {}, infernix::FinishReason::Cancelled); });
     answer = request("search_cancelled", responses_body());
     items  = types(answer["output"]);
+    std::string search_status;
+    for (const Json& item : answer.value("output", Json::array())) {
+        if (item.value("type", "") == "tool_search_call") { search_status = item.value("status", ""); }
+    }
+    // The search never ran: its call Item is incomplete.
     failures += check(answer["status"] == "cancelled" && backend.runs() == 1 && backend.continuations() == 0 &&
-                          count(items, "tool_search_output") == 0,
+                          count(items, "tool_search_call") == 1 && count(items, "tool_search_output") == 0 &&
+                          search_status == "incomplete",
                       "responses: a cancelled generation holding a search " + answer.dump());
     failures += check_cancelled_stream(backend, server, "/v1/responses", responses_body(), kResponsesSearch, "responses",
                                        {"response.completed", "response.failed", "response.incomplete"},

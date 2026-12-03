@@ -1911,7 +1911,8 @@ deferred members and the named functions; unknown names load nothing. The respon
 after the generation's other call Items, and the next generation's Items follow. A search Item has
 no events of its own beyond `response.output_item.added` and `.done`. A Response that reaches the
 generation limit, or the request's `max_tool_calls` hosted searches, ends `completed` after its last
-searches; one whose budget or context runs out ends `incomplete`.
+searches; one whose budget or context runs out ends `incomplete`. A cancelled generation runs no search:
+its hosted `tool_search_call` Items are `incomplete`, with no `tool_search_output`.
 
 With `"execution":"client"`, the model sees the client's `description` and `parameters` (a default
 `query` string otherwise), and its call ends the Response as a `tool_search_call` Item carrying a

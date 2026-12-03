@@ -339,7 +339,9 @@ void append_round(BuiltOpenAIResponse& built, const OpenAIResponsesCreateRequest
 
     complete_call_ids(ids, request, round);
     for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
-        built.output_items.push_back(call_item(request, round, index, ids, "completed", false));
+        // A hosted search that never ran (its generation was cancelled, so the server ran none) is incomplete.
+        const bool unrun = call_kind(request, round, index) == CallKind::HostedSearch && hosted_search(round, index) == nullptr;
+        built.output_items.push_back(call_item(request, round, index, ids, unrun ? "incomplete" : "completed", false));
     }
     if (ids.cut_call) { built.output_items.push_back(*ids.cut_call); }
     for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
