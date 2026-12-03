@@ -94,7 +94,8 @@ std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     // Within the CPU split's width that one call stays chunk-major: its gated stream copies only what it routes and the
     // CPU serves the rest, where a walk streams every expert a layer lacks, from the SSD too. An agent turn that does
     // not echo its reply has this shape (a few thousand tokens and the generation opener's last call): prefill of 600-
-    // 3,000 new tokens took 0.40-0.93x the walk's time on Dense8 and FP4-Local (issue #77, design §19.3.42).
+    // 3,000 new tokens took 0.40-0.93x the walk's time on Dense8 and FP4-Local (issue #77, design §19.3.42), and
+    // 0.54-0.96x on IQ3_S (2026-12-03).
     if (one_then_last && split_policy_ && options_.prefill_cpu_split &&
         total <= static_cast<std::uint32_t>(split_columns())) {
         return first;

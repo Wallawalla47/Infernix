@@ -203,7 +203,10 @@ std::shared_ptr<const std::vector<std::int32_t>> tokens_containing(const std::ve
 
 // Threads one cold compile's token-mask pass runs on: a quarter of the hardware threads, at most 8, so a compile
 // beside an offloaded model's CPU expert team takes a minority of the cores. A 20-tool Qwen tool grammar on the
-// RTX 5090 machine (32 threads): 0.78 s on one thread, 0.14 s on 8, 0.11-0.13 s on 16 (QH-01, 2026-11-16).
+// RTX 5090 machine (32 threads): 0.78 s on one thread, 0.14 s on 8, 0.11-0.13 s on 16 (QH-01, 2026-11-16). Served
+// (FP4-Local, every expert in RAM, a neighbour decoding, 20 fresh tools, 2026-12-03): 0.35 s on 8 threads against
+// 2.34 s on one, the requester's first token ~1.0 s sooner; the neighbour's token gap rose 4-6.5 % while a compile
+// ran (~15-25 ms of its decode a new tool set), level on one thread.
 int grammar_compile_threads() {
     return static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 4U, 1U, 8U));
 }

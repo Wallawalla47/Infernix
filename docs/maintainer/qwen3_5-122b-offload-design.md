@@ -134,7 +134,9 @@ each arm twice in ABBA order; bf16 KV.
   RAM copies measured 4,887 CPU experts/s against ~10,300 for pinned RAM (not investigated).
 - **`--lossless` scoring** reads a streamed window's experts from the stream ring: 106 tok/s over four
   4,096-token windows (bf16 KV; no earlier figure at this route). Lossless decode 4.7 tok/s (5.1 in
-  the first slot, another prompt).
+  the first slot, another prompt); 5.5-5.9 tok/s on 2026-12-03 (release `windows-2026.12.02`, two runs of
+  three 128-token greedy replies), with the shared narrow and split-K products
+  ([lossless route](lossless-route.md#3a-the-route)).
 - **CPU ISA**: AVX-512 needs F, BW, VL and VNNI; the three CPU expert tests pass under Intel SDE 10.13.1
   (Sapphire Rapids) with avx512-vnni exercised, bit-identical to scalar.
 - **Memory, sampling defaults, `--lm-head-draft`, whole-pass workspace lending** as coded (§10, §11).

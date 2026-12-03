@@ -111,7 +111,9 @@ public:
 
 private:
     // The idle waits (idle_wait): the latency a request pays when it arrives at a waiting service without a
-    // wake() first, so both stay far below a decode step.
+    // wake() first, so both stay far below a decode step. Windows, FP4-Local (2026-12-03): a loaded server left idle
+    // takes 0.5-0.8 % of a core as a whole process, and decode is level with the waits before 2de5accbb / 1da0bdd54
+    // (those 0.998x at pp512 / pp4096 + tg256, within the runs' 1.2 % / 3.4 % spread).
     static constexpr std::uint32_t kIdleWaitUs     = 50;
     static constexpr std::uint32_t kIdleDeepWaitUs = 1000;
 

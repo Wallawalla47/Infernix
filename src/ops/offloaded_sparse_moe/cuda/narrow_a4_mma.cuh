@@ -50,7 +50,13 @@ struct Nmma4Shape {
 // Whether a call's W4A4 jobs take these kernels (launch_pass decides it): calls of at most kMaxColumns columns, which
 // have no wide jobs. (Wider calls' narrow jobs here instead of on the one-column kernels: op -12 to -44 %, but
 // FP4-Local's prefill measured 0.2-1.0 % slower at pp1024 and pp4096 in two of three blocks and level in the third,
-// 2026-11-02.)
+// 2026-11-02.) One-column calls stay here although the one-column kernels are a little faster alone (2026-12-03,
+// frames, cold L2, CUDA graph, same output: event medians 34.8 / 34.8 against 33.4 / 33.9 us; traced from the stage
+// kernel's start 31.7-31.8 against 31.0-31.1 us), because decode did not resolve it (infernix_bench --spec none, two
+// runs of each, the one-column kernels' tok/s over these: QAD 0.987x at 2K and 1.008x at 32K, Dense8 inside the
+// spread) and the row pairs at one column fell into bc8bd7da's slow state under VRAM pressure, which neither
+// measurement can see. Moving them back needs that probe (served Dense8, drafting on, another process taking 400 MiB,
+// fresh processes).
 inline bool a4_nmma_call(const MoeExpertSource& source, int columns, const moe::wide::ExpertsWorkspace& layout) {
     return source.activation == moe::ExpertActivation::kA4 && source.a4_shared_input && !ggml_bank(source) &&
            source.wide_a16 != moe::WideA16::kLossless && source.shape == moe::kFlashNextShape &&

@@ -12760,8 +12760,12 @@ The 300-token row is below the stream boundary, where the rule does not act, so 
 knock-on of the turns around it or unexplained. Cold prompts of 4,096 tokens plus a 6-250-token last call, where the
 rule acts on the call grid: 1.69 s -> 1.20-1.54 s on Dense8, and on the reproducible route all 12 replies were identical
 with the rule on and off. That disagrees with 2026-10-27's pp4125 ABBA, which measured the walk level with chunk-major
-(Dense8 1.000x, IQ3_S 0.999x); the two are not reconciled, and IQ3_S was not measured here. A 16K-token call and its
-narrow last call still walk, so §19.3.42's pp16413 gain is untouched.
+(Dense8 1.000x, IQ3_S 0.999x); the two are not reconciled. IQ3_S, measured 2026-12-03 (`ddc4cc2c0` with a switch
+for the rule, MTP auto, INT8 KV, rule off/on/on/off, the rule's engagement read from the expert-stream log, replies
+identical in every arm): turns of 600 / 1,500 / 3,000 new tokens on a 30K conversation prefilled in 0.54x / 0.73x /
+0.96x the walk's time with every expert in RAM and 0.56x / 0.73x / 0.87x with 24 GiB of experts in RAM; its cold
+4,096-token prompts were level (0.99x, with the rule streaming 7.7-8.0K experts against the walk's 13.5-13.8K), as the
+10-27 ABBA found, where Dense8's gained. A 16K-token call and its narrow last call still walk, so §19.3.42's pp16413 gain is untouched.
 
 **A wider split for NVFP4 banks with every expert held (2026-11-24, issue #77 follow-up; same bits).** Past 4,096 columns
 a resumed turn's call and its narrow last call walked, and an echoing client's single call took the blind stream: both

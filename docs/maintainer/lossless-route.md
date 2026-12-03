@@ -391,6 +391,13 @@ chunk, prefill or decode, the other requests or the prefix cache (whose snapshot
 copies; the file records the route); `infernix_inkling2_lossless_real_test` checks the cache form against the window
 form byte for byte. Sampling reads the FP32 logits; sampled requests draw by Gumbel-max.
 
+**Decode speed** (RTX 5090, `infernix-serve --lossless` from release `windows-2026.12.02`, one request, two runs of
+three short prompts with 128 greedy tokens each, the same replies in both, other CPU load on the machine at times,
+2026-12-03): Qwen3.5-122B-A10B NVFP4 (Ornith, every expert in RAM) 5.5-5.9 tok/s, Qwen3.8-27B NVFP4 4.8-4.9,
+Qwen3.8-Flash-Next Dense8 7.0-7.4, IQ3_S 8.9-9.0 and FP8 6.3-7.2 (the expert cache's hit rate 78 %, 93 % and 49 %).
+These include the shared narrow and split-K products (`6e3e3cf5e`, `38e1c1583`); no build before them was timed on
+these artifacts, so their share is not measured (the 122B's 4.7 tok/s is the only earlier figure).
+
 **Transcendental functions** (`src/ops/lossless/cr_math.cuh`): every one takes a binary32 argument, so
 its correct rounding is decidable: the double evaluation is accepted when both ends of its error
 interval round to the same binary32 (or BF16) value; otherwise the function is evaluated in
