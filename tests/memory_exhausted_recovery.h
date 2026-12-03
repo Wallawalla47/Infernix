@@ -425,6 +425,11 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
                 std::printf("   check %llu, request %d: %llu injected, %s\n", static_cast<unsigned long long>(count), i,
                             static_cast<unsigned long long>(infernix::testing::memory_exhausted_injections() - injected),
                             outcome.error.empty() ? "completed" : outcome.error.substr(0, 120).c_str());
+                // Any other error is a defect of its own, not a successful unit: moving on would pass it unseen, or,
+                // when the Engine it leaves refuses every later request, report it as a missed bound below.
+                failures += check(outcome.error.empty() || out_of_memory(outcome),
+                                  "check " + std::to_string(count) + ", request " + std::to_string(i) +
+                                      ": completed or failed with the shortage (got '" + outcome.error + "')");
                 if (!out_of_memory(outcome)) { break; }
                 ++refused;
             }
