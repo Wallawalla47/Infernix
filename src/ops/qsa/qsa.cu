@@ -500,8 +500,10 @@ constexpr int kAttentionWarps   = kAttentionThreads / 32;
 // reference order and does not depend on Group, the staging or the thread mapping: the score's fma
 // order over r and the butterfly, the tile's online-softmax update (an exact maximum, then l summed
 // serially in token order) and the in-order value fold, under the fixed split partition.
-template <KvCacheStorage Storage, int Group, bool Exact, int Stages>
-__global__ void __launch_bounds__(kAttentionThreads, 1)
+// `MinBlocks` 2 caps the registers at 64 so two CTAs share an SM (the NVFP4 decode launch past one wave):
+// the same arithmetic, so the same bits.
+template <KvCacheStorage Storage, int Group, bool Exact, int Stages, int MinBlocks = 1>
+__global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
     attention_kernel(const bf16* __restrict__ q, int heads, int kv_heads, PagedKVLayerView kv, QsaPageSpaces spaces,
                      const std::int32_t* __restrict__ tables, int table_stride,
                      const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
@@ -1034,9 +1036,7 @@ constexpr int kSmallCallColumns = 8;
 // - Wider calls: one wave of the decode kernel's CTAs (one 512-thread CTA per SM), at most 48 and at
 //   least 4 once split. A call that fills half the SMs unsplit takes the prompt route. Against the
 //   earlier 340-CTA / 33-split rule: 42-73 % faster at 43-85 columns (design §19.3.15).
-int attention_splits(int columns, const QsaGeometry& g) {
-    const int attended = g.budget + g.ratio - 1;
-    if (columns <= kSmallCallColumns) { return (attended + kTokenTile - 1) / kTokenTile; }
+int multiprocessors() {
     static const int sms = [] {
         int device = 0, count = 0;
         if (cudaGetDevice(&device) != cudaSuccess ||
@@ -1045,8 +1045,19 @@ int attention_splits(int columns, const QsaGeometry& g) {
         }
         return count;
     }();
-    const int splits = std::clamp(sms / (columns * g.kv_heads), 1, 48);
+    return sms;
+}
+
+int attention_splits(int columns, const QsaGeometry& g) {
+    const int attended = g.budget + g.ratio - 1;
+    if (columns <= kSmallCallColumns) { return (attended + kTokenTile - 1) / kTokenTile; }
+    const int splits = std::clamp(multiprocessors() / (columns * g.kv_heads), 1, 48);
     return splits == 1 ? 1 : std::max(splits, 4);
+}
+
+// Whether a grid of one CTA an SM runs past one wave.
+bool past_one_wave(const dim3& grid) {
+    return static_cast<long long>(grid.x) * grid.y * grid.z > multiprocessors();
 }
 
 struct Workspace {
@@ -1337,12 +1348,12 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     // A column attends to at most budget + ratio - 1 tokens (dense below the budget, selected blocks
     // and the open block above it), so this bounds every split's tiles.
     const int split_tokens = (geometry.budget + geometry.ratio - 1 + splits - 1) / splits;
-    const auto launch = [&]<KvCacheStorage Storage, int Group, bool Exact, int Stages>() {
+    const auto launch = [&]<KvCacheStorage Storage, int Group, bool Exact, int Stages, int MinBlocks = 1>() {
         using Shared                = AttentionShared<Storage, Group, Stages>;
         constexpr std::size_t bytes = Shared::kBytes;
-        constexpr auto kernel       = attention_kernel<Storage, Group, Exact, Stages>;
+        constexpr auto kernel       = attention_kernel<Storage, Group, Exact, Stages, MinBlocks>;
         static const bool reserved  = [] {
-            return cudaFuncSetAttribute(attention_kernel<Storage, Group, Exact, Stages>,
+            return cudaFuncSetAttribute(attention_kernel<Storage, Group, Exact, Stages, MinBlocks>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(Shared::kBytes)) == cudaSuccess;
         }();
@@ -1361,6 +1372,17 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         if constexpr (One::kBytes + One::kStage + sizeof(std::int32_t) * 2 * kTokenTile <= 99 * 1024) {
             if (split_tokens > kTokenTile) {
                 launch.template operator()<Storage, Group, Exact, 2>();
+                return;
+            }
+        }
+        // Two CTAs an SM (MinBlocks 2, 64 registers) only where that instance does not spill: NVFP4 KV at Qwen4Exp's 12
+        // heads a KV head (the other storages' instances spill 165-171 local loads and stores there and ran 2-3x
+        // slower), and only past one wave: at most one wave it ran 6-12 % slower at 8K (one or two columns) and equal
+        // at 128K; past it, 4-9 % faster at 8K and three to eight columns, 7-13 % at 128K against a control that also
+        // drifted (op bench, 2026-12-03, design §19.3.14). The same arithmetic, so the same bits.
+        if constexpr (Storage == KvCacheStorage::Nvfp4Group16 && Group == 12 && Exact) {
+            if (past_one_wave(grid)) {
+                launch.template operator()<Storage, Group, Exact, 1, 2>();
                 return;
             }
         }
