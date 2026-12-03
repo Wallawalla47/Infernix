@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "models/qwen3_5/frontend/call_framing.h"
 #include "models/output_text.h"
 #include "text/json_input.h"
 
@@ -1302,15 +1303,6 @@ ParsedToolCallOutput parse_open_reasoning_calls(GeneratedText reasoning,
     return {};
 }
 
-constexpr std::string_view kFirstOpener   = "<tool_call>\n<function=";
-constexpr std::string_view kNextOpener    = "\n<tool_call>\n<function=";
-constexpr std::string_view kParameterOpen = "<parameter=";
-constexpr std::string_view kValueEnd      = "\n</parameter>";
-constexpr std::string_view kJsonValueEnd  = "</parameter>\n";
-constexpr std::string_view kCallClose     = "</function>\n</tool_call>";
-// A raw value's terminator and the whole call's closing lines: value text when more text follows.
-constexpr std::string_view kQuotedClose = "\n</parameter>\n</function>\n</tool_call>";
-
 // A JSON string's characters without its quotes. Valid UTF-8 escapes character by character, so
 // the pieces of a value concatenate to the encoding of the whole.
 void append_json_string_body(std::string& out, std::string_view text) {
@@ -1320,17 +1312,16 @@ void append_json_string_body(std::string& out, std::string_view text) {
 
 } // namespace
 
-// The constrained route's calls, read once as the grammar emits them (its canonical framing, see
-// tool_grammar.cpp): `<tool_call>\n<function=NAME>\n`, `<parameter=NAME>\nVALUE\n</parameter>\n` per
-// parameter, `</function>\n</tool_call>`, and `\n` before the next call. Each call's arguments JSON is
-// published as it is generated, byte for byte the arguments_json of the complete call. A string value
-// streams as its JSON string and a strict JSON value verbatim; a value whose JSON depends on all of it
-// (a non-strict value of a declared non-string type, or of no declared type) is published when it
-// closes. The grammar's companion names each parameter once per call, so a published key never
-// repeats. A raw value that the whole call's closing lines follow stays open until the next byte
-// decides: the next call's token or the end of the output closes the call, other text continues the
-// value (the grammar's reading of a document that quotes them). Only complete calls are returned; an
-// interrupted turn leaves the last call unfinished.
+// The constrained route's calls, read once as the grammar emits them (its canonical framing, read by
+// CallFraming, as the grammar's companion reads it). Each call's arguments JSON is published as it is
+// generated, byte for byte the arguments_json of the complete call. A string value streams as its JSON
+// string and a strict JSON value verbatim; a value whose JSON depends on all of it (a non-strict value of
+// a declared non-string type, or of no declared type) is published when it closes. The grammar's
+// companion names each parameter once per call, so a published key never repeats. A raw value that the
+// whole call's closing lines follow stays open until the next byte decides: the next call's token or the
+// end of the output closes the call, other text continues the value (the grammar's reading of a document
+// that quotes them). Only complete calls are returned; an interrupted turn leaves the last call
+// unfinished.
 class ConstrainedToolStream {
 public:
     enum class Status { Complete, Incomplete, Invalid };
@@ -1342,28 +1333,22 @@ public:
     void feed(std::string_view bytes, std::span<const std::size_t> tokens) {
         auto token = tokens.begin();
         for (std::size_t at = 0; at < bytes.size(); ++at) {
-            if (invalid_) { return; }
+            if (framing_.invalid()) { return; }
             while (token != tokens.end() && *token < at) { ++token; }
-            step(bytes[at], token != tokens.end() && *token == at);
+            framing_.step(bytes[at], token != tokens.end() && *token == at, *this);
         }
         flush_string();
     }
 
     // The end of the output: closing lines still open close their call.
-    void end() {
-        if (closing_ && phase_ == Phase::Opener && !invalid_) {
-            close_value(true);
-            complete_call();
-        }
-    }
+    void end() { framing_.end(*this); }
 
     // Whether a call's closing lines were read and the next byte would decide what they are.
-    [[nodiscard]] bool closing() const noexcept { return closing_ && phase_ == Phase::Opener; }
+    [[nodiscard]] bool closing() const noexcept { return framing_.closing(); }
 
     [[nodiscard]] Status status() const noexcept {
-        if (invalid_) { return Status::Invalid; }
-        return phase_ == Phase::Opener && matched_ == 0 && !closing_ && !calls_.empty() ? Status::Complete
-                                                                                         : Status::Incomplete;
+        if (framing_.invalid()) { return Status::Invalid; }
+        return framing_.between_calls() && !calls_.empty() ? Status::Complete : Status::Incomplete;
     }
 
     [[nodiscard]] std::vector<GeneratedToolCall>& calls() noexcept { return calls_; }
@@ -1371,181 +1356,81 @@ public:
     [[nodiscard]] std::vector<ToolCallDelta> take_deltas() noexcept { return std::exchange(deltas_, {}); }
 
 private:
-    enum class Phase : std::uint8_t {
-        Opener,
-        FunctionName,
-        FunctionEnd,    // the `\n` after the name's `>`
-        Parameters,     // `<`, then `p` opens a parameter and `/` closes the call
-        ParameterOpen,
-        CallClose,
-        ParameterName,
-        ValueStart,     // the `\n` after the name's `>`
-        Value,
-        ValueClose,     // what follows the value's terminator
-    };
+    friend class CallFraming;
     enum class ValueMode : std::uint8_t { String, Json, Buffered };
 
-    // Matches the next byte of `text`; true once all of it has matched.
-    bool match(std::string_view text, char byte) {
-        if (byte != text[matched_]) {
-            invalid_ = true;
-            return false;
-        }
-        if (++matched_ != text.size()) { return false; }
-        matched_ = 0;
+    // CallFraming's sink: the contract's decisions, and the published arguments.
+    [[nodiscard]] bool next_call() const noexcept { return contract_.parallel; }
+
+    bool function(std::string& name) {
+        tool_ = find_tool_contract(contract_, name);
+        if (tool_ == nullptr) { return false; }
+        name_ = std::move(name);
+        start_call();
         return true;
     }
 
-    void step(char byte, bool token) {
-        switch (phase_) {
-        case Phase::Opener:
-            if (closing_) {
-                // After the closing lines: `\n` and the next call's token close the call; other
-                // text continues its last value.
-                if (matched_ == 0 && byte == '\n') {
-                    matched_ = 1;
-                    return;
-                }
-                if (matched_ == 0 && token) { // no value holds the token, and no call follows without `\n`
-                    invalid_ = true;
-                    return;
-                }
-                if (!token) {
-                    continue_value(byte);
-                    return;
-                }
-                close_value(true);
-                complete_call(); // the `\n` already matched the next opener's
-            }
-            if (!calls_.empty() && !contract_.parallel) {
-                invalid_ = true;
-            } else if (match(calls_.empty() ? kFirstOpener : kNextOpener, byte)) {
-                phase_ = Phase::FunctionName;
-                name_.clear();
-            }
-            return;
-        case Phase::FunctionName:
-            if (byte != '>') {
-                name_.push_back(byte);
-                return;
-            }
-            tool_ = find_tool_contract(contract_, name_);
-            if (tool_ == nullptr) {
-                invalid_ = true;
-                return;
-            }
-            start_call();
-            phase_ = Phase::FunctionEnd;
-            return;
-        case Phase::FunctionEnd:
-        case Phase::ValueStart:
-            if (byte != '\n') {
-                invalid_ = true;
-            } else if (phase_ == Phase::FunctionEnd) {
-                phase_ = Phase::Parameters;
-            } else {
-                begin_value();
-            }
-            return;
-        case Phase::Parameters:
-            if (matched_ == 0) {
-                if (byte == '<') {
-                    matched_ = 1;
-                } else {
-                    invalid_ = true;
-                }
-            } else if (byte == kParameterOpen[1]) {
-                // Another parameter: the raw value ended. When the call names only declared parameters,
-                // the name decides whether it did (decide_parameter_line).
-                if (closing_) {
-                    if (declared_) {
-                        deferred_ = true;
-                    } else {
-                        close_value(false);
-                    }
-                }
-                phase_   = Phase::ParameterOpen;
-                matched_ = 2;
-            } else if (byte == kCallClose[1]) {
-                phase_   = Phase::CallClose;
-                matched_ = 2;
-            } else {
-                invalid_ = true;
-            }
-            return;
-        case Phase::ParameterOpen:
-            if (match(kParameterOpen, byte)) {
-                phase_ = Phase::ParameterName;
-                (deferred_ ? candidate_ : name_).clear();
-            }
-            return;
-        case Phase::CallClose:
-            if (match(kCallClose, byte)) {
-                if (closing_) {
-                    phase_ = Phase::Opener; // the next byte decides
-                } else {
-                    complete_call();
-                }
-            }
-            return;
-        case Phase::ParameterName:
-            if (byte == '>') {
-                if (deferred_) {
-                    decide_parameter_line();
-                } else {
-                    end_parameter_name();
-                }
-            } else if (byte == '<' || byte == '\r' || byte == '\n') {
-                invalid_ = true;
-            } else {
-                (deferred_ ? candidate_ : name_).push_back(byte);
-            }
-            return;
-        case Phase::Value: value_byte(byte); return;
-        case Phase::ValueClose:
-            if (match(mode_ == ValueMode::Json ? kJsonValueEnd : std::string_view("\n"), byte)) {
-                phase_ = Phase::Parameters;
-            }
-            return;
+    // A call that names only its declared parameters (Contract::declared_names) decides a parameter line after a
+    // raw value's terminator by its name.
+    [[nodiscard]] bool defers() const noexcept { return declared_; }
+
+    // A name it declares and has not given opens that parameter; any other makes the line the value's text, as
+    // the grammar reads it too.
+    [[nodiscard]] bool takes(const std::string& name) const {
+        return find_parameter_contract(*tool_, name) != nullptr &&
+               std::find(names_.begin(), names_.end(), name) == names_.end();
+    }
+
+    bool parameter(std::string& name) {
+        name_ = std::move(name);
+        if (name_.empty() || std::find(names_.begin(), names_.end(), name_) != names_.end()) { return false; }
+        parameter_ = find_parameter_contract(*tool_, name_);
+        if (tool_->strict) {
+            if (parameter_ == nullptr) { return false; }
+            const auto index = parameter_ - tool_->parameters.data();
+            if (index <= previous_) { return false; }
+            previous_ = index;
+        }
+        names_.push_back(name_);
+        return true;
+    }
+
+    bool json_value() {
+        begin_value();
+        return mode_ == ValueMode::Json;
+    }
+
+    void value_text(std::string_view text) { value_.append(text); }
+
+    void json_text(char byte) {
+        value_.push_back(byte);
+        emit(std::string_view(&byte, 1));
+    }
+
+    // A strict value streams as the model writes it, so the bound ends the request rather than turning the value
+    // into text: its call would otherwise reach a client as a tree too deep to serialize.
+    static void json_depth(int depth) {
+        if (static_cast<std::size_t>(depth) > kMaxArgumentNesting) {
+            throw std::length_error("a tool call's argument nests arrays or objects deeper than " +
+                                    std::to_string(kMaxArgumentNesting) + " levels");
         }
     }
 
-    // After a raw value's terminator, `\n<parameter=` and the name `candidate_` of a call that names only
-    // its declared parameters (Contract::declared_names): a name it declares and has not given opens that
-    // parameter; any other makes the whole line the value's text, as the grammar reads it too.
-    void decide_parameter_line() {
-        deferred_        = false;
-        const bool opens = find_parameter_contract(*tool_, candidate_) != nullptr &&
-                           std::find(names_.begin(), names_.end(), candidate_) == names_.end();
-        if (opens) {
-            close_value(false);
-            name_ = std::move(candidate_);
-            candidate_.clear();
-            end_parameter_name();
-            return;
-        }
-        closing_ = false;
-        held_    = 0;
-        matched_ = 0;
-        value_.append(kValueEnd);
-        value_.push_back('\n');
-        value_.append(kParameterOpen);
-        value_.append(candidate_);
-        value_.push_back('>');
-        candidate_.clear();
-        phase_ = Phase::Value;
-    }
+    [[nodiscard]] bool json_end() const { return Json::accept(value_); }
+
+    void value_end(bool last) { close_value(last); }
+
+    void call_end() { complete_call(); }
 
     void start_call() {
-        call_        = GeneratedToolCall{.name = name_, .arguments_json = {}};
-        declared_    = contract_.declared_names(*tool_);
-        deferred_    = false;
+        call_       = GeneratedToolCall{.name = name_, .arguments_json = {}};
+        declared_   = contract_.declared_names(*tool_);
         names_.clear();
-        previous_    = -1;
-        first_pair_  = true;
-        omitted_     = 0;
-        mismatched_  = 0;
-        unwrapped_   = false;
+        previous_   = -1;
+        first_pair_ = true;
+        omitted_    = 0;
+        mismatched_ = 0;
+        unwrapped_  = false;
         deltas_.push_back(ToolCallDelta{.index = static_cast<std::uint32_t>(calls_.size()), .name = name_});
         emit("{");
     }
@@ -1558,29 +1443,6 @@ private:
         diagnostics_.schema_mismatch_arguments += mismatched_;
         diagnostics_.arguments_unwrapped += unwrapped_ ? 1U : 0U;
         diagnostics_.structured_call_count = static_cast<std::uint32_t>(calls_.size());
-        phase_ = Phase::Opener;
-    }
-
-    void end_parameter_name() {
-        if (name_.empty() || std::find(names_.begin(), names_.end(), name_) != names_.end()) {
-            invalid_ = true;
-            return;
-        }
-        parameter_ = find_parameter_contract(*tool_, name_);
-        if (tool_->strict) {
-            if (parameter_ == nullptr) {
-                invalid_ = true;
-                return;
-            }
-            const auto index = parameter_ - tool_->parameters.data();
-            if (index <= previous_) {
-                invalid_ = true;
-                return;
-            }
-            previous_ = index;
-        }
-        names_.push_back(name_);
-        phase_ = Phase::ValueStart;
     }
 
     // `"name":` with its separating comma.
@@ -1615,74 +1477,12 @@ private:
             mode_ = ValueMode::Buffered;
         }
         value_.clear();
-        held_    = 0;
-        quoted_  = false;
-        escaped_ = false;
-        depth_   = 0;
         if (mode_ == ValueMode::Json) { emit(pair_prefix()); }
         if (mode_ == ValueMode::String) { emit(pair_prefix() + "\""); }
-        phase_ = Phase::Value;
-    }
-
-    void value_byte(char byte) {
-        if (mode_ == ValueMode::Json) {
-            // Delimited lexically: a `\n` outside strings at depth 0 ends the value.
-            if (quoted_) {
-                if (escaped_) {
-                    escaped_ = false;
-                } else if (byte == '\\') {
-                    escaped_ = true;
-                } else if (byte == '"') {
-                    quoted_ = false;
-                }
-            } else if (byte == '"') {
-                quoted_ = true;
-            } else if (byte == '{' || byte == '[') {
-                // A strict value streams as the model writes it, so the bound ends the request rather than turning
-                // the value into text: its call would otherwise reach a client as a tree too deep to serialize.
-                if (++depth_ > kMaxArgumentNesting) {
-                    throw std::length_error("a tool call's argument nests arrays or objects deeper than " +
-                                            std::to_string(kMaxArgumentNesting) + " levels");
-                }
-            } else if (byte == '}' || byte == ']') {
-                if (--depth_ < 0) {
-                    invalid_ = true;
-                    return;
-                }
-            } else if (byte == '\n' && depth_ == 0) {
-                if (!Json::accept(value_)) {
-                    invalid_ = true;
-                    return;
-                }
-                phase_ = Phase::ValueClose;
-                return;
-            }
-            value_.push_back(byte);
-            emit(std::string_view(&byte, 1));
-            return;
-        }
-        // A raw value ends at a `\n</parameter>` (`\n` occurs in it only at its start), unless it
-        // begins closing lines that more value text follows: the framing after it decides.
-        if (byte == kValueEnd[held_]) {
-            if (++held_ == kValueEnd.size()) {
-                held_    = 0;
-                closing_ = true;
-                phase_   = Phase::ValueClose;
-            }
-            return;
-        }
-        value_.append(kValueEnd.substr(0, held_));
-        held_ = 0;
-        if (byte == kValueEnd[0]) {
-            held_ = 1;
-        } else {
-            value_.push_back(byte);
-        }
     }
 
     // The raw value whose terminator was read ends there; `last`: the call's closing lines follow it.
     void close_value(bool last) {
-        closing_ = false;
         if (mode_ == ValueMode::String) {
             flush_string(true);
             emit("\"");
@@ -1709,24 +1509,14 @@ private:
         value_.clear();
     }
 
-    // The closing lines read since the raw value's terminator are its text, and `byte` (after a
-    // `\n` the next opener would have begun with, when one was read) continues it.
-    void continue_value(char byte) {
-        const bool newline = matched_ != 0;
-        closing_           = false;
-        matched_           = 0;
-        held_              = 0;
-        phase_             = Phase::Value;
-        value_.append(kQuotedClose);
-        if (newline) { value_byte('\n'); }
-        value_byte(byte);
-    }
-
     // Publishes a string value's bytes read so far, short of a possible terminator.
     // A feed may end inside a code point (a token can carry part of one), so a trailing incomplete
     // UTF-8 sequence waits for its continuation bytes unless the value has ended (`all`).
     void flush_string(bool all = false) {
-        if ((!all && phase_ != Phase::Value) || mode_ != ValueMode::String || value_.empty()) { return; }
+        if ((!all && framing_.phase() != CallFraming::Phase::Value) || mode_ != ValueMode::String ||
+            value_.empty()) {
+            return;
+        }
         std::size_t complete = value_.size();
         if (!all) {
             std::size_t lead = value_.size();
@@ -1758,30 +1548,21 @@ private:
     }
 
     const Contract& contract_;
-    Phase phase_         = Phase::Opener;
-    std::size_t matched_ = 0;
-    bool invalid_        = false;
-    bool closing_        = false; // a raw value's terminator was read; the framing after it decides
-    bool declared_       = false; // the call names only its declared parameters (Contract::declared_names)
-    bool deferred_       = false; // a parameter line after a raw value's terminator: its name decides
-    std::string name_;      // the function or parameter name being read
-    std::string candidate_; // a deferred parameter line's name
+    CallFraming framing_;
+    bool declared_ = false; // the call names only its declared parameters (Contract::declared_names)
+    std::string name_;      // the function, then the open parameter's name
     const Contract::Tool* tool_           = nullptr;
     const Contract::Parameter* parameter_ = nullptr;
     std::ptrdiff_t previous_              = -1; // a strict call's last parameter index
     std::vector<std::string> names_;            // the current call's parameter names
     GeneratedToolCall call_;                    // the current call, its arguments so far
-    bool first_pair_         = true;
+    bool first_pair_          = true;
     std::uint32_t omitted_    = 0;
     std::uint32_t mismatched_ = 0;
     bool unwrapped_           = false; // the call's lone `arguments` parameter was its argument object
-    ValueMode mode_          = ValueMode::String;
+    ValueMode mode_           = ValueMode::String;
     // A JSON or buffered value; a string value's bytes not yet published.
     std::string value_;
-    std::size_t held_ = 0; // a raw value's bytes matching its terminator so far
-    bool quoted_      = false;
-    bool escaped_     = false;
-    int depth_        = 0;
     std::vector<GeneratedToolCall> calls_;
     std::vector<ToolCallDelta> deltas_;
     ToolCallParseDiagnostics diagnostics_;

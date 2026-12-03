@@ -413,9 +413,9 @@ not close the argument set from properties or enforce required or value assertio
 schemas and open objects do not trigger the strict compiler. Argument values keep the existing
 normalization hints. A call names each argument once: an open name set has no context-free uniqueness
 rule, so the grammar session carries a companion (`text::GrammarStateConstraint`, the Qwen frontend's
-`ToolCallRules` in `tool_grammar.cpp`) that follows the canonical framing of the tokens the
-matcher accepts and clears, in every lookahead mask, the tokens that would complete a name the call
-has used. It shares the matcher's transaction (lookahead, accept, confirm, discard and the assistant
+`ToolCallRules` in `tool_grammar.cpp`) that reads the tokens the matcher accepts with the output
+decoder's own reader of the canonical call framing (`CallFraming`, `call_framing.h`) and clears, in
+every lookahead mask, the tokens that would complete a name the call has used. It shares the matcher's transaction (lookahead, accept, confirm, discard and the assistant
 continuation); the name rule runs only when a non-strict tool is declared. Strict arguments generate
 in declared order, which forbids repeats already.
 
@@ -490,7 +490,8 @@ end of the output or `\n` and the next call's `<tool_call>` token closes the cal
 continues the value. The `<tool_call>` token is the next call's opener only after that `\n` (and only
 when calls are parallel), while the raw string would read it as value text right after the closers:
 the companion, which every tool grammar has, masks it there (candidates QA-02). The companion and
-`ConstrainedToolStream` follow the same rule; the stream holds the call's last fragment until then. Strings with a length bound or a pattern keep the plain
+`ConstrainedToolStream` read the framing with the same `CallFraming`, so they apply one rule; the
+stream holds the call's last fragment until then. Strings with a length bound or a pattern keep the plain
 exclusion. Grammar and parser use the same delimiter rule and strict output generates only
 losslessly representable values; a
 required const/enum value that cannot be represented returns an explicit error instead of being
