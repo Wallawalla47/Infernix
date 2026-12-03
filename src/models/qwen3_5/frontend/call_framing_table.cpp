@@ -9,36 +9,51 @@ namespace {
 using Phase = CallFraming::Phase;
 
 // The reader's side of a table reading: the companion's answers that do not depend on the request's names come with
-// the key, and a decision on the names or parameters ends the reading (the token is uncertain).
+// the key. A decision on the names or parameters whose refusal makes the framing Invalid is assumed taken: a token the
+// framing refuses after it is refused whatever the decision, and one it reads on is uncertain. A decision whose
+// refusal reads on (takes()), or a question the key no longer answers once an assumed decision chose the call's tool
+// or a parameter, ends the reading: the token is uncertain (the companion reads it with the request's state).
 struct Probe {
     const CallFramingTable::Key& key;
-    bool decided = false;
+    bool decided = false; // the reading ended at a decision
+    bool assumed = false; // a decision was assumed taken
+    bool chose   = false; // an assumed decision chose the call's tool or a parameter: the key's answers are stale
 
     bool decide() noexcept {
         decided = true;
         return false;
     }
+    bool assume(bool choice) noexcept {
+        assumed = true;
+        chose   = chose || choice;
+        return true;
+    }
 
     [[nodiscard]] bool next_call() const noexcept { return key.parallel; }
-    // A function name, or a parameter name from a finite set, is the companion's: open names take any prefix.
-    bool name(bool function, const std::string&) noexcept { return function || !key.open ? decide() : true; }
-    bool function(std::string&) noexcept { return decide(); }
-    [[nodiscard]] bool defers() const noexcept { return key.declared; }
+    // A function name is checked against the request's tools; a parameter name from a finite set, or any once the
+    // call's state is assumed, against its names: open names take any prefix.
+    bool name(bool function, const std::string&) noexcept {
+        if (function) { return assume(false); }
+        if (chose) { return decide(); }
+        return key.open || assume(false);
+    }
+    bool function(std::string&) noexcept { return assume(true); }
+    bool defers() noexcept { return chose ? decide() : key.declared; }
     bool takes(const std::string&) noexcept { return decide(); }
     // Not reached: takes() decided first.
     [[nodiscard]] static bool line_text(const std::string&) noexcept { return true; }
-    bool may_open() noexcept { return decide(); }
-    bool may_close() noexcept { return decide(); }
-    bool parameter(std::string&) noexcept { return decide(); }
-    [[nodiscard]] bool json_value() const noexcept { return key.json; }
-    [[nodiscard]] bool continues() const noexcept { return key.plain; }
+    bool may_open() noexcept { return chose ? decide() : assume(false); }
+    bool may_close() noexcept { return chose ? decide() : assume(false); }
+    bool parameter(std::string&) noexcept { return chose ? decide() : assume(true); }
+    bool json_value() noexcept { return chose ? decide() : key.json; }
+    bool continues() noexcept { return chose ? decide() : key.plain; }
     [[nodiscard]] static bool utf8() noexcept { return true; }
     [[nodiscard]] static bool opener_bytes() noexcept { return false; }
     [[nodiscard]] static bool spelled_opener() noexcept { return false; }
     void value_text(std::string_view) const noexcept {}
     void json_text(char) const noexcept {}
     void json_depth(int) const noexcept {}
-    // The companion leaves a JSON value's validity to the grammar's matcher (the decoder checks it too).
+    // The companion leaves a JSON value's validity to the values grammar's matcher (the decoder checks it too).
     [[nodiscard]] bool json_end() const noexcept { return true; }
     void value_end(bool) const noexcept {}
     void call_end() const noexcept {}
@@ -149,15 +164,25 @@ const CallFramingTable::Entry& CallFramingTable::entry(const Key& key) const {
     return found->second;
 }
 
-CallFramingTable::Reading CallFramingTable::read(const Key& key, std::string_view bytes) {
+bool CallFramingTable::value_key(const Key& key) noexcept {
+    const Phase phase = key.framing.phase;
+    return (phase == Phase::ValueStart || phase == Phase::Value || phase == Phase::ValueClose) &&
+           (key.json || !key.plain);
+}
+
+CallFramingTable::Reading CallFramingTable::read(const Key& key, std::string_view bytes, bool* left) {
     Probe probe{key};
     CallFraming framing = CallFraming::at(key.framing);
     for (const char byte : bytes) {
         framing.step(byte, false, probe);
         if (probe.decided) { return Reading::Uncertain; }
         if (framing.invalid()) { return Reading::Refused; }
+        if (left != nullptr && framing.phase() != Phase::ValueStart && framing.phase() != Phase::Value &&
+            framing.phase() != Phase::ValueClose) {
+            *left = true;
+        }
     }
-    return Reading::Allowed;
+    return probe.assumed ? Reading::Uncertain : Reading::Allowed;
 }
 
 std::span<const std::int32_t> CallFramingTable::starting(std::string_view prefix) const {
@@ -203,16 +228,20 @@ CallFramingTable::Entry CallFramingTable::make(const Key& key) const {
             if ((ends_[static_cast<std::size_t>(token)] & mark) == 0) { entry.tokens.push_back(token); }
         }
     }
+    const bool value = value_key(key);
     for (const std::int32_t token : *universe) {
-        const Reading reading = read(key, (*vocabulary_)[static_cast<std::size_t>(token)]);
+        bool left             = false;
+        const Reading reading = read(key, (*vocabulary_)[static_cast<std::size_t>(token)], value ? &left : nullptr);
         if (reading == Reading::Uncertain) {
             entry.uncertain.push_back(token);
         } else if ((reading == Reading::Allowed) == entry.allowed_list) {
             entry.tokens.push_back(token);
         }
+        if (reading == Reading::Allowed && left) { entry.leaving.push_back(token); }
     }
     std::sort(entry.tokens.begin(), entry.tokens.end());
     std::sort(entry.uncertain.begin(), entry.uncertain.end());
+    std::sort(entry.leaving.begin(), entry.leaving.end());
     return entry;
 }
 

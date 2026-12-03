@@ -1997,11 +1997,13 @@ struct ConstraintObservation {
     ConstraintOutputBranch branch   = ConstraintOutputBranch::Undecided;
     bool complete                   = false;
     bool terminated                 = false;
+    // The request's grammars (a Qwen tool request's values grammar with its matcher's): Built when one was built,
+    // else Waited when one waited for another request's compile.
     ConstraintCacheAccess cache     = ConstraintCacheAccess::Hit;
     bool timings_collected          = false;
     double prepare_seconds          = 0.0;
-    // A new grammar's token-mask compile when it ran beside the prefill (not part of prepare), and
-    // how long the request's first mask waited for it.
+    // A new grammar's token-mask compile when it ran beside the prefill (not part of prepare; with a
+    // values grammar, the longer of the two), and how long the request's first mask waited for them.
     double compile_seconds          = 0.0;
     double wait_seconds             = 0.0;
     double mask_seconds             = 0.0;

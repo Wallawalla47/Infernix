@@ -3513,8 +3513,7 @@ XMLToolCallingConverter::XMLToolCallingConverter(
     RefResolver ref_resolver,
     JSONFormat json_format,
     bool any_order,
-    std::vector<std::string> excludes,
-    bool quoted_parameter_lines
+    std::vector<std::string> excludes
 )
     : JSONSchemaConverter(
           indent,
@@ -3527,8 +3526,7 @@ XMLToolCallingConverter::XMLToolCallingConverter(
       ),
       json_format_(json_format),
       nested_object_level_(0),
-      xml_wrapper_(kKeyWrapperMap.at(json_format)),
-      quoted_parameter_lines_(quoted_parameter_lines && json_format == JSONFormat::kQwenXML) {
+      xml_wrapper_(kKeyWrapperMap.at(json_format)) {
   // XML formatting can add whitespace outside a constrained raw string's rule.
   // Reject exclusions that could straddle that boundary instead of silently bypassing them.
   auto is_padding = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -3668,61 +3666,8 @@ void XMLToolCallingConverter::AddBasicRules() {
   if (json_format_ == JSONFormat::kQwenXML) {
     auto saved = excludes_;
     excludes_.push_back("\n</parameter>");
-    const std::string segment_name = kXMLString + "_segment";
-    const int32_t segment = builder_.AddRuleWithHint(
-        segment_name, ExcludingString(R"([^\uD800-\uDFFF]*)", segment_name, false)
-    );
-    // Infernix: the text after quoted closing lines is a segment that does not begin with the next
-    // call's `\n<tool_call>`. With it, closing lines, a newline and the token read two ways (the
-    // next call, or more of this value), and the second reading let through a next call the decoder
-    // refuses (an undeclared tool, a JSON call): Infernix's "committed tool grammar and parameter
-    // decoder disagree", 2026-11-13. A segment's exclusions cannot see across the closing lines
-    // before it, so the opener is cut from the segment's start here.
-    excludes_.push_back("\n</parameter>");
-    const std::string after_name = kXMLString + "_after_close";
-    int32_t after_close = -1;
-    {
-      auto parsed = GrammarFSMBuilder::Regex(R"([^\uD800-\uDFFF]*)", false);
-      XGRAMMAR_CHECK(parsed.IsOk());
-      auto exclusion = GrammarFSMBuilder::TagDispatch({{}, false, excludes_});
-      XGRAMMAR_CHECK(exclusion.has_value());
-      auto body = FSMWithStartEnd::Intersect(std::move(parsed).Unwrap(), *exclusion);
-      XGRAMMAR_CHECK(body.IsOk());
-      auto opener = GrammarFSMBuilder::Regex(R"(\n<tool_call>[^\uD800-\uDFFF]*)", false);
-      XGRAMMAR_CHECK(opener.IsOk());
-      auto not_opener = std::move(opener).Unwrap().Not();
-      XGRAMMAR_CHECK(not_opener.IsOk());
-      auto fsm = FSMWithStartEnd::Intersect(std::move(body).Unwrap(), std::move(not_opener).Unwrap());
-      XGRAMMAR_CHECK(fsm.IsOk());
-      after_close = builder_.AddRuleWithHint(
-          after_name, AddScalarStringFSM(builder_, std::move(fsm).Unwrap(), after_name, false, false)
-      );
-    }
+    builder_.UpdateRuleBody(kXMLString, ExcludingString(R"([^\uD800-\uDFFF]*)", kXMLString, false));
     excludes_ = std::move(saved);
-    // Infernix: a raw value holds its terminator only inside the whole call's closing lines that
-    // more value text follows (a document quoting them). The matcher keeps both readings until the
-    // output ends or the next call's token begins, and only the closing one completes there.
-    const int32_t quoted_close = Sequence(
-        {ByteString("\n</parameter>\n</function>\n</tool_call>"), RuleRef(after_close)}
-    );
-    // Infernix: with quoted parameter lines a raw value also holds `\n</parameter>\n<parameter=NAME>`
-    // and more text (a document quoting a call). Both readings stay open; the caller's decoder takes
-    // NAME as the next parameter only when the call may name it, and the value goes on otherwise.
-    const int32_t quoted = quoted_parameter_lines_
-                               ? Choice(
-                                     {quoted_close,
-                                      Sequence(
-                                          {ByteString("\n</parameter>\n<parameter="),
-                                           RuleRef(builder_.GetRuleId(kXMLVariableName)),
-                                           ByteString(">"),
-                                           RuleRef(segment)}
-                                      )}
-                                 )
-                               : quoted_close;
-    builder_.UpdateRuleBody(
-        kXMLString,
-        Sequence({RuleRef(segment), Repeat(kXMLString + "_quoted_close", quoted, 0, -1)})
-    );
   } else {
     auto string_excludes = excludes_;
     string_excludes.push_back(xml_wrapper_.parameter_suffix);
@@ -3852,7 +3797,7 @@ int32_t XMLToolCallingConverter::GenerateString(
         return AddSubGrammar(
             StringConstraints(patterns, spec.min_length, spec.max_length, excluded, false));
       }
-      // Infernix: a free string is the raw string rule, which also holds quoted closing lines.
+      // Infernix: every free string shares the raw string rule (one compiled rule).
       if (!spec.pattern && spec.min_length == 0 && spec.max_length == -1) {
         return RuleRef(kXMLString);
       }
@@ -4413,8 +4358,7 @@ Grammar JSONSchemaToGrammar(
     std::optional<int> max_whitespace_cnt,
     bool any_order,
     JSONFormat json_format,
-    std::vector<std::string> excludes,
-    bool quoted_parameter_lines
+    std::vector<std::string> excludes
 ) {
   picojson::value schema_value;
   std::string error = ParseJSON(schema_value, schema);
@@ -4463,8 +4407,7 @@ Grammar JSONSchemaToGrammar(
           std::move(ref_resolver),
           json_format,
           any_order,
-          std::move(excludes),
-          quoted_parameter_lines
+          std::move(excludes)
       );
       return converter.Convert(spec);
     }

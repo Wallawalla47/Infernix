@@ -7,7 +7,7 @@
 
 namespace infernix::models::qwen3_5::frontend {
 
-// The canonical framing of a constrained tool call, as the tool grammar emits it (tool_grammar.cpp):
+// The canonical framing of a constrained tool call, as the constrained route's masks admit it (tool_call_rules.cpp):
 // `<tool_call>` (the model's token) `\n<function=NAME>\n`, then `<parameter=NAME>\nVALUE\n</parameter>\n` per
 // parameter, then `</function>\n</tool_call>`, and `\n` before the next call's token.
 inline constexpr std::string_view kCallFirstOpener = "<tool_call>\n<function=";
@@ -22,7 +22,7 @@ inline constexpr std::string_view kCallClose    = "</function>\n</tool_call>";
 inline constexpr std::string_view kQuotedClose = "\n</parameter>\n</function>\n</tool_call>";
 
 // The next call's opening line in ordinary bytes, which the text after a raw value's quoted closing lines may not
-// begin with when the reader says so (the grammar opens the next call there, and only with the model's token).
+// begin with when the reader says so (the constrained route opens the next call there only with the model's token).
 inline constexpr std::string_view kSpelledOpener = kCallNextOpener.substr(0, 12);
 
 static_assert(kCallFirstOpener.substr(std::string_view("<tool_call>").size()) == kFunctionOpen);
@@ -32,7 +32,7 @@ static_assert(kQuotedClose.substr(0, kValueEnd.size()) == kValueEnd &&
               kQuotedClose.substr(kValueEnd.size() + 1) == kCallClose);
 static_assert(kSpelledOpener == std::string_view("\n<tool_call>"));
 
-// UTF-8 read one byte at a time, as the grammar's text is: Unicode scalar values, without overlong forms, surrogates
+// UTF-8 read one byte at a time, as xgrammar's string text is: Unicode scalar values, without overlong forms, surrogates
 // or code points past U+10FFFF. A state says what the next byte may be: kUtf8Boundary between characters, 1-3 more
 // continuation bytes, or the restricted first continuation after E0, ED, F0 and F4 (then 1 or 2 more).
 inline constexpr std::uint8_t kUtf8Boundary = 0;
@@ -78,8 +78,8 @@ inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
 //
 // A raw value ends at its first `\n</parameter>` (`\n` occurs in the terminator only at its start), unless it
 // begins the whole call's closing lines that more text follows: the next byte after them decides (the next call's
-// token, after their `\n`, or the end of the output closes the call; other text continues the value, the grammar's
-// reading of a document that quotes them). When the call names only its declared parameters, a raw value's
+// token, after their `\n`, or the end of the output closes the call; other text continues the value, as in a document
+// that quotes them). When the call names only its declared parameters, a raw value's
 // `\n</parameter>\n<parameter=NAME>` opens NAME only when the reader takes it; otherwise the whole line is the
 // value's text. A JSON value is delimited lexically: a `\n` outside its strings at depth 0 ends it.
 //
@@ -109,8 +109,8 @@ inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
 //   void value_end(bool last)            a raw value ended; `last`: the call's closing lines follow it
 //   void call_end()                      the call is complete
 // The decoder answers every question but the names its contract decides with what it reads anyway (any name until its
-// `>`, any bytes); the grammar's companion answers them with the grammar's rules, so the masks keep the grammar's
-// reading of names, required parameters, UTF-8 and the next call's token.
+// `>`, any bytes); the grammar's companion answers them with the constrained route's rules, so its masks hold those
+// rules on names, required parameters, UTF-8 and the next call's token.
 // NAME arguments are the framing's buffer, which the sink may move from: the framing clears it before reading the
 // next name.
 class CallFraming {

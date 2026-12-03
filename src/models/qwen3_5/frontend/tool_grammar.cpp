@@ -7,6 +7,7 @@
 #include "grammar_functor.h"
 #include "json_schema_converter.h"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -17,28 +18,13 @@ namespace {
 using Json     = nlohmann::ordered_json;
 using Contract = ToolCallOutputContract;
 
-// A non-strict tool's parameter list when its call names only its declared parameters
-// (Contract::declared_names): each a raw string, once, in any order (the companion keeps them unique).
-std::string declared_arguments_schema(const Contract::Tool& tool) {
-    Json properties = Json::object();
-    for (const auto& parameter : tool.parameters) { properties[parameter.name] = {{"type", "string"}}; }
-    return Json{{"type", "object"}, {"properties", std::move(properties)}, {"additionalProperties", false}}.dump();
-}
-
-xgrammar::Grammar arguments(const Contract::Tool& tool, bool declared) {
+// A strict tool's parameter object in Qwen's XML format from `source` (its schema, or a form of it); request errors
+// point at the tool's parameters.
+xgrammar::Grammar arguments(const Contract::Tool& tool, const std::string& source) {
     try {
-        std::string source;
-        if (tool.strict)
-            source = text::prepare_json_schema(tool.grammar_schema_json.empty() ? tool.schema_json
-                                                                               : tool.grammar_schema_json);
-        else if (declared)
-            source = declared_arguments_schema(tool);
-        else
-            source = R"({"type":"object","additionalProperties":{"type":"string"}})";
-        // Declared names: any order, and a raw value also reads a quoted parameter line as its text.
-        return xgrammar::JSONSchemaToGrammar(
-            source, false, std::nullopt, std::pair<std::string, std::string>{", ", ": "}, false,
-            std::nullopt, declared, xgrammar::JSONFormat::kQwenXML, {}, declared);
+        return xgrammar::JSONSchemaToGrammar(text::prepare_json_schema(source), false, std::nullopt,
+                                             std::pair<std::string, std::string>{", ", ": "}, false, std::nullopt,
+                                             false, xgrammar::JSONFormat::kQwenXML);
     } catch (const RequestError& error) {
         throw RequestError(error.kind(), "tool '" + tool.name + "': " + error.what(),
                            "/" + std::to_string(tool.declaration_index) + "/parameters" +
@@ -62,6 +48,14 @@ xgrammar::Grammar arguments(const Contract::Tool& tool, bool declared) {
     }
 }
 
+bool has_constrained(const Contract::Tool& tool) {
+    return std::any_of(tool.parameters.begin(), tool.parameters.end(),
+                       [&](const Contract::Parameter& parameter) { return constrained(tool, parameter); });
+}
+
+// The output's grammar: free text or the JSON answer, and the calls from the model's `<tool_call>` token on as any
+// tokens. The companion (tool_call_rules.cpp) reads the calls: their framing, names and free-text values, and with
+// the values grammar's matchers the rest of their values.
 xgrammar::Grammar build(const Contract& contract, const std::optional<OutputConstraint>& body,
                         std::int32_t tool_call) {
     std::optional<xgrammar::Grammar> json;
@@ -72,35 +66,32 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
     if (contract.tools.empty())
         return builder.Get(builder.AddRuleWithHint(
             "root", builder.AddTokenTagDispatch({{}, false, {tool_call}})));
-    std::vector<int32_t> choices;
-    std::optional<int32_t> basic_arguments;
-    for (const auto& tool : contract.tools) {
-        // Open non-strict calls share one parameter list; a strict or declared one is the tool's own.
-        const bool declared = contract.declared_names(tool);
-        const bool shared   = !tool.strict && !declared;
-        const auto body     = shared && basic_arguments
-                                  ? *basic_arguments
-                                  : xgrammar::SubGrammarAdder::Apply(&builder, arguments(tool, declared));
-        if (shared) basic_arguments = body;
-        choices.push_back(builder.AddSequence(
-            {builder.AddByteString(std::string(kFunctionOpen) + tool.name + ">\n"), builder.AddRuleRef(body),
-             builder.AddByteString(std::string(kCallClose))}));
-    }
-    const auto call_body = builder.AddRuleWithHint("call_body", builder.AddChoices(choices));
-    const auto next_call =
-        builder.AddSequence({builder.AddByteString("\n"), builder.AddTokenSet({tool_call}),
-                             builder.AddRuleRef(call_body)});
-    const auto tail  = contract.parallel ? builder.AddRepeatFromExpr("calls", next_call, 0, -1)
-                                         : builder.AddEmptyStr();
-    const auto first = builder.AddRuleWithHint(
-        "calls", builder.AddSequence({builder.AddRuleRef(call_body), tail}));
+    const auto calls = builder.AddRuleWithHint("calls", builder.AddTokenTagDispatch({{}, false, {}}));
     const auto root =
         (contract.required || body)
-            ? builder.AddSequence({builder.AddTokenSet({tool_call}), builder.AddRuleRef(first)})
-            : builder.AddTokenTagDispatch({{{tool_call, first}}, false, {}});
-    auto calls =
+            ? builder.AddSequence({builder.AddTokenSet({tool_call}), builder.AddRuleRef(calls)})
+            : builder.AddTokenTagDispatch({{{tool_call, calls}}, false, {}});
+    auto grammar =
         xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", root)));
-    return json && !contract.required ? xgrammar::Grammar::Union({*json, calls}) : calls;
+    return json && !contract.required ? xgrammar::Grammar::Union({*json, grammar}) : grammar;
+}
+
+// The values grammar: each strict tool's schema checked as the request's (its request errors), and for the tools with
+// a JSON or constrained raw value, `<function=T>\n` and T's parameter object with nothing required (a matcher reads
+// one value of a parameter after `<parameter=P>`). Without such a tool it is an empty grammar nobody reads.
+xgrammar::Grammar values(const Contract& contract) {
+    xgrammar::GrammarBuilder builder;
+    std::vector<int32_t> choices;
+    for (const auto& tool : contract.tools) {
+        if (!tool.strict) continue;
+        (void)arguments(tool, tool.grammar_schema_json.empty() ? tool.schema_json : tool.grammar_schema_json);
+        if (!has_constrained(tool)) continue;
+        const auto object = xgrammar::SubGrammarAdder::Apply(&builder, arguments(tool, tool.values_schema_json));
+        choices.push_back(builder.AddSequence(
+            {builder.AddByteString(std::string(kFunctionOpen) + tool.name + ">\n"), builder.AddRuleRef(object)}));
+    }
+    const auto root = choices.empty() ? builder.AddEmptyStr() : builder.AddChoices(choices);
+    return xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", root)));
 }
 } // namespace
 
@@ -109,31 +100,20 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
                      std::int32_t tool_call_token, const text::ReasoningFraming& reasoning,
                      std::span<const std::int32_t> continuation,
                      const std::optional<OutputConstraint>& body, text::GrammarCompiler::Compile mode) {
-    Json identity{{"qwen_tools", Json::array()},
+    Json identity{{"qwen_calls", !contract.tools.empty()},
                   {"required", contract.required},
-                  {"parallel", contract.parallel},
                   {"tool_call_token", tool_call_token}};
     if (body && !body->choices.empty())
         throw RequestError(RequestErrorKind::InvalidJsonSchema,
                            "JSON constraints do not accept literal alternatives");
     if (body) identity["body"] = {{"kind", static_cast<int>(body->kind)}, {"source", body->source}};
-    for (const auto& tool : contract.tools) {
-        Json entry{{"name", tool.name}, {"strict", tool.strict}};
-        if (tool.strict) {
-            entry["schema"] = Json::parse(tool.schema_json);
-            // Failed compilations are cached too, including their declaration error location.
-            entry["source_index"] = tool.declaration_index;
-        } else if (contract.declared_names(tool)) {
-            std::vector<std::string> names;
-            for (const auto& parameter : tool.parameters) { names.push_back(parameter.name); }
-            entry["declared"] = std::move(names);
-        }
-        identity["qwen_tools"].push_back(std::move(entry));
-    }
-    // Every grammar with calls has the companion: its masks are the decoder's reading of the calls.
+    // Every grammar with calls has the companion: its masks are the decoder's reading of the calls. A continuation is
+    // read now, by the values grammar too.
     std::unique_ptr<text::GrammarStateConstraint> companion;
     if (!contract.tools.empty()) {
-        companion = make_tool_call_rules(compiler, contract, tool_call_token, reasoning, body.has_value());
+        companion = make_tool_call_rules(
+            compiler, contract, tool_call_token, reasoning, body.has_value(),
+            compile_tool_values(compiler, contract, continuation.empty() ? mode : text::GrammarCompiler::Compile::Now));
     }
     // The reasoning may not write the `<tool_call>` token: a call there never runs, and the reasoning,
     // which cannot end the turn, would go on to its budget. Its spelling in ordinary tokens stays
@@ -143,5 +123,24 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
     return compiler.compile_model(
         identity.dump(), [&] { return build(contract, body, tool_call_token); }, framing,
         continuation, std::move(companion), mode);
+}
+
+std::shared_ptr<text::GrammarPart> compile_tool_values(text::GrammarCompiler& compiler, const Contract& contract,
+                                                       text::GrammarCompiler::Compile mode) {
+    // The strict tools' schemas compile into the values grammar (failed compilations are cached too, including their
+    // declaration error location).
+    Json strict = Json::array();
+    for (const auto& tool : contract.tools) {
+        if (tool.strict) {
+            strict.push_back({{"name", tool.name},
+                              {"schema", Json::parse(tool.schema_json)},
+                              {"source_index", tool.declaration_index}});
+        }
+    }
+    if (strict.empty()) return nullptr;
+    auto part = compiler.compile_part(Json{{"qwen_values", std::move(strict)}}.dump(),
+                                      [&] { return values(contract); }, mode);
+    if (std::none_of(contract.tools.begin(), contract.tools.end(), has_constrained)) return nullptr;
+    return part;
 }
 } // namespace infernix::models::qwen3_5::frontend

@@ -41,11 +41,11 @@ struct ToolCallOutputContract {
         Encoding encoding = Encoding::NonStrict;
         // A strict nullable string (RawString with null as a value): the raw text `null` reads as JSON null.
         bool nullable = false;
-        // A strict tool's parameter its prepared schema's root requires (the grammar names it before the call
-        // closes, and names no later parameter before it).
+        // A strict tool's parameter its prepared schema's root requires (the constrained route names it before the
+        // call closes, and names no later parameter before it).
         bool required = false;
-        // A raw value the grammar reads as free text (a string without a pattern, length bound or members; every
-        // non-strict value): the only kind the whole call's quoted closing lines may continue.
+        // A raw value read as free text, which the values grammar leaves alone (a string without a pattern, length
+        // bound or members; every non-strict value): the only kind the whole call's quoted closing lines may continue.
         bool plain = true;
     };
 
@@ -57,6 +57,9 @@ struct ToolCallOutputContract {
         // as its string branches and members with the text `null` (its value is raw text; `null` reads
         // back as JSON null). Empty otherwise.
         std::string grammar_schema_json;
+        // A strict tool's grammar schema with nothing required: the values grammar's object, whose matcher reads
+        // one value from any parameter on (the companion keeps the order and the required ones).
+        std::string values_schema_json;
         // The properties the schema's root requires (a published call that leaves one out is counted, not refused).
         std::vector<std::string> required;
         std::size_t declaration_index = 0;

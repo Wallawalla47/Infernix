@@ -13,4 +13,11 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const ToolCallOutputContra
                      std::span<const std::int32_t> continuation,
                      const std::optional<OutputConstraint>& body = {},
                      text::GrammarCompiler::Compile mode = text::GrammarCompiler::Compile::Now);
+
+// The values grammar compile_tool_grammar gives its companion (make_tool_call_rules' `values`): every strict tool's
+// schema is checked as the request's (its request errors), and the strict tools with a JSON or constrained raw value
+// give the grammar their parameter objects. Null without such a tool.
+[[nodiscard]] std::shared_ptr<text::GrammarPart>
+compile_tool_values(text::GrammarCompiler& compiler, const ToolCallOutputContract& contract,
+                    text::GrammarCompiler::Compile mode = text::GrammarCompiler::Compile::Now);
 } // namespace infernix::models::qwen3_5::frontend

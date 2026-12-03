@@ -194,7 +194,8 @@ RequestErrorKind constraint_error_kind(OutputConstraintKind kind) {
 
 namespace {
 // Threads one cold compile's token-mask pass runs on: a quarter of the hardware threads, at most 8, so a compile
-// beside an offloaded model's CPU expert team takes a minority of the cores. A 20-tool Qwen tool grammar on the
+// beside an offloaded model's CPU expert team takes a minority of the cores. A 20-tool Qwen tool grammar (when it
+// still held its tools: since RE-01 stage 3 a tool set compiles only its strict tools' values grammar) on the
 // RTX 5090 machine (32 threads): 0.78 s on one thread, 0.14 s on 8, 0.11-0.13 s on 16 (QH-01, 2026-11-16). Served
 // (FP4-Local, every expert in RAM, a neighbour decoding, 20 fresh tools, 2026-12-03): 0.35 s on 8 threads against
 // 2.34 s on one, the requester's first token ~1.0 s sooner; the neighbour's token gap rose 4-6.5 % while a compile
@@ -316,26 +317,36 @@ public:
     std::size_t words;
     int tentative = 0; // tokens the matcher accepted since the last confirm (its rollback)
     std::unique_ptr<GrammarStateConstraint> companion;
+    bool prepared = false; // the companion's own compiles were waited for
     ConstraintObservation observed;
 
     [[nodiscard]] bool pending() const noexcept {
-        return !matcher && !failure && deferred.valid() &&
-               deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        if (failure) { return false; }
+        const bool compiling =
+            !matcher && deferred.valid() && deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        return compiling || (companion && !prepared && companion->pending());
     }
 
-    // The matcher, made from the deferred compile at first use (waiting for it); null if that
-    // compile failed.
+    // The matcher, made from the deferred compile at first use (waiting for it, and for the companion's own
+    // compiles); null if a compile failed.
     xgrammar::GrammarMatcher* ready() {
-        if (matcher) { return &*matcher; }
-        if (failure || !deferred.valid()) { return nullptr; }
+        if (matcher && prepared) { return &*matcher; }
+        if (failure || (!matcher && !deferred.valid())) { return nullptr; }
         const auto started = std::chrono::steady_clock::now();
         const bool waits   = pending();
         try {
-            const DeferredGrammar& done = deferred.get();
-            matcher.emplace(done.grammar);
-            observed.cache = done.cache;
-            if (observed.timings_collected) { observed.compile_seconds = done.seconds; }
-        } catch (...) { failure = std::current_exception(); }
+            if (!matcher) {
+                const DeferredGrammar& done = deferred.get();
+                matcher.emplace(done.grammar);
+                observed.cache = done.cache;
+                if (observed.timings_collected) { observed.compile_seconds = done.seconds; }
+            }
+            if (companion) { companion->prepare(); }
+            prepared = true;
+        } catch (...) {
+            failure = std::current_exception();
+            matcher.reset();
+        }
         if (waits && observed.timings_collected) {
             observed.wait_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -368,6 +379,87 @@ public:
         if (companion) { companion->filter(target); }
     }
 };
+
+class GrammarPart::Impl {
+public:
+    Impl(const xgrammar::CompiledGrammar& compiled, int vocab) : grammar(compiled), vocabulary(vocab) {}
+    Impl(std::shared_future<DeferredGrammar> compile, int vocab) : deferred(std::move(compile)), vocabulary(vocab) {}
+
+    std::optional<xgrammar::CompiledGrammar> grammar;
+    std::shared_future<DeferredGrammar> deferred; // until the deferred compile is taken up
+    std::exception_ptr failure;
+    int vocabulary;
+    ConstraintCacheAccess cache = ConstraintCacheAccess::Hit;
+    double seconds              = 0.0;
+
+    const xgrammar::CompiledGrammar& ready() {
+        if (grammar) { return *grammar; }
+        if (failure) { std::rethrow_exception(failure); }
+        try {
+            const DeferredGrammar& done = deferred.get();
+            grammar.emplace(done.grammar);
+            cache   = done.cache;
+            seconds = done.seconds;
+        } catch (...) {
+            failure  = std::current_exception();
+            deferred = {};
+            throw;
+        }
+        deferred = {};
+        return *grammar;
+    }
+};
+
+struct GrammarPart::Matcher::Impl {
+    xgrammar::GrammarMatcher matcher;
+    int vocabulary;
+};
+
+GrammarPart::GrammarPart(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+GrammarPart::~GrammarPart() = default;
+
+bool GrammarPart::pending() const noexcept {
+    return !impl_->grammar && !impl_->failure && impl_->deferred.valid() &&
+           impl_->deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+void GrammarPart::prepare() { (void)impl_->ready(); }
+
+ConstraintCacheAccess GrammarPart::cache() const noexcept { return impl_->cache; }
+
+double GrammarPart::compile_seconds() const noexcept { return impl_->seconds; }
+
+std::unique_ptr<GrammarPart::Matcher> GrammarPart::matcher(std::string_view prefix) {
+    auto impl = std::make_unique<Matcher::Impl>(Matcher::Impl{xgrammar::GrammarMatcher(impl_->ready()), impl_->vocabulary});
+    if (!prefix.empty() && !impl->matcher.AcceptString(std::string(prefix))) {
+        throw std::logic_error("a grammar part does not admit its reading's prefix");
+    }
+    return std::unique_ptr<Matcher>(new Matcher(std::move(impl)));
+}
+
+GrammarPart::Matcher::Matcher(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+GrammarPart::Matcher::~Matcher() = default;
+
+bool GrammarPart::Matcher::accept(std::string_view bytes) { return impl_->matcher.AcceptString(std::string(bytes)); }
+
+bool GrammarPart::Matcher::complete() const { return impl_->matcher.IsCompleted(); }
+
+void GrammarPart::Matcher::rollback(int steps) {
+    if (steps > 0) { impl_->matcher.Rollback(steps); }
+}
+
+void GrammarPart::Matcher::fill(std::span<std::uint32_t> mask) {
+    const auto words = static_cast<std::size_t>((impl_->vocabulary + 31) / 32);
+    if (mask.size() != words) { throw std::logic_error("a grammar part's mask has the wrong size"); }
+    std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
+    DLTensor tensor{mask.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
+    impl_->matcher.FillNextTokenBitmask(&tensor);
+    if (impl_->vocabulary % 32) { mask.back() &= (1u << (impl_->vocabulary % 32)) - 1u; }
+}
+
+std::unique_ptr<GrammarPart::Matcher> GrammarPart::Matcher::fork() const {
+    return std::unique_ptr<Matcher>(new Matcher(std::make_unique<Impl>(Impl{impl_->matcher.Fork(), impl_->vocabulary})));
+}
 
 GrammarCompiler::GrammarCompiler(std::vector<std::string> vocab, std::vector<std::int32_t> eos,
                                  std::size_t bytes, std::vector<std::int32_t> reserved)
@@ -421,6 +513,8 @@ GrammarCompiler::compile_model(std::string_view identity,
         session->observed.cache = cache_access(access);
     }
     session->companion = std::move(companion);
+    // A continuation is read now, by the companion's own grammars too.
+    if (session->companion && !continuation.empty()) { session->companion->prepare(); }
     for (const std::int32_t token : continuation) {
         if (!session->advance(token))
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
@@ -428,6 +522,23 @@ GrammarCompiler::compile_model(std::string_view identity,
     }
     if (session->companion) { session->companion->confirm(); }
     return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+}
+
+std::shared_ptr<GrammarPart> GrammarCompiler::compile_part(std::string_view identity,
+                                                           const std::function<xgrammar::Grammar()>& build,
+                                                           Compile mode) {
+    const std::string key = "part:" + std::string(identity);
+    const int vocabulary  = static_cast<int>(impl_->vocab->size());
+    if (mode == Compile::Deferred && !impl_->compiler.HasCachedGrammar(key)) {
+        auto part   = std::make_unique<GrammarPart::Impl>(impl_->defer(key, build(), std::nullopt), vocabulary);
+        part->cache = ConstraintCacheAccess::Built;
+        return std::shared_ptr<GrammarPart>(new GrammarPart(std::move(part)));
+    }
+    xgrammar::CompilationCacheAccess access;
+    auto compiled = impl_->compiler.CompileCachedGrammar(key, build, &access);
+    auto part     = std::make_unique<GrammarPart::Impl>(compiled, vocabulary);
+    part->cache   = cache_access(access);
+    return std::shared_ptr<GrammarPart>(new GrammarPart(std::move(part)));
 }
 
 std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint& constraint,
@@ -620,8 +731,18 @@ ConstraintObservation GrammarSession::observation() const {
     // ended before its first token) reports nothing generated.
     const xgrammar::GrammarMatcher* const matcher = impl_->pending() ? nullptr : impl_->ready();
     auto result       = impl_->observed;
+    // A companion's own grammar counts as the request's too: built when either was built (else waited when either
+    // waited), and its deferred compile, which ran beside the matcher's on the other worker, as the longer of the two.
+    if (const GrammarPart* part = impl_->companion ? impl_->companion->part() : nullptr) {
+        const auto weight = [](ConstraintCacheAccess access) {
+            return access == ConstraintCacheAccess::Built ? 2 : access == ConstraintCacheAccess::Waited ? 1 : 0;
+        };
+        if (weight(part->cache()) > weight(result.cache)) { result.cache = part->cache(); }
+        if (result.timings_collected) { result.compile_seconds = std::max(result.compile_seconds, part->compile_seconds()); }
+    }
     result.terminated = matcher != nullptr && matcher->IsTerminated();
-    result.complete   = result.terminated || (matcher != nullptr && matcher->IsCompleted());
+    result.complete   = result.terminated || (matcher != nullptr && matcher->IsCompleted() &&
+                                            (!impl_->companion || impl_->companion->complete()));
     return result;
 }
 

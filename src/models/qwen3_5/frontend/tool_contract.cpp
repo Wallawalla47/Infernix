@@ -409,6 +409,7 @@ void prepare_strict_parameters(Contract::Tool& tool) {
                  parameter_path(tool) + "/" + assertion);
     tool.parameters.clear();
     tool.grammar_schema_json.clear();
+    tool.values_schema_json.clear();
     if (!root.contains("properties")) return;
     if (!root["properties"].is_object())
         fail("tool properties must be an object", parameter_path(tool));
@@ -457,6 +458,9 @@ void prepare_strict_parameters(Contract::Tool& tool) {
             parameter.required =
                 std::find(required->begin(), required->end(), Json(parameter.name)) != required->end();
     }
+    Json values_object = grammar_object;
+    values_object.erase("required");
+    tool.values_schema_json = grammar_document(document, root, std::move(values_object)).dump();
     if (rewritten)
         tool.grammar_schema_json = grammar_document(document, root, std::move(grammar_object)).dump();
 }

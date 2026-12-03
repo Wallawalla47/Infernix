@@ -20,9 +20,12 @@ namespace infernix::models::qwen3_5::frontend {
 //
 // A token is read with the companion's answers that do not depend on the request's names (raw values and names are
 // UTF-8 text, the next call opens only with the model's token, only a free-text value goes on after quoted closing
-// lines): it is refused when CallFraming reads it as Invalid, allowed when it reads it without a decision on the
-// call's names or parameters (a function name, a parameter name a strict or declared call takes from a finite set,
-// takes, may_open, may_close), and uncertain when it reaches one: the companion reads those with the request's state.
+// lines): it is allowed when CallFraming reads it without a decision on the call's names or parameters (a function
+// name, a parameter name a strict or declared call takes from a finite set, function, parameter, takes, may_open,
+// may_close), refused when CallFraming reads it as Invalid, also after such decisions assumed taken (every one but
+// takes() makes the framing Invalid when refused, so the token is refused whatever they are), and uncertain otherwise:
+// the companion reads those with the request's state. The reading stops at takes(), and at a question the key no
+// longer answers once an assumed decision chose the call's tool or a parameter.
 // An entry lists only some tokens; every other token is
 // - read by its bytes' UTF-8 alone in a raw value or an open parameter name: a raw value ends only at its
 //   terminator's `>` (and the call's closing lines that more text follows continue a free-text value), and a name is
@@ -60,9 +63,16 @@ public:
         bool allowed_list = false;
         std::vector<std::int32_t> tokens;
         std::vector<std::int32_t> uncertain;
+        // In a value the values grammar reads (value_key()): the allowed tokens whose reading leaves the value, which
+        // the companion reads whole (every other allowed token stays in the value, where the value's matcher decides).
+        std::vector<std::int32_t> leaving;
     };
 
     enum class Reading : std::uint8_t { Allowed, Refused, Uncertain };
+
+    // Whether the key's state is in a value the values grammar reads (a JSON or constrained raw value, from the line
+    // break after its name to the line break after its terminator).
+    [[nodiscard]] static bool value_key(const Key& key) noexcept;
 
     CallFramingTable(std::shared_ptr<const std::vector<std::string>> vocabulary, std::int32_t tool_call);
 
@@ -74,8 +84,9 @@ public:
     [[nodiscard]] static bool tabled(const Key& key) noexcept;
     // The entry of a normalized, tabled key.
     [[nodiscard]] const Entry& entry(const Key& key) const;
-    // How `bytes` read from `key` (no `<tool_call>` token among them).
-    [[nodiscard]] static Reading read(const Key& key, std::string_view bytes);
+    // How `bytes` read from `key` (no `<tool_call>` token among them); `left`, when given: whether the reading left the
+    // value of a value_key() state.
+    [[nodiscard]] static Reading read(const Key& key, std::string_view bytes, bool* left = nullptr);
 
     // The name index: the tokens whose bytes begin with `prefix`, in byte order (those equal to it first).
     [[nodiscard]] std::span<const std::int32_t> starting(std::string_view prefix) const;

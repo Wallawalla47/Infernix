@@ -17,6 +17,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/qwen3_5/frontend/tool_call_rules.h"
 #include "models/qwen3_5/frontend/tool_contract.h"
+#include "models/qwen3_5/frontend/tool_grammar.h"
 #include "text/grammar.h"
 #include "text/tokenizer.h"
 
@@ -213,24 +214,38 @@ struct Explorer {
     void call_end() const noexcept {}
 };
 
-// CallFraming's sink for one token's reading: a decision on names or parameters ends it (the companion reads those
-// tokens itself); the rest answer as the companion does.
-struct Decider {
+// CallFraming's sink for one token's reading under one assignment of the reader's answers that depend on the request:
+// the decisions on names and parameters, and once one of them chose the call's tool or a parameter, the answers the
+// flags gave for the state before it (open names, a deferred line, a JSON or free-text value). They come from
+// `script` in order, every one past its end answered yes and appended; the rest answer as the companion does.
+struct Brancher {
     Flags flags;
-    bool decided = false;
+    std::vector<bool>& script;
+    std::size_t next = 0;
+    bool decided     = false; // an answer came from the script
+    bool chose       = false; // a yes chose the call's tool or a parameter
 
-    bool decide() noexcept { return !(decided = true); }
+    bool answer() {
+        decided = true;
+        if (next == script.size()) { script.push_back(true); }
+        return script[next++];
+    }
+    bool choice() {
+        const bool yes = answer();
+        chose          = chose || yes;
+        return yes;
+    }
     [[nodiscard]] bool next_call() const noexcept { return flags.parallel; }
-    bool name(bool function, const std::string&) noexcept { return function || !flags.open ? decide() : true; }
-    bool function(std::string&) noexcept { return decide(); }
-    [[nodiscard]] bool defers() const noexcept { return flags.declared; }
-    bool takes(const std::string&) noexcept { return decide(); }
-    [[nodiscard]] static bool line_text(const std::string&) noexcept { return true; }
-    bool may_open() noexcept { return decide(); }
-    bool may_close() noexcept { return decide(); }
-    bool parameter(std::string&) noexcept { return decide(); }
-    [[nodiscard]] bool json_value() const noexcept { return flags.json; }
-    [[nodiscard]] bool continues() const noexcept { return flags.plain; }
+    bool name(bool function, const std::string&) { return function || !flags.open || chose ? answer() : true; }
+    bool function(std::string&) { return choice(); }
+    bool defers() { return chose ? answer() : flags.declared; }
+    bool takes(const std::string&) { return choice(); }
+    [[nodiscard]] static bool line_text(const std::string& name) noexcept { return !name.empty(); }
+    bool may_open() { return answer(); }
+    bool may_close() { return answer(); }
+    bool parameter(std::string&) { return choice(); }
+    bool json_value() { return chose ? answer() : flags.json; }
+    bool continues() { return chose ? answer() : flags.plain; }
     [[nodiscard]] static bool utf8() noexcept { return true; }
     [[nodiscard]] static bool opener_bytes() noexcept { return false; }
     [[nodiscard]] static bool spelled_opener() noexcept { return false; }
@@ -242,14 +257,31 @@ struct Decider {
     void call_end() const noexcept {}
 };
 
-Reading simulate(CallFraming state, Flags flags, std::string_view bytes) {
-    Decider decider{flags};
-    for (const char byte : bytes) {
-        state.step(byte, false, decider);
-        if (decider.decided) { return Reading::Uncertain; }
-        if (state.invalid()) { return Reading::Refused; }
+// How the companion may read `bytes` from `state`, over every assignment of the answers that depend on the request:
+// Allowed when the reading asks none (every request reads it alike), Refused when every assignment refuses it, and
+// Uncertain otherwise; `decided`: the reading asks one.
+struct Simulated {
+    Reading reading;
+    bool decided;
+};
+
+Simulated simulate(const CallFraming& state, Flags flags, std::string_view bytes) {
+    std::vector<bool> script;
+    for (bool first = true;; first = false) {
+        CallFraming framing = state;
+        Brancher brancher{flags, script};
+        for (const char byte : bytes) {
+            framing.step(byte, false, brancher);
+            if (framing.invalid()) { break; }
+        }
+        if (first && !brancher.decided) { return {framing.invalid() ? Reading::Refused : Reading::Allowed, false}; }
+        if (!framing.invalid()) { return {Reading::Uncertain, true}; }
+        // The next assignment: the last yes this reading asked turns no, the answers after it are asked again.
+        script.resize(brancher.next);
+        while (!script.empty() && !script.back()) { script.pop_back(); }
+        if (script.empty()) { return {Reading::Refused, true}; }
+        script.back() = false;
     }
-    return Reading::Allowed;
 }
 
 // Every framing state the canonical bytes reach from a call's start, one per key, up to a JSON depth of `max_depth`.
@@ -276,11 +308,18 @@ std::vector<CallFraming> explore(Flags flags, int max_depth) {
     return states;
 }
 
-// The table's reading of every token at every explored state against CallFraming's from the state itself. With
+struct TableCheck {
+    std::size_t states  = 0;
+    std::size_t decided = 0; // tokens asking a request's answer that the table refuses
+};
+
+// The table's reading of every token at every explored state against CallFraming's from the state itself over every
+// assignment of the request's answers: the table allows exactly the tokens every request reads alike, refuses only
+// tokens every assignment refuses, and leaves to the companion only tokens whose reading asks an answer. With
 // `every_depth` false, JSON depths from 4 to 3 below the longest token's are explored but not checked (a token cannot
 // tell them apart from their neighbours; the depths that bound the table's clamp are all checked).
-std::size_t check_table(const Vocabulary& vocabulary, const CallFramingTable& table, Flags flags, bool every_depth) {
-    std::size_t checked = 0;
+TableCheck check_table(const Vocabulary& vocabulary, const CallFramingTable& table, Flags flags, bool every_depth) {
+    TableCheck checked;
     for (const CallFraming& state : explore(flags, vocabulary.longest + 3)) {
         const CallFraming::Key framing = state.key();
         if (!every_depth && framing.depth > 3 && framing.depth < vocabulary.longest - 2) { continue; }
@@ -303,15 +342,20 @@ std::size_t check_table(const Vocabulary& vocabulary, const CallFramingTable& ta
             const Reading listed_reading = uncertain                       ? Reading::Uncertain
                                            : entry.allowed_list == listed ? Reading::Allowed
                                                                            : Reading::Refused;
-            const Reading expected = simulate(state, flags, bytes);
-            if (listed_reading != expected) {
+            const Simulated expected = simulate(state, flags, bytes);
+            const bool sound         = listed_reading == Reading::Uncertain ? expected.decided
+                                       : listed_reading == Reading::Allowed ? expected.reading == Reading::Allowed
+                                                                            : expected.reading == Reading::Refused;
+            if (!sound) {
                 throw std::runtime_error(vocabulary.name + ": token " + std::to_string(id) + " '" + escaped(bytes) +
-                                         "' reads " + std::to_string(static_cast<int>(expected)) + " but the table says " +
+                                         "' reads " + std::to_string(static_cast<int>(expected.reading)) +
+                                         (expected.decided ? " (asking)" : "") + " but the table says " +
                                          std::to_string(static_cast<int>(listed_reading)) + " at " +
                                          describe(framing, flags));
             }
+            if (listed_reading == Reading::Refused && expected.decided) { ++checked.decided; }
         }
-        ++checked;
+        ++checked.states;
     }
     return checked;
 }
@@ -326,17 +370,25 @@ void check_tables(const Vocabulary& vocabulary, bool every_depth) {
         }
     }
     require(table.empty_tokens() == empty, vocabulary.name + ": the table's tokens with no bytes differ");
-    std::vector<std::future<std::size_t>> runs;
+    std::vector<std::future<TableCheck>> runs;
     for (int bits = 0; bits < 32; ++bits) {
         const Flags flags{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0};
         runs.push_back(std::async(std::launch::async,
                                   [&, flags] { return check_table(vocabulary, table, flags, every_depth); }));
     }
-    std::size_t states = 0;
-    for (auto& run : runs) { states += run.get(); }
+    std::size_t states  = 0;
+    std::size_t decided = 0;
+    for (auto& run : runs) {
+        const TableCheck checked = run.get();
+        states += checked.states;
+        decided += checked.decided;
+    }
     require(states > 32 * 40, vocabulary.name + ": too few framing states explored");
+    // A token refused after a decision whatever its answer (`</div>` where a call's `</function>` may come) is the
+    // table's, not left to the companion.
+    require(decided > 0, vocabulary.name + ": the table refuses no token after a decision");
     std::cout << vocabulary.name << ": table checked at " << states << " states over " << vocabulary.tokens.size()
-              << " tokens\n";
+              << " tokens (" << decided << " refused after a decision)\n";
 }
 
 // --- The companion ------------------------------------------------------------------------------------------------
@@ -399,14 +451,15 @@ bool test(const std::vector<std::uint32_t>& mask, std::int32_t token) {
 }
 
 std::unique_ptr<infernix::text::GrammarStateConstraint> rules(const Vocabulary& vocabulary,
-                                                              const infernix::text::GrammarCompiler& compiler,
+                                                              infernix::text::GrammarCompiler& compiler,
                                                               const Walk& walk) {
     infernix::text::ReasoningFraming reasoning;
     if (walk.reasoning) {
         reasoning.close_token = vocabulary.think_end;
         reasoning.separator   = frontend::kReasoningCloseSeparator;
     }
-    return frontend::make_tool_call_rules(compiler, *walk.contract, vocabulary.tool_call, reasoning, walk.json_answer);
+    return frontend::make_tool_call_rules(compiler, *walk.contract, vocabulary.tool_call, reasoning, walk.json_answer,
+                                          frontend::compile_tool_values(compiler, *walk.contract));
 }
 
 // The companion's mask of an all-ones mask.
@@ -424,7 +477,7 @@ void advance(infernix::text::GrammarStateConstraint& companion, std::int32_t tok
 
 // At every token of the walk and at its end, the mask is the set of tokens the companion accepts. Returns the number
 // of refusals seen.
-std::size_t check_walk(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler,
+std::size_t check_walk(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler,
                        const Walk& walk) {
     const auto companion          = rules(vocabulary, compiler, walk);
     const std::vector<std::int32_t> tokens = tokenize(vocabulary, walk.text);
@@ -475,7 +528,7 @@ std::vector<Walk> walks() {
     };
 }
 
-void check_walks(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler) {
+void check_walks(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
     std::vector<std::future<std::size_t>> runs;
     const std::vector<Walk> all = walks();
     for (const Walk& walk : all) {
@@ -508,7 +561,7 @@ decoded(const std::shared_ptr<const frontend::ToolCallOutputContract>& contract,
 }
 
 // The companion's mask after the walk's `prefix`.
-std::vector<std::uint32_t> mask_after(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler,
+std::vector<std::uint32_t> mask_after(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler,
                                       const Walk& walk, std::string_view prefix) {
     const auto companion = rules(vocabulary, compiler, walk);
     for (const std::int32_t next : tokenize(vocabulary, prefix)) {
@@ -518,7 +571,7 @@ std::vector<std::uint32_t> mask_after(const Vocabulary& vocabulary, const infern
 }
 
 // Whether the companion's mask allows `token` after the walk's `prefix`.
-bool allowed(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler, const Walk& walk,
+bool allowed(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler, const Walk& walk,
              std::string_view prefix, std::int32_t token) {
     return test(mask_after(vocabulary, compiler, walk, prefix), token);
 }
@@ -540,7 +593,7 @@ std::shared_ptr<const frontend::ToolCallOutputContract> bounded_contract(const i
 }
 
 // The grammar's rules the companion keeps on what the decoder reads anyway (tool_call_rules.cpp).
-void check_grammar_rules(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler) {
+void check_grammar_rules(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
     const infernix::ToolChoice automatic;
     const Walk open{"open", contract(false, automatic)};
     const Walk declared{"declared", contract(true, automatic)};
@@ -634,7 +687,7 @@ void check_grammar_rules(const Vocabulary& vocabulary, const infernix::text::Gra
 }
 
 // The decisions the masks take, as the decoder takes them.
-void check_decisions(const Vocabulary& vocabulary, const infernix::text::GrammarCompiler& compiler) {
+void check_decisions(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
     const infernix::ToolChoice automatic;
     const Walk open{"open", contract(false, automatic)};
     const Walk declared{"declared", contract(true, automatic)};
@@ -711,7 +764,7 @@ void check_decisions(const Vocabulary& vocabulary, const infernix::text::Grammar
 
 void check(const Vocabulary& vocabulary, bool every_depth) {
     check_tables(vocabulary, every_depth);
-    const infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
+    infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
     check_walks(vocabulary, compiler);
     check_decisions(vocabulary, compiler);
 }

@@ -639,6 +639,83 @@ void second_call_framing(infernix::text::GrammarCompiler& compiled) {
     }
 }
 
+// The session's grammar reads no call: inside one its masks are the companion's (every byte token a free-text value
+// may take, no token without bytes but the turn's end where the calls may end). A strict tool's constrained values
+// are the values grammar's, whose object requires nothing: a call may give any parameter first, and the companion
+// keeps the required ones.
+void values_grammar() {
+    constexpr std::int32_t kSpecial = 259; // a special token (no bytes)
+    std::vector<std::string> vocabulary;
+    for (int i = 0; i < 256; ++i) vocabulary.emplace_back(1, static_cast<char>(i));
+    vocabulary.emplace_back();
+    vocabulary.emplace_back(frontend::kToolCallOpen);
+    vocabulary.emplace_back("</think>");
+    vocabulary.emplace_back();
+    infernix::text::GrammarCompiler compiled(std::move(vocabulary), {kEos}, 32 * 1024 * 1024);
+
+    const auto open = contract(schema({{"type", "string"}}), false);
+    const auto mask = [&](const frontend::ToolCallOutputContract& bound, std::string_view text) {
+        auto matcher = frontend::compile_tool_grammar(compiled, bound, kToolCall, {}, {});
+        std::vector<std::uint32_t> words(matcher->mask_words());
+        for (const std::int32_t token : tokens(text)) {
+            matcher->accept(token);
+            matcher->confirm();
+        }
+        require(matcher->masks({}, words) == 0, "a walk of the values pins found a dead end");
+        return words;
+    };
+    const auto allowed = [](const std::vector<std::uint32_t>& words, std::int32_t token) {
+        return (words[static_cast<std::size_t>(token) / 32] >> (token % 32) & 1U) != 0;
+    };
+    const std::string value = "<tool_call>\n<function=call>\n<parameter=x>\nsome ";
+    const auto in_value     = mask(*open, value);
+    for (int byte = 0x20; byte < 0x7F; ++byte) {
+        require(allowed(in_value, byte), "a free-text value refused a printable byte token");
+    }
+    require(!allowed(in_value, kSpecial) && !allowed(in_value, kEos), "a call took a token without bytes");
+    const auto after_call = mask(*open, call("text") + "\n");
+    require(!allowed(after_call, kSpecial) && !allowed(after_call, kEos) && allowed(after_call, kToolCall),
+            "after a call's line break the turn could end, a token without bytes was taken or the next call refused");
+    require(allowed(mask(*open, call("text")), kEos), "the turn could not end after a complete call");
+
+    const Json optional{{"type", "object"},
+                        {"properties",
+                         {{"a", {{"type", "string"}, {"pattern", "^[a-z]+$"}}},
+                          {"b", {{"type", "integer"}, {"minimum", 5}}},
+                          {"c", {{"type", "integer"}}}}},
+                        {"required", {"c"}},
+                        {"additionalProperties", false}};
+    const auto strict = contract(optional, true);
+    const auto parameters = [](std::initializer_list<std::pair<const char*, const char*>> values) {
+        std::string text = "<tool_call>\n<function=call>\n";
+        for (const auto& [name, value] : values) {
+            text += "<parameter=" + std::string(name) + ">\n" + value + "\n</parameter>\n";
+        }
+        return text + "</function>\n</tool_call>";
+    };
+    require(accepts(compiled, *strict, parameters({{"c", "1"}})), "a strict call could not give a later parameter first");
+    require(accepts(compiled, *strict, parameters({{"b", "7"}, {"c", "1"}})), "a strict call could not skip a parameter");
+    require(accepts(compiled, *strict, parameters({{"a", "word"}, {"c", "1"}})), "a patterned value was refused");
+    require(!accepts(compiled, *strict, parameters({{"b", "3"}, {"c", "1"}})), "a value below its minimum was taken");
+    require(!accepts(compiled, *strict, parameters({{"a", "Word"}, {"c", "1"}})), "a value outside its pattern was taken");
+    require(!accepts(compiled, *strict, parameters({{"c", "\"1\""}})), "a string was taken for an integer");
+    require(!accepts(compiled, *strict, parameters({{"b", "7"}})), "a strict call closed without a required parameter");
+
+    // The observation's cache access covers the values grammar: a request whose session grammar another request
+    // compiles (or compiled) but whose values grammar is new built a grammar.
+    auto fresh          = compiler();
+    const auto deferred = infernix::text::GrammarCompiler::Compile::Deferred;
+    const auto first    = contract(schema({{"type", "integer"}}), true);
+    const auto second   = contract(schema({{"type", "integer"}, {"minimum", 1}}), true);
+    const auto observe  = [&](const frontend::ToolCallOutputContract& bound) {
+        return frontend::compile_tool_grammar(fresh, bound, kToolCall, {}, {}, {}, deferred)->observation().cache;
+    };
+    require(observe(*first) == infernix::ConstraintCacheAccess::Built, "a request's new grammars were not built");
+    require(observe(*second) == infernix::ConstraintCacheAccess::Built,
+            "a new values grammar beside a known session grammar was reported as a cache hit");
+    require(observe(*second) != infernix::ConstraintCacheAccess::Built, "a known values grammar was reported as built");
+}
+
 // A parameter a declared non-strict tool does not declare counts as a schema mismatch on the constrained
 // (streamed) route, as the whole-text route counts it (candidates QA-14).
 void undeclared_parameters() {
@@ -690,6 +767,7 @@ void run() {
     unclosed_values(compiled);
     declared_parameter_lines(compiled);
     second_call_framing(compiled);
+    values_grammar();
     infernix::ToolChoice required;
     required.mode = infernix::ToolChoiceMode::Required;
     auto fixed =

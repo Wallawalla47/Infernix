@@ -40,9 +40,10 @@ regex hexadecimal escapes consume exactly two digits. Product constraints reject
 escapes and anchor positions before grammar conversion.
 The Qwen converter uses canonical tool framing, preserves raw-string assertions with delimiter
 exclusion, and emits argument numbers that the protocol JSON adapters can represent. Its raw string
-also holds the whole call's closing lines when more value text follows them, and, with
-`JSONSchemaToGrammar`'s `quoted_parameter_lines`, a `\n</parameter>\n<parameter=NAME>` line; the
-matcher keeps both readings and Infernix's decoder decides.
+ends at the first `\n</parameter>`, and every free string shares that one rule. Infernix's
+constrained tool route uses the converter only for a strict tool's parameter values; the call
+framing (including closing lines that more value text follows, and parameter lines a value quotes)
+is read by its own decoder and grammar companion.
 
 The CPU dependency closure includes Lark and all format converters referenced by the shared
 factories. `cpp/testing.cc` also supplies token-formatting diagnostics used by the matcher and
