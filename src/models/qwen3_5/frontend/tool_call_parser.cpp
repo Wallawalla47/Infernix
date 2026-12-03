@@ -23,6 +23,10 @@ using SchemaType          = Contract::SchemaType;
 using TypeSet             = Contract::TypeSet;
 
 constexpr std::string_view kToolClose     = "</tool_call>";
+// The closers of the calls bare markers open (CallMarkers::bare_close names the one for its marker).
+constexpr std::string_view kFunctionClose      = "</function>";
+constexpr std::string_view kInvokeClose        = "</invoke>";
+constexpr std::string_view kFunctionCallsClose = "</function_calls>";
 
 struct RawParameter {
     std::string_view name;
@@ -578,7 +582,7 @@ public:
                 bool had_calls = false;
                 for (;;) {
                     skip_format_whitespace(text_, pos);
-                    if (consume(pos, "</function_calls>")) { break; }
+                    if (consume(pos, kFunctionCallsClose)) { break; }
                     if (pos == text_.size()) {
                         // Tolerant: an unclosed wrapper after one or more complete calls is a
                         // truncation; the strict parser keeps the hard structural failure.
@@ -680,7 +684,7 @@ private:
 
     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) {
         std::size_t header_begin = 0;
-        std::string_view fn_close = "</function>";
+        std::string_view fn_close = kFunctionClose;
         // A drifted opener that names no keyword (`<=NAME>`, `<function:NAME>`, a bare `<NAME>`)
         // is a call only for a declared tool; otherwise the region stays text.
         bool declared_only = false;
@@ -701,10 +705,10 @@ private:
         if (opener_at("<function")) {
             // `<function =NAME>` needs no repair: the header's leading whitespace is trimmed.
             header_begin = pos + 9;
-            fn_close = "</function>";
+            fn_close = kFunctionClose;
         } else if (opener_at("<invoke")) {
             header_begin = pos + 7;
-            fn_close = "</invoke>";
+            fn_close = kInvokeClose;
         } else if (tolerant_) {
             // Recover a malformed function opener after any run of leading '<' (dropped or
             // doubled) and a leaked ChatML turn marker:
@@ -728,7 +732,7 @@ private:
                 declared_only = text_[after_kw] == ':';
                 header_begin  = text_[after_kw] == ':' || text_[after_kw] == '=' ? after_kw + 1
                                                                                  : after_kw;
-                fn_close      = kw_len == 8 ? "</function>" : "</invoke>";
+                fn_close      = kw_len == 8 ? kFunctionClose : kInvokeClose;
             } else if (opened && scan < text_.size() && text_[scan] == '=') {
                 declared_only = true;
                 header_begin  = scan + 1;
@@ -1389,6 +1393,18 @@ bool CallMarkers::quoted() const {
 
 bool CallMarkers::after_text_wrapper() const noexcept {
     return std::string_view(tail_.data(), tail_size_) == kToolCallOpen;
+}
+
+std::string_view CallMarkers::bare_close() const noexcept {
+    const std::string_view marker = std::string_view(held_).substr(held_.size() - marker_);
+    if (marker.starts_with("<function_calls>")) { return kFunctionCallsClose; }
+    return marker.starts_with("<invoke") ? kInvokeClose : kFunctionClose;
+}
+
+void CallMarkers::enter_call() noexcept {
+    held_.clear();
+    marker_    = 0;
+    tail_size_ = 0;
 }
 
 // The constrained route's calls, read once as the grammar emits them (its canonical framing, read by

@@ -160,6 +160,13 @@ public:
     [[nodiscard]] std::size_t held_marker() const noexcept { return marker_; }
     // The code state of the released text (held bytes excluded).
     [[nodiscard]] const MarkdownCodeTracker& code() const noexcept { return code_; }
+    // After Open::Bare: the closer that ends the call its marker opened, as the region parser reads it
+    // (`</function_calls>` after `<function_calls>`, `</invoke>` after an `<invoke` marker, `</function>` after a
+    // `<function` one).
+    [[nodiscard]] std::string_view bare_close() const noexcept;
+    // The call that just opened is the caller's to read up to its closer, and reading resumes after it: the held
+    // bytes are the call's, and its bytes are not stepped (a reader of stop strings, which match no call's bytes).
+    void enter_call() noexcept;
 
 private:
     void release(std::string_view bytes, std::string* text);
@@ -213,6 +220,10 @@ public:
     ToolCallOutputDecoder& operator=(ToolCallOutputDecoder&&) noexcept;
 
     [[nodiscard]] bool in_tool_region() const noexcept { return saw_tool_marker_ || markers_.held_marker() != 0; }
+    // A reader of where calls open as this decoder reads them, from the start of the output.
+    [[nodiscard]] CallMarkers call_markers() const noexcept {
+        return CallMarkers(contract_ && !contract_->constrained);
+    }
     // Feeds the next bytes of the generated content stream; `tool_call_tokens` are relative to
     // this piece. A token's bytes may continue in the next piece.
     [[nodiscard]] std::string feed(GeneratedText content);
