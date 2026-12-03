@@ -686,9 +686,10 @@ each at most once and in any order (a tool that declares none keeps open names, 
 unchanged). A value then also keeps a `\n</parameter>\n<parameter=NAME>` line whose NAME its call
 cannot take, one the tool does not declare or the call has already given, as its own text: an edit to
 a file that quotes a tool call keeps that quote in its value instead of ending there, while a declared
-name not given yet opens that parameter (candidates ZA-01). The grammar keeps both readings and the
-decoder applies that rule, streamed or whole. A quoted line naming a declared parameter not given yet
-still ends the value. The unconstrained routes parse as before.
+name not given yet opens that parameter (candidates ZA-01). The grammar keeps both readings; the
+constraint's masks and the decoder apply that rule, streamed or whole, so a line that opens a
+parameter is followed by that parameter's value line, never by more text. A quoted line naming a
+declared parameter not given yet still ends the value. The unconstrained routes parse as before.
 
 Without it, non-strict parameter names and order remain open. Their schema supplies the existing value
 normalization hints; it is not compiled as a strict constraint. Open objects, root unions, and

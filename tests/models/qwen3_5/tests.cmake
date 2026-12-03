@@ -395,6 +395,12 @@ infernix_add_test(infernix_qwen3_5_tool_constraints_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_constraints.cpp"
   LIBRARIES infernix_model_runtime infernix_grammar infernix::json)
 
+# The constrained tool route's companion and its token table against CallFraming's reading of every token, CPU only:
+# a synthetic vocabulary always, and INFERNIX_TEST_TOKENIZER_DIR's tokenizer when it is set.
+infernix_add_test(infernix_qwen3_5_tool_call_rules_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_call_rules.cpp"
+  LIBRARIES infernix_model_runtime infernix_grammar infernix_text infernix::json)
+
 add_test(NAME infernix_qwen3_5_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "INFERNIX_TOOL_PROBE=$<TARGET_FILE:infernix_qwen3_5_tool_constraints_test>"

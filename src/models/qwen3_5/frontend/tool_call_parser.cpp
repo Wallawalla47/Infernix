@@ -1499,23 +1499,23 @@ private:
 
     // A name it declares and has not given opens that parameter; any other makes the line the value's text, as
     // the grammar reads it too.
-    [[nodiscard]] bool takes(const std::string& name) const {
-        return find_parameter_contract(*tool_, name) != nullptr &&
-               std::find(names_.begin(), names_.end(), name) == names_.end();
-    }
+    [[nodiscard]] bool takes(const std::string& name) const { return takes_parameter(index(name), given(), name); }
 
     bool parameter(std::string& name) {
         name_ = std::move(name);
-        if (name_.empty() || std::find(names_.begin(), names_.end(), name_) != names_.end()) { return false; }
+        if (!admits_parameter(tool_->strict, index(name_), given(), name_, previous_)) { return false; }
         parameter_ = find_parameter_contract(*tool_, name_);
-        if (tool_->strict) {
-            if (parameter_ == nullptr) { return false; }
-            const auto index = parameter_ - tool_->parameters.data();
-            if (index <= previous_) { return false; }
-            previous_ = index;
-        }
         names_.push_back(name_);
         return true;
+    }
+
+    // The call's tool's parameter NAME's declaration index (-1: it declares none), and the names the call gave.
+    [[nodiscard]] std::ptrdiff_t index(const std::string& name) const {
+        const Contract::Parameter* parameter = find_parameter_contract(*tool_, name);
+        return parameter == nullptr ? -1 : parameter - tool_->parameters.data();
+    }
+    [[nodiscard]] auto given() const {
+        return [this](const std::string& name) { return std::find(names_.begin(), names_.end(), name) != names_.end(); };
     }
 
     bool json_value() {
@@ -1758,8 +1758,8 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
     }
 
     // The bytes CallMarkers releases are text; the region it opens starts with the bytes it held. A marker inside
-    // Markdown code is quoted text on both routes: the constrained grammar keeps such a `<tool_call>` token in the
-    // answer text (tool_grammar.cpp).
+    // Markdown code is quoted text on both routes: the constrained grammar's companion keeps such a `<tool_call>`
+    // token in the answer text (tool_call_rules.cpp).
     std::string visible;
     auto token = content.tool_call_tokens.begin();
     for (std::size_t index = 0; index < text.size(); ++index) {

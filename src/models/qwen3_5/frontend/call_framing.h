@@ -70,6 +70,43 @@ public:
         Invalid,      // not the canonical framing (or a name the reader refused)
     };
 
+    // What decides how the framing reads any bytes, apart from the name being read (only the reader's decisions read
+    // it): the grammar companion's token table (CallFramingTable) is keyed by it.
+    struct Key {
+        Phase phase           = Phase::Opener;
+        std::uint32_t matched = 0;
+        std::uint32_t held    = 0;
+        bool called           = false;
+        bool closing          = false;
+        bool deferred         = false;
+        bool json             = false;
+        bool quoted           = false;
+        bool escaped          = false;
+        int depth             = 0;
+
+        friend bool operator==(const Key&, const Key&) = default;
+    };
+
+    [[nodiscard]] Key key() const noexcept {
+        return {phase_, matched_, held_, called_, closing_, deferred_, json_, quoted_, escaped_, depth_};
+    }
+
+    // A framing in the state `key` names, before any name byte.
+    [[nodiscard]] static CallFraming at(const Key& key) noexcept {
+        CallFraming framing;
+        framing.phase_    = key.phase;
+        framing.matched_  = key.matched;
+        framing.held_     = key.held;
+        framing.called_   = key.called;
+        framing.closing_  = key.closing;
+        framing.deferred_ = key.deferred;
+        framing.json_     = key.json;
+        framing.quoted_   = key.quoted;
+        framing.escaped_  = key.escaped;
+        framing.depth_    = key.depth;
+        return framing;
+    }
+
     [[nodiscard]] Phase phase() const noexcept { return phase_; }
     [[nodiscard]] bool invalid() const noexcept { return phase_ == Phase::Invalid; }
     // Bytes of the current literal matched (the `<` of a parameter or close, the `\n` after a call).
@@ -325,5 +362,29 @@ private:
     int depth_             = 0;
     std::string name_;              // the function or parameter name being read
 };
+
+// The decisions on a call's parameter names, taken alike by the constrained route's decoder (ConstrainedToolStream)
+// and the grammar's companion (ToolCallRules), each over its own record of the names given (`given(name)`: the call
+// named it before). `index`: the declaration index of the tool's parameter of that name, -1 when it declares none.
+//
+// The next parameter NAME: not empty and not given before; for a strict tool one it declares, after the previous one
+// (`previous`, which it then becomes).
+template <class Given>
+[[nodiscard]] bool admits_parameter(bool strict, std::ptrdiff_t index, const Given& given, const std::string& name,
+                                    std::ptrdiff_t& previous) {
+    if (name.empty() || given(name)) { return false; }
+    if (strict) {
+        if (index < 0 || index <= previous) { return false; }
+        previous = index;
+    }
+    return true;
+}
+
+// A deferred parameter line's NAME after a raw value's terminator (a call that names only its declared parameters)
+// opens that parameter when the tool declares it and the call has not given it; otherwise the line is value text.
+template <class Given>
+[[nodiscard]] bool takes_parameter(std::ptrdiff_t index, const Given& given, const std::string& name) {
+    return index >= 0 && !given(name);
+}
 
 } // namespace infernix::models::qwen3_5::frontend

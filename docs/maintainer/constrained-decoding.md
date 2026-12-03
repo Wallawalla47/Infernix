@@ -412,12 +412,22 @@ The non-strict base argument language allows any order and any representable arg
 not close the argument set from properties or enforce required or value assertions. Complex root
 schemas and open objects do not trigger the strict compiler. Argument values keep the existing
 normalization hints. A call names each argument once: an open name set has no context-free uniqueness
-rule, so the grammar session carries a companion (`text::GrammarStateConstraint`, the Qwen frontend's
-`ToolCallRules` in `tool_grammar.cpp`) that reads the tokens the matcher accepts with the output
-decoder's own reader of the canonical call framing (`CallFraming`, `call_framing.h`) and clears, in
-every lookahead mask, the tokens that would complete a name the call has used. It shares the matcher's transaction (lookahead, accept, confirm, discard and the assistant
-continuation); the name rule runs only when a non-strict tool is declared. Strict arguments generate
-in declared order, which forbids repeats already.
+rule, so every tool grammar's session carries a companion (`text::GrammarStateConstraint`, the Qwen
+frontend's `ToolCallRules` in `tool_call_rules.cpp`) that reads the tokens the matcher accepts as the
+output decoder reads them: the canonical call framing with the decoder's own reader (`CallFraming`,
+`call_framing.h`), and the decoder's decisions on names (`admits_parameter`, `takes_parameter`): an
+unknown tool, an empty or repeated parameter name, and a strict tool's undeclared or out-of-order
+parameter end the call there. Every lookahead mask is the matcher's and that reading's: a token the
+decoder would read as no call is never allowed, whatever the grammar admits. The grammar admits such
+tokens in one place: after a `--tool-parameter-names declared` line that opens a parameter, it also
+keeps the line as the value's text (below), while the decoder needs the parameter's `\n` there; until
+2026-12-03 the masks allowed that text and the decoder then refused the committed call (RE-01 stage 2).
+How each vocabulary token reads from each framing state comes from a table built on first use and shared
+by every request (`CallFramingTable`, through `GrammarCompiler::derived`), so a mask reads live only the
+tokens that reach a decision on names. JSON values are delimited lexically there; their validity and
+nesting stay the matcher's (and the decoder's). The companion shares the matcher's transaction
+(lookahead, accept, confirm, discard and the assistant continuation, which it refuses where the decoder
+would). Strict arguments generate in declared order, which forbids repeats already.
 
 The same companion keeps a quoted call token in the answer's text. Before the first call of an Auto
 grammar without a JSON answer, it tracks the text's Markdown code (`MarkdownCodeTracker`, the rules

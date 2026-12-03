@@ -15,6 +15,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace infernix::text {
 namespace {
@@ -192,15 +193,6 @@ RequestErrorKind constraint_error_kind(OutputConstraintKind kind) {
 }
 
 namespace {
-std::shared_ptr<const std::vector<std::int32_t>> tokens_containing(const std::vector<std::string>& vocab,
-                                                                  char byte) {
-    auto ids = std::make_shared<std::vector<std::int32_t>>();
-    for (std::size_t id = 0; id < vocab.size(); ++id) {
-        if (vocab[id].find(byte) != std::string::npos) { ids->push_back(static_cast<std::int32_t>(id)); }
-    }
-    return ids;
-}
-
 // Threads one cold compile's token-mask pass runs on: a quarter of the hardware threads, at most 8, so a compile
 // beside an offloaded model's CPU expert team takes a minority of the cores. A 20-tool Qwen tool grammar on the
 // RTX 5090 machine (32 threads): 0.78 s on one thread, 0.14 s on 8, 0.11-0.13 s on 16 (QH-01, 2026-11-16). Served
@@ -227,7 +219,7 @@ public:
     Impl(std::vector<std::string> vocab_, std::vector<std::int32_t> eos_, std::size_t bytes,
          std::vector<std::int32_t> reserved_)
         : vocab(std::make_shared<const std::vector<std::string>>(std::move(vocab_))),
-          eos(std::move(eos_)), reserved(std::move(reserved_)), tag_ends(tokens_containing(*vocab, '>')),
+          eos(std::move(eos_)), reserved(std::move(reserved_)),
           tokenizer(*vocab, xgrammar::VocabType::RAW, static_cast<int>(vocab->size()), eos),
           compiler(tokenizer, grammar_compile_threads(), true, static_cast<std::int64_t>(bytes)) {}
 
@@ -279,7 +271,8 @@ public:
     std::shared_ptr<const std::vector<std::string>> vocab;
     std::vector<std::int32_t> eos;
     std::vector<std::int32_t> reserved;
-    std::shared_ptr<const std::vector<std::int32_t>> tag_ends;
+    std::mutex derived_mutex;
+    std::unordered_map<std::string, std::shared_ptr<const void>> derived;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
 
@@ -392,8 +385,12 @@ const std::shared_ptr<const std::vector<std::string>>& GrammarCompiler::vocabula
     return impl_->vocab;
 }
 
-const std::shared_ptr<const std::vector<std::int32_t>>& GrammarCompiler::tag_end_tokens() const noexcept {
-    return impl_->tag_ends;
+std::shared_ptr<const void>
+GrammarCompiler::derived_data(std::string_view key, const std::function<std::shared_ptr<const void>()>& make) const {
+    const std::lock_guard lock(impl_->derived_mutex);
+    auto found = impl_->derived.find(std::string(key));
+    if (found == impl_->derived.end()) { found = impl_->derived.emplace(std::string(key), make()).first; }
+    return found->second;
 }
 
 std::unique_ptr<GrammarSession>

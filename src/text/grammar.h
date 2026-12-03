@@ -132,10 +132,18 @@ public:
                   Compile mode = Compile::Now);
     // Each token's bytes (empty for special and invalid ids), shared with companions.
     [[nodiscard]] const std::shared_ptr<const std::vector<std::string>>& vocabulary() const noexcept;
-    // The tokens whose bytes contain '>' (ascending): the only ones that can end a tag.
-    [[nodiscard]] const std::shared_ptr<const std::vector<std::int32_t>>& tag_end_tokens() const noexcept;
+    // Data a companion derives from the vocabulary, one per `key`: `make` builds it on first use, and every later
+    // call (from any thread) shares it.
+    template <class T, class Make>
+    [[nodiscard]] std::shared_ptr<const T> derived(std::string_view key, Make&& make) const {
+        return std::static_pointer_cast<const T>(
+            derived_data(key, [&]() -> std::shared_ptr<const void> { return std::forward<Make>(make)(); }));
+    }
 
 private:
+    [[nodiscard]] std::shared_ptr<const void>
+    derived_data(std::string_view key, const std::function<std::shared_ptr<const void>()>& make) const;
+
     // Both compile() forms: the constraint's grammar, `frame` applied to it (none: as is), cached
     // under the constraint and `framing_key`.
     [[nodiscard]] std::unique_ptr<GrammarSession>
