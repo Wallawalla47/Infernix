@@ -2,10 +2,11 @@
 // loopback HTTP through the real routes, against a backend that scripts each generation's events and its ending: an
 // answer; an API error and an unexpected exception after streamed text; an API error before any event; an event the
 // protocol's encoder refuses (a render failure during the generation); terminal output that contradicts what was
-// streamed (a render failure of the terminal events); and a cancelled generation. Each case checks how the stream
-// ends (its terminal events, the protocol's error event, or cut) and the request's operational log records: done,
-// failed or cancelled, and a response failure, with their phases. Refusals before a stream starts are
-// test_http_stream_refusals'.
+// streamed (a render failure of the terminal events); a cancelled generation; and a client that closes the connection
+// mid-stream (the generation must see the route's cancellation predicate turn true). Each case checks how the stream
+// ends (its terminal events, the protocol's error event with its message, code and type, or cut) and the request's
+// operational log records, whole: done, failed or cancelled, and a response failure, with their phases. Refusals
+// before a stream starts are test_http_stream_refusals'.
 //
 // With INFERNIX_STREAM_FAILURES_DUMP set to a folder, each stream and its log records are also written there with
 // ids and times masked, for a byte comparison of two builds.
@@ -19,6 +20,7 @@
 #include <spdlog/logger.h>
 #include <spdlog/sinks/base_sink.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +33,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -80,8 +83,9 @@ private:
     std::vector<std::string> records_;
 };
 
-// One generation: what it does with the route's sink, and the outcome it returns (or what it throws).
-using Script = std::function<GenerationOutcome(const StreamSink&, int prompt_tokens)>;
+// One generation: what it does with the route's sink, and the outcome it returns (or what it throws). is_cancelled
+// is the route's cancellation predicate (the client gone).
+using Script = std::function<GenerationOutcome(const StreamSink&, int prompt_tokens, const std::function<bool()>& is_cancelled)>;
 
 class ScriptedBackend final : public test::LoopbackBackend {
 public:
@@ -92,14 +96,16 @@ public:
         script_ = std::move(script);
     }
 
-    GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink, std::function<bool()>) override {
+    GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink, std::function<bool()> is_cancelled) override {
         Script script;
         {
             std::lock_guard lock(mutex_);
             script = script_;
         }
         if (sink == nullptr) { throw std::logic_error("a streaming test generation ran without a sink"); }
-        return script(*sink, prepared.prompt_tokens);
+        if (!is_cancelled) { is_cancelled = sink->is_cancelled; }
+        if (!is_cancelled) { throw std::logic_error("a streaming test generation ran without a cancellation predicate"); }
+        return script(*sink, prepared.prompt_tokens, is_cancelled);
     }
 
 private:
@@ -134,42 +140,60 @@ ApiError engine_error() {
 // How a stream ends: its protocol's terminal events, its protocol's error event, or cut without either.
 enum class Ending { Terminal, Error, Cut };
 
+// What the error event carries: the backend's message and code, or (message == nullptr) a failure of the route's own
+// rendering, an internal error with the encoder's message. Anthropic's error type is api_error for both.
+struct ExpectedError {
+    const char* message = nullptr;
+    const char* code    = nullptr; // nullptr: JSON null
+    bool server_error   = false;   // Chat Completions' type: server_error for an API error, else internal_error
+};
+
+// The engine-stopping API error and the exception thrown with "the backend broke".
+constexpr ExpectedError kStopping{"the engine is stopping", "server_stopping", true};
+constexpr ExpectedError kBroke{"the backend broke", nullptr, false};
+
 struct Case {
     const char* name;
     Script script;
     Ending ending;
+    // The request's log records, whole but for the request number; {p} is the route's protocol name.
     std::vector<std::string> records;
+    ExpectedError error{};
+    // The client closes the connection once it has the first text.
+    bool client_drops = false;
 };
 
-std::vector<Case> cases() {
+std::vector<Case> cases(const std::shared_ptr<std::atomic<bool>>& drop_seen) {
     return {
         {"answer",
-         [](const StreamSink& sink, int prompt) {
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) {
              start(sink, prompt);
              content(sink, "Hello");
              return answer("Hello");
          },
-         Ending::Terminal, {"done"}},
+         Ending::Terminal, {"done | {p}"}},
         {"api_error_after_text",
-         [](const StreamSink& sink, int prompt) -> GenerationOutcome {
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) -> GenerationOutcome {
              start(sink, prompt);
              content(sink, "Hel");
              throw ApiException(engine_error());
          },
-         Ending::Error, {"failed during generation"}},
+         Ending::Error, {"failed during generation | {p} | HTTP 503 | server stopping"}, kStopping},
         {"exception_after_text",
-         [](const StreamSink& sink, int prompt) -> GenerationOutcome {
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) -> GenerationOutcome {
              start(sink, prompt);
              content(sink, "Hel");
              throw std::runtime_error("the backend broke");
          },
-         Ending::Error, {"failed during generation"}},
+         Ending::Error, {"failed during generation | {p} | HTTP 500 | internal error"}, kBroke},
         {"api_error_before_events",
-         [](const StreamSink&, int) -> GenerationOutcome { throw ApiException(engine_error()); }, Ending::Error,
-         {"failed during generation"}},
+         [](const StreamSink&, int, const std::function<bool()>&) -> GenerationOutcome {
+             throw ApiException(engine_error());
+         },
+         Ending::Error, {"failed during generation | {p} | HTTP 503 | server stopping"}, kStopping},
         // A call delta for a call that was never opened: every encoder refuses it.
         {"refused_event",
-         [](const StreamSink& sink, int prompt) -> GenerationOutcome {
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) -> GenerationOutcome {
              start(sink, prompt);
              content(sink, "Hel");
              if (sink.on_tool_call) {
@@ -177,22 +201,38 @@ std::vector<Case> cases() {
              }
              return answer("Hel");
          },
-         Ending::Error, {"failed during response rendering"}},
+         Ending::Error, {"failed during response rendering | {p} | HTTP 500 | internal error"}},
         // The outcome's text does not continue what was streamed: the terminal events cannot be rendered.
         {"contradicting_terminal",
-         [](const StreamSink& sink, int prompt) {
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) {
              start(sink, prompt);
              content(sink, "Hello");
              return answer("Bye.");
          },
-         Ending::Error, {"done", "response failed during response rendering"}},
+         Ending::Error, {"done | {p}", "response failed during response rendering | HTTP 500 | internal error"}},
         {"cancelled",
-         [](const StreamSink& sink, int prompt) {
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) {
              start(sink, prompt);
              content(sink, "Hel");
              return answer("Hel", infernix::FinishReason::Cancelled);
          },
-         Ending::Cut, {"done", "response failed during transport"}},
+         Ending::Cut, {"done | {p}", "response failed during transport | HTTP 499 | client disconnected"}},
+        // The client goes away mid-stream: the route's cancellation predicate turns true while the generation still
+        // streams, and the generation ends cancelled.
+        {"client_drop",
+         [drop_seen](const StreamSink& sink, int prompt, const std::function<bool()>& is_cancelled) {
+             start(sink, prompt);
+             content(sink, "Hel");
+             std::string text = "Hel";
+             for (int step = 0; step < 2000 && !is_cancelled(); ++step) {
+                 content(sink, ".");
+                 text += '.';
+                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
+             }
+             drop_seen->store(is_cancelled());
+             return answer(text, infernix::FinishReason::Cancelled);
+         },
+         Ending::Cut, {"done | {p}", "response failed during transport | HTTP 499 | client disconnected"}, {}, true},
     };
 }
 
@@ -220,7 +260,8 @@ struct Received {
     std::string body;
 };
 
-Received post_stream(int port, const Route& route) {
+// With drop, the client stops reading and closes the connection once the body holds the first text.
+Received post_stream(int port, const Route& route, bool drop = false) {
     httplib::Client client("127.0.0.1", port);
     client.set_connection_timeout(kTimeout);
     client.set_read_timeout(kTimeout);
@@ -229,7 +270,7 @@ Received post_stream(int port, const Route& route) {
         client.Post(route.path, httplib::Headers{}, route.body.dump(), "application/json",
                     [&](const char* data, std::size_t size) {
                         received.body.append(data, size);
-                        return true;
+                        return !drop || received.body.find("Hel") == std::string::npos;
                     });
     received.complete = static_cast<bool>(result);
     if (result) { received.status = result->status; }
@@ -283,14 +324,57 @@ bool error_event(const std::string& route, const test::SseFrame& frame) {
     return frame.event == "response.failed";
 }
 
+// The protocol name a route's log records carry.
+std::string protocol(const std::string& route) {
+    return route == "chat" ? "openai-chat" : route == "anthropic" ? "anthropic" : "openai-responses";
+}
+
+// The error event's message, code (null as "null") and type, by protocol.
+struct ErrorFields {
+    std::string message, code, type;
+};
+
+ErrorFields error_fields(const std::string& route, const test::SseFrame& frame) {
+    const Json value = Json::parse(frame.data, nullptr, false);
+    const auto text  = [](const Json& field) { return field.is_string() ? field.get<std::string>() : field.dump(); };
+    if (value.is_discarded()) { return {}; }
+    if (route == "responses") {
+        const Json error = value.value("response", Json::object()).value("error", Json::object());
+        return {text(error.value("message", Json())), text(error.value("code", Json())), ""};
+    }
+    const Json error = value.value("error", Json::object());
+    return {text(error.value("message", Json())), text(error.value("code", Json())), text(error.value("type", Json()))};
+}
+
+int check_error(const std::string& route, const test::SseFrame& frame, const ExpectedError& expected,
+                const std::string& what) {
+    const ErrorFields fields = error_fields(route, frame);
+    int failures             = 0;
+    if (expected.message != nullptr) {
+        failures += check(fields.message == expected.message, what + ": error message " + fields.message);
+    } else {
+        failures += check(!fields.message.empty() && fields.message != "null", what + ": no error message");
+    }
+    if (route != "anthropic") {
+        failures += check(fields.code == (expected.code != nullptr ? expected.code : "null"), what + ": error code " + fields.code);
+    }
+    const std::string type = route == "chat" ? (expected.server_error ? "server_error" : "internal_error")
+                             : route == "anthropic" ? "api_error"
+                                                    : "";
+    failures += check(fields.type == type, what + ": error type " + fields.type);
+    return failures;
+}
+
 int test_route(ScriptedBackend& backend, const test::LoopbackServer& server, RecordSink& records,
                const Route& route) {
-    int failures = 0;
-    for (const Case& scenario : cases()) {
+    int failures   = 0;
+    auto drop_seen = std::make_shared<std::atomic<bool>>(false);
+    for (const Case& scenario : cases(drop_seen)) {
         const std::string what = std::string(route.name) + " " + scenario.name;
         backend.script(scenario.script);
         (void)records.take();
-        const Received received = post_stream(server.port(), route);
+        drop_seen->store(false);
+        const Received received = post_stream(server.port(), route, scenario.client_drops);
         std::vector<test::SseFrame> frames;
         try {
             frames = test::sse_frames(received.body);
@@ -298,7 +382,15 @@ int test_route(ScriptedBackend& backend, const test::LoopbackServer& server, Rec
             failures += check(false, what + ": " + error.what() + ": " + received.body);
             continue;
         }
-        const std::vector<std::string> logged = records.take();
+        std::vector<std::string> logged = records.take();
+        if (scenario.client_drops) {
+            // The generation outlives the client by up to the script's poll: wait for its records.
+            for (int wait = 0; wait < 200 && logged.size() < scenario.records.size(); ++wait) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                for (std::string& record : records.take()) { logged.push_back(std::move(record)); }
+            }
+            failures += check(drop_seen->load(), what + ": the generation never saw the client go");
+        }
         dump(std::string(route.name) + "_" + scenario.name, received, frames, logged);
 
         failures += check(!frames.empty(), what + ": no event");
@@ -312,6 +404,7 @@ int test_route(ScriptedBackend& backend, const test::LoopbackServer& server, Rec
         case Ending::Error:
             failures += check(received.complete && received.status == 200 && error_event(route.name, last),
                               what + ": the stream did not end with its error event: " + received.body);
+            failures += check_error(route.name, last, scenario.error, what);
             break;
         case Ending::Cut:
             failures += check(!received.complete && !terminal_event(route.name, last) && !error_event(route.name, last),
@@ -322,7 +415,11 @@ int test_route(ScriptedBackend& backend, const test::LoopbackServer& server, Rec
         for (const std::string& record : logged) { logged_text += "[" + record + "] "; }
         failures += check(logged.size() == scenario.records.size(), what + ": log records " + logged_text);
         for (std::size_t index = 0; index < scenario.records.size() && index < logged.size(); ++index) {
-            failures += check(logged[index].starts_with(scenario.records[index]),
+            std::string expected = scenario.records[index];
+            if (const std::size_t at = expected.find("{p}"); at != std::string::npos) {
+                expected.replace(at, 3, protocol(route.name));
+            }
+            failures += check(logged[index] == expected,
                               what + ": log record " + std::to_string(index) + " " + logged_text);
         }
         // An error before any event: Anthropic starts the message first, a Response is created first, and Chat

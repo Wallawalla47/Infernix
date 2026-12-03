@@ -3,8 +3,9 @@
 // continuation. Every way a loop ends: the search's generation followed by an answer; a search beside a client call;
 // a search the output limit cut; the round limit (Anthropic pause_turn; Responses completed); Responses'
 // max_tool_calls; a continuation with no output tokens left; a continuation over the context
-// (context_length_exceeded) and one refused otherwise. One streamed answer per API covers the round events. A
-// cancelled generation is a client disconnect on these routes (test_openai_responses' cancelled-stream case).
+// (context_length_exceeded) and one refused otherwise; a cancelled generation holding a search, answered and streamed
+// (the search does not run and nothing continues). One streamed answer per API covers the round events. A cancelled
+// generation is a client disconnect on these routes (test_openai_responses' cancelled-stream case).
 //
 // With INFERNIX_TOOL_ROUNDS_DUMP set to a folder, each answer is also written there with its ids and times masked,
 // for a byte comparison of two builds.
@@ -13,10 +14,13 @@
 
 #include "serve/http_server.h"
 
+#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -168,6 +172,35 @@ std::size_t count(const std::vector<std::string>& values, const std::string& val
     return static_cast<std::size_t>(std::count(values.begin(), values.end(), value));
 }
 
+// A streamed cancelled generation holding a search: one generation, no continuation, the search's result never
+// sent, and the stream cut (none of the ending events: a cancelled generation is a client disconnect).
+int check_cancelled_stream(ScriptedBackend& backend, const test::LoopbackServer& server, const char* path, Json body,
+                           const infernix::GeneratedToolCall& search, const std::string& api,
+                           const std::vector<std::string>& endings, const char* result) {
+    backend.script([search](int) { return generation({search}, {}, infernix::FinishReason::Cancelled); });
+    body["stream"] = true;
+    // The body as received: the cut stream's HTTP result is an error.
+    httplib::Client client("127.0.0.1", server.port());
+    client.set_read_timeout(std::chrono::seconds(30));
+    std::string text;
+    const httplib::Result streamed = client.Post(path, httplib::Headers{}, body.dump(), "application/json",
+                                                 [&](const char* data, std::size_t size) {
+                                                     text.append(data, size);
+                                                     return true;
+                                                 });
+    std::vector<test::SseFrame> frames;
+    try {
+        frames = test::sse_frames(text);
+    } catch (const std::exception& error) {
+        return check(false, api + ": a streamed cancelled generation holding a search: " + error.what() + ": " + text);
+    }
+    dump(api + "_search_cancelled_stream", text, true);
+    const bool ended = !frames.empty() && std::find(endings.begin(), endings.end(), frames.back().event) != endings.end();
+    return check(backend.runs() == 1 && backend.continuations() == 0 && !streamed && !frames.empty() &&
+                     text.find(result) == std::string::npos && !ended,
+                 api + ": a streamed cancelled generation holding a search " + text.substr(0, 400));
+}
+
 // ---- Anthropic Messages ---------------------------------------------------------------------------
 
 Json anthropic_body(int max_tokens = 4096) {
@@ -254,6 +287,16 @@ int test_anthropic(ScriptedBackend& backend, const test::LoopbackServer& server)
     answer = request("continuation_refused", anthropic_body(), 400);
     failures += check(backend.runs() == 1 && backend.continuations() == 1,
                       "anthropic: a refused continuation " + answer.dump());
+
+    // A cancelled generation holding a search: the search does not run and nothing continues; the message cannot
+    // carry a cancelled generation, so the answer is the cancellation error.
+    backend.script([](int) { return generation({kAnthropicSearch}, {}, infernix::FinishReason::Cancelled); });
+    answer = request("search_cancelled", anthropic_body(), 499);
+    failures += check(backend.runs() == 1 && backend.continuations() == 0 &&
+                          answer.value("error", Json::object()).value("type", "") == "request_cancelled",
+                      "anthropic: a cancelled generation holding a search " + answer.dump());
+    failures += check_cancelled_stream(backend, server, "/v1/messages", anthropic_body(), kAnthropicSearch, "anthropic",
+                                       {"message_stop", "error"}, "tool_search_tool_result");
 
     // Streamed: the search's round is sent as it completes, then the answer; the stream ends with message_stop.
     backend.script([](int n) { return n == 0 ? generation({kAnthropicSearch}) : generation({}, "Sunny."); });
@@ -359,6 +402,18 @@ int test_responses(ScriptedBackend& backend, const test::LoopbackServer& server)
     answer = request("continuation_refused", responses_body(), 400);
     failures += check(backend.runs() == 1 && backend.continuations() == 1,
                       "responses: a refused continuation " + answer.dump());
+
+    // A cancelled generation holding a search: the search does not run and nothing continues; the Response is
+    // answered as cancelled.
+    backend.script([](int) { return generation({kResponsesSearch}, {}, infernix::FinishReason::Cancelled); });
+    answer = request("search_cancelled", responses_body());
+    items  = types(answer["output"]);
+    failures += check(answer["status"] == "cancelled" && backend.runs() == 1 && backend.continuations() == 0 &&
+                          count(items, "tool_search_output") == 0,
+                      "responses: a cancelled generation holding a search " + answer.dump());
+    failures += check_cancelled_stream(backend, server, "/v1/responses", responses_body(), kResponsesSearch, "responses",
+                                       {"response.completed", "response.failed", "response.incomplete"},
+                                       "tool_search_output");
 
     backend.script([](int n) { return n == 0 ? generation({kResponsesSearch}) : generation({}, "Two orders."); });
     Json body      = responses_body();
