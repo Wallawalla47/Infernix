@@ -854,6 +854,62 @@ void run() {
         require(decodes(bound, "null").is_null() && decodes(bound, text) == text,
                 ("a bounded nullable string decoded wrongly: " + parameters.dump()).c_str());
     }
+    // A nullable string in a parameter object that is not the schema document's root: beside a property
+    // prepare_json_schema normalizes (numeric bounds, an allOf of two; the normalized root is a reference to a
+    // definition), or in an object the root reaches through a reference or a single allOf. The nullable string
+    // stays raw text and the other property keeps its domain.
+    const auto with_count = [](const Json& count) {
+        return Json{{"type", "object"},
+                    {"properties", {{"x", {{"type", {"string", "null"}}}}, {"n", count}}},
+                    {"required", {"x", "n"}},
+                    {"additionalProperties", false}};
+    };
+    const auto call_with = [](std::string_view x, std::string_view n, std::string_view child = {}) {
+        std::string text = "<tool_call>\n<function=call>\n<parameter=x>\n" + std::string(x) +
+                           "\n</parameter>\n<parameter=n>\n" + std::string(n) + "\n</parameter>\n";
+        if (!child.empty()) text += "<parameter=child>\n" + std::string(child) + "\n</parameter>\n";
+        return text + "</function>\n</tool_call>";
+    };
+    const auto arguments_of = [](const auto& bound, const std::string& text) {
+        frontend::ToolCallOutputDecoder decoder(bound, 64);
+        (void)feed(decoder, text);
+        return Json::parse(decoder.finish().tool_calls.at(0).arguments_json);
+    };
+    const Json small{{"type", "integer"}, {"enum", {1, 2, 3}}};
+    for (const auto& [parameters, fits, refused] :
+         {std::tuple{with_count({{"type", "integer"}, {"minimum", 1}, {"maximum", 9}}), "5", "10"},
+          std::tuple{with_count({{"allOf", {{{"type", "integer"}}, {{"maximum", 9}}}}}), "5", "10"},
+          std::tuple{Json{{"$ref", "#/$defs/Parameters"}, {"$defs", {{"Parameters", with_count(small)}}}},
+                     "2", "4"},
+          std::tuple{Json{{"allOf", {with_count(small)}}}, "2", "4"}}) {
+        const auto bound = contract(parameters, true, required);
+        require(accepts(compiled, *bound, call_with("a.txt", fits)) &&
+                    accepts(compiled, *bound, call_with("null", fits)) &&
+                    !accepts(compiled, *bound, call_with("a.txt", refused)),
+                ("a nullable string beside a normalized or referenced object lost its text, its null "
+                 "or the other property's domain: " + parameters.dump())
+                    .c_str());
+        require(arguments_of(bound, call_with("null", fits)) ==
+                        Json{{"x", nullptr}, {"n", std::stoi(fits)}} &&
+                    arguments_of(bound, call_with("a.txt", fits))["x"] == "a.txt",
+                ("a nullable string beside a normalized or referenced object decoded wrongly: " +
+                 parameters.dump())
+                    .c_str());
+    }
+    // A recursive value shares the normalized root's definition: its nullable string is JSON there, and
+    // null stays null (the raw-text rewrite is the parameter object's alone).
+    Json recursive = with_count({{"type", "integer"}, {"maximum", 9}});
+    recursive["properties"]["child"] = {{"anyOf", {{{"$ref", "#"}}, {{"type", "null"}}}}};
+    recursive["required"].push_back("child");
+    const auto shared = contract(recursive, true, required);
+    const std::string inner_null = call_with("null", "1", R"({"x": null, "n": 2, "child": null})");
+    require(accepts(compiled, *shared, inner_null) &&
+                accepts(compiled, *shared, call_with("a", "1", R"({"x": "b", "n": 2, "child": null})")) &&
+                !accepts(compiled, *shared, call_with("a", "1", R"({"x": b, "n": 2, "child": null})")),
+            "a recursive value's nullable string lost its JSON reading beside the raw parameter");
+    require(arguments_of(shared, inner_null) ==
+                Json{{"x", nullptr}, {"n", 1}, {"child", {{"x", nullptr}, {"n", 2}, {"child", nullptr}}}},
+            "a recursive value's null decoded wrongly beside the raw parameter");
     // The string "null" beside null has no raw text of its own.
     for (const Json& ambiguous :
          {schema({{"type", {"string", "null"}}, {"enum", {"null", "a", nullptr}}}),
