@@ -1127,6 +1127,11 @@ startup
     36 % faster, partly from different text), but its 16-bit-bank prefill reads 128K and 250K prompts
     28 % slower than its 4-bit route (15.53 against 12.16 s at 128K). In the agentic replay (three seeds)
     it decodes 5.8 % faster and reads uncached prompts 15.7 % slower, the same wall time.
+  - Plain decode, measured 2026-12-03 (QAD Dense8, `infernix_bench --spec off`, INT8 KV, 256 tokens after
+    2K / 32K / 128K-token prompts, A B B A): 4-bit default 151.8-152.5 / 138.4-138.6 / 124.1-125.6 tok/s,
+    `--a8-activations` 140.2-144.9 / 121.0-133.8 / 119.2-127.5 (0.94x / 0.92x / 0.99x, with a run-to-run spread of
+    3-11 % against the default's 0.1-1.2 %), prefill 0.69-0.88x. The rounds-a-second lead above comes from
+    drafted rounds; a plain decode step is not faster with 8-bit activations.
 - <a id="a16-activations"></a>**`--a16-activations`** (off by default) runs NVIDIA's W4A4 experts
   (recipes A and B, Dense8, and the NVFP4-QAD artifacts, whose shared experts follow) with 16-bit activations: the
   stored NVFP4 codes, block scales and multipliers on the weight-only banks' exact arithmetic (design §16.2.1), the
