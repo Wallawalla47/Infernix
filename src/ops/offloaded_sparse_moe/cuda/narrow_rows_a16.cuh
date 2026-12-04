@@ -23,7 +23,7 @@
 // A warp holds RowsShape<G>::kWarpUnits units: an eighth of a gate/up row group's blocks or half of a down row
 // group's (Flash-Next: 20 of 160 and of 40; Qwen4-35B-A3B: 16 of 128 and of 32).
 constexpr int kRowsDownGroups = 4;  // output row groups of a down CTA
-constexpr int kRowsMinCtas    = 3;  // CTAs an SM (80 registers; four spill)
+constexpr int kRowsMinCtas    = 3;  // CTAs an SM at Flash-Next's geometry (80 registers; four spill); RowsShape::kMinCtas
 // Calls of at most this many columns take these kernels. Op bench, the call as the engine replays it (a CUDA graph,
 // cold L2, every record in frames), against the tensor-core kernels, same hashes: T = 1 28.1 -> 21.6 us, 2 44.5 ->
 // 36.9, 3 52.9 -> 50.8; level from 4 (64.9 / 65.0, 5 74.8 / 75.1, 6 90.3 / 91.6, 8 108.3 / 107.9) where both stream
@@ -44,6 +44,10 @@ struct RowsShape {
                   "whole down CTAs; a thread holds 8 h elements");
     static constexpr int kXRowBytes = moe::wide::A16Planes<G>::kXRowBytes;
     static constexpr int kDownCtas  = G::kDownRowGroups / kRowsDownGroups;
+    // CTAs an SM: Flash-Next's warps hold 20 units (80 registers; four CTAs spill), Qwen4-35B-A3B's 16, which fit 64
+    // registers with no spill, so four. Op bench (moe_experts as the engine replays it, cold L2, RTX 5090, same
+    // hashes, 2026-12-04): T = 3 36.9 -> 34.8 us, T = 1, 2 level (18.5, 26.7).
+    static constexpr int kMinCtas = kWarpUnits == 16 ? 4 : kRowsMinCtas;
 };
 
 // Whether a call's W4A16 jobs take these kernels (moe_experts' prepare and launch_pass decide it identically). Their x
@@ -168,8 +172,8 @@ struct RowsGateUpShared {
 
 // One CTA per (gate/up row group, job): gate rows even, up rows odd, so it gives h elements 8 g .. 8 g + 7 of each of
 // the job's columns.
-template <class G>
-__global__ void __launch_bounds__(kThreads, kRowsMinCtas) gate_up_rows_kernel(RowsArgs a) {
+template <class G, int MinCtas>
+__global__ void __launch_bounds__(kThreads, MinCtas) gate_up_rows_kernel(RowsArgs a) {
     __shared__ RowsGateUpShared<G> sm;
     // The down pass (a programmatic dependent in captured graphs) may launch and load its weights now: it reads h only
     // after its job's count below is complete. The trigger stays first on every path: a dependent grid launches only
@@ -293,8 +297,8 @@ struct RowsDownShared {
 // One CTA per (kRowsDownGroups down row groups, job): warps 2 r and 2 r + 1 take row group kRowsDownGroups tile + r,
 // blocks 0..19 and 20..39. A programmatic dependent of the gate/up pass: the dispatch, the job records, the frames and
 // the weights are read before the wait, h only after it.
-template <class G>
-__global__ void __launch_bounds__(kThreads, kRowsMinCtas) down_rows_kernel(RowsArgs a) {
+template <class G, int MinCtas>
+__global__ void __launch_bounds__(kThreads, MinCtas) down_rows_kernel(RowsArgs a) {
     __shared__ RowsDownShared<G> sm;
     const MoeDispatch& dispatch = a.dispatch;
     const int job  = a.job_base + static_cast<int>(blockIdx.y);
@@ -376,16 +380,17 @@ void launch_expert_pass_a16_rows(const MoeDispatch& dispatch, const MoeExpertSou
                       reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
         // A split call's down launch is serialized behind its gate/up pass (an event wait), so it needs no wait.
         args.job_wait = part != PassPart::Down ? 1 : 0;
+        constexpr int kMinCtas = RowsShape<G>::kMinCtas;
         if (part != PassPart::Down) {
             CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                         {dim3(G::kGateUpRowGroups, jobs), dim3(kThreads), 0, stream},
-                                        gate_up_rows_kernel<G>, args));
+                                        gate_up_rows_kernel<G, kMinCtas>, args));
             check_launch("A16 rows gate/up");
         }
         if (part == PassPart::GateUp) { return; }
         CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
                                     {dim3(RowsShape<G>::kDownCtas, jobs), dim3(kThreads), 0, stream},
-                                    down_rows_kernel<G>, args));
+                                    down_rows_kernel<G, kMinCtas>, args));
         check_launch("A16 rows down");
     });
 }

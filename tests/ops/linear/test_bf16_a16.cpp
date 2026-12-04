@@ -547,6 +547,14 @@ constexpr std::array kNewGeometries{
     Geometry{13952, 2560, {1, 8, 16, 32, 48, 64, 96, 128, 512}},
     Geometry{2560, 6144, {1, 8, 16, 32, 64, 96, 128, 512}},
     Geometry{2560, 2560, {1, 8, 32, 48, 64, 96, 128, 512, 2048}},
+    // Qwen4-35B-A3B's Dense8 BF16 projections: T <= 8 the small-T kernels, wider calls one TMA schedule (whose bits
+    // must not depend on the width: run_bf16_linear_case checks each width against the oracle).
+    Geometry{9856, 2048, {1, 8, 9, 16, 64, 128, 333, 512}},
+    Geometry{64, 2048, {1, 4, 8, 9, 64, 129, 512, 2048}},
+    Geometry{12288, 2048, {1, 8, 9, 64, 200, 512}},
+    Geometry{2048, 4096, {1, 8, 9, 64, 200, 512}},
+    Geometry{1024, 2048, {1, 8, 9, 64, 200, 512}},
+    Geometry{2048, 512, {1, 8, 9, 64, 200, 512}},
     // Infernix's Qwen3.8-Flash-Next shapes.
     Geometry{16384, 2560, {1, 8, 32, 64, 128, 256, 512}},
     Geometry{1280, 2560, {1, 8, 64, 128, 384, 512}},

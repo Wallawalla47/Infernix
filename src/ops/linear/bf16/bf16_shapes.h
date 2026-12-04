@@ -7,6 +7,13 @@ namespace infernix::ops::detail {
 [[nodiscard]] Bf16Launch select_bf16_n14336_k5120(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n5120_k6144(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n48_k2560(std::int32_t tokens);
+// Qwen4-35B-A3B (shapes/qwen4_35b.cu).
+[[nodiscard]] Bf16Launch select_bf16_n9856_k2048(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n64_k2048(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n12288_k2048(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n2048_k4096(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n1024_k2048(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n2048_k512(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n96_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1664_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n256_k5120(std::int32_t tokens);

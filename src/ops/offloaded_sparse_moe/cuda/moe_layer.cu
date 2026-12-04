@@ -186,8 +186,11 @@ bool forked(const MoeExpertSource& source, std::int32_t max_jobs, std::int32_t c
 std::atomic<std::uint64_t> g_forked_calls[moe::kMaxColumns + 1] = {}, g_lost_forks[moe::kMaxColumns + 1] = {};
 
 // Which jobs a pass launch computes: all of them, only those resident in frames (their record is
-// resolved directly, so they need not wait for the stage kernel), or only the others.
-enum class PassPhase : int { All = 0, Resident = 1, Staged = 2 };
+// resolved directly, so they need not wait for the stage kernel), or only the others. InPlace: all of
+// them, each record resolved directly (a frame-resident expert's, else the bank's own record, read in
+// place): a call whose every record is already readable on the device (resident experts: the bank in
+// device memory, no staging, CPU, fetch or prefetch) needs no stage kernel at all.
+enum class PassPhase : int { All = 0, Resident = 1, Staged = 2, InPlace = 3 };
 
 // A job's record when no copy serves it: the layer's shared expert (MoeExpertSource::shared_record) or
 // a frame-resident expert; null otherwise.
@@ -202,6 +205,7 @@ __device__ __forceinline__ const std::uint8_t* pass_record(PassPhase phase, cons
                                                            int job) {
     if (phase == PassPhase::All) { return job_records[job]; }
     const std::uint8_t* resident = resident_record(source, expert);
+    if (phase == PassPhase::InPlace) { return resident != nullptr ? resident : host_record(source, expert); }
     if ((resident != nullptr) != (phase == PassPhase::Resident)) { return nullptr; }
     return resident != nullptr ? resident : job_records[job];
 }
@@ -3592,13 +3596,25 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     MoeExpertSource unlanded = source; // landing is for forked calls only
     unlanded.landing         = nullptr;
     unlanded.landing_slots   = 0;
+    // An NVFP4 bank's call whose every job is narrow and every record readable where it is (resident experts read in
+    // place: no staging, CPU jobs, fetch channel, host table or prefetch): the passes resolve each record themselves
+    // (PassPhase::InPlace, the pointer the stage kernel would have stored), so the stage kernel and its step in the
+    // chain go. Only the NVFP4 narrow kernels resolve records through pass_record (the GGUF, block-FP8 and wide
+    // kernels read job_records). Qwen4-35B-A3B plain decode spent 4.8-5.1 us a layer in it; without it one request's
+    // plain decode took 15.33-15.36 s against 15.64 (16 x (512 + 256), Dense8, INT8 KV, RTX 5090, 2026-12-04).
+    const bool in_place = !ggml && source.ggml.gate_up_format == QType::NVFP4_MUL && route_columns <= moe::kMaxColumns &&
+                          !use_wide && !cpu && fetch == nullptr && source.staging_slots == 0 &&
+                          source.host_table == nullptr && source.prefetched == nullptr && source.host_records != nullptr;
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
-        CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
-                                        stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
-                                        StageBytes{}));
+        if (!in_place) {
+            CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
+                                            stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
+                                            StageBytes{}));
+        }
         launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base, jobs,
-                    layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream);
+                    layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream,
+                    in_place ? PassPhase::InPlace : PassPhase::All);
         if (wide) { moe::wide::run_pass(*wide, base / pass_jobs, stream); }
     }
     if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
