@@ -6,12 +6,13 @@
     python3 -m tools.flash_next.ngram_p12 --source BF16.ngram --out P12.ngram --stats
 
 SOURCE is an Infernix BF16 n-gram volume (the engine's own layout: a 4 KiB header, then 4 KiB
-blocks of whole rows; Qwen3.8-Flash-Next's is row_bytes=320, 12 rows per block, tag 3 = BF16). An
-untagged volume (tag 0) whose rows are an even number of bytes is accepted as BF16, as the engine
-resolves it by row size; the published Qwen3.8-Flash-Next BF16 volume is untagged. The header's rows
-and row_bytes are read, never assumed; a BF16 source must hold 12 rows per block.
+blocks of whole rows, tag 3 = BF16; Qwen3.8-Flash-Next's rows are 320 bytes, 12 a block, and
+Qwen4-35B-A3B's 256 bytes, 16 a block). An untagged volume (tag 0) whose rows are an even number of
+bytes is accepted as BF16, as the engine resolves it by row size; the published Qwen3.8-Flash-Next BF16
+volume is untagged. The header's rows and row_bytes are read, never assumed.
 
-Each BF16 row of W values becomes W + W / 2 + 16 bytes:
+Each BF16 row of W values becomes W + W / 2 + 16 bytes (Flash-Next's 160 values 256 bytes, 16 a block;
+the 35B's 128 values 208 bytes, 19 a block and a zero tail of 144 bytes):
 
     0     .. W-1        W code bytes: sign << 7 | mantissa7 of value j at byte j
     W     .. W+W/2-1    W/2 nibbles: value 2j in the low nibble of nibble j/2, 2j+1 in the high
@@ -238,9 +239,7 @@ def write_volume(source: Volume, width: int, out: Path, volume_id: bytes, progre
     if len(volume_id) != 16:
         raise ValueError("the n-gram volume id is 16 bytes")
     row_bytes = width + width // 2 + 16
-    rows_per_block = BLOCK_BYTES // row_bytes
-    if row_bytes * rows_per_block != BLOCK_BYTES:
-        raise ValueError(f"BF16 P12 rows of {row_bytes} bytes do not fill a 4 KiB block")
+    rows_per_block = BLOCK_BYTES // row_bytes  # whole rows a block; the rest of the block is zero
     rows = source.rows
     blocks = -(-rows // rows_per_block)
     header = bytearray(BLOCK_BYTES)
@@ -303,9 +302,6 @@ def require_bf16_source(source: Volume, action: str) -> None:
     if not (source.tag == TAG_BF16 or (source.tag == 0 and source.row_bytes % 2 == 0)):
         raise ValueError(f"{source.path}: {action} needs a BF16 volume (tag 3, or untagged even-sized rows), "
                          f"this one is {source.format} with {source.row_bytes}-byte rows")
-    if source.rows_per_block != 12:
-        raise ValueError(f"{source.path}: a BF16 source must hold 12 rows per block, this one holds "
-                         f"{source.rows_per_block}")
 
 
 def census(source: Volume, chunk_rows: int = 1 << 15) -> dict:

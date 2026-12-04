@@ -1,18 +1,20 @@
-"""Write or verify a BF16 n-gram volume: Qwen3.8-Flash-Next's PLE n-gram table unquantized.
+"""Write or verify a BF16 n-gram volume: a qwen4_exp model's PLE n-gram table unquantized.
 
     python -m tools.flash_next.ngram_bf16 --model CHECKPOINT --out VOLUME.ngram
     python -m tools.flash_next.ngram_bf16 --model CHECKPOINT --out VOLUME.ngram --verify [--rows all|N]
 
-The artifacts store the table quantized (NVIDIA's FP8 E4M3 rows with one per-tensor scale, or a GGUF
-import's IQ4_NL rows). A BF16 volume holds the checkpoint's BF16 rows unchanged (2 x 160 bytes each,
-12 per 4 KiB block: ~109 GB), and any Qwen3.8-Flash-Next artifact runs with it in place of its own
-table: pass it with --ngram-volume (the engine reads the row format from the volume's header; the
-PLE then reads the BF16 rows as its embedding, with no dequantization). Rows are read as from any
-volume (one 4 KiB block per row), so it reads no more often than the FP8 volume, only takes twice the
-space; a drive with fast random reads (Optane, then NVMe) suits it.
+The artifacts store the table quantized (NVIDIA's or RadixArk's FP8 E4M3 rows with one per-tensor
+scale, or a GGUF import's IQ4_NL rows). A BF16 volume holds the checkpoint's BF16 rows unchanged
+(Qwen3.8-Flash-Next: 2 x 160 bytes each, 12 per 4 KiB block, ~109 GB; Qwen4-35B-A3B: 2 x 128 bytes,
+16 per block, ~41 GB), and any artifact of the same model runs with it in place of its own table:
+pass it with --ngram-volume (the engine reads the row format from the volume's header; the PLE then
+reads the BF16 rows as its embedding, with no dequantization). Rows are read as from any volume (one
+4 KiB block per row), so it reads no more often than the FP8 volume, only takes twice the space; a
+drive with fast random reads (Optane, then NVMe) suits it. tools.flash_next.ngram_p12 packs it
+losslessly into 12 bits a value.
 
-CHECKPOINT is a BF16 Qwen3.8-Flash-Next checkpoint directory, or only its n-gram table and
-config.json, e.g. from Qwen/Qwen3.8-Flash-Next (~102 GB of table):
+CHECKPOINT is a BF16 checkpoint directory, or only its n-gram table and config.json, e.g. from
+Qwen/Qwen3.8-Flash-Next (~102 GB of table) or Qwen/Qwen4-35B-A3B (~41 GB):
 
     python -m tools.convert.fetch_tensors --repo Qwen/Qwen3.8-Flash-Next --revision SHA --out DIR \\
         --pattern "model.language_model.layers.*.ple.ple_embedding.*"
