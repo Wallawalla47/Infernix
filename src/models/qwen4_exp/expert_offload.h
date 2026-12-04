@@ -42,6 +42,7 @@ using runtime::expert_offload::internal_reserve;
 using runtime::expert_offload::kGraphExecutableBytes;
 using runtime::expert_offload::kLedgerGiB;
 using runtime::expert_offload::kLedgerMiB;
+using runtime::expert_offload::internal_reserve;
 using runtime::expert_offload::kPinRoomMarginBytes;
 using runtime::expert_offload::kVramBudgetMarginBytes;
 using runtime::expert_offload::pin_room;

@@ -1765,6 +1765,10 @@ public:
         // elastic allocation: a chunk the driver places in system memory (another program took
         // memory since the reading) is given back and the cache stops growing there.
         std::optional<std::uint64_t> free_after_frames; // the debug line before the graphs' capture
+        // Resident experts size no frames: their reserve is the one Engine::plan's sizing kept beside the KV pool
+        // (plan_device_memory: a fixed pool's internal_reserve for the plan's graphs), which the memory summary and
+        // the VRAM ledger report.
+        if (!options_.expert_cache) { sizing_.reserve = internal_reserve(plan_.bytes.graph_bound, VramDemand{}.graph_bytes, false); }
         if (options_.expert_cache) {
             const VramDemand demand = expert_frame_demand(residency_->frame_bytes());
             sizing_                 = size_expert_frames(vram_->query(), demand);
