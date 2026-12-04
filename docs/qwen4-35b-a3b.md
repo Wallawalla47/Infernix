@@ -4,8 +4,8 @@ Infernix runs Qwen's [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 
 routed expert resident in VRAM. It converts RadixArk's
 [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (NVIDIA Model Optimizer NVFP4 experts) into
 one `.infernix` file that holds the text model, its MTP drafter, RadixArk's DFlash2 drafter, the vision tower and the
-proposal head for `--lm-head-draft`; the FP8 n-gram table of the model's per-layer embeddings lives in its own volume
-beside it. The model is the same mathematics as [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) at other widths, so one
+proposal head for `--lm-head-draft`; the n-gram table of the model's per-layer embeddings lives in its own volume
+beside it ([n-gram tables](#n-gram-tables)). The model is the same mathematics as [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) at other widths, so one
 implementation (model family `qwen4_exp`) runs both; the 35B's experts fit the card, so they are read in place instead
 of through Flash-Next's expert cache.
 
@@ -31,8 +31,10 @@ applies. The implementation is in progress: [what is not supported yet](#not-sup
 
 - **GPU.** Built and tuned on an RTX 5090 (`sm_120a`, 32 GB).
 - **VRAM.** The Dense8 artifact's weights take 19.4 GiB with every routed expert resident. What is left holds the KV
-  cache: `--max-context auto` with INT8 KV took 518,592 tokens (5.4 GiB) beside them on a headless card.
-- **Disk.** 23.8 GB for the Dense8 artifact (25.8 GB exact) and 20.5 GB for the FP8 n-gram volume.
+  cache: `--max-context auto` with INT8 KV took 799,552 tokens (8.3 GiB) beside the weights and drafters (the
+  bit-exact artifact's 21.4 GiB left 663,168 tokens, 6.9 GiB; 2026-12-04, two lanes, DFlash2 with the proposal head).
+- **Disk.** 24.0 GB for the Dense8 artifact (26.0 GB bit-exact), and 20.5 GB for the FP8 n-gram volume or 34.5 GB
+  for the BF16 P12 one.
 
 ## Convert
 
@@ -55,6 +57,33 @@ py -3.11 -m tools.convert --model RadixArk-Qwen4-35B-A3B-NVFP4 --recipe qwen4_35
   proposal head (143 MB and 75 MB, after every other tensor), which only the screened heads read.
 - The first conversion also writes the FP8 n-gram volume (`.ngram`); later ones reuse it (`--ngram-reuse`).
 
+## N-gram tables
+
+The PLE n-gram table (160,003,584 rows of 16 heads' 128 values) is read from a volume in random 4 KiB blocks, given
+with `--ngram-volume`; either volume runs either artifact:
+
+| Volume | Rows | Bytes | What it holds |
+|---|---|---:|---|
+| FP8 (`Qwen4-35B-A3B-NVFP4-Infernix.ngram`) | 128 bytes, 32 a block | 20,480,462,848 | RadixArk's FP8 table (one per-tensor scale), word for word |
+| BF16 P12 (`Qwen4-35B-A3B-BF16-P12.ngram`) | 208 bytes, 19 a block | 34,493,411,328 | Qwen's BF16 table, every value bit for bit (12 bits a value plus up to four escapes a row) |
+
+RadixArk's FP8 codes are each value's nearest E4M3 code of v / s in FP32 (checked on 25.6 million values). Infernix's
+converter, which follows ModelOpt's rule for NVIDIA's checkpoints (v / s rounded to BF16 first), gives another code for
+2.8 % of them, so a conversion from Qwen's BF16 checkpoint writes its own FP8 volume rather than reusing RadixArk's. The
+BF16 P12 volume is made from the BF16 checkpoint's table (shards 1-11 and the hash buffers of shard 33):
+
+```bat
+py -3.11 -m tools.flash_next.ngram_bf16 --model <Qwen4-35B-A3B BF16 table dir> --out Qwen4-35B-A3B-BF16.ngram
+py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --out Qwen4-35B-A3B-BF16-P12.ngram
+py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --out Qwen4-35B-A3B-BF16-P12.ngram --verify --rows all
+```
+
+The two volumes measured the same (2026-12-04): perplexity on the quick set 4.7193 (BF16 P12) against 4.7195 (FP8) on
+the bit-exact artifact with BF16 KV, and 4.7186 against 4.7207 on Dense8 with INT8 KV; plain decode 213.0-213.7 tok/s
+against 212.8-213.8 on the bit-exact artifact. Drafted decode moved with each table's greedy text, either way by prompt
+(Dense8, DFlash2 with the proposal head: 980-984 / 831-834 / 957 tok/s with BF16 P12 against 977-979 / 800-804 /
+998-1,000 with FP8). The BF16 P12 rows take 63 % more space and as many reads (one 4 KiB block a row).
+
 ## Run
 
 ```bat
@@ -73,8 +102,16 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Q
 
 ## Drafting
 
-One request, greedy, 512 tokens, the Dense8 artifact with its head screens, INT8 KV, RTX 5090, three prompts (a word
-problem, Python code, a quadratic), each run twice (2026-12-04):
+One request, greedy, 512 tokens, INT8 KV, the FP8 n-gram table, RTX 5090, three prompts (a word problem, Python code,
+a quadratic), each run twice (2026-12-04, after the decode-width fix below):
+
+| Artifact | Plain | `--spec dflash2 --draft-tokens auto --lm-head-draft` | Tokens a round |
+|---|---|---|---|
+| Dense8 | 271.8-273.3 tok/s | 977-979 / 800-804 / 998-1,000 tok/s | 6.31 / 4.69 / 6.23 |
+| bit-exact | 212.8-213.8 | 835-853 / 639-640 / 763 | 6.31 / 4.37 / 5.43 |
+
+Earlier that day, before the fix that made every decode and verification width compute a column alike (it also sped
+drafted decode by up to 5 %), on Dense8 with its head screens:
 
 | Drafting | Decode tok/s | Tokens a round |
 |---|---|---|

@@ -1,0 +1,27 @@
+Qwen4-35B-A3B-NVFP4-Infernix
+A conversion of RadixArk/Qwen4-35B-A3B-NVFP4 and RadixArk/Qwen4-35B-A3B-Dflash2 for Infernix, by Wallawalla47.
+
+Qwen4-35B-A3B is by the Qwen team, Alibaba Cloud (https://huggingface.co/Qwen/Qwen4-35B-A3B, revision
+849378c8db0d4537b7c6731738147378729d8920 for the n-gram table), published under the Apache License, Version 2.0 (see
+LICENSE). RadixArk's NVFP4 quantization (https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4, revision
+7d83fac3c8f038eebf69d6373e332853fb5001a7) and DFlash2 drafter (https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2,
+revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) are published under the Apache License, Version 2.0.
+
+------------------------------------------------------------------------------
+Changes made in this conversion (Apache License 2.0, Section 4(b)):
+
+  - RadixArk's text model, MTP drafter and vision tower, and RadixArk's DFlash2 drafter, were converted into one
+    Infernix v3 artifact, Qwen4-35B-A3B-NVFP4-Infernix.infernix, with the qwen4_35b_a3b_nvfp4 recipe of Infernix's
+    tools.convert.
+  - The routed experts keep RadixArk's NVFP4 codes, block scales, multipliers and activation input scales unchanged,
+    regrouped into one record per expert. Every BF16 and FP32 tensor of the text model and vision tower keeps its
+    values.
+  - The MTP drafter's projections are stored in 8 bits (q8_g32_fp16) and its routed experts in 4 bits (q4_g64_fp16).
+    The DFlash2 drafter's MLP is stored in NVFP4 and its other projections in 8 bits.
+  - Added a proposal head (the output head's rows of the 131,072 most frequent tokens, by Infernix's token ranking)
+    and 2-bit copies (q2_g64_fp16) of the output head and the proposal head.
+  - Qwen4-35B-A3B-BF16-P12.ngram holds the PLE n-gram table of Qwen's BF16 checkpoint: every BF16 value unchanged,
+    packed losslessly into 12 bits (a 7-bit significand with its sign, and a 4-bit exponent offset from a base per
+    row, with up to four escaped values a row), in 4 KiB blocks.
+  - Tokenizer, chat template, generation and processor configs: stored as artifact resources.
+  - README.md, config.json (metadata only) and the conversion report added.

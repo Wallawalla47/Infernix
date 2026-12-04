@@ -361,7 +361,7 @@ one.
 | Order | Format (volume tag) | Row | Rows / 4 KiB block | Volume | Source | Exactness |
 |---|---|---:|---:|---:|---|---|
 | 1 (Phase A) | FP8 E4M3FN, one per-tensor scale (1) | 128 B | 32 (no waste) | 20.48 GB | RadixArk's 128 shards byte for byte | the checkpoint's own table |
-| 2 (P3) | `bf16_p12` (6) | 208 B (128 sign-and-mantissa + 64 exponent-offset + 16 tail) | 19 | 34.5 GB | Qwen's BF16 table repacked losslessly (`tools/flash_next/ngram_p12.py`); needs the BF16 n-gram shards (~42 GB download, approval) | exact BF16 (Qwen's unquantized table) |
+| 2 (built 2026-12-04) | `bf16_p12` (6) | 208 B (128 sign-and-mantissa + 64 exponent-offset + 16 tail) | 19 | 34.49 GB | Qwen's BF16 table repacked losslessly (`tools/flash_next/ngram_bf16.py`, `ngram_p12.py`) from the BF16 n-gram shards | exact BF16 (Qwen's unquantized table) |
 | later | BF16 (3), Q8_0 (5), IQ4_NL (2), NVFP4 (4) | 256 / 136 / 72 / 72 B | 16 / 30 / 56 / 56 | 41.0 / 21.8 / 11.5 / 11.5 GB | Qwen BF16 shards; GGUF / Unsloth engram tables | as the source |
 
 **`bf16_p12` at 128 values.**
@@ -369,9 +369,16 @@ one.
 - **Row layout.** Each row stores W = 128 sign-and-mantissa bytes and W/2 = 64 bytes of 4-bit exponent offsets from
   the row's base, then a 16-byte tail: base, escape count and up to 4 escapes of 3 bytes. That is 208 B a row.
 - **Fit.** 128 is even and ≤ 255, so the format and `ple_embed_bf16_p12` fit as they are.
-- **Escape bound to re-check.** The bound of 4 escapes was measured only on Flash-Next's table, whose worst row
-  needed 3. The pack must run `--verify --rows all` on the 35B table. If any row needs more than 4 escapes, the format
-  needs a wider tail. That would be a new tag, decided then.
+- **Escape bound: holds.** Built 2026-12-04 from Qwen's BF16 shards (revision `849378c8`, shards 1-11 and 33's hash
+  buffers): every one of the 160,003,584 rows packed within 4 escapes, and `--verify --rows all` decoded every row to
+  the BF16 volume's words (the BF16 volume itself matched the shards on 2,000,000 sampled rows). Volume id
+  `c68675fd9abcbe938c991d11b106b622`, 34,493,411,328 bytes. `ngram_p12` now takes any whole-row BF16 source and leaves
+  a block's 144-byte tail zero.
+- **RadixArk's FP8 table against Qwen's BF16 table.** Same per-tensor scale (BF16 `0x3ba8`), and every FP8 code is the
+  nearest E4M3 code of v / s in FP32 (25.6 million values checked). The converter's ModelOpt rule, which rounds v / s
+  to BF16 first (it reproduces NVIDIA's Flash-Next table), gives another code for 2.8 % of them (one E4M3 step, about
+  10 %), so `--ngram-reuse` refuses RadixArk's volume for a conversion from Qwen's BF16 checkpoint. No artifact is
+  affected: both RadixArk artifacts store the checkpoint's FP8 words.
 - **Bound to no artifact.** `bf16_p12` serves only as a run-time replacement through `resolve_ngram_volume`. The
   prefix-cache file's signature names the volume, as for Flash-Next.
 
