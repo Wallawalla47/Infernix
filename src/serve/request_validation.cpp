@@ -178,6 +178,10 @@ void parse_structured_outputs(const RequestJson& body, GenerationRequest& reques
                     request.constraint_param);
     if (request.constrains_tools() && !request.stop_strings.empty())
         bad_request("constrained tools require model EOS and cannot use custom stops", "stop");
+    if (!request.stop_token_ids.empty() && (request.constraint || request.constrains_tools()))
+        bad_request(std::string(request.constraint ? "output constraints" : "constrained tools") +
+                        " require model EOS and cannot use custom stops",
+                    "stop_token_ids");
 }
 
 void require_bounded_arguments(std::string_view arguments, const std::string& param) {

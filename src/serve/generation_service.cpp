@@ -586,6 +586,20 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
 
     try {
         const auto acquisition_started = Clock::now();
+    if (!request.stop_token_ids.empty()) {
+        const std::uint64_t vocabulary = engine_->model_metadata().vocab_size;
+        for (const infernix::TokenId id : request.stop_token_ids) {
+            if (id < 0 || static_cast<std::uint64_t>(id) >= vocabulary) {
+                ApiError error;
+                error.status  = 400;
+                error.param   = "stop_token_ids";
+                error.code    = "invalid_token_id";
+                error.message = "stop token id " + std::to_string(id) + " is outside the model's vocabulary of " +
+                                std::to_string(vocabulary) + " tokens";
+                throw ApiException(std::move(error));
+            }
+        }
+    }
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
         DocumentResolution documents =
