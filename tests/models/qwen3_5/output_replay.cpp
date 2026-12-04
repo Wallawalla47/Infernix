@@ -520,8 +520,14 @@ int main(int argc, char** argv) {
             for (const auto& arg : serve_argv) { args.push_back(arg.get<std::string>()); }
             std::vector<char*> pointers;
             for (std::string& arg : args) { pointers.push_back(arg.data()); }
-            sv::ServeOptions options = sv::parse_serve_options(static_cast<int>(pointers.size()), pointers.data());
-            auto frontend            = std::make_unique<q::Frontend>(make_frontend(resources, architecture, options));
+            sv::ServeOptions options;
+            try {
+                options = sv::parse_serve_options(static_cast<int>(pointers.size()), pointers.data());
+            } catch (const std::exception& error) {
+                std::cerr << cases_path << ": case " << id << ": its serve_argv does not parse: " << error.what() << '\n';
+                return 2;
+            }
+            auto frontend = std::make_unique<q::Frontend>(make_frontend(resources, architecture, options));
             servers.emplace(key, std::make_pair(std::move(options), std::move(frontend)));
         }
         const auto& [server, frontend] = servers.at(key);
