@@ -1,9 +1,11 @@
 // The expert-a4-residual fast paths (WideA16::kA4Residual: two NVFP4 terms per x and h row;
 // kA4Residual3: three) at Qwen3.5-122B-A10B's expert geometry (H 3072, I 1024; NVFP4 W4A16 banks with
-// the shared expert as the call's last job, docs/maintainer/qwen3_5-122b-offload-design.md §8.6), through
+// the shared expert as the call's last job, docs/maintainer/qwen3_5-122b-offload-design.md §8.6) and at
+// Qwen4-35B-A3B's (H 2048, I 512; docs/maintainer/qwen4_35b_a3b-design.md), through
 // the layer route (moe_route at BF16 logits, moe_dispatch with the shared job, moe_experts) at 24 (a
-// narrow-ring call with wide experts beside it), 160, 1,024, 4,096 and 16,384 columns over 32 experts of
-// skewed popularity (top 8), so wide experts fill one or many 64-column tiles, partly or wholly.
+// narrow call with wide experts beside it: the 122B's narrow ring, the 35B's tensor-core narrow kernels), 160, 1,024,
+// 4,096 and 16,384 columns over 32 experts of skewed popularity (top 8), so wide experts fill one or many 64-column
+// tiles, partly or wholly.
 //
 // Oracle: the expert's mathematics in FP64, the stored weights decoded independently (doubled E2M1 code
 // times the scaled E4M3 block scale times 2^-10 times the expert's multiplier) against the BF16 x as
@@ -79,8 +81,12 @@ template <class T> std::vector<T> host_copy(const T* p, std::size_t n) {
     return v;
 }
 
-constexpr moe::ExpertShape kShape = moe::kQwen3_5_122BShape;
-constexpr int H = kShape.hidden, I = kShape.intermediate;
+// The geometry under test: G is Qwen3.5-122B-A10B's or Qwen4-35B-A3B's ExpertGeometry.
+template <class G>
+struct Geometry {
+    static constexpr moe::ExpertShape kShape = moe::kShapeOf<G>;
+    static constexpr int H = G::kHidden, I = G::kIntermediate;
+};
 constexpr int kExperts = 32, kTopK = 8;
 constexpr int kWideSamples = 192, kSharedSamples = 32, kNarrowSamples = 256;
 
@@ -103,7 +109,10 @@ struct Decoded {
     std::vector<float> down;    // [H][I]
 };
 
+template <class G>
 Decoded decode(const fixtures::Expert& e) {
+    constexpr moe::ExpertShape kShape = Geometry<G>::kShape;
+    constexpr int H = Geometry<G>::H, I = Geometry<G>::I;
     Decoded d;
     d.gate_up.resize(static_cast<std::size_t>(2) * I * H);
     d.down.resize(static_cast<std::size_t>(H) * I);
@@ -119,7 +128,9 @@ Decoded decode(const fixtures::Expert& e) {
 }
 
 // FP64 h = silu(bf16(g)) bf16(u) of one column.
+template <class G>
 std::vector<double> fp64_h(const Decoded& d, const moe::ExpertScales& s, const std::uint16_t* x) {
+    constexpr int H = Geometry<G>::H, I = Geometry<G>::I;
     std::vector<double> xv(H), h(I);
     for (int k = 0; k < H; ++k) { xv[static_cast<std::size_t>(k)] = bf16_value(x[k]); }
     for (int i = 0; i < I; ++i) {
@@ -138,7 +149,9 @@ std::vector<double> fp64_h(const Decoded& d, const moe::ExpertScales& s, const s
 }
 
 // FP64 y of the down matrix over h.
+template <class G>
 std::vector<double> fp64_down(const Decoded& d, const moe::ExpertScales& s, const std::vector<double>& h) {
+    constexpr int H = Geometry<G>::H, I = Geometry<G>::I;
     std::vector<double> y(H);
     for (int row = 0; row < H; ++row) {
         const float* w = &d.down[static_cast<std::size_t>(row) * I];
@@ -200,7 +213,9 @@ struct Bank {
     std::uint64_t stride          = 0;
 };
 
+template <class G>
 Bank make_bank(std::mt19937& rng) {
+    constexpr moe::ExpertShape kShape = Geometry<G>::kShape;
     Bank b;
     b.stride = (kShape.record_bytes() + 4095) / 4096 * 4096;
     for (int e = 0; e <= kExperts; ++e) { b.experts.push_back(fixtures::random_a16_expert(rng, kShape)); }
@@ -256,9 +271,14 @@ struct Stage {
     }
 };
 
-void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng) {
+template <class G>
+void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const char* geometry) {
+    constexpr moe::ExpertShape kShape = Geometry<G>::kShape;
+    constexpr int H = Geometry<G>::H, I = Geometry<G>::I;
+    constexpr int kHRowElements = moe::wide::A16Planes<G>::kHRowElements;
     const bool three = route == moe::WideA16::kA4Residual3;
-    const std::string where = std::string(three ? "three-term" : "two-term") + " T " + std::to_string(columns);
+    const std::string where =
+        std::string(geometry) + " " + (three ? "three-term" : "two-term") + " T " + std::to_string(columns);
     std::printf("== %s\n", where.c_str());
     const bool nonfinite = columns == 160;
     const auto logits    = routing_logits(rng, columns);
@@ -336,7 +356,7 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng) {
         auto got = host_copy(d_out, out_elements);
         if (first.empty()) {
             first = std::move(got);
-            const std::size_t row_elements = static_cast<std::size_t>(moe::wide::A16Planes<moe::Qwen3_5_122BExperts>::kHRowElements);
+            const std::size_t row_elements = static_cast<std::size_t>(kHRowElements);
             h_rows = host_copy(reinterpret_cast<const std::uint16_t*>(layout.h_rows), row_elements * entries);
             continue;
         }
@@ -395,15 +415,14 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng) {
             const auto& samples = by_expert[static_cast<std::size_t>(expert)];
             if (samples.empty()) { continue; }
             const fixtures::Expert& ex = bank.experts[static_cast<std::size_t>(expert)];
-            const Decoded dec          = decode(ex); // 38 MB a thread, not kept (host RAM is shared)
+            const Decoded dec          = decode<G>(ex); // 38 MB a thread at the 122B's geometry, not kept
             for (const std::size_t s : samples) {
                 const int i = wide_samples[s];
                 const std::uint16_t* xc = &x[static_cast<std::size_t>(token_of[static_cast<std::size_t>(i)]) * H];
                 const std::uint16_t* y  = &first[static_cast<std::size_t>(i) * H];
                 const std::uint16_t* hg =
-                    &h_rows[static_cast<std::size_t>(position_of[static_cast<std::size_t>(i)]) *
-                            moe::wide::A16Planes<moe::Qwen3_5_122BExperts>::kHRowElements];
-                const std::vector<double> h = fp64_h(dec, ex.scales, xc);
+                    &h_rows[static_cast<std::size_t>(position_of[static_cast<std::size_t>(i)]) * kHRowElements];
+                const std::vector<double> h = fp64_h<G>(dec, ex.scales, xc);
                 g.error[s]   = relative_l2([&](std::size_t k) { return bf16_value(hg[k]); }, h);
                 g.control[s] = relative_l2([&](std::size_t k) { return bf16_round(h[k]); }, h);
                 std::vector<double> h_route(I), h_bf16(I);
@@ -411,10 +430,10 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng) {
                     h_route[static_cast<std::size_t>(k)] = bf16_value(hg[k]);
                     h_bf16[static_cast<std::size_t>(k)]  = bf16_round(h[static_cast<std::size_t>(k)]);
                 }
-                const std::vector<double> y_down = fp64_down(dec, ex.scales, h_route);
+                const std::vector<double> y_down = fp64_down<G>(dec, ex.scales, h_route);
                 d.error[s]   = relative_l2([&](std::size_t r) { return bf16_value(y[r]); }, y_down);
                 d.control[s] = relative_l2([&](std::size_t r) { return bf16_round(y_down[r]); }, y_down);
-                const std::vector<double> y_chain = fp64_down(dec, ex.scales, h_bf16);
+                const std::vector<double> y_chain = fp64_down<G>(dec, ex.scales, h_bf16);
                 std::vector<std::uint16_t> cpu(H);
                 const std::uint16_t* xp[1] = {xc};
                 std::uint16_t* yp[1]       = {cpu.data()};
@@ -454,21 +473,28 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng) {
     cudaFree(d_logits);
 }
 
+// Every check at geometry G, with its own bank.
+template <class G>
+void run_geometry(const char* name, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    Bank bank = make_bank<G>(rng);
+    for (const moe::WideA16 route : {moe::WideA16::kA4Residual, moe::WideA16::kA4Residual3}) {
+        for (const int columns : {24, 160, 1024, 4096, 16384}) { run<G>(bank, columns, route, rng, name); }
+    }
+    free_bank(bank);
+}
+
 } // namespace
 
-INFERNIX_OP_TEST(offloaded_moe_a4_residual_122b) {
+INFERNIX_OP_TEST(offloaded_moe_a4_residual_geometries) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (infernix::test::cuda_unavailable()) {
         std::printf("SKIP: no usable CUDA device\n");
         return 77;
     }
     try {
-        std::mt19937 rng(20261023);
-        Bank bank = make_bank(rng);
-        for (const moe::WideA16 route : {moe::WideA16::kA4Residual, moe::WideA16::kA4Residual3}) {
-            for (const int columns : {24, 160, 1024, 4096, 16384}) { run(bank, columns, route, rng); }
-        }
-        free_bank(bank);
+        run_geometry<moe::Qwen3_5_122BExperts>("122B", 20261023);
+        run_geometry<moe::Qwen4_35BExperts>("35B", 20261204);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;
@@ -477,6 +503,6 @@ INFERNIX_OP_TEST(offloaded_moe_a4_residual_122b) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
     }
-    std::printf("expert-a4-residual at Qwen3.5-122B-A10B's geometry: all checks passed\n");
+    std::printf("expert-a4-residual at Qwen3.5-122B-A10B's and Qwen4-35B-A3B's geometries: all checks passed\n");
     return 0;
 }

@@ -646,6 +646,29 @@ constexpr std::array kQualified{
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B's prompt experts on the two-term A4 route (expert-a4-residual: the wide calls' x and h as two NVFP4
+    // terms each on the FP4 tensor cores, an 8-bit-class precision), measured faster on Dense8 with INT8 KV (RTX 5090,
+    // 2026-12-04; infernix_bench, production drafting, 3 repetitions after a warm-up, arms D A A3 A3 A D): pp4096 15,888
+    // -> 21,400-21,419 tok/s (+34.8 %), pp16384 15,737 -> 20,680-20,696 (+31.5 %); the three-term form, slower than two
+    // (20,479-20,482 and 19,800-19,817), is not registered. The bit-exact (BF16 dense) artifact runs the same expert
+    // kernels at the same shapes and workspace and takes Dense8's timing (6.1). Registered by the owner's rule for
+    // fast paths (2026-12-04: registered where measured faster, no significant precision loss).
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual,
+                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
 };
 
 const char* dense_name(DenseKernels dense) {
@@ -771,10 +794,15 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // also take 16-bit activations but have no such kernel.
     // Its narrow form (decode and verification widths, GPU kernels and CPU engine) serves the same banks; registered
     // nowhere: it decoded slower than the default route (FP4-Local -10.8 % in the 2026-10-25 pass, Dense8 -9..-10 %).
+    // Qwen4-35B-A3B's experts run 16-bit activations too (RadixArk's static input scales unused by default), whatever
+    // its dense format; its prompt calls take the wide two-term route at its registered geometry (2048 / 512). The
+    // narrow (decode) form is Flash-Next's geometry only.
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
+        if (!configuration.a4_experts && configuration.hidden == kQwen4MoeHidden) { return true; }
+        [[fallthrough]];
     case FastPath::ExpertA4ResidualDecode:
-        return !configuration.a4_experts &&
+        return !configuration.a4_experts && configuration.hidden == kFlashNextHidden &&
                (configuration.dense == DenseKernels::Fp8Row || configuration.dense == DenseKernels::Mxfp8);
     // The GGUF imports' dense projections (ops::ggml_linear's BF16 prefill tiles).
     case FastPath::GgmlBf16Prefill: return configuration.dense == DenseKernels::Ggml;

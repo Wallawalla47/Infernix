@@ -213,6 +213,23 @@ int main() {
     failures += check(!q::fast_path_qualified(FastPath::ExpertA4Residual,
                                               {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}),
                       "expert-a4-residual is qualified only where its kernels were gated and timed");
+    // Qwen4-35B-A3B (hidden 2,048): its prompt experts take the two-term route on both artifacts (Dense8's Q8 dense,
+    // the bit-exact BF16) with every KV format; the three-term form (slower) and the narrow decode form (Flash-Next's
+    // geometry only) are not registered there, and the decode form does not apply.
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Q4KeyVq2Value}) {
+        for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16}) {
+            const FastPathConfiguration moe35b{dense, false, kv, q::kQwen4MoeHidden};
+            failures += check(q::fast_path_applies(FastPath::ExpertA4Residual, moe35b, options) &&
+                                  q::fast_path_qualified(FastPath::ExpertA4Residual, moe35b),
+                              "expert-a4-residual is qualified on Qwen4-35B-A3B with every KV format");
+            failures += check(!q::fast_path_qualified(FastPath::ExpertA4Residual3, moe35b),
+                              "expert-a4-residual-3 is not registered on Qwen4-35B-A3B");
+            failures += check(!q::fast_path_applies(FastPath::ExpertA4ResidualDecode, moe35b, options),
+                              "expert-a4-residual-decode does not apply at Qwen4-35B-A3B's geometry");
+        }
+    }
     // expert-a4-residual-decode, the narrow form (GPU narrow kernels and the CPU engine), serves the same
     // banks, sets its own flag, couples a request to its round (an expert's route follows its column
     // count) and is a candidate only: no configuration registers it.
@@ -588,8 +605,9 @@ int main() {
         failures += check(refusal(gguf_import, q8_sliced).find("does not apply to GGUF dense") != std::string::npos,
                           "a candidate that does not apply is refused, naming the configuration");
         // Qualifications are per geometry: Qwen4-35B-A3B (hidden 2048, 16-bit expert activations) has the
-        // request-coupling paths only, so its kernels are the exact counterparts (a kernel candidate still applies by
-        // its kernels, for qualification runs); a 2,048-wide configuration nothing registered selects nothing.
+        // request-coupling paths and one kernel path, expert-a4-residual (its prompt experts' two terms); its other
+        // kernels are the exact counterparts (a kernel candidate still applies by its kernels, for qualification runs);
+        // a 2,048-wide configuration nothing registered selects nothing.
         q::Config qwen4_35b        = model(QType::Q8_G32_FP16, true, QType::NVFP4_MUL, 0);
         qwen4_35b.text.hidden_size = 2048;
         q::Config qwen4_35b_exact  = model(QType::BF16, true, QType::NVFP4_MUL, 0);
@@ -610,9 +628,14 @@ int main() {
                                       with_dflash2.selected(FastPath::Preemption) &&
                                       with_mtp.selected(FastPath::AdaptiveSpeculation) &&
                                       !with_mtp.selected(FastPath::DFlash2Rows) &&
-                                      with_mtp.paths.size() == 3 && with_dflash2.paths.size() == 4,
-                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and no "
-                                  "kernel path");
+                                      with_dflash2.selected(FastPath::ExpertA4Residual) &&
+                                      with_mtp.selected(FastPath::ExpertA4Residual) &&
+                                      !with_dflash2.selected(FastPath::ExpertA4Residual3) &&
+                                      with_mtp.paths.size() == 4 && with_dflash2.paths.size() == 5,
+                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and one "
+                                  "kernel path, expert-a4-residual");
+                failures += check(with_dflash2.forward().expert_a4_terms == 2 && !with_dflash2.forward().expert_a4_narrow,
+                                  "Qwen4-35B-A3B's prompt experts take two terms; decode stays 16-bit");
             }
             // dflash2-rows is Qwen4-35B-A3B's (resident experts): Flash-Next's configurations keep two-row rounds.
             infernix::EngineOptions flash_dflash2 = served;

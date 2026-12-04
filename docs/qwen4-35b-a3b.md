@@ -154,14 +154,22 @@ every decode and verification width computes a column alike.
     three lanes sampled 7.61-7.65 -> 6.49-6.50, four 6.49-6.51 -> 5.65, four greedy 6.49-6.50 -> 5.55.
 
   Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
-  still depend on the requests beside it: see the next point). Every kernel runs its exact counterpart: no kernel fast
-  path is qualified at this model's widths.
+  still depend on the requests beside it: see the next point).
+- One kernel path, `expert-a4-residual`: prompt calls give their routed experts' inputs (x and h) as two NVFP4 terms
+  each, the second holding the first's remainder (an 8-bit-class precision), on the FP4 tensor cores, instead of
+  16-bit integer limbs. Experts with at most 8 of a call's columns, decode and verification keep 16 bits (so an
+  expert's arithmetic follows its column count in the call: a path that couples requests too). Prompts run
+  a third faster (Dense8, INT8 KV, 2026-12-04): pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 ->
+  20,680-20,696. Decode and verification stay 16-bit: measured per layer, 8-bit (18.5 / 28.7 / 71.7 us at 1 / 2 / 8
+  columns against 18.5 / 26.7 / 63.5) and the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's
+  geometry) were never faster.
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
   chunk.
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
 - Quality against the bit-exact artifact's lossless route (the perplexity corpus's quick set, 261,161 scored tokens,
-  4,096-token windows; 2026-12-04):
+  4,096-token windows; 2026-12-04, before `expert-a4-residual`: the default rows ran 16-bit prompt experts, as
+  `--reproducible` does):
 
   | Artifact and route | Perplexity | KL divergence | Top-1 agreement |
   |---|---|---|---|

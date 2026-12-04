@@ -636,6 +636,32 @@ provides it. What Infernix has measured on Inkling 2's resident NVFP4 experts (R
 | Prompt experts, exact A16 limbs → BF16 tensor cores, dense side unchanged (both `--a16-activations`) | 4,096 columns 386.5 → 280.9 ms | **Clean.** This is A16's fastest prompt route |
 | 203.2 ms (`--a8-activations`) against 280.9 ms (`--a16-activations`) | 28 % less time | **Cross-configuration.** Dense weights and inputs differ too |
 
+**Decode experts, measured (2026-12-04).** `infernix_offloaded_moe_wide_bench --tokens 1,2,4,8 --cold --staging-slots 0
+--placement frames --graph` (one layer's routed experts as a decode or verification round replays them, L2 flushed,
+RTX 5090), the 16-bit route (`--activation a16`) against the 8-bit one (`a8`) at the 35B's 2048/512 (`--geometry 35b`),
+and against the two-term FP4 decode route (`--narrow a4r`, fast path `expert-a4-residual-decode`) at Flash-Next's
+2560/640, the only geometry it is built for:
+
+| Columns | 35B 16-bit | 35B int8 A8 | Flash-Next 16-bit | Flash-Next int8 A8 | Flash-Next two-term FP4 |
+|---|---|---|---|---|---|
+| 1 | 18.5 µs | 18.5 µs | 26.7 µs | 30.8 µs | 45.7 µs |
+| 2 | 26.7 | 28.7 | 43.0 | 47.1 | 68.2 |
+| 4 | 43.0 | 45.1 | 71.7 | 77.9 | 121.4 |
+| 8 | 63.5 | 71.7 | 116.8 | 127.0 | 191.2 |
+
+The 16-bit route is the fastest at every width (repeated 16-bit runs gave the same medians and hashes). The two-term
+decode kernels (one pass per column on SIMT half2 products) take 64-71 % longer than the 16-bit row-pair and tensor-core
+kernels, so they are not ported to 2048/512; int8 A8 is level at one column and 5-13 % slower from two. Decode and
+verification stay exact A16, as predicted.
+
+**Prompt experts, measured (2026-12-04).** `infernix_bench` (Dense8, INT8 KV, production drafting, 3 repetitions after
+a warm-up, arms D A A3 A3 A D), the default exact A16 limbs against `--fast-path expert-a4-residual` (two terms) and
+`expert-a4-residual-3` (three): pp4096 15,888 / 21,400-21,419 / 20,479-20,482 tok/s; pp16384 15,737 / 20,680-20,696 /
+19,800-19,817. Two terms are 34.8 % and 31.5 % faster and three 28.9 % and 25.9 %, past the 5 % bar; two terms are
+registered (the owner's fast-path rule of 2026-12-04: registered where measured faster, with no significant precision
+loss, no certification run). BF16 tensor-core A16 prompt experts (Inkling 2's `b16.cu`, 27 % faster than its limbs) are
+not built at 2048/512, so the rule's comparator ran against the limb route.
+
 **Predictions for the 35B [E].**
 
 - **Decode and verify.** Each expert reads its 4-bit weights once a token whatever the activation width, so these
@@ -1289,7 +1315,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 6 | `--reproducible` | build. 2026-12-04: the forward's decode-width check (`infernix_qwen4_exp_forward_real_test TOKENS --decode-widths`) found the one problem whose route changed arithmetic with the call's width: the GDN input projection Q8 [12288,2048] (Qwen3.6-35B's routes: DecodeR8Direct at one column, split-K MMA at 2-96), which made `startup_capture`, `preemption`, `queued_growth` and the vision contention case leave their solo ids. Decode and verification calls of up to 16 columns now take its column-invariant schedule (the same split-K reduction; only the one-column kernel changes). Verified 2026-12-04 15:02: the decode-width check passes (every width 1-8 bit for bit), and `startup_capture`, `preemption`, `queued_growth` and `vision_lend` pass; the invariant schedule costs nothing (one column 19.04-19.49 us against DecodeR8Direct's 19.58, graph-timed, cold L2; 2-16 columns the same kernels). Every other 35B problem passed (Q8 tables, HC, QSA, router, experts, the trimmed last layer) | `--decode-widths`, `startup_capture_real`, `preemption_real`, `queued_growth_real`, `vision_lend_real` |
 | 7 | `--lossless` | works (2026-12-04): `lossless_real` (deterministic, width- and selection-invariant scoring) and `lossless_generation_real` (the cache form equals the window form) pass on the screened Dense8; the lossless tile products checked at K 2,048 and 512 against the exact oracle (`infernix_lossless_linear_test`). The default and reproducible routes' KL against it: `quality_35b.ps1` | `lossless_real`, `lossless_generation_real`, `lossless_linear` |
 | 8 | `--logits-dtype`, `--fast-path`, `--no-fast-path` | reuse (registry with the geometry key) | fast-path unit test |
-| 8a | Expert activations by the owner's rule per route class (§9.4; predicted two-term FP4 prompts, exact A16 decode). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes; the reproducible and lossless arithmetic), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. Until built (2026-12-04): A16 runs at every width; `--expert-a4-activations` is refused at 2048/512 and `--a8-activations` finds no route there (its W4A8 expert kernels are qualified at Flash-Next's width only), and the launcher offers neither | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
+| 8a | Expert activations by the owner's rule per route class (§9.4; predicted two-term FP4 prompts, exact A16 decode). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes; the reproducible and lossless arithmetic), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-04): two-term FP4** (`expert-a4-residual`, registered on both artifacts: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). Otherwise (2026-12-04): `--expert-a4-activations` is refused at 2048/512 and `--a8-activations` finds no route there (its W4A8 expert kernels are qualified at Flash-Next's width only), and the launcher offers neither | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
 | 9 | `--spec auto / mtp / dflash2 / off`, `--draft-tokens N / auto`, `--spec-min-p` | build (calibration, auto choice) | `spec_auto` startup test; B3 |
 | 10 | `--spec dflash` (v1), `--spec dspine` | N/A: no DFlash v1 or DSpine drafter exists for Qwen4 (built when one exists) | – |
 | 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | build in P3, after tracing trees through QSA | `dflash2_tree_greedy_real` on the 35B |

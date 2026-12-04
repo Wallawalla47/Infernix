@@ -496,9 +496,9 @@ void run(int columns, std::mt19937& rng) {
         // its entries' rows through a map of the dispatched entries, which a masked column's slots are not in (a
         // map over every output row read stale entries and faulted on the 122B's verification rounds,
         // 2026-11-07). Masked entries are never written; live entries stay within the two-term route's bounds
-        // of test_offloaded_moe_a4_residual_122b against the exact bits (relative L2 <= 2^-5 an entry, mean
-        // <= 2^-7). The route is registered at the 122B's geometry (and Flash-Next's), not yet at Qwen4-35B-A3B's.
-        if (columns > 8 && kShape == moe::kQwen3_5_122BShape) {
+        // of test_offloaded_moe_a4_residual_geometries against the exact bits (relative L2 <= 2^-5 an entry, mean
+        // <= 2^-7). The route is registered at both geometries here (and at Flash-Next's).
+        if (columns > 8) {
             // The route's own workspace (its x and h term planes) and outputs, so the exact route's stay intact.
             void* d_a4_workspace       = nullptr;
             std::uint16_t* d_a4_out    = nullptr;

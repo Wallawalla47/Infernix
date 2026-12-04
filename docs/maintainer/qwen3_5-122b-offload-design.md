@@ -1334,7 +1334,7 @@ draft, higher for later ones), and an MTP round averaged 0.75. Two changes targe
   `wide_expert.cuh` ScheduleResidual: Flash-Next's 64 x 128 tile, two stages, two CTAs a SM; warps
   skip 16-column MMA tiles past a tile's valid columns). Narrow experts (the narrow ring included)
   and CPU-served misses stay exact, so a column's result depends on its expert's column count in the
-  call, not on where its record was read. Op oracle: `test_offloaded_moe_a4_residual_122b`;
+  call, not on where its record was read. Op oracle: `test_offloaded_moe_a4_residual_geometries`;
   speed: `infernix_offloaded_moe_wide_bench --geometry 122b --activation a16x2` against `a16`, then
   pp4096/pp32768 with and without the path;
 - `expert-tail-skip` remains an approximate opt-in.
