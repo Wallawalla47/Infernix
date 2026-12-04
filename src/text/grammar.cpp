@@ -8,6 +8,7 @@
 #include "regex_converter.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace infernix::text {
 namespace {
@@ -274,6 +276,12 @@ public:
     std::vector<std::int32_t> reserved;
     std::mutex derived_mutex;
     std::unordered_map<std::string, std::shared_ptr<const void>> derived;
+    // checked()'s passed keys, oldest first, and their bytes (bounded by kCheckedBytes).
+    static constexpr std::size_t kCheckedBytes = std::size_t{4} << 20;
+    std::mutex checked_mutex;
+    std::unordered_set<std::string> checked;
+    std::deque<std::string> checked_order;
+    std::size_t checked_bytes = 0;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
 
@@ -309,33 +317,38 @@ public:
     Impl(std::shared_future<DeferredGrammar> compile, int vocab)
         : deferred(std::move(compile)), vocabulary(vocab), words((vocab + 31) / 32) {}
 
+    // A native session (GrammarCompiler::native_session): no matcher, the companion reads the whole output.
+    Impl(std::unique_ptr<GrammarStateConstraint> reader, int vocab)
+        : vocabulary(vocab), words((vocab + 31) / 32), companion(std::move(reader)), native(true) {}
+
     std::optional<xgrammar::GrammarMatcher> matcher;
     // A deferred compile until the matcher exists (or the compile failed).
     std::shared_future<DeferredGrammar> deferred;
     std::exception_ptr failure;
     int vocabulary;
     std::size_t words;
-    int tentative = 0; // tokens the matcher accepted since the last confirm (its rollback)
+    int tentative = 0; // tokens accepted since the last confirm (the matcher's rollback)
     std::unique_ptr<GrammarStateConstraint> companion;
+    bool native   = false; // no matcher: the companion reads the whole output
     bool prepared = false; // the companion's own compiles were waited for
     ConstraintObservation observed;
 
     [[nodiscard]] bool pending() const noexcept {
         if (failure) { return false; }
-        const bool compiling =
-            !matcher && deferred.valid() && deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        const bool compiling = !native && !matcher && deferred.valid() &&
+                               deferred.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
         return compiling || (companion && !prepared && companion->pending());
     }
 
-    // The matcher, made from the deferred compile at first use (waiting for it, and for the companion's own
-    // compiles); null if a compile failed.
-    xgrammar::GrammarMatcher* ready() {
-        if (matcher && prepared) { return &*matcher; }
-        if (failure || (!matcher && !deferred.valid())) { return nullptr; }
+    // Whether the session reads: its matcher made from the deferred compile at first use (waiting for it), and the
+    // companion's own compiles waited for; false if a compile failed.
+    bool ready() {
+        if (prepared && (native || matcher)) { return true; }
+        if (failure || (!native && !matcher && !deferred.valid())) { return false; }
         const auto started = std::chrono::steady_clock::now();
         const bool waits   = pending();
         try {
-            if (!matcher) {
+            if (!native && !matcher) {
                 const DeferredGrammar& done = deferred.get();
                 matcher.emplace(done.grammar);
                 observed.cache = done.cache;
@@ -352,12 +365,23 @@ public:
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         }
         deferred = {};
-        return matcher ? &*matcher : nullptr;
+        return !failure && (native || matcher);
+    }
+
+    [[nodiscard]] bool terminated() const { return native ? companion->terminated() : matcher->IsTerminated(); }
+
+    // The state's fixed mask (a native companion's), or null.
+    [[nodiscard]] const std::uint32_t* constant() const noexcept { return native ? companion->constant() : nullptr; }
+
+    void rollback(int steps) {
+        if (!native && steps > 0) { matcher->Rollback(steps); }
     }
 
     // Advances by one token: the matcher, unless the companion takes the token as text, then the
-    // companion. Refused (nothing advanced): nullopt; else whether the matcher advanced.
+    // companion (a native session: the companion alone). Refused (nothing advanced): nullopt; else
+    // whether a step was taken that a discard undoes.
     std::optional<bool> advance(std::int32_t token) {
+        if (native) { return companion->accept(token) ? std::optional<bool>(true) : std::nullopt; }
         const bool literal = companion && companion->literal(token);
         if (!literal && (matcher->IsTerminated() || !matcher->AcceptToken(token))) { return std::nullopt; }
         if (companion && !companion->accept(token)) {
@@ -367,16 +391,19 @@ public:
         return !literal;
     }
 
-    void fill(std::span<std::uint32_t> target) {
+    // The mask of the tokens allowed next; false when none is.
+    bool fill(std::span<std::uint32_t> target) {
+        if (native) { return companion->fill(target); }
         if (matcher->IsTerminated()) {
             std::fill(target.begin(), target.end(), 0);
-            return;
+            return false;
         }
         std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
         DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
         matcher->FillNextTokenBitmask(&tensor);
         if (vocabulary % 32) { target.back() &= (1u << (vocabulary % 32)) - 1u; }
         if (companion) { companion->filter(target); }
+        return std::any_of(target.begin(), target.end(), [](std::uint32_t word) { return word != 0; });
     }
 };
 
@@ -524,6 +551,43 @@ GrammarCompiler::compile_model(std::string_view identity,
     return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
 }
 
+std::unique_ptr<GrammarSession>
+GrammarCompiler::native_session(std::unique_ptr<GrammarStateConstraint> companion,
+                                std::span<const std::int32_t> continuation) {
+    if (!companion || !companion->native()) { throw std::logic_error("a native session needs a native companion"); }
+    auto session = std::make_unique<GrammarSession::Impl>(std::move(companion), static_cast<int>(impl_->vocab->size()));
+    // A continuation is read now, by the companion's own grammars too.
+    if (!continuation.empty()) { session->companion->prepare(); }
+    for (const std::int32_t token : continuation) {
+        if (!session->advance(token))
+            throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                               "assistant continuation is not a prefix of the tool grammar");
+    }
+    session->companion->confirm();
+    return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+}
+
+void GrammarCompiler::checked(std::string_view key, const std::function<void()>& check) {
+    {
+        const std::lock_guard lock(impl_->checked_mutex);
+        if (impl_->checked.contains(std::string(key))) { return; }
+    }
+    check(); // outside the lock: a request error leaves nothing behind
+    const std::lock_guard lock(impl_->checked_mutex);
+    if (!impl_->checked.emplace(key).second) { return; }
+    impl_->checked_order.emplace_back(key);
+    impl_->checked_bytes += key.size();
+    while (impl_->checked_bytes > Impl::kCheckedBytes && impl_->checked_order.size() > 1) {
+        impl_->checked_bytes -= impl_->checked_order.front().size();
+        impl_->checked.erase(impl_->checked_order.front());
+        impl_->checked_order.pop_front();
+    }
+}
+
+bool GrammarStateConstraint::fill(std::span<std::uint32_t>) {
+    throw std::logic_error("only a native grammar companion fills masks");
+}
+
 std::shared_ptr<GrammarPart> GrammarCompiler::compile_part(std::string_view identity,
                                                            const std::function<xgrammar::Grammar()>& build,
                                                            Compile mode) {
@@ -643,37 +707,62 @@ std::size_t GrammarSession::mask_words() const noexcept { return impl_->words; }
 
 std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
                                     std::span<std::uint32_t> words) {
+    return masks(drafts, words, {}).dead;
+}
+
+GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts, std::span<std::uint32_t> words,
+                                            std::span<const std::uint32_t*> held) {
     if (drafts.size() >= 64 || impl_->tentative ||
-        words.size() != (drafts.size() + 1) * impl_->words) {
+        words.size() != (drafts.size() + 1) * impl_->words ||
+        (!held.empty() && held.size() != drafts.size() + 1)) {
         throw std::logic_error("invalid grammar lookahead transaction");
     }
+    const std::uint64_t every = (std::uint64_t{2} << drafts.size()) - 1U; // drafts.size() < 64
     // A deferred compile is waited for here, outside the mask work's time.
-    xgrammar::GrammarMatcher* const matcher = impl_->ready();
+    const bool ready = impl_->ready();
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.mask_seconds);
-    if (matcher == nullptr) {
+    if (!ready) {
         // The deferred compile failed: no position has a legal token (safe nonempty device masks).
         for (std::size_t position = 0; position <= drafts.size(); ++position) {
             auto mask = words.subspan(position * impl_->words, impl_->words);
             std::fill(mask.begin(), mask.end(), 0);
             mask[0] = 1;
         }
-        return 1;
+        std::fill(held.begin(), held.end(), nullptr);
+        return {1, every};
     }
-    int advanced       = 0;
-    bool reachable     = true;
-    std::uint64_t dead = 0;
+    // What each slot holds once this call returns (committed to `held` only then).
+    std::array<const std::uint32_t*, 64> holds{};
+    int advanced          = 0;
+    bool reachable        = true;
+    std::uint64_t dead    = 0;
+    std::uint64_t written = 0;
     try {
         for (std::size_t position = 0; position <= drafts.size(); ++position) {
-            auto mask = words.subspan(position * impl_->words, impl_->words);
-            if (reachable && !matcher->IsTerminated()) {
-                impl_->fill(mask);
+            auto mask              = words.subspan(position * impl_->words, impl_->words);
+            const std::uint64_t at = std::uint64_t{1} << position;
+            // The position's mask (an unwritten position's is the fixed mask its slot holds).
+            const std::uint32_t* allowed = mask.data();
+            if (reachable && !impl_->terminated()) {
                 ++impl_->observed.mask_positions;
-                if (std::all_of(mask.begin(), mask.end(), [](auto word) { return word == 0; })) {
-                    dead |= std::uint64_t{1} << position;
-                    reachable = false;
-                    mask[0]   = 1;
+                if (const std::uint32_t* fixed = impl_->constant()) {
+                    // A fixed mask (never empty): written only where the slot holds another.
+                    holds[position] = fixed;
+                    allowed         = fixed;
+                    if (held.empty() || held[position] != fixed) {
+                        std::copy_n(fixed, impl_->words, mask.begin());
+                        written |= at;
+                    }
+                } else {
+                    written |= at;
+                    if (!impl_->fill(mask)) {
+                        dead |= at;
+                        reachable = false;
+                        mask[0]   = 1;
+                    }
                 }
             } else {
+                written |= at;
                 std::fill(mask.begin(), mask.end(), 0);
                 mask[0] = 1;
             }
@@ -681,8 +770,8 @@ std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
             // Rejected proposals are expected; advance only through the allowed token set.
             const auto draft = drafts[position];
             std::optional<bool> moved;
-            if (reachable && !matcher->IsTerminated() && draft >= 0 && draft < impl_->vocabulary &&
-                (mask[draft / 32] & (1u << (draft % 32))) != 0) {
+            if (reachable && !impl_->terminated() && draft >= 0 && draft < impl_->vocabulary &&
+                (allowed[draft / 32] & (1u << (draft % 32))) != 0) {
                 moved = impl_->advance(draft);
             }
             if (!moved) {
@@ -692,20 +781,21 @@ std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
             }
         }
     } catch (...) {
-        if (advanced) { matcher->Rollback(advanced); }
+        impl_->rollback(advanced);
         if (impl_->companion) { impl_->companion->discard(); }
         throw;
     }
-    if (advanced) { matcher->Rollback(advanced); }
+    impl_->rollback(advanced);
     // No token was tentative on entry, so the committed state is the one the lookahead began at.
     if (impl_->companion) { impl_->companion->discard(); }
-    return dead;
+    std::copy_n(holds.begin(), held.size(), held.begin());
+    return {dead, written};
 }
 
 void GrammarSession::accept(std::int32_t token) { accept(std::span(&token, 1)); }
 
 void GrammarSession::accept(std::span<const std::int32_t> tokens) {
-    if (impl_->ready() == nullptr) {
+    if (!impl_->ready()) {
         throw std::logic_error("a token was selected for a grammar whose compile failed");
     }
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
@@ -729,20 +819,27 @@ ConstraintObservation GrammarSession::observation() const {
     if (impl_->tentative) throw std::logic_error("cannot publish tentative grammar state");
     // A finished deferred compile is taken up without waiting; one still running (a request that
     // ended before its first token) reports nothing generated.
-    const xgrammar::GrammarMatcher* const matcher = impl_->pending() ? nullptr : impl_->ready();
-    auto result       = impl_->observed;
-    // A companion's own grammar counts as the request's too: built when either was built (else waited when either
-    // waited), and its deferred compile, which ran beside the matcher's on the other worker, as the longer of the two.
-    if (const GrammarPart* part = impl_->companion ? impl_->companion->part() : nullptr) {
+    const bool ready = !impl_->pending() && impl_->ready();
+    auto result      = impl_->observed;
+    // A companion's own grammars count as the request's too: built when one was built (else waited when one waited;
+    // a native session that compiled none: a hit), and their deferred compiles, which ran beside each other on the
+    // workers, as the longest.
+    if (impl_->companion) {
         const auto weight = [](ConstraintCacheAccess access) {
             return access == ConstraintCacheAccess::Built ? 2 : access == ConstraintCacheAccess::Waited ? 1 : 0;
         };
-        if (weight(part->cache()) > weight(result.cache)) { result.cache = part->cache(); }
-        if (result.timings_collected) { result.compile_seconds = std::max(result.compile_seconds, part->compile_seconds()); }
+        for (const GrammarPart* part : impl_->companion->parts()) {
+            if (weight(part->cache()) > weight(result.cache)) { result.cache = part->cache(); }
+            if (result.timings_collected) {
+                result.compile_seconds = std::max(result.compile_seconds, part->compile_seconds());
+            }
+        }
     }
-    result.terminated = matcher != nullptr && matcher->IsTerminated();
-    result.complete   = result.terminated || (matcher != nullptr && matcher->IsCompleted() &&
-                                            (!impl_->companion || impl_->companion->complete()));
+    result.terminated = ready && impl_->terminated();
+    // A native session's output may end where its companion says; otherwise where the matcher and the companion both do.
+    result.complete = result.terminated ||
+                      (ready && (impl_->native || impl_->matcher->IsCompleted()) &&
+                       (!impl_->companion || impl_->companion->complete()));
     return result;
 }
 
@@ -757,8 +854,8 @@ void GrammarSession::confirm() noexcept {
 
 void GrammarSession::discard() {
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
-    // Tokens are tentative only on a matcher that exists.
-    if (impl_->tentative) { impl_->matcher->Rollback(impl_->tentative); }
+    // Tokens are tentative only on a session that reads (a native one's are undone by its companion's discard).
+    impl_->rollback(impl_->tentative);
     impl_->tentative = 0;
     if (impl_->companion) { impl_->companion->discard(); }
 }

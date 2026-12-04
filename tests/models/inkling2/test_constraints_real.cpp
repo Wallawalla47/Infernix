@@ -126,7 +126,7 @@ Walk walk(Context& c, ink::OutputSession& session, std::mt19937& rng, std::size_
     for (std::size_t step = 0; step < limit; ++step) {
         const bool first  = step == 0;
         const auto before = Clock::now();
-        const std::uint64_t dead = session.grammar_masks({}, mask);
+        const std::uint64_t dead = session.grammar_masks({}, mask, {}).dead;
         const double micros      = std::chrono::duration<double, std::micro>(Clock::now() - before).count();
         check(dead == 0, name + ": a reachable position has no legal token");
         if (dead != 0) { break; }

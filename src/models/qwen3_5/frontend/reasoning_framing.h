@@ -87,6 +87,8 @@ public:
     [[nodiscard]] Phase phase() const noexcept { return phase_; }
     [[nodiscard]] bool reasoning() const noexcept { return phase_ == Phase::Reasoning; }
     [[nodiscard]] bool answering() const noexcept { return phase_ == Phase::Answer; }
+    // The separator's bytes read (in the Separator phase).
+    [[nodiscard]] std::size_t matched() const noexcept { return matched_; }
 
 private:
     Phase phase_         = Phase::Answer;

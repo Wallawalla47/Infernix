@@ -87,9 +87,9 @@ public:
             return outputs[row] && (outputs[row]->constrained() || outputs[row]->reasoning_ban().active());
         }
 
-        std::uint64_t fill(std::size_t row, std::span<const TokenId> drafts,
-                           std::span<std::uint32_t> words) override {
-            return outputs[row]->grammar_masks(drafts, words);
+        MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                      std::span<const std::uint32_t*> held) override {
+            return outputs[row]->grammar_masks(drafts, words, held);
         }
 
         void uploaded(std::size_t row, std::size_t bytes) noexcept override {

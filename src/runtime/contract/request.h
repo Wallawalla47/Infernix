@@ -35,6 +35,12 @@ struct ReasoningBan {
     [[nodiscard]] bool active() const noexcept { return close >= 0; }
 };
 
+// What an output's grammar masks did to a row's positions (TokenMaskProvider::fill).
+struct MaskFill {
+    std::uint64_t dead    = 0; // dead-end positions
+    std::uint64_t written = 0; // positions whose words were written (the rest stay as their slots hold them)
+};
+
 struct ResolvedRequestOptions {
     std::optional<OutputConstraint> constraint;
     ToolChoice tool_choice;

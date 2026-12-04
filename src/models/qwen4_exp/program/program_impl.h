@@ -1255,6 +1255,7 @@ public:
         constraint_pinned_ = PinnedHostBuffer(constraint_bytes(lanes, max_width_));
         allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
         grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
+        grammar_held_.assign(static_cast<std::size_t>(lanes) * static_cast<std::size_t>(max_width_), nullptr);
         if (options_.causal_scoring) {
             allocate(score_residuals_, plan_.score_residuals, allocated);
             allocate(score_logits_, plan_.score_logits, allocated);
@@ -7927,15 +7928,32 @@ private:
         if (drafts.size() + 1 > static_cast<std::size_t>(max_width_)) {
             throw std::logic_error("Qwen4Exp: a constrained row verifies more positions than its mask holds");
         }
-        const std::size_t words  = (static_cast<std::size_t>(token_domain_) + 31) / 32;
-        const std::size_t offset = row * static_cast<std::size_t>(max_width_) * words;
-        std::span<std::uint32_t> host(static_cast<std::uint32_t*>(grammar_host_.data()) + offset,
-                                      (drafts.size() + 1) * words);
-        grammar_dead_[row] = grammar_->fill(row, drafts, host);
-        auto* device_words = static_cast<std::uint32_t*>(grammar_masks_.p) + offset;
-        // Read through the host mapping: a copy-engine copy would wait behind expert promotions.
-        upload_pinned(device_words, host.data(), host.size_bytes(), device_.stream);
-        grammar_->uploaded(row, host.size_bytes());
+        const std::size_t words     = (static_cast<std::size_t>(token_domain_) + 31) / 32;
+        const std::size_t offset    = row * static_cast<std::size_t>(max_width_) * words;
+        const std::size_t positions = drafts.size() + 1;
+        std::span<std::uint32_t> host(static_cast<std::uint32_t*>(grammar_host_.data()) + offset, positions * words);
+        // The slots keep a fixed mask (free text, the reasoning) across rounds: only the positions whose mask changed
+        // are written and uploaded.
+        const std::span<const std::uint32_t*> held(grammar_held_.data() + row * static_cast<std::size_t>(max_width_),
+                                                   positions);
+        const runtime::MaskFill fill = grammar_->fill(row, drafts, host, held);
+        grammar_dead_[row]           = fill.dead;
+        auto* device_words           = static_cast<std::uint32_t*>(grammar_masks_.p) + offset;
+        std::size_t uploaded         = 0;
+        for (std::size_t first = 0; first < positions;) {
+            if (((fill.written >> first) & 1U) == 0) {
+                ++first;
+                continue;
+            }
+            std::size_t end = first + 1;
+            while (end < positions && ((fill.written >> end) & 1U) != 0) { ++end; }
+            // Read through the host mapping: a copy-engine copy would wait behind expert promotions.
+            const std::size_t bytes = (end - first) * words * sizeof(std::uint32_t);
+            upload_pinned(device_words + first * words, host.data() + first * words, bytes, device_.stream);
+            uploaded += bytes;
+            first = end;
+        }
+        grammar_->uploaded(row, uploaded);
         return {device_words, static_cast<std::int32_t>(words)};
     }
     // Row `row`'s end-of-turn exclusion while its thinking is open (runtime::ReasoningBan; none without the round's
@@ -8000,6 +8018,8 @@ private:
     };
     DeviceBuffer grammar_masks_;
     PinnedHostBuffer grammar_host_{1};
+    // The fixed mask each grammar_masks_ slot (row, position) holds, or null (runtime::TokenMaskProvider::fill).
+    std::vector<const std::uint32_t*> grammar_held_;
     runtime::TokenMaskProvider* grammar_ = nullptr;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_{};
 

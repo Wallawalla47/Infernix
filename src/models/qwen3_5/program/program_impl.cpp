@@ -347,6 +347,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (plan.persistent.grammar_masks) {
         grammar_masks_device = plan.persistent.grammar_masks->bind(backing);
         grammar_masks_host.emplace(grammar_masks_device.bytes());
+        grammar_held.assign(static_cast<std::size_t>(draft_window + 1) * max_concurrency, nullptr);
     }
     if (is_masked_draft_backend(speculative_backend)) {
         dflash_draft_handoff.emplace(device, draft_window * max_concurrency);
