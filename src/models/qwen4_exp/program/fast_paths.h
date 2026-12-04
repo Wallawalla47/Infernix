@@ -21,9 +21,10 @@ enum class DenseKernels : std::uint8_t { Bf16, Q8, Fp8Row, Nvfp4, Ggml, Mxfp8, O
 // What a Qwen3.8-Flash-Next fast path is qualified by (docs/maintainer/model-quality.md section 6):
 // the kernels it runs on (the dense family and whether the routed experts take 4-bit activations)
 // and the KV format. Approval follows the kernels (6.1): every artifact of a configuration shares it.
-// The model geometry every registered configuration has: Qwen3.8-Flash-Next's hidden width. Another geometry
-// (Qwen4-35B-A3B's 2048) runs other instances of the kernels, so it is a configuration of its own, qualified apart.
+// The model geometry, by its hidden width: Qwen3.8-Flash-Next's 2,560 and Qwen4-35B-A3B's 2,048. A geometry runs its
+// own instances of the kernels, so it is a configuration of its own, qualified apart.
 inline constexpr std::uint32_t kFlashNextHidden = 2560;
+inline constexpr std::uint32_t kQwen4MoeHidden  = 2048;
 
 struct FastPathConfiguration {
     DenseKernels dense   = DenseKernels::Bf16;

@@ -893,14 +893,16 @@ and battery.
     another row: 4,011 and 4,027 plain steps), DFlash2 with the `dflash2-pairs` candidate 7.82 / 7.74 (27 % faster
     than without it); C = 4 DFlash2 6.54 / 6.62, MTP 6.67 / 6.66, pairs 6.59 / 6.58 (rounds of three or more rows
     decode plain). DFlash2 is the auto choice at every lane count measured.
-  - **Batched drafting is this model's open lever.** None of the request-coupling paths is qualified at 2,048, so a
-    35B round of two rows decodes plain (the measured 27 % is held back), and rounds of three or more rows decode plain
-    on every Qwen4Exp configuration (Flash-Next's offloaded experts made wider verification pay its misses). With
-    resident experts a verified draft costs 0.09 of a plain round, so batched DFlash2 rounds at C = 3-8 (Inkling 2's
-    Program drafts its rows together and shares the round's drafts out) are the next serving speedup to build;
-    their qualification follows the request-coupling rules (model-quality 6.1, 6.7).
-  - **Still owed:** the served corpus (B3) and C = 8; the owner's call on registering the request-coupling paths
-    (`dflash2-pairs`, `adaptive-speculation`, `preemption`, `free-cache-resume`) for the 35B ahead of a certification.
+  - **Request-coupling paths registered (owner, 2026-12-04).** `dflash2-pairs`, `adaptive-speculation`, `preemption`
+    and `free-cache-resume` are registered for the 35B's Dense8 and bit-exact configurations on every KV format, ahead
+    of a gate, as for Flash-Next; one quality run with them all on against llama.cpp's measurements follows
+    (model-quality 6.7). Two-row rounds now draft.
+  - **Batched drafting is this model's open lever.** Rounds of three or more rows decode plain on every Qwen4Exp
+    configuration (Flash-Next's offloaded experts made wider verification pay its misses). With resident experts a
+    verified draft costs 0.09 of a plain round, so batched DFlash2 rounds at C = 3-8 (Inkling 2's Program drafts its
+    rows together and shares the round's drafts out) are the next serving speedup to build (the owner's decision,
+    2026-12-04); they are a request-coupling path.
+  - **Still owed:** the served corpus (B3) and C = 8.
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range
     gets its own.
   - **Lengths and companions.** `--draft-tokens auto`, the n-gram copy setting and the head choice come from the same
@@ -1203,7 +1205,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 |---|---|---|---|
 | 1 | All 8 KV dtypes (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`) | build: QSA 16/2 decode and prompt instances per storage, MTP KV | QSA oracle per storage; perplexity per storage |
 | 2 | `--kv-capacity auto`, `--max-context auto` (to 1M), `--vram-headroom-mib`, `--vram-past-budget`, `--embedding-host`, `--plan` | build (curve, planner); reuse the options. `--max-context auto` written 2026-12-04 (resident experts only: the largest context whose KV pool, shared by the lanes, fits; offloaded experts keep refusing it; not yet run) | planner unit test; startup log; `--plan` report |
-| 3 | Lanes 1-8, decision lanes, FIFO ingress with bypass, preemption + Replay, free-cache resume | reuse (Flash-Next Program pieces). 2026-12-04: `preemption`, `free-cache-resume` and the pair rounds (`dflash2-pairs`, `adaptive-speculation`) are request-coupling fast paths with no qualified 35B configuration, so they are off here (the owner's call: register ahead of a certification, as for Flash-Next, or certify first). Without `free-cache-resume` a resume lands on the prefill-chunk grid, which made every prompt shorter than Flash-Next's 16,384-token chunk unresumable (`media_reask`, `finish_beside_binding`, `prefix_cache`, `resume_cold` failed); resident Qwen4 now defaults to a 4,096-token chunk (prefill +1.7 % at 4K prompts, -2.4 % at 16K, 4 GB of workspace freed) | `engine_preemption_real`, `invariance_real` on the 35B artifact |
+| 3 | Lanes 1-8, decision lanes, FIFO ingress with bypass, preemption + Replay, free-cache resume | reuse (Flash-Next Program pieces). 2026-12-04: `preemption`, `free-cache-resume` and the pair rounds (`dflash2-pairs`, `adaptive-speculation`) are request-coupling fast paths; registered for the 35B ahead of a gate by the owner's decision (2026-12-04). Before that, without `free-cache-resume` a resume landed on the prefill-chunk grid, which made every prompt shorter than Flash-Next's 16,384-token chunk unresumable (`media_reask`, `finish_beside_binding`, `prefix_cache`, `resume_cold` failed); resident Qwen4 now defaults to a 4,096-token chunk (prefill +1.7 % at 4K prompts, -2.4 % at 16K, 4 GB of workspace freed) | `engine_preemption_real`, `invariance_real` on the 35B artifact |
 | 4 | Hybrid prefix cache (device / host / SSD tiers, persistence, taps, holds) | reuse, with the PLE conv state and QSA ring in StateImage | `hybrid_prefix_real`, `resume_cold_real` |
 | 5 | CUDA Graphs per (B, T); `--no-cuda-graph` | reuse; `--no-cuda-graph` build (Flash-Next refuses it) | graph-count test; eager run equals graph run |
 | 6 | `--reproducible` | build. 2026-12-04: the forward's decode-width check (`infernix_qwen4_exp_forward_real_test TOKENS --decode-widths`) found the one problem whose route changed arithmetic with the call's width: the GDN input projection Q8 [12288,2048] (Qwen3.6-35B's routes: DecodeR8Direct at one column, split-K MMA at 2-96), which made `startup_capture`, `preemption`, `queued_growth` and the vision contention case leave their solo ids. Decode and verification calls of up to 16 columns now take its column-invariant schedule (the same split-K reduction; only the one-column kernel changes). Verified 2026-12-04 15:02: the decode-width check passes (every width 1-8 bit for bit), and `startup_capture`, `preemption`, `queued_growth` and `vision_lend` pass; the invariant schedule costs nothing (one column 19.04-19.49 us against DecodeR8Direct's 19.58, graph-timed, cold L2; 2-16 columns the same kernels). Every other 35B problem passed (Q8 tables, HC, QSA, router, experts, the trimmed last layer) | `--decode-widths`, `startup_capture_real`, `preemption_real`, `queued_growth_real`, `vision_lend_real` |

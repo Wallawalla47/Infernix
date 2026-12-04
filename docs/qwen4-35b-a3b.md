@@ -42,8 +42,9 @@ py -3.11 -m tools.convert --model RadixArk-Qwen4-35B-A3B-NVFP4 --recipe qwen4_35
   --name Qwen4-35B-A3B-NVFP4-Dense8-Infernix --out Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix
 ```
 
-- `qwen4_35b_a3b_nvfp4_dense8` stores the dense projections in Q8 (W8A16): the GDN and QSA output projections, the
-  shared experts, the hyper-connection mixers, the PLE projections, the final mixer and the head. The QSA
+- `qwen4_35b_a3b_nvfp4_dense8` stores the dense projections in Q8 (W8A16): the GDN input and output projections,
+  the QSA output projection, the shared experts, the hyper-connection mixers, the PLE projections, the final mixer
+  and the head. The QSA
   query/gate/key/value/indexer group, the router and the embedding stay BF16. `qwen4_35b_a3b_nvfp4` keeps every BF16
   tensor (the bit-exact artifact).
 - The routed experts keep RadixArk's NVFP4 words in both. They carry their activation scales; 16-bit activations are the
@@ -92,11 +93,15 @@ every decode and verification width computes a column alike.
 
 ## Routes and precision
 
-- No fast path is qualified at this model's widths, so the default route runs the exact counterparts and is
-  request-invariant, as `--reproducible` is: a request's output does not depend on the other requests (decoding
-  beside others included). The request-coupling paths Qwen3.8-Flash-Next runs (two-row drafting rounds, preemption,
-  resuming the prefix cache at any position) are therefore off here, so several requests decoding at once decode
-  plain, and a conversation resumes from the prefix cache only at multiples of the 4,096-token prefill chunk.
+- The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
+  DFlash2 (`dflash2-pairs`) or MTP (`adaptive-speculation`), preemption under KV pressure, and resuming the prefix
+  cache at any position (`free-cache-resume`). They are registered ahead of a quality gate, as Flash-Next's were.
+  With them a request's output can depend on the requests beside it. Two DFlash2 lanes finish 27 % sooner. Rounds of
+  three or more rows still decode plain. Every kernel runs its exact counterpart: no kernel fast path is qualified at
+  this model's widths.
+- `--reproducible` turns the four off: a request's output then never depends on the other requests (decoding beside
+  others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
+  chunk.
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
 - Quality against the bit-exact artifact's lossless route (the perplexity corpus's quick set, 261,161 scored tokens,
   4,096-token windows; 2026-12-04):

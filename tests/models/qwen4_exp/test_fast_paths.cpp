@@ -587,14 +587,38 @@ int main() {
                           "a candidate that applies is selected");
         failures += check(refusal(gguf_import, q8_sliced).find("does not apply to GGUF dense") != std::string::npos,
                           "a candidate that does not apply is refused, naming the configuration");
-        // Qualifications are per geometry: Qwen4-35B-A3B (hidden 2048) has none, so it runs the exact counterparts
-        // (a candidate still applies by its kernels, for qualification runs).
-        q::Config qwen4_35b        = nvfp4_dense8;
+        // Qualifications are per geometry: Qwen4-35B-A3B (hidden 2048, 16-bit expert activations) has the
+        // request-coupling paths only, so its kernels are the exact counterparts (a kernel candidate still applies by
+        // its kernels, for qualification runs); a 2,048-wide configuration nothing registered selects nothing.
+        q::Config qwen4_35b        = model(QType::Q8_G32_FP16, true, QType::NVFP4_MUL, 0);
         qwen4_35b.text.hidden_size = 2048;
-        const q::FastPathSelection qwen4_35b_selection = q::select_fast_paths(qwen4_35b, true, int8);
-        failures += check(qwen4_35b_selection.paths.empty() &&
-                              q::describe(qwen4_35b_selection.configuration).find("hidden 2048") != std::string::npos,
-                          "another geometry (hidden 2048) selects no qualified path, and its configuration names it");
+        q::Config qwen4_35b_exact  = model(QType::BF16, true, QType::NVFP4_MUL, 0);
+        qwen4_35b_exact.text.hidden_size = 2048;
+        {
+            infernix::EngineOptions served = int8;
+            served.max_concurrency         = 4;
+            served.context_cache.enabled   = true;
+            infernix::EngineOptions dflash2 = served, mtp = served;
+            dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
+            mtp.speculative.backend         = infernix::SpeculativeBackend::Mtp;
+            for (const q::Config* config : {&qwen4_35b, &qwen4_35b_exact}) {
+                const q::FastPathSelection with_dflash2 = q::select_fast_paths(*config, true, dflash2);
+                const q::FastPathSelection with_mtp     = q::select_fast_paths(*config, true, mtp);
+                failures += check(with_dflash2.selected(FastPath::DFlash2Pairs) &&
+                                      with_dflash2.selected(FastPath::FreeCacheResume) &&
+                                      with_dflash2.selected(FastPath::Preemption) &&
+                                      with_mtp.selected(FastPath::AdaptiveSpeculation) &&
+                                      with_mtp.paths.size() == 3 && with_dflash2.paths.size() == 3,
+                                  "Qwen4-35B-A3B selects the request-coupling paths and no kernel path");
+            }
+        }
+        q::Config other_35b        = nvfp4_dense8; // 4-bit expert activations at 2,048: not registered
+        other_35b.text.hidden_size = 2048;
+        const q::FastPathSelection other_35b_selection = q::select_fast_paths(other_35b, true, int8);
+        failures += check(other_35b_selection.paths.empty() &&
+                              q::describe(other_35b_selection.configuration).find("hidden 2048") != std::string::npos,
+                          "an unregistered 2,048-wide configuration selects no qualified path, and its configuration "
+                          "names its geometry");
         {
             // The screen kernels are built at 2,560 and 2,048: a screened-lm-head candidate applies at those widths only.
             infernix::EngineOptions screened = int8;
