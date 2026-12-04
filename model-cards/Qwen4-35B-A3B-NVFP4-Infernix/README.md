@@ -95,6 +95,8 @@ is exact: scored with the BF16 P12 volume and with an unpacked BF16 volume, this
 - **GPU:** built and tuned on an NVIDIA RTX 5090 (Blackwell, `sm_120a`, 32 GB). Other cards have not been tested.
 - **VRAM:** the weights take 20.8 GiB with every routed expert resident (21.4 GiB with DFlash2 and the proposal head
   bound); what is left holds the KV cache. `infernix-serve --plan plan.json` reports what fits on your machine.
+- **RAM:** Infernix keeps the n-gram table in RAM when it fits: 32.1 GiB for the BF16 P12 table (19.1 GiB for FP8),
+  plus the prefix cache's share. With less RAM, or `--ngram-residency volume`, it reads rows from the drive through a cache.
 - **Disk:** 26.0 GB for the artifact, plus 34.5 GB for the BF16 P12 n-gram volume (or 20.5 GB for the FP8 one) on
   an NVMe drive.
 - **Engine:** [Infernix](https://github.com/Wallawalla47/Infernix) at the version above, through its launcher,

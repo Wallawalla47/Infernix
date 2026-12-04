@@ -83,7 +83,7 @@ hf download Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix Qwen4-35B-A3B-BF16-P12.ngr
 ```
 
 Either table gives this artifact the same quality and speed in my measurements (2026-12-04): perplexity 4.7207 with
-the FP8 table and 4.7186 with BF16 P12 (INT8 KV, the quick set in [Quality](#quality)), and drafted decode of 977-978,
+the FP8 table and 4.7186 with BF16 P12 (INT8 KV, the quick set in [Quality](#quality)), and drafted decode of 977-979,
 800-804 and 998-1,000 tok/s on the three prompts in [Drafting](#drafting) with FP8 against 980-984, 831-834 and 957
 with BF16 P12. The tables give slightly different greedy text, so acceptance moves with the prompt either way. The
 FP8 table is the smaller download and the one this artifact was converted, verified and measured with; BF16 P12
@@ -95,6 +95,8 @@ holds Qwen's original values, and Infernix decodes them exactly: scored with the
 - **VRAM:** the weights take 19.4 GiB with every routed expert resident. What is left holds the KV cache:
   `--max-context auto` with `--kv-dtype int8` took 799,552 tokens (8.3 GiB) beside them and the drafters on my card
   ([Run](#run)). `infernix-serve --plan plan.json` reports what fits on your machine.
+- **RAM:** Infernix keeps the n-gram table in RAM when it fits: 19.1 GiB for the FP8 table (32.1 GiB for BF16 P12),
+  plus the prefix cache's share. With less RAM, or `--ngram-residency volume`, it reads rows from the drive through a cache.
 - **Disk:** 24.0 GB for the artifact, plus 20.5 GB for the FP8 n-gram volume on an NVMe drive.
 - **Engine:** [Infernix](https://github.com/Wallawalla47/Infernix) at the version above, through its launcher,
   `infernix-serve` or `infernix`. I run it on Windows; the engine also builds on Linux, where I have not run this
