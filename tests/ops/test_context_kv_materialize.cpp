@@ -29,9 +29,12 @@ constexpr int kMaxLayers          = static_cast<int>(ops::kContextKVMaterializeM
 // theta.
 int g_layers                      = 0;
 int g_hidden                      = 0;
-constexpr int kRows               = 1024;
 constexpr int kHeadDim            = 128;
-constexpr int kHeads              = 8;
+// The K/V heads under test (8, or 2: Qwen4-35B-A3B's drafter), their projection rows, and the attention parent's
+// query rows ahead of them (32 or 16 query heads of 128).
+int kHeads                        = 8;
+int kRows                         = 1024;
+int g_query_rows                  = 4096;
 // The ring under test (run_geometry): DFlash2's 2048, or a DSpine drafter's 8192.
 int g_capacity                    = 2048;
 constexpr int kLaneCapacity       = 8;
@@ -139,8 +142,9 @@ struct Fixture {
                 QType::Q8_G32_FP16, kRows, g_hidden, 0x311U + 2U * layer, weight_options);
             target.key_logical                 = logical_weights(target.key_host);
             target.value_logical               = logical_weights(target.value_host);
-            const std::size_t parent_codes = 6144ULL * g_hidden;
-            target.parent_host.resize(parent_codes + 6144ULL * (g_hidden / 32) * 2, 0x63);
+            const std::size_t parent_rows  = static_cast<std::size_t>(g_query_rows + 2 * kRows);
+            const std::size_t parent_codes = parent_rows * g_hidden;
+            target.parent_host.resize(parent_codes + parent_rows * (g_hidden / 32) * 2, 0x63);
             const auto put = [&](const quantized_weight::PackedWeight& weight, int row) {
                 std::copy_n(weight.payload.data(), weight.code_plane_bytes,
                             target.parent_host.data() + row * g_hidden);
@@ -148,8 +152,8 @@ struct Fixture {
                             weight.scale_plane_bytes,
                             target.parent_host.data() + parent_codes + row * (g_hidden / 32) * 2);
             };
-            put(target.key_host, 4096);
-            put(target.value_host, 5120);
+            put(target.key_host, g_query_rows);
+            put(target.value_host, g_query_rows + kRows);
             target.parent_device = to_device(target.parent_host);
             const auto row_view  = [&](const quantized_weight::PackedWeight& weight, int row) {
                 auto result = weight.device_weight(target.parent_device.p);
@@ -166,8 +170,8 @@ struct Fixture {
             target.cache_v.fill(0xa5);
 
             views[static_cast<std::size_t>(layer)] = {
-                row_view(target.key_host, 4096),
-                row_view(target.value_host, 5120),
+                row_view(target.key_host, g_query_rows),
+                row_view(target.value_host, g_query_rows + kRows),
                 Tensor(target.norm_device.p, DType::BF16, {kHeadDim}),
                 CyclicKVCacheLayerView{
                     .k               = Tensor(target.cache_k.data(), DType::BF16,
@@ -317,9 +321,9 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
 
     if (samples.empty()) return 0;
     const std::vector<int> heads = (width == 1 || width == 8 || width == 16 || width > 16)
-                                       ? std::vector<int>{0, 3, 7}
-                                       : std::vector<int>{width % 8};
-    const std::array<int, 4> value_rows{0, 127, 511, 1023};
+                                       ? (kHeads == 8 ? std::vector<int>{0, 3, 7} : std::vector<int>{0, kHeads - 1})
+                                       : std::vector<int>{width % kHeads};
+    const std::array<int, 4> value_rows{0, 127, kRows / 2 - 1, kRows - 1};
     // Every (layer, sample, head) key oracle is independent: evaluate them all at once, then
     // compare in the original layer, sample and head order.
     const std::int64_t key_oracle_count =
@@ -414,7 +418,7 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
     DeviceBuffer counts_device    = to_device_i32(counts);
     DeviceBuffer slots_device     = to_device_i32(state_slots);
     const std::size_t workspace_bytes =
-        ops::context_kv_materialize_workspace_capacity_bytes(g_layers, batch, width, width);
+        ops::context_kv_materialize_workspace_capacity_bytes(g_layers, kHeads, batch, width, width);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(workspace_bytes, 1));
     WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
     Tensor context_tensor(context_device.p, DType::BF16, {g_hidden, width, batch});
@@ -500,10 +504,13 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
     return failures;
 }
 
-int run_geometry(int layers, int hidden, double theta) {
-    g_layers = layers;
-    g_hidden = hidden;
-    g_theta  = theta;
+int run_geometry(int layers, int hidden, double theta, int kv_heads = 8, int query_heads = 32) {
+    g_layers     = layers;
+    g_hidden     = hidden;
+    g_theta      = theta;
+    kHeads       = kv_heads;
+    kRows        = kv_heads * kHeadDim;
+    g_query_rows = query_heads * kHeadDim;
     Fixture fixture;
     int failures = 0;
     const std::vector<int> widths{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
@@ -560,7 +567,7 @@ int run_geometry(int layers, int hidden, double theta) {
                          {-1, -1, -1, 2047, -1, -1, 262142, 262143, 262144}, 0, true, true);
     for (int batch = 1; batch <= 8; ++batch) {
         const auto capacity = ops::context_kv_materialize_workspace_capacity_bytes(
-            g_layers, batch, 1, batch == 1 ? 2048 : 64);
+            g_layers, kHeads, batch, 1, batch == 1 ? 2048 : 64);
         if (capacity != fixture.observed_peak[batch]) {
             std::cerr << "workspace interval peak mismatch B=" << batch << "\n";
             ++failures;
@@ -586,6 +593,9 @@ int run_geometry(int layers, int hidden, double theta) {
 int run_dspine_ring() {
     g_layers   = 5;
     g_hidden   = 5120;
+    kHeads       = 8;
+    kRows        = 1024;
+    g_query_rows = 4096;
     g_theta    = 1.0e7;
     g_capacity = 8192;
     g_padded   = 8200;
@@ -626,9 +636,11 @@ INFERNIX_OP_TEST(context_kv_materialize) {
             return 77;
         }
         // Qwen3.8-27B's drafter (5 layers, H 5120, theta 1e7), Qwen3.8-Flash-Next's (5, H 2560,
-        // theta 1e4), Qwen3.5-122B-A10B's (6, H 3072, theta 1e7) and Inkling 2 Mini's (5, H 2304, theta 1e4).
+        // theta 1e4), Qwen3.5-122B-A10B's (6, H 3072, theta 1e7), Inkling 2 Mini's (5, H 2304, theta 1e4) and
+        // Qwen4-35B-A3B's (5, H 2048, theta 1e7, 2 K/V heads under 16 query heads).
         const int failures = run_geometry(5, 5120, 1.0e7) + run_geometry(5, 2560, 1.0e4) +
-                             run_geometry(6, 3072, 1.0e7) + run_geometry(5, 2304, 1.0e4) + run_dspine_ring();
+                             run_geometry(6, 3072, 1.0e7) + run_geometry(5, 2304, 1.0e4) +
+                             run_geometry(5, 2048, 1.0e7, 2, 16) + run_dspine_ring();
         if (failures != 0) {
             std::cerr << "context_kv_materialize failures=" << failures << '\n';
             return 1;

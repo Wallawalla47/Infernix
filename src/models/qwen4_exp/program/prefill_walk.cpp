@@ -393,10 +393,11 @@ void ProgramImpl::walk_mixer(std::size_t c, std::uint32_t l) {
     Tensor residual            = walk_residual(c, c + 1);
     forward_->begin_call(fb, nullptr);
     if (l == 0) { forward_->embed(fb, residual); }
+    const std::optional<execution::MixerCapture> capture = dflash2_walk_capture(c);
     if (walk_kv_only(g, l)) {
-        forward_->layer_kv_only(l, fb, residual, inject);
+        forward_->layer_kv_only(l, fb, residual, inject, capture ? &*capture : nullptr);
     } else {
-        forward_->layer_mixer(l, fb, residual, xm, inject);
+        forward_->layer_mixer(l, fb, residual, xm, inject, capture ? &*capture : nullptr);
     }
     walk_capture(walk_, c, l); // the layer's state (the MoE writes none) at the chunk's end
 }

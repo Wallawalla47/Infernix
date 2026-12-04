@@ -1388,11 +1388,13 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         }
         launch.template operator()<Storage, Group, Exact, 1>();
     };
-    // Qwen4Exp's 24 / 2 = 12 query heads per KV head take the exact instance; any other group up to
-    // 16 the bounded one.
+    // Qwen3.8-Flash-Next's 24 / 2 = 12 and Qwen4-35B-A3B's 16 / 2 = 8 query heads per KV head take their exact
+    // instances; any other group up to 16 the bounded one.
     const auto launch_storage = [&]<KvCacheStorage Storage>() {
         if (geometry.heads / geometry.kv_heads == 12) {
             launch_stages.template operator()<Storage, 12, true>();
+        } else if (geometry.heads / geometry.kv_heads == 8) {
+            launch_stages.template operator()<Storage, 8, true>();
         } else {
             launch_stages.template operator()<Storage, kMaxGroup, false>();
         }

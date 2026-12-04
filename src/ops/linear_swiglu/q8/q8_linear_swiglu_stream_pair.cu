@@ -1,5 +1,5 @@
-// Register-streamed Q8 LinearSwiGLU for small T (Qwen3.8-Flash-Next's shared expert, gate/up
-// [1280, 2560] -> [640]; design §19.3.3 Phase 1b). A warp owns output row i: it loads every code and
+// Register-streamed Q8 LinearSwiGLU for small T (the shared experts of Qwen4Exp Dense8 artifacts: Qwen3.8-Flash-Next's
+// gate/up [1280, 2560] -> [640], design §19.3.3 Phase 1b, and Qwen4-35B-A3B's [1024, 2048] -> [512]). A warp owns output row i: it loads every code and
 // scale of gate row i and up row M + i into registers before reading x, then computes both dot
 // products with the K1 lane-chunk order (lane l owns codes k = 8l + 256m, fmaf in k order, a warp
 // butterfly) and writes bf16(SiLU(gate) * up) with gate and up in FP32. A column's result does not
@@ -21,8 +21,6 @@ namespace {
 
 using bf16 = __nv_bfloat16;
 
-constexpr int kK          = 2560;
-constexpr int kChunks     = kK / 256;
 constexpr int kWarps      = 4; // output rows per CTA
 constexpr int kPassCols   = 8;
 
@@ -38,10 +36,13 @@ __device__ __forceinline__ void decode8(uint2 code, float scale, float (&w)[8]) 
     }
 }
 
+template <int kK>
 __global__ __launch_bounds__(kWarps * 32) void q8_linear_swiglu_stream_pair_kernel(
     const bf16* __restrict__ x, const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     int m_rows, int padded_k, int columns, bf16* __restrict__ out) {
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
+    constexpr int kChunks = kK / 256;
+    static_assert(kK % 256 == 0);
     const int i    = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (i >= m_rows) { return; }
 
@@ -108,10 +109,11 @@ __global__ __launch_bounds__(kWarps * 32) void q8_linear_swiglu_stream_pair_kern
 
 void q8_linear_swiglu_stream_pair_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const int m_rows = out.ne[0], columns = x.ne[1];
-    if (x.ne[0] != kK || w.k != kK || w.n != 2 * m_rows || columns <= 0) {
+    if ((w.k != 2560 && w.k != 2048) || x.ne[0] != w.k || w.n != 2 * m_rows || columns <= 0) {
         throw std::invalid_argument("Q8 LinearSwiGLU stream pair: unsupported problem");
     }
-    q8_linear_swiglu_stream_pair_kernel<<<(m_rows + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+    const auto kernel = w.k == 2560 ? q8_linear_swiglu_stream_pair_kernel<2560> : q8_linear_swiglu_stream_pair_kernel<2048>;
+    kernel<<<(m_rows + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
         static_cast<const bf16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
         static_cast<const std::uint8_t*>(w.scales), m_rows, w.padded_shape[1], columns, static_cast<bf16*>(out.data));
     const cudaError_t error = cudaGetLastError();

@@ -27,8 +27,9 @@ namespace {
 
 constexpr std::int32_t kDim        = 128;
 constexpr std::int32_t kQkHeads    = 16;
-constexpr std::int32_t kValueHeads = 48;
-constexpr std::int32_t kChannels   = kDim * (2 * kQkHeads + kValueHeads);
+// The value heads under test: Qwen3.8-Flash-Next's 48, Qwen4-35B-A3B's 32.
+std::int32_t kValueHeads = 48;
+std::int32_t kChannels   = kDim * (2 * kQkHeads + kValueHeads);
 constexpr std::int32_t kSlots      = 6;
 
 std::vector<std::uint16_t> bf16_bits(std::size_t count, std::uint32_t seed, float lo, float hi) {
@@ -48,7 +49,8 @@ struct Case {
 
 int run_case(const Case& c, std::uint32_t seed) {
     const std::int32_t W = c.width, B = c.batch, T = W * B;
-    const std::string label = "replay_record_conv W=" + std::to_string(W) + " B=" + std::to_string(B) +
+    const std::string label = "replay_record_conv Hv=" + std::to_string(kValueHeads) + " W=" + std::to_string(W) +
+                              " B=" + std::to_string(B) +
                               (c.fp16_state ? " fp16-state" : " fp32-state") + (c.a_direct ? " a-direct" : "");
 
     // The producer's input, from which a from_states convolution writes the op's qkv: x drawn wide enough that
@@ -213,8 +215,12 @@ INFERNIX_OP_TEST(gated_delta_net_replay_record_conv) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
-    int failures = expect_rejected(48, 17) + expect_rejected(48, 1) + expect_rejected(32, 8);
+    int failures = expect_rejected(48, 17) + expect_rejected(48, 1) + expect_rejected(64, 8) +
+                   expect_rejected(32, 17);
     std::uint32_t seed = 4100U;
+    for (const std::int32_t heads : {48, 32}) {
+    kValueHeads = heads;
+    kChannels   = kDim * (2 * kQkHeads + kValueHeads);
     for (std::int32_t width = 2; width <= ops::kGdnReplayConvMaxWidth; ++width) {
         failures += run_case({width, 1, false, false}, seed += 16);
         failures += run_case({width, 1, false, true}, seed += 16);
@@ -222,6 +228,7 @@ INFERNIX_OP_TEST(gated_delta_net_replay_record_conv) {
     for (const Case c : {Case{4, 8, false, true}, Case{16, 8, false, false}, Case{9, 3, true, true},
                          Case{8, 2, true, false}, Case{5, 5, false, true}}) {
         failures += run_case(c, seed += 16);
+    }
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record_conv\n";
     return failures == 0 ? 0 : 1;

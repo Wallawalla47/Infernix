@@ -42,13 +42,14 @@ struct ContextKVMaterializeExecutionEnvelope {
  * caches (one per entry of `layers`).
  *
  * context is contiguous BF16 [H,W,B] with H=5120 (Qwen3.8-27B's DFlash2), H=2560
- * (Qwen3.8-Flash-Next's), H=3072 (Qwen3.5-122B-A10B's) or H=2304 (Inkling 2 Mini's), positions is contiguous device I32
+ * (Qwen3.8-Flash-Next's), H=3072 (Qwen3.5-122B-A10B's), H=2304 (Inkling 2 Mini's) or H=2048 (Qwen4-35B-A3B's),
+ * positions is contiguous device I32
  * [W,B], and counts and state_slots
  * are contiguous device I32 [B]. The registered domains are context blocks W=1..64,B=1..8 and
  * single-request prefill B=1,W=1..2048. W is the physical context width, independent of the draft
  * width and the device-selected committed prefix. Each layer view contains
- * independent RowSplit Q8_G32_FP16 key/value weights [1024,H], a BF16 key norm weight [128], and
- * a D128/H8 cyclic cache of capacity 2048 (DFlash2's), 4096 or 8192 (a DSpine drafter's) with BF16
+ * independent RowSplit Q8_G32_FP16 key/value weights [128 * KV,H], a BF16 key norm weight [128], and
+ * a D128 cyclic cache of KV heads (KV = 8, or 2 for Qwen4-35B-A3B's drafter; every layer the same) of capacity 2048 (DFlash2's), 4096 or 8192 (a DSpine drafter's) with BF16
  * K and FP16 V. All caches share capacity, padded capacity and lane capacity. rope_theta is finite
  * and above 1 (1e7 for Qwen3.8-27B's and
  * Qwen3.5-122B-A10B's drafters, 1e4 for Qwen3.8-Flash-Next's).
@@ -85,9 +86,10 @@ void context_kv_materialize(
 
 /**
  * Return transient capacity for every registered W in the inclusive interval at the exact batch
- * size and layer count, covering every valid count envelope and its selected route.
+ * size, layer count and K/V head count (8 or 2), covering every valid count envelope and its selected route.
  */
 [[nodiscard]] std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers,
+                                                                          std::int32_t kv_heads,
                                                                           std::int32_t batch_size,
                                                                           std::int32_t min_width,
                                                                           std::int32_t max_width);

@@ -161,6 +161,7 @@ TextConfig text(const Json& value) {
         throw ArtifactError("Qwen4Exp requires untied embeddings and normalized top-k weights");
     }
     TextConfig out;
+    out.architecture_name       = names[0].get<std::string>();
     out.hidden_size             = dimension(value, "hidden_size");
     out.vocab_size              = dimension(value, "vocab_size");
     out.num_hidden_layers       = dimension(value, "num_hidden_layers");
@@ -276,10 +277,12 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2()) {
             throw ArtifactError("Qwen4Exp speculative decoding uses its MTP drafter (--spec mtp) or a DFlash2 "
-                                "drafter (--spec dflash2 --draft-model FILE)");
+                                "drafter (--spec dflash2: the artifact's own, or --draft-model FILE)");
         }
-        if (options.dflash2() && options.draft_model.empty()) {
-            throw ArtifactError("--spec dflash2 needs the DFlash2 companion artifact (--draft-model FILE)");
+        if (options.dflash2() && options.draft_model.empty() && options.purpose == EnginePurpose::Generation &&
+            !directory.components.contains("dflash2")) {
+            throw ArtifactError("--spec dflash2 needs a DFlash2 drafter: this artifact bundles none, so name its "
+                                "companion artifact (--draft-model FILE)");
         }
         if (!options.dflash2() && !options.draft_model.empty()) {
             throw ArtifactError("--draft-model is the DFlash2 drafter: it needs --spec dflash2");
@@ -301,6 +304,14 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("--expert-a4-activations needs an artifact whose routed experts offer 4-bit "
                                 "activations as an option (nvidia/Qwen3.8-Flash-Next-FP4-Local)");
         }
+        // The W4A4 expert routes are built for Qwen3.8-Flash-Next's experts (hidden 2,560, intermediate 640) only:
+        // Qwen4-35B-A3B's 2,048 x 512 banks run 16-bit activations until theirs are (qwen4_35b_a3b-design.md §9.4).
+        if (options.expert_a4_activations && (out.text.hidden_size != 2560 || out.text.moe.intermediate != 640)) {
+            throw ArtifactError("--expert-a4-activations: the W4A4 expert routes are built for Qwen3.8-Flash-Next's "
+                                "2,560 x 640 experts only, not this artifact's " +
+                                std::to_string(out.text.hidden_size) + " x " +
+                                std::to_string(out.text.moe.intermediate) + " (its experts run 16-bit activations)");
+        }
         out.text.lossless         = options.lossless;
         out.text.design_reference = options.lossless && options.reference;
         // Packed BF16 KV stores bf16's values exactly: the design reference reads it as bf16 (no codec).
@@ -317,7 +328,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         if (options.vision) {
             if (!directory.components.contains("vision")) { throw ArtifactError("the artifact has no vision component"); }
-            constexpr std::string_view types[] = {"qwen4_exp_vision"};
+            constexpr std::string_view types[] = {"qwen4_exp_vision", "qwen4_moe_vision"};
             out.vision = qwen3_5::parse_vision_config(directory.component("vision").config, types);
             if (out.vision->hidden_size / out.vision->num_heads != 72) {
                 throw ArtifactError("the Vision tower must have 72-wide heads");
@@ -357,32 +368,73 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
     }
 }
 
-DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target) {
-    try {
-        if (!companion.companion || companion.components.size() != 1 || !companion.components.contains("dflash2")) {
-            throw ArtifactError("the draft model must be a DFlash2 companion artifact (one dflash2 component, no text)");
+void check_dflash2_taps(const DFlash2Config& drafter, const TextConfig& target) {
+    // A mixer-input tap reads the next layer's mixer input: there must be one, and it must not take the PLE injection
+    // (which the stream-mean form never sees).
+    if (drafter.tap != DFlash2Tap::MixerInput) { return; }
+    for (const std::uint32_t layer : drafter.target_layer_ids) {
+        if (layer + 1 >= target.num_hidden_layers || layer + 1 == target.ple.layer) {
+            throw ArtifactError("a mixer-input tap needs a next layer without the PLE injection (layer " +
+                                std::to_string(layer) + ")");
         }
-        const Json& value = companion.component("dflash2").config;
-        require_members(value,
-                        {"architectures", "model_type", "intermediate_size", "num_attention_heads",
-                         "num_key_value_heads", "head_dim", "num_hidden_layers", "max_position_embeddings",
-                         "rms_norm_eps", "rope_parameters", "layer_types", "sliding_window", "dflash_config",
-                         "target_config"},
-                        {}, "DFlash2 config");
+    }
+}
+
+DFlash2Config parse_dflash2_config(const artifact::Directory& directory, const TextConfig& target) {
+    // A companion records the target it was converted for; a bundled drafter's target is the artifact's own text.
+    const bool companion = directory.companion;
+    try {
+        if (companion ? directory.components.size() != 1 || !directory.components.contains("dflash2")
+                      : !directory.components.contains("dflash2") || !directory.components.contains("text")) {
+            throw ArtifactError(companion ? "the draft model must be a DFlash2 companion artifact (one dflash2 component, "
+                                            "no text)"
+                                          : "the artifact bundles no DFlash2 drafter (--draft-model FILE names one)");
+        }
+        const Json& value = directory.component("dflash2").config;
+        if (companion) {
+            require_members(value,
+                            {"architectures", "model_type", "intermediate_size", "num_attention_heads",
+                             "num_key_value_heads", "head_dim", "num_hidden_layers", "max_position_embeddings",
+                             "rms_norm_eps", "rope_parameters", "layer_types", "sliding_window", "dflash_config",
+                             "target_config"},
+                            {"causal", "feature_tap"}, "DFlash2 config");
+        } else {
+            require_members(value,
+                            {"architectures", "model_type", "intermediate_size", "num_attention_heads",
+                             "num_key_value_heads", "head_dim", "num_hidden_layers", "max_position_embeddings",
+                             "rms_norm_eps", "rope_parameters", "layer_types", "sliding_window", "dflash_config"},
+                            {"causal", "feature_tap"}, "DFlash2 config");
+        }
         const auto& names = value.at("architectures");
         if (!names.is_array() || names.size() != 1 || names[0] != "DFlash2DraftModel" || value.at("model_type") != "qwen3") {
             throw ArtifactError("the draft model is not a DFlash2DraftModel");
         }
-        // The target it was converted for: this architecture and geometry.
-        const Json& t = value.at("target_config");
-        require_members(t, {"architectures", "hidden_size", "vocab_size", "num_hidden_layers"}, {}, "DFlash2 target");
-        if (!t.at("architectures").is_array() || t.at("architectures").size() != 1 ||
-            t.at("architectures")[0] != "Qwen4ExpForCausalLM" || dimension(t, "hidden_size") != target.hidden_size ||
-            dimension(t, "vocab_size") != target.vocab_size ||
-            dimension(t, "num_hidden_layers") != target.num_hidden_layers) {
-            throw ArtifactError("the DFlash2 drafter was converted for another target (" + t.dump() + ")");
+        if (companion) {
+            // The target it was converted for: this architecture and geometry.
+            const Json& t = value.at("target_config");
+            require_members(t, {"architectures", "hidden_size", "vocab_size", "num_hidden_layers"}, {}, "DFlash2 target");
+            if (!t.at("architectures").is_array() || t.at("architectures").size() != 1 ||
+                t.at("architectures")[0] != target.architecture_name || dimension(t, "hidden_size") != target.hidden_size ||
+                dimension(t, "vocab_size") != target.vocab_size ||
+                dimension(t, "num_hidden_layers") != target.num_hidden_layers) {
+                throw ArtifactError("the DFlash2 drafter was converted for another target (" + t.dump() + ")");
+            }
         }
         DFlash2Config out;
+        if (value.contains("causal")) {
+            if (!value.at("causal").is_boolean()) { throw ArtifactError("causal must be a boolean"); }
+            out.causal = value.at("causal").get<bool>();
+        }
+        if (value.contains("feature_tap")) {
+            const Json& tap = value.at("feature_tap");
+            if (tap == "stream_mean") {
+                out.tap = DFlash2Tap::StreamMean;
+            } else if (tap == "mixer_input") {
+                out.tap = DFlash2Tap::MixerInput;
+            } else {
+                throw ArtifactError("feature_tap must be \"stream_mean\" or \"mixer_input\"");
+            }
+        }
         out.layers                = dimension(value, "num_hidden_layers");
         out.attention.heads       = dimension(value, "num_attention_heads");
         out.attention.kv_heads    = dimension(value, "num_key_value_heads");
@@ -426,9 +478,10 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         if (target.hidden_size % out.conv_group) {
             throw ArtifactError("the DFlash2 conv group does not divide the hidden width");
         }
+        check_dflash2_taps(out, target);
         return out;
     } catch (const std::exception& error) {
-        throw ArtifactError(std::string("DFlash2 companion config: ") + error.what());
+        throw ArtifactError(std::string(companion ? "DFlash2 companion config: " : "DFlash2 config: ") + error.what());
     }
 }
 

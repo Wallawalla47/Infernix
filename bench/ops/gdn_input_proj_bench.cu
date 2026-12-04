@@ -44,6 +44,7 @@ struct Options {
     ops::LinearPolicy nvfp4_policy = ops::LinearPolicy::AllowA4;
     ops::LinearPolicy fp8_policy   = ops::LinearPolicy::AllowA8;
     ops::LinearPolicy q4q5_policy  = ops::LinearPolicy::A16Only;
+    ops::LinearPolicy q8_policy    = ops::LinearPolicy::A16Only;
     CacheMode cache                = CacheMode::Cold;
     std::vector<std::int32_t> tokens{1, 2, 4, 8, 12, 16, 32, 64, 128, 256, 512, 1024};
     int warmup   = 5;
@@ -75,7 +76,7 @@ struct Measurement {
                  "error: %s\n"
                  "usage: infernix_gdn_input_proj_bench "
                  "[--format q4q5|q8|nvfp4|fp8|all] [--nvfp4-policy a16|a4|invariant] "
-                 "[--fp8-policy a16|a8|a8r|invariant] [--q4q5-policy a16|invariant] "
+                 "[--fp8-policy a16|a8|a8r|invariant] [--q4q5-policy a16|invariant] [--q8-policy a16|invariant] "
                  "[--tokens T,...] [--cache cold|warm|both] [--execution eager|graph] "
                  "[--warmup N] [--repeat N] "
                  "[--profile] [--csv-out PATH]\n",
@@ -151,6 +152,14 @@ Options parse_options(int argc, char** argv) {
                 options.q4q5_policy = ops::LinearPolicy::A16ColumnInvariant;
             else
                 usage("--q4q5-policy expects a16 or invariant");
+        } else if (argument == "--q8-policy") {
+            const std::string_view value(next("--q8-policy requires a value"));
+            if (value == "a16")
+                options.q8_policy = ops::LinearPolicy::A16Only;
+            else if (value == "invariant")
+                options.q8_policy = ops::LinearPolicy::A16ColumnInvariant;
+            else
+                usage("--q8-policy expects a16 or invariant");
         } else if (argument == "--fp8-policy") {
             const std::string_view value(next("--fp8-policy requires a value"));
             if (value == "a16")
@@ -367,6 +376,9 @@ void run_q8(const Options& options, bench::L2FlushBuffer& flush, cudaStream_t st
     const std::int32_t max_tokens = *std::max_element(options.tokens.begin(), options.tokens.end());
     bench::PackedQuantizedWeight parent =
         bench::make_row_split_weight(QType::Q8_G32_FP16, kOutputRows, kHidden, kHidden, 505U);
+    const std::size_t maximum_workspace = ops::gdn_input_proj_workspace_capacity_bytes(
+        QType::Q8_G32_FP16, kOutputRows, kHidden, options.q8_policy, max_tokens, max_tokens);
+    WorkspaceArena workspace(std::max<std::size_t>(maximum_workspace, 256));
     DeviceBuffer input = bench::make_bf16(static_cast<std::size_t>(kHidden) * max_tokens, 103U);
     DeviceBuffer qkv(static_cast<std::size_t>(kQkvRows) * max_tokens * 2);
     DeviceBuffer z(static_cast<std::size_t>(kZRows) * max_tokens * 2);
@@ -375,14 +387,14 @@ void run_q8(const Options& options, bench::L2FlushBuffer& flush, cudaStream_t st
             Tensor x(input.p, DType::BF16, {kHidden, tokens});
             Tensor tqkv(qkv.p, DType::BF16, {kQkvRows, tokens});
             Tensor tz(z.p, DType::BF16, {kZRows, tokens});
-            ops::gdn_input_proj(x, parent.weight, tqkv, tz, launch_stream);
+            ops::gdn_input_proj(x, parent.weight, tqkv, tz, options.q8_policy, workspace, launch_stream);
         };
     };
-    const auto workspace_capacity = [](std::int32_t tokens) {
+    const auto workspace_capacity = [&](std::int32_t tokens) {
         return ops::gdn_input_proj_workspace_capacity_bytes(
-            QType::Q8_G32_FP16, kOutputRows, kHidden, ops::LinearPolicy::A16Only, tokens, tokens);
+            QType::Q8_G32_FP16, kOutputRows, kHidden, options.q8_policy, tokens, tokens);
     };
-    measure_points(options, "q8", "a16", kHidden, kOutputRows, parent.model_weight_bytes(),
+    measure_points(options, "q8", policy_name(options.q8_policy), kHidden, kOutputRows, parent.model_weight_bytes(),
                    workspace_capacity, make_launch, flush, stream, results);
 }
 

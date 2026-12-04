@@ -1011,6 +1011,31 @@ bool check_decode_widths(const q4::execution::Parameters& parameters, DeviceCont
                 std::printf("width %d row %d: first difference at %s; logits %s\n", width, col, first.c_str(),
                             logits_same ? "equal" : "differ");
                 ok = false;
+                // Every tap of the first differing block that differs, in the block's own order, with its count of
+                // differing words: names the stage that first leaves the solo row's bits.
+                if (col == 0) {
+                    for (std::size_t b = 0; b < blocks; ++b) {
+                        const auto got = column(b, col);
+                        std::size_t differing[6] = {};
+                        for (std::size_t i = 0; i < column_words; ++i) {
+                            if (got[i] == solo[b][i]) { continue; }
+                            const std::size_t part = i < static_cast<std::size_t>(W)         ? 0
+                                                     : i < static_cast<std::size_t>(W + 2 * K) ? 1
+                                                                                               : 2 + (i - W - 2 * K) / H;
+                            ++differing[part];
+                        }
+                        if (std::all_of(std::begin(differing), std::end(differing), [](std::size_t n) { return n == 0; })) {
+                            continue;
+                        }
+                        std::printf("        block %zu:", b);
+                        for (const std::size_t part : {std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{1},
+                                                       std::size_t{5}, std::size_t{0}}) {
+                            std::printf(" %s %zu", kTaps[part], differing[part]);
+                        }
+                        std::printf("\n");
+                        break;
+                    }
+                }
             }
         }
         std::printf("width %d checked\n", width);

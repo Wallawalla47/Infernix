@@ -3130,7 +3130,7 @@ void require_fetch_channel(const MoeExpertSource& source, std::int32_t max_jobs)
 // counts cleared) or the tensor-core narrow kernels (x limbs, its jobs' gate/up CTA counts cleared), each encoded
 // once per call, or an NVFP4 W4A4 tensor-core narrow call's gate/up CTA counts cleared.
 // Whether prepare_x launches anything for the call (a ring, a ggml bank, an 8-bit NVFP4 call, a W4A16 narrow call
-// at Flash-Next's geometry: a16_rows_call implies a16_nmma_call, or a W4A4 narrow call with per-job counts).
+// at a tensor-core narrow geometry: a16_rows_call implies a16_nmma_call, or a W4A4 narrow call with per-job counts).
 bool prepares_x(const Tensor& x, const MoeExpertSource& source, const moe::wide::ExpertsWorkspace& layout) {
     const int columns   = static_cast<int>(x.ne[1]);
     const bool nvfp4_a8 = nvfp4_a8_call(source, columns);
@@ -3151,9 +3151,9 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     } else if (nvfp4_a8 || nvfp4_a8_wide) {
         launch_encode_x_nvfp4_a8(x, source, layout, stream);
     } else if (a16_rows_call(source, columns, layout)) {
-        launch_prepare_a16_rows(x, static_cast<int>(max_jobs), layout, stream);
+        launch_prepare_a16_rows(x, source.shape, static_cast<int>(max_jobs), layout, stream);
     } else if (a16_nmma_call(source, columns, layout)) {
-        launch_prepare_a16_nmma(x, static_cast<int>(max_jobs), layout, stream);
+        launch_prepare_a16_nmma(x, source.shape, static_cast<int>(max_jobs), layout, stream);
     } else if (a4_nmma_call(source, columns, layout) && layout.job_ctas != nullptr) {
         // The tensor-core narrow kernels' gate/up CTA counts (ZK-04).
         launch_prepare_a4_nmma(static_cast<int>(max_jobs), layout, stream);

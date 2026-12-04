@@ -710,7 +710,8 @@ public:
                          .table_rows            = lanes + std::max(0, d.tree_paths - 1)});
         d.kv = kv_builder.finish(256);
         // Pages [0, n) are a prefix of each page-major plane, so growth maps whole chunks at each plane's end.
-        d.kv_elastic = d.pool.spec.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor;
+        // Resident experts have no frames to grow KV from: the pool is allocated whole.
+        d.kv_elastic = !o.resident_experts && d.pool.spec.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor;
         d.kv_base_pages = std::min<std::uint32_t>(d.kv_pages, kKvBaseTokens / kPagedKVPageSize);
 
         // Per-call inputs, logits and sampling counts.
@@ -758,7 +759,9 @@ public:
         // The workspace arena (the forward pass, sampling, draft acceptance and the drafter) covers
         // decode, verification and calls of up to kStaticWorkColumns columns; a wider prefill call
         // swaps in an arena of the chunk's size lent from expert frames (design §19.3.7, VRAM item 1).
-        d.static_columns = std::max(d.round_columns, std::min(d.chunk, kStaticWorkColumns));
+        // Resident experts lend nothing, so their arena covers the whole chunk.
+        d.static_columns = o.resident_experts ? std::max(d.round_columns, d.chunk)
+                                              : std::max(d.round_columns, std::min(d.chunk, kStaticWorkColumns));
         d.work           = workspace_bytes(c, o, d, lanes, d.static_columns);
         d.wide_work      = d.chunk > d.static_columns ? workspace_bytes(c, o, d, lanes, d.chunk) : 0;
 
@@ -920,7 +923,8 @@ public:
         // FP4-Local's (2026-11-17).
         const std::int32_t fixed_slots = temporary_switches::offload().staging_slots;
         const std::int32_t shared_job  = c.moe.shared_bank ? 1 : 0;
-        d.staging_slots = fixed_slots > 0                                     ? fixed_slots
+        d.staging_slots = o.resident_experts                                   ? 0
+                          : fixed_slots > 0                                     ? fixed_slots
                           : o.expert_ram_bytes != 0 && !o.expert_ram_exclusive ? kStagingSlots
                                                                                : std::clamp(static_cast<std::int32_t>(c.moe.top_k) * d.max_width + shared_job,
                                                                                             kStagingSlots, kMaxStagingSlots);
@@ -943,13 +947,17 @@ public:
                (o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) + constraint_bytes(lanes, W) +
                grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_logits16 +
                d.score_io + d.score_hidden;
-        b.residency            = ExpertResidency::table_bytes(expert_layout(c), d.columns);
+        // A resident residency holds only its tables (no route log or landing frames).
+        b.residency            = o.resident_experts ? 4ULL * c.num_hidden_layers * c.moe.experts
+                                                    : ExpertResidency::table_bytes(expert_layout(c), d.columns);
+        // The resident mode's Vision encode window (design §15B): an offloaded Program lends its frames instead.
+        b.vision_window        = o.resident_experts ? o.resident_vision_window_bytes : 0U;
         b.expert_record_stride = d.record_stride;
         b.expert_tier_list_slots =
             tier_ring_slots(o, d.staging_slots) + HostExpertTier::Options{}.prefetch + HostExpertTier::Options{}.demotion;
         b.expert_tier_stream_slots = o.prefill_stream && o.expert_cache ? kStreamReadSlots : 0;
-        b.expert_frame_bytes   = d.frame_bytes;
-        b.max_frames           = ExpertResidency::max_frames(expert_layout(c));
+        b.expert_frame_bytes   = o.resident_experts ? 0U : d.frame_bytes;
+        b.max_frames           = o.resident_experts ? 0U : ExpertResidency::max_frames(expert_layout(c));
         b.graph_bound          = graph_bound(o.max_concurrency, static_cast<std::uint32_t>(W),
                                              static_cast<std::uint32_t>(d.mtp_k), o.sampled_mtp_drafts && d.mtp,
                                              static_cast<std::uint32_t>(d.dflash_k));
@@ -1335,39 +1343,59 @@ public:
         // The pinned banks' CSF tables (runtime::expert_offload::compress_banks; empty when none is compressed):
         // promotions and the prefill ring copy those records' compressed bytes and expand them on the device.
         std::vector<ops::offloaded_moe::csf::BankTables> csf_banks;
-        for (const auto& layer : parameters_.layers) {
-            banks.push_back(reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.device_records));
-            host_strides.push_back(layer.moe.bank->planes.record_stride);
-            record_stride = std::max(record_stride, layer.moe.bank->planes.record_stride);
-            bank_host_bytes_ += layer.moe.bank->planes.record_stride * c_.moe.experts;
-            csf_banks.push_back(layer.moe.bank->planes.records != nullptr ? layer.moe.bank->csf
-                                                                           : ops::offloaded_moe::csf::BankTables{});
+        if (options_.resident_experts != parameters_.model.resident_experts() ||
+            (options_.resident_experts && (options_.expert_cache || options_.prefill_stream || options_.prefill_cpu_split ||
+                                           options_.cpu_expert_jobs != 0 || options_.cpu_assist_jobs != 0 ||
+                                           options_.expert_ram_bytes != 0 || plan_.drafter_pool > 0))) {
+            throw std::logic_error("Qwen4Exp: the resident expert mode needs resident banks and no offload service");
         }
-        if (std::none_of(csf_banks.begin(), csf_banks.end(), [](const auto& t) { return static_cast<bool>(t); })) {
-            csf_banks.clear();
+        if (options_.resident_experts) {
+            // Every routed expert is read in place from its device-resident bank (forward.cpp's expert source passes the
+            // bank as the records, an all -1 frame table and no staging): the residency keeps only its tables.
+            for (const auto& layer : parameters_.layers) {
+                if (layer.moe.bank->planes.records != nullptr || layer.moe.bank->planes.device_records == nullptr) {
+                    throw std::logic_error("Qwen4Exp: a resident expert bank holds device records only");
+                }
+            }
+            allocate(staging_, plan_.staging, allocated);
+            residency_ = std::make_unique<ExpertResidency>(ExpertResidency::Resident{}, expert_layout(c_));
+            // The Vision encode window an offloaded Program lends from its frames (vision_lend).
+            if (plan_.bytes.vision_window != 0) { allocate(vision_window_, plan_.bytes.vision_window, allocated); }
+        } else {
+            for (const auto& layer : parameters_.layers) {
+                banks.push_back(reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.device_records));
+                host_strides.push_back(layer.moe.bank->planes.record_stride);
+                record_stride = std::max(record_stride, layer.moe.bank->planes.record_stride);
+                bank_host_bytes_ += layer.moe.bank->planes.record_stride * c_.moe.experts;
+                csf_banks.push_back(layer.moe.bank->planes.records != nullptr ? layer.moe.bank->csf
+                                                                               : ops::offloaded_moe::csf::BankTables{});
+            }
+            if (std::none_of(csf_banks.begin(), csf_banks.end(), [](const auto& t) { return static_cast<bool>(t); })) {
+                csf_banks.clear();
+            }
+            if (record_stride != plan_.record_stride ||
+                (!c_.exact_experts && std::any_of(host_strides.begin(), host_strides.end(),
+                                                 [&](std::uint64_t s) { return s != record_stride; }))) {
+                throw std::logic_error("Qwen4Exp: the expert banks' record stride differs from their format's");
+            }
+            // Staging slots for each layer call's misses (copied with a compact read window, design
+            // 8.6), allocated before the frames take the remaining memory.
+            allocate(staging_, plan_.staging, allocated);
+            experts.staging_base  = static_cast<std::uint8_t*>(staging_.p);
+            experts.staging_slots = plan_.staging_slots;
+            // The expert cache's tables and route log; its frames come last (below).
+            // A GGUF import's experts take Basalt's adaptive tier (IQ3_S decode 1.070-1.076x the LFRU in four A/Bs,
+            // 2026-10-27/28, hit rate 84.6 against 85.1 % with half the promotions); NVFP4 and block-FP8 banks keep the LFRU
+            // (Dense8 0.971x adaptive; FP4-Local with the candidate floor 1, 2026-10-30, 3 interleaved runs: 16K decode
+            // 0.979x and struct 0.993x, slower in every pair, hit rate 88.9 against 89.4 %).
+            const QType experts_format = parameters_.layers.front().moe.bank->planes.gate_up_format;
+            const auto policy = experts_format != QType::NVFP4_MUL && experts_format != QType::FP8_E4M3FN_B128
+                                    ? ExpertResidency::VramPolicy::Adaptive
+                                    : ExpertResidency::VramPolicy::Lfru;
+            residency_ = std::make_unique<ExpertResidency>(expert_layout(c_), std::move(banks), record_stride, columns_,
+                                                           device_.device, host_strides, policy);
+            if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
         }
-        if (record_stride != plan_.record_stride ||
-            (!c_.exact_experts && std::any_of(host_strides.begin(), host_strides.end(),
-                                             [&](std::uint64_t s) { return s != record_stride; }))) {
-            throw std::logic_error("Qwen4Exp: the expert banks' record stride differs from their format's");
-        }
-        // Staging slots for each layer call's misses (copied with a compact read window, design
-        // 8.6), allocated before the frames take the remaining memory.
-        allocate(staging_, plan_.staging, allocated);
-        experts.staging_base  = static_cast<std::uint8_t*>(staging_.p);
-        experts.staging_slots = plan_.staging_slots;
-        // The expert cache's tables and route log; its frames come last (below).
-        // A GGUF import's experts take Basalt's adaptive tier (IQ3_S decode 1.070-1.076x the LFRU in four A/Bs,
-        // 2026-10-27/28, hit rate 84.6 against 85.1 % with half the promotions); NVFP4 and block-FP8 banks keep the LFRU
-        // (Dense8 0.971x adaptive; FP4-Local with the candidate floor 1, 2026-10-30, 3 interleaved runs: 16K decode
-        // 0.979x and struct 0.993x, slower in every pair, hit rate 88.9 against 89.4 %).
-        const QType experts_format = parameters_.layers.front().moe.bank->planes.gate_up_format;
-        const auto policy = experts_format != QType::NVFP4_MUL && experts_format != QType::FP8_E4M3FN_B128
-                                ? ExpertResidency::VramPolicy::Adaptive
-                                : ExpertResidency::VramPolicy::Lfru;
-        residency_ = std::make_unique<ExpertResidency>(expert_layout(c_), std::move(banks), record_stride, columns_,
-                                                       device_.device, host_strides, policy);
-        if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
         allocated += plan_.bytes.residency;
         if (allocated != plan_.bytes.fixed_bytes()) {
             throw std::logic_error("Qwen4Exp: the Program's device allocations differ from its device plan");
@@ -1686,6 +1714,9 @@ public:
                     .narrow_a16  = cpu_narrow_a16(),
                     .ggml_a8     = cpu_ggml_a8(),
                     .nvfp4_a8    = cpu_narrow_a16() == ops::offloaded_moe::NarrowA16::kA8,
+                    // The banks' geometry (Flash-Next's, or Qwen4-35B-A3B's with its experts offloaded): the
+                    // default, Flash-Next's, made the 35B's smaller records read as an incomplete layer.
+                    .shape       = parameters_.layers.front().moe.bank->shape(),
                     .records     = tier_.get(), // tier mode: SSD-only jobs read through the tier
                     .tier_csf_pitch = tier_ && tier_->csf() ? tier_->csf_pitch() : 0,
                     // Reported when it happens; check_device_error then stops the Engine with it.
@@ -1764,9 +1795,11 @@ public:
                            DiagnosticLevel::Warning);
             }
         }
-        for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
-            experts.frame_bases.push_back(residency_->frame_base(l));
-            experts.frame_pitches.push_back(residency_->frame_pitch(l));
+        if (!options_.resident_experts) { // resident: no frames (ForwardExperts::frame_bases empty)
+            for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
+                experts.frame_bases.push_back(residency_->frame_base(l));
+                experts.frame_pitches.push_back(residency_->frame_pitch(l));
+            }
         }
         experts.route_log    = residency_->route_log();
         experts.route_stride = residency_->route_stride();
@@ -1782,7 +1815,7 @@ public:
             }
             experts.tier_csf_pitch = tier_->csf() ? tier_->csf_pitch() : 0;
         }
-        warm_start_experts();
+        if (!options_.resident_experts) { warm_start_experts(); }
         // The CPU team's rates, read until they settle (cpu_rates.cpp) on the pinned banks or the SSD tier's
         // RAM copies (it has none before its fill), so the decode miss split follows this record size and CPU,
         // not the reference.
@@ -1800,7 +1833,7 @@ public:
                 channel.assist_ramp_from  = assist.ramp_from;
             }
         }
-        if (!options_.route_trace.empty()) {
+        if (!options_.route_trace.empty() && !options_.resident_experts) { // resident: no route log to trace
             trace_ = std::make_unique<RouteTrace>(
                 options_.route_trace,
                 RouteTraceSetup{.layers             = c_.num_hidden_layers,
@@ -2845,7 +2878,7 @@ public:
     // its after_round is about to apply, add to the lane's prompt uses. A layer walk's span counts
     // its last chunk, the one its route log holds; a prefill group's lane its columns from `first_column`.
     void note_prompt_routes(Lane& lane, std::int32_t width, std::int32_t first_column = 0) {
-        if (width <= 0) { return; }
+        if (width <= 0 || residency_->route_host() == nullptr) { return; } // resident experts keep no route log
         const std::uint32_t L = c_.num_hidden_layers, E = c_.moe.experts, K = c_.moe.top_k;
         if (lane.prompt_uses.size() != static_cast<std::size_t>(L) * E) {
             lane.prompt_uses.assign(static_cast<std::size_t>(L) * E, 0);
@@ -7484,6 +7517,8 @@ private:
     // its resume frontier: what a later prompt diverging further along re-prefills without it.
     static constexpr std::uint32_t kBranchTapMinTokens = 1024;
     DeviceBuffer state_backing_, ple_backing_, tails_backing_, kv_backing_, staging_;
+    DeviceBuffer vision_window_;   // the resident mode Vision encode window (vision_lend), else empty
+    bool vision_window_held_ = false; // a lane holds it (its handoff, or handoff and pass)
     // The vq2/k4v2 exact window (design §19.3.15), every KV layer and lane.
     DeviceBuffer window_backing_;
     prefix::KvWindowGeometry window_geometry_;
@@ -8309,6 +8344,19 @@ private:
     // 0.973 / 0.989 / 1.002 / 0.990 / 0.963x, on the struct fixture 0.982 / 0.988 / 0.993 / 1.016 / 1.019x.
     static constexpr double kDFlashDraftCost    = 0.31;
     static constexpr double kDFlashProposalCost = 0.1;
+    // Resident experts (Qwen4-35B-A3B) make a verified draft far cheaper: no expert misses. Fixed lengths 1 / 3 / 5 / 7
+    // with the proposal head took 1.21-1.23 / 1.41-1.44 / 1.60-1.61 / 1.74-1.79 plain rounds on three prompts (NVFP4
+    // Dense8, greedy, 512 tokens, INT8 KV, RTX 5090, 2026-12-04): 0.09 a draft and 0.13 of proposal. With Flash-Next's
+    // priors the calibrated length left 0-4 % to fixed 7 drafts on those prompts; with these it decoded 3.5-8.9 % faster
+    // than with Flash-Next's and 0.2-7.8 % faster than fixed 7 drafts (A B B A, fixed 7 repeating its earlier runs).
+    static constexpr double kResidentDFlashDraftCost    = 0.09;
+    static constexpr double kResidentDFlashProposalCost = 0.13;
+    [[nodiscard]] double dflash_draft_cost() const noexcept {
+        return options_.resident_experts ? kResidentDFlashDraftCost : kDFlashDraftCost;
+    }
+    [[nodiscard]] double dflash_proposal_cost() const noexcept {
+        return options_.resident_experts ? kResidentDFlashProposalCost : kDFlashProposalCost;
+    }
     // The online draft cost (width_cost): sample decay (about 50 rounds), the rounds and the share of
     // K's variance (of the mean square) it needs, its ceiling, and the cycle that counts as a gap.
     static constexpr double kCostDecay     = 0.98;
@@ -8414,6 +8462,9 @@ private:
     // A layer walk: a tapped layer's completed residual for the span's last window, and after the
     // span the window into the ring.
     void dflash2_walk_features(std::size_t first, std::size_t end, std::uint32_t layer, const Tensor& residual);
+    // A drafter tapping mixer inputs (DFlash2Tap::MixerInput): where walked chunk c's columns of the span's feature
+    // window land (none without it).
+    std::optional<execution::MixerCapture> dflash2_walk_capture(std::size_t c);
     void dflash2_walk_context(Lane& lane, std::uint32_t index);
     // n consecutive positions from `first` of lane `slot`, whose features stand at `column`, into the ring.
     void dflash2_context(std::int32_t column, std::int32_t n, std::int32_t first, std::int32_t slot);
@@ -8439,7 +8490,7 @@ private:
     std::int32_t dflash2_auto_length(Lane& lane, std::int32_t most) {
         std::int32_t best = runtime::speculative::calibrated_draft_length(
             lane.dflash_calibration, std::span<const float>(dflash_confidence_[0].data(), static_cast<std::size_t>(most)),
-            most, kDFlashDraftCost, kDFlashProposalCost);
+            most, dflash_draft_cost(), dflash_proposal_cost());
         if (++lane.mtp_policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }

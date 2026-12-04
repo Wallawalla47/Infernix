@@ -10,6 +10,12 @@
 //                 and is refused once it ends; the text request completes with its solo ids.
 //   contention    No limit: a long text prompt prefills (its stream leases taking frames) while an image
 //                 request arrives on the other lane; both complete with their solo ids.
+//   two images    Two image requests at once complete with their solo ids (a resident Program, Qwen4-35B-A3B,
+//                 lends its own encode window one lane at a time: the second waits; Qwen4-35B design §15B).
+//   offload       Engines with --vision-offload on and off give the default's ids.
+//
+// On a resident Program the window does not depend on the other lanes, so a window it cannot hold is refused at
+// once rather than after the other lane ends (the deferred case still expects the refusal).
 //
 // The artifact must carry the vision tower (Dense8). Reproducible route, prefix reuse off (every image
 // request encodes), two lanes. Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4Exp artifact
@@ -145,9 +151,13 @@ int main() {
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(32768);
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         options.fast_paths      = false; // a request's ids do not depend on the other lane
+        constexpr std::uint32_t kTokens = 24;
+        // The default engine's image ids, which the offload engines below must give. That engine is destroyed first:
+        // a resident model (Qwen4-35B-A3B's 21 GB) leaves no room for a second one beside it.
+        Outcome image_reference;
+        {
         infernix::Engine engine(options, infernix::test::engine_host());
 
-        constexpr std::uint32_t kTokens = 24;
         const auto submit_image = [&] { return engine.submit(engine.prepare(image_prompt()), greedy(kTokens)); };
         const auto submit_text  = [&] { return engine.submit(engine.prepare(text_prompt()), greedy(kTokens)); };
         // A long prompt: several streamed prefill calls, whose leases take expert frames between them.
@@ -156,6 +166,7 @@ int main() {
         const auto solo = [](infernix::GenerationHandle handle) { return outcome_of(handle); };
 
         const Outcome image_solo = solo(submit_image());
+        image_reference          = image_solo;
         const Outcome text_solo  = solo(submit_text());
         const Outcome long_solo  = solo(submit_long());
         failures += check(image_solo.ids && image_solo.ids->size() == kTokens, "the image request runs solo " + image_solo.what);
@@ -192,10 +203,48 @@ int main() {
             const Outcome image_out = outcome_of(image);
             contended = contended && long_out.ids == long_solo.ids && image_out.ids == image_solo.ids;
             if (!image_out.ids) { std::printf("        round %d: the image request failed: %s\n", round, image_out.what.c_str()); }
+            // Which request left its solo ids, and where.
+            const auto report = [&](const char* which, const Outcome& got, const Outcome& solo_run) {
+                if (got.ids == solo_run.ids || !got.ids || !solo_run.ids) { return; }
+                std::size_t at = 0;
+                while (at < got.ids->size() && at < solo_run.ids->size() && (*got.ids)[at] == (*solo_run.ids)[at]) { ++at; }
+                std::printf("        round %d: the %s request differs from its solo run at token %zu of %zu\n", round, which,
+                            at, got.ids->size());
+            };
+            report("long", long_out, long_solo);
+            report("image", image_out, image_solo);
         }
         failures += check(contended, "beside a long prefill both requests complete with their solo ids (3 rounds)");
         const Outcome image_after = solo(submit_image());
         failures += check(image_after.ids == image_solo.ids, "the image request again equals its solo run");
+
+        std::printf("== two images\n");
+        {
+            // Both lanes' windows at once: an offloaded Program lends both from its cache, a resident one (design
+            // §15B) lends its own window to one lane at a time, so the other's binding waits for it.
+            infernix::GenerationHandle first  = submit_image();
+            infernix::GenerationHandle second = submit_image();
+            const Outcome a = outcome_of(first), b = outcome_of(second);
+            failures += check(a.ids == image_solo.ids && b.ids == image_solo.ids,
+                              "two image requests at once both complete with the solo ids " + a.what + b.what);
+        }
+        engine.stop();
+        }
+
+        std::printf("== vision offload on and off\n");
+        // The tower in pinned RAM streamed through the window, and resident in VRAM: the same arithmetic on the same
+        // stored formats, so the same ids (Flash-Next's offload borrows expert frames, the 35B's its own window).
+        for (const infernix::VisionOffload mode : {infernix::VisionOffload::On, infernix::VisionOffload::Off}) {
+            infernix::EngineOptions moded = options;
+            moded.vision_offload          = mode;
+            infernix::Engine other(moded, infernix::test::engine_host());
+            infernix::GenerationHandle handle = other.submit(other.prepare(image_prompt()), greedy(kTokens));
+            const Outcome moded_out           = outcome_of(handle);
+            failures += check(moded_out.ids == image_reference.ids,
+                              std::string("--vision-offload ") + (mode == infernix::VisionOffload::On ? "on" : "off") +
+                                  " equals the default's ids " + moded_out.what);
+            other.stop();
+        }
     } catch (const std::exception& error) {
         testing::set_vision_lend_limit(0);
         std::printf("FAIL: %s\n", error.what());

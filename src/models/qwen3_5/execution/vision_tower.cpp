@@ -39,8 +39,12 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, DeviceSpan
     ops::linear(x, p.weight, out, p.policy, arena, stream);
 }
 
-std::size_t capacity(const LinearParameters& p, std::int32_t first, std::int32_t last) {
-    return ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k, p.policy, first, last);
+std::size_t capacity(const VisionLinearGeometry& g, std::int32_t first, std::int32_t last) {
+    return ops::linear_workspace_capacity_bytes(g.qtype, g.n, g.k, g.policy, first, last);
+}
+
+VisionLinearGeometry linear_geometry(const LinearParameters& p) {
+    return {.qtype = p.weight.qtype, .n = p.weight.n, .k = p.weight.k, .policy = p.policy};
 }
 
 // The first `columns` columns of a contiguous [rows, capacity] buffer, as [rows, columns].
@@ -143,7 +147,25 @@ void vision_merge(cudaStream_t stream, const VisionConfig& config, const VisionP
 
 // ---------------------------------------------------------------------------------- the pass
 
+VisionPassGeometry vision_pass_geometry(const VisionParameters& parameters) {
+    VisionPassGeometry out{.patch_embedding = linear_geometry(parameters.patch_embedding),
+                           .merger_fc1      = linear_geometry(parameters.merger_fc1),
+                           .merger_fc2      = linear_geometry(parameters.merger_fc2),
+                           .layers          = {}};
+    out.layers.reserve(parameters.layers.size());
+    for (const auto& layer : parameters.layers) {
+        out.layers.push_back({linear_geometry(layer.qkv), linear_geometry(layer.output), linear_geometry(layer.fc1),
+                              linear_geometry(layer.fc2)});
+    }
+    return out;
+}
+
 VisionPassLayout plan_vision_pass(const VisionConfig& config, const VisionParameters& parameters,
+                                  std::span<const std::size_t> item_patches) {
+    return plan_vision_pass(config, vision_pass_geometry(parameters), item_patches);
+}
+
+VisionPassLayout plan_vision_pass(const VisionConfig& config, const VisionPassGeometry& parameters,
                                   std::span<const std::size_t> item_patches) {
     const std::size_t merge = std::size_t(config.spatial_merge_size) * config.spatial_merge_size;
     if (item_patches.empty()) { throw std::invalid_argument("Vision pass has no items"); }

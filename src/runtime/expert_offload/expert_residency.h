@@ -124,6 +124,14 @@ public:
     ExpertResidency(const ExpertLayout& layout, std::vector<const std::uint8_t*> banks, std::uint64_t record_stride,
                     std::int32_t max_columns, int device, std::vector<std::uint64_t> host_strides = {},
                     VramPolicy policy = VramPolicy::Lfru);
+    // Resident mode (models::qwen4_exp's resident expert banks, LoadOptions::resident_experts): every routed expert is
+    // read in place from its device-resident bank, so the residency has no frames (frames() == 0: nothing to lend), no
+    // route log and no landing frames; its tables say -1 for every expert and are never uploaded again, and every
+    // per-round method (before_round, enqueue_route_download, after_round, after_parts, seed_prompt, tier_step,
+    // publish_promotions) does nothing.
+    struct Resident {};
+    ExpertResidency(Resident, const ExpertLayout& layout);
+    [[nodiscard]] bool resident() const noexcept { return resident_; }
     ~ExpertResidency();
     // Banks of CSF records (ops/offloaded_sparse_moe/csf_record.h; full mode, before any promotion): tables[l] is
     // layer l's bank tables, empty for an expanded bank. A promotion of such a record copies its compressed bytes into
@@ -444,6 +452,7 @@ private:
     DeviceBuffer route_device_;
     PinnedHostBuffer route_host_{1};
     bool table_dirty_ = true;
+    bool resident_    = false; // Resident mode: no frames, no route log, per-round methods do nothing
     DeviceBuffer landing_device_;
     PinnedHostBuffer landing_host_{1};
     DeviceBuffer landed_device_;

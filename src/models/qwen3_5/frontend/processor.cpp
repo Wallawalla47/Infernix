@@ -123,11 +123,18 @@ Sha256Digest media_digest(const ChatPart& part, const PreparationControl& contro
     return digest;
 }
 
+// transformers' Qwen3VLVideoProcessor smart_resize (5.27, the release's video processor): a frame side below the
+// factor scales the frame up first (truncated, as int() does); the volume and both scale factors count the frames
+// padded to the temporal factor.
 Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pixels,
                         std::uint64_t max_pixels) {
-    if (frames <= 0 || height < kFactor || width < kFactor || min_pixels == 0 ||
-        max_pixels < min_pixels) {
+    if (frames <= 0 || height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels) {
         throw std::invalid_argument("invalid video resize configuration");
+    }
+    if (height < kFactor || width < kFactor) {
+        const double scale = std::max(static_cast<double>(kFactor) / height, static_cast<double>(kFactor) / width);
+        height             = static_cast<int>(height * scale);
+        width              = static_cast<int>(width * scale);
     }
     if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
         throw std::invalid_argument("video aspect ratio must be at most 200");
@@ -140,12 +147,12 @@ Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pix
         checked_mul(static_cast<std::uint64_t>(h), static_cast<std::uint64_t>(w), "video area"),
         "video pixels");
     if (volume > max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(frames) * height * width / max_pixels);
+        const double beta = std::sqrt(static_cast<double>(padded_frames) * height * width / max_pixels);
         h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
         w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
     } else if (volume < min_pixels) {
         const double beta = std::sqrt(static_cast<double>(min_pixels) /
-                                      (static_cast<double>(frames) * height * width));
+                                      (static_cast<double>(padded_frames) * height * width));
         h                 = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
         w                 = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
     }
@@ -473,7 +480,8 @@ std::size_t map_expanded_boundary(std::size_t boundary, std::size_t source_size,
     return completed.rendered_end + boundary - completed.source_end;
 }
 
-RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<VisionItem>& items) {
+RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<VisionItem>& items,
+                                 bool video_keeps_wrapper) {
     if (!rendered.media_token_runs.empty()) {
         throw std::logic_error("rendered chat media placeholders were already expanded");
     }
@@ -499,12 +507,13 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
             throw std::logic_error("rendered media placeholder metadata does not match its text");
         }
         // An image's pad is replaced by its pads. A video's per-frame groups replace the template's whole
-        // <|vision_start|><|video_pad|><|vision_end|>, each group carrying its own pair, as the reference processor
-        // (Qwen3VLProcessor) expands it; replacing the pad alone left an outer pair (two more tokens a video, and
-        // every position after them moved). The layout guarantees the wrapper (prompt_layout.cpp).
+        // <|vision_start|><|video_pad|><|vision_end|>, each group carrying its own pair, as the Qwen3.5 family's
+        // reference processor (Qwen3VLProcessor) expands it; replacing the pad alone would leave an outer pair (two
+        // more tokens a video, and every position after them moved). Qwen4's processor (Qwen4VLProcessor) splices the
+        // pad alone and keeps that pair (video_keeps_wrapper). The layout guarantees the wrapper (prompt_layout.cpp).
         std::size_t replace_begin = placeholder.bytes.begin;
         std::size_t replace_end   = placeholder.bytes.end;
-        if (item.modality == Modality::Video) {
+        if (item.modality == Modality::Video && !video_keeps_wrapper) {
             if (replace_begin < source_cursor + kVisionStart.size() ||
                 source.compare(replace_begin - kVisionStart.size(), kVisionStart.size(), kVisionStart) != 0 ||
                 source.compare(replace_end, kVisionEnd.size(), kVisionEnd) != 0) {
@@ -688,6 +697,12 @@ int media_token_id(const text::Tokenizer& tokenizer, std::string_view text) {
 }
 
 } // namespace
+
+std::pair<int, int> video_resize_target(int frames, int height, int width, std::uint64_t min_pixels,
+                                        std::uint64_t max_pixels) {
+    const Size size = smart_resize_video(frames, height, width, min_pixels, max_pixels);
+    return {size.h, size.w};
+}
 
 std::uint64_t merged_token_image_pixels() {
     return static_cast<std::uint64_t>(kFactor) * kFactor;
@@ -897,7 +912,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             items.push_back(std::move(item));
         }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
-    rendered                = expand_placeholders(std::move(rendered), items);
+    rendered                = expand_placeholders(std::move(rendered), items, options_.video_keeps_wrapper);
     const std::size_t count = encode_rendered_chat(tokenizer_, rendered).input_ids.size();
     check_preparation_control(control, "tokenization");
     return count;
@@ -1081,7 +1096,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     request_permit.reset();
 
     check_preparation_control(control);
-    rendered                    = expand_placeholders(std::move(rendered), items);
+    rendered                    = expand_placeholders(std::move(rendered), items, options_.video_keeps_wrapper);
     const auto tokenize_started = Clock::now();
     EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered, encode_limit);
     stats.tokenize_seconds +=

@@ -22,7 +22,7 @@ using namespace infernix;
 using namespace infernix::test;
 
 // The head width under test (main): Qwen3.8-27B's 5120, Qwen3.5-122B-A10B's 3072 or
-// Qwen3.8-Flash-Next's 2560.
+// Qwen3.8-Flash-Next's 2560, Qwen4-35B-A3B's 2048.
 std::int32_t g_hidden = 5120;
 constexpr std::int32_t kFullRows  = 248320;
 constexpr std::int32_t kValidRows = 248077;
@@ -680,6 +680,13 @@ INFERNIX_OP_TEST(linear_topk) {
         failures += run_full(QType::Q8_G32_FP16, "q8-full H=2560", narrow,
                              base_scores(QType::Q8_G32_FP16, narrow_hidden));
         failures += run_q4(narrow, base_scores(QType::Q4_G64_FP16, narrow_hidden));
+        // Qwen4-35B-A3B's heads: the Q8 full head (Dense8) and the Q4 proposal head (--lm-head-draft).
+        g_hidden = 2048;
+        const std::vector<std::uint16_t> h35_hidden = make_hidden();
+        DeviceBuffer h35(h35_hidden.size() * sizeof(std::uint16_t));
+        h35.copy_from_host(h35_hidden.data(), h35.bytes);
+        failures += run_full(QType::Q8_G32_FP16, "q8-full H=2048", h35, base_scores(QType::Q8_G32_FP16, h35_hidden));
+        failures += run_q4(h35, base_scores(QType::Q4_G64_FP16, h35_hidden));
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_topk\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

@@ -170,8 +170,10 @@ struct ServeOptions {
     bool allow_prefix_reuse                = true;
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
-    // Recover complete Qwen calls with malformed wrapper/suffix output (opt-in; strict by default).
-    bool tolerant_tool_calls = false;
+    // --tolerant-tool-calls on|off: recover complete Qwen calls with malformed wrapper/suffix output and normalize their
+    // values. Unset: the model's default (resolve_model_defaults): on for Qwen4-35B-A3B for now (off reads its calls as
+    // the release's qwen4_detector.py does), off (strict) otherwise.
+    std::optional<bool> tolerant_tool_calls;
     // --tool-parameter-names: Open (default) lets a constrained non-strict call name any parameter;
     // Declared limits a tool that declares parameters to those, and a value then keeps a quoted
     // `<parameter=NAME>` line the call cannot take (infernix::PromptOptions::declared_parameter_names).
@@ -254,6 +256,9 @@ ServeOptions parse_serve_options(int argc, char** argv);
 // nothing to apply them to, and those the Engine's options cannot tell from their defaults (--expert-state FILE,
 // --ram-resize, --kv-capacity): throws std::invalid_argument naming the first one given. A start calls it once the
 // Engine has loaded (the family is known then) and --plan from its plan, so neither runs without what it asked for.
+// The defaults that follow the loaded model (`architecture`, LoadSummary::architecture) for the options left unset:
+// --tolerant-tool-calls.
+void resolve_model_defaults(ServeOptions& options, std::string_view architecture);
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture);
 // "off", "stop" or "conclude".
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept;

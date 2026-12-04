@@ -28,4 +28,7 @@ extern const Nvfp4LinearShape kNvfp4N5120K25600;
 // Inkling 2 Mini's DFlash2 drafter's NVFP4 MLP (gate/up, down), A16 only.
 extern const Nvfp4LinearShape kNvfp4N13824K2304;
 extern const Nvfp4LinearShape kNvfp4N2304K6912;
+// Qwen4-35B-A3B's DFlash2 drafter's NVFP4 MLP (gate/up, down), A16 only.
+extern const Nvfp4LinearShape kNvfp4N12288K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K6144;
 } // namespace infernix::ops::detail

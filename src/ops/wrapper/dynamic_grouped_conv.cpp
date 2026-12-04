@@ -23,9 +23,9 @@ constexpr const char* kAddOp       = "linear dynamic grouped conv add";
 
 // The registered hidden widths: Qwen3.8-27B's drafter and Qwen3.8-Flash-Next's.
 // The DFlash2 drafters: Qwen3.8-27B's (5120), Qwen3.8-Flash-Next's (2560), Qwen3.5-122B-A10B's (3072),
-// Inkling 2 Mini's (2304).
+// Inkling 2 Mini's (2304), Qwen4-35B-A3B's (2048).
 bool registered_hidden(std::int32_t hidden) {
-    return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304;
+    return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304 || hidden == 2048;
 }
 std::int32_t groups(std::int32_t hidden) { return hidden / kGroupWidth; }
 std::int32_t coefficient_rows(std::int32_t hidden) { return groups(hidden) * kTaps * kSides; }
@@ -68,8 +68,8 @@ std::uint64_t required_q8_payload_bytes(std::int32_t hidden, std::int32_t input_
 void require_finish_projection_weight(const Weight& weight, std::int32_t hidden,
                                       std::int32_t input_rows) {
     if (weight.qtype == QType::NVFP4) {
-        // An NVFP4 parent where its linear shape is registered (Inkling 2 Mini's drafter's MLP down); the NVFP4 linear
-        // checks its planes.
+        // An NVFP4 parent where its linear shape is registered (Inkling 2 Mini's and Qwen4-35B-A3B's drafters' MLP
+        // down); the NVFP4 linear checks its planes.
         if (!detail::nvfp4_parent_registered(hidden, input_rows) || weight.layout != QuantLayout::BlockScaleK16M128x4 ||
             weight.ndim != 2 || weight.n != hidden || weight.k != input_rows) {
             throw std::invalid_argument("linear dynamic grouped conv add: invalid NVFP4 projection_weight");
@@ -199,10 +199,11 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
     if (!(hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) &&
         !(hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) &&
         !(hidden == 3072 && (input_rows == 4096 || input_rows == 9216)) &&
-        !(hidden == 2304 && (input_rows == 4096 || input_rows == 6912))) {
+        !(hidden == 2304 && (input_rows == 4096 || input_rows == 6912)) &&
+        !(hidden == 2048 && (input_rows == 2048 || input_rows == 6144))) {
         throw std::invalid_argument(
-            "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), (3072, 4096|9216) "
-            "or (2304, 4096|6912)");
+            "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), (3072, 4096|9216), "
+            "(2304, 4096|6912) or (2048, 2048|6144)");
     }
     if (batch_size < 1 || batch_size > 8) {
         throw std::invalid_argument("linear dynamic grouped conv add: B must be in [1,8]");

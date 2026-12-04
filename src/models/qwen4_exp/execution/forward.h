@@ -299,6 +299,16 @@ struct MtpCall {
     const VisionInput* vision = nullptr;
 };
 
+// Where a DFlash2 drafter tapping mixer inputs (DFlash2Tap::MixerInput) takes its features from a call that forms the
+// mixer inputs chunk by chunk (run_split's pair, run_joint's chunks, a layer walk's chunks): `features` (BF16
+// [taps * H, n], any column pitch) holds the call's columns [first, first + n), and the chunk at hand starts at call
+// column `offset`. run() takes ForwardBatch::draft_features as the call's last n columns.
+struct MixerCapture {
+    Tensor features;
+    std::int32_t first  = 0;
+    std::int32_t offset = 0;
+};
+
 // Optional observation of every block, for reference comparison.
 struct ForwardTap {
     std::vector<Tensor>* residuals = nullptr; // receives BF16 [S*H, T] copies, one per block
@@ -372,7 +382,9 @@ public:
     // inject weights (FP32 [S, T]) into the caller's tensors; layer_moe runs the MoE over xm (any
     // T, after begin_call of any of its chunks) and injects its output into `residual` (the same
     // columns), its route log holding the trailing `route_columns` columns (-1: all).
-    void layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject);
+    // `capture` (a DFlash2 drafter tapping mixer inputs): where this chunk's columns of a tapped layer's features land.
+    void layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject,
+                     const MixerCapture* capture = nullptr);
     // `route_skipped`: columns before the call's own that the route log holds as -1 (a trimmed last layer's call
     // over the trailing columns of a wider one, ForwardBatch::trim_last_layer).
     // `chunks` (run_split's pair call, run_joint's prefill group): xm's chunks; the router and the shared expert then
@@ -385,7 +397,8 @@ public:
     // bytes (the same mix, projection and prepare), then nothing more: no selection, attention, output gate or
     // projection, inject or MLP mix; `residual` keeps the PLE and the attention input's mix only. `inject` is
     // scratch (FP32 [S, T]). Throws for a GDN layer (its state update is the mixer's whole work).
-    void layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& inject);
+    void layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& inject,
+                       const MixerCapture* capture = nullptr);
     // ForwardBatch::trim_last_layer's width for a call (or a layer walk's chunk) of `columns` columns: 0 when the last
     // layer runs whole (the lossless route, a DFlash2 target layer, the activation scan, or no column to save), else
     // the trailing columns its router, routed experts and combine run over: kRouterMmaMinColumns where the full call's
@@ -434,10 +447,16 @@ public:
     // (trimmed_routes, with the prefill routes whatever call ran last): then a joint call's lanes do not keep their own
     // calls' bits.
     [[nodiscard]] bool routes_by_width(std::int32_t columns);
-    // DFlash2: when `layer` is one of the drafter's target layers, the stream mean of its completed
-    // residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16 [taps * H, n], any
-    // column pitch); layer() applies it to ForwardBatch::draft_features, a layer walk to its spans.
+    // DFlash2 tapping stream means (DFlash2Tap::StreamMean): when `layer` is one of the drafter's target layers, the
+    // stream mean of its completed residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16
+    // [taps * H, n], any column pitch); layer() applies it to ForwardBatch::draft_features, a layer walk to its spans.
+    // Nothing for a drafter tapping mixer inputs, whose features the next layer's mixer input gives where it is formed
+    // (MixerCapture).
     void capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features);
+    // Whether the bound DFlash2 drafter taps mixer inputs (DFlash2Tap::MixerInput).
+    [[nodiscard]] bool taps_mixer_inputs() const noexcept {
+        return draft_tap_ == DFlash2Tap::MixerInput && !draft_taps_.empty();
+    }
     // ForwardBatch::hidden_out: column batch.hidden_column of `x` (BF16 [H, T]) into hidden_out's column `row`.
     void capture_hidden(const ForwardBatch& batch, std::uint32_t row, const Tensor& x);
 
@@ -533,7 +552,11 @@ private:
     template <class A> void layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                        Tensor& residual, const ForwardTap* tap);
     template <class A> void layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
-                                             Tensor& residual, Tensor& xm, Tensor& inject);
+                                             Tensor& residual, Tensor& xm, Tensor& inject,
+                                             const MixerCapture* capture = nullptr);
+    // DFlash2Tap::MixerInput: `xa` is layer `layer`'s mixer input over a chunk; when layer - 1 is a target layer, the
+    // columns `capture` places in its features are copied there (a strided device copy, no kernel).
+    void capture_mixer_input(std::uint32_t layer, const Tensor& xa, const MixerCapture& capture);
     template <class A> void layer_moe_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                            const Tensor& xm, const Tensor& inject, Tensor& residual,
                                            std::int32_t route_columns, std::int32_t route_skipped, const CallChunks& chunks,
@@ -660,6 +683,7 @@ private:
     std::map<std::tuple<int, std::int32_t, std::int32_t, std::int32_t>, std::size_t> plans_; // memoized plans
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
     std::vector<std::uint32_t> draft_taps_; // the DFlash2 drafter's target layers (empty without it)
+    DFlash2Tap draft_tap_ = DFlash2Tap::StreamMean; // what each target layer gives
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;

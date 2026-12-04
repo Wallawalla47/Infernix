@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace infernix::artifact {
@@ -151,6 +152,8 @@ struct PleConfig {
 };
 
 struct TextConfig {
+    // The artifact's architecture name: Qwen4ExpForCausalLM (Qwen3.8-Flash-Next) or Qwen4MoeForCausalLM (Qwen4).
+    std::string architecture_name;
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0;
     std::uint32_t num_hidden_layers       = 0;
@@ -209,9 +212,16 @@ struct TextConfig {
     [[nodiscard]] std::uint32_t residual_width() const noexcept { return hc.streams * hidden_size; }
 };
 
-// A DFlash2 drafter (docs/maintainer/dflash.md) from a companion artifact (--draft-model): its own
-// block geometry; the hidden width, vocabulary, token embedding and head are the target's. Every
-// layer is a sliding-window layer (the drafter of Qwen3.8-Flash-Next has five).
+// What a DFlash2 drafter reads of each tapped target layer L (target_layer_ids), as it was trained:
+//   StreamMean  the mean of the 4 hyper-connection streams once layer L completes (incoai's Qwen3.8-Flash-Next
+//               drafter; SGLang PR #45142's hc_contract)
+//   MixerInput  layer L + 1's attention mixer input, its HC mix of those streams (SGLang's Qwen4 capture of
+//               layer id + 1 through the layer's own attn_hyper_connection.mix, PR #38642)
+enum class DFlash2Tap : std::uint8_t { StreamMean, MixerInput };
+
+// A DFlash2 drafter (docs/maintainer/dflash.md), bundled in the artifact (its dflash2 component) or from a companion
+// artifact (--draft-model): its own block geometry; the hidden width, vocabulary, token embedding and head are the
+// target's. Every layer is a sliding-window layer (the drafters of Qwen3.8-Flash-Next and Qwen4-35B-A3B have five).
 struct DFlash2Config {
     std::uint32_t layers       = 0;
     AttentionConfig attention;
@@ -219,7 +229,11 @@ struct DFlash2Config {
     std::uint32_t window       = 0; // the sliding window and context ring capacity
     float rms_norm_eps         = 0;
     float rope_theta           = 0; // full-head 1-D RoPE at absolute positions
-    std::vector<std::uint32_t> target_layer_ids; // the completed target layers whose stream means are the features
+    // The block's own rows: false, each attends to every live row of its block (incoai's drafter); true, row i to rows
+    // 0..i only (SGLang's is_causal, RadixArk's Qwen4-35B-A3B drafter). The context is visible to every row either way.
+    bool causal    = false;
+    DFlash2Tap tap = DFlash2Tap::StreamMean;
+    std::vector<std::uint32_t> target_layer_ids; // the tapped target layers (`tap` says what each gives)
     std::uint32_t mask_token_id  = 0;
     std::uint32_t conv_kernel    = 0; // dynamic convolution taps
     std::uint32_t conv_group     = 0; // channels sharing one dynamic coefficient
@@ -241,7 +255,7 @@ struct DFlash2Config {
 struct Config {
     TextConfig text;
     bool mtp = false;                // the MTP drafter is bound (--spec mtp)
-    std::optional<DFlash2Config> dflash2; // the DFlash2 drafter is bound (--spec dflash2 --draft-model)
+    std::optional<DFlash2Config> dflash2; // the DFlash2 drafter is bound (--spec dflash2; bundled or --draft-model)
     std::uint32_t proposal_rows = 0; // rows of the bound proposal head (--lm-head-draft), else 0
     // LoadOptions::mtp_expert_pool: the MTP drafter's routed experts are pinned in host memory and its draft steps
     // route among those held by this many device slots (runtime/expert_offload/drafter_pool.h);
@@ -255,10 +269,14 @@ struct Config {
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 
-// The DFlash2 drafter of a companion artifact (a directory without text whose dflash2 component
-// records the target identity it was converted for, tools/convert/qwen4_exp.py), checked against
-// the target's text config.
-[[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target);
+// The DFlash2 drafter of `directory`, checked against the target's text config: a companion artifact (a directory
+// without text whose dflash2 component records the target identity it was converted for, tools/convert/qwen4_exp.py)
+// or the artifact itself, whose dflash2 component targets its own text.
+[[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& directory, const TextConfig& target);
+
+// Throws ArtifactError when a drafter's tap cannot read its target layers (a mixer-input tap needs a next layer
+// without the PLE injection).
+void check_dflash2_taps(const DFlash2Config& drafter, const TextConfig& target);
 
 // Whether `companion` is a DFlash2 drafter for `target`'s text (parse_dflash2_config accepts it); false for any
 // other artifact or a malformed one.

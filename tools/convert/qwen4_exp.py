@@ -38,7 +38,32 @@ from .sources.modelopt import (
 )
 from .sources.safetensors import SafetensorsSource, tensor_source
 
-ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+# Qwen3.8-Flash-Next's names and Qwen4-35B-A3B's (``qwen4_moe``, which subclasses ``qwen4_exp`` upstream): the same
+# mathematics at other widths, read by one implementation whose geometry comes from the config. Each keeps its own
+# artifact architecture: Qwen4's official MoE ``Qwen4MoeForCausalLM`` (owner 2026-12-04), Flash-Next's experimental
+# ``Qwen4ExpForCausalLM``.
+ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
+QWEN4_MOE_SOURCES = ("Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration")
+ARTIFACT_ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4MoeForCausalLM")
+
+
+def is_qwen4_artifact(config: Mapping) -> bool:
+    """A converted text config of this implementation (either artifact architecture)."""
+    architectures = config.get("architectures")
+    return isinstance(architectures, list) and len(architectures) == 1 and architectures[0] in ARTIFACT_ARCHITECTURES
+
+
+def official_qwen4(config: Mapping) -> bool:
+    """A converted text config of Qwen4's official MoE (its vision and MTP records take the same family name)."""
+    return config.get("architectures") == ["Qwen4MoeForCausalLM"]
+# Qwen4's official layout keeps the Hugging Face tokenizer files under tokenizer-compat/ (its chat encoding protocol
+# is encoding_qwen4.py, which the frontend implements); these roles default to that folder when the root lacks them.
+QWEN4_COMPAT_RESOURCES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
 _LAYER_KINDS = {
     "full_attention": "full_attention",
     "qwen_sparse_attention": "full_attention",
@@ -70,7 +95,9 @@ def text_config(source: dict, *, mtp: bool) -> dict:
     _fixed(raw, "mamba_ssm_dtype", "float32", "text")
     _fixed(raw, "norm_topk_prob", True, "text")
     _fixed(raw, "tie_word_embeddings", False, "text")
-    result = {"architectures": ["Qwen4ExpForCausalLM"], "model_type": "qwen4_exp_text"}
+    moe = architectures[0] in QWEN4_MOE_SOURCES
+    result = {"architectures": ["Qwen4MoeForCausalLM" if moe else "Qwen4ExpForCausalLM"],
+              "model_type": "qwen4_moe_text" if moe else "qwen4_exp_text"}
     for key in ("hidden_size", "vocab_size", "num_hidden_layers", "max_position_embeddings"):
         result[key] = _positive(raw.get(key), "text." + key)
     result["tie_word_embeddings"] = False
@@ -671,21 +698,41 @@ class NgramTable:
         return (self.quantize(values) == stored.view(torch.uint8)).all(dim=1)
 
 
+def qwen4_resource_overrides(root: Path, overrides: Mapping[str, str | Path] | None) -> dict[str, str | Path]:
+    """The frontend resources' sources: explicit overrides first, then, for Qwen4's official layout (no tokenizer.json at
+    the root, a tokenizer-compat/ folder), that folder's tokenizer files and template."""
+
+    result = dict(overrides or {})
+    compat = Path(root) / "tokenizer-compat"
+    if not (Path(root) / "tokenizer.json").exists() and (compat / "tokenizer.json").exists():
+        for role in QWEN4_COMPAT_RESOURCES:
+            if role not in result and (compat / role).exists():
+                result[role] = compat / role
+    return result
+
+
 def build_model(
     base: SafetensorsSource,
     *,
     components: tuple[str, ...] = ("text",),
     resource_overrides: Mapping[str, str | Path] | None = None,
     ngram_format: str | None = None,
+    drafter: SafetensorsSource | None = None,
 ) -> Model:
     """The logical model. The n-gram table binds as the checkpoint's own rows: FP8 rows with their
     per-tensor scale (an FP8 or BF16 table, ``ngram_format`` "fp8_e4m3fn"), or an NVFP4 table's rows
     with its FP32 multiplier ("nvfp4"); "bf16" binds a BF16 table's unquantized rows instead (a BF16
-    volume, ``--ngram-reuse``). None selects the checkpoint's own format."""
+    volume, ``--ngram-reuse``). None selects the checkpoint's own format.
+
+    ``dflash2`` bundles a DFlash2 drafter (``drafter``, its checkpoint) in the artifact beside the MTP drafter: it
+    reads the model's token embedding and its output or proposal head, as a companion does (an engine binds only the
+    drafter it runs)."""
 
     selected = set(components)
-    if "text" not in selected or selected - {"text", "vision", "mtp"}:
-        raise ValueError("select text and optional vision and mtp components")
+    if "text" not in selected or selected - {"text", "vision", "mtp", "dflash2"}:
+        raise ValueError("select text and optional vision, mtp and dflash2 components")
+    if ("dflash2" in selected) != (drafter is not None):
+        raise ValueError("the dflash2 component takes its drafter checkpoint (--source dflash2=PATH), and only it")
     config = text_config(base.config, mtp="mtp" in selected)
     text_prefix = "model.language_model." if "text_config" in base.config else "model."
     (ple_layer,) = config["ple_layer_ids"]
@@ -703,26 +750,31 @@ def build_model(
         **ngram_geometry(rows, 2 * table.width if ngram_format == "bf16" else table.row_bytes),
     }
     records = {"text": {"config": config}}
+    official = official_qwen4(config)
     if "vision" in selected:
         vision = vision_config(base.config, config)
-        vision["model_type"] = "qwen4_exp_vision"
+        vision["model_type"] = "qwen4_moe_vision" if official else "qwen4_exp_vision"
         records["vision"] = {"config": vision, "target": "text"}
     if "mtp" in selected:
-        records["mtp"] = {"config": {"architectures": ["Qwen4ExpMTP"]}, "target": "text"}
+        records["mtp"] = {"config": {"architectures": ["Qwen4MoeMTP" if official else "Qwen4ExpMTP"]}, "target": "text"}
+    if "dflash2" in selected:
+        records["dflash2"] = {"config": dflash2_config(drafter.config, config), "target": "text"}
     refs, resources, count, special = load_resources(
         base.root,
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
-        overrides=resource_overrides,
+        overrides=qwen4_resource_overrides(base.root, resource_overrides),
     )
     for component, resource_refs in refs.items():
         records[component]["resources"] = resource_refs
+    if "dflash2" in selected and records["dflash2"]["config"]["dflash_config"]["selector_top_k"] > count:
+        raise ValueError("DFlash2 selector_top_k exceeds public token domain")
     model = Model(records, resources=resources, token_count=count, special_token_ids=special)
     builder = _Qwen4ExpBuilder(model)
     builder.ngram = table
     h, r = config["hidden_size"], config["vocab_size"]
     builder.add("text/token_embedding", base, text_prefix + "embed_tokens.weight", (r, h))
-    heads = ("text/final_hidden",) + (("mtp/final_hidden",) if "mtp" in selected else ())
+    heads = ("text/final_hidden",) + tuple(f"{c}/final_hidden" for c in ("mtp", "dflash2") if c in selected)
     builder.add("text/output_head", base, "lm_head.weight", (r, h), inputs=heads)
     builder.hyper_connection("text/final_mixer/", text_prefix + "hyper_connection_mixer.", base, config,
                              combine=False)
@@ -742,10 +794,61 @@ def build_model(
         builder.block("mtp/layers/0/", "mtp.layers.0.", base, config, "full_attention", mtp=True)
     if "vision" in selected:
         builder.vision(base, records["vision"]["config"], h)
+    if "dflash2" in selected:
+        builder.draft(drafter, records["dflash2"]["config"], config, "dflash2")
     return model
 
 
 DFLASH2_TARGET_FIELDS = ("architectures", "hidden_size", "vocab_size", "num_hidden_layers")
+
+# SGLang's DFlash2 options a Qwen4Exp drafter may carry, accepted only at the values the engine's drafter implements
+# (python/sglang/srt/models/dflash.py): no attention sinks, no value scale, no projector, plain RMSNorm, GQA, the
+# target's token embedding.
+DFLASH2_FIXED_OPTIONS = (
+    ("attention_mode", "gqa"),
+    ("projector_type", None),
+    ("attention_sink_bias", False),
+    ("attention_value_scale", None),
+    ("use_gemma_norm", False),
+    ("has_embed_tokens", False),
+)
+
+
+def dflash2_config(raw: Mapping, target: Mapping) -> dict:
+    """A Qwen4Exp DFlash2 drafter's config (``qwen3_5.draft_config`` plus what Qwen4Exp drafters add). ``is_causal``
+    selects the drafter's in-block attention as SGLang applies it: false, every block row attends to every other
+    (incoai's Flash-Next drafter); true, row i attends to the context and to rows 0..i (RadixArk's Qwen4-35B-A3B
+    drafter), recorded as ``causal``. A ``num_target_layers`` of null means the target's own count."""
+
+    from .qwen3_5 import draft_config
+
+    raw = dict(raw)
+    causal = raw.pop("is_causal", False)
+    if type(causal) is not bool:
+        raise ValueError("dflash2.is_causal must be boolean")
+    if raw.get("num_target_layers", target["num_hidden_layers"]) is None:
+        del raw["num_target_layers"]
+    draft = dict(raw.get("dflash_config") or {})
+    if draft.get("num_target_layers", target["num_hidden_layers"]) is None:
+        del draft["num_target_layers"]
+    for scope in (raw, draft):
+        for key, expected in DFLASH2_FIXED_OPTIONS:
+            if scope.get(key, expected) != expected or type(scope.get(key, expected)) is not type(expected):
+                raise ValueError(f"dflash2.{key}: expected {expected!r}, got {scope[key]!r}")
+        block = scope.get("block_size", 8)
+        if block != 8:
+            raise ValueError(f"dflash2.block_size: the drafter verifies blocks of 8 (anchor + 7), got {block!r}")
+    raw["dflash_config"] = draft
+    config = draft_config(raw, target, "dflash2")
+    if causal:
+        config["causal"] = True
+    # A drafter of Qwen4's official MoE (RadixArk's Qwen4-35B-A3B-Dflash2) reads each tapped layer's input as its next
+    # layer's attention sees it (the hyper-connection mix), not the mean of the residual streams: greedy acceptance on
+    # four prompts 6.00 / 4.72 / 6.23 / 2.80 against 3.46 / 3.40 / 4.96 / 2.17 (2026-12-04, RTX 5090; the card's pooled
+    # 4.66). Flash-Next's drafters keep the stream mean.
+    if official_qwen4(target):
+        config["feature_tap"] = "mixer_input"
+    return config
 
 
 def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -> Model:
@@ -755,12 +858,12 @@ def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -
     proposal head, so the companion declares its Uses of those target parameters. Its config
     records the target identity the loader checks (``target_config``)."""
 
-    from .qwen3_5 import draft_config
-
     target = text_config(base.config, mtp=False)
-    config = draft_config(draft.config, target, "dflash2")
+    config = dflash2_config(draft.config, target)
     config["target_config"] = {key: target[key] for key in DFLASH2_TARGET_FIELDS}
-    _, _, count, special = load_resources(base.root, vocab_size=target["vocab_size"])
+    _, _, count, special = load_resources(
+        base.root, vocab_size=target["vocab_size"], overrides=qwen4_resource_overrides(base.root, None)
+    )
     if config["dflash_config"]["selector_top_k"] > count:
         raise ValueError("DFlash2 selector_top_k exceeds public token domain")
     model = Model(

@@ -19,22 +19,22 @@
 namespace infernix::ops::detail {
 namespace {
 
-// The DFlash2 drafters' Q/K/V parent [6144, H]: H = 5120 (Qwen3.8-27B), 2560
-// (Qwen3.8-Flash-Next), 3072 (Qwen3.5-122B-A10B) or 2304 (Inkling 2 Mini).
-constexpr std::int32_t kQueryRows       = 4096;
-constexpr std::int32_t kKvRows          = 1024;
+// The DFlash2 drafters' Q/K/V parents: [6144, H] of 32 query and 8 K/V heads for H = 5120 (Qwen3.8-27B), 2560
+// (Qwen3.8-Flash-Next), 3072 (Qwen3.5-122B-A10B) or 2304 (Inkling 2 Mini), and [2560, 2048] of 16 query and 2 K/V
+// heads (Qwen4-35B-A3B).
 constexpr std::int32_t kLastSmallTokens = 48;
-using Output                            = LinearBf16SegmentedOutput<kQueryRows, kKvRows, kKvRows>;
+template <int Query, int Kv>
+using Output = LinearBf16SegmentedOutput<Query, Kv, Kv>;
 using Launch = void (*)(const Tensor&, const Weight&, Tensor&, Tensor&, Tensor&, cudaStream_t);
 
 // Exact input-load unrolling matters in the first two MMA column tiles. Wider blocks use
 // runtime live columns with one specialization per accumulator capacity. The narrowest columns
 // split K across 16 warps where H divides into 1024-wide blocks (5120, 3072), 8 where it divides into 512-wide ones
 // (2560), 4 otherwise (2304).
-template <int Hidden, int Columns, bool Exact>
+template <int Hidden, int Query, int Kv, int Columns, bool Exact>
 void launch_small(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor& v,
                   cudaStream_t stream) {
-    using Geometry         = Q8LinearGeometry<6144, Hidden>;
+    using Geometry         = Q8LinearGeometry<Query + 2 * Kv, Hidden>;
     constexpr int Capacity = (Columns + 7) / 8 * 8;
     // K warps take 64-wide slices: 8 where H divides into 512s, else 4 (Inkling 2 Mini's 2304).
     constexpr int Most     = Hidden % 512 == 0 ? 8 : 4;
@@ -43,11 +43,11 @@ void launch_small(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, T
     constexpr auto Scales  = Columns <= 4 || (Columns > 8 && Columns <= 16) ? Q8ScaleAccess::Direct
                                                                             : Q8ScaleAccess::Shared;
     using Schedule         = Q8A16SlicedKMmaSchedule<Capacity, Warps, 1, 2, Scales>;
-    static_assert((kQueryRows % Schedule::kBlockRows) == 0);
-    static_assert((kKvRows % Schedule::kBlockRows) == 0);
+    static_assert((Query % Schedule::kBlockRows) == 0);
+    static_assert((Kv % Schedule::kBlockRows) == 0);
     static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
 
-    const Output output{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+    const Output<Query, Kv> output{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
                         static_cast<__nv_bfloat16*>(v.data)};
     launch_q8_a16_sliced_k_mma<
         typename Schedule::template with_problem<Geometry::kInputRows, Columns, Exact>,
@@ -56,35 +56,43 @@ void launch_small(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, T
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int Hidden, bool Exact, std::size_t... I>
+template <int Hidden, int Query, int Kv, bool Exact, std::size_t... I>
 constexpr auto make_small_launchers(std::index_sequence<I...>) {
     return std::array<Launch, sizeof...(I)>{
-        &launch_small<Hidden,
+        &launch_small<Hidden, Query, Kv,
                       Exact ? 1 + static_cast<int>(I) : 24 + 8 * static_cast<int>(I), Exact>...};
 }
 
-template <int Hidden>
+template <int Hidden, int Query, int Kv>
 struct SmallLaunchers {
-    static constexpr auto exact = make_small_launchers<Hidden, true>(std::make_index_sequence<16>{});
-    static constexpr auto tile  = make_small_launchers<Hidden, false>(std::make_index_sequence<4>{});
+    static constexpr auto exact = make_small_launchers<Hidden, Query, Kv, true>(std::make_index_sequence<16>{});
+    static constexpr auto tile  = make_small_launchers<Hidden, Query, Kv, false>(std::make_index_sequence<4>{});
 };
 
-template <int Hidden>
+template <int Hidden, int Query = 4096, int Kv = 1024>
 void small_t(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor& v,
              cudaStream_t stream) {
     if (x.ne[1] <= 16)
-        SmallLaunchers<Hidden>::exact[x.ne[1] - 1](x, weight, q, k, v, stream);
+        SmallLaunchers<Hidden, Query, Kv>::exact[x.ne[1] - 1](x, weight, q, k, v, stream);
     else
-        SmallLaunchers<Hidden>::tile[(x.ne[1] - 17) / 8](x, weight, q, k, v, stream);
+        SmallLaunchers<Hidden, Query, Kv>::tile[(x.ne[1] - 17) / 8](x, weight, q, k, v, stream);
 }
 
+// The call's Q/K/V split by its query rows: 4096 (32 heads, 8 K/V) or 2048 (16 heads, 2 K/V).
 template <class Schedule>
 void launch_mma(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor& v,
                 cudaStream_t stream) {
-    const Output output{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
-                        static_cast<__nv_bfloat16*>(v.data)};
-    launch_q8_a16_mma<Schedule>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{},
-                                stream);
+    const auto run = [&]<int Query, int Kv>() {
+        static_assert(Query % Schedule::kBlockRows == 0 && Kv % Schedule::kBlockRows == 0);
+        const Output<Query, Kv> output{static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+                                       static_cast<__nv_bfloat16*>(v.data)};
+        launch_q8_a16_mma<Schedule>(q8_linear_operands(x, weight), output, LinearIdentityEpilogue{}, stream);
+    };
+    if (q.ne[0] == 2048) {
+        run.template operator()<2048, 256>();
+    } else {
+        run.template operator()<4096, 1024>();
+    }
 }
 
 } // namespace
@@ -103,6 +111,8 @@ void q8_dflash2_attn_input_small_t_launch(const Tensor& x, const Weight& weight,
         return small_t<3072>(x, weight, q, k, v, stream);
     case 2304:
         return small_t<2304>(x, weight, q, k, v, stream);
+    case 2048:
+        return small_t<2048, 2048, 256>(x, weight, q, k, v, stream);
     }
     throw std::invalid_argument("Q8 DFlash2 attention input small-T: unsupported H");
 }

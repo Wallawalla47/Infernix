@@ -22,6 +22,10 @@ constexpr std::int32_t kTextHeadDim   = 256;
 constexpr std::int64_t kMaximumTextGrid       = 2147483647;
 constexpr std::int32_t kMaximumTextHeadGroups = 12; // (32 + 2) heads, three per block
 
+// The pair form's head profiles: the DFlash drafters' 32/8, or Qwen4-35B-A3B's DFlash2 drafter's 16/2 (by q's heads).
+std::int32_t pair_key_heads(const Tensor& q) { return q.ne[1] == 16 ? 2 : kKeyHeads; }
+std::int32_t pair_query_heads(const Tensor& q) { return q.ne[1] == 16 ? 16 : kQueryHeads; }
+
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
@@ -87,8 +91,8 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     if (batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair B must be 1..8");
     }
-    require_tensor(q, DType::BF16, {kHeadDim, kQueryHeads, width, batch}, "q");
-    require_tensor(k, DType::BF16, {kHeadDim, kKeyHeads, width, batch}, "k");
+    require_tensor(q, DType::BF16, {kHeadDim, pair_query_heads(q), width, batch}, "q");
+    require_tensor(k, DType::BF16, {kHeadDim, pair_key_heads(q), width, batch}, "k");
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight");
     require_tensor(k_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "k norm weight");
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions");
@@ -123,8 +127,8 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     if (width < 2 || width > 16 || batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16 and B must be 1..8");
     }
-    require_tensor(q, DType::BF16, {kHeadDim, kQueryHeads, width, batch}, "q");
-    require_tensor(k, DType::BF16, {kHeadDim, kKeyHeads, width, batch}, "k");
+    require_tensor(q, DType::BF16, {kHeadDim, pair_query_heads(q), width, batch}, "q");
+    require_tensor(k, DType::BF16, {kHeadDim, pair_key_heads(q), width, batch}, "k");
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight");
     require_tensor(k_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "k norm weight");
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions");

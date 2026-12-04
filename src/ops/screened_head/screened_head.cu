@@ -52,20 +52,30 @@ namespace {
 using namespace detail::screened_head;
 using bf16 = __nv_bfloat16;
 
-constexpr int kGroups        = kHidden / 64;     // 40 weight groups of 64 per row
-constexpr int kScreenWarps   = 4;                // K split of an item: warp w takes groups [10w, 10w + 10)
-constexpr int kWarpGroups    = kGroups / kScreenWarps;
+constexpr int kScreenWarps   = 4;                // K split of an item: warp w takes groups [kWarpGroups w, ...)
 constexpr int kScreenThreads = kScreenWarps * 32;
 constexpr int kItemRows      = 16;               // one m16 row tile
 constexpr int kStages        = 4;
-constexpr int kCodeRowBytes  = kHidden / 4;      // 640: four 2-bit codes per byte
-constexpr int kCodePitch     = kCodeRowBytes + 16; // rows g and g + 8 of a quad's word on distinct banks
-constexpr int kScaleRowBytes = kGroups * 2;      // 80
-constexpr int kStageCodeBytes = kItemRows * kCodePitch;
-constexpr int kStageBytes     = kStageCodeBytes + kItemRows * kScaleRowBytes;
-constexpr int kColumnPitch    = kHidden + 64;    // a column's int8 copy; 16 banks apart from the next
-static_assert(kGroups % kScreenWarps == 0);
-static_assert(kScreenThreads == 128 && kStageBytes % 16 == 0 && kStageCodeBytes % 16 == 0);
+static_assert(kScreenThreads == 128);
+
+// The geometry of a head width: 2,560 (Qwen3.8-Flash-Next) or 2,048 (Qwen4-35B-A3B). Every kernel and helper below
+// takes it as a template parameter and names the constants it reads locally.
+template <int Hidden>
+struct ScreenWidth {
+    static constexpr int kHidden         = Hidden;
+    static constexpr int kGroups         = Hidden / 64;            // 40 or 32 weight groups of 64 per row
+    static constexpr int kWarpGroups     = kGroups / kScreenWarps;
+    static constexpr int kCodeRowBytes   = Hidden / 4;             // 640 or 512: four 2-bit codes per byte
+    static constexpr int kCodePitch      = kCodeRowBytes + 16;     // rows g and g + 8 of a quad's word on distinct banks
+    static constexpr int kScaleRowBytes  = kGroups * 2;            // 80 or 64
+    static constexpr int kStageCodeBytes = kItemRows * kCodePitch;
+    static constexpr int kStageBytes     = kStageCodeBytes + kItemRows * kScaleRowBytes;
+    static constexpr int kColumnPitch    = Hidden + 64;            // a column's int8 copy; 16 banks apart from the next
+    static_assert(kGroups % kScreenWarps == 0);
+    static_assert(kStageBytes % 16 == 0 && kStageCodeBytes % 16 == 0);
+};
+using Width2560 = ScreenWidth<2560>;
+using Width2048 = ScreenWidth<2048>;
 
 template <int Tiles>
 __host__ __device__ constexpr int screen_columns() {
@@ -75,17 +85,18 @@ __host__ __device__ constexpr int screen_columns() {
 // Dynamic shared memory of the screen kernel: the item ring, the int8 columns, each (column, group)'s
 // FP32 scale and twice its code sum, and the four warps' partial sums (warp 0's slot then holds the
 // item's scores).
-template <int Tiles>
+template <class W, int Tiles>
 constexpr int screen_shared_bytes() {
     constexpr int C = screen_columns<Tiles>();
-    return kStages * kStageBytes + C * kColumnPitch + C * kGroups * 8 + kScreenWarps * kItemRows * C * 4;
+    return kStages * W::kStageBytes + C * W::kColumnPitch + C * W::kGroups * 8 + kScreenWarps * kItemRows * C * 4;
 }
-static_assert(screen_shared_bytes<2>() <= 101376, "the screen kernel's ring and columns fit one CTA");
+static_assert(screen_shared_bytes<Width2560, 2>() <= 101376 && screen_shared_bytes<Width2048, 2>() <= 101376,
+              "the screen kernel's ring and columns fit one CTA");
 
 struct ScreenParams {
     const bf16* x;              // [K, T]
-    const std::uint8_t* codes;  // [R, 640]
-    const std::uint8_t* scales; // [R, 40] binary16
+    const std::uint8_t* codes;  // [R, K / 4]
+    const std::uint8_t* scales; // [R, K / 64] binary16
     std::int32_t rows;          // R, a multiple of 16
     std::int32_t valid_rows;
     std::int32_t columns;       // T
@@ -98,8 +109,9 @@ struct ScreenParams {
 // field f of byte b is weight 4b + f (row-split q2 packing); the A fragment takes field f of the four
 // bytes as one register (k slots 4t..4t+3, t the thread's index in its quad). So the activation chunk
 // of 16 values is stored transposed: byte 4f + b holds x[4b + f]. Columns past T are zero.
-template <int Tiles>
+template <class W, int Tiles>
 __device__ void quantize_columns(const ScreenParams& p, std::uint8_t* xq, float2* xs) {
+    constexpr int kHidden = W::kHidden, kGroups = W::kGroups, kColumnPitch = W::kColumnPitch;
     constexpr int C = screen_columns<Tiles>();
     // Eight threads per (column, group), eight values each; 128 threads cover 16 groups per pass and
     // every pass is uniform, so the eight-lane reductions never diverge.
@@ -140,8 +152,11 @@ __device__ void quantize_columns(const ScreenParams& p, std::uint8_t* xq, float2
 
 // One persistent CTA per SM over 16-row items i = blockIdx.x + k * gridDim.x. A column's screen
 // scores, lists and partials depend on that column alone (its own int8 copy, a fixed grid).
-template <int Tiles, bool Logits, bool Softmax>
+template <class W, int Tiles, bool Logits, bool Softmax>
 __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams p) {
+    constexpr int kGroups = W::kGroups, kWarpGroups = W::kWarpGroups, kCodeRowBytes = W::kCodeRowBytes,
+                  kCodePitch = W::kCodePitch, kScaleRowBytes = W::kScaleRowBytes,
+                  kStageCodeBytes = W::kStageCodeBytes, kStageBytes = W::kStageBytes, kColumnPitch = W::kColumnPitch;
     extern __shared__ __align__(16) std::uint8_t shared[];
     constexpr int C        = screen_columns<Tiles>();
     std::uint8_t* stages   = shared;
@@ -177,7 +192,7 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
         cp_commit();
     }
     pdl::enter_streaming();
-    quantize_columns<Tiles>(p, xq, xs);
+    quantize_columns<W, Tiles>(p, xq, xs);
 
     // Thread c < T keeps column c's best rows (descending) and its softmax partial.
     float best[kListLength];
@@ -305,8 +320,10 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
 // weights in order with fmaf, then the xor butterfly), for one (row, column).
 
 // q4_g64_fp16: row r's nibbles at r * padded_k / 2 (low nibble first), its scales at r * padded_k / 64.
+template <class W>
 __device__ __forceinline__ float q4_row(const std::uint8_t* codes, const __half* scales, std::int64_t row, int padded_k,
                                         const bf16* x, int lane) {
+    constexpr int kHidden = W::kHidden;
     const auto* w      = reinterpret_cast<const std::uint32_t*>(codes + row * (padded_k / 2));
     const __half* srow = scales + row * (padded_k / 64);
     float sum          = 0.0f;
@@ -330,8 +347,10 @@ __device__ __forceinline__ float q4_row(const std::uint8_t* codes, const __half*
 }
 
 // q8_g32_fp16: row r's codes at r * padded_k, its scales at r * padded_k / 32.
+template <class W>
 __device__ __forceinline__ float q8_row(const std::int8_t* codes, const __half* scales, std::int64_t row, int padded_k,
                                         const bf16* x, int lane) {
+    constexpr int kHidden = W::kHidden;
     const auto* w      = reinterpret_cast<const uint2*>(codes + row * padded_k);
     const __half* srow = scales + row * (padded_k / 32);
     float sum          = 0.0f;
@@ -381,9 +400,10 @@ constexpr int kTailResidualRows   = 8;
 constexpr float kTailResidualMax  = 4.0f;
 constexpr int kNormalizerTerms    = 5; // tail partials, rescored exact, rescored screen, residual squares, rows
 
+template <class W>
 struct TopShared {
     SelectShared select;
-    __align__(16) bf16 x[kHidden];
+    __align__(16) bf16 x[W::kHidden];
     float rounded[kMaxRescored];
     float reduce[kNormalizerTerms][kSelectWarps];
     int taken[kMaxRescored];
@@ -391,8 +411,10 @@ struct TopShared {
     float picked_value[kScreenedHeadMaxRanks];
 };
 
+template <class W>
 __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams p) {
-    __shared__ TopShared s;
+    constexpr int kHidden = W::kHidden;
+    __shared__ TopShared<W> s;
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     const int column = static_cast<int>(blockIdx.x);
     pdl::enter();
@@ -404,7 +426,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
                               p.ranks, p.cap, s.select);
     __syncthreads();
     for (int e = warp; e < n; e += kSelectWarps) {
-        const float v = q4_row(p.codes, p.scales, s.select.rows[e], p.padded_k, s.x, lane);
+        const float v = q4_row<W>(p.codes, p.scales, s.select.rows[e], p.padded_k, s.x, lane);
         if (lane == 0) {
             s.rounded[e] = __bfloat162float(__float2bfloat16_rn(v)); // the logit argmax and top_logprobs read
             s.taken[e]   = 0;
@@ -539,14 +561,16 @@ struct Q8RescoreParams {
     float* logits;
 };
 
+template <class W>
 __global__ void __launch_bounds__(kSelectThreads) q8_rescore_kernel(Q8RescoreParams p) {
+    constexpr int kHidden = W::kHidden;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int e    = static_cast<int>(blockIdx.x) * kSelectWarps + (static_cast<int>(threadIdx.x) >> 5);
     pdl::enter();
     const int column = e / p.cap, i = e % p.cap;
     if (column >= p.columns || i >= __ldcg(p.counts + column)) { return; }
     const int row = __ldcg(p.entries + e);
-    const float v = q8_row(p.codes, p.scales, row, p.padded_k, p.x + static_cast<std::size_t>(column) * kHidden, lane);
+    const float v = q8_row<W>(p.codes, p.scales, row, p.padded_k, p.x + static_cast<std::size_t>(column) * kHidden, lane);
     if (lane == 0) { p.logits[static_cast<std::size_t>(column) * p.vocab_rows + row] = v; }
 }
 
@@ -565,17 +589,27 @@ void validate_policy(const ScreenedHeadPolicy& policy) {
 }
 
 void validate_x(const Tensor& x) {
-    require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == kHidden && x.ne[2] == 1 &&
-                x.ne[3] == 1 && x.ne[1] >= 1 && x.ne[1] <= kScreenedHeadMaxColumns && aligned16(x.data),
-            "x must be contiguous, aligned BF16 [2560, T] with T in [1, 16]");
+    require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && screened_head_width(x.ne[0]) &&
+                x.ne[2] == 1 && x.ne[3] == 1 && x.ne[1] >= 1 && x.ne[1] <= kScreenedHeadMaxColumns && aligned16(x.data),
+            "x must be contiguous, aligned BF16 [2560 or 2048, T] with T in [1, 16]");
 }
 
-void validate_screen(const Weight& screen) {
-    require(screen.qtype == QType::Q2_G64_FP16 && screen.layout == QuantLayout::RowSplit && screen.k == kHidden &&
-                screen.padded_shape[1] == kHidden && screen.n > 0 && screen.n % kItemRows == 0 &&
+void validate_screen(const Weight& screen, std::int32_t hidden) {
+    require(screen.qtype == QType::Q2_G64_FP16 && screen.layout == QuantLayout::RowSplit && screen.k == hidden &&
+                screen.padded_shape[1] == hidden && screen.n > 0 && screen.n % kItemRows == 0 &&
                 screen.qdata != nullptr && screen.scales != nullptr && aligned16(screen.qdata) &&
                 aligned16(screen.scales),
-            "the screen must be a row-split q2_g64_fp16 [R, 2560] with R a multiple of 16");
+            "the screen must be a row-split q2_g64_fp16 [R, K] of x's width with R a multiple of 16");
+}
+
+// The call's head width as its ScreenWidth (validate_x admitted it).
+template <class F>
+void with_width(std::int32_t hidden, F&& body) {
+    if (hidden == Width2560::kHidden) {
+        body(Width2560{});
+    } else {
+        body(Width2048{});
+    }
 }
 
 // One CTA per SM, at most kMaxGrid: fixed per device, so a column's lists do not depend on the call.
@@ -594,10 +628,10 @@ int screen_grid(int items) {
     return std::min(grid, items);
 }
 
-template <int Tiles, bool Logits, bool Softmax>
+template <class W, int Tiles, bool Logits, bool Softmax>
 void launch_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
-    constexpr auto kernel = screen_kernel<Tiles, Logits, Softmax>;
-    constexpr int bytes   = screen_shared_bytes<Tiles>();
+    constexpr auto kernel = screen_kernel<W, Tiles, Logits, Softmax>;
+    constexpr int bytes   = screen_shared_bytes<W, Tiles>();
     static const cudaError_t configured =
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     CUDA_CHECK(configured);
@@ -605,12 +639,12 @@ void launch_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
                                     kernel, p));
 }
 
-template <bool Logits, bool Softmax>
+template <class W, bool Logits, bool Softmax>
 void run_screen(const ScreenParams& p, int grid, cudaStream_t stream) {
     if (p.columns <= 8) {
-        launch_screen<1, Logits, Softmax>(p, grid, stream);
+        launch_screen<W, 1, Logits, Softmax>(p, grid, stream);
     } else {
-        launch_screen<2, Logits, Softmax>(p, grid, stream);
+        launch_screen<W, 2, Logits, Softmax>(p, grid, stream);
     }
 }
 
@@ -659,12 +693,13 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
                        Tensor& tokens, WorkspaceArena& workspace, cudaStream_t stream) {
     validate_policy(policy);
     validate_x(x);
-    validate_screen(screen);
+    const std::int32_t hidden = x.ne[0];
+    validate_screen(screen, hidden);
     const std::int32_t T = x.ne[1], R = screen.n;
     require(head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit && head.n == R &&
-                head.k == kHidden && head.padded_shape[1] % 64 == 0 && head.padded_shape[1] >= kHidden &&
+                head.k == hidden && head.padded_shape[1] % 64 == 0 && head.padded_shape[1] >= hidden &&
                 head.qhigh == nullptr && head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
-            "the head must be a row-split q4_g64_fp16 [R, 2560] matching the screen");
+            "the head must be a row-split q4_g64_fp16 [R, K] matching the screen");
     require(valid_rows >= 1 && valid_rows <= R, "valid_rows must be in [1, R]");
     const std::int32_t ranks = rows.ne[0];
     require(ranks >= 1 && ranks <= kScreenedHeadMaxRanks && rows.data != nullptr && rows.dtype == DType::I32 &&
@@ -681,7 +716,9 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
     auto scope          = workspace.scope();
     const Scratch scratch = allocate_scratch(workspace, T, policy.rescored);
     const int grid      = screen_grid(R / kItemRows);
-    run_screen<false, true>(screen_params(x, screen, valid_rows, scratch), grid, stream);
+    with_width(hidden, [&](auto width) {
+        run_screen<decltype(width), false, true>(screen_params(x, screen, valid_rows, scratch), grid, stream);
+    });
     const TopParams top{.x            = static_cast<const bf16*>(x.data),
                         .codes        = static_cast<const std::uint8_t*>(head.qdata),
                         .scales       = static_cast<const __half*>(head.scales),
@@ -697,7 +734,10 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
                         .logprobs_out = static_cast<float*>(logprobs.data),
                         .row_ids      = mapped ? static_cast<const std::int32_t*>(row_ids.data) : nullptr,
                         .tokens       = mapped ? static_cast<std::int32_t*>(tokens.data) : nullptr};
-    CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_top_kernel, top));
+    with_width(hidden, [&](auto width) {
+        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
+                                        screened_top_kernel<decltype(width)>, top));
+    });
 }
 
 void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
@@ -705,18 +745,19 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
                           WorkspaceArena& workspace, cudaStream_t stream) {
     validate_policy(policy);
     validate_x(x);
-    validate_screen(screen);
+    const std::int32_t hidden = x.ne[0];
+    validate_screen(screen, hidden);
     const std::int32_t T = x.ne[1], R = screen.n;
     const bool rows_bf16 = bf16_head.data != nullptr;
     if (rows_bf16) {
         require(head.qdata == nullptr && bf16_head.dtype == DType::BF16 && bf16_head.is_contiguous() &&
-                    bf16_head.ne[0] == kHidden && bf16_head.ne[1] == R && bf16_head.ne[2] == 1 && aligned16(bf16_head.data),
-                "a BF16 head must be contiguous, aligned rows [R, 2560] (a BF16 tensor [2560, R]) matching the screen");
+                    bf16_head.ne[0] == hidden && bf16_head.ne[1] == R && bf16_head.ne[2] == 1 && aligned16(bf16_head.data),
+                "a BF16 head must be contiguous, aligned rows [R, K] (a BF16 tensor [K, R]) matching the screen");
     } else {
         require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.n == R &&
-                    head.k == kHidden && head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= kHidden &&
+                    head.k == hidden && head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= hidden &&
                     head.qhigh == nullptr && head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
-                "the head must be BF16 rows or a row-split q8_g32_fp16 [R, 2560] matching the screen");
+                "the head must be BF16 rows or a row-split q8_g32_fp16 [R, K] matching the screen");
     }
     require(valid_rows >= 1 && valid_rows <= R, "valid_rows must be in [1, R]");
     require(logits.data != nullptr && logits.dtype == DType::FP32 && logits.is_contiguous() && logits.ne[0] == R &&
@@ -728,7 +769,7 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
     ScreenParams params   = screen_params(x, screen, valid_rows, scratch);
     params.logits         = static_cast<float*>(logits.data);
     params.partials       = nullptr;
-    run_screen<true, false>(params, grid, stream);
+    with_width(hidden, [&](auto width) { run_screen<decltype(width), true, false>(params, grid, stream); });
     const ListParams list{.lists   = static_cast<const float2*>(scratch.lists.data),
                           .grid    = grid,
                           .margin  = policy.margin,
@@ -751,8 +792,11 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
                                  .counts     = list.counts,
                                  .logits     = static_cast<float*>(logits.data)};
         const int warps = T * policy.rescored;
-        CUDA_CHECK(pdl::launch_consumer({dim3((warps + kSelectWarps - 1) / kSelectWarps), dim3(kSelectThreads), 0, stream},
-                                        q8_rescore_kernel, q8));
+        with_width(hidden, [&](auto width) {
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3((warps + kSelectWarps - 1) / kSelectWarps), dim3(kSelectThreads), 0, stream},
+                q8_rescore_kernel<decltype(width)>, q8));
+        });
     }
 }
 

@@ -7,7 +7,8 @@
 //   Rn = R * (mean R^2 + eps)^-1/2 * (1 + w) per stream; z = W_down Rn; m = SiLU(z[:rank] / S);
 //   inject = 2 sigmoid(z[rank:] / S); u = W_up m; x = (1/S) sum_s sigmoid(u[sH + d]) Rn[sH + d].
 //
-// Cases: Flash-Next's geometry (S = 4, H = 2560, rank 320) with and without injects at T = 1, 4, 5,
+// Cases: Flash-Next's geometry (S = 4, H = 2560, rank 320) and Qwen4-35B-A3B's (H = 2048, rank 256) with and
+// without injects at T = 1, 4, 5,
 // 8, 9, 16 (the fused route) and 17, 64, 96, 97, 129, 193 (the composed route; with Q8 weights and
 // more than 96 columns its up projection and collapse run as one kernel, whose tile changes at 129
 // columns and leaves partial token tiles at 97, 129 and 193); column invariance of the fused route
@@ -61,7 +62,9 @@ namespace t = infernix::test;
 using infernix::DType;
 using infernix::Tensor;
 
-constexpr int kS = 4, kH = 2560, kRank = 320, kW = kS * kH;
+constexpr int kS = 4;
+// The geometry under test: Flash-Next's (H 2560, rank 320) or Qwen4-35B-A3B's (H 2048, rank 256).
+int kH = 2560, kRank = 320, kW = kS * kH;
 constexpr float kEps = 1e-6F;
 
 int failures = 0;
@@ -637,15 +640,17 @@ INFERNIX_OP_TEST(hyper_connection) {
         }
         cudaStream_t stream = nullptr;
         t::cuda_check(cudaStreamCreate(&stream), "stream");
-        // Both codecs, with a BF16 norm weight and with an FP32 one (NVIDIA FP4-Local's).
-        for (const Codec codec : {Codec::Q8, Codec::Bf16})
+        // Both geometries and codecs, with a BF16 norm weight and with an FP32 one (NVIDIA FP4-Local's).
+        for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}})
+        for (const Codec codec : {Codec::Q8, Codec::Bf16}) {
+            kH = hidden, kRank = rank, kW = kS * hidden;
         for (const bool fp32_norm : {false, true})
         for (const bool inject : {true, false}) {
             Problem p = make_problem(inject, codec);
             const std::size_t capacity = infernix::ops::hyper_connection_mix_workspace_capacity_bytes(
                 p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, 193);
             infernix::WorkspaceArena ws(capacity);
-            const std::string tag = std::string(codec == Codec::Q8 ? "q8 " : "bf16 ") +
+            const std::string tag = "H=" + std::to_string(kH) + " " + std::string(codec == Codec::Q8 ? "q8 " : "bf16 ") +
                                     (fp32_norm ? "fp32-norm " : "") + (inject ? "inject" : "no inject");
             const std::vector<double> norm = p.norm_values(fp32_norm);
             for (const int T : {1, 4, 5, 8, 9, 16, 17, 64, 96, 97, 129, 193}) {
@@ -674,6 +679,8 @@ INFERNIX_OP_TEST(hyper_connection) {
             const Result captured = run(p, r5, 5, inject, ws, stream, true, fp32_norm);
             check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
         }
+        }
+        kH = 2560, kRank = 320, kW = kS * kH; // the remaining checks: Flash-Next's geometry
         up_collapse_bit_identity(Codec::Q8, stream);
         repack_q8(true, stream);
         repack_q8(false, stream);

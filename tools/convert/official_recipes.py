@@ -98,6 +98,17 @@ def _dflash2_nvfp4_gate_up(model, recipe):
         )
 
 
+def _dflash2_nvfp4_mlp(model, recipe):
+    """Store each DFlash2 layer's whole MLP (gate/up parent and down) as NVFP4 with 16-bit activations (``nvfp4_mse``),
+    as Inkling 2 Mini's recommended companion stores it (a grafted drafter keeps its stored form)."""
+    if "dflash2" not in model.components or "dflash2" in model.grafted:
+        return
+    _dflash2_nvfp4_gate_up(model, recipe)
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    recipe.assign([f"dflash2/layers/{layer}/mlp/down" for layer in range(layers)], format="nvfp4", method=nvfp4_mse,
+                  activation_policy="A16Only")
+
+
 def _dense_groupwise(model, recipe, vocabulary, gate_up=Q4, *, method=grouped_absmax):
     if "num_experts" in model.config:
         raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
@@ -537,9 +548,10 @@ def qwen3_8_flash_next_nvfp4(model, recipe, sources):
     ModelOpt input scale; the FP8 n-gram table is written to its own volume) and every BF16 or FP32
     tensor keeps its dtype. Only the MTP drafter is re-quantized (``_flash_next_drafter``)."""
     from .expert_banks import import_expert_bank, weight_only_bank
-    from .qwen4_exp import Fp8ExpertBankSource
+    from .qwen4_exp import Fp8ExpertBankSource, is_qwen4_artifact
 
-    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
+    # Qwen3.8-Flash-Next's mathematics, also Qwen4-35B-A3B's (Qwen4MoeForCausalLM: its recipes build on this one).
+    if not is_qwen4_artifact(model.config):
         raise ValueError("this official recipe requires Qwen4Exp mathematics")
     if any(name.endswith("/moe/shared_expert") for name in model.parameters):
         raise ValueError("NVFP4 shared experts take the NVFP4-QAD recipe (qwen3_8_flash_next_nvfp4_qad)")
@@ -837,6 +849,40 @@ def qwen3_8_flash_next_nvfp4_qad_dense8(model, recipe, sources):
         _assign(recipe, name, Q8)
 
 
+def qwen4_35b_a3b_nvfp4(model, recipe, sources):
+    """RadixArk/Qwen4-35B-A3B-NVFP4 (docs/maintainer/qwen4_35b_a3b-design.md §6.1), bit-exact: Qwen4-35B-A3B's
+    routed experts in ModelOpt NVFP4 (post-training quantized, calibrated static input scales) imported as
+    ``nvfp4_mul`` banks in ``nvfp4_expert_rg16_v1``, the FP8 n-gram table written to its own volume, and every BF16
+    tensor kept in its dtype, as recipe A builds Qwen3.8-Flash-Next (the same mathematics at other widths). The banks
+    keep their activation scales and permit 4-bit activations; ``expert_a4_activations: optional`` makes 16-bit
+    expert activations the default (``--expert-a4-activations`` opts into the checkpoint's W4A4), since nothing says
+    the model was trained in 4-bit. Only the drafters are re-quantized: the MTP drafter's fused BF16 experts as
+    ``q4_g64_fp16``, and a bundled DFlash2 drafter (``--components ...,dflash2 --source dflash2=PATH``, RadixArk's
+    Qwen4-35B-A3B-Dflash2) as Inkling 2 Mini's recommended companion stores its drafter: each layer's MLP (gate/up and
+    down) NVFP4 at 16-bit activations (``_dflash2_nvfp4_mlp``), the other projections Q8 and the kernel projections,
+    selector projection, norms and codebooks BF16 (``_dflash_drafters``). A drafter changes acceptance, never
+    output."""
+
+    qwen3_8_flash_next_nvfp4(model, recipe, sources)
+    if model.config["ngram_table"]["format"] != "fp8_e4m3fn":
+        raise ValueError("the Qwen4-35B-A3B NVFP4 recipe binds the checkpoint's FP8 n-gram table")
+    model.config["expert_a4_activations"] = "optional"
+    if "dflash2" in model.components:
+        _dflash_drafters(model, recipe)
+        _dflash2_nvfp4_mlp(model, recipe)
+
+
+def qwen4_35b_a3b_nvfp4_dense8(model, recipe, sources):
+    """The Qwen4-35B-A3B NVFP4 recipe plus recipe B's dense projection classes in ``q8_g32_fp16`` (W8A16): the GDN
+    q/k/v/z and output projections, the QSA output projection, the shared experts, the hyper-connection mixers, the
+    PLE projections, the final mixer and ``lm_head``. The router, shared-expert gate, GDN a/b, the QSA
+    query/gate/key/value/indexer group (one parent with the selection-sensitive indexer) and the embedding stay BF16,
+    and the experts and n-gram table keep their words."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    _flash_next_dense8(model, recipe)
+
+
 # FP4-Local's weight-only NVFP4 vision matrices: each layer's MLP and the merger.
 _FP4_LOCAL_VISION_NVFP4 = ("/mlp/fc1", "/mlp/fc2", "/merger/fc1", "/merger/fc2")
 
@@ -913,7 +959,9 @@ def qwen3_8_flash_next_dflash2(model, recipe, sources):
     projection, which stay BF16 with the norms, base kernels and codebooks. The drafter only
     proposes tokens the main model verifies, so its precision changes acceptance, never output."""
 
-    if set(model.components) != {"dflash2"} or model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
+    from .qwen4_exp import is_qwen4_artifact
+
+    if set(model.components) != {"dflash2"} or not is_qwen4_artifact(model.config):
         raise ValueError("this recipe converts a Qwen4Exp DFlash2 companion (--components dflash2)")
     _optional(model, recipe)
 
@@ -1007,10 +1055,7 @@ def inkling2_mini_dflash2_nvfp4_mlp(model, recipe, sources):
     (``nvfp4_mse``), the rest as ``inkling2_mini_dflash2`` stores it."""
 
     inkling2_mini_dflash2(model, recipe, sources)
-    _dflash2_nvfp4_gate_up(model, recipe)
-    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
-    recipe.assign([f"dflash2/layers/{layer}/mlp/down" for layer in range(layers)], format="nvfp4", method=nvfp4_mse,
-                  activation_policy="A16Only")
+    _dflash2_nvfp4_mlp(model, recipe)
 
 
 RECIPES = {
@@ -1037,6 +1082,8 @@ RECIPES = {
     "qwen3_8_flash_next_nvfp4_qad_dense8": qwen3_8_flash_next_nvfp4_qad_dense8,
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
+    "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
+    "qwen4_35b_a3b_nvfp4_dense8": qwen4_35b_a3b_nvfp4_dense8,
     "qwen3_8_27b_dspine_q8": qwen3_8_27b_dspine_q8,
     "qwen3_8_27b_dspine_nvfp4_mlp": qwen3_8_27b_dspine_nvfp4_mlp,
     "qwen3_8_27b_dspine_nvfp4": qwen3_8_27b_dspine_nvfp4,

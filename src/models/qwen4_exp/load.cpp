@@ -8,6 +8,7 @@
 #include "core/weight_view.h"
 #include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/screened_head.h"
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/registry.h"
 #include "runtime/expert_offload/memory_plan.h"
@@ -274,7 +275,7 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, Residency experts) {
     return out;
 }
 
-// The DFlash2 drafter of a companion artifact (tools/convert/qwen3_5.py _Builder.draft names); the
+// The DFlash2 drafter, bundled or of a companion artifact (tools/convert/qwen3_5.py _Builder.draft names); the
 // context K/V roles share the query block's K/V words.
 DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfig& c) {
     const std::uint64_t h = c.hidden_size, q = d.attention.query_width(), k = d.attention.key_width(),
@@ -591,6 +592,41 @@ bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_hea
 
 const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*impl_->ablate : nullptr; }
 
+std::optional<qwen3_5::execution::VisionPassGeometry> LoadPlan::vision_pass_geometry() const {
+    if (!impl_->weights.vision || !impl_->config.vision) { return std::nullopt; }
+    const artifact::Reader& reader = *impl_->materialization.source;
+    const VisionWeights& w         = *impl_->weights.vision;
+    // A linear as it will run: its stored format (bf16_p12 where the load packs its object), its rows (a fused
+    // parent's inputs together) and its policy.
+    const auto linear = [&](std::initializer_list<WeightId> ids) {
+        const PendingWeight& first          = impl_->pending.at(ids.begin()->index);
+        const artifact::ObjectHandle object = first.reference.binding.parts.front().object;
+        QType qtype                         = artifact::parse_format(reader.directory().tensor(object).format);
+        if (std::find(impl_->packed_objects.begin(), impl_->packed_objects.end(), object) != impl_->packed_objects.end()) {
+            qtype = QType::BF16_P12;
+        }
+        std::uint64_t rows = 0;
+        for (const WeightId id : ids) { rows += impl_->pending.at(id.index).reference.shape.at(0); }
+        return qwen3_5::execution::VisionLinearGeometry{.qtype  = qtype,
+                                                        .n      = static_cast<std::int32_t>(rows),
+                                                        .k      = static_cast<std::int32_t>(first.reference.shape.at(1)),
+                                                        .policy = first.policy};
+    };
+    qwen3_5::execution::VisionPassGeometry geometry{.patch_embedding = linear({w.patch_embedding}),
+                                                    .merger_fc1      = linear({w.merger_fc1}),
+                                                    .merger_fc2      = linear({w.merger_fc2}),
+                                                    .layers          = {}};
+    for (const VisionBlockWeights& layer : w.layers) {
+        geometry.layers.push_back({linear({layer.query, layer.key, layer.value}), linear({layer.output}),
+                                   linear({layer.fc1}), linear({layer.fc2})});
+    }
+    return geometry;
+}
+
+std::uint64_t LoadPlan::vision_staging_bytes() const {
+    return impl_->vision_overlay ? impl_->vision_overlay->staging_bytes : 0;
+}
+
 std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes + impl_->packed_bytes +
            (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
@@ -637,15 +673,25 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
     }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
-        out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
-        out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
+        // The --draft-model companion when one is named, else the drafter the artifact bundles.
+        if (!options.draft_model.empty()) {
+            out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
+            out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
+        } else {
+            out->config.dflash2 = parse_dflash2_config(reader.directory(), out->config.text);
+        }
     }
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config);
     Bindings bindings(binder);
     const bool pack_embedding = options.pack_bf16 && packable_embedding(reader, out->config.text);
+    if (options.resident_experts && (options.stream_experts || options.expert_csf)) {
+        throw ArtifactError("resident expert banks are read in place from VRAM: no SSD tier and no CSF records");
+    }
     out->weights = bind_text(bindings, out->config.text,
-                             options.stream_experts ? Residency::Streamed : Residency::HostPinned,
+                             options.resident_experts ? Residency::Device
+                             : options.stream_experts ? Residency::Streamed
+                                                      : Residency::HostPinned,
                              pack_embedding ? Residency::Device : Residency::HostPinned);
     if (out->config.vision) {
         out->weights.vision = bind_vision(bindings, *out->config.vision, out->config.text,
@@ -709,10 +755,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     // artifact without them loads as before); only the screened-lm-head candidate refuses an artifact that
     // lacks its screen.
     // The MTP drafter's proposal head (--lm-head-draft) scores its rows from its screen and rescores the
-    // near-best ones exactly (ops::screened_head_top: a row-split q4_g64_fp16 head at H 2560); its drafts are
-    // the exact head's unless the screen misses the best row.
+    // near-best ones exactly (ops::screened_head_top: a row-split q4_g64_fp16 head at the screen kernels'
+    // widths, H 2560 or 2048); its drafts are the exact head's unless the screen misses the best row.
     const auto screenable_proposal = [&] {
-        if (out->config.text.hidden_size != 2560) { return false; }
+        if (!ops::screened_head_width(static_cast<std::int32_t>(out->config.text.hidden_size))) { return false; }
         for (const auto& part : bindings.weights.at(out->weights.proposal->head.index).reference.binding.parts) {
             const auto& tensor = reader.directory().tensor(part.object);
             if (artifact::parse_format(tensor.format) != QType::Q4_G64_FP16 ||
@@ -880,9 +926,12 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         }
     }
     if (out->config.dflash2) {
-        // The companion's weights, after every main-artifact weight; it declares its Use of the target
-        // head its drafts read (the proposal head with --lm-head-draft, else the text head).
-        artifact::Binder draft_binder(*out->draft_reader);
+        // The drafter's weights, after every other weight: a bundled drafter's from the artifact itself, a companion's
+        // from its own artifact. Each declares its Use of the head its drafts read (the proposal head with
+        // --lm-head-draft, else the text head).
+        std::optional<artifact::Binder> companion_binder;
+        if (out->draft_reader) { companion_binder.emplace(*out->draft_reader); }
+        artifact::Binder& draft_binder = companion_binder ? *companion_binder : binder;
         (void)draft_binder.use(out->config.proposal_rows != 0 ? "proposal/head" : "text/output_head",
                                "dflash2/final_hidden");
         {
@@ -902,14 +951,14 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->draft_first     = out->pending.size();
         out->weights.dflash2 = bind_dflash2(draft, *out->config.dflash2, out->config.text);
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }
-        out->draft_materialization = std::move(draft_binder).finish();
+        if (companion_binder) { out->draft_materialization = std::move(*companion_binder).finish(); }
     }
     out->materialization = std::move(binder).finish();
     if (out->weights.vision && options.overlay_vision()) {
         out->vision_overlay = vision_overlay_layout(*out->weights.vision, out->pending, out->materialization);
     }
     out->info.name       = reader.directory().metadata.value(
-        "name", std::string(architecture_name(Architecture::Qwen4Exp)));
+        "name", out->config.text.architecture_name);
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
@@ -922,12 +971,12 @@ Model::Model(Config config, LoadOptions options, TextWeights weights, std::vecto
              std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
              std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
              PackedWeights packed, CsfTables csf_tables, std::vector<ExpertBank> shared_banks,
-             std::vector<std::vector<float>> shared_multipliers)
+             std::vector<std::vector<float>> shared_multipliers, std::vector<std::vector<float>> bank_multipliers)
     : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)), packed_(std::move(packed)),
       expert_store_(std::move(expert_store)),
       config_(std::move(config)), options_(options),
-      weights_(std::move(weights)), bound_(std::move(bound)), banks_(std::move(banks)),
-      csf_tables_(std::move(csf_tables)), shared_multipliers_(std::move(shared_multipliers)),
+      weights_(std::move(weights)), bound_(std::move(bound)), bank_multipliers_(std::move(bank_multipliers)),
+      banks_(std::move(banks)), csf_tables_(std::move(csf_tables)), shared_multipliers_(std::move(shared_multipliers)),
       shared_banks_(std::move(shared_banks)), resources_(std::move(resources)), info_(std::move(info)),
       overlay_vision_(std::move(overlay_vision)) {}
 
@@ -975,6 +1024,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     // Streamed banks (the SSD tier): the records stay in the artifact; each layer's multipliers
     // (the scale tail; a GGUF import's banks have none) are read here into Model memory.
     const bool streamed = data->options.stream_experts;
+    // Resident banks (LoadOptions::resident_experts): the records are device-resident; each layer's multipliers are read
+    // here into Model memory, as a shared expert bank's are.
+    const bool resident = data->options.resident_experts;
     std::vector<artifact::ObjectHandle> bank_objects;
     std::vector<std::uint64_t> bank_strides;
     std::vector<std::vector<float>> multipliers;
@@ -1000,6 +1052,23 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             bank_objects.push_back(object);
             bank_strides.push_back(bank.planes.record_stride);
             multipliers.push_back(std::move(words));
+        } else if (resident) {
+            const auto& parent = *view.parts.front().parent;
+            if (parent.device == nullptr) {
+                throw ArtifactError(bound.at(layers[i].moe.experts.index).name +
+                                    ": a resident expert bank must be one device-resident parent");
+            }
+            const auto object = data->pending.at(layers[i].moe.experts.index).reference.binding.parts.front().object;
+            std::vector<float> words(is_ggml_expert_layout(parent.geometry.layout)
+                                         ? 0
+                                         : parent.geometry.scale_bytes / sizeof(float));
+            if (!words.empty()) {
+                reader.read_into(artifact::object_offset(reader.directory().object(object)) + parent.geometry.scale_offset,
+                                 std::as_writable_bytes(std::span(words)));
+            }
+            bank.planes                = expert_bank_layout(parent.geometry, words.empty() ? nullptr : words.data());
+            bank.planes.device_records = parent.device;
+            multipliers.push_back(std::move(words)); // the vector moves, so the planes' pointer stays valid
         } else {
             bank.planes = expert_bank_planes(*view.parts.front().parent);
         }
@@ -1100,7 +1169,8 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                   std::move(data->info), std::move(overlay), std::move(backing),
                                                   std::move(store), std::move(draft_backing), std::move(packed),
                                                   std::move(csf_tables), std::move(shared_banks),
-                                                  std::move(shared_multipliers)));
+                                                  std::move(shared_multipliers),
+                                                  resident ? std::move(multipliers) : std::vector<std::vector<float>>{}));
     model->ablate_ = std::move(data->ablate);
     return model;
 }

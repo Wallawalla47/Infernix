@@ -63,8 +63,8 @@ public:
 
     // Workspace of materialize over up to `context_columns` columns per row (rows of `max_batch`
     // up to the batched width, one row beyond) and of propose at widths [2, max_width] and up to
-    // max_batch rows. From the configuration alone (the drafter's projections are Q8_G32_FP16,
-    // which Parameters checks; the head's kind is DFlash2Config's).
+    // max_batch rows. From the configuration alone (the drafter's projections are Q8_G32_FP16 and its MLP Q8 or
+    // NVFP4, which the constructor checks: sized for the larger; the head's kind is DFlash2Config's).
     [[nodiscard]] static std::size_t workspace_bytes(const TextConfig& text, const DFlash2Config& config,
                                                      std::int32_t max_batch, std::int32_t max_width,
                                                      std::int32_t context_columns, std::uint32_t max_context);

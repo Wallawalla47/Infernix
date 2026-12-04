@@ -38,23 +38,23 @@ int dflash2_conformance() {
                        tokens, graphs);
 }
 
-// Qwen3.8-Flash-Next's shared expert, gate/up [1280, 2560] -> [640]: FP64 conformance across the
-// stream-pair route (T <= 16) and the paired MMA tiles, graph replays at the seams, and column
-// invariance at T <= 16 (each column of a 16-column call equals that column alone).
-int flash_next_shared() {
+// The Qwen4Exp shared experts, Qwen3.8-Flash-Next's gate/up [1280, 2560] -> [640] and Qwen4-35B-A3B's
+// [1024, 2048] -> [512]: FP64 conformance across the stream-pair route (T <= 16) and the paired MMA tiles, graph
+// replays at the seams, and column invariance at T <= 16 (each column of a 16-column call equals that column alone).
+int shared_expert(const char* name, const int kK, const int kM, std::uint32_t seed) {
     using namespace infernix;
     using namespace infernix::test::linear_swiglu;
     std::vector<std::int32_t> tokens;
     for (int t = 1; t <= 17; ++t) tokens.push_back(t);
     for (int t : {33, 64, 65, 512}) tokens.push_back(t);
     constexpr std::array graphs{1, 8, 16, 17, 65};
-    const Profile profile{QType::Q8_G32_FP16, 1280, 2560, 640, 1607U, ActivationCompute::A16};
-    int failures = run_profile("LinearSwiGLU Q8_A16 Flash-Next shared expert", profile, tokens, graphs);
+    const Profile profile{QType::Q8_G32_FP16, 2 * kM, kK, kM, seed, ActivationCompute::A16};
+    int failures = run_profile(name, profile, tokens, graphs);
 
-    constexpr int kT = 16, kK = 2560, kM = 640;
-    const auto host = infernix::test::quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 2 * kM, kK, 1609U, {});
+    constexpr int kT = 16;
+    const auto host = infernix::test::quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 2 * kM, kK, seed + 2, {});
     std::vector<std::uint16_t> x(static_cast<std::size_t>(kK) * kT);
-    std::uint32_t state = 1611U;
+    std::uint32_t state = seed + 4;
     for (auto& bits : x) {
         state = state * 1664525U + 1013904223U;
         bits  = infernix::test::f32_to_bf16(static_cast<float>(static_cast<std::int32_t>(state >> 8) - (1 << 23)) /
@@ -83,7 +83,7 @@ int flash_next_shared() {
         same = std::equal(one.begin(), one.end(), all.begin() + static_cast<std::ptrdiff_t>(c) * kM);
     }
     if (!same) {
-        std::cerr << "FAIL LinearSwiGLU Flash-Next shared expert: a column of a 16-column call differs from the column alone\n";
+        std::cerr << "FAIL " << name << ": a column of a 16-column call differs from the column alone\n";
         ++failures;
     }
     cudaFree(w);
@@ -108,7 +108,8 @@ INFERNIX_OP_TEST(linear_swiglu_q8_a16) {
             {QType::Q8_G32_FP16, 12288, 2048, 6144, 1601U, ActivationCompute::A16}, kTokenCases);
 
         failures += dflash2_conformance();
-        failures += flash_next_shared();
+        failures += shared_expert("LinearSwiGLU Q8_A16 Flash-Next shared expert", 2560, 640, 1607U);
+        failures += shared_expert("LinearSwiGLU Q8_A16 Qwen4-35B-A3B shared expert", 2048, 512, 1613U);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " LinearSwiGLU Q8_A16 correctness\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

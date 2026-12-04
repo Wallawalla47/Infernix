@@ -1,10 +1,12 @@
-// offloaded_sparse_moe at Qwen3.5-122B-A10B's expert geometry (H 3072, I 1024; NVFP4 W4A16 banks,
-// docs/maintainer/qwen3_5-122b-offload-design.md §8.5-8.6): the layer route (moe_route with BF16
+// offloaded_sparse_moe at the expert geometries beside Qwen3.8-Flash-Next's (whose own tests cover it):
+// Qwen3.5-122B-A10B's (H 3072, I 1024; NVFP4 W4A16 banks, docs/maintainer/qwen3_5-122b-offload-design.md
+// §8.5-8.6) and Qwen4-35B-A3B's (H 2048, I 512; docs/maintainer/qwen4_35b_a3b-design.md). The layer route (moe_route with BF16
 // router logits, moe_dispatch with the shared expert as the last job, moe_experts, moe_combine) with
 // records in device frames, read zero-copy from the pinned host bank, staged through 3 or 64 device
 // slots (serial passes) or 16 (double-buffered on an overlap stream), on the forked route, and served
-// by the host expert engine through the CPU miss channel; the staged and CPU-served routes also from
-// the bank's CSF records (csf_record.h). Calls of at most 64 columns run their narrow experts on the
+// by the host expert engine through the CPU miss channel, and resident (every frame -1, no staging slot, the
+// records read in place from a device bank: the Qwen4Exp Program's resident expert mode); the staged and
+// CPU-served routes also from the bank's CSF records (csf_record.h). Calls of at most 64 columns run their narrow experts on the
 // narrow ring (each of its column variants), wider ones on the one-pass kernels.
 //
 // Oracles: the routing against its FP64 formula over the logits rounded once to BF16 (lower ids win
@@ -62,8 +64,9 @@ template <class T> T* device_copy(const std::vector<T>& v) {
     return p;
 }
 
-constexpr moe::ExpertShape kShape = moe::kQwen3_5_122BShape;
-constexpr int H = kShape.hidden;
+// The geometry under test (the test sets each in turn).
+moe::ExpertShape kShape = moe::kQwen3_5_122BShape;
+int H                  = kShape.hidden;
 constexpr int kExperts = 24, kTopK = 8;
 
 float bf16_float(std::uint16_t bits) {
@@ -191,6 +194,11 @@ void run(int columns, std::mt19937& rng) {
     }
     auto* d_frames = device_copy(frames);
     auto* d_scales = device_copy(all_scales);
+    // The resident mode's bank: the records in device memory at the bank's stride, no expert in a frame.
+    std::uint8_t* d_bank = nullptr;
+    cuda_check(cudaMalloc(&d_bank, stride * kExperts), "cudaMalloc");
+    cuda_check(cudaMemcpy(d_bank, host, stride * kExperts, cudaMemcpyHostToDevice), "cudaMemcpy");
+    auto* d_no_frames = device_copy(std::vector<std::int32_t>(kExperts, -1));
 
     // Logits with near-ties: in every column an expert pair one FP32 step apart, the higher id larger,
     // which BF16 makes equal: FP32 logits would rank the higher id first, BF16 ones the lower.
@@ -304,8 +312,10 @@ void run(int columns, std::mt19937& rng) {
         bool overlap = false;
         bool split   = false; // a forked call's misses staged in two launches (MoeExpertSource::split_stream)
         bool csf     = false; // the bank's CSF records (MoeExpertSource::host_csf), expanded as they are staged
+        bool resident = false; // every record read in place from a device bank (no frame, no staging)
     };
-    const Config configs[] = {{0, false, false, "zero-copy"},
+    const Config configs[] = {{0, false, false, "resident (device bank)", false, false, false, true},
+                              {0, false, false, "zero-copy"},
                               {3, false, false, "3 staging slots"},
                               {64, false, false, "64 staging slots"},
                               {16, false, false, "16 staging slots, double-buffered", true},
@@ -356,6 +366,11 @@ void run(int columns, std::mt19937& rng) {
         if (config.csf) {
             source.host_records = csf_host_device;
             source.host_csf     = csf_tables_device;
+        }
+        if (config.resident) {
+            source.frame_base   = nullptr;
+            source.frames       = d_no_frames;
+            source.host_records = d_bank;
         }
         Tensor tx(d_x, DType::BF16, {H, columns});
         Tensor out(d_out, DType::BF16, {H, entries});
@@ -482,8 +497,8 @@ void run(int columns, std::mt19937& rng) {
         // map over every output row read stale entries and faulted on the 122B's verification rounds,
         // 2026-11-07). Masked entries are never written; live entries stay within the two-term route's bounds
         // of test_offloaded_moe_a4_residual_122b against the exact bits (relative L2 <= 2^-5 an entry, mean
-        // <= 2^-7).
-        if (columns > 8) {
+        // <= 2^-7). The route is registered at the 122B's geometry (and Flash-Next's), not yet at Qwen4-35B-A3B's.
+        if (columns > 8 && kShape == moe::kQwen3_5_122BShape) {
             // The route's own workspace (its x and h term planes) and outputs, so the exact route's stay intact.
             void* d_a4_workspace       = nullptr;
             std::uint16_t* d_a4_out    = nullptr;
@@ -629,6 +644,8 @@ void run(int columns, std::mt19937& rng) {
     cudaFree(d_logits);
     cudaFree(d_scales);
     cudaFree(d_frames);
+    cudaFree(d_no_frames);
+    cudaFree(d_bank);
     cudaFree(d_frame_base);
     cudaFree(d_shared_record);
     cudaFreeHost(host);
@@ -644,17 +661,23 @@ void run(int columns, std::mt19937& rng) {
 
 } // namespace
 
-INFERNIX_OP_TEST(offloaded_moe_qwen3_5_122b) {
+INFERNIX_OP_TEST(offloaded_moe_geometries) {
     std::mt19937 rng(20261022);
+    for (const auto& [shape, name] : {std::pair{moe::kQwen3_5_122BShape, "Qwen3.5-122B-A10B"},
+                                      std::pair{moe::kQwen4_35BShape, "Qwen4-35B-A3B"}}) {
+    kShape = shape;
+    H      = shape.hidden;
+    std::printf("== %s geometry (H %d, I %d)\n", name, shape.hidden, shape.intermediate);
     // Decode (1), MTP and verification widths (2, 3, 5, 8: the narrow ring's 1-, 2-, 4- and 8-column
     // variants), mixed calls (24 and 64, the ring's widest: some experts above eight columns, others
     // below; the shared job wide), 65 (narrow experts on the one-pass kernels) and a prefill chunk (160:
     // every expert on the wide route; the large dispatch path).
     for (const int columns : {1, 2, 3, 5, 8, 24, 64, 65, 160}) { run(columns, rng); }
+    }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("offloaded_moe at Qwen3.5-122B-A10B's geometry: all checks passed\n");
+    std::printf("offloaded_moe at the Qwen3.5-122B-A10B and Qwen4-35B-A3B geometries: all checks passed\n");
     return 0;
 }

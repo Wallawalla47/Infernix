@@ -40,9 +40,15 @@ int run_nvfp4_a16() {
                           {13824, 2304, 715U, Comparison::Sampled, true, invocations});
     failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
                           {2304, 6912, 717U, Comparison::Sampled, true, invocations});
+    // Qwen4-35B-A3B's DFlash2 drafter's NVFP4 MLP (K = 2048 and 6144: the 8-K-warp sliced-K blocks of 512).
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {12288, 2048, 719U, Comparison::Sampled, true, invocations});
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {2048, 6144, 721U, Comparison::Sampled, true, invocations});
     for (auto [n, k] : {std::pair{14336, 5120}, std::pair{16384, 5120}, std::pair{34816, 5120},
                         std::pair{5120, 6144}, std::pair{5120, 17408}, std::pair{5120, 4096},
-                        std::pair{5120, 25600}, std::pair{13824, 2304}, std::pair{2304, 6912}}) {
+                        std::pair{5120, 25600}, std::pair{13824, 2304}, std::pair{2304, 6912},
+                        std::pair{12288, 2048}, std::pair{2048, 6144}}) {
         failures += verify_workspace_envelopes(QType::NVFP4, n, k);
     }
     return failures;

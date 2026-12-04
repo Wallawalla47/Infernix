@@ -111,6 +111,12 @@ INFERNIX_OP_TEST(linear_swiglu_nvfp4) {
             {QType::NVFP4, 34816, 5120, 17408, 1807U, ActivationCompute::A4Residual},
             std::array{4, 5, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 96, 97, 112, 128, 129},
             std::array<std::int32_t, 4>{8, 33, 65, 97});
+        // Qwen4-35B-A3B's DFlash2 drafter's gate/up [12288, 2048] (A16 only): every sliced-K tile of its W x B calls
+        // (8 to 64 columns) and their edges, the MMA tile past them, graph replays.
+        failures += run_profile("LinearSwiGLU NVFP4_A16 drafter [12288, 2048]",
+                                {QType::NVFP4, 12288, 2048, 6144, 1809U, ActivationCompute::A16},
+                                std::array{1, 2, 7, 8, 9, 16, 17, 24, 25, 32, 33, 40, 48, 49, 56, 64, 65, 129},
+                                std::array<std::int32_t, 4>{8, 24, 64, 65});
         std::cout << (failures == 0 ? "OK" : "FAIL") << " LinearSwiGLU NVFP4 correctness\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

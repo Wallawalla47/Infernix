@@ -2301,6 +2301,61 @@ int test_attention_pairs_are_diagnostic(const Frontend& frontend) {
     return failures;
 }
 
+// A video's frame size against transformers' Qwen3VLVideoProcessor smart_resize (5.27.0.dev0, the release's video
+// processor; values from .local/qwen4-35b/scripts/video_resize_oracle.py) at the checkpoint's budgets (shortest_edge
+// 4,096, longest_edge 25,165,824): frames below the factor scale up first, and both budgets' scale factors count the
+// frames padded to the temporal factor (an odd count over the budget: 17 x 2160 x 3840 -> 864 x 1568).
+int test_video_resize_matches_reference() {
+    struct Case {
+        int frames, height, width, h, w;
+    };
+    constexpr Case cases[] = {{2, 24, 40, 32, 64},          {3, 16, 300, 32, 608},       {2, 64, 64, 64, 64},
+                              {9, 64, 96, 64, 96},          {63, 1080, 1920, 448, 832},  {64, 1080, 1920, 448, 832},
+                              {101, 720, 1280, 352, 640},   {17, 2160, 3840, 864, 1568}, {7, 33, 4000, 32, 4000}};
+    int failures = 0;
+    for (const Case& c : cases) {
+        const auto [h, w] = infernix::models::qwen3_5::frontend::video_resize_target(c.frames, c.height, c.width, 4096,
+                                                                                     25165824);
+        if (h != c.h || w != c.w) {
+            std::cerr << "video " << c.frames << " x " << c.height << " x " << c.width << " resized to " << h << " x "
+                      << w << ", reference " << c.h << " x " << c.w << '\n';
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// Qwen4's processor (Qwen4VLProcessor, processing_qwen4.py) splices a video's frame groups in place of the template's
+// <|video_pad|> alone, so the template's own <|vision_start|> ... <|vision_end|> stays around them: a one-frame video
+// holds two pairs, the outer start right before its timestamp.
+int test_video_keeps_wrapper_for_qwen4_processor() {
+    FrontendResources qwen4 = resources();
+    auto video_config       = nlohmann::json::parse(qwen4.video_preprocessor_config_json);
+    video_config["processor_class"]     = "Qwen4VLProcessor";
+    qwen4.video_preprocessor_config_json = video_config.dump();
+    const Frontend frontend              = make_frontend(qwen4);
+    infernix::MessagePart video;
+    video.kind              = infernix::MessagePartKind::Media;
+    video.media.kind        = infernix::MediaKind::Video;
+    video.media.bytes       = gradient_ppm();
+    video.media.media_type  = "image/x-portable-pixmap";
+    video.media.source_name = "single-frame.ppm";
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(std::move(video));
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    const std::uint32_t counted = frontend.count_tokens(input);
+    const auto prepared         = frontend.prepare(std::move(input));
+    const std::vector<infernix::TokenId>& ids = FrontendFactory::inspect(prepared).token_ids;
+    const auto count = [&](infernix::TokenId id) { return std::count(ids.begin(), ids.end(), id); };
+    const auto stamp = std::find(ids.begin(), ids.end(), infernix::TokenId{7});
+    return check(ids.size() == counted && count(248053) == 2 && count(248054) == 2 && stamp != ids.end() &&
+                     stamp != ids.begin() && *std::prev(stamp) == 248053 && std::next(stamp) != ids.end() &&
+                     *std::next(stamp) == 248053,
+                 "Qwen4VLProcessor's video did not keep the template's outer vision pair");
+}
+
 int test_video_prepare(const Frontend& frontend) {
     infernix::MessagePart video;
     video.kind              = infernix::MessagePartKind::Media;
@@ -4818,6 +4873,8 @@ int main() try {
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);
+    failures += test_video_keeps_wrapper_for_qwen4_processor();
+    failures += test_video_resize_matches_reference();
     failures += test_prefix_block_keys(frontend);
     failures += test_cross_round_stop(frontend);
     failures += test_same_token_stop_priority(frontend);

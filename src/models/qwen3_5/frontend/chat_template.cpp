@@ -72,6 +72,8 @@ struct ContentSource {
 // Thinking efforts in ascending order; bit i of an accepted-effort mask stands for entry i.
 constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low",   "medium",
                                                              "high",    "xhigh", "max"};
+// The mask's next bit: the template renders reasoning_effort 'none' (with thinking off).
+constexpr std::uint8_t kNoneEffortAccepted = 1U << kThinkingEfforts.size();
 
 // Templates accept different effort sets (the official Qwen3.8 template only low, medium and
 // xhigh), while clients send the standard values. A rejected effort becomes the nearest accepted
@@ -97,9 +99,9 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
     for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
     const text::TemplateRenderOptions execution{.control_variables = control_variables};
     const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    const auto renders  = [&](std::optional<std::string_view> effort) {
+    const auto renders  = [&](std::optional<std::string_view> effort, bool thinking = true) {
         Json context               = Json::object();
-        context["enable_thinking"] = true;
+        context["enable_thinking"] = thinking;
         if (effort) context["reasoning_effort"] = *effort;
         context["continue_final_message"] = false;
         context["messages"]               = messages;
@@ -112,13 +114,16 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
             return false;
         }
     };
-    constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
+    constexpr std::uint8_t kAll = (kNoneEffortAccepted << 1U) - 1U;
     // A template that cannot render the probe at all says nothing about its efforts.
     if (!renders(std::nullopt)) return kAll;
     std::uint8_t accepted = 0;
     for (std::size_t i = 0; i < kThinkingEfforts.size(); ++i) {
         if (renders(kThinkingEfforts[i])) accepted |= static_cast<std::uint8_t>(1U << i);
     }
+    // The protocol's 'none' beside thinking off: Qwen4's template raises on it (its efforts are xhigh, high, low and
+    // off) and reads thinking off from enable_thinking alone.
+    if (renders("none", false)) accepted |= kNoneEffortAccepted;
     return accepted;
 }
 
@@ -217,6 +222,8 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
         // render as the nearest effort the template accepts.
         if (!thinking) {
             context["enable_thinking"] = false;
+            // A template that rejects 'none' (Qwen4's) reads thinking off from enable_thinking alone.
+            if ((accepted_efforts & kNoneEffortAccepted) == 0) { context.erase("reasoning_effort"); }
         } else {
             const std::string requested = effort.get<std::string>();
             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);

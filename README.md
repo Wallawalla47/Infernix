@@ -114,7 +114,7 @@ chat, token usage by model and client, a watchdog and an Ablation page. Everythi
 **Qwen3.8-27B** (fits in 32 GB of VRAM):
 
 ```bat
-infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --max-context auto --max-concurrency 2 --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --tolerant-tool-calls
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --max-context auto --max-concurrency 2 --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on
 ```
 
 For long agent and coding sessions, the DSpine drafter in the repository's `drafter` folder decodes 12-17 %

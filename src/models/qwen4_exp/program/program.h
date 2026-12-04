@@ -346,6 +346,7 @@ struct ProgramDevicePlan {
     std::uint64_t io        = 0; // per-call inputs, logits, sampling and round arrays
     std::uint64_t drafter   = 0; // of state and io: the drafters' (MTP columns and io, DFlash2 features, rings and io, the drafter pool)
     std::uint64_t residency = 0; // the expert frame tables and route log
+    std::uint64_t vision_window = 0; // the resident expert mode's Vision encode window (design §15B), 0 otherwise
     std::uint64_t expert_record_stride = 0; // the largest expert record (staging and stream-ring slots)
     std::uint32_t expert_tier_list_slots = 0; // the SSD tier's slots that hold no expert (ring, prefetch, demotion)
     std::uint32_t expert_tier_stream_slots = 0; // the slots a layer walk's span lends its prefill stream
@@ -354,7 +355,7 @@ struct ProgramDevicePlan {
     std::uint32_t graph_bound          = 0; // CUDA graph executables the Program may instantiate
 
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
-        return kv + workspace + staging + state + io + residency;
+        return kv + workspace + staging + state + io + residency + vision_window;
     }
 };
 
@@ -404,6 +405,15 @@ struct ProgramOptions {
     // EngineOptions::expert_tail_skip (approximate, 0: off): execution::ForwardExperts::tail_skip_rank.
     std::uint32_t expert_tail_skip = 0;
     bool expert_cache = true;
+    // The resident expert mode (models::qwen4_exp's LoadOptions::resident_experts, which the model's banks must match):
+    // every routed expert is read in place from its device-resident bank. No expert frames, staging, CPU engine, SSD
+    // tier, prefill stream or VRAM monitor; KV is allocated whole and the prefill arena is part of the workspace.
+    bool resident_experts = false;
+    // The resident mode's Vision encode window (design §15B; the Engine sizes it from the load plan's vision
+    // geometry: the aggregate handoff, the largest item's pass and an offloaded tower's staging). Its media bindings
+    // lend from it, one lane at a time, as an offloaded Program's lend expert-cache frames. 0: no window (no
+    // --vision, or the offloaded mode).
+    std::uint64_t resident_vision_window_bytes = 0;
     // SSD expert tier (design §19.3.7): pinned RAM for expert slots when the model's banks are
     // streamed from the artifact (LoadOptions::stream_experts; the RAM ledger's pinned expert
     // share), and resident pageable RAM for unpinned records past the page-locking limit (its

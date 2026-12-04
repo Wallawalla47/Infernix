@@ -47,6 +47,10 @@ namespace {
 
 std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 
+// The widest decode or verification call whose columns must keep one arithmetic at every width: eight rows of a decode
+// round or a row's eight verified columns, two rows of up to eight in a pair round.
+constexpr std::int32_t kInvariantCallColumns = 16;
+
 // The screened heads' selection: the rows within 5 logits of a column's best screen score, at most 64,
 // rescored exactly (Basalt's screened draft head: the exact head's pick in 99.93 % of 1,500 real inputs).
 constexpr ops::ScreenedHeadPolicy kScreenedHeadPolicy{.margin = 5.0F, .rescored = 64};
@@ -243,7 +247,10 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
         guess_columns_.assign(E, 0);
         CUDA_CHECK(cudaEventCreateWithFlags(&split_ready_, cudaEventDisableTiming | cudaEventBlockingSync));
     }
-    if (const auto& dflash2 = parameters_.model.config().dflash2) { draft_taps_ = dflash2->target_layer_ids; }
+    if (const auto& dflash2 = parameters_.model.config().dflash2) {
+        draft_taps_ = dflash2->target_layer_ids;
+        draft_tap_  = dflash2->tap;
+    }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
 
@@ -253,7 +260,10 @@ Forward::Forward(PlanOnly, const Parameters& parameters, DeviceContext& device, 
       max_context_(max_context), fast_(fast_paths), storage_(storage),
       rope_(ops::prepare_rope(dim(config_.rope.rotary_dim), config_.rope.theta,
                               {config_.rope.yarn_factor, config_.max_position_embeddings})) {
-    if (const auto& dflash2 = parameters_.model.config().dflash2) { draft_taps_ = dflash2->target_layer_ids; }
+    if (const auto& dflash2 = parameters_.model.config().dflash2) {
+        draft_taps_ = dflash2->target_layer_ids;
+        draft_tap_  = dflash2->tap;
+    }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
 
@@ -424,7 +434,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
     bytes += h * (k + sj) * t * bf +
-             ops::moe_experts_workspace_bytes(ops::offloaded_moe::kFlashNextShape, dim(c.moe.experts + sj),
+             ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)}, dim(c.moe.experts + sj),
                                               dim((k + sj) * t), std::max(columns, 1), expert_activation(c), wide_a16);
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
     // Linear and GDN scratch (chunked recurrence), plus alignment slack per allocation.
@@ -544,10 +554,14 @@ void Forward::run_split_impl(A& a, const ForwardBatch* head, const ForwardBatch*
     Tensor inject_head = inject.slice(1, 0, T0), inject_tail = inject.slice(1, T0, T1);
     embed_impl(a, head, residual_head);
     embed_impl(a, tail, residual_tail);
+    // A drafter tapping mixer inputs takes the call's last columns from each chunk's mixer inputs.
+    const bool mixer_taps = draft_features.data != nullptr && taps_mixer_inputs();
+    const std::int32_t nf = mixer_taps ? draft_features.ne[1] : 0;
+    const MixerCapture head_capture{draft_features, T - nf, 0}, tail_capture{draft_features, T - nf, T0};
     for (std::uint32_t l = 0; l < L; ++l) {
-        layer_mixer_impl(a, l, head, head_shape, residual_head, xm_head, inject_head);
+        layer_mixer_impl(a, l, head, head_shape, residual_head, xm_head, inject_head, mixer_taps ? &head_capture : nullptr);
         if constexpr (kRuns<A>) { (*at_split)(l); }
-        layer_mixer_impl(a, l, tail, tail_shape, residual_tail, xm_tail, inject_tail);
+        layer_mixer_impl(a, l, tail, tail_shape, residual_tail, xm_tail, inject_tail, mixer_taps ? &tail_capture : nullptr);
         // One MoE over both chunks: its routing, routed experts and combine act column by column, and its router and
         // shared expert, whose routes go by width (a Q8 projection is SIMT to 8 columns and tensor-core beyond), run
         // on each chunk on their own, so every column has its own call's bits. The last layer's runs over the tail's
@@ -638,15 +652,20 @@ void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const st
     Tensor xm       = work_.alloc(DType::BF16, {H, T});
     Tensor inject   = work_.alloc(DType::FP32, {S, T});
     std::vector<Tensor> residuals, xms, injects;
+    // A drafter tapping mixer inputs takes the call's last columns from each chunk's mixer inputs.
+    const bool mixer_taps = draft_features.data != nullptr && taps_mixer_inputs();
+    std::vector<MixerCapture> captures;
     for (std::int32_t c = 0, from = 0; c < static_cast<std::int32_t>(n); from += chunks[c].width, ++c) {
         residuals.push_back(residual.slice(1, from, chunks[c].width));
         xms.push_back(xm.slice(1, from, chunks[c].width));
         injects.push_back(inject.slice(1, from, chunks[c].width));
+        captures.push_back(MixerCapture{draft_features, mixer_taps ? T - draft_features.ne[1] : 0, from});
         embed_impl(work_, &chunks[c], residuals.back());
     }
     for (std::uint32_t l = 0; l < L; ++l) {
         for (std::size_t c = 0; c < n; ++c) {
-            layer_mixer_impl(work_, l, &chunks[c], shapes[c], residuals[c], xms[c], injects[c]);
+            layer_mixer_impl(work_, l, &chunks[c], shapes[c], residuals[c], xms[c], injects[c],
+                             mixer_taps ? &captures[c] : nullptr);
             after(c, l);
         }
         // The last chunk's batch carries the call's flags (no stream, no trim, a prefill call); the MoE reads no other.
@@ -721,6 +740,10 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
         Tensor xa     = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
         if constexpr (kRuns<A>) {
             if (layer > 0) { capture_hidden(*batch, layer - 1, xa); }
+            if (batch->draft_features.data != nullptr) {
+                const std::int32_t n = batch->draft_features.ne[1];
+                capture_mixer_input(layer, xa, MixerCapture{batch->draft_features, T - n, 0});
+            }
         }
         Tensor y      = mixer_impl(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr);
         // The attention half's inject, then the MLP half's mix. One fused Op folding the inject into the
@@ -805,6 +828,7 @@ void Forward::capture_hidden(const ForwardBatch& batch, std::uint32_t row, const
 }
 
 void Forward::capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features) {
+    if (draft_tap_ != DFlash2Tap::StreamMean) { return; } // mixer inputs land where they are formed
     const auto& taps = draft_taps_;
     const auto it    = std::find(taps.begin(), taps.end(), layer);
     if (it == taps.end()) { return; }
@@ -814,6 +838,30 @@ void Forward::capture_draft_features(std::uint32_t layer, const Tensor& residual
     }
     Tensor out = features.slice(0, static_cast<std::int32_t>(it - taps.begin()) * H, H);
     ops::hyper_connection_stream_mean(residual, dim(config_.hc.streams), out, device_.stream);
+}
+
+void Forward::capture_mixer_input(std::uint32_t layer, const Tensor& xa, const MixerCapture& capture) {
+    if (draft_tap_ != DFlash2Tap::MixerInput || layer == 0 || capture.features.data == nullptr) { return; }
+    const auto& taps = draft_taps_;
+    const auto it    = std::find(taps.begin(), taps.end(), layer - 1);
+    if (it == taps.end()) { return; }
+    const std::int32_t H = dim(config_.hidden_size), T = xa.ne[1], n = capture.features.ne[1];
+    if (capture.features.dtype != DType::BF16 || xa.dtype != DType::BF16 || xa.ne[0] != H ||
+        capture.features.ne[0] != H * static_cast<std::int32_t>(taps.size())) {
+        throw std::invalid_argument("Qwen4Exp forward: DFlash2 mixer-input features do not match the call");
+    }
+    // The chunk's columns [offset, offset + T) that the features hold ([first, first + n)).
+    const std::int32_t lo = std::max(capture.offset, capture.first);
+    const std::int32_t hi = std::min(capture.offset + T, capture.first + n);
+    if (lo >= hi) { return; }
+    auto* dst = static_cast<std::byte*>(capture.features.data) +
+                static_cast<std::size_t>(it - taps.begin()) * 2ULL * static_cast<std::size_t>(H) +
+                static_cast<std::size_t>(lo - capture.first) * static_cast<std::size_t>(capture.features.nb[1]);
+    const auto* src =
+        static_cast<const std::byte*>(xa.data) + static_cast<std::size_t>(lo - capture.offset) * static_cast<std::size_t>(xa.nb[1]);
+    CUDA_CHECK(cudaMemcpy2DAsync(dst, static_cast<std::size_t>(capture.features.nb[1]), src,
+                                 static_cast<std::size_t>(xa.nb[1]), 2ULL * static_cast<std::size_t>(H),
+                                 static_cast<std::size_t>(hi - lo), cudaMemcpyDeviceToDevice, device_.stream));
 }
 
 // The GGUF input projection call of a layer's mixer (gdn() and attention() make the same one): its segments, or none
@@ -903,14 +951,15 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
     }
 }
 
-void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject) {
+void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject,
+                          const MixerCapture* capture) {
     if (config_.lossless) { throw std::logic_error("Qwen4Exp forward: the lossless route runs no layer walks"); }
-    layer_mixer_impl(work_, layer, &batch, call_shape(batch), residual, xm, inject);
+    layer_mixer_impl(work_, layer, &batch, call_shape(batch), residual, xm, inject, capture);
 }
 
 template <class A>
 void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
-                               Tensor& residual, Tensor& xm, Tensor& inject) {
+                               Tensor& residual, Tensor& xm, Tensor& inject, const MixerCapture* capture) {
     const auto& block = parameters_.layers[layer];
     if constexpr (kRuns<A>) { wait_layer(*batch, layer); }
     try {
@@ -919,6 +968,9 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
         Tensor xa = mix_impl(a, block.attn_hc, residual, &inject);
         if constexpr (kRuns<A>) {
             if (layer > 0) { capture_hidden(*batch, layer - 1, xa); }
+            if (capture != nullptr) { capture_mixer_input(layer, xa, *capture); }
+        } else {
+            (void)capture;
         }
         Tensor y  = mixer_impl(a, layer, batch, shape, xa, nullptr);
         if constexpr (kRuns<A>) {
@@ -933,7 +985,8 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
     }
 }
 
-void Forward::layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& inject) {
+void Forward::layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& inject,
+                            const MixerCapture* capture) {
     if (config_.lossless) { throw std::logic_error("Qwen4Exp forward: the lossless route runs no layer walks"); }
     if (config_.layer_types.at(layer) == MixerKind::Gdn) {
         throw std::invalid_argument("Qwen4Exp forward: a GDN layer has no K/V-only form");
@@ -946,6 +999,7 @@ void Forward::layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tens
         if (block.ple) { ple_impl(work_, *block.ple, residual, &batch, call_shape(batch)); }
         Tensor xa = mix_impl(work_, block.attn_hc, residual, &inject);
         if (layer > 0) { capture_hidden(batch, layer - 1, xa); }
+        if (capture != nullptr) { capture_mixer_input(layer, xa, *capture); }
         const std::uint32_t compact = config_.compact_layer_indices[layer];
         scan_layer_                 = layer;
         const AttentionCall call{.layer            = kv_.layers.at(compact),
@@ -1332,12 +1386,23 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                    p.projection.weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
             // Q8 (Dense8) and MXFP8 (FP4-Local): the projection writes q/k/v and z to their
             // destinations itself (MXFP8's f16-accumulate-prefill route encodes x in the workspace).
+            // Decode and verification calls take one arithmetic at every width: Flash-Next's [16384,2560] routes do
+            // under A16Only, while Qwen4-35B-A3B's [12288,2048] parent (Qwen3.6-35B's routes) runs another reduction at
+            // one column (DecodeR8Direct) than at 2-96 (split-K MMA), so a row decoded beside others changed its bits;
+            // its column-invariant schedule is that split-K reduction at every width (its one-column instance at T=1).
+            const ops::LinearPolicy policy =
+                T <= kInvariantCallColumns &&
+                        ops::gdn_input_proj_column_invariant_route(p.projection.weight.qtype, p.projection.weight.n,
+                                                                   p.projection.weight.k) &&
+                        p.projection.weight.k != 2560
+                    ? ops::LinearPolicy::A16ColumnInvariant
+                    : ops::LinearPolicy::A16Only;
             if constexpr (kRuns<A>) {
-                ops::gdn_input_proj(x, p.projection.weight, qkv, z, ops::LinearPolicy::A16Only, a, s, dense_routes());
+                ops::gdn_input_proj(x, p.projection.weight, qkv, z, policy, a, s, dense_routes());
             } else {
                 plan_scratch(a, ops::gdn_input_proj_workspace_capacity_bytes(p.projection.weight.qtype,
                                                                              p.projection.weight.n, p.projection.weight.k,
-                                                                             ops::LinearPolicy::A16Only, T, T));
+                                                                             policy, T, T));
             }
         } else {
             Tensor projected = a.alloc(DType::BF16, {C + VW, T});
@@ -1351,7 +1416,8 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     }
     // A verification of at most kGdnReplayConvMaxWidth columns evaluates its convolution and gates inside the
     // recurrence (gated_delta_net_replay_record_conv, the same bits as the composed kernels below; design §19.3.38).
-    const bool replay_conv = shape.verify && shape.width <= ops::kGdnReplayConvMaxWidth && NK == 16 && NV == 48 &&
+    const bool replay_conv = shape.verify && shape.width <= ops::kGdnReplayConvMaxWidth && NK == 16 &&
+                             (NV == 48 || NV == 32) &&
                              DK == 128 && DV == 128;
     // Verification and prefill chunks evaluate the gates once for their recurrence; decode evaluates
     // them inside the recurrent update, except a GGUF import's (its third input holds A itself), whose
@@ -2202,6 +2268,7 @@ ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,
                                 .cpu           = experts_.cpu.empty() ? ops::MoeCpuChannel{} : experts_.cpu.at(layer)};
+    source.shape = p.bank->shape(); // the bank's geometry (Flash-Next's, or Qwen4-35B-A3B's)
     if (!experts_.host_tables.empty()) {
         source.host_records   = nullptr; // the banks hold no records in tier mode
         source.host_table     = experts_.host_tables.at(layer);
@@ -2351,8 +2418,9 @@ void Forward::mtp_block_impl(A& a, const MtpCall* call_ptr, std::int32_t columns
         // With the proposal head's screen bound (--screen-heads artifacts): the rows scored from their 2-bit
         // copy and the near-best ones exactly (ops::screened_head_top), so the draft is the exact head's
         // argmax unless the screen misses it, and a sampled draft's ranks carry exact logits with an
-        // approximate normalizer. Draft-only: verification is unchanged.
-        const bool screened = head.rows && head.screen;
+        // approximate normalizer. Draft-only: verification is unchanged. A head of a width the screen kernels are not
+        // built for drafts from the whole proposal head.
+        const bool screened = head.rows && head.screen && ops::screened_head_width(head.rows->weight.k);
         Tensor drafts = call.drafts;
         Tensor narrow;
         if (!screened) {

@@ -741,7 +741,11 @@ std::vector<Case> cases() {
     add("concentrated, bin beyond the buffer", 1, 1, {120000}, Keys::Concentrated);
     add("concentrated, 6K blocks", 2, 2, {24000, 25000}, Keys::Concentrated);
     add("near ties, 5K blocks", 1, 4, {20000}, Keys::NearTies);
-    // Beyond 262K tokens.
+    // Beyond 262K tokens. First (before a larger context opts the kernel in): Qwen4-35B-A3B's --max-context auto of
+    // 518,592 tokens, whose dynamic shared memory stays just under 48 KiB while the kernel's static shared memory takes
+    // the total past it (the launch failed without the opt-in).
+    auto* window = add("beyond: 129K blocks, dynamic shared memory just under 48 KiB", 1, 2, {518590});
+    window->max_context = 518592;
     auto* far = add("beyond: 131K blocks", 1, 2, {524286});
     far->max_context = 524288 + 1024;
     // Toward YaRN x4's 1M tokens: a ~970K-token prompt (242K blocks) and the last position.

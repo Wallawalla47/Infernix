@@ -45,8 +45,10 @@
 
 namespace {
 
-constexpr std::uint32_t kLayers     = 48;   // Qwen3.8-Flash-Next
-constexpr std::uint32_t kHidden     = 2560;
+// The model's layers and write width (main reads them from the artifact's architecture: Qwen3.8-Flash-Next 48 x 2,560,
+// Qwen4-35B-A3B 40 x 2,048).
+std::uint32_t kLayers = 48;
+std::uint32_t kHidden = 2560;
 constexpr std::uint32_t kMaxContext = 8192;
 constexpr std::uint32_t kNarrow     = 1024; // test_prefill_width_real's chunks, where the route keeps its bits
 constexpr std::uint32_t kGrid       = 3072;
@@ -197,6 +199,10 @@ int main() {
         return 77;
     }
     try {
+        if (infernix::Engine::plan(engine_options(artifact, 512, {})).architecture == "Qwen4MoeForCausalLM") {
+            kLayers = 40;
+            kHidden = 2048;
+        }
         const auto tiny     = write_sidecar("tiny", [](std::uint32_t, int) { return 1e-30; });
         const auto last_mlp = write_sidecar("last_mlp", [](std::uint32_t l, int lane) { return l + 1 == kLayers && lane == 1 ? 1.0 : 0.0; });
         const auto last_att = write_sidecar("last_attn", [](std::uint32_t l, int lane) { return l + 1 == kLayers && lane == 0 ? 1.0 : 0.0; });

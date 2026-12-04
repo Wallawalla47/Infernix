@@ -48,7 +48,7 @@ struct ConstructedQwen4Exp {
     EngineOptions options;
 };
 
-// True when the artifact's text component is Qwen4ExpForCausalLM.
+// True when the artifact's text component is Qwen4ExpForCausalLM or Qwen4MoeForCausalLM (one implementation).
 [[nodiscard]] bool artifact_is_qwen4_exp(const artifact::Reader& reader);
 
 // The DFlash2 companion artifacts beside a Qwen3.8-Flash-Next artifact: the .infernix and .ninfer entries in

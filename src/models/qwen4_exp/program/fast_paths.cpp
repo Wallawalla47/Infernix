@@ -4,6 +4,7 @@
 #include "models/qwen4_exp/program/fast_paths.h"
 
 #include "models/qwen4_exp/config.h"
+#include "infernix/ops/screened_head.h"
 
 #include <algorithm>
 #include <array>
@@ -612,9 +613,12 @@ DenseKernels dense_kernels(QType qtype) noexcept {
 }
 
 std::string describe(const FastPathConfiguration& configuration) {
-    return std::string(dense_name(configuration.dense)) + " dense, " +
-           (configuration.a4_experts ? "4-bit" : "16-bit") + " expert activations, " +
-           kv_name(configuration.kv) + " KV";
+    std::string text = std::string(dense_name(configuration.dense)) + " dense, " +
+                       (configuration.a4_experts ? "4-bit" : "16-bit") + " expert activations, " +
+                       kv_name(configuration.kv) + " KV";
+    // The registry's configurations are Flash-Next's geometry; another is named.
+    if (configuration.hidden != kFlashNextHidden) { text += ", hidden " + std::to_string(configuration.hidden); }
+    return text;
 }
 
 FastPathConfiguration fast_path_configuration(const Config& config, const EngineOptions& options) {
@@ -623,7 +627,8 @@ FastPathConfiguration fast_path_configuration(const Config& config, const Engine
     // codec): it is qualified as bf16.
     return {.dense      = dense_kernels(config.text.dense_format),
             .a4_experts = !config.text.moe.a16_experts,
-            .kv         = options.kv_cache == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : options.kv_cache};
+            .kv         = options.kv_cache == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : options.kv_cache,
+            .hidden     = config.text.hidden_size};
 }
 
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
@@ -696,7 +701,9 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // (--screen-heads) or with a head other than BF16 or row-split q8_g32_fp16 (every non-GGUF recipe
     // stores one of those); qualified, it runs where the loader bound the screen (select_fast_paths).
     case FastPath::ScreenedLmHead:
-        return options.purpose == EnginePurpose::Generation && configuration.dense != DenseKernels::Ggml;
+        // The head widths the screen kernels are built for (ops::screened_head_width: 2,560 and 2,048).
+        return options.purpose == EnginePurpose::Generation && configuration.dense != DenseKernels::Ggml &&
+               ops::screened_head_width(static_cast<std::int32_t>(configuration.hidden));
     // Every Flash-Next artifact's 36 GDN layers.
     case FastPath::Fp16GdnState: return true;
     // Chains whose drafts carry their proposal laws: DFlash2's (--draft-model) and MTP's under
@@ -723,11 +730,12 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     });
 }
 
-bool screened_lm_head_qualified_with(KvCacheStorage kv) noexcept {
+bool screened_lm_head_qualified_with(KvCacheStorage kv, std::uint32_t hidden) noexcept {
     // Packed BF16 KV is qualified as bf16 (fast_path_configuration).
     const KvCacheStorage qualified = kv == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : kv;
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
-        return entry.path == FastPath::ScreenedLmHead && entry.configuration.kv == qualified;
+        return entry.path == FastPath::ScreenedLmHead && entry.configuration.kv == qualified &&
+               entry.configuration.hidden == hidden;
     });
 }
 
@@ -829,7 +837,8 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     out.ggml_experts = !nvfp4 && expert_format != QType::FP8_E4M3FN_B128;
     // Decode: Ornith-122B's W4A8 expert kernels 630 against 906 ms, FP4-Local's CPU team 80,926 against 29,371
     // columns/s (W4A4 banks keep their 4-bit route).
-    out.nvfp4_experts = nvfp4 && !configuration.a4_experts && !expert_a4_narrow;
+    // Flash-Next's 2,560-wide experts only: the W4A8 expert kernels are not qualified at Qwen4-35B-A3B's 2,048 x 512.
+    out.nvfp4_experts = nvfp4 && !configuration.a4_experts && !expert_a4_narrow && configuration.hidden == kFlashNextHidden;
     // Prefill: a GGUF import's dense projections on the 8-bit tiles; not yet measured end to end.
     out.ggml_dense_prefill = ggml_projections != 0;
     // Prefill: FP4-Local's MXFP8 dense on the block-scaled pair; not yet measured end to end.

@@ -1,3 +1,26 @@
+# The Qwen4 tokenizer pipeline against tiktoken ids (Qwen4's reference) on the real tokenizer.json: skips without
+# INFERNIX_TEST_QWEN4_TOKENIZER_DIR (generate_qwen4_tokenizer_golden.py writes the directory from an artifact).
+infernix_add_test(infernix_qwen4_exp_tokenizer_golden_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_tokenizer_golden_real.cpp"
+  LIBRARIES infernix_text infernix::json
+  NEEDS_SOURCE_DIR)
+set_tests_properties(infernix_qwen4_exp_tokenizer_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Qwen4's chat encoding: the compat template through the frontend's renderer and encoder against the reference encoder's
+# text and ids (generate_qwen4_chat_golden.py); skips without INFERNIX_TEST_QWEN4_TOKENIZER_DIR. CPU only.
+infernix_add_test(infernix_qwen4_exp_chat_golden_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_chat_golden_real.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json
+  NEEDS_SOURCE_DIR)
+set_tests_properties(infernix_qwen4_exp_chat_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Qwen4-35B-A3B's default tool-call reading against its release's qwen4_detector.py (generate_qwen4_tool_call_golden.py),
+# fed whole and in pieces; --tolerant-tool-calls reads with Infernix's own parser. CPU only.
+infernix_add_test(infernix_qwen4_exp_tool_calls_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_tool_calls.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json
+  NEEDS_SOURCE_DIR)
+
 infernix_add_test(infernix_qwen4_exp_expert_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
   LIBRARIES infernix_qwen4_exp_calibrated_order

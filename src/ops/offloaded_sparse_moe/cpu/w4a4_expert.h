@@ -36,9 +36,9 @@ inline constexpr int kDefaultPrefetchBytes = 2048;
 static_assert(kRecordBytes == 675 * 4096);
 
 // The expert geometries this Op computes in the `nvfp4_expert_rg16_v1` layout: Qwen3.8-Flash-Next's
-// H 2560 / I 640 (every bank and arithmetic; the constants above), and Qwen3.5-122B-A10B's
-// H 3072 / I 1024 (W4A16 banks only: the exact narrow, wide and CPU routes, the A4 residual wide routes
-// and the reference route).
+// H 2560 / I 640 (every bank and arithmetic; the constants above), Qwen3.5-122B-A10B's H 3072 / I 1024 and
+// Qwen4-35B-A3B's H 2048 / I 512 (W4A16 banks: the exact narrow, wide and CPU routes, the A4 residual and 8-bit
+// wide routes and the reference route; Qwen4-35B-A3B's narrow jobs also take the tensor-core narrow kernels).
 // The record is the gate/up matrix (2I rows, interleaved gate/up, of H) then the down matrix
 // (H rows of I), each as row-group-major 144-byte units.
 template <int Hidden, int Intermediate>
@@ -59,8 +59,10 @@ struct ExpertGeometry {
 };
 using FlashNextExperts   = ExpertGeometry<kHidden, kIntermediate>;
 using Qwen3_5_122BExperts = ExpertGeometry<3072, 1024>;
+using Qwen4_35BExperts    = ExpertGeometry<2048, 512>;
 static_assert(FlashNextExperts::kRecordBytes == kRecordBytes);
 static_assert(Qwen3_5_122BExperts::kRecordBytes == 5308416);
+static_assert(Qwen4_35BExperts::kRecordBytes == 1769472 && Qwen4_35BExperts::kRecordBytes % 4096 == 0);
 
 // A bank's expert geometry at run time (MoeExpertSource::shape, the CPU engine's options).
 struct ExpertShape {
@@ -116,11 +118,18 @@ template <class Geometry>
 inline constexpr ExpertShape kShapeOf{Geometry::kHidden, Geometry::kIntermediate};
 inline constexpr ExpertShape kFlashNextShape    = kShapeOf<FlashNextExperts>;
 inline constexpr ExpertShape kQwen3_5_122BShape = kShapeOf<Qwen3_5_122BExperts>;
+inline constexpr ExpertShape kQwen4_35BShape    = kShapeOf<Qwen4_35BExperts>;
 // The largest registered hidden size (host buffers sized for any bank).
 inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 
 [[nodiscard]] constexpr bool registered_shape(const ExpertShape& shape) {
-    return shape == kFlashNextShape || shape == kQwen3_5_122BShape;
+    return shape == kFlashNextShape || shape == kQwen3_5_122BShape || shape == kQwen4_35BShape;
+}
+
+// Whether W4A16 narrow jobs of `shape` take the tensor-core narrow kernels (narrow_a16_mma.cuh, narrow_rows_a16.cuh)
+// rather than Qwen3.5-122B-A10B's narrow ring.
+[[nodiscard]] constexpr bool nmma_shape(const ExpertShape& shape) {
+    return shape == kFlashNextShape || shape == kQwen4_35BShape;
 }
 
 // Calls f.template operator()<Geometry>() with the geometry of `shape`, which the caller has checked
@@ -128,6 +137,14 @@ inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 template <class F>
 decltype(auto) with_expert_geometry(const ExpertShape& shape, F&& f) {
     if (shape == kQwen3_5_122BShape) { return f.template operator()<Qwen3_5_122BExperts>(); }
+    if (shape == kQwen4_35BShape) { return f.template operator()<Qwen4_35BExperts>(); }
+    return f.template operator()<FlashNextExperts>();
+}
+
+// with_expert_geometry for the tensor-core narrow kernels' geometries (nmma_shape).
+template <class F>
+decltype(auto) with_nmma_geometry(const ExpertShape& shape, F&& f) {
+    if (shape == kQwen4_35BShape) { return f.template operator()<Qwen4_35BExperts>(); }
     return f.template operator()<FlashNextExperts>();
 }
 

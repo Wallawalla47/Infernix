@@ -860,15 +860,22 @@ ScoreTiles score_tiles(std::int32_t begin, std::int32_t columns, std::int32_t wi
     return tiles;
 }
 
-// Opts a kernel into `bytes` of dynamic shared memory beyond the default 48 KiB, once per size.
+// Opts a kernel into `bytes` of dynamic shared memory where that and its static shared memory pass the default 48 KiB
+// (the default limit covers both: a dynamic size just under 48 KiB, Qwen4-35B-A3B's selection at a 518,592-token
+// context, failed its launch without the opt-in). `reserved`: the largest size already checked.
 template <class Kernel>
 void reserve_shared(Kernel kernel, std::size_t bytes, std::atomic<std::size_t>& reserved) {
-    if (bytes <= 48 * 1024 || bytes <= reserved.load(std::memory_order_acquire)) { return; }
-    int device = 0, limit = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    require(bytes <= static_cast<std::size_t>(limit), "max_context needs more shared memory than a CTA has");
-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+    if (bytes <= reserved.load(std::memory_order_acquire)) { return; }
+    cudaFuncAttributes attributes{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
+    if (bytes + attributes.sharedSizeBytes > 48 * 1024) {
+        int device = 0, limit = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+        require(bytes + attributes.sharedSizeBytes <= static_cast<std::size_t>(limit),
+                "max_context needs more shared memory than a CTA has");
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+    }
     std::size_t seen = reserved.load(std::memory_order_relaxed);
     while (seen < bytes && !reserved.compare_exchange_weak(seen, bytes, std::memory_order_acq_rel)) {}
 }

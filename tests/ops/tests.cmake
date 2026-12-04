@@ -100,11 +100,12 @@ set_tests_properties(infernix_offloaded_moe_a8_wide_test PROPERTIES TIMEOUT 900)
 infernix_add_family_op_test(infernix_offloaded_moe_fp8_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_fp8.cu"
   LIBRARIES infernix_ops)
-# Qwen3.5-122B-A10B's expert geometry (H 3072, I 1024) through the layer route (frames, zero-copy,
-# staged, forked and CPU-served misses; narrow and wide widths) against the exact host expert, bit for
-# bit, and its combine against the FP64 formula.
-infernix_add_family_op_test(infernix_offloaded_moe_qwen3_5_122b_test FAMILY offloaded_moe
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_qwen3_5_122b.cu"
+# The expert geometries beside Flash-Next's, Qwen3.5-122B-A10B's (H 3072, I 1024) and Qwen4-35B-A3B's (H 2048,
+# I 512), through the layer route (resident in a device bank, frames, zero-copy, staged, forked and CPU-served
+# misses; narrow and wide widths) against the exact host expert, bit for bit, and its combine against the FP64
+# formula.
+infernix_add_family_op_test(infernix_offloaded_moe_geometries_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_geometries.cu"
   LIBRARIES infernix_ops)
 # The shared expert as the call's last job on NVFP4 banks at Flash-Next's geometry (NVIDIA's NVFP4-QAD) in every
 # arithmetic its artifacts run (W4A4; --a16-activations' W4A16 exact; expert-a4-residual's terms; --a8-activations'

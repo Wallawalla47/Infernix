@@ -471,7 +471,9 @@ runs the path's exact counterpart. Qwen3.8-Flash-Next has three of the request-c
 below and its own kernel paths, among them `expert-a4-residual`
 (`models/qwen4_exp/program/fast_paths.cpp` lists their configurations). Since 2026-10-18 a
 registration follows the kernels (6.1, items 1-4): the entries name the gate and the timing each
-configuration takes.
+configuration takes. A Qwen4Exp configuration includes the model geometry (its hidden width): every listed one is
+Flash-Next's (2560), and Qwen4-35B-A3B (2048) runs other instances of the kernels, so it has no qualified
+configuration yet and runs every path's exact counterpart.
 
 **Re-scored under the single budgets (2026-10-16).** Every saved gate run in `profiles/quality`
 was decided again by `fast_path_gate.py` with that day's budgets. Every registered configuration

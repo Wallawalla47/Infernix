@@ -374,9 +374,10 @@ void launch_hidden(const Tensor& hidden, const Weight& head, std::int32_t valid_
 
 void linear_topk_q8_m64_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
-    // Qwen3.8-27B's heads (5120) and Qwen3.8-Flash-Next's (2560).
+    // Qwen3.8-27B's heads (5120), Qwen3.8-Flash-Next's (2560) and Qwen4-35B-A3B's (2048).
     if (hidden.ne[0] == 5120) { return launch_hidden<5120>(hidden, head, valid_rows, workspace, stream); }
     if (hidden.ne[0] == 2560) { return launch_hidden<2560>(hidden, head, valid_rows, workspace, stream); }
+    if (hidden.ne[0] == 2048) { return launch_hidden<2048>(hidden, head, valid_rows, workspace, stream); }
     throw std::invalid_argument("linear_topk: unregistered hidden width");
 }
 } // namespace infernix::ops::detail

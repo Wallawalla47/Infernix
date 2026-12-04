@@ -1,4 +1,4 @@
-"""The 2-bit screens of a Qwen3.8-Flash-Next (Qwen4Exp) artifact's heads (``--screen-heads``).
+"""The 2-bit screens of a Qwen4 artifact's heads (``--screen-heads``): Qwen3.8-Flash-Next and Qwen4-35B-A3B.
 
 A screened head (include/infernix/ops/screened_head.h) scores every row of a head from its 2-bit copy
 and computes only the near-best rows with the head itself. Two copies, both ``q2_g64_fp16`` in
@@ -33,8 +33,11 @@ def add_screen_heads(recipe: Recipe) -> None:
     proposal head."""
 
     model = recipe.model
-    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("--screen-heads screens a Qwen3.8-Flash-Next (Qwen4Exp) artifact's heads")
+    # The engine's screen kernels are built at 2,560 and 2,048 (ops::screened_head_width): Flash-Next's heads
+    # (Qwen4ExpForCausalLM) and Qwen4-35B-A3B's (Qwen4MoeForCausalLM).
+    if model.config.get("architectures") not in (["Qwen4ExpForCausalLM"], ["Qwen4MoeForCausalLM"]):
+        raise ValueError("--screen-heads screens a Qwen4 artifact's heads (Qwen4ExpForCausalLM or "
+                         "Qwen4MoeForCausalLM)")
     if OUTPUT_HEAD in model.parameters or PROPOSAL_HEAD in model.parameters:
         raise ValueError("the head screens are already configured")
     head = model.parameters.get("text/output_head")

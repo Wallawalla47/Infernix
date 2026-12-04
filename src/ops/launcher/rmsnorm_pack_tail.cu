@@ -7,7 +7,8 @@
 namespace infernix::ops::detail {
 namespace {
 
-// Five BF16 pairs per thread at 5120 and 2560, four at 3072 (twelve warps) and at 2304 (nine warps).
+// Five BF16 pairs per thread at 5120 and 2560, four at 3072 (twelve warps), at 2304 (nine warps) and at 2048 (eight
+// warps).
 template <int Rows, int Threads>
 void launch(const Tensor& input, const Tensor& weight, Tensor& output, cudaStream_t stream) {
     const dim3 grid(input.ne[1] - 1, input.ne[2]);
@@ -29,6 +30,8 @@ void rmsnorm_pack_tail_launch(const Tensor& input, const Tensor& weight, Tensor&
         launch<3072, 384>(input, weight, output, stream);
     } else if (input.ne[0] == 2304) {
         launch<2304, 288>(input, weight, output, stream);
+    } else if (input.ne[0] == 2048) {
+        launch<2048, 256>(input, weight, output, stream);
     } else {
         launch<2560, 256>(input, weight, output, stream);
     }

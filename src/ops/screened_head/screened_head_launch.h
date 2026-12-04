@@ -3,6 +3,7 @@
 // Private launch declarations of the screened-head Ops (include/infernix/ops/screened_head.h).
 
 #include "core/tensor.h"
+#include "infernix/ops/screened_head.h"
 
 #include <cuda_runtime.h>
 
@@ -10,7 +11,6 @@
 
 namespace infernix::ops::detail::screened_head {
 
-inline constexpr std::int32_t kHidden     = 2560; // the head width the screen kernel is built for
 inline constexpr std::int32_t kListLength = 8;    // screen candidates kept per CTA and column
 inline constexpr std::int32_t kMaxGrid    = 256;  // screen CTAs at most (one per SM)
 

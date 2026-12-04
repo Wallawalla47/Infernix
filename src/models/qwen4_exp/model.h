@@ -51,6 +51,9 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] std::span<const ExpertBank> expert_banks() const noexcept { return banks_; }
+    // LoadOptions::resident_experts: every routed bank is device-resident (its planes' device_records in VRAM, no host
+    // records), read in place by the Program's resident expert mode.
+    [[nodiscard]] bool resident_experts() const noexcept { return options_.resident_experts; }
     // With MoeConfig::shared_bank: each layer's shared expert, one device-resident record of its routed bank's layout
     // and arithmetic (empty otherwise).
     [[nodiscard]] std::span<const ExpertBank> shared_expert_banks() const noexcept { return shared_banks_; }
@@ -113,7 +116,7 @@ private:
           std::optional<qwen3_5::VisionOverlayAssets> overlay_vision, artifact::MaterializedArtifact backing,
           std::optional<ExpertStore> expert_store, std::optional<artifact::MaterializedArtifact> draft_backing,
           PackedWeights packed, CsfTables csf_tables, std::vector<ExpertBank> shared_banks,
-          std::vector<std::vector<float>> shared_multipliers);
+          std::vector<std::vector<float>> shared_multipliers, std::vector<std::vector<float>> bank_multipliers);
 
     // Borrowers are declared after the backing they view, so they are destroyed first.
     artifact::MaterializedArtifact backing_;
@@ -124,6 +127,7 @@ private:
     LoadOptions options_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    std::vector<std::vector<float>> bank_multipliers_; // resident banks' multipliers (LoadOptions::resident_experts) back banks_
     std::vector<ExpertBank> banks_;
     CsfTables csf_tables_; // banks_' CSF tables
     std::vector<std::vector<float>> shared_multipliers_; // back shared_banks_' planes

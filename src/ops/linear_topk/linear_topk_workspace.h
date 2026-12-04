@@ -21,6 +21,7 @@ inline constexpr std::int32_t kLinearTopKOptimizedRows   = 131072;
 inline constexpr std::int32_t kLinearTopKHidden          = 5120;
 inline constexpr std::int32_t kLinearTopKFlashNextHidden = 2560;
 inline constexpr std::int32_t kLinearTopK122BHidden      = 3072;
+inline constexpr std::int32_t kLinearTopK35BHidden       = 2048; // Qwen4-35B-A3B's Q8 and Q4 heads
 
 struct LinearTopKWorkspace {
     std::int32_t tile_columns = 0;

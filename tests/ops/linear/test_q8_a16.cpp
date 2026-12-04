@@ -42,6 +42,10 @@ constexpr std::array kGeometries{
     Geometry{6144, 2560, 367U},  Geometry{10240, 2560, 373U}, Geometry{12288, 2560, 379U},
     // A DSpine drafter's attention output (n5120_k6144's schedules).
     Geometry{5120, 4096, 389U},
+    // Qwen4-35B-A3B's Dense8 problems on Flash-Next's routes at its widths: hyper-connection down (+inject), final
+    // mixer down, hyper-connection up, shared expert down, the MTP projections, the DFlash2 feature projection.
+    Geometry{260, 8192, 491U},   Geometry{256, 8192, 499U},   Geometry{8192, 256, 503U},
+    Geometry{2048, 512, 509U},   Geometry{2048, 2048, 521U},  Geometry{2048, 10240, 523U},
     // An unregistered geometry on the runtime-shape route (predicated SIMT, then MMA tiles).
     Geometry{2560, 4096, 331U}};
 
@@ -134,6 +138,10 @@ int q8_a16_column_invariance() {
           std::pair{Geometry{2560, 640, 439U}, 16},   std::pair{Geometry{12800, 2560, 443U}, 8},
           std::pair{Geometry{13952, 2560, 449U}, 8},  std::pair{Geometry{2560, 2560, 457U}, 8},
           std::pair{Geometry{2560, 12800, 461U}, 8}, std::pair{Geometry{2304, 9216, 467U}, 8},
+          std::pair{Geometry{260, 8192, 541U}, 64},  std::pair{Geometry{256, 8192, 547U}, 64},
+          std::pair{Geometry{8192, 256, 557U}, 8},   std::pair{Geometry{2048, 512, 563U}, 8},
+          std::pair{Geometry{2048, 2048, 569U}, 8},  std::pair{Geometry{2048, 10240, 571U}, 8},
+          std::pair{Geometry{2048, 4096, 577U}, 8},
           std::pair{Geometry{2560, 4096, 409U}, 8}}) {
         const auto host = make_q8_g32_fp16_weight(shape.n, shape.k, shape.seed);
         std::vector<std::uint16_t> activation(static_cast<std::size_t>(shape.k) * kColumns);

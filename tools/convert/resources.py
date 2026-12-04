@@ -178,6 +178,27 @@ def _normalize_added_decoder(tokenizer: dict, config: dict) -> bool:
     return True
 
 
+# The added tokens the Qwen frontend reads as text: its output markers (the reasoning close, the tool-call opener) and
+# their partners. Qwen3.5/3.6/3.8 store them non-special; Qwen4's tokenizer-compat files mark them special (its encoder
+# keeps data from becoming control tokens instead), with the same ids.
+QWEN_TEXT_MARKERS = ("<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>")
+
+
+def _normalize_text_markers(tokenizer: dict, config: dict) -> bool:
+    """Store the Qwen text markers as added non-special tokens, the form the Qwen frontend's output phases and tool
+    grammars read (generation and constraints treat them as text). Returns True if a flag changed."""
+    changed = False
+    for token in tokenizer.get("added_tokens", []):
+        if token.get("content") in QWEN_TEXT_MARKERS and token.get("special") is not False:
+            token["special"] = False
+            changed = True
+    for token in (config.get("added_tokens_decoder") or {}).values():
+        if isinstance(token, dict) and token.get("content") in QWEN_TEXT_MARKERS and token.get("special") is not False:
+            token["special"] = False
+            changed = True
+    return changed
+
+
 def _normalize_prefix_semantics(config: dict) -> bool:
     """Ensure the Qwen3.5 prefix-semantics invariants in tokenizer_config.json.
 
@@ -289,6 +310,10 @@ def _apply_qwen_normalizers(tokenizer_json: dict, tokenizer_config: dict, payloa
             flush=True,
         )
     config_changed = False
+    if _normalize_text_markers(tokenizer_json, tokenizer_config):
+        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
+        print("normalized the Qwen text markers (<think>, </think>, tool tags) to added non-special tokens", flush=True)
+        config_changed = True
     if _normalize_added_decoder(tokenizer_json, tokenizer_config):
         print(
             "built tokenizer_config.json added_tokens_decoder "

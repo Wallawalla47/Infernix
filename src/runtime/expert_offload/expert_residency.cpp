@@ -138,6 +138,20 @@ ExpertResidency::ExpertResidency(const ExpertLayout& layout, std::vector<const s
     table_dirty_ = false;
 }
 
+ExpertResidency::ExpertResidency(Resident, const ExpertLayout& layout) : layout_(layout), resident_(true) {
+    experts_ = layout.experts;
+    layers_  = layout.layers;
+    top_k_   = layout.top_k;
+    const std::size_t keys = static_cast<std::size_t>(layers_) * experts_;
+    table_device_ = DeviceBuffer(keys * sizeof(std::int32_t));
+    table_host_   = PinnedHostBuffer(keys * sizeof(std::int32_t));
+    std::fill_n(static_cast<std::int32_t*>(table_host_.data()), keys, -1);
+    table_device_.copy_from_host(table_host_.data(), keys * sizeof(std::int32_t));
+    routed_by_layer_.assign(layers_, 0);
+    hits_by_layer_.assign(layers_, 0);
+    table_dirty_ = false;
+}
+
 ExpertResidency::~ExpertResidency() {
     if (copy_stream_ != nullptr) { (void)cudaStreamSynchronize(copy_stream_); }
     if (expand_stream_ != nullptr) {
@@ -163,7 +177,7 @@ ExpertResidency::~ExpertResidency() {
 
 void ExpertResidency::set_csf(std::vector<ops::offloaded_moe::csf::BankTables> tables,
                               const ops::offloaded_moe::ExpertShape& shape) {
-    if (tables.size() != layers_ || !in_flight_.empty() || stats_.promotions != 0 || tier_ != nullptr ||
+    if (resident_ || tables.size() != layers_ || !in_flight_.empty() || stats_.promotions != 0 || tier_ != nullptr ||
         !ops::offloaded_moe::registered_shape(shape)) {
         throw std::logic_error("expert residency: CSF banks are set once, in full mode, before any promotion");
     }
@@ -231,6 +245,7 @@ std::vector<std::uint32_t> ExpertResidency::split_frames(std::uint32_t frames) c
 
 ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram,
                                                 std::optional<GrowthLimit> limit) {
+    if (resident_) { throw std::logic_error("expert residency: resident banks have no frames to size"); }
     Resize out;
     for (const auto& pool : pools_) {
         if (pool.controller->loaned_frames() != 0) {
@@ -263,6 +278,7 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
 
 ExpertResidency::Shrink ExpertResidency::shrink_bytes(std::uint64_t bytes, cudaStream_t compute, VramBudgetSource& vram) {
     Shrink out;
+    if (resident_) { return out; }
     out.frames = frames();
     for (const auto& pool : pools_) {
         if (pool.controller->loaned_frames() != 0) {
@@ -384,7 +400,7 @@ void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t
 }
 
 void ExpertResidency::attach_tier(HostExpertTier* tier, bool exclusive) {
-    if (tier_ != nullptr || tier == nullptr || round_ != 0) { throw std::logic_error("expert residency: tier attached twice or late"); }
+    if (tier_ != nullptr || tier == nullptr || round_ != 0 || resident_) { throw std::logic_error("expert residency: tier attached twice or late"); }
     tier_      = tier;
     exclusive_ = exclusive;
     const std::size_t keys = static_cast<std::size_t>(layers_) * experts_;
@@ -631,7 +647,7 @@ void ExpertResidency::upload_table(cudaStream_t compute) {
 }
 
 void ExpertResidency::tier_step(cudaStream_t compute) {
-    if (tier_ == nullptr) { return; }
+    if (tier_ == nullptr || resident_) { return; }
     tier_->end_round();
     tier_->begin_round(0);
     dirty_.clear();
@@ -653,6 +669,7 @@ void ExpertResidency::freeze(cudaStream_t compute) {
 }
 
 void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walking, std::uint32_t stream_slots) {
+    if (resident_) { return; }
     const nvtx::ScopedRange range(nvtx::Name::ResidencyBeforeRound, nvtx::Category::Moe);
     decode_round_ = landing;
     if (!frozen_ && freeze_after_ >= 0 && round_ >= static_cast<std::uint64_t>(freeze_after_)) { freeze(compute); }
@@ -743,6 +760,7 @@ void ExpertResidency::release_reservations() {
 }
 
 void ExpertResidency::publish_promotions() {
+    if (resident_) { return; }
     sync_copies();
     publish_landed();
 }
@@ -775,6 +793,7 @@ void ExpertResidency::publish_landed() {
 }
 
 void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t columns) {
+    if (resident_) { return; }
     const std::size_t used = static_cast<std::size_t>(top_k_) * static_cast<std::size_t>(columns);
     if (used > route_stride_) { throw std::logic_error("expert residency: round exceeds the route log"); }
     // Only the round's columns of each layer's log.
@@ -790,11 +809,13 @@ void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t 
 
 void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, std::size_t per_layer_budget,
                                   std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
+    if (resident_) { return; }
     const RoundPart part{.columns = columns, .budget = per_layer_budget};
     finish_round(compute, {&part, 1}, live, lanes);
 }
 
 void ExpertResidency::after_parts(cudaStream_t compute, std::span<const RoundPart> parts) {
+    if (resident_) { return; }
     if (parts.size() < 2 || landing_per_layer_ > 0 ||
         std::any_of(parts.begin(), parts.end(), [](const RoundPart& p) { return p.columns <= 0; })) {
         throw std::invalid_argument(
@@ -1018,6 +1039,7 @@ void ExpertResidency::adaptive_round(const std::int32_t* routes, std::size_t use
 }
 
 void ExpertResidency::seed_prompt(std::span<const std::uint32_t> uses, double scale) {
+    if (resident_) { return; }
     if (uses.size() != static_cast<std::size_t>(layers_) * experts_) {
         throw std::invalid_argument("expert residency: prompt uses have another key count");
     }
@@ -1122,13 +1144,15 @@ std::size_t ExpertResidency::lend_pool() const noexcept {
 }
 
 std::uint64_t ExpertResidency::lendable_bytes() const noexcept {
+    if (pools_.empty()) { return 0; } // resident: nothing to lend
     const Pool& pool = pools_[lend_pool()];
     return static_cast<std::uint64_t>(pool_lendable(pool)) * pool.pitch;
 }
 
-std::uint64_t ExpertResidency::lend_pitch() const noexcept { return pools_[lend_pool()].pitch; }
+std::uint64_t ExpertResidency::lend_pitch() const noexcept { return pools_.empty() ? 0 : pools_[lend_pool()].pitch; }
 
 std::uint64_t ExpertResidency::lend_capacity_bytes() const noexcept {
+    if (pools_.empty()) { return 0; }
     const Pool& pool = pools_[lend_pool()];
     return static_cast<std::uint64_t>(pool.frames - pool.frames / 4) * pool.pitch;
 }
@@ -1144,7 +1168,7 @@ ExpertResidency::LendCapacity ExpertResidency::lend_capacity(std::uint32_t frame
 }
 
 std::uint32_t ExpertResidency::lend_layers() const noexcept {
-    return static_cast<std::uint32_t>(pools_[lend_pool()].layers.size());
+    return pools_.empty() ? 0U : static_cast<std::uint32_t>(pools_[lend_pool()].layers.size());
 }
 
 std::uint32_t ExpertResidency::apply_moves(Pool& pool, cudaStream_t compute) {
@@ -1171,6 +1195,7 @@ std::uint32_t ExpertResidency::apply_moves(Pool& pool, cudaStream_t compute) {
 
 ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStream_t compute,
                                                   std::span<const cudaStream_t> writers) {
+    if (pools_.empty()) { throw std::logic_error("expert residency: no frames to lend"); }
     const std::size_t p = lend_pool();
     Pool& pool          = pools_[p];
     const auto count    = static_cast<std::uint32_t>((bytes + pool.pitch - 1) / pool.pitch);

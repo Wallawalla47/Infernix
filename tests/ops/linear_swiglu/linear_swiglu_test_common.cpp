@@ -309,15 +309,25 @@ void validate_profile(const Profile& profile) {
                                      profile.input_rows == 2304 && profile.output_rows == 6912;
     const bool q8_flash_next = profile.qtype == QType::Q8_G32_FP16 && profile.gate_up_rows == 1280 &&
                                profile.input_rows == 2560 && profile.output_rows == 640;
-    const bool nvfp4 = profile.qtype == QType::NVFP4 && profile.gate_up_rows == 34816 &&
-                       profile.input_rows == 5120 && profile.output_rows == 17408;
+    // Qwen4-35B-A3B's shared expert.
+    const bool q8_qwen4_35b = profile.qtype == QType::Q8_G32_FP16 && profile.gate_up_rows == 1024 &&
+                              profile.input_rows == 2048 && profile.output_rows == 512;
+    const bool nvfp4_27b = profile.qtype == QType::NVFP4 && profile.gate_up_rows == 34816 &&
+                           profile.input_rows == 5120 && profile.output_rows == 17408;
+    // Qwen4-35B-A3B's DFlash2 drafter's NVFP4 gate/up (A16 only).
+    const bool nvfp4_qwen4_35b_dflash2 = profile.qtype == QType::NVFP4 && profile.gate_up_rows == 12288 &&
+                                         profile.input_rows == 2048 && profile.output_rows == 6144;
+    const bool nvfp4 = nvfp4_27b || nvfp4_qwen4_35b_dflash2;
+    if (nvfp4_qwen4_35b_dflash2 && profile.activation_compute != ActivationCompute::A16) {
+        throw std::invalid_argument("linear_swiglu test: the NVFP4 drafter gate/up runs A16 only");
+    }
     const bool fp8 = profile.qtype == QType::FP8_E4M3FN_ROW_BF16 && profile.gate_up_rows == 34816 &&
                      profile.input_rows == 5120 && profile.output_rows == 17408;
     // Qwen3.5-122B-A10B's per-row FP8 shared expert (A16 and column-invariant routes only).
     const bool fp8_122b_shared = profile.qtype == QType::FP8_E4M3FN_ROW_F32 && profile.gate_up_rows == 2048 &&
                                  profile.input_rows == 3072 && profile.output_rows == 1024;
     if ((!q4 && !q8_companion && !q8_dflash2 && !q8_flash_next_dflash2 && !q8_122b_dflash2 && !q8_inkling2_dflash2 &&
-         !q8_flash_next && !nvfp4 && !fp8 && !fp8_122b_shared) ||
+         !q8_flash_next && !q8_qwen4_35b && !nvfp4 && !fp8 && !fp8_122b_shared) ||
         profile.gate_up_rows != 2 * profile.output_rows) {
         throw std::invalid_argument("linear_swiglu test: profile is not registered");
     }

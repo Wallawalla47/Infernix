@@ -50,7 +50,7 @@ void bf16_rescore(const Tensor& x, const void* head_rows, std::int32_t vocab_row
                   const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap, float* logits,
                   cudaStream_t stream) {
     const Bf16A16Operands p{static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(head_rows),
-                            columns * cap, kHidden, columns};
+                            columns * cap, x.ne[0], columns};
     launch_bf16_a16_sliced_k_mma<HeadSchedule>(p, ListedRowsOutput{logits, vocab_rows, entries, counts, cap},
                                                LinearIdentityEpilogue{}, stream, pdl::Dependency::Programmatic);
 }

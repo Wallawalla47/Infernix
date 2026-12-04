@@ -10979,7 +10979,7 @@ dispatched entries only (2026-11-07): a masked call (MoeColumnMask, a verificati
 not dispatch its masked columns' entries, and the map built over every output row read stale entries past the
 dispatched ones, which faulted on the Qwen3.5-122B-A10B's fixed MTP rounds of a 16-column copy window and moved
 live slots' rows (live outputs wrong by up to 6x their norm). The map is cleared to -1, holds the entries up to the
-furthest job's end, and a masked slot stores nothing; test_offloaded_moe_qwen3_5_122b's masked case runs the
+furthest job's end, and a masked slot stores nothing; test_offloaded_moe_geometries' masked case runs the
 two-term route (live entries within its unmasked bounds, masked ones never written).
 
 *Two terms first (2026-10-14/15).* `test_offloaded_moe_wide` against the exact arithmetic: mean

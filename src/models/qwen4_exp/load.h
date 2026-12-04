@@ -1,9 +1,11 @@
 #pragma once
 
+#include "models/qwen3_5/execution/vision_tower.h"
 #include "models/qwen4_exp/model.h"
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace infernix::artifact {
 class Reader;
@@ -34,6 +36,11 @@ public:
     [[nodiscard]] bool has_output_head_screen() const;
     // LoadOptions::ablate: the sidecar read at planning (null without --ablate), so a plan counts its direction.
     [[nodiscard]] const AblateSidecarBinding* ablate() const;
+    // The vision linears as they will run (stored format, a load-time bf16_p12 packing included; fused QKV rows;
+    // policy), so a resident Program plans its Vision encode window before the weights load (design §15B); none
+    // without the vision tower. And an offloaded tower's staging bytes (0 when the tower is device-resident).
+    [[nodiscard]] std::optional<qwen3_5::execution::VisionPassGeometry> vision_pass_geometry() const;
+    [[nodiscard]] std::uint64_t vision_staging_bytes() const;
     // The Host memory the pinned block must leave free at materialization, and the pins the
     // caller makes after it (both checked before anything is read).
     void set_host_reserve(std::uint64_t reserve_bytes, std::uint64_t later_pinned_bytes);

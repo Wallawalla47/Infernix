@@ -121,6 +121,10 @@ struct PreprocessStats {
 // The side of one merged image token's square in pixels (merged_token_image_pixels() is its square).
 [[nodiscard]] std::uint32_t merged_token_image_edge();
 [[nodiscard]] std::uint64_t merged_token_video_pixels();
+// The {height, width} a video of `frames` sampled frames of height x width is resized to: transformers'
+// Qwen3VLVideoProcessor smart_resize at the vision factor (32) between the volume budgets min_pixels and max_pixels.
+[[nodiscard]] std::pair<int, int> video_resize_target(int frames, int height, int width, std::uint64_t min_pixels,
+                                                      std::uint64_t max_pixels);
 
 struct ProcessorOptions {
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
@@ -139,6 +143,10 @@ struct ProcessorOptions {
     double video_fps                       = 2.0;
     int video_min_frames                   = 4;
     int video_max_frames                   = 768;
+    // A video's per-frame groups replace only the template's <|video_pad|>, inside its own <|vision_start|> ...
+    // <|vision_end|> (Qwen4VLProcessor: processing_qwen4.py splices the pad alone), rather than the whole wrapper
+    // (Qwen3VLProcessor up to transformers 5.9, the Qwen3.5 family's processor).
+    bool video_keeps_wrapper = false;
 };
 
 struct ProcessedInput {

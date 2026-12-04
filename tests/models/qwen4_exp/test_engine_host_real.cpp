@@ -12,6 +12,7 @@
 // them. Each start's time and the records it read and kept are printed. Skips (77) without the artifact.
 
 #include "infernix/engine.h"
+#include "resident_experts.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -106,6 +107,9 @@ int main() {
         return 77;
     }
     try {
+        // Resident experts (Qwen4-35B-A3B) have no RAM expert tier: no records to read or keep, so only the tokens and the
+        // host's release are checked.
+        const bool offloaded = !infernix::test::resident_experts(base_options(artifact));
         const Tokens prompt = synthetic_tokens(1500, 21);
         Outputs reference;
         Start fresh;
@@ -126,14 +130,14 @@ int main() {
                   "B's sampled tokens equal A's (" + first_difference(got.sampled, reference.sampled) + ")");
             (void)engine.generate(engine.prepare_tokens(synthetic_tokens(4000, 22)), request(0.0F, 0, 8));
         }
-        check(b.read > 0 && b.kept == 0, "B on a new host reads every record");
+        if (offloaded) { check(b.read > 0 && b.kept == 0, "B on a new host reads every record"); }
         // Without a host the start's own pool (HostExpertTier::fill_pool) reads most records while their slots are
         // page-locked, and the tier keeps them: A reads as many records in its start as B does.
         const std::uint64_t a_total = fresh.read + fresh.kept;
-        check(fresh.kept > 0 && 100 * a_total >= 99 * b.read && 100 * a_total <= 101 * b.read,
+        check(!offloaded || (fresh.kept > 0 && 100 * a_total >= 99 * b.read && 100 * a_total <= 101 * b.read),
               "A keeps the records its own pool read (" + std::to_string(fresh.kept) + " kept, " +
                   std::to_string(fresh.read) + " read, against B's " + std::to_string(b.read) + ")");
-        check(host.kept_bytes() > 0, "the host keeps B's slots");
+        check(!offloaded || host.kept_bytes() > 0, "the host keeps B's slots");
         {
             infernix::EngineOptions options        = base_options(artifact);
             options.max_concurrency                = 2;
@@ -141,21 +145,21 @@ int main() {
             options.speculative.draft_tokens       = 3;
             infernix::Engine engine(std::move(options), host);
             const Start c = report("C (two lanes, MTP)", engine);
-            check(2 * c.kept > b.read, "C keeps most of B's records (" + std::to_string(c.kept) + " of " + std::to_string(b.read) + ")");
+            check(!offloaded || 2 * c.kept > b.read, "C keeps most of B's records (" + std::to_string(c.kept) + " of " + std::to_string(b.read) + ")");
             const Tokens out = engine.generate(engine.prepare_tokens(prompt), request(0.0F, 0, 16)).generated_token_ids;
             check(out.size() == 16, "C serves a request");
         }
         {
             infernix::Engine engine(base_options(artifact), host);
             const Start d = report("D (A's options)", engine);
-            check(2 * d.kept > b.read && d.read < d.kept,
+            check(!offloaded || (2 * d.kept > b.read && d.read < d.kept),
                   "D keeps most records and reads fewer (" + std::to_string(d.kept) + " kept, " + std::to_string(d.read) + " read)");
             const Outputs got = run(engine, prompt);
             check(got.greedy == reference.greedy, "D's greedy tokens equal A's (" + first_difference(got.greedy, reference.greedy) + ")");
             check(got.sampled == reference.sampled,
                   "D's sampled tokens equal A's (" + first_difference(got.sampled, reference.sampled) + ")");
         }
-        check(host.kept_bytes() > 0, "the host keeps D's slots");
+        check(!offloaded || host.kept_bytes() > 0, "the host keeps D's slots");
         host.release();
         check(host.kept_bytes() == 0, "release() frees them");
     } catch (const std::exception& error) {

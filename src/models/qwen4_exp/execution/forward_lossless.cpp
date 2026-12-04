@@ -575,7 +575,7 @@ std::size_t Forward::lossless_workspace_bytes(const TextConfig& c, std::int32_t 
     const std::size_t sj  = c.moe.shared_bank ? 1 : 0; // a shared expert bank's job: one more expert, T more entries
     const std::size_t moe = h * t * bf + c.moe.experts * t * bf + t * bf + k * t * 8 + t * 4 +
                             ops::moe_dispatch_bytes(dim(c.moe.experts + sj), dim((k + sj) * t)) + h * (k + sj) * t * bf +
-                            ops::moe_experts_workspace_bytes(ops::offloaded_moe::kFlashNextShape,
+                            ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
                                                              std::min<std::int32_t>(dim(c.moe.experts), dim(k * t)) +
                                                                  static_cast<std::int32_t>(sj),
                                                              dim((k + sj) * t), dim(t),

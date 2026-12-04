@@ -286,16 +286,19 @@ constexpr auto make_launchers(std::index_sequence<Indices...>) {
     return std::array<Launch, sizeof...(Indices)>{&launch_tile<Hidden, 8 * (1 + Indices)>...};
 }
 
-// Qwen3.8-27B's heads (5120) and Qwen3.8-Flash-Next's (2560).
+// Qwen3.8-27B's heads (5120), Qwen3.8-Flash-Next's (2560) and Qwen4-35B-A3B's (2048).
 constexpr auto k27BLaunchers       = make_launchers<5120>(std::make_index_sequence<3>{});
 constexpr auto kFlashNextLaunchers = make_launchers<2560>(std::make_index_sequence<3>{});
+constexpr auto k35BLaunchers       = make_launchers<2048>(std::make_index_sequence<3>{});
 
 } // namespace
 
 void linear_topk_q8_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                            const LinearTopKWorkspace& workspace, cudaStream_t stream) {
     if (workspace.tile_columns == 0) {
-        const auto& launchers = hidden.ne[0] == 5120 ? k27BLaunchers : kFlashNextLaunchers;
+        const auto& launchers = hidden.ne[0] == 5120   ? k27BLaunchers
+                                : hidden.ne[0] == 2048 ? k35BLaunchers
+                                                       : kFlashNextLaunchers;
         launchers[(hidden.ne[1] - 1) / 8](hidden, head, valid_rows, workspace, stream);
     } else {
         linear_topk_q8_m64_launch(hidden, head, valid_rows, workspace, stream);

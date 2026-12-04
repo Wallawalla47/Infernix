@@ -70,6 +70,33 @@ void require_q8(const Weight& weight, const char* name) {
     }
 }
 
+// The MLP's projections: Q8 as above, or both NVFP4 (block_scale_k16_m128x4) where the NVFP4 linear registers the
+// drafter's shapes (Qwen4-35B-A3B's bundled drafter, recipes qwen4_35b_a3b_nvfp4*).
+void require_mlp(const Weight& gate_up, const Weight& down) {
+    const bool nvfp4 = gate_up.qtype == QType::NVFP4 && down.qtype == QType::NVFP4 &&
+                       gate_up.layout == QuantLayout::BlockScaleK16M128x4 &&
+                       down.layout == QuantLayout::BlockScaleK16M128x4;
+    if (!nvfp4) {
+        require_q8(gate_up, "the MLP gate/up projections");
+        require_q8(down, "the MLP down projection");
+    }
+}
+
+// An NVFP4 MLP's workspace at a drafter geometry, or nothing where its shapes are not registered (Flash-Next's
+// drafter: Q8 only): the fused SwiGLU's and the conv-add's NVFP4 route.
+struct Nvfp4MlpWorkspace {
+    std::size_t gate_up = 0, add = 0;
+};
+Nvfp4MlpWorkspace nvfp4_mlp_workspace(std::int32_t hidden, std::int32_t intermediate, std::int32_t width,
+                                      std::int32_t batch, std::int32_t columns) {
+    try {
+        return {.gate_up = ops::linear_swiglu_workspace_capacity_bytes(QType::NVFP4, 2 * intermediate, hidden,
+                                                                       ops::LinearPolicy::A16Only, 1, columns),
+                .add     = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(hidden, intermediate, width, width,
+                                                                                         batch, batch, QType::NVFP4)};
+    } catch (const std::invalid_argument&) { return {}; }
+}
+
 } // namespace
 
 DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, ProposalHead head, DeviceContext& device,
@@ -99,8 +126,7 @@ DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, Prop
         require_q8(layer.context_key.weight, "the context key projection");
         require_q8(layer.context_value.weight, "the context value projection");
         require_q8(layer.output.weight, "the attention output projection");
-        require_q8(layer.gate_up.weight, "the MLP gate/up projections");
-        require_q8(layer.down.weight, "the MLP down projection");
+        require_mlp(layer.gate_up.weight, layer.down.weight);
     }
     // The fused Ops' contract (context_kv_materialize: five or six local layers, eps 1e-6; the
     // selector's 16 candidates of rank 256).
@@ -222,9 +248,12 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
             }
             ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, p_.rope, q, k, s);
             Tensor attention = work_.alloc(DType::BF16, {D, Hq, W, B});
+            // The block's rows see one another (incoai's drafter) or, for a causal drafter (RadixArk's), row i sees
+            // rows 0..i; the context is visible to every row either way.
             ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.slots, {D, Hq, Hk},
-                                          config_.window, ops::SlidingWindowMask::Symmetric, scale, ring_[l],
-                                          envelope, work_, attention, s);
+                                          config_.window,
+                                          config_.causal ? ops::SlidingWindowMask::Causal : ops::SlidingWindowMask::Symmetric,
+                                          scale, ring_[l], envelope, work_, attention, s);
             WorkspaceArena scratch(work_.alloc_bytes(
                 ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B)));
             ops::linear_dynamic_grouped_conv_add(attention.view({D * Hq, W, B}), layer.output.weight,
@@ -239,11 +268,12 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
                     layer.mlp_projection.weight, prepared, delta, work_, s);
             Tensor product = work_.alloc(DType::BF16, {I, W, B});
             {
+                // The fused SwiGLU of the Q8 or NVFP4 parent (gate rows [0, I), up rows [I, 2I)).
                 Tensor flat = product.view({I, columns});
                 ops::linear_swiglu(prepared.view({H, columns}), layer.gate_up.weight, flat, layer.gate_up.policy, work_, s);
             }
-            WorkspaceArena scratch(
-                work_.alloc_bytes(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B)));
+            WorkspaceArena scratch(work_.alloc_bytes(
+                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B, layer.down.weight.qtype)));
             ops::linear_dynamic_grouped_conv_add(product, layer.down.weight, layer.mlp_base, delta, residual, scratch, s);
         }
     }
@@ -282,7 +312,8 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
         context = std::max(context, 2 * (H * cells * 2 + kSlack) +
                                         ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells)) +
                                         ops::context_kv_materialize_workspace_capacity_bytes(
-                                            static_cast<std::int32_t>(config.layers), rows, 1, columns));
+                                            static_cast<std::int32_t>(config.layers), dim(config.attention.kv_heads),
+                                            rows, 1, columns));
     }
     // propose at the widest block (every buffer grows with W and B): the residual, one branch's
     // buffers and scratch, then the head's candidates and the selector.
@@ -295,13 +326,18 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
             prepare = std::max(prepare, ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(dim(H), w, w, b, b));
             add_attention =
                 std::max(add_attention, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(q), w, w, b, b));
-            add_mlp = std::max(add_mlp, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), w, w, b, b));
+            // The MLP down Q8 or NVFP4 (the plan sees only the configuration): the larger.
+            add_mlp = std::max({add_mlp, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), w, w, b, b),
+                                nvfp4_mlp_workspace(dim(H), dim(I), w, b, w * b).add});
             window  = std::max(window, ops::sliding_window_attention_workspace_capacity_bytes(
                                            {dim(D), dim(config.attention.heads), dim(config.attention.kv_heads)},
                                            config.window, {0, max_context}, w, w, b));
         }
     }
-    const std::size_t swiglu = ops::linear_swiglu_workspace_capacity_bytes(kQ8, dim(2 * I), dim(H), kA16, 1, dim(cells));
+    // The gate/up: the Q8 or NVFP4 parent's fused SwiGLU (the plan sees only the configuration): the larger.
+    const std::size_t swiglu =
+        std::max(ops::linear_swiglu_workspace_capacity_bytes(kQ8, dim(2 * I), dim(H), kA16, 1, dim(cells)),
+                 nvfp4_mlp_workspace(dim(H), dim(I), max_width, max_batch, dim(cells)).gate_up);
     const std::size_t attention = branch + (q + 2 * kv) * cells * 2 + 3 * kSlack + (q * cells * 2 + kSlack) +
                                   std::max(prepare, window) + add_attention + 2 * kSlack;
     const std::size_t mlp = branch + (I * cells * 2 + kSlack) + std::max(prepare, swiglu) + add_mlp + 2 * kSlack;

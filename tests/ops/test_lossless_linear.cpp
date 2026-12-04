@@ -1523,6 +1523,18 @@ INFERNIX_OP_TEST(lossless_linear) {
             }
             run_tiles("nvfp4 rg16 bank tiles with act scales bf16", rg, 9, 40, true, rng, &g);
             run_tiles("nvfp4 rg16 bank tiles with act scales fp32", rg, 3, 70, false, rng, &g);
+            // Qwen4-35B-A3B's expert depths (H 2048, I 512): the gate/up projection's K 2,048 and the down's K 512.
+            for (const int k : {2048, 512}) {
+                HostBank q35 = make_bank("nvfp4 rg16 bank k=" + std::to_string(k), QType::NVFP4_MUL, 64, k, 3, 0, [&](int e) {
+                    const std::uint32_t alpha[2] = {f32_bits(std::ldexp(1.13F, -5 - e)), f32_bits(std::ldexp(1.57F, 2 * e - 3))};
+                    return gen_rg16(64, k, rng, alpha);
+                });
+                for (int e = 0; e < 3; ++e) {
+                    q35.alpha.push_back({f32_bits(std::ldexp(1.13F, -5 - e)), f32_bits(std::ldexp(1.57F, 2 * e - 3))});
+                }
+                run_tiles("nvfp4 rg16 bank k=" + std::to_string(k) + " tiles bf16", q35, 9, 40, true, rng);
+                run_tiles("nvfp4 rg16 bank k=" + std::to_string(k) + " one tile (narrow) bf16", q35, 1, 40, true, rng);
+            }
             // Inkling 2's NVFP4 experts on the lossless route: the bank's denominator as the call's divisor and each
             // column's four-over-six outer scale (amax fp32(1 / 1536)), with the experts' amax as the multipliers.
             {

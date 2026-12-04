@@ -20,8 +20,8 @@
 //   0..19 and 20..39, loaded before the wait. A CTA waits for its own job's h count (every element counted) instead of
 //   the gate/up grid's PDL wait; it then encodes each column's h under its own exponent in shared memory.
 
-constexpr int kRowsWarpUnits  = 20; // units a warp holds: a gate/up row group's 160 blocks or half of a down group's 40
-constexpr int kRowsWarpSteps  = kRowsWarpUnits / 4;
+// A warp holds RowsShape<G>::kWarpUnits units: an eighth of a gate/up row group's blocks or half of a down row
+// group's (Flash-Next: 20 of 160 and of 40; Qwen4-35B-A3B: 16 of 128 and of 32).
 constexpr int kRowsDownGroups = 4;  // output row groups of a down CTA
 constexpr int kRowsMinCtas    = 3;  // CTAs an SM (80 registers; four spill)
 // Calls of at most this many columns take these kernels. Op bench, the call as the engine replays it (a CUDA graph,
@@ -32,8 +32,10 @@ constexpr int kA16RowsMaxColumns = 3;
 
 template <class G>
 struct RowsShape {
-    static_assert(G::kGateUpBlocks == kWarps * kRowsWarpUnits && G::kDownBlocks == 2 * kRowsWarpUnits &&
-                      kWarps == 2 * kRowsDownGroups,
+    static constexpr int kWarpUnits = G::kGateUpBlocks / kWarps;
+    static constexpr int kWarpSteps = kWarpUnits / 4;
+    static_assert(G::kGateUpBlocks == kWarps * kWarpUnits && G::kDownBlocks == 2 * kWarpUnits &&
+                      kWarps == 2 * kRowsDownGroups && kWarpUnits % 4 == 0,
                   "a gate/up row group is eight warps' units, a down row group two warps'");
     static_assert(G::kGateUpBlocks * static_cast<int>(sizeof(A16Act)) <= moe::wide::A16Planes<G>::kXRowBytes,
                   "an x row of A16Act blocks fits the workspace's x row");
@@ -70,10 +72,11 @@ __device__ __forceinline__ UnitRows rows_load_unit(const std::uint8_t* unit, int
 }
 
 // The lane's units j = 4 step + s of the warp (block base + j of `matrix`), all in flight at once.
-__device__ __forceinline__ void rows_load_warp(const std::uint8_t* matrix, int base, UnitRows (&w)[kRowsWarpSteps]) {
+template <int Steps>
+__device__ __forceinline__ void rows_load_warp(const std::uint8_t* matrix, int base, UnitRows (&w)[Steps]) {
     const int lane = static_cast<int>(threadIdx.x) % 32, s = lane >> 3, i = lane & 7;
 #pragma unroll
-    for (int step = 0; step < kRowsWarpSteps; ++step) {
+    for (int step = 0; step < Steps; ++step) {
         w[step] = rows_load_unit(matrix + static_cast<std::size_t>(base + 4 * step + s) * moe::kUnitBytes, i);
     }
 }
@@ -101,14 +104,15 @@ __device__ __forceinline__ void rows_unit_terms(const UnitRows& w, const A16Act&
     hi_row += static_cast<std::int64_t>(static_cast<int>(p1)) * scaled[(w.scales >> 8) & 0xFFU];
 }
 
-// The warp's exact sums of rows i (lo) and i + 8 (hi) over its units (blocks base .. base + 19) for one column's
-// blocks `acts`; lanes 0..7 hold them on return.
-__device__ __forceinline__ void rows_sums(const UnitRows (&w)[kRowsWarpSteps], int base, const A16Act* acts, const std::int32_t* scaled,
+// The warp's exact sums of rows i (lo) and i + 8 (hi) over its units (blocks base .. base + 4 Steps - 1) for one
+// column's blocks `acts`; lanes 0..7 hold them on return.
+template <int Steps>
+__device__ __forceinline__ void rows_sums(const UnitRows (&w)[Steps], int base, const A16Act* acts, const std::int32_t* scaled,
                                           std::int64_t& lo, std::int64_t& hi) {
     const int s = (static_cast<int>(threadIdx.x) % 32) >> 3;
     lo = hi = 0;
 #pragma unroll
-    for (int step = 0; step < kRowsWarpSteps; ++step) { rows_unit_terms(w[step], acts[base + 4 * step + s], scaled, lo, hi); }
+    for (int step = 0; step < Steps; ++step) { rows_unit_terms(w[step], acts[base + 4 * step + s], scaled, lo, hi); }
 #pragma unroll
     for (int offset = 8; offset <= 16; offset <<= 1) {
         lo += __shfl_xor_sync(0xFFFFFFFFU, lo, offset);
@@ -182,8 +186,8 @@ __global__ void __launch_bounds__(kThreads, kRowsMinCtas) gate_up_rows_kernel(Ro
     if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { return; }
     const int g    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x) % 32, warp = static_cast<int>(threadIdx.x) / 32;
-    UnitRows w[kRowsWarpSteps];
-    rows_load_warp(record + static_cast<std::size_t>(g) * G::kGateUpBlocks * moe::kUnitBytes, warp * kRowsWarpUnits, w);
+    UnitRows w[RowsShape<G>::kWarpSteps];
+    rows_load_warp(record + static_cast<std::size_t>(g) * G::kGateUpBlocks * moe::kUnitBytes, warp * RowsShape<G>::kWarpUnits, w);
     rows_fill_scaled(sm.scaled);
     for (int c = 0; c < count; ++c) {
         if (c > 0) { __syncthreads(); } // every warp has read the previous column's acts and y
@@ -193,7 +197,7 @@ __global__ void __launch_bounds__(kThreads, kRowsMinCtas) gate_up_rows_kernel(Ro
         stage_wait();
         __syncthreads();
         std::int64_t lo, hi;
-        rows_sums(w, warp * kRowsWarpUnits, sm.acts, sm.scaled, lo, hi);
+        rows_sums(w, warp * RowsShape<G>::kWarpUnits, sm.acts, sm.scaled, lo, hi);
         if (lane < 8) {
             sm.partial[warp][lane]     = lo;
             sm.partial[warp][lane + 8] = hi;
@@ -309,8 +313,8 @@ __global__ void __launch_bounds__(kThreads, kRowsMinCtas) down_rows_kernel(RowsA
         count  = dispatch.offsets[expert + 1] - first;
         if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { record = nullptr; }
     }
-    const int group = kRowsDownGroups * tile + warp / 2, base = (warp % 2) * kRowsWarpUnits;
-    UnitRows w[kRowsWarpSteps];
+    const int group = kRowsDownGroups * tile + warp / 2, base = (warp % 2) * RowsShape<G>::kWarpUnits;
+    UnitRows w[RowsShape<G>::kWarpSteps];
     if (record != nullptr) {
         rows_load_warp(record + G::kGateUpBytes + static_cast<std::size_t>(group) * G::kDownBlocks * moe::kUnitBytes, base, w);
     }
@@ -350,12 +354,14 @@ __global__ void __launch_bounds__(kThreads, kRowsMinCtas) down_rows_kernel(RowsA
 }
 
 // Encodes the call's x blocks and clears its jobs' h counts (once per call, before its passes).
-void launch_prepare_a16_rows(const Tensor& x, int max_jobs, const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
-    using G = moe::FlashNextExperts;
-    const int columns = static_cast<int>(x.ne[1]);
-    a16_rows_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), kThreads, 0, stream>>>(
-        static_cast<const bf16*>(x.data), columns, reinterpret_cast<A16Act*>(layout.x_limbs), layout.x_emax, layout.job_ctas,
-        max_jobs);
+void launch_prepare_a16_rows(const Tensor& x, const moe::ExpertShape& shape, int max_jobs,
+                             const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
+    moe::with_nmma_geometry(shape, [&]<class G>() {
+        const int columns = static_cast<int>(x.ne[1]);
+        a16_rows_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), kThreads, 0, stream>>>(
+            static_cast<const bf16*>(x.data), columns, reinterpret_cast<A16Act*>(layout.x_limbs), layout.x_emax,
+            layout.job_ctas, max_jobs);
+    });
     check_launch("A16 rows prepare");
 }
 
@@ -365,18 +371,21 @@ void launch_expert_pass_a16_rows(const MoeDispatch& dispatch, const MoeExpertSou
                                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                                  const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
                                  PassPhase phase, PassPart part) {
-    using G = moe::FlashNextExperts;
-    RowsArgs args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
-                  reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
-    // A split call's down launch is serialized behind its gate/up pass (an event wait), so it needs no wait.
-    args.job_wait = part != PassPart::Down ? 1 : 0;
-    if (part != PassPart::Down) {
-        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(G::kGateUpRowGroups, jobs), dim3(kThreads), 0, stream},
-                                    gate_up_rows_kernel<G>, args));
-        check_launch("A16 rows gate/up");
-    }
-    if (part == PassPart::GateUp) { return; }
-    CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
-                                {dim3(RowsShape<G>::kDownCtas, jobs), dim3(kThreads), 0, stream}, down_rows_kernel<G>, args));
-    check_launch("A16 rows down");
+    moe::with_nmma_geometry(source.shape, [&]<class G>() {
+        RowsArgs args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
+                      reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
+        // A split call's down launch is serialized behind its gate/up pass (an event wait), so it needs no wait.
+        args.job_wait = part != PassPart::Down ? 1 : 0;
+        if (part != PassPart::Down) {
+            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
+                                        {dim3(G::kGateUpRowGroups, jobs), dim3(kThreads), 0, stream},
+                                        gate_up_rows_kernel<G>, args));
+            check_launch("A16 rows gate/up");
+        }
+        if (part == PassPart::GateUp) { return; }
+        CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
+                                    {dim3(RowsShape<G>::kDownCtas, jobs), dim3(kThreads), 0, stream},
+                                    down_rows_kernel<G>, args));
+        check_launch("A16 rows down");
+    });
 }

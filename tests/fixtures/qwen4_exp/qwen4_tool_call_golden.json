@@ -1,0 +1,535 @@
+{
+ "reference": "qwen4_detector.py",
+ "reference_sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "typed",
+    "description": "typed",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "s": {
+       "type": "string"
+      },
+      "i": {
+       "type": "integer"
+      },
+      "n": {
+       "type": "number"
+      },
+      "b": {
+       "type": "boolean"
+      },
+      "o": {
+       "type": "object"
+      },
+      "a": {
+       "type": "array"
+      },
+      "z": {
+       "type": "null"
+      },
+      "u": {
+       "anyOf": [
+        {
+         "type": "null"
+        },
+        {
+         "type": "integer"
+        }
+       ]
+      },
+      "l": {
+       "type": [
+        "null",
+        "integer"
+       ]
+      },
+      "sl": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "ei": {
+       "enum": [
+        1,
+        2,
+        3
+       ]
+      },
+      "es": {
+       "enum": [
+        "x",
+        "y"
+       ]
+      },
+      "em": {
+       "enum": [
+        1,
+        "x"
+       ]
+      },
+      "p": {
+       "properties": {
+        "k": {
+         "type": "string"
+        }
+       }
+      },
+      "it": {
+       "items": {
+        "type": "integer"
+       }
+      },
+      "T": {
+       "type": "INTEGER"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "get_weather",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string"
+      },
+      "days": {
+       "type": "integer"
+      }
+     }
+    }
+   }
+  }
+ ],
+ "cases": [
+  {
+   "name": "plain text",
+   "text": "The answer is 42.\nNo tools needed.",
+   "content": "The answer is 42.\nNo tools needed.",
+   "streamed_content": "The answer is 42.\nNo tools needed.",
+   "calls": []
+  },
+  {
+   "name": "partial opener at the end",
+   "text": "Let me check <tool_",
+   "content": "Let me check <tool_",
+   "streamed_content": "Let me check ",
+   "calls": []
+  },
+  {
+   "name": "one call",
+   "text": "I'll check.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+   "content": "I'll check.\n\n",
+   "streamed_content": "I'll check.\n\n",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Paris",
+      "days": 3
+     }
+    }
+   ]
+  },
+  {
+   "name": "typed values",
+   "text": "<tool_call>\n<function=typed>\n<parameter=s>\n123\n</parameter>\n<parameter=i>\n7\n</parameter>\n<parameter=n>\n1.50\n</parameter>\n<parameter=b>\ntrue\n</parameter>\n<parameter=o>\n{\"k\": [1, 2]}\n</parameter>\n<parameter=a>\n[1, \"two\"]\n</parameter>\n<parameter=z>\nnull\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "s": "123",
+      "i": 7,
+      "n": 1.5,
+      "b": true,
+      "o": {
+       "k": [
+        1,
+        2
+       ]
+      },
+      "a": [
+       1,
+       "two"
+      ],
+      "z": null
+     }
+    }
+   ]
+  },
+  {
+   "name": "values not of their type",
+   "text": "<tool_call>\n<function=typed>\n<parameter=i>\nseven\n</parameter>\n<parameter=n>\ntrue\n</parameter>\n<parameter=b>\nTrue\n</parameter>\n<parameter=o>\n[1]\n</parameter>\n<parameter=a>\n{}\n</parameter>\n<parameter=z>\n0\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "i": "seven",
+      "n": "true",
+      "b": "True",
+      "o": "[1]",
+      "a": "{}",
+      "z": "0"
+     }
+    }
+   ]
+  },
+  {
+   "name": "integral floats",
+   "text": "<tool_call>\n<function=typed>\n<parameter=i>\n5.0\n</parameter>\n<parameter=ei>\n1e3\n</parameter>\n<parameter=T>\n-2.0\n</parameter>\n<parameter=u>\n4.5\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "i": 5,
+      "ei": 1000,
+      "T": -2,
+      "u": "4.5"
+     }
+    }
+   ]
+  },
+  {
+   "name": "unions, lists and enums",
+   "text": "<tool_call>\n<function=typed>\n<parameter=u>\n12\n</parameter>\n<parameter=l>\nnull\n</parameter>\n<parameter=sl>\nnull\n</parameter>\n<parameter=ei>\n2\n</parameter>\n<parameter=es>\nx\n</parameter>\n<parameter=em>\n[1]\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "u": 12,
+      "l": "null",
+      "sl": "null",
+      "ei": 2,
+      "es": "x",
+      "em": [
+       1
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "properties and items",
+   "text": "<tool_call>\n<function=typed>\n<parameter=p>\n{\"k\": \"v\"}\n</parameter>\n<parameter=it>\n[3, 4]\n</parameter>\n<parameter=p>\nnot json\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "p": "not json",
+      "it": [
+       3,
+       4
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "untyped parameters",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=unit>\n42\n</parameter>\n<parameter=note>\nhello\n</parameter>\n<parameter=flag>\nnull\n</parameter>\n<parameter=obj>\n {\"a\": 1} \n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "unit": 42,
+      "note": "hello",
+      "flag": null,
+      "obj": {
+       "a": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "undeclared tool",
+   "text": "<tool_call>\n<function=search>\n<parameter=q>\ncats\n</parameter>\n<parameter=limit>\n10\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "search",
+     "arguments": {
+      "q": "cats",
+      "limit": 10
+     }
+    }
+   ]
+  },
+  {
+   "name": "two calls with text between and after",
+   "text": "Two lookups.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\nand then\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>\nDone.",
+   "content": "Two lookups.\n",
+   "streamed_content": "Two lookups.\n",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Oslo"
+     }
+    },
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Rome",
+      "days": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "crlf framing",
+   "text": "<tool_call>\r\n<function=get_weather>\r\n<parameter=city>\r\nNew\r\nYork\r\n</parameter>\r\n<parameter=days>\r\n1\r\n</parameter>\r\n</function>\r\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "New\nYork",
+      "days": 1
+     }
+    }
+   ]
+  },
+  {
+   "name": "missing line break after the opener",
+   "text": "x <tool_call><function=get_weather>\n<parameter=city>\nA\n</parameter>\n</function>\n</tool_call>",
+   "content": "x ",
+   "streamed_content": "x ",
+   "calls": []
+  },
+  {
+   "name": "unclosed call",
+   "text": "Checking.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n",
+   "content": "Checking.\n",
+   "streamed_content": "Checking.\n",
+   "calls": []
+  },
+  {
+   "name": "empty name skipped",
+   "text": "<tool_call>\n<function=  >\n<parameter=city>\nx\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nKyiv\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Kyiv"
+     }
+    }
+   ]
+  },
+  {
+   "name": "name stripped",
+   "text": "<tool_call>\n<function= get_weather\t>\n<parameter=city>\nBaku\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Baku"
+     }
+    }
+   ]
+  },
+  {
+   "name": "key kept as written",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter= city>\nDoha\n</parameter>\n<parameter=days >\n4\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      " city": "Doha",
+      "days ": 4
+     }
+    }
+   ]
+  },
+  {
+   "name": "duplicate key",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=city>\nA\n</parameter>\n<parameter=days>\n1\n</parameter>\n<parameter=city>\nB\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "B",
+      "days": 1
+     }
+    }
+   ]
+  },
+  {
+   "name": "closer text inside a value",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=city>\na</parameter>b\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "a</parameter>b",
+      "days": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "line-start closer inside a value",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=city>\nfirst\n</parameter>\nleftover\n</parameter>\n<parameter=days>\n5\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "first",
+      "days": 5
+     }
+    }
+   ]
+  },
+  {
+   "name": "opener spelled in prose",
+   "text": "Use the `<tool_call>` tag like this. <tool_call>\n<function=get_weather>\n<parameter=city>\nRiga\n</parameter>\n</function>\n</tool_call>",
+   "content": "Use the `",
+   "streamed_content": "Use the `",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Riga"
+     }
+    }
+   ]
+  },
+  {
+   "name": "first call malformed, second complete",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=city>\nX\n</function>\n</tool_call>oops\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTurin\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {}
+    },
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Turin"
+     }
+    }
+   ]
+  },
+  {
+   "name": "parameter without a leading line break",
+   "text": "<tool_call>\n<function=get_weather>\nnoise<parameter=city>\nA\n</parameter>\n<parameter=days>\n6\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "days": 6
+     }
+    }
+   ]
+  },
+  {
+   "name": "empty value",
+   "text": "<tool_call>\n<function=typed>\n<parameter=s>\n\n</parameter>\n<parameter=i>\n\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "s": "",
+      "i": ""
+     }
+    }
+   ]
+  },
+  {
+   "name": "multi-line string value",
+   "text": "<tool_call>\n<function=typed>\n<parameter=s>\nline one\n  line two\n\nline four\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "s": "line one\n  line two\n\nline four"
+     }
+    }
+   ]
+  },
+  {
+   "name": "unicode",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=city>\nZürich ✓\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Zürich ✓",
+      "days": 3
+     }
+    }
+   ]
+  },
+  {
+   "name": "nested opener in a value",
+   "text": "<tool_call>\n<function=typed>\n<parameter=s>\n<tool_call>\n<function=x>\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "typed",
+     "arguments": {
+      "s": "<tool_call>\n<function=x>"
+     }
+    }
+   ]
+  },
+  {
+   "name": "call with no parameters",
+   "text": "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {}
+    }
+   ]
+  }
+ ]
+}

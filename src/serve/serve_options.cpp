@@ -140,7 +140,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--lm-head-draft", false},
     ServeOptionArity{"--no-thinking", false},
     ServeOptionArity{"--preserve-thinking", false},
-    ServeOptionArity{"--tolerant-tool-calls", false},
+    ServeOptionArity{"--tolerant-tool-calls", true},
     ServeOptionArity{"--tool-parameter-names"},
     ServeOptionArity{"--restore-reasoning", false},
     ServeOptionArity{"--any-model-name", false},
@@ -774,11 +774,13 @@ std::string serve_usage_text(const char* argv0) {
            "  --no-thinking              disable the thinking mode (enabled by default)\n"
            "  --preserve-thinking        retain closed-turn assistant reasoning\n"
            "                             in later prompts\n"
-           "  --tolerant-tool-calls      recover complete Qwen calls with malformed wrapper or\n"
-           "                             suffix output, keep a final call cut by the output\n"
-           "                             budget and an undeclared name, and return complete\n"
-           "                             calls stranded in unclosed thinking (strict\n"
-           "                             all-or-nothing by default)\n"
+           "  --tolerant-tool-calls M    on | off: on recovers complete Qwen calls with\n"
+           "                             malformed wrapper or suffix output, keeps a final call\n"
+           "                             cut by the output budget and an undeclared name, and\n"
+           "                             returns complete calls stranded in unclosed thinking;\n"
+           "                             off is strict all-or-nothing (Qwen4-35B-A3B: reads as\n"
+           "                             its release's qwen4_detector.py). Default off; on for\n"
+           "                             Qwen4-35B-A3B\n"
            "  --tool-parameter-names M   open (default) | declared: on the constrained tool\n"
            "                             route a non-strict tool that declares parameters\n"
            "                             names only those, and a value keeps a quoted\n"
@@ -859,10 +861,17 @@ std::string serve_usage_text(const char* argv0) {
            "  --greedy forces temperature 0 (exact argmax).\n";
 }
 
+void resolve_model_defaults(ServeOptions& options, std::string_view architecture) {
+    // Qwen4-35B-A3B reads its tool calls tolerantly for now (owner, 2026-12-04); --tolerant-tool-calls off reads them as
+    // its release's qwen4_detector.py does. Every other model is strict unless asked.
+    if (!options.tolerant_tool_calls) { options.tolerant_tool_calls = architecture == "Qwen4MoeForCausalLM"; }
+}
+
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
-    // Only Qwen3.8-Flash-Next's start reads the stored CPU rates (EngineOptions::cpu_rates_saved); the offloaded
-    // Qwen3.5 MoE settles its CPU team's rates on every start, and the resident models have no CPU team.
-    if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM") {
+    // Only the Qwen4Exp start (Qwen3.8-Flash-Next, Qwen4-35B-A3B) reads the stored CPU rates
+    // (EngineOptions::cpu_rates_saved); the offloaded Qwen3.5 MoE settles its CPU team's rates on every start, and the
+    // resident models have no CPU team.
+    if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM" && architecture != "Qwen4MoeForCausalLM") {
         throw std::invalid_argument("--cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; " +
                                     std::string(architecture) + " does not read stored CPU rates");
     }
@@ -878,7 +887,7 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
            "stop and conclude: Inkling 2 has no reasoning-loop guard (use off)");
     refuse(options.preserve_thinking.has_value(), "--preserve-thinking",
            "is a Qwen chat template option; Inkling 2's template renders the history's reasoning as given");
-    refuse(options.tolerant_tool_calls, "--tolerant-tool-calls",
+    refuse(options.tolerant_tool_calls == true, "--tolerant-tool-calls on",
            "recovers malformed Qwen tool calls; Inkling 2's tool-call parser has no tolerant mode");
     refuse(options.tool_parameter_names == ToolParameterNames::Declared, "--tool-parameter-names declared",
            "limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no such policy");
@@ -1458,7 +1467,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--tolerant-tool-calls") {
-            options.tolerant_tool_calls = true;
+            const std::string_view mode = require_value("--tolerant-tool-calls");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--tolerant-tool-calls must be on or off"); }
+            options.tolerant_tool_calls = mode == "on";
         } else if (arg == "--tool-parameter-names") {
             const std::string_view value = require_value("--tool-parameter-names");
             if (value == "open") {

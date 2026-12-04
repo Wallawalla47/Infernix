@@ -254,6 +254,10 @@ private:
     MarkdownCodeTracker region_code_;
     std::size_t max_tool_name_length_        = 0;
     bool tolerant_                           = false;
+    // The release's reference parser reads the calls (ToolCallOutputContract::reference_qwen4 without tolerant mode;
+    // qwen4_reference_calls.h): text up to the first `<tool_call>` streams, the rest is read for calls at the end.
+    bool reference_                          = false;
+    std::string reference_held_; // the output's last bytes while they may begin `<tool_call>`
     bool saw_tool_marker_                    = false;
     bool fed_content_                        = false;
     bool finished_                           = false;

@@ -47,6 +47,9 @@ struct FrontendOptions {
     // A loop adapter's depths (0 without one): the deepest a prompt may name and the default.
     std::uint32_t loop_max_passes     = 0;
     std::uint32_t loop_default_passes = 0;
+    // The artifact's release ships a reference tool-call parser, which reads the calls of output that is not tolerant
+    // (Qwen4-35B-A3B's qwen4_detector.py; ToolCallOutputContract::reference_qwen4; `--tolerant-tool-calls off`).
+    bool qwen4_reference_tool_calls = false;
 };
 
 struct FrontendResources;

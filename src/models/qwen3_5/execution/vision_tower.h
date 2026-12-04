@@ -91,6 +91,25 @@ struct VisionPassLayout {
     std::size_t bytes        = 0;
 };
 
+// What a pass's scratch depends on in each linear: its stored format, shape and policy. A Program whose device
+// memory is planned before its weights load (a resident Qwen4Exp's encode window) takes them from its load plan.
+struct VisionLinearGeometry {
+    QType qtype              = QType::BF16;
+    std::int32_t n           = 0;
+    std::int32_t k           = 0;
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+};
+struct VisionPassGeometry {
+    VisionLinearGeometry patch_embedding, merger_fc1, merger_fc2;
+    struct Layer {
+        VisionLinearGeometry qkv, output, fc1, fc2;
+    };
+    std::vector<Layer> layers;
+};
+[[nodiscard]] VisionPassGeometry vision_pass_geometry(const VisionParameters& parameters);
+
+[[nodiscard]] VisionPassLayout plan_vision_pass(const VisionConfig& config, const VisionPassGeometry& geometry,
+                                                std::span<const std::size_t> item_patches);
 [[nodiscard]] VisionPassLayout plan_vision_pass(const VisionConfig& config, const VisionParameters& parameters,
                                                 std::span<const std::size_t> item_patches);
 

@@ -16,7 +16,8 @@ using namespace infernix::test;
 
 namespace {
 
-constexpr std::int32_t kHeads = 48;
+// The value-head count under test (48: Qwen3.8-Flash-Next, 32: Qwen4-35B-A3B).
+std::int32_t kHeads = 48;
 
 constexpr PointwiseCriterion kGdnGatingFp32{/*absolute=*/1.0e-7, /*relative=*/2.2e-7};
 
@@ -110,7 +111,7 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
                     nullptr);
     cuda_synchronize();
 
-    const std::string label = std::string("gdn_gating T=") + std::to_string(tokens) +
+    const std::string label = std::string("gdn_gating H=") + std::to_string(kHeads) + " T=" + std::to_string(tokens) +
                               (stress_transcendentals ? " transcendental-range" : "") +
                               (parent ? " parent slices" : "");
     int failures = 0;
@@ -145,6 +146,8 @@ INFERNIX_OP_TEST(gdn_gating) {
     }
 
     int failures = 0;
+    for (const std::int32_t heads : {48, 32}) {
+    kHeads = heads;
     failures += run_case(1, 0x101u, false);
     failures += run_case(7, 0x202u, false);
     failures += run_case(128, 0x303u, false);
@@ -154,6 +157,7 @@ INFERNIX_OP_TEST(gdn_gating) {
     failures += run_case(1, 0x606u, false, true);
     failures += run_case(5, 0x707u, false, true);
     failures += run_case(4096, 0x808u, false, true);
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating correctness\n";
     return failures == 0 ? 0 : 1;

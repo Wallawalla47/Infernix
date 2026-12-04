@@ -52,7 +52,7 @@ struct Nmma16Shape {
 inline bool a16_nmma_call(const MoeExpertSource& source, int columns, const moe::wide::ExpertsWorkspace& layout) {
     return source.activation == moe::ExpertActivation::kA16 && !ggml_bank(source) &&
            source.narrow_a16 == moe::NarrowA16::kExact && source.wide_a16 != moe::WideA16::kLossless &&
-           source.wide_a16 != moe::WideA16::kA8 && source.shape == moe::kFlashNextShape &&
+           source.wide_a16 != moe::WideA16::kA8 && moe::nmma_shape(source.shape) &&
            moe::wide::a16_nmma_columns(columns) && layout.x_limbs != nullptr && layout.job_ctas != nullptr &&
            layout.x_acts == nullptr;
 }
@@ -385,11 +385,13 @@ __global__ void __launch_bounds__(kNmma16Threads) down_nmma16_kernel(Nmma16Args 
 }
 
 // Encodes the call's x and clears its jobs' gate/up CTA counts (once per call, before its passes).
-void launch_prepare_a16_nmma(const Tensor& x, int max_jobs, const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
-    using G = moe::FlashNextExperts;
-    const int columns = static_cast<int>(x.ne[1]);
-    a16_nmma_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), G::kHidden / 16, 0, stream>>>(
-        static_cast<const std::uint16_t*>(x.data), columns, layout.x_limbs, layout.x_emax, layout.job_ctas, max_jobs);
+void launch_prepare_a16_nmma(const Tensor& x, const moe::ExpertShape& shape, int max_jobs,
+                             const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
+    moe::with_nmma_geometry(shape, [&]<class G>() {
+        const int columns = static_cast<int>(x.ne[1]);
+        a16_nmma_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), G::kHidden / 16, 0, stream>>>(
+            static_cast<const std::uint16_t*>(x.data), columns, layout.x_limbs, layout.x_emax, layout.job_ctas, max_jobs);
+    });
     check_launch("A16 tensor-core prepare");
 }
 
@@ -399,41 +401,42 @@ void launch_expert_pass_a16_nmma(int columns, const MoeDispatch& dispatch, const
                                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                                  const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
                                  PassPhase phase, PassPart part) {
-    using G = moe::FlashNextExperts;
-    using S = Nmma16Shape<G>;
-    Nmma16Args args{layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, flags, base,
-                    layout.h_rows, layout.h_emax, layout.job_ctas, outputs, phase};
-    // Decode and verify calls (at most moe::kMaxColumns columns): each down CTA waits for its own job's h. ninferpro
-    // measured that wait level with the grid-wide one at 12 columns and 0.8 % slower at 18 on its dp4a kernels, so
-    // wider calls keep the PDL wait. A split call's down launch is serialized: its gate/up pass has already ended.
-    // Measured against the grid-wide wait (2026-11-08, FP4-Local, DFlash2 and n-gram auto, BF16 KV, three ABBA blocks
-    // of fresh processes, the same tokens): conv 213.6 -> 215.4 tok/s (0.6-1.1 % in each block), struct 474.8 ->
-    // 477.7 (0.4-0.8 %); the GGUF kernels' twin on IQ3_S, struct 420.5 -> 428.6 (1.5-2.1 %).
-    args.job_wait = part != PassPart::Down && columns <= moe::kMaxColumns ? 1 : 0;
-    if (part != PassPart::Down) {
-        // Calls of kNmma16SplitColumns columns or more split each row group's K over two warps; narrower ones keep one
-        // warp a group (op bench, FP4-Local's geometry, frames, cold L2, three interleaved runs, 2026-11-03: split
-        // against unsplit 1 column 43.6 / 43.8 us, 2 66.1 / 66.1, 3 74.1 / 72.4 (+2.4 %), 4 90.8 / 92.7, 6 115.4 /
-        // 117.5, 8 133.9 / 135.7, 16 232.3 / 236.4; same hashes; FP4-Local decode, BF16 KV, three ABBA blocks: DFlash2
-        // after a 16K prompt 227.25 -> 227.70 tok/s, 3 of 3 ahead, the struct fixture 430.83 -> 431.27, plain decode
-        // (one column, never split) 128.90 -> 128.80, the same text and rounds).
-        if (columns < kNmma16SplitColumns) {
-            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
-                                        {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<1>::kThreads), 0, stream},
-                                        gate_up_nmma16_kernel<G, 1>, args));
-        } else {
-            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
-                                        {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<2>::kThreads), 0, stream},
-                                        gate_up_nmma16_kernel<G, 2>, args));
+    moe::with_nmma_geometry(source.shape, [&]<class G>() {
+        using S = Nmma16Shape<G>;
+        Nmma16Args args{layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, flags, base,
+                        layout.h_rows, layout.h_emax, layout.job_ctas, outputs, phase};
+        // Decode and verify calls (at most moe::kMaxColumns columns): each down CTA waits for its own job's h. ninferpro
+        // measured that wait level with the grid-wide one at 12 columns and 0.8 % slower at 18 on its dp4a kernels, so
+        // wider calls keep the PDL wait. A split call's down launch is serialized: its gate/up pass has already ended.
+        // Measured against the grid-wide wait (2026-11-08, FP4-Local, DFlash2 and n-gram auto, BF16 KV, three ABBA blocks
+        // of fresh processes, the same tokens): conv 213.6 -> 215.4 tok/s (0.6-1.1 % in each block), struct 474.8 ->
+        // 477.7 (0.4-0.8 %); the GGUF kernels' twin on IQ3_S, struct 420.5 -> 428.6 (1.5-2.1 %).
+        args.job_wait = part != PassPart::Down && columns <= moe::kMaxColumns ? 1 : 0;
+        if (part != PassPart::Down) {
+            // Calls of kNmma16SplitColumns columns or more split each row group's K over two warps; narrower ones keep one
+            // warp a group (op bench, FP4-Local's geometry, frames, cold L2, three interleaved runs, 2026-11-03: split
+            // against unsplit 1 column 43.6 / 43.8 us, 2 66.1 / 66.1, 3 74.1 / 72.4 (+2.4 %), 4 90.8 / 92.7, 6 115.4 /
+            // 117.5, 8 133.9 / 135.7, 16 232.3 / 236.4; same hashes; FP4-Local decode, BF16 KV, three ABBA blocks: DFlash2
+            // after a 16K prompt 227.25 -> 227.70 tok/s, 3 of 3 ahead, the struct fixture 430.83 -> 431.27, plain decode
+            // (one column, never split) 128.90 -> 128.80, the same text and rounds).
+            if (columns < kNmma16SplitColumns) {
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
+                                            {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<1>::kThreads), 0, stream},
+                                            gate_up_nmma16_kernel<G, 1>, args));
+            } else {
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
+                                            {dim3(S::kGateUpCtas, jobs), dim3(Nmma16GateUpWarps<2>::kThreads), 0, stream},
+                                            gate_up_nmma16_kernel<G, 2>, args));
+            }
+            check_launch("A16 tensor-core gate/up");
         }
-        check_launch("A16 tensor-core gate/up");
-    }
-    if (part == PassPart::GateUp) { return; }
-    // A job has at most min(columns, kMaxColumns) columns, so the down CTAs' h rows are sized by the call.
-    const std::size_t down_bytes = nmma16_down_shared_bytes<G>(std::min(columns, moe::kMaxColumns));
-    // A programmatic dependent of the gate/up pass in captured graphs (down_kernel's PDL contract).
-    CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
-                                {dim3(S::kDownCtas, jobs), dim3(kNmma16Threads), down_bytes, stream},
-                                down_nmma16_kernel<G>, args));
-    check_launch("A16 tensor-core down");
+        if (part == PassPart::GateUp) { return; }
+        // A job has at most min(columns, kMaxColumns) columns, so the down CTAs' h rows are sized by the call.
+        const std::size_t down_bytes = nmma16_down_shared_bytes<G>(std::min(columns, moe::kMaxColumns));
+        // A programmatic dependent of the gate/up pass in captured graphs (down_kernel's PDL contract).
+        CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
+                                    {dim3(S::kDownCtas, jobs), dim3(kNmma16Threads), down_bytes, stream},
+                                    down_nmma16_kernel<G>, args));
+        check_launch("A16 tensor-core down");
+    });
 }

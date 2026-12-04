@@ -212,6 +212,16 @@ void ProgramImpl::dflash2_walk_features(std::size_t first, std::size_t end, std:
                                      dflash_feature_columns(plan_.dflash_round_columns + (a - from), hi - a));
 }
 
+std::optional<execution::MixerCapture> ProgramImpl::dflash2_walk_capture(std::size_t c) {
+    // A drafter tapping mixer inputs: the span's last window [from, T) lands in the call region, as
+    // dflash2_walk_features places a stream mean, from each chunk's mixer inputs.
+    if (!dflash2_ || !forward_->taps_mixer_inputs()) { return std::nullopt; }
+    const std::int32_t T    = walk_.offsets.back() + walk_.widths.back();
+    const std::int32_t from = T - std::min(T, dim(plan_.dflash2_config->window));
+    return execution::MixerCapture{dflash_feature_columns(plan_.dflash_round_columns, T - from), from,
+                                   walk_.offsets[c]};
+}
+
 void ProgramImpl::dflash2_walk_context(Lane& lane, std::uint32_t index) {
     const std::int32_t T = walk_.offsets.back() + walk_.widths.back();
     const std::int32_t n = std::min(T, dim(plan_.dflash2_config->window));

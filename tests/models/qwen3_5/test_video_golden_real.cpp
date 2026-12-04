@@ -91,15 +91,24 @@ int main() {
         const std::string chat_template   = read_file(root / "chat_template.jinja");
         const std::string preprocessor    = read_file(root / "preprocessor_config.json");
         const std::string video_processor = read_file(root / "video_preprocessor_config.json");
-        const Json golden = Json::parse(
-            read_file(fs::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "qwen3_5" / "video_golden.json"));
+        // INFERNIX_TEST_VIDEO_GOLDEN names another golden (Qwen4-35B-A3B's, generate_qwen4_video_golden.py) for the
+        // resources of its artifact.
+        const char* golden_override = std::getenv("INFERNIX_TEST_VIDEO_GOLDEN");
+        const Json golden = Json::parse(read_file(
+            golden_override != nullptr && *golden_override != '\0'
+                ? fs::path(golden_override)
+                : fs::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "qwen3_5" / "video_golden.json"));
         if (golden.at("tokenizer_json_bytes").get<std::size_t>() != tokenizer_json.size()) {
             std::cout << "skip: the tokenizer.json is not the one the golden ids were made with\n";
             return 77;
         }
 
-        const auto tokenizer = std::make_shared<const infernix::text::Tokenizer>(
-            infernix::text::TokenizerResources{tokenizer_json, tokenizer_cfg, generation_cfg});
+        // The pipeline the tokenizer.json selects, as the frontend's resources load it (Qwen4's has no normalizer).
+        const auto tokenizer = std::make_shared<const infernix::text::Tokenizer>(infernix::text::TokenizerResources{
+            .tokenizer_json         = tokenizer_json,
+            .tokenizer_config_json  = tokenizer_cfg,
+            .generation_config_json = generation_cfg,
+            .pipeline               = infernix::text::qwen_tokenizer_pipeline(tokenizer_json)});
         q::FrontendResources resources{.tokenizer_json                 = tokenizer_json,
                                        .tokenizer_config_json          = tokenizer_cfg,
                                        .chat_template_jinja            = chat_template,

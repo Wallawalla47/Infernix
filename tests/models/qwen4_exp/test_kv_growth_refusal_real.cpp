@@ -14,6 +14,7 @@
 
 #include "models/qwen4_exp/program/prefix/test_taps.h"
 #include "engine_host.h"
+#include "resident_experts.h"
 #include "infernix/engine.h"
 
 #include <cstdint>
@@ -75,6 +76,10 @@ int main() {
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         options.kv_capacity     = infernix::KvCapacityPolicy::automatic(); // the elastic pool, as the server's
         options.fast_paths      = false;
+        if (infernix::test::resident_experts(options)) {
+            std::printf("SKIP: the routed experts are resident (no expert frames for the KV pool to grow from)\n");
+            return 77;
+        }
         infernix::Engine engine(options, infernix::test::engine_host());
         const std::vector<infernix::TokenId> prompt = synthetic_tokens(kTokens, 31);
 

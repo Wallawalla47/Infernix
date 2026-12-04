@@ -8,17 +8,19 @@
 #include <cstdint>
 
 namespace infernix::ops {
-// A CTA owns eight heads of one token. Pair form uses four Q CTAs and one K CTA;
-// the single-K form uses one CTA. Each warp evaluates one complete head.
-template <bool Pair, class Coefficients = NativeRopeCoefficients>
+// A CTA owns eight heads of one token. Pair form uses QHeads / 8 Q CTAs and one K CTA (32/8: four and one; the 16/2
+// drafter: two and one, two of the K CTA's warps active); the single-K form uses one CTA. Each warp evaluates one
+// complete head.
+template <bool Pair, class Coefficients = NativeRopeCoefficients, int QHeads = 32, int KHeads = 8>
 __global__ __launch_bounds__(256) void rmsnorm_rope_d128_kernel(
     const std::int32_t* __restrict__ positions, const __nv_bfloat16* __restrict__ q_norm,
     const __nv_bfloat16* __restrict__ k_norm, __nv_bfloat16* __restrict__ q,
     __nv_bfloat16* __restrict__ k, Coefficients coefficients = {}) {
+    static_assert(QHeads % 8 == 0 && KHeads >= 1 && KHeads <= 8);
     pdl::enter();
     constexpr int kPairs = 64;
     const int token      = blockIdx.x;
-    const bool query     = Pair && blockIdx.y < 4;
+    const bool query     = Pair && blockIdx.y < QHeads / 8;
     const int head =
         (query ? static_cast<int>(blockIdx.y) * 8 : 0) + static_cast<int>(threadIdx.x) / 32;
     const int lane     = threadIdx.x % 32;
@@ -34,7 +36,8 @@ __global__ __launch_bounds__(256) void rmsnorm_rope_d128_kernel(
         weight_cache[pair] = weight[pair];
     }
     __syncthreads();
-    const std::int64_t base = (static_cast<std::int64_t>(token) * (query ? 32 : 8) + head) * kPairs;
+    if (!query && head >= KHeads) { return; } // the K CTA's idle warps (fewer than eight K heads)
+    const std::int64_t base = (static_cast<std::int64_t>(token) * (query ? QHeads : KHeads) + head) * kPairs;
     const auto out    = detail::rmsnorm_rope_d128_head(data[base + lane], data[base + lane + 32],
                                                        weight_cache[lane], weight_cache[lane + 32],
                                                        cos_cache, sin_cache, lane);

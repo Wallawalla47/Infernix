@@ -349,6 +349,27 @@ int main() {
         failures += check(rejected, "--cpu-rates accepted a value other than saved or measure");
     }
     {
+        // --tolerant-tool-calls on|off; unset, it follows the loaded model: on for Qwen4-35B-A3B, off for every other.
+        const auto resolved = [&](std::vector<std::string> arguments, const char* architecture) {
+            infernix::serve::ServeOptions options = parse(arguments);
+            infernix::serve::resolve_model_defaults(options, architecture);
+            return options.tolerant_tool_calls;
+        };
+        failures += check(resolved({"infernix-serve", "model.ninfer"}, "Qwen4MoeForCausalLM") == true &&
+                              resolved({"infernix-serve", "model.ninfer"}, "Qwen4ExpForCausalLM") == false &&
+                              resolved({"infernix-serve", "model.ninfer"}, "Qwen3_5ForCausalLM") == false &&
+                              resolved({"infernix-serve", "model.ninfer", "--tolerant-tool-calls", "off"},
+                                       "Qwen4MoeForCausalLM") == false &&
+                              resolved({"infernix-serve", "model.ninfer", "--tolerant-tool-calls", "on"},
+                                       "Qwen3_5ForCausalLM") == true,
+                          "--tolerant-tool-calls follows the model unless given");
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--tolerant-tool-calls", "yes"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--tolerant-tool-calls accepted a value other than on or off");
+    }
+    {
         // Only Qwen3.8-Flash-Next reads the stored CPU rates: given to any other model, --cpu-rates is refused by
         // name instead of doing nothing; its default is no reason to refuse.
         const auto refused_for = [&](const char* architecture, std::vector<std::string> arguments) {
@@ -361,6 +382,8 @@ int main() {
         };
         failures += check(!refused_for("Qwen4ExpForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
                           "Flash-Next refused --cpu-rates");
+        failures += check(!refused_for("Qwen4MoeForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
+                          "the Qwen4Exp start's other architecture (Qwen4-35B-A3B) refused --cpu-rates");
         for (const char* architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Inkling2LoopForCausalLM"}) {
             failures += check(refused_for(architecture, {"infernix-serve", "model.ninfer", "--cpu-rates", "saved"}),
                               (std::string(architecture) + " accepted --cpu-rates, which it never reads").c_str());

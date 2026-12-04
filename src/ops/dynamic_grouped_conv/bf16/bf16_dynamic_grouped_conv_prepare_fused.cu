@@ -9,7 +9,8 @@
 #include <algorithm>
 #include <stdexcept>
 
-// The prepare in one kernel for Qwen3.8-Flash-Next's drafter (H = 2560, at most 16 columns) and Inkling 2's
+// The prepare in one kernel for Qwen3.8-Flash-Next's and Qwen4-35B-A3B's drafters (H = 2560 or 2048, at most 16
+// columns) and Inkling 2's
 // (H = 2304, any call: its columns in chunks of whole rows, at most 16 columns each, one chunk per grid row): the
 // RMS scale factors out of the projection, d = inv * sum_h W[row, h] * (r[h] * w[h]), so every CTA projects
 // the raw residual times the norm weight and accumulates each column's sum of squares on the way,
@@ -19,7 +20,8 @@
 namespace infernix::ops::detail {
 namespace {
 constexpr int kBlockK = 64;
-// A CTA's warps split its 64-channel tiles evenly: H 2560's 40 over eight, H 2304's 36 over six.
+// A CTA's warps split its 64-channel tiles evenly: H 2560's 40 over eight, H 2048's 32 over eight, H 2304's 36 over
+// six.
 template <int Hidden>
 constexpr int kWarpsFor = Hidden == 2304 ? 6 : 8;
 // Pipeline depth per warp: three stages fit sm_120a's 99 KB of shared memory at 8 columns, two at 16.
@@ -279,7 +281,7 @@ void launch(const Tensor& residual, const Tensor& norm, float eps, const Tensor&
 } // namespace
 
 bool bf16_dynamic_grouped_conv_prepare_fused_supported(int hidden, int tokens) {
-    return (hidden == 2560 && tokens <= 16) || hidden == 2304;
+    return ((hidden == 2560 || hidden == 2048) && tokens <= 16) || hidden == 2304;
 }
 
 void bf16_dynamic_grouped_conv_prepare_fused_launch(const Tensor& residual, const Tensor& norm, float eps,
@@ -306,9 +308,17 @@ void bf16_dynamic_grouped_conv_prepare_fused_launch(const Tensor& residual, cons
         }
         return;
     }
-    if (residual.ne[0] != 2560 || tokens > 16) {
-        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 2560 and at most 16 columns, or "
-                               "H 2304");
+    if ((residual.ne[0] != 2560 && residual.ne[0] != 2048) || tokens > 16) {
+        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 2560 or 2048 and at most 16 "
+                               "columns, or H 2304");
+    }
+    if (residual.ne[0] == 2048) {
+        if (tokens <= 8) {
+            launch<2048, 8>(residual, norm, eps, base, weight, prepared, finish, tokens, stream);
+        } else {
+            launch<2048, 16>(residual, norm, eps, base, weight, prepared, finish, tokens, stream);
+        }
+        return;
     }
     if (tokens <= 8) {
         launch<2560, 8>(residual, norm, eps, base, weight, prepared, finish, tokens, stream);

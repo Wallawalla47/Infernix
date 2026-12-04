@@ -137,7 +137,8 @@ void test_refused_options() {
     // The server's thinking and tool options.
     refused({"--reasoning-loop", "stop"}, "--reasoning-loop");
     refused({"--preserve-thinking"}, "--preserve-thinking");
-    refused({"--tolerant-tool-calls"}, "--tolerant-tool-calls");
+    refused({"--tolerant-tool-calls", "on"}, "--tolerant-tool-calls on");
+    accepted({"--tolerant-tool-calls", "off"}); // what Inkling 2's parser does anyway
     refused({"--tool-parameter-names", "declared"}, "--tool-parameter-names");
 
     // Engine fields no serve flag sets alone (the API, infernix-certify).

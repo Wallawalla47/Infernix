@@ -9,18 +9,31 @@
 namespace infernix::ops::detail {
 namespace {
 
-template <bool Pair, class Coefficients = NativeRopeCoefficients>
+template <bool Pair, class Coefficients = NativeRopeCoefficients, int QHeads = 32, int KHeads = 8>
 void launch_fixed(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight,
                   Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream,
                   const Coefficients& coefficients = {}) {
-    const dim3 grid(tokens, Pair ? 5 : 1);
+    const dim3 grid(tokens, Pair ? QHeads / 8 + 1 : 1);
     CUDA_CHECK(pdl::launch_consumer(
-        {dim3(grid), dim3(256), 0, stream}, rmsnorm_rope_d128_kernel<Pair, Coefficients>,
+        {dim3(grid), dim3(256), 0, stream}, rmsnorm_rope_d128_kernel<Pair, Coefficients, QHeads, KHeads>,
         static_cast<const std::int32_t*>(positions.data),
         q_norm_weight == nullptr ? nullptr : static_cast<const __nv_bfloat16*>(q_norm_weight->data),
         static_cast<const __nv_bfloat16*>(k_norm_weight.data),
         q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
         static_cast<__nv_bfloat16*>(k.data), coefficients));
+}
+
+// The pair form's head profiles: the DFlash drafters' 32/8 and Qwen4-35B-A3B's DFlash2 drafter's 16/2 (the wrapper
+// admits only these).
+template <class Coefficients = NativeRopeCoefficients>
+void launch_pair(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
+                 Tensor& k, std::int32_t tokens, cudaStream_t stream, const Coefficients& coefficients = {}) {
+    if (q.ne[1] == 16) {
+        launch_fixed<true, Coefficients, 16, 2>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+                                                coefficients);
+    } else {
+        launch_fixed<true, Coefficients>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream, coefficients);
+    }
 }
 
 // One warp per head, three heads per block. Measured optimum on sm_120a; the plateau is flat from
@@ -49,8 +62,8 @@ void launch_text(const Tensor& positions, const Tensor& q_norm_weight, const Ten
 void rmsnorm_rope_pair_launch(const Tensor& positions, const Tensor& q_norm_weight,
                               const Tensor& k_norm_weight, Tensor& q, Tensor& k,
                               std::int32_t tokens, cudaStream_t stream) {
-    // Five independent head groups per token expose parallelism even at short block widths.
-    launch_fixed<true>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream);
+    // Five (32/8) or three (16/2) independent head groups per token expose parallelism even at short block widths.
+    launch_pair(positions, &q_norm_weight, k_norm_weight, q, k, tokens, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -66,7 +79,7 @@ void rmsnorm_rope_prepared_launch(const Tensor& positions, const Tensor* q_norm_
                               Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream) {
     const PreparedRopeCoefficients coefficients{prepared};
     if (q != nullptr) {
-        launch_fixed<true>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, coefficients);
+        launch_pair(positions, q_norm_weight, k_norm_weight, *q, k, tokens, stream, coefficients);
     } else {
         launch_fixed<false>(positions, nullptr, k_norm_weight, nullptr, k, tokens, stream, coefficients);
     }

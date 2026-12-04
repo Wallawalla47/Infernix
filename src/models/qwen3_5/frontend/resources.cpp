@@ -9,7 +9,7 @@ void parse_resources(FrontendResources& resources, const Config& config) {
         text::TokenizerResources{.tokenizer_json         = resources.tokenizer_json,
                                  .tokenizer_config_json  = resources.tokenizer_config_json,
                                  .generation_config_json = resources.generation_config_json,
-                                 .pipeline               = text::TokenizerPipeline::Qwen});
+                                 .pipeline = text::qwen_tokenizer_pipeline(resources.tokenizer_json)});
     const auto count = resources.tokenizer->vocab_size();
     if (!count || count > config.text.vocab_size ||
         !resources.tokenizer->has_exact_token_domain(count)) {

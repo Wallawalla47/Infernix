@@ -1,7 +1,7 @@
 // screened_head (include/infernix/ops/screened_head.h) at Qwen3.8-Flash-Next's shapes: the MTP proposal
 // head [131072, 2560] (q4_g64_fp16, the top form) and the LM head [248320, 2560] (BF16 and q8_g32_fp16,
 // the logits form), each with a 2-bit screen (q2_g64_fp16) fitted as the converter fits it (MSE codes,
-// each group's scale stretched to keep its norm).
+// each group's scale stretched to keep its norm); then the same heads at Qwen4-35B-A3B's width, 2,048.
 //
 // Checks, against an FP64 oracle of the screen (the copy's decoded codes and scales times the column's
 // int8 copy as the contract defines it) and against projection_fp32 (the exact head the Op mirrors):
@@ -49,8 +49,10 @@ using infernix::Weight;
 using infernix::WorkspaceArena;
 namespace qw = infernix::test::quantized_weight::detail;
 
-constexpr int K      = 2560;
-constexpr int Groups = K / 64;
+// The head width under test: Qwen3.8-Flash-Next's 2,560, then Qwen4-35B-A3B's 2,048 (width_cases sets
+// both).
+int K      = 2560;
+int Groups = K / 64;
 
 int g_failures = 0;
 
@@ -828,6 +830,56 @@ void top_case(std::uint64_t seed) {
     }
 }
 
+void width_cases(int width, std::uint64_t seed) {
+    K      = width;
+    Groups = width / 64;
+    std::cout << "-- head width " << width << '\n';
+    top_case(seed + 101);
+    {
+        // The FP4-Local / FP8 LM head: BF16 rows.
+        LogitsHead head;
+        head.label = "BF16 head";
+        head.rows  = 248320;
+        head.valid = 248077;
+        const auto bits = make_head(head.rows, seed + 202);
+        head.values.resize(bits.size());
+        parallel_for(bits.size(), [&](std::size_t b, std::size_t e) {
+            for (std::size_t i = b; i < e; ++i) { head.values[i] = qw::bf16_to_f32(bits[i]); }
+        });
+        head.screen        = pack_q2(head.values, head.rows);
+        head.screen_device = std::make_unique<DeviceMatrix>(head.screen);
+        head.screen_weight = row_split(QType::Q2_G64_FP16, head.rows, *head.screen_device);
+        head.bf16_rows     = std::make_unique<DeviceArray<std::uint16_t>>(bits);
+        head.bf16_tensor   = Tensor(head.bf16_rows->p, DType::BF16, {K, head.rows});
+        logits_case(head, seed + 303);
+    }
+    {
+        // Recipe B / C's 8-bit LM head; the screen fits its represented values.
+        LogitsHead head;
+        head.label = "Q8 head";
+        head.rows  = 248320;
+        head.valid = 248077;
+        const auto bits = make_head(head.rows, seed + 404);
+        std::vector<float> values(bits.size());
+        parallel_for(bits.size(), [&](std::size_t b, std::size_t e) {
+            for (std::size_t i = b; i < e; ++i) { values[i] = qw::bf16_to_f32(bits[i]); }
+        });
+        head.q8 = pack_grouped(values, head.rows, 8);
+        head.values.resize(values.size());
+        parallel_for(static_cast<std::size_t>(head.rows), [&](std::size_t b, std::size_t e) {
+            for (std::size_t r = b; r < e; ++r) {
+                for (int k = 0; k < K; ++k) { head.values[r * K + k] = static_cast<float>(exact_weight(head.q8, 8, r, k)); }
+            }
+        });
+        head.screen        = pack_q2(head.values, head.rows);
+        head.screen_device = std::make_unique<DeviceMatrix>(head.screen);
+        head.screen_weight = row_split(QType::Q2_G64_FP16, head.rows, *head.screen_device);
+        head.q8_device     = std::make_unique<DeviceMatrix>(head.q8);
+        head.q8_weight     = row_split(QType::Q8_G32_FP16, head.rows, *head.q8_device);
+        logits_case(head, seed + 505);
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(screened_head) {
@@ -836,50 +888,8 @@ INFERNIX_OP_TEST(screened_head) {
         return 77;
     }
     try {
-        top_case(101);
-        {
-            // The FP4-Local / FP8 LM head: BF16 rows.
-            LogitsHead head;
-            head.label = "BF16 head";
-            head.rows  = 248320;
-            head.valid = 248077;
-            const auto bits = make_head(head.rows, 202);
-            head.values.resize(bits.size());
-            parallel_for(bits.size(), [&](std::size_t b, std::size_t e) {
-                for (std::size_t i = b; i < e; ++i) { head.values[i] = qw::bf16_to_f32(bits[i]); }
-            });
-            head.screen        = pack_q2(head.values, head.rows);
-            head.screen_device = std::make_unique<DeviceMatrix>(head.screen);
-            head.screen_weight = row_split(QType::Q2_G64_FP16, head.rows, *head.screen_device);
-            head.bf16_rows     = std::make_unique<DeviceArray<std::uint16_t>>(bits);
-            head.bf16_tensor   = Tensor(head.bf16_rows->p, DType::BF16, {K, head.rows});
-            logits_case(head, 303);
-        }
-        {
-            // Recipe B / C's 8-bit LM head; the screen fits its represented values.
-            LogitsHead head;
-            head.label = "Q8 head";
-            head.rows  = 248320;
-            head.valid = 248077;
-            const auto bits = make_head(head.rows, 404);
-            std::vector<float> values(bits.size());
-            parallel_for(bits.size(), [&](std::size_t b, std::size_t e) {
-                for (std::size_t i = b; i < e; ++i) { values[i] = qw::bf16_to_f32(bits[i]); }
-            });
-            head.q8 = pack_grouped(values, head.rows, 8);
-            head.values.resize(values.size());
-            parallel_for(static_cast<std::size_t>(head.rows), [&](std::size_t b, std::size_t e) {
-                for (std::size_t r = b; r < e; ++r) {
-                    for (int k = 0; k < K; ++k) { head.values[r * K + k] = static_cast<float>(exact_weight(head.q8, 8, r, k)); }
-                }
-            });
-            head.screen        = pack_q2(head.values, head.rows);
-            head.screen_device = std::make_unique<DeviceMatrix>(head.screen);
-            head.screen_weight = row_split(QType::Q2_G64_FP16, head.rows, *head.screen_device);
-            head.q8_device     = std::make_unique<DeviceMatrix>(head.q8);
-            head.q8_weight     = row_split(QType::Q8_G32_FP16, head.rows, *head.q8_device);
-            logits_case(head, 505);
-        }
+        width_cases(2560, 0);
+        width_cases(2048, 1000);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

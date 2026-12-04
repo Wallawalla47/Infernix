@@ -22,6 +22,8 @@ void nvfp4_linear_swiglu_decode_launch(const Tensor& x, const Weight& weight, Te
                                        cudaStream_t stream, const LoraAddend* lora = nullptr);
 void nvfp4_linear_swiglu_small_t_launch(const Tensor& x, const Weight& weight, Tensor& out,
                                         cudaStream_t stream, const LoraAddend* lora = nullptr);
+// A DFlash2 drafter's NVFP4 gate/up [12288, 2048] (Qwen4-35B-A3B's), A16 only, every T (nvfp4_linear_swiglu_drafter.cu).
+void nvfp4_linear_swiglu_drafter_launch(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 // A16ColumnInvariant: the sliced-K arithmetic of 8 K-warps for every T, so a column's arithmetic
 // does not depend on the call's other columns. Calls of 17+ columns run the slice-major ring tile,
 // narrower ones the sliced-K tiles; the two give the same bits (both are exposed for that test).

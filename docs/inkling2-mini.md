@@ -123,7 +123,7 @@ once the model has loaded; `--plan` reports them without loading.
 | `/v1/decide`'s generated types (`number`, `scalar`, `point`, `box`) | the request is refused (`question_type_unsupported`): they spell a number one digit a step, and Inkling's tokenizer writes digits in groups of up to three, so the answer would be noise. `noul`, `choice` and `score` work |
 | A request ending in an assistant message (prefill) | the request is refused: only a new assistant turn is rendered |
 | `--reasoning-loop stop` or `conclude` | refused: the model has no reasoning-loop guard |
-| `--preserve-thinking`, `--tolerant-tool-calls`, `--tool-parameter-names declared` | refused: Qwen template and tool-call options. The template renders the history's reasoning as given |
+| `--preserve-thinking`, `--tolerant-tool-calls on`, `--tool-parameter-names declared` | refused: Qwen template and tool-call options. The template renders the history's reasoning as given |
 | N-gram drafting: `--ngram-volume`, `--ngram-draft-tokens`, `--ngram-min-match`, `--ngram-tree-nodes`, `--ngram-archive-mib`, `--ngram-session-mib`, `--ngram-residency` | refused |
 | The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So are `--spec-min-p`, `--draft-tree-nodes` and `--draft-tree-paths` (both drafters verify a chain) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
@@ -439,7 +439,7 @@ over HTTP) to a level; without one it uses 0.9.
   `--reasoning-loop` guard is not available here, so set an output limit and a thinking budget for agent
   work.
 - Tool calls work through the OpenAI and Anthropic APIs. `--preserve-thinking` and
-  `--tolerant-tool-calls` are Qwen options and are refused.
+  `--tolerant-tool-calls on` are Qwen options and are refused.
 
 ## Constrained output and tool calls
 

@@ -552,6 +552,7 @@ int main() {
     {
         const auto model = [](QType dense, bool a16_experts, QType experts, std::uint32_t ggml_projections) {
             q::Config out;
+            out.text.hidden_size      = 2560; // Qwen3.8-Flash-Next, whose geometry the registry qualifies
             out.text.dense_format     = dense;
             out.text.moe.a16_experts  = a16_experts;
             out.text.expert_format    = experts;
@@ -586,6 +587,35 @@ int main() {
                           "a candidate that applies is selected");
         failures += check(refusal(gguf_import, q8_sliced).find("does not apply to GGUF dense") != std::string::npos,
                           "a candidate that does not apply is refused, naming the configuration");
+        // Qualifications are per geometry: Qwen4-35B-A3B (hidden 2048) has none, so it runs the exact counterparts
+        // (a candidate still applies by its kernels, for qualification runs).
+        q::Config qwen4_35b        = nvfp4_dense8;
+        qwen4_35b.text.hidden_size = 2048;
+        const q::FastPathSelection qwen4_35b_selection = q::select_fast_paths(qwen4_35b, true, int8);
+        failures += check(qwen4_35b_selection.paths.empty() &&
+                              q::describe(qwen4_35b_selection.configuration).find("hidden 2048") != std::string::npos,
+                          "another geometry (hidden 2048) selects no qualified path, and its configuration names it");
+        {
+            // The screen kernels are built at 2,560 and 2,048: a screened-lm-head candidate applies at those widths only.
+            infernix::EngineOptions screened = int8;
+            screened.fast_path_candidates    = {FastPath::ScreenedLmHead};
+            q::Config other_width            = nvfp4_dense8;
+            other_width.text.hidden_size     = 3072;
+            failures += check(refusal(qwen4_35b, screened).empty() && refusal(nvfp4_dense8, screened).empty() &&
+                                  refusal(other_width, screened).find("does not apply") != std::string::npos,
+                              "screened-lm-head applies at the screen kernels' head widths only");
+        }
+        // Its NVFP4 experts have no qualified 8-bit route (Flash-Next's 2,560-wide experts only), so --a8-activations
+        // finds nothing to apply on the Dense8 35B.
+        {
+            const q::Config flash_a16 = model(QType::Q8_G32_FP16, true, QType::NVFP4_MUL, 0); // 16-bit expert inputs
+            q::Config q35_a16         = flash_a16;
+            q35_a16.text.hidden_size  = 2048;
+            const q::A8Routes flash   = q::a8_activation_routes(flash_a16, q::select_fast_paths(flash_a16, false, int8));
+            const q::A8Routes q35     = q::a8_activation_routes(q35_a16, q::select_fast_paths(q35_a16, false, int8));
+            failures += check(flash.nvfp4_experts && !q35.nvfp4_experts && !q35.any(),
+                              "the W4A16 experts' 8-bit route is Flash-Next's geometry only");
+        }
         // Lanes verify beside others with a drafter or n-gram copies and more than one lane.
         {
             infernix::EngineOptions lanes = int8;

@@ -13,6 +13,8 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n248320_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n13824_k2304.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2304_k6912.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n12288_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k6144.cu"
 )
 
 target_sources(infernix_nvfp4_non_rdc PRIVATE

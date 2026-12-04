@@ -107,9 +107,11 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 only (docs/ablate.md)");
     }
     // An automatic context takes all the VRAM the KV pool may have: offloaded experts size their cache from what
-    // the fixed allocations leave, so it would starve the expert cache.
+    // the fixed allocations leave, so it would starve the expert cache. A Qwen4Exp start decides by residency
+    // (construct_qwen4_exp: resident experts take it, offloaded ones refuse it).
     if (options.max_context_auto) {
-        if (architecture != models::Architecture::Qwen3_5 || offloaded_experts) {
+        if ((architecture != models::Architecture::Qwen3_5 && architecture != models::Architecture::Qwen4Exp) ||
+            offloaded_experts) {
             throw std::invalid_argument(
                 "--max-context auto sizes one request to the whole KV cache, which offloaded experts share the VRAM "
                 "with (their expert cache would shrink to nothing): give --max-context N (infernix-serve --plan "
@@ -573,6 +575,13 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
             speculative.draft_model = dflash2_companions.front();
             why = "the DFlash2 drafter beside the artifact, " + speculative.draft_model.filename().string() +
                   ", Qwen3.8-Flash-Next's fastest measured";
+        } else if (drafters.dflash2) {
+            // A bundled DFlash2 drafter (Qwen4-35B-A3B's): it decoded 1.8-2.2x faster than the bundled MTP drafter,
+            // both at --draft-tokens auto, on three prompts (greedy, 512 tokens, INT8 KV, NVFP4 Dense8, A B B A,
+            // RTX 5090, 2026-12-04; qwen4_35b_a3b-design.md §12.1).
+            speculative.backend = SpeculativeBackend::DFlash2;
+            why = drafters.mtp ? "the bundled DFlash2 drafter, about twice as fast as the bundled MTP drafter here"
+                               : "the artifact bundles a DFlash2 drafter";
         } else {
             speculative.backend = drafters.mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
             if (dflash2_companions.empty()) {
@@ -722,8 +731,10 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // frames of ~8,560). The Qwen3.5 family keeps 1,024: its prefill bits follow the chunk grid,
     // and idle-wide-prefill already widens its idle steps (16,384 measured 3.5 % slower at
     // pp16384 and pp32768 on the 27B). A Qwen3.5 artifact with offloaded experts starts from
-    // Flash-Next's 16,384: small chunks are link-bound there (122B design §10).
-    if (options.prefill_chunk == 0) { options.prefill_chunk = offloaded ? 16384U : 1024U; }
+    // Flash-Next's 16,384: small chunks are link-bound there (122B design §10). A Qwen4Exp artifact's
+    // default follows whether its experts stay resident, which only its start knows (construct_qwen4_exp:
+    // 16,384 offloaded, 4,096 resident), so it stays 0 here.
+    if (options.prefill_chunk == 0 && !qwen4_exp) { options.prefill_chunk = offloaded_experts ? 16384U : 1024U; }
     if (options.expert_tail_skip != 0 && !offloaded) {
         throw std::invalid_argument("--expert-tail-skip applies to artifacts with offloaded experts only");
     }
@@ -880,9 +891,11 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         // Ladder taps are realized on prefill chunk boundaries, so the ladder never refines below
         // the chunk: coarser ladders only waste snapshots on taps that share one boundary.
         // Qwen3.8-Flash-Next splits its prefill calls at taps instead (free-cache-resume), so its
-        // ladder keeps the 4,096-token chunk's spacing whatever wider chunk it prefills with.
+        // ladder keeps the 4,096-token chunk's spacing whatever wider chunk it prefills with (its default chunk,
+        // still 0 here, is 4,096 or wider).
         const std::uint32_t chunk = std::max<std::uint32_t>(
-            qwen4_exp ? std::min<std::uint32_t>(options.prefill_chunk, 4096U) : options.prefill_chunk,
+            qwen4_exp ? std::min<std::uint32_t>(options.prefill_chunk == 0 ? 4096U : options.prefill_chunk, 4096U)
+                      : options.prefill_chunk,
             64U);
         hybrid.tap_ladder_tokens =
             hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * chunk));

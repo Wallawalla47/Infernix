@@ -1097,7 +1097,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     linear_scratch(layout, parameters.draft->feature_projection,
                                    local_width * batch, local_width * batch);
                     scratch(layout, ops::context_kv_materialize_workspace_capacity_bytes(
-                                        static_cast<std::int32_t>(draft->num_hidden_layers), batch,
+                                        static_cast<std::int32_t>(draft->num_hidden_layers),
+                                        static_cast<std::int32_t>(draft->attention.num_key_value_heads), batch,
                                         local_width, local_width));
                     return finish(layout);
                 }

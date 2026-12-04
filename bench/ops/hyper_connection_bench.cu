@@ -10,7 +10,7 @@
 // also writing x's 8-bit columns for a GGUF projection under --a8-activations; 2-16 columns).
 //
 //   infernix_hyper_connection_bench [--columns 1,2,5] [--codec q8|bf16|p12] [--layers 48] [--warmup 5] [--repeat 50]
-//                                   [--seed N] [--a8]
+//                                   [--seed N] [--a8] [--hidden 2048 --rank 256 (Qwen4-35B-A3B)]
 
 #include "infernix/ops/hyper_connection.h"
 
@@ -39,9 +39,10 @@ using namespace infernix;
 namespace {
 
 constexpr int kStreams = 4;
-constexpr int kHidden  = 2560;
-constexpr int kRank    = 320;
-constexpr int kWidth   = kStreams * kHidden;
+// The geometry: Flash-Next's H 2560 and rank 320 by default, Qwen4-35B-A3B's 2048 and 256 with --hidden/--rank.
+int kHidden = 2560;
+int kRank   = 320;
+int kWidth  = kStreams * kHidden;
 
 struct Options {
     std::vector<int> columns{1, 2, 5};
@@ -91,10 +92,15 @@ Options parse_options(int argc, char** argv) {
             options.seed = static_cast<std::uint32_t>(std::stoul(value()));
         } else if (arg == "--a8") {
             options.a8 = true;
+        } else if (arg == "--hidden") {
+            kHidden = std::stoi(value());
+        } else if (arg == "--rank") {
+            kRank = std::stoi(value());
         } else {
             throw std::invalid_argument("unknown option " + arg);
         }
     }
+    kWidth = kStreams * kHidden;
     return options;
 }
 

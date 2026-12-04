@@ -22,9 +22,17 @@ namespace infernix::text {
 enum class TokenizerPipeline {
     // Qwen3.5/3.6/3.8: NFC, then Qwen's Split pattern (kQwenSplitPattern).
     Qwen,
+    // Qwen4 (tiktoken's semantics over Qwen3.5's vocabulary): no normalizer, Qwen's Split pattern, and a pre-tokenized
+    // word that is itself a vocabulary token emitted whole (model.ignore_merges).
+    Qwen4,
     // Inkling 2: no normalizer, then the o200k-style Split pattern with case classes (kInklingSplitPattern).
     Inkling,
 };
+
+// The Qwen pipeline a Qwen-family tokenizer.json describes: Qwen4 when its BPE model sets ignore_merges (Qwen4's
+// tokenizer-compat files, which also declare no normalizer), else Qwen. The Tokenizer validates the rest of the
+// description against the pipeline chosen.
+[[nodiscard]] TokenizerPipeline qwen_tokenizer_pipeline(std::string_view tokenizer_json);
 
 struct EncodeOptions {
     bool parse_added_tokens = true;

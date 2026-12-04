@@ -388,7 +388,8 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
     options.output.preserve_special_tokens = !request.constraint && !request.constrains_tools() &&
                                              (request.uses_tools() || request.has_tool_history());
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
-    options.output.tolerant_tool_calls  = server.tolerant_tool_calls;
+    options.output.tolerant_tool_calls  = server.tolerant_tool_calls.value_or(false); // resolved at load
+                                                                                      // (resolve_model_defaults)
     options.stop.include_model_defaults = !request.ignore_eos;
     options.stop.token_ids              = request.stop_token_ids;
     // Client stop strings end the answer only: reasoning is the model's working, and a tool call's

@@ -8,6 +8,7 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram] infernix_qwen4_exp_walk_interleave_real_test
 
 #include "engine_host.h"
+#include "resident_experts.h"
 #include "infernix/engine.h"
 
 #include <atomic>
@@ -148,6 +149,10 @@ int main() {
         // Solo equality is the exact route's contract (model-quality.md §6.1): the default route's
         // q8-sliced-k and gdn-conv-fused fast paths couple a request to its round.
         options.fast_paths = false;
+        if (infernix::test::resident_experts(options)) {
+            std::printf("SKIP: the routed experts are resident (no layer walk, SSD tier or CPU miss service)\n");
+            return 77;
+        }
         options.diagnostic_observer.callback = [&](const infernix::Diagnostic& d) {
             const std::lock_guard<std::mutex> lock(diagnostics_mutex);
             diagnostics.push_back(d.message);

@@ -41,6 +41,10 @@ struct LoadOptions {
     // and are read in place by the SSD expert tier (Flash-Next design §19.3.7) instead of being
     // pinned in host memory.
     bool stream_experts = false;
+    // Qwen4Exp whose routed expert banks fit the device beside everything else (Qwen4-35B-A3B; the Engine decides it):
+    // the banks are bound device-resident, every expert read in place from VRAM, with no expert cache, host bank, CPU
+    // engine or SSD tier (the Program's resident expert mode).
+    bool resident_experts = false;
     // EngineOptions::expert_csf: the pinned NVFP4 routed banks' records become CSF records at load
     // (runtime/expert_offload/expert_bank.h compress_banks); the SSD tier's slots likewise (its Program).
     bool expert_csf = false;

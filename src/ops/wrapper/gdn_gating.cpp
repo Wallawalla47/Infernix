@@ -32,16 +32,19 @@ std::int64_t numel_allow_zero(const Tensor& t, const char* label) {
     return total;
 }
 
+// The registered value-head counts: Qwen3.8-Flash-Next's 48 and Qwen4-35B-A3B's 32.
+bool registered_heads(std::int32_t heads) { return heads == 48 || heads == 32; }
+
 void require_gate_shape(const Tensor& t, const char* label) {
-    if (t.ne[0] != 48 || t.ne[2] != 1 || t.ne[3] != 1) {
+    if (!registered_heads(t.ne[0]) || t.ne[2] != 1 || t.ne[3] != 1) {
         throw std::invalid_argument(std::string("gdn_gating: ") + label +
-                                    " must have shape [48,T]");
+                                    " must have shape [heads,T] with 48 or 32 heads");
     }
 }
 
-void require_vector48_shape(const Tensor& t, const char* label) {
-    if (t.ne[0] != 48 || t.ne[1] != 1 || t.ne[2] != 1 || t.ne[3] != 1) {
-        throw std::invalid_argument(std::string("gdn_gating: ") + label + " must have shape [48]");
+void require_heads_vector(const Tensor& t, std::int32_t heads, const char* label) {
+    if (t.ne[0] != heads || t.ne[1] != 1 || t.ne[2] != 1 || t.ne[3] != 1) {
+        throw std::invalid_argument(std::string("gdn_gating: ") + label + " must have shape [heads]");
     }
 }
 
@@ -77,19 +80,19 @@ void gdn_gating_checked(const Tensor& a, const Tensor& b, const Tensor& A_log, c
     require_gate_shape(b, "b");
     require_gate_shape(g, "g");
     require_gate_shape(beta, "beta");
-    require_vector48_shape(A_log, "A_log");
-    require_vector48_shape(dt_bias, "dt_bias");
+    require_heads_vector(A_log, a.ne[0], "A_log");
+    require_heads_vector(dt_bias, a.ne[0], "dt_bias");
     require_same_gate_shape(a, b, "b");
     require_same_gate_shape(a, g, "g");
     require_same_gate_shape(a, beta, "beta");
     if (n == 0) { return; }
 
-    // a and b: each column's 48 heads contiguous, columns at any element-aligned stride that does
+    // a and b: each column's heads contiguous, columns at any element-aligned stride that does
     // not overlap the next column (a row slice of a wider projection qualifies).
     const auto columns_contiguous = [](const Tensor& t) {
         constexpr std::int64_t element = 2;
         return t.nb[0] == element &&
-               (t.ne[1] == 1 || (t.nb[1] >= 48 * element && t.nb[1] % element == 0));
+               (t.ne[1] == 1 || (t.nb[1] >= t.ne[0] * element && t.nb[1] % element == 0));
     };
     if (!columns_contiguous(a) || !columns_contiguous(b) || !A_log.is_contiguous() ||
         !dt_bias.is_contiguous() || !g.is_contiguous() || !beta.is_contiguous()) {

@@ -46,6 +46,13 @@ constexpr std::array kShapes{
     ShapeEntry{2560, 640, select_q8_n2560_k640},
     ShapeEntry{2560, 12800, select_q8_n2560_k12800},
     ShapeEntry{2304, 9216, select_q8_n2304_k9216},
+    // Qwen4-35B-A3B (N 260 is not a 16-row multiple either).
+    ShapeEntry{260, 8192, select_q8_n260_k8192},
+    ShapeEntry{256, 8192, select_q8_n256_k8192},
+    ShapeEntry{8192, 256, select_q8_n8192_k256},
+    ShapeEntry{2048, 512, select_q8_n2048_k512},
+    ShapeEntry{2048, 2048, select_q8_n2048_k2048},
+    shape<Q8N2048K10240>(select_q8_n2048_k10240),
     // NInfer's tunings for its own 2560-wide groupings.
     shape<Q8N6144K2560>(select_q8_n6144_k2560),   shape<Q8N10240K2560>(select_q8_n10240_k2560),
     shape<Q8N12288K2560>(select_q8_n12288_k2560),

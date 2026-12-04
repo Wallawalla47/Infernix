@@ -157,6 +157,8 @@ void bf16_dynamic_grouped_conv_prepare_partial_launch(DynamicConvPrepareRoute ro
         return launch_route<3072>(route, input, weight, partial, stream);
     case 2304:
         return launch_route<2304>(route, input, weight, partial, stream);
+    case 2048:
+        return launch_route<2048>(route, input, weight, partial, stream);
     }
     throw std::logic_error("dynamic grouped conv prepare: unregistered hidden width");
 }

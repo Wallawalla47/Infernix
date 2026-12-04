@@ -85,7 +85,8 @@ constexpr int kDi               = 128; // index head dimension
 constexpr int kR                = 4;   // tokens per pooled block
 constexpr int kPage             = 64;  // positions per KV page
 constexpr int kD                = 256; // attention head dimension
-constexpr int kHeads            = 24;
+// Query heads under test: Qwen3.8-Flash-Next's 24, or Qwen4-35B-A3B's 16 (run_storage_part's second pass).
+int kHeads                      = 24;
 constexpr int kKvHeads          = 2;
 constexpr int kIndexHeads       = 4;
 constexpr int kRotary           = 64;
@@ -94,7 +95,7 @@ constexpr int kTopBlocks        = kBudget / kR;
 constexpr int kSlotWidth        = kDi / kR; // pooled-plane lanes per token slot
 constexpr std::uint16_t kCanary = 0x7fc1;
 
-const ops::QsaGeometry kGeometry{.heads          = kHeads,
+ops::QsaGeometry kGeometry{.heads          = kHeads,
                                  .kv_heads       = kKvHeads,
                                  .head_dim       = kD,
                                  .index_heads    = kIndexHeads,
@@ -1721,7 +1722,7 @@ double stored_key(KvCacheStorage storage, const std::uint8_t* row, const std::ui
 enum class Rows : std::uint32_t { Query, Key, Value, IndexQuery, IndexKey };
 
 std::vector<std::uint16_t> projection_rows(std::uint32_t seed, Rows kind, int sequence, int position) {
-    static constexpr std::size_t kCount[] = {std::size_t{kD} * kHeads, std::size_t{kD} * kKvHeads,
+    const std::size_t kCount[] = {std::size_t{kD} * static_cast<std::size_t>(kHeads), std::size_t{kD} * kKvHeads,
                                              std::size_t{kD} * kKvHeads, std::size_t{kDi} * kIndexHeads,
                                              std::size_t{kDi}};
     static constexpr double kScale[] = {2.0, 2.0, 1.0, 2.0, 1.0};
@@ -2443,6 +2444,21 @@ void run_storage_part(KvCacheStorage storage, std::uint32_t prepare_seed) {
     test_prompt_variants(storage, 28672, 92);
     expect(ops::qsa_prepare_supports(storage), std::string("qsa_prepare supports ") + storage_name(storage));
     test_prepare(storage, prepare_seed);
+    // Qwen4-35B-A3B: 16 query heads over the 2 KV heads (8 a KV head, its exact instance): decode across the
+    // dense/selected boundary, verification, a split-K prefill and the prompt route's dense, boundary and selected
+    // calls.
+    kHeads          = 16;
+    kGeometry.heads = 16;
+    const AttentionCase cases16[] = {{"16 heads decode W=1 B=2", 1, {2050, 2051}},
+                                     {"16 heads decode W=1 B=8", 1, {2051, 2300, 2700, 3001, 3500, 4000, 4500, 5003}},
+                                     {"16 heads verify W=5 B=2", 5, {3001, 4093}},
+                                     {"16 heads prefill W=40 B=1", 40, {5000}},
+                                     {"16 heads prompt W=256 B=1 dense", 256, {0}},
+                                     {"16 heads prompt W=300 B=1 boundary", 300, {1901}},
+                                     {"16 heads prompt W=256 B=2 selected", 256, {6001, 9013}}};
+    for (const auto& c : cases16) { test_attention(storage, c, seed++); }
+    kHeads          = 24;
+    kGeometry.heads = 24;
 }
 
 // Vector-quantized storages: the Op's own append; decode, verification and prefill with the

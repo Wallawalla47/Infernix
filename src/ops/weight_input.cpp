@@ -225,13 +225,15 @@ SingleProjectionWeight prepare_attn_input_proj_weights(const WeightInput& query,
                                                        const WeightInput& value) {
     const auto& q = matrix(query);
     // The 35B-A3B DFlash drafter (H 2048), Qwen3.8-27B's, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's and Inkling 2
-    // Mini's DFlash2 drafters (H 5120, 2560, 3072 and 2304).
-    require((q == std::vector<std::uint64_t>{4096, 2048} || q == std::vector<std::uint64_t>{4096, 2560} ||
-             q == std::vector<std::uint64_t>{4096, 5120} || q == std::vector<std::uint64_t>{4096, 3072} ||
-             q == std::vector<std::uint64_t>{4096, 2304}) &&
-                matrix(key) == std::vector<std::uint64_t>{1024, q[1]} &&
-                matrix(value) == matrix(key),
-            "QKV input projection: unsupported logical geometry");
+    // Mini's DFlash2 drafters (H 5120, 2560, 3072 and 2304): 32 query and 8 KV heads of 128. Qwen4-35B-A3B's DFlash2
+    // drafter (H 2048): 16 query and 2 KV heads of 128.
+    const bool wide   = (q == std::vector<std::uint64_t>{4096, 2048} || q == std::vector<std::uint64_t>{4096, 2560} ||
+                       q == std::vector<std::uint64_t>{4096, 5120} || q == std::vector<std::uint64_t>{4096, 3072} ||
+                       q == std::vector<std::uint64_t>{4096, 2304}) &&
+                      matrix(key) == std::vector<std::uint64_t>{1024, q[1]};
+    const bool narrow = q == std::vector<std::uint64_t>{2048, 2048} &&
+                        matrix(key) == std::vector<std::uint64_t>{256, 2048};
+    require((wide || narrow) && matrix(value) == matrix(key), "QKV input projection: unsupported logical geometry");
     const std::array inputs{query, key, value};
     auto result = single(inputs);
     require(result.weight.qtype == QType::Q8_G32_FP16,

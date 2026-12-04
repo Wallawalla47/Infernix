@@ -209,7 +209,7 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         o.h_rows = take(e * h_row);
         // The narrow jobs take the tensor-core narrow kernels, which read the call's x limbs and their gate/up CTA
         // counts (a16_x_row_bytes per token: 7,680 at Flash-Next's geometry).
-        o.has_nmma = shape == kFlashNextShape && a16_nmma_columns(columns) && !ring_call(shape, activation, wide_a16, columns);
+        o.has_nmma = nmma_shape(shape) && a16_nmma_columns(columns) && !ring_call(shape, activation, wide_a16, columns);
         if (ring_call(shape, activation, wide_a16, columns) || o.has_nmma) { o.x_emax = take(t * sizeof(std::int32_t)); }
         if (o.has_nmma) {
             o.x_limbs  = take(t * x_row);
@@ -276,8 +276,8 @@ template <class G>
 __global__ void __launch_bounds__(kEncodeWarps * 32)
     encode_h_kernel(MoeDispatch dispatch, const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ pass_tiles,
                     int pass, std::uint8_t* __restrict__ h_rows, std::int32_t* __restrict__ h_emax) {
-    constexpr int kBlocks = G::kIntermediate / 16; // 40 or 64: lane l holds blocks l and l + 32
-    static_assert(kBlocks > 32 && kBlocks <= 64);
+    constexpr int kBlocks = G::kIntermediate / 16; // 32, 40 or 64: lane l holds block l, and l + 32 if there is one
+    static_assert(kBlocks >= 32 && kBlocks <= 64);
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int warp = static_cast<int>(blockIdx.x) * kEncodeWarps + static_cast<int>(threadIdx.x) / 32;
     const int warps = static_cast<int>(gridDim.x) * kEncodeWarps;
@@ -498,8 +498,8 @@ __global__ void __launch_bounds__(kEncodeWarps * 32)
                        const std::int32_t* __restrict__ pass_tiles, int pass, const std::uint8_t* __restrict__ h_rows,
                        std::uint8_t* __restrict__ plane, float* __restrict__ row_scale) {
     using P               = A4Planes<G>;
-    constexpr int kBlocks = G::kIntermediate / 16; // 40 or 64: lane l holds blocks l and l + 32
-    static_assert(kBlocks > 32 && kBlocks <= 64);
+    constexpr int kBlocks = G::kIntermediate / 16; // 32, 40 or 64: lane l holds block l, and l + 32 if there is one
+    static_assert(kBlocks >= 32 && kBlocks <= 64);
     const int lane  = static_cast<int>(threadIdx.x) % 32;
     const int warp  = static_cast<int>(blockIdx.x) * kEncodeWarps + static_cast<int>(threadIdx.x) / 32;
     const int warps = static_cast<int>(gridDim.x) * kEncodeWarps;

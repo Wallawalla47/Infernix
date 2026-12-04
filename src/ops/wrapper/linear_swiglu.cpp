@@ -40,8 +40,9 @@ void validate_policy(LinearPolicy policy) {
 bool linear_swiglu_column_invariant_route(QType qtype, std::int32_t gate_up_rows,
                                           std::int32_t input_rows) noexcept {
     if (qtype == QType::FP8_E4M3FN_ROW_F32) { return gate_up_rows == 2048 && input_rows == 3072; }
-    return qtype == QType::Q4_G64_FP16 || qtype == QType::NVFP4 ||
-           qtype == QType::FP8_E4M3FN_ROW_BF16;
+    // The NVFP4 drafter gate/up [12288, 2048] has no column-invariant route (A16Only).
+    if (qtype == QType::NVFP4) { return !(gate_up_rows == 12288 && input_rows == 2048); }
+    return qtype == QType::Q4_G64_FP16 || qtype == QType::FP8_E4M3FN_ROW_BF16;
 }
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
@@ -69,9 +70,12 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
         return 0;
     }
     if (qtype == QType::BF16) {
-        // The register-streamed route of Qwen3.8-Flash-Next's shared expert, decode widths only.
-        if (gate_up_rows != 1280 || input_rows != 2560 || max_tokens > detail::kBf16LinearSwiGluStreamMaxColumns) {
-            throw std::invalid_argument("linear_swiglu workspace: BF16 serves gate/up [1280, 2560] at 1..16 columns");
+        // The register-streamed route of the Qwen4Exp shared experts (Qwen3.8-Flash-Next's, Qwen4-35B-A3B's), decode
+        // widths only.
+        const bool registered = (gate_up_rows == 1280 && input_rows == 2560) || (gate_up_rows == 1024 && input_rows == 2048);
+        if (!registered || max_tokens > detail::kBf16LinearSwiGluStreamMaxColumns) {
+            throw std::invalid_argument(
+                "linear_swiglu workspace: BF16 serves gate/up [1280, 2560] and [1024, 2048] at 1..16 columns");
         }
         return 0;
     }
@@ -82,6 +86,13 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     }
     if (qtype == QType::NVFP4 && gate_up_rows == 34816 && input_rows == 5120) {
         return detail::nvfp4_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
+    }
+    // A DFlash2 drafter's NVFP4 gate/up at H 2048 (Qwen4-35B-A3B's): 16-bit activations only, no workspace.
+    if (qtype == QType::NVFP4 && gate_up_rows == 12288 && input_rows == 2048) {
+        if (policy != LinearPolicy::A16Only) {
+            throw std::invalid_argument("linear_swiglu workspace: the NVFP4 [12288, 2048] gate/up runs A16Only");
+        }
+        return 0;
     }
     if (qtype == QType::FP8_E4M3FN_ROW_BF16 && gate_up_rows == 34816 && input_rows == 5120) {
         return detail::fp8_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
@@ -207,6 +218,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
                           (x.ne[0] == 2560 && out.ne[0] == 640 && gate_up_weight.n == 1280 &&
                            gate_up_weight.k == 2560 && gate_up_weight.padded_shape[0] == 1280 &&
                            gate_up_weight.padded_shape[1] == 2560) ||
+                          // Qwen4-35B-A3B's shared expert.
+                          (x.ne[0] == 2048 && out.ne[0] == 512 && gate_up_weight.n == 1024 &&
+                           gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 1024 &&
+                           gate_up_weight.padded_shape[1] == 2048) ||
                           // Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's and Inkling 2 Mini's DFlash2 MLPs.
                           (x.ne[0] == 2560 && out.ne[0] == 7680 && gate_up_weight.n == 15360 &&
                            gate_up_weight.k == 2560 && gate_up_weight.padded_shape[0] == 15360 &&
@@ -233,7 +248,8 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     }
     if (gate_up_weight.qtype == QType::BF16) {
         if (!detail::bf16_linear_swiglu_stream_pair_supported(x, gate_up_weight, out)) {
-            throw std::invalid_argument("linear_swiglu: BF16 serves gate/up [1280, 2560] at 1..16 columns");
+            throw std::invalid_argument("linear_swiglu: BF16 serves gate/up [1280, 2560] and [1024, 2048] at 1..16 "
+                                        "columns");
         }
         detail::bf16_linear_swiglu_stream_pair_launch(x, gate_up_weight, out, stream);
         return;
@@ -253,8 +269,20 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         gate_up_weight.group_size == 32 && gate_up_weight.group == 32 &&
         gate_up_weight.qhigh == nullptr && gate_up_weight.high_plane_bytes == 0 && common_row_split;
     const bool nvfp4_weight = large_shape && gate_up_weight.qtype == QType::NVFP4;
+    // A DFlash2 drafter's NVFP4 gate/up at H 2048 (Qwen4-35B-A3B's bundled drafter): A16 only, no LoRA.
+    const bool nvfp4_drafter = x.ne[0] == 2048 && out.ne[0] == 6144 && gate_up_weight.qtype == QType::NVFP4 &&
+                               gate_up_weight.n == 12288 && gate_up_weight.k == 2048 &&
+                               gate_up_weight.layout == QuantLayout::BlockScaleK16M128x4;
     const bool fp8_weight   = (large_shape && gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16) ||
                             (shared_122b && gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_F32);
+    if (nvfp4_drafter) {
+        if (policy != LinearPolicy::A16Only || lora != nullptr) {
+            throw std::invalid_argument("linear_swiglu: the NVFP4 [12288, 2048] gate/up runs A16Only without LoRA");
+        }
+        (void)detail::validate_nvfp4_weight(gate_up_weight, "nvfp4 linear_swiglu");
+        detail::nvfp4_linear_swiglu_drafter_launch(x, gate_up_weight, out, stream);
+        return;
+    }
     if (!q4_weight && !q8_weight && !nvfp4_weight && !fp8_weight) {
         throw std::invalid_argument("linear_swiglu: unsupported weight");
     }

@@ -100,7 +100,7 @@ std::size_t workspace_bytes(const TextConfig& text, const DFlash2Config& d, std:
         context = std::max(context, 2 * (H * cells * 2 + kSlack) +
                                         ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells)) +
                                         ops::context_kv_materialize_workspace_capacity_bytes(
-                                            static_cast<std::int32_t>(d.layers), rows, 1, columns));
+                                            static_cast<std::int32_t>(d.layers), dim(d.kv_heads), rows, 1, columns));
     }
     // The draft at every row count: the residual, one branch's buffers and scratch, then the tail.
     std::size_t propose = 0;

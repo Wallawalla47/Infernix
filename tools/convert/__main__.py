@@ -132,8 +132,9 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp or Inkling 2 "
-        "DFlash2 companion artifact (--model: the target checkpoint, its config and tokenizer)",
+        help="comma-separated text,vision,mtp,dflash,dflash2; with text, a Qwen3.5 or Qwen4Exp artifact bundles "
+        "the selected drafters (--source dflash2=PATH); dflash2 alone writes a Qwen4Exp or Inkling 2 DFlash2 "
+        "companion artifact (--model: the target checkpoint, its config and tokenizer)",
     )
     parser.add_argument(
         "--graft",
@@ -314,7 +315,11 @@ def main(argv=None):
                 table_of = lambda: qwen4_exp_gguf.GgufNgramTable(gguf_store, model.config["ngram_table"]["rows"])
             else:
                 model = qwen4_exp.build_model(
-                    base, components=components, resource_overrides=overrides, ngram_format=ngram_format
+                    base,
+                    components=components,
+                    resource_overrides=overrides,
+                    ngram_format=ngram_format,
+                    drafter=sources["dflash2"] if "dflash2" in components else None,
                 )
                 table_of = lambda: qwen4_exp.ngram_table(base, model.config)
             # The volume id ties the separately placed n-gram volume to this artifact.

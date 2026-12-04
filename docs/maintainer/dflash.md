@@ -5,7 +5,9 @@ target hidden features. The target verifies the proposal causally and remains th
 Infernix implements DFlash and DFlash2 as optional components of the
 [Qwen3.5 model](qwen3_5-model.md), and DFlash2 for Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`) and Inkling 2 Mini
 (`Inkling2LoopForCausalLM`) as a companion artifact loaded beside the main one
-([Qwen3.8-Flash-Next](#qwen38-flash-next), [Inkling 2 Mini](#inkling-2-mini)). Their
+([Qwen3.8-Flash-Next](#qwen38-flash-next), [Inkling 2 Mini](#inkling-2-mini)). A Qwen4Exp artifact may instead bundle
+its DFlash2 drafter as its own `dflash2` component (Qwen4-35B-A3B's, whose drafter is causal within its block and
+whose features may be the next layer's mixer inputs: [Qwen4-35B-A3B design](qwen4_35b_a3b-design.md#34-semantic-questions)). Their
 private config and bindings select the stored weights; startup chooses one backend, draft width
 and proposal head.
 

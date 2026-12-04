@@ -38,7 +38,9 @@ std::shared_ptr<const VisionAdmission> ProgramImpl::plan_vision(const qwen3_5::P
     const std::size_t pass_bytes = patches.empty() ? 0 : vx::plan_vision_pass(config, *parameters_.vision, patches).bytes;
     const auto& overlay          = parameters_.model.overlay_vision();
     const std::size_t staging    = overlay ? vx::vision_staging_align(overlay->layout.staging_bytes) : 0;
-    out->window = plan_vision_window(items, reused, pass_bytes, staging, work_capacity_, residency_->lend_pitch(),
+    // The window's frame unit: the expert cache's lending pitch, or (the resident mode's own window) 256 bytes.
+    const std::uint64_t unit = options_.resident_experts ? 256U : residency_->lend_pitch();
+    out->window = plan_vision_window(items, reused, pass_bytes, staging, work_capacity_, unit,
                                      static_cast<std::uint32_t>(parameters_.vision->merger_fc2.weight.n),
                                      config.hidden_size, config.depth);
     return out;
@@ -77,13 +79,17 @@ void ProgramImpl::vision_reserve(Lane& lane, std::shared_ptr<const VisionAdmissi
 
 std::uint64_t ProgramImpl::vision_lendable() const noexcept {
     const std::uint64_t limit = testing::vision_lend_limit();
-    const std::uint64_t bytes = residency_->frames() > 0 ? residency_->lendable_bytes() : 0U;
+    const std::uint64_t bytes = options_.resident_experts ? (vision_window_held_ ? 0U : vision_window_.bytes)
+                                : residency_->frames() > 0 ? residency_->lendable_bytes()
+                                                           : 0U;
     return limit != 0 ? std::min(bytes, limit) : bytes;
 }
 
 std::uint64_t ProgramImpl::vision_lend_capacity() const noexcept {
     const std::uint64_t limit = testing::vision_lend_limit();
-    const std::uint64_t bytes = residency_->frames() > 0 ? residency_->lend_capacity_bytes() : 0U;
+    const std::uint64_t bytes = options_.resident_experts       ? vision_window_.bytes
+                                : residency_->frames() > 0 ? residency_->lend_capacity_bytes()
+                                                           : 0U;
     return limit != 0 ? std::min(bytes, limit) : bytes;
 }
 
@@ -105,6 +111,25 @@ std::optional<BindingReservation> ProgramImpl::vision_lend(Lane& lane, std::uint
     const VisionWindowPlan& window = v.admission->window;
     if (window.items.empty()) { return std::nullopt; } // every item lies in the reused prefix
     const std::uint64_t need = window.lease_bytes;
+    if (options_.resident_experts) {
+        // The resident window: one lane holds it from its binding to its release (its handoff lives until the
+        // prompt's last prefill call), so another lane's binding waits while it runs.
+        if (need <= vision_lendable()) {
+            v.lease = ExpertResidency::FrameLease{.pool = 0, .first = 0, .count = 1,
+                                                  .memory = DeviceSpan{vision_window_.p, static_cast<std::size_t>(need)}};
+            vision_window_held_ = true;
+            return std::nullopt;
+        }
+        BindingReservation wait; // no pages short: the Engine waits while the holder runs
+        if (need <= vision_lend_capacity() && vision_window_held_) { return wait; }
+        wait.capacity_possible = false;
+        wait.refusal           = std::make_exception_ptr(RequestError(
+            RequestErrorKind::MediaBudgetExceeded,
+            "the request's images and videos need " + std::to_string((need + (1U << 20) - 1) >> 20) +
+                " MiB for their Vision encode, and the encode window holds " +
+                std::to_string(vision_lend_capacity() >> 20) + " MiB; send fewer or smaller images"));
+        return wait;
+    }
     // Another prompt's stream ring, wide arena and walk area, and the wide workspace, go back between
     // its calls (its next streamed call lends again, design §19.3.8 F3), but not inside a layer walk's
     // span or a wide call. For a window that does not fit they go back only when they hold every lent
@@ -198,8 +223,9 @@ void ProgramImpl::vision_step(Lane& lane) {
     if (!v.pass->done()) { return; }
     if (v.stream) { v.stream->finish(s); }
     v.timer->record_stop();
-    if (window.lease) {
-        // Only the handoff stays lent; the window's frames go back once compute reaches here.
+    if (window.lease && !options_.resident_experts) {
+        // Only the handoff stays lent; the window's frames go back once compute reaches here. (The resident window
+        // stays whole until the lane releases it.)
         auto tail = residency_->split(v.lease, align(window.handoff_bytes));
         residency_->give_back(tail, s);
     }
@@ -230,7 +256,16 @@ void ProgramImpl::vision_release(Lane& lane) noexcept {
         v.layout.reset();
         v.weights.reset();
         v.stream.reset();
-        if (v.lease.valid()) { residency_->give_back(v.lease, s); }
+        if (v.lease.valid()) {
+            if (options_.resident_experts) {
+                // The next holder's work runs on the same compute stream after this lane's, and an offloaded
+                // tower's first upload waits for that stream (VisionWeightStream), so the window is free here.
+                v.lease             = {};
+                vision_window_held_ = false;
+            } else {
+                residency_->give_back(v.lease, s);
+            }
+        }
     } catch (...) {}
     lane.vision.reset();
 }

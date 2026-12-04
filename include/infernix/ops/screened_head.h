@@ -29,8 +29,11 @@ struct ScreenedHeadPolicy {
     std::int32_t rescored  = 64; // a multiple of 32 in [32, 256]
 };
 
-// Columns the 2,560-wide screened heads (screened_head_top, screened_head_logits) serve in one call (1..16).
+// Columns the screened heads (screened_head_top, screened_head_logits) serve in one call (1..16).
 inline constexpr std::int32_t kScreenedHeadMaxColumns = 16;
+// The head widths screened_head_top and screened_head_logits are built for: 2,560 (Qwen3.8-Flash-Next) and 2,048
+// (Qwen4-35B-A3B). A model of another width keeps its heads unscreened.
+[[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept { return hidden == 2560 || hidden == 2048; }
 // The ranks screened_head_top returns per column (1..4).
 inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
 

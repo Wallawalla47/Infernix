@@ -484,6 +484,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     : options_(std::move(options)) {
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
+    resolve_model_defaults(options_, engine_->load_summary().architecture);
     // The bytes, not the validated text: a window starts and ends on a token, so its first and last
     // character are usually cut, and the tracker replaces those bytes itself. Always kept: the
     // `req#N done` line names a miss's kind, the request JSONL carries the whole record.

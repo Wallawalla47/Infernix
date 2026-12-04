@@ -305,13 +305,14 @@ INFERNIX_OP_TEST(linear_dynamic_grouped_conv_add) {
             std::cout << "SKIP: no usable CUDA device\n";
             return 77;
         }
-        // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's and Inkling 2 Mini's (its MLP down also
-        // NVFP4: the NVFP4 linear's route, then the finish).
+        // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's, Inkling 2 Mini's and Qwen4-35B-A3B's (16
+        // query heads: C 2048); the last two's MLP down also NVFP4 (the NVFP4 linear's route, then the finish).
         const int failures = run_profile(5120, 4096) + run_profile(5120, 17408) +
                              run_profile(2560, 4096) + run_profile(2560, 7680) +
                              run_profile(3072, 4096) + run_profile(3072, 9216) +
                              run_profile(2304, 4096) + run_profile(2304, 6912) +
-                             run_profile(2304, 6912, QType::NVFP4);
+                             run_profile(2304, 6912, QType::NVFP4) + run_profile(2048, 2048) +
+                             run_profile(2048, 6144) + run_profile(2048, 6144, QType::NVFP4);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_dynamic_grouped_conv_add\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

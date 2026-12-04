@@ -334,6 +334,7 @@ void linear_topk_q4_m64_launch(const Tensor& hidden, const Weight& head,
     if (hidden.ne[0] == 5120) { return launch_hidden<5120>(hidden, head, row_to_global_ids, workspace, stream); }
     if (hidden.ne[0] == 3072) { return launch_hidden<3072>(hidden, head, row_to_global_ids, workspace, stream); }
     if (hidden.ne[0] == 2560) { return launch_hidden<2560>(hidden, head, row_to_global_ids, workspace, stream); }
+    if (hidden.ne[0] == 2048) { return launch_hidden<2048>(hidden, head, row_to_global_ids, workspace, stream); }
     throw std::invalid_argument("linear_topk: unregistered hidden width");
 }
 } // namespace infernix::ops::detail

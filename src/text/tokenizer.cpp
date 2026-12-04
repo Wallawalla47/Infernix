@@ -31,12 +31,23 @@ constexpr std::string_view kQwenSplitPattern =
 constexpr std::string_view kInklingSplitPattern =
     R"ink([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)ink";
 
+const char* pipeline_name(TokenizerPipeline pipeline) {
+    switch (pipeline) {
+    case TokenizerPipeline::Qwen: return "Qwen";
+    case TokenizerPipeline::Qwen4: return "Qwen4";
+    case TokenizerPipeline::Inkling: return "Inkling";
+    }
+    return "unknown";
+}
+
 void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pipeline) {
-    const bool qwen = pipeline == TokenizerPipeline::Qwen;
-    const auto require = [qwen](bool valid, const char* field) {
+    // Qwen and Qwen4 share the Split pattern; Qwen alone normalizes (NFC) and merges every word.
+    const bool qwen       = pipeline == TokenizerPipeline::Qwen;
+    const bool qwen_split = qwen || pipeline == TokenizerPipeline::Qwen4;
+    const auto require = [pipeline](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field + " is not supported by the " +
-                                        (qwen ? "Qwen" : "Inkling") + " tokenizer");
+                                        pipeline_name(pipeline) + " tokenizer");
         }
     };
     const auto type = [](const Json& value, const char* name) {
@@ -47,7 +58,7 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
     if (root.contains("normalizer")) {
         require(qwen ? type(root["normalizer"], "NFC") : root["normalizer"].is_null(), "normalizer");
     }
-    const std::string_view split_pattern = qwen ? kQwenSplitPattern : kInklingSplitPattern;
+    const std::string_view split_pattern = qwen_split ? kQwenSplitPattern : kInklingSplitPattern;
     if (root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
@@ -75,9 +86,25 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
     require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
-    // Each pipeline's own BPE: Qwen merges every word, Inkling emits a word that is itself a token whole.
+    // Each pipeline's own BPE: Qwen merges every word, Qwen4 and Inkling emit a word that is itself a token whole.
     require(model.value("ignore_merges", Json(!qwen)) == Json(!qwen), "model.ignore_merges");
 }
+
+} // namespace
+
+TokenizerPipeline qwen_tokenizer_pipeline(std::string_view tokenizer_json) {
+    Json root;
+    try {
+        root = Json::parse(tokenizer_json);
+    } catch (const nlohmann::json::exception& ex) {
+        throw std::invalid_argument(std::string("malformed tokenizer.json: ") + ex.what());
+    }
+    const bool whole_words = root.is_object() && root.contains("model") && root["model"].is_object() &&
+                             root["model"].value("ignore_merges", Json(false)) == Json(true);
+    return whole_words ? TokenizerPipeline::Qwen4 : TokenizerPipeline::Qwen;
+}
+
+namespace {
 
 struct VocabMetadata {
     std::vector<std::string> id_to_token;
@@ -659,7 +686,7 @@ std::size_t inkling_word_end(std::string_view text, std::size_t begin) {
 }
 
 std::size_t word_end(TokenizerPipeline pipeline, std::string_view text, std::size_t begin) {
-    return pipeline == TokenizerPipeline::Qwen ? qwen_word_end(text, begin) : inkling_word_end(text, begin);
+    return pipeline == TokenizerPipeline::Inkling ? inkling_word_end(text, begin) : qwen_word_end(text, begin);
 }
 
 bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
@@ -983,7 +1010,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, vocab_token_to_id_);
     byte_token_ids_         = load_byte_token_ids(vocab_token_to_id_);
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
-    if (pipeline_ == TokenizerPipeline::Inkling) { // model.ignore_merges (validate_pipeline)
+    if (pipeline_ != TokenizerPipeline::Qwen) { // model.ignore_merges (validate_pipeline): Qwen4 and Inkling
         whole_words_.reserve(vocab_token_to_id_.size());
         for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
             if (valid_token_ids_[index] && !added_token_ids[index]) {

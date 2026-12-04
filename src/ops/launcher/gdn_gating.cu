@@ -19,10 +19,13 @@ void gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& A_log, co
 
     // A single column has no stride of its own; its heads are contiguous either way.
     const auto column_stride = [](const Tensor& t) {
-        return t.ne[1] == 1 ? std::int64_t{48} : t.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+        return t.ne[1] == 1 ? std::int64_t{t.ne[0]} : t.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     };
-    CUDA_CHECK(pdl::launch_consumer({dim3(grid), dim3(kBlock), 0, stream},
-                                    a_direct ? gdn_gating_kernel<true> : gdn_gating_kernel<false>,
+    // The registered head counts: Qwen3.8-Flash-Next's 48, Qwen4-35B-A3B's 32.
+    const bool h32 = a.ne[0] == 32;
+    const auto kernel = a_direct ? (h32 ? gdn_gating_kernel<true, 32> : gdn_gating_kernel<true, 48>)
+                                 : (h32 ? gdn_gating_kernel<false, 32> : gdn_gating_kernel<false, 48>);
+    CUDA_CHECK(pdl::launch_consumer({dim3(grid), dim3(kBlock), 0, stream}, kernel,
                                     static_cast<const __nv_bfloat16*>(a.data),
                                     static_cast<const __nv_bfloat16*>(b.data), column_stride(a),
                                     column_stride(b), static_cast<const float*>(A_log.data),
