@@ -1486,6 +1486,22 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const auto copy_residual = [&](Tensor& destination) {
         CUDA_CHECK(cudaMemcpyAsync(destination.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, ctx_.stream));
     };
+    // The loop Ops sum a call of more than kLoopMixTogetherColumns columns in another order than a narrower one. A
+    // verification call's width is its round's rows together, so it runs them in slices of at most that many
+    // columns: each column's bytes are a narrow call's, whatever other requests share the round. A prompt call holds
+    // one request (prefill groups stay off while the adapter loops) and keeps the wide products: its width is the
+    // request's own, since without free-cache-resume (the reproducible route) taps and resume frontiers lie on the
+    // prefill-chunk grid (ExecutionSchedule::grid_cache), so a resumed prompt's calls are its cold prefill's.
+    const std::int32_t loop_slice = prefill ? x.ne[1] : std::min(x.ne[1], kLoopMixTogetherColumns);
+    const auto each_loop_slice = [&](auto&& run) {
+        if (loop_slice == x.ne[1]) {
+            run(0, x.ne[1]);
+            return;
+        }
+        for (std::int32_t first = 0; first < x.ne[1]; first += loop_slice) {
+            run(first, std::min(loop_slice, x.ne[1] - first));
+        }
+    };
     // With a loop adapter the layers are the steps of the request's depth (io_.loop_depth; 0 the deepest): each runs a
     // visit's state with the visit's operands or a depth variant's.
     const LoopDepthParameters* const schedule = loop != nullptr ? &loop->depth(io_.loop_depth) : nullptr;
@@ -1519,10 +1535,15 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 if (visit.entry) {
                     // The previous pass ends here: its output enters the next pass from the anchor.
                     copy_residual(loop_previous);
-                    auto scope                        = work_.scope();
                     const LoopEntryParameters& entry = *visit.entry;
-                    ops::loop_entry(loop_anchor, loop_previous, entry.state_norm, entry.anchor_norm, entry.down,
-                                    entry.up, entry.state_gate, entry.mix_gate, x, work_, ctx_.stream);
+                    each_loop_slice([&](std::int32_t first, std::int32_t columns) {
+                        auto scope         = work_.scope();
+                        const Tensor anchor   = loop_anchor.slice(1, first, columns);
+                        const Tensor previous = loop_previous.slice(1, first, columns);
+                        Tensor out            = x.slice(1, first, columns);
+                        ops::loop_entry(anchor, previous, entry.state_norm, entry.anchor_norm, entry.down, entry.up,
+                                        entry.state_gate, entry.mix_gate, out, work_, ctx_.stream);
+                    });
                     if (loop_mix_u.data != nullptr) {
                         ops::loop_mix_project(loop_previous, visit.pass_mixers, loop_mix_u, loop_mix_stats,
                                               ctx_.stream);
@@ -1536,9 +1557,15 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                             ctx_.stream);
                         loop_mix_next += mixer.down.ne[1];
                     } else {
-                        auto scope = work_.scope();
-                        ops::loop_mix(x, loop_previous, mixer.norm, mixer.down, mixer.up, mixer.kappa, mixer.gamma,
-                                      work_, ctx_.stream);
+                        // A prompt chunk past the narrow width, or a verification call's slices (loop_mix writes
+                        // the bytes loop_mix_apply lands from a narrow product).
+                        each_loop_slice([&](std::int32_t first, std::int32_t columns) {
+                            auto scope            = work_.scope();
+                            Tensor out            = x.slice(1, first, columns);
+                            const Tensor previous = loop_previous.slice(1, first, columns);
+                            ops::loop_mix(out, previous, mixer.norm, mixer.down, mixer.up, mixer.kappa, mixer.gamma,
+                                          work_, ctx_.stream);
+                        });
                     }
                 }
             }

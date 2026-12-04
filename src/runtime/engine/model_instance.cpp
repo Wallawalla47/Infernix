@@ -67,6 +67,9 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
                                     " is refused: Infernix applies loop adapters to the dense Qwen3.5-family models "
                                     "(the 27B) only");
     }
+    if (options.loop_passes != 0 && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-passes needs a loop adapter (--loop-adapter)");
+    }
     if (options.loop_default_passes != 0 && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-default-passes needs a loop adapter (--loop-adapter)");
     }
@@ -299,10 +302,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
         const std::filesystem::path config = weights.parent_path() / "adapter_config.json";
         out += ";lora=" + stamp(weights) + "|" + stamp(config);
     }
-    // A loop adapter changes the layers' visits and every update: its weights file and pass count name it.
+    // A loop adapter changes the layers' visits and every update: its weights and configuration files (the load found
+    // them), its pass count and LoopCD weight name it. A request's own depth marks its blocks (prompt_block_keys).
     if (!options.loop_adapter_path.empty()) {
-        out += ";loop=" + stamp(options.loop_adapter_path) + "|" + std::to_string(options.loop_passes) + "|cd=" +
-               std::to_string(options.loop_cd_omega);
+        const models::qwen3_5::LoopAdapterFiles files = models::qwen3_5::loop_adapter_files(options.loop_adapter_path);
+        out += ";loop=" + stamp(files.weights) + "|" + stamp(files.config) + "|" + std::to_string(options.loop_passes) +
+               "|cd=" + std::to_string(options.loop_cd_omega);
     }
     // An ablation sidecar changes the residual writes of every layer it cuts: the sidecar and its direction file name
     // it the same way.
@@ -955,8 +960,8 @@ models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model,
          .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
          .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
          .loop_cd                  = model.config().text.loop && model.config().text.loop->contrasts(),
-         .loop_max_passes     = model.config().text.loop && model.config().text.loop->looping() ? model.config().text.loop->passes : 0U,
-         .loop_default_passes = model.config().text.loop ? model.config().text.loop->default_passes : 0U});
+         .loop_max_passes          = model.config().text.loop ? model.config().text.loop->passes : 0U,
+         .loop_default_passes      = model.config().text.loop ? model.config().text.loop->default_passes : 0U});
 }
 
 } // namespace

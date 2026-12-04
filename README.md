@@ -252,6 +252,10 @@ DSpark on short prompts and slower on long contexts and in agentic use
   applied at runtime, such as [Harness Hub](https://huggingface.co/harness-hub)'s adapters for the Pi,
   OpenCode and Hermes agent harnesses. The launcher finds them under **Discover → LoRA adapters**
   ([LoRA adapters](docs/lora.md)).
+- **Loop adapters** (`--loop-adapter`, the Qwen3.8-27B artifacts): Jason Titus's
+  [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) recurrent-depth adapter applied at
+  runtime. Its core layers run `--loop-passes` times per token, and a request can choose a shallower depth with
+  `loop_passes` ([Looped Qwen3.8-27B](docs/looped-qwen.md)).
 - **Ablation sidecars** (`--ablate`): refusal removal applied to a model at runtime. Make one for your model on
   the launcher's **Ablation** page ([ablation sidecars](docs/ablate.md)). On Inkling 2 Mini, `--dynamic-ablation on`
   cuts only the conversations a gate in the sidecar selects and leaves the rest to the stock model
@@ -491,7 +495,8 @@ Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--
 
 [Launcher](docs/launcher.md), [CLI](docs/cli.md), [serving](docs/serving.md),
 [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md), [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md),
-[Inkling 2 Mini](docs/inkling2-mini.md), [LoRA adapters](docs/lora.md), [ablation sidecars](docs/ablate.md),
+[Inkling 2 Mini](docs/inkling2-mini.md), [LoRA adapters](docs/lora.md), [loop adapters](docs/looped-qwen.md),
+[ablation sidecars](docs/ablate.md),
 [performance](docs/performance.md), [quality](docs/quality.md) and the [documentation map](docs/README.md).
 
 ## Support

@@ -590,6 +590,8 @@ void test_option_support() {
               (std::string("option support: ") + flag).c_str());
     };
     row("--lora", true, false, false, false, true);
+    row("--loop-adapter", true, false, false, false, false);
+    row("--loop-cd-omega", true, false, false, false, false);
     row("--ablate", true, true, true, true, true);
     row("--q8-weights", false, false, false, false, true);
     row("--kv-window-dtype", false, false, false, false, true);

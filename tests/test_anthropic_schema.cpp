@@ -175,6 +175,18 @@ int test_envelope_and_field_policy() {
     body["container"] = "container_1";
     failures += check(api_code([&] { (void)parse(body); }) == "container_not_supported",
                       "container execution was silently ignored");
+    // loop_passes (a loop adapter's per-request depth): 1 to 8 reaches the Engine, absent or null leaves the server's.
+    body = base_request();
+    failures += check(!parse(body).generation.loop_passes.has_value(), "no loop_passes leaves the server's depth");
+    body["loop_passes"] = 1;
+    failures += check(parse(body).generation.loop_passes == 1u, "loop_passes 1 did not reach the Engine");
+    body["loop_passes"] = nullptr;
+    failures += check(!parse(body).generation.loop_passes.has_value(), "a null loop_passes is not neutral");
+    for (const Json& bad : {Json(0), Json(9), Json(1.5)}) {
+        body["loop_passes"] = bad;
+        failures += check(api_param([&] { (void)parse(body); }) == "loop_passes",
+                          "loop_passes " + bad.dump() + " was accepted");
+    }
     return failures;
 }
 

@@ -781,8 +781,8 @@ public:
     std::uint32_t loop_default_passes = 0;
     std::size_t grammar_cache_bytes = 0;
 
-    // The loop depth a prompt runs (FrontendOptions::loop_max_passes; 0 without a loop) and its block keys' mark (the
-    // depth when shallower than the visits, else 0).
+    // The loop depth a prompt runs (FrontendOptions::loop_max_passes; 0 without a loop adapter) and its block keys'
+    // mark (the depth when shallower than the visits, else 0). A single pass is the base model: no depth to carry.
     void assign_loop_depth(PreparedPromptData& prompt, const PromptOptions* options) const {
         if (loop_max_passes == 0) { return; }
         std::uint32_t depth = loop_default_passes;
@@ -793,6 +793,7 @@ public:
                                             std::to_string(loop_max_passes) + " (the server's --loop-passes)");
             }
         }
+        if (loop_max_passes == 1) { return; }
         prompt.loop_passes = depth;
         prompt.loop_mark   = depth != loop_max_passes ? depth : 0U;
     }

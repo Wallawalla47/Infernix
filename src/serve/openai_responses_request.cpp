@@ -1610,6 +1610,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "include",
                                                                   "input",
                                                                   "instructions",
+                                                                  "loop_passes",
                                                                   "max_output_tokens",
                                                                   "max_tool_calls",
                                                                   "metadata",

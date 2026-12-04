@@ -685,10 +685,12 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // adaptive-speculation's.
     case FastPath::DFlash2Pairs: return false;
     // Prompts admitted together prefill their last passes in one call (KJ-02): text prompts of resident models
-    // without MTP, two or more lanes.
+    // without MTP, two or more lanes. A looping loop adapter (--loop-adapter, two or more passes; 0 is the default
+    // 3) is not: the group's call runs the stored layers' order, not a depth's visits with their entry and mixers.
     case FastPath::PrefillGroups:
         return options.max_concurrency > 1 && !configuration.offloaded_experts &&
-               options.speculative.backend != SpeculativeBackend::Mtp;
+               options.speculative.backend != SpeculativeBackend::Mtp &&
+               (options.loop_adapter_path.empty() || options.loop_passes == 1);
     // MTP rounds with resident experts and no n-gram copies (its sparse proposal rides the MTP
     // drafts' window; --ngram-draft-tokens auto keeps copies off beside MTP). A candidate only: timed
     // 2026-11-03 (sampled MTP auto, -p 512 -n 1024, top-k 20 top-p 0.95, BF16 KV, 4 ABBA blocks; its

@@ -459,7 +459,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             other name is 404 model_not_found)\n"
            "  --chat-template FILE       replace the artifact frontend chat template at\n"
            "                             startup; must match a template the target accepts\n"
-"  --loop-adapter PATH        apply a recurrent-depth loop adapter at runtime (the\n"
+           "  --loop-adapter PATH        apply a recurrent-depth loop adapter at runtime (the\n"
            "                             Looped Qwen3.8-27B adapter's directory or its\n"
            "                             ckpt_*.safetensors with ckpt_*.json beside it): the\n"
            "                             core layers run --loop-passes times. Qwen3.5 dense\n"
@@ -974,11 +974,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             continue;
         }
         if (arg == "--loop-passes") {
-            const std::string passes(require_value("--loop-passes"));
-            if (passes.size() != 1 || passes[0] < '1' || passes[0] > '8') {
-                throw std::invalid_argument("--loop-passes must be 1 to 8");
-            }
-            options.loop_passes = static_cast<std::uint32_t>(passes[0] - '0');
+            options.loop_passes = product::parse_loop_depth("--loop-passes", require_value("--loop-passes"));
             continue;
         }
         if (arg == "--loop-default-passes") {

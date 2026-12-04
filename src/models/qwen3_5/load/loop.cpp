@@ -87,8 +87,7 @@ std::uint32_t member(const Json& value, const char* key, const std::filesystem::
 
 } // namespace
 
-LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfig& text, std::uint32_t passes,
-                              std::uint32_t default_passes, float cd_omega) {
+LoopAdapterFiles loop_adapter_files(const std::filesystem::path& path) {
     std::error_code error;
     std::filesystem::path weights = path;
     if (std::filesystem::is_directory(path, error)) {
@@ -107,13 +106,19 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
     } else if (!std::filesystem::is_regular_file(path, error)) {
         throw ArtifactError("loop adapter " + path.string() + " does not exist");
     }
-    std::filesystem::path config_path = weights;
-    config_path.replace_extension(".json");
+    std::filesystem::path config = weights;
+    config.replace_extension(".json");
+    if (!std::filesystem::is_regular_file(config, error)) {
+        refuse(weights.parent_path(), "its configuration " + config.string() + " is missing beside the weights");
+    }
+    return {weights, config};
+}
+
+LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfig& text, std::uint32_t passes,
+                              std::uint32_t default_passes, float cd_omega) {
+    const auto [weights, config_path] = loop_adapter_files(path);
     LoopAdapter out;
     out.source = weights.parent_path();
-    if (!std::filesystem::is_regular_file(config_path, error)) {
-        refuse(out.source, "its configuration " + config_path.string() + " is missing beside the weights");
-    }
     if (text.architecture != Architecture::Qwen3_5 || !text.gdn || !text.attention ||
         !std::holds_alternative<DenseConfig>(text.ffn)) {
         refuse(out.source, "Infernix applies loop adapters to the dense Qwen3.5-family models (the 27B) only");

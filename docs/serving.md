@@ -910,7 +910,8 @@ changes only where a request would have ended, or opened a call, inside its thin
 With a loop adapter (`--loop-adapter`), every generation route (`/v1/chat/completions`, `/v1/responses`,
 `/v1/messages`) takes a top-level `loop_passes` (an integer, 1 to `--loop-passes`): the passes over the loop's core this
 request runs. Absent or `null` runs `--loop-default-passes` (reasoning effort never changes it); a value above
-`--loop-passes` is refused with `invalid_prompt`. Rows of different depths never share a
+`--loop-passes` is refused with `invalid_prompt`, and a value outside 1 to 8 with `invalid_request_error` on
+`loop_passes`. A server without a loop adapter ignores the field. Rows of different depths never share a
 round, and a depth other than `--loop-passes` keeps prefix-cache states of its own
 ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)).
 
@@ -2840,7 +2841,9 @@ be added to `workspace.capacity_bytes`. The field is `null` when Vision is disab
 `draft_screen_bytes` and `adapter_bytes` are the Device memory beside the weights' arena: the DFlash2
 drafter's proposal-head screen and a LoRA adapter's factors (`--lora`) or an ablation sidecar's direction
 (`--ablate`; `0` without either), and
-`server_start.artifact.lora_adapter` names the adapter as the startup log does (`null` without one), and
+`server_start.artifact.lora_adapter` names the adapter as the startup log does (`null` without one),
+`server_start.artifact.loop_adapter` the loop adapter (`--loop-adapter`: its directory, passes, layers and ranks;
+`null` without one), and
 `server_start.artifact.ablate_sidecar` the ablation sidecar (`--ablate`; `null` without one), and
 `server_start.artifact.dynamic_ablation` whether its gate decides per request (`--dynamic-ablation on`).
 `cuda_graph_allowance_bytes` is the CUDA Graph memory

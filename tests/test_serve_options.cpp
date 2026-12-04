@@ -661,6 +661,37 @@ int main() {
         }
         failures += check(rejected, "--dynamic-ablation must refuse a value other than on or off");
     }
+    // The loop adapter's options (docs/looped-qwen.md): off by default (the Engine takes 0 as its defaults); passes 1
+    // to 8, a finite LoopCD weight of 0 or more; anything else is refused at parse.
+    {
+        const ServeOptions none = parse({"infernix-serve", "model.ninfer"});
+        failures += check(none.loop_adapter_path.empty() && none.loop_passes == 0 && none.loop_default_passes == 0 &&
+                              none.loop_cd_omega == 0.0F,
+                          "the loop adapter's options must default to off");
+        const ServeOptions looped =
+            parse({"infernix-serve", "model.ninfer", "--loop-adapter", "adapters/looped", "--loop-passes", "4",
+                   "--loop-default-passes", "2", "--loop-cd-omega", "0.15"});
+        failures += check(looped.loop_adapter_path == std::filesystem::path("adapters/looped") &&
+                              looped.loop_passes == 4 && looped.loop_default_passes == 2 &&
+                              looped.loop_cd_omega == 0.15F,
+                          "the loop adapter's options did not parse");
+        const auto refused = [&](const std::string& option, const std::string& value) {
+            try {
+                (void)parse({"infernix-serve", "model.ninfer", option, value});
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        for (const char* passes : {"0", "9", "12", "x", ""}) {
+            const std::string message = std::string("loop passes '") + passes + "' were accepted";
+            failures += check(refused("--loop-passes", passes) && refused("--loop-default-passes", passes),
+                              message.c_str());
+        }
+        for (const char* omega : {"-0.1", "nan", "inf", "0.1x", ""}) {
+            const std::string message = std::string("--loop-cd-omega '") + omega + "' was accepted";
+            failures += check(refused("--loop-cd-omega", omega), message.c_str());
+        }
+        failures += check(refused("--loop-adapter", ""), "an empty --loop-adapter was accepted");
+    }
 
     const ServeOptions thinking_budget =
         parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "37"});

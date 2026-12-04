@@ -20,7 +20,8 @@ Every product command takes the three options: `infernix-serve`, `infernix` (CLI
 N:
 
 - the request field `loop_passes` (an integer, 1 to N) on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`;
-  a larger value is refused (400, `invalid_prompt`);
+  a larger value is refused (400, `invalid_prompt`; at `--loop-passes 1` only 1 is accepted). A server without a loop
+  adapter ignores the field;
 - without it, `--loop-default-passes` (default N).
 
 Reasoning effort never changes the depth: `loop_passes` is the one way a request picks it.
@@ -116,6 +117,10 @@ persisted prefix cache's fingerprint. The reference is always the previous pass 
   their low-rank products in one product at the pass's entry (`loop_mix_project`) and lands each mixer from it where
   it stands (`loop_mix_apply`, the bytes `loop_mix` writes); a prompt chunk runs each mixer whole through the tiled
   wide products and expansions (NInfer-all `4a3a7d7e` and `17687f3a`).
+- The loop Ops sum a call of more than 64 columns in another order than a narrower one. A verification call's width
+  is its round's rows together, so a verification call wider than 64 columns runs the entry and mixers in slices of
+  64 columns or fewer: a request's bytes do not depend on the other requests in its round. A prompt chunk follows its
+  own request and keeps the wide products.
 - LoopCD-Hidden is the `loop_cd_hidden` Op after the last pass's last core visit, reading each column's lane weight
   from the round state (`RoundState::loop_lane_omega`, written when a request binds its lane).
 - `--loop-passes 1` binds nothing and runs the base model's kernels.
@@ -127,10 +132,12 @@ persisted prefix cache's fingerprint. The reference is always the previous pass 
 ## Not supported yet
 
 - `--lora`, `--ablate` and `--lossless` / `--reference` together with `--loop-adapter` are refused.
+- Prefill groups (`--fast-path prefill-groups`, a candidate on the Qwen3.8-27B, not registered by default) do not
+  apply with two or more passes: naming the path is refused.
 - The release's recalibrated MTP head (`model-mtp.safetensors`, which reads the residual before the final norm) is not
   read; the artifact's own MTP head and DFlash2 drafter are used (NInfer-all measured more accepted drafts with the base
   heads).
-- Qwen mixture-of-experts models (Flash-Next and the 35B/122B) are refused.
+- Qwen mixture-of-experts models (Flash-Next and the 35B/122B) and Inkling 2 refuse the loop options.
 
 ## Measurements
 

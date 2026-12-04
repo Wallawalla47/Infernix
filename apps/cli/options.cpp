@@ -531,11 +531,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--loop-adapter") {
             options.loop_adapter_path = value(arg);
         } else if (arg == "--loop-passes") {
-            const std::string passes = value(arg);
-            if (passes.size() != 1 || passes[0] < '1' || passes[0] > '8') {
-                throw std::invalid_argument("--loop-passes must be 1 to 8");
-            }
-            options.loop_passes = static_cast<std::uint32_t>(passes[0] - '0');
+            options.loop_passes = product::parse_loop_depth(arg, value(arg));
         } else if (arg == "--loop-cd-omega") {
             options.loop_cd_omega = product::parse_loop_cd_omega(value(arg));
         } else if (arg == "--loop-default-passes") {

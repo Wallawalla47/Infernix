@@ -212,11 +212,7 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--loop-adapter") {
             out.loop_adapter = std::filesystem::path(value("--loop-adapter"));
         } else if (option == "--loop-passes") {
-            const std::string passes(value("--loop-passes"));
-            if (passes.size() != 1 || passes[0] < '1' || passes[0] > '8') {
-                throw std::invalid_argument("--loop-passes must be 1 to 8");
-            }
-            out.loop_passes = static_cast<std::uint32_t>(passes[0] - '0');
+            out.loop_passes = infernix::product::parse_loop_depth("--loop-passes", value("--loop-passes"));
         } else if (option == "--loop-cd-omega") {
             out.loop_cd_omega = infernix::product::parse_loop_cd_omega(value("--loop-cd-omega"));
         } else if (option == "--loop-default-passes") {

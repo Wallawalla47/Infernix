@@ -35,6 +35,14 @@ struct LoopAdapter {
     [[nodiscard]] std::string describe() const;
 };
 
+// The adapter's files at `path`: its directory (which must hold exactly one ckpt_*.safetensors) or that file, and
+// the .json of the same name beside it. Refuses a path without them.
+struct LoopAdapterFiles {
+    std::filesystem::path weights;
+    std::filesystem::path config;
+};
+[[nodiscard]] LoopAdapterFiles loop_adapter_files(const std::filesystem::path& path);
+
 // Reads and checks the adapter at `path` (its directory, or its .safetensors with the .json beside it) against the
 // stored text configuration: every tensor present with its shape, none left over. `passes` 0 takes the release
 // default (3); a count above the adapter's max_passes is refused. `default_passes` (0: `passes`) is the depth of a

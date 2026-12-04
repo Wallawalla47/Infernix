@@ -2702,19 +2702,19 @@ private:
         }
     }
 
-    // The group this cycle's round runs among the ready rows: the next one after the last group run (in key order,
-    // wrapping), so no group waits behind another for more than one round each.
+    // The group this cycle's round runs among the ready rows: the next one after `last`, the group the same kind of
+    // round ran last (in key order, wrapping), so no group waits behind another for more than one round each.
     template <class Ready, class Group>
-    std::uint32_t choose_round_group(std::size_t rows, Ready&& ready, Group&& group_of) {
+    static std::uint32_t choose_round_group(std::uint32_t& last, std::size_t rows, Ready&& ready, Group&& group_of) {
         std::optional<std::uint32_t> next, first;
         for (std::size_t row = 0; row < rows; ++row) {
             if (!ready(row)) { continue; }
             const std::uint32_t group = group_of(row);
             if (!first || group < *first) { first = group; }
-            if (group > last_round_group_ && (!next || group < *next)) { next = group; }
+            if (group > last && (!next || group < *next)) { next = group; }
         }
         const std::uint32_t chosen = next ? *next : first.value_or(0);
-        if (first) { last_round_group_ = chosen; }
+        if (first) { last = chosen; }
         return chosen;
     }
 
@@ -3358,7 +3358,7 @@ private:
                            !slots_[controls.lanes[row]]->cancelled.load(std::memory_order_acquire);
                 };
                 const std::uint32_t control_group = choose_round_group(
-                    controls.size, [&](std::size_t row) { return control_ready(row); },
+                    last_control_group_, controls.size, [&](std::size_t row) { return control_ready(row); },
                     [&](std::size_t row) { return round_group_of(controls.sequences[row]); });
                 for (std::size_t row = 0; row < controls.size; ++row) {
                     if (!control_ready(row) || round_group_of(controls.sequences[row]) != control_group) {
@@ -3394,7 +3394,7 @@ private:
                     };
                     // A round's rows share one round group (a loop adapter's depth): the others wait a cycle.
                     const std::uint32_t decode_group = choose_round_group(
-                        decode.size, [&](std::size_t row) { return decode_ready(row); },
+                        last_decode_group_, decode.size, [&](std::size_t row) { return decode_ready(row); },
                         [&](std::size_t row) { return round_group_of(decode.sequences[row]); });
                     for (std::size_t row = 0; row < decode.size; ++row) {
                         if (!decode_ready(row) || round_group_of(decode.sequences[row]) != decode_group) {
@@ -3604,8 +3604,10 @@ private:
     // order"): lanes whose whole remaining prompt joins the permit's prompt call. Empty without one.
     std::optional<std::uint32_t> prefill_primary_;
     std::vector<std::uint32_t> prefill_companions_;
-    // The round group the last decode or control round ran (choose_round_group).
-    std::uint32_t last_round_group_ = 0;
+    // The round group the last control round and the last decode round ran (choose_round_group): apart, so a group
+    // that keeps control rows does not decide which group decodes.
+    std::uint32_t last_control_group_ = 0;
+    std::uint32_t last_decode_group_  = 0;
     std::atomic<bool> admission_check_pending_{false};
     // worker: a queued request's last quote had no source because it waits for a prefilling sibling's
     // snapshot; every prefill boundary then re-arms admission (hybrid-prefix-cache-spec §12.2).

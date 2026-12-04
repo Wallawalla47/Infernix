@@ -143,6 +143,20 @@ and refuse a parent format without one by name. An adapter instance keeps the ke
 returns the no-adapter kernel's bits) and the no-adapter instance is the kernel as it was, so `--lora` changes no
 route and costs nothing without it. Planning counts each site's `U` in the workspace the call uses.
 
+A loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](../looped-qwen.md)) is read and checked by the Qwen3.5 load
+plan (`models/qwen3_5/load/loop.h`). With two or more passes, the text configuration's layers are the adapter's
+visits (each core layer once per pass, then the coda). Each visit has its own KV or Gated DeltaNet state, so every
+store, the prefix cache and Replay work per visit unchanged. The per-pass low-rank updates are a `LoraBinding` over
+the visits, with each pass's gates folded into `B` before the BF16 rounding. The workspace entry, cross-pass mixers and
+LoopCD-Hidden are Ops (`include/infernix/ops/loop.h`). Parameters own the entry and mixer operands, a depth schedule
+for each request depth, and the depth variants' own sites (`execution/lora_parameters.h`: `prepare_loop`,
+`prepare_loop_depth_lora`). A request runs one depth (its `loop_passes`). A forward's rows must share it
+(`ProgramImpl::select_loop_depth`), so the Engine groups each decode and control round's rows by
+`Program::round_group`. The groups take turns, so no group waits more than one round per other group. CUDA Graphs
+replay only at the depth they were captured at (the default depth); other depths run eagerly. Prefix-cache keys mark
+a shallower depth, and a thinking-off request under LoopCD, so their states never cross. A verification call wider
+than 64 columns runs the loop Ops in 64-column slices, so a row's bytes do not depend on the round's other rows.
+
 Each Program exclusively owns:
 
 - the active sequences, committed prefix identity, execution ledger and backend state;

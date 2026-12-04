@@ -185,6 +185,8 @@ int main() {
     failures += check(server.at("artifact").at("size_bytes") == 123456, "artifact size missing");
     failures += check(server.at("artifact").at("ablate_sidecar").is_null(),
                       "server_start names no ablation sidecar when none was applied");
+    failures += check(server.at("artifact").at("loop_adapter").is_null(),
+                      "server_start names no loop adapter when none was applied");
     failures += check(server.at("engine").at("max_context") == 262144, "max context missing");
     failures += check(server.at("engine").at("kv_capacity") == 524288, "KV capacity missing");
     failures += check(server.at("engine").at("kv_capacity_mode") == "explicit" &&

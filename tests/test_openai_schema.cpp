@@ -1012,6 +1012,24 @@ int test_reasoning_and_extensions() {
     failures +=
         check(api_error([&] { (void)parse(body); }).code == "mm_processor_kwargs_not_supported",
               "non-empty media processor kwargs rejected");
+
+    // loop_passes (a loop adapter's per-request depth, docs/looped-qwen.md): 1 to 8 reaches the Engine, which refuses
+    // one above its --loop-passes; absent or null leaves the server's depth; anything else is refused on the field.
+    body = base_request();
+    failures += check(!parse(body).generation.loop_passes.has_value(), "no loop_passes leaves the server's depth");
+    body["loop_passes"] = 2;
+    failures += check(parse(body).generation.loop_passes == 2u, "loop_passes 2 did not reach the Engine");
+    body["loop_passes"] = 8;
+    failures += check(parse(body).generation.loop_passes == 8u, "loop_passes 8 did not reach the Engine");
+    body["loop_passes"] = nullptr;
+    failures += check(!parse(body).generation.loop_passes.has_value(), "a null loop_passes is not neutral");
+    for (const Json& bad : {Json(0), Json(9), Json(-1), Json(2.5), Json("3"), Json(true)}) {
+        body                = base_request();
+        body["loop_passes"] = bad;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "loop_passes" && error.type == "invalid_request_error",
+                          "loop_passes " + bad.dump() + " was accepted");
+    }
     return failures;
 }
 
