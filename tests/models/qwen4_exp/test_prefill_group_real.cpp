@@ -29,6 +29,7 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] [INFERNIX_QWEN4_DFLASH2=drafter.infernix]
 //   [INFERNIX_QWEN4_REPRODUCIBLE=1] [INFERNIX_QWEN4_GROUP_CANDIDATE=1] infernix_qwen4_exp_prefill_group_real_test
 
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "infernix/engine.h"
 
@@ -86,7 +87,7 @@ infernix::EngineOptions base_options(const char* artifact, const char* drafter) 
     if (drafter != nullptr) {
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens = 3;
-        options.speculative.draft_model  = drafter;
+        options.speculative.draft_model  = infernix::test::dflash2_draft_model(drafter);
     } else {
         options.speculative.backend = infernix::SpeculativeBackend::None;
     }

@@ -18,6 +18,7 @@
 
 #include "kv_cache_storage.h"
 #include "models/qwen4_exp/program/graph_set.h"
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "infernix/engine.h"
 
@@ -77,7 +78,7 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
     } else if (drafter == "dflash2") {
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens = 7;
-        options.speculative.draft_model  = setup.drafter;
+        options.speculative.draft_model  = infernix::test::dflash2_draft_model(setup.drafter);
     } else if (drafter != "plain") {
         throw std::invalid_argument("the drafter must be plain, mtp or dflash2");
     }

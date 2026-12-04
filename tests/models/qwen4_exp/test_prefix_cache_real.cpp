@@ -52,6 +52,7 @@
 
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "infernix/engine.h"
 #include "models/qwen4_exp/program/prefix/test_taps.h"
@@ -678,10 +679,21 @@ int run_next_turn(const char* artifact, const char* ngram, bool reproducible) {
     std::printf("        reply %zu tokens, history %u tokens; turn 2 reused %u of %u; the pass computed %llu tokens\n",
                 first.generated_token_ids.size(), pass_tokens, second.reused_prompt_tokens, second.prompt.prompt_tokens,
                 static_cast<unsigned long long>(passed.next_turn_prefill_tokens - idle.next_turn_prefill_tokens));
-    failures += check(passed.next_turn_prefills_completed == idle.next_turn_prefills_completed + 1,
-                      "the next-turn pass ran to its end");
-    failures += check(second.reused_prompt_tokens >= expected && second.reused_prompt_tokens < second.prompt.prompt_tokens,
-                      "turn 2 resumes at the pass's history end (expected at least " + std::to_string(expected) + ")");
+    // The pass runs to its end, or ends before binding when the cache already holds the history to within
+    // kNextTurnMinimumTokens (engine_core.h, 64; next_turn_covered): turn 1's endpoint, which a lane captures at its
+    // finish unless MTP cells are unfinished there (Qwen4-35B-A3B's DFlash2 lanes have none). Turn 2 then resumes at
+    // the history end or at that endpoint.
+    constexpr std::uint32_t kNextTurnMinimumTokens = 64;
+    const bool completed = passed.next_turn_prefills_completed == idle.next_turn_prefills_completed + 1;
+    const bool covered   = passed.next_turn_prefills_skipped == idle.next_turn_prefills_skipped + 1;
+    failures += check(completed || covered,
+                      std::string("the next-turn pass ran to its end, or ended at once with its history cached (") +
+                          (completed ? "completed" : covered ? "covered" : "neither") + ")");
+    const std::uint32_t floor =
+        completed ? expected : expected >= kNextTurnMinimumTokens ? expected - kNextTurnMinimumTokens + 1 : 0U;
+    failures += check(second.reused_prompt_tokens >= floor && second.reused_prompt_tokens < second.prompt.prompt_tokens,
+                      "turn 2 resumes at the pass's history end or the endpoint that covers it (expected at least " +
+                          std::to_string(floor) + ")");
     const infernix::GenerationResult uncached = chat(turn2, 24, false);
     if (reproducible) {
         failures += check(second.generated_token_ids == uncached.generated_token_ids,
@@ -786,7 +798,7 @@ int run_ssd_tier(const char* artifact, const char* ngram, const char* drafter = 
         if (drafter != nullptr) {
             options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
             options.speculative.draft_tokens = 3;
-            options.speculative.draft_model  = drafter;
+            options.speculative.draft_model  = infernix::test::dflash2_draft_model(drafter);
         }
         return options;
     };

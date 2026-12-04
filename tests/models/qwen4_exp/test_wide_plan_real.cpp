@@ -24,6 +24,7 @@
 // <artifact>.ngram), dflash2 without INFERNIX_QWEN4_DFLASH2, and a4* on an artifact whose experts do not offer 4-bit
 // activations as an option (every one but FP4-Local).
 
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4_exp/program/prefix/test_taps.h"
@@ -210,7 +211,7 @@ int run_scenario(const std::string& scenario, const char* artifact) {
         if (scenario == "dflash2") {
             options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
             options.speculative.draft_tokens = 3;
-            options.speculative.draft_model  = drafter;
+            options.speculative.draft_model  = infernix::test::dflash2_draft_model(drafter);
         }
         if (scenario == "a8") { options.a8_activations = true; }
         if (scenario == "bf16p") { options.kv_cache = infernix::KvCacheStorage::Bf16Packed; }

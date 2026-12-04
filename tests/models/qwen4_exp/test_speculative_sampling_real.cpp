@@ -38,6 +38,7 @@
 // its time.
 
 #include "kv_cache_storage.h"
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "infernix/engine.h"
 
@@ -209,7 +210,7 @@ infernix::EngineOptions engine_options(const Setup& setup, Drafts drafts, std::u
     case Drafts::DFlash2TextHead:
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens = kDFlash2Drafts;
-        options.speculative.draft_model  = setup.drafter;
+        options.speculative.draft_model  = infernix::test::dflash2_draft_model(setup.drafter);
         break;
     }
     return options;

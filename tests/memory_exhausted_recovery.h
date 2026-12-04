@@ -144,7 +144,12 @@ private:
 // prompts are synthetic ids; `prompt_tokens` and `outputs` size them.
 // `cancel_aborts`: cancelling a decoding request releases its lane through Program::abort (Qwen3.5); Qwen3.8-Flash-Next
 // releases it inside the round's commit, so its abort faults are not reached there.
-inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t outputs, bool cancel_aborts) {
+// `finish_device_work`: the finishing request's Program::finish issues device work a fault can land in (every Qwen3.5
+// engine; a Qwen4Exp engine with offloaded experts, whose finish downloads the expert cache's counters). A resident
+// Qwen4Exp engine on the exact route has none for these prompts (its blocks reached the Host tier at their taps and it
+// captures no endpoint), so a fault armed there finds no check to fire at; its outcomes are checked all the same.
+inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t outputs, bool cancel_aborts,
+                   bool finish_device_work = true) {
     namespace testing = runtime::testing;
     int failures = 0;
     const std::vector<TokenId> fresh = synthetic_tokens(prompt_tokens, 7);
@@ -285,7 +290,11 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
             failures += check(extended.error.empty() && extended.tokens == swept[2].extended_reference.tokens,
                               label + ": its extension, with prefix reuse, returned its cold tokens");
         }
-        failures += check(fired_finishes >= 1, "a finish fault fired (" + std::to_string(fired_finishes) + " of 5)");
+        if (finish_device_work) {
+            failures += check(fired_finishes >= 1, "a finish fault fired (" + std::to_string(fired_finishes) + " of 5)");
+        } else {
+            std::printf("   finish faults fired: %u of 5 (this engine's finish issues no device work here)\n", fired_finishes);
+        }
 
         // A device failure inside the Program's abort, the release of a request cancelled while it decodes: it ends
         // cancelled, the Engine recovers the device and a fresh request returns its reference.

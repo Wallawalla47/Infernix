@@ -6,6 +6,7 @@
 
 #include "engine_host.h"
 #include "memory_exhausted_recovery.h"
+#include "resident_experts.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -30,8 +31,10 @@ int main() {
         options.max_concurrency      = 1;
         options.max_pending_requests = 2;
         options.fast_paths           = false;
+        // Resident experts (Qwen4-35B-A3B): the finish issues no device work for these prompts (run_all).
+        const bool resident = infernix::test::resident_experts(options);
         infernix::Engine engine(options, infernix::test::engine_host());
-        failures = infernix::test::memory_exhausted::run_all(engine, 700, 24, false);
+        failures = infernix::test::memory_exhausted::run_all(engine, 700, 24, false, !resident);
     } catch (const std::exception& error) {
         infernix::runtime::testing::request_memory_fault(0);
         std::printf("  FAIL exception: %s\n", error.what());

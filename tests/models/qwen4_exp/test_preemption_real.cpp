@@ -45,6 +45,7 @@
 
 #include "kv_cache_storage.h"
 #include "models/qwen4_exp/program/prefix/test_taps.h"
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "infernix/engine.h"
 
@@ -140,7 +141,7 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
     if (mode == Mode::DFlash2Pairs) {
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens = 3;
-        options.speculative.draft_model  = drafter;
+        options.speculative.draft_model  = infernix::test::dflash2_draft_model(drafter);
         options.fast_path_candidates.push_back(infernix::FastPath::DFlash2Pairs);
     }
     infernix::Engine engine(options, infernix::test::engine_host());

@@ -26,6 +26,7 @@
 
 #include "kv_cache_storage.h"
 #include "models/qwen4_exp/program/ngram_tree_testing.h"
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "infernix/engine.h"
 
@@ -221,7 +222,7 @@ Arm run(const char* artifact, const char* ngram, const char* draft_model, std::u
     options.speculative.ngram_tree_nodes  = tree_nodes;
     if (draft_model != nullptr) {
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
-        options.speculative.draft_model  = draft_model;
+        options.speculative.draft_model  = infernix::test::dflash2_draft_model(draft_model);
         options.speculative.draft_tokens = 7;
     }
     // Both arms take every copy, to a two-path tree's depth; the tree arm verifies every eligible tree. The override

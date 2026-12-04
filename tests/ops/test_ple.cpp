@@ -403,6 +403,13 @@ INFERNIX_OP_TEST(ple) {
         test_embed_bf16_p12(160, 16, 3, 3001);
         test_embed_bf16_p12(160, 4, 5, 3002);
         test_embed_bf16_p12(254, 3, 3, 3003); // 9 rows: the seven fixed cases plus the random fill
+        // Qwen4-35B-A3B's rows: 16 heads of 128 (embed 2,048; P12 rows of 208 bytes, 19 a volume block), at decode,
+        // verification and prefill widths.
+        test_embed(128, 16, 1, 21);
+        test_embed(128, 16, 300, 22);
+        test_embed_bf16_p12(128, 16, 1, 3004);
+        test_embed_bf16_p12(128, 16, 8, 3005);
+        test_embed_bf16_p12(128, 16, 300, 3006);
         // Four streams of 2,048 and an odd geometry (H not a multiple of the 256-thread block).
         for (const int columns : {1, 4, 33}) { test_gate(4, 2048, columns, 100U + columns); }
         test_gate(2, 300, 5, 150);

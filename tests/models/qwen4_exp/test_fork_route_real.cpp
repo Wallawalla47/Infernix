@@ -17,6 +17,7 @@
 //   infernix_qwen4_exp_fork_route_real_test mtp dflash2
 
 #include "models/qwen4_exp/program/prefix/test_taps.h"
+#include "dflash2_drafter.h"
 #include "engine_host.h"
 #include "resident_experts.h"
 #include "infernix/engine.h"
@@ -67,7 +68,7 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
         options.speculative.backend = infernix::SpeculativeBackend::Mtp;
     } else if (drafter == "dflash2") {
         options.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
-        options.speculative.draft_model = setup.drafter;
+        options.speculative.draft_model = infernix::test::dflash2_draft_model(setup.drafter);
     } else {
         throw std::invalid_argument("the drafter must be mtp or dflash2");
     }
