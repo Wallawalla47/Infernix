@@ -3352,6 +3352,13 @@ int run_small_prefill_cases(DeviceExecutionView execution, KvCacheStorage storag
     return failures;
 }
 
+// Names the group of cases about to run (stdout is unbuffered), so a run killed at its timeout shows
+// where it stopped.
+void announce_wide_cases(const char* section, const Geometry& geometry, KvCacheStorage storage, int width) {
+    std::cout << "RUN " << section << ' ' << geometry.name << ' ' << cache_name(storage) << " width " << width
+              << '\n';
+}
+
 // Ngram copy verification checks one request's drafts at widths 17-64. Dense and masked single-row
 // calls, cached and appended, against the FP64 oracle, including loose envelopes whose visible keys
 // still lie in the prompt-route region.
@@ -3359,12 +3366,14 @@ int run_wide_copy_cases(DeviceExecutionView execution, KvCacheStorage storage) {
     int failures = 0;
     for (const Geometry& geometry : kGeometries) {
         for (int width = 17; width <= 64; ++width) {
+            announce_wide_cases("wide copy", geometry, storage, width);
             failures +=
                 run_batch_case(execution, geometry, storage,
                                {width, {127}, {width}, {0}, MappingPattern::Fragmented,
                                 static_cast<unsigned>(1900 + width), false});
         }
         for (int width : {17, 24, 32, 33, 48, 64}) {
+            announce_wide_cases("wide copy masked, cached and appended", geometry, storage, width);
             for (int valid : {0, 1, width - 1, width}) {
                 failures += run_batch_case(execution, geometry, storage,
                                            {width, {2048}, {valid}, {0}, MappingPattern::Fragmented,
@@ -3380,6 +3389,7 @@ int run_wide_copy_cases(DeviceExecutionView execution, KvCacheStorage storage) {
                 MappingPattern::Fragmented);
         }
         for (int width : {17, 32, 33, 64, 65}) {
+            announce_wide_cases("wide copy loose envelopes", geometry, storage, width);
             for (unsigned maximum : {256u, 257u, 320u, 321u, 640u, 641u, 1024u, 1025u}) {
                 failures += run_a3_case(execution, geometry, storage, {width, 31, maximum, 2103u},
                                         MappingPattern::Offset);
@@ -3396,6 +3406,7 @@ int run_wide_batch_copy_cases(DeviceExecutionView execution, KvCacheStorage stor
         int failures = 0;
         for (const Geometry& geometry : kGeometries) {
             for (int width : {17, 24, 32, 33, 48, 63, 64}) {
+                announce_wide_cases("wide batched copy, two rows", geometry, storage, width);
                 failures += run_batch_case(execution, geometry, storage,
                                            {width,
                                             {2048, 127},
@@ -3406,6 +3417,7 @@ int run_wide_batch_copy_cases(DeviceExecutionView execution, KvCacheStorage stor
                                             width == 32 || width == 64});
             }
             for (int width : {17, 32, 64}) {
+                announce_wide_cases("wide batched copy, eight rows", geometry, storage, width);
                 std::vector<std::int32_t> valid(8);
                 for (int b = 0; b < 8; ++b) valid[b] = b == 0 ? width : 1 + (5 * b) % width;
                 failures += run_batch_case(execution, geometry, storage,

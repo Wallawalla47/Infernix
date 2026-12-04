@@ -1,6 +1,7 @@
 #include "ops/op_family.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <iostream>
@@ -48,4 +49,9 @@ int run_op_family(int argc, char** argv) {
 
 } // namespace infernix::test
 
-int main(int argc, char** argv) { return infernix::test::run_op_family(argc, argv); }
+int main(int argc, char** argv) {
+    // Unbuffered: CTest reads stdout through a pipe, which buffers it whole, so a test killed at its timeout (a hung
+    // kernel) would lose every line it printed, the case it hung in included.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    return infernix::test::run_op_family(argc, argv);
+}

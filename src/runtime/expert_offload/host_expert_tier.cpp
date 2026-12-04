@@ -2130,7 +2130,8 @@ void HostExpertTier::agent_loop() {
         return s;
     };
     for (;;) {
-        bool open = false;
+        bool open = false, polled = false;
+        ops::offloaded_moe::FetchChannel::Request request;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (outstanding == 0 && waiting.empty() && !open_) {
@@ -2168,12 +2169,24 @@ void HostExpertTier::agent_loop() {
                 released     = 0;
                 fetch_failed = false;
             }
+            // The poll shares the round check's critical section: begin_round's reset (under this lock) comes wholly
+            // before it, and was taken just above, or wholly after it, so a request polled here is this round's (a
+            // round's first request goes out only after its begin_round). Polled after the unlock (until 2026-12-04),
+            // a new round's first request published while the agent thread was descheduled between the two was taken
+            // under the last round's state, and the next pass's round change dropped it: its records never landed
+            // (kErrorFetchStalled; ECANCELED once the backstop above existed; design §19.3.58).
+            if (fetch != nullptr && open) {
+                fetch->beat();
+                polled = fetch->poll(request);
+            }
+        }
+        if (open && park_.load(std::memory_order_relaxed) == 1) { // park_agent_for_test
+            park_.store(2, std::memory_order_release);
+            while (park_.load(std::memory_order_acquire) != 0) { std::this_thread::yield(); }
         }
         if (!open) { drop_waiting_ahead(); } // the round is over: no request will adopt them
         if (fetch != nullptr && open) {
-            fetch->beat();
-            ops::offloaded_moe::FetchChannel::Request request;
-            if (fetch->poll(request)) {
+            if (polled) {
                 // A new request means the device has copied every record of the previous one.
                 for (const std::uint32_t t : fetch_ticket) {
                     if (t != kNoTicket) { release_device(t); }

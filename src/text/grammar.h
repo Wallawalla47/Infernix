@@ -75,7 +75,8 @@ public:
     // A reading at the grammar's start that has read `prefix` (the grammar must admit it).
     [[nodiscard]] std::unique_ptr<Matcher> matcher(std::string_view prefix);
     // How the grammar was obtained (as ConstraintObservation::cache), and its token-mask compile's time once a
-    // deferred compile was taken up (0 for a synchronous one, which is part of prepare).
+    // deferred compile was taken up (0 for a synchronous one, which is part of prepare, and for one another request
+    // ran).
     [[nodiscard]] ConstraintCacheAccess cache() const noexcept;
     [[nodiscard]] double compile_seconds() const noexcept;
 
@@ -175,9 +176,10 @@ public:
     // Now: the call compiles (or takes the cached grammar) and returns a ready session. Deferred: on
     // a cache miss without continuation, the call still builds and validates the grammar, so every
     // request error is still the call's, and only the token-mask compile, the slow part, runs on
-    // one of the compiler's two workers; the session waits for it at its first use. A hit, a
-    // continuation (which must be checked against the grammar now) or a key another request is
-    // compiling take the Now path.
+    // one of the compiler's two workers; the session waits for it at its first use. A key whose
+    // deferred compile another request started (queued or running) shares it: no second build, a
+    // waited access and no compile time of its own. A hit or a continuation (which must be checked
+    // against the grammar now) takes the Now path, which also waits for such a shared compile.
     enum class Compile : std::uint8_t { Now, Deferred };
 
     // Empty entries explicitly identify forbidden/special IDs. EOS is supplied separately.
