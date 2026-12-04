@@ -7,7 +7,8 @@
 // round, the single-column decode kernels). Fast paths run as in infernix-serve; `reproducible`
 // runs the reproducible route (EngineOptions::fast_paths off), `a8` the 8-bit activation route
 // (--a8-activations), `a16` 16-bit activations everywhere (--a16-activations), and `path=NAME` also runs that fast
-// path whether or not it is qualified (qualification). Qwen3.8-Flash-Next's DFlash2 drafter is a companion artifact:
+// path whether or not it is qualified (qualification), `no-path=NAME` leaves a selected one out (--no-fast-path).
+// Qwen3.8-Flash-Next's DFlash2 drafter is a companion artifact:
 // `draft-model=FILE` selects it (`drafts=N`, 1-7, its draft count, also MTP's; `auto` its per-round length;
 // `full-head` drafts with the text head instead of the proposal head); `dspine` with `draft-model=FILE` drafts with
 // that DSpine drafter artifact instead (--spec dspine, the full head). `concurrency=N` (1-8) keeps N
@@ -30,7 +31,7 @@
 //                                  <new_tokens> [ngram | ngram=N] [min-match=M] [ngram-tree=N] [tree=auto|N] [prompts]
 //                                  [concurrency=N] [lanes=N] [tree-paths=N]
 //                                  [mtp [auto] [min-p=P]] [dflash [auto]] [plain] [reproducible]
-//                                  [a16 | a8] [path=NAME]...
+//                                  [a16 | a8] [path=NAME]... [no-path=NAME]...
 //                                  [draft-model=FILE [drafts=N] [auto] [full-head]] (Qwen3.8-Flash-Next DFlash2)
 //                                  [dspine draft-model=FILE [drafts=N] [auto]] (a DSpine drafter)
 //                                  [temperature=T] [logits=fp32|bf16] (the head's logits; bf16 for comparisons)
@@ -71,7 +72,7 @@ int main(int argc, char** argv) {
              full_head = false, tree_auto = false, prompt_records = false, ngram_auto = false, a8 = false,
              a16 = false;
         std::uint32_t ngram_drafts = 15, ngram_min_match = 12, tree_nodes = 0, ngram_tree_nodes = 0, tree_paths = 0;
-        std::vector<std::string> paths;
+        std::vector<std::string> paths, excluded;
         std::string ngram_volume, route_trace, draft_model;
         std::uint32_t drafts = 7;
         bool drafts_set      = false;
@@ -145,6 +146,8 @@ int main(int argc, char** argv) {
                 temperature = std::stof(flag.substr(12));
             } else if (flag.starts_with("path=")) {
                 paths.push_back(flag.substr(5));
+            } else if (flag.starts_with("no-path=")) {
+                excluded.push_back(flag.substr(8));
             } else if (flag == "logits=fp32" || flag == "logits=bf16") {
                 bf16_logits = flag == "logits=bf16";
             } else if (flag.starts_with("kv=")) {
@@ -170,7 +173,7 @@ int main(int argc, char** argv) {
             } else {
                 std::cerr << "unknown option " << flag
                           << " (ngram, ngram=N, min-match=M, ngram-tree=N, tree=auto|N, prompts, mtp, dflash, dspine, auto, min-p=P, "
-                             "plain, reproducible, a16, a8, path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
+                             "plain, reproducible, a16, a8, path=NAME, no-path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
                              "ngram-volume=FILE, route-trace=FILE, kv=NAME, logits=fp32|bf16)\n";
                 return 2;
             }
@@ -310,6 +313,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
             options.fast_path_candidates.push_back(*path);
+        }
+        // `no-path=NAME`: --no-fast-path NAME, the leave-one-out arm of a selected path.
+        for (const std::string& name : excluded) {
+            const std::optional<infernix::FastPath> path = infernix::parse_fast_path(name);
+            if (!path) {
+                std::cerr << "unknown fast path " << name << '\n';
+                return 2;
+            }
+            options.fast_path_exclusions.push_back(*path);
         }
 #endif
         if (!ngram_volume.empty()) { options.ngram_volume_path = ngram_volume; }

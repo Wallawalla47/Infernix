@@ -486,6 +486,11 @@ struct ProgramOptions {
     //   recomputes generated tokens as prefill); without it a request holds its whole extent from
     //   admission.
     bool pair_speculation  = false;
+    // row_speculation (dflash2-rows, resident experts with DFlash2): rounds of two to four rows draft, one proposal for
+    // every row and one verify call of at most kRowsMaxColumns columns, each round's drafts per row chosen from the
+    // rows' calibrated draft probabilities against the measured cost of such rounds (rows_width); it takes over
+    // two-row rounds from pair_speculation.
+    bool row_speculation   = false;
     bool free_cache_resume = false;
     bool preemption        = false;
     // prefill-groups (FastPath::PrefillGroups): prompts admitted together prefill their last units in one call also

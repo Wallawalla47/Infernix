@@ -194,6 +194,12 @@ enum class FastPath : std::uint8_t {
     // the rows (adaptive-speculation's mechanism for the MTP drafter). Without it two rows decode
     // plain, as three or more do.
     DFlash2Pairs,
+    // Qwen4-35B-A3B with its routed experts resident and the bundled DFlash2 drafter: rounds of two to four decoding
+    // rows speculate, one proposal for every row and one verify call of at most 8 columns (the narrow routes' widest
+    // call), each round's draft count per row chosen from the rows' calibrated draft probabilities against the
+    // measured cost of such rounds (none, a plain round, where drafting does not pay). It takes over two-row rounds
+    // from dflash2-pairs. The shared width couples the rows. Without it rounds of three or more rows decode plain.
+    DFlash2Rows,
     // The prefix cache resumes from any tap or endpoint and splits prefill at taps and sibling
     // boundaries. Without it prefill splits and the cache publishes and resumes only on the
     // prefill chunk grid, and decode-computed endpoints are not published.
@@ -292,7 +298,7 @@ enum class FastPath : std::uint8_t {
     PromptInt8Scores,
 };
 
-inline constexpr std::array<FastPath, 42> kFastPaths{
+inline constexpr std::array<FastPath, 43> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -307,7 +313,8 @@ inline constexpr std::array<FastPath, 42> kFastPaths{
     FastPath::ExpertA4ResidualDecode,
     FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
     FastPath::AdaptiveMtp,         FastPath::AdaptiveDFlash,
-    FastPath::DFlash2Pairs,        FastPath::FreeCacheResume,
+    FastPath::DFlash2Pairs,        FastPath::DFlash2Rows,
+    FastPath::FreeCacheResume,
     FastPath::Preemption,          FastPath::IdleWidePrefill,
     FastPath::GgmlBf16Prefill,     FastPath::F16AccumulatePrefill,
     FastPath::Bf16PromptSplit,     FastPath::RouterMma,
@@ -336,6 +343,7 @@ inline constexpr std::array<FastPath, 42> kFastPaths{
     case FastPath::AdaptiveMtp: return "adaptive-mtp";
     case FastPath::AdaptiveDFlash: return "adaptive-dflash";
     case FastPath::DFlash2Pairs: return "dflash2-pairs";
+    case FastPath::DFlash2Rows: return "dflash2-rows";
     case FastPath::FreeCacheResume: return "free-cache-resume";
     case FastPath::Preemption: return "preemption";
     case FastPath::Q8SlicedK: return "q8-sliced-k";

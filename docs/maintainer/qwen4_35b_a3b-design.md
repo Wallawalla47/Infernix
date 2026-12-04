@@ -190,6 +190,11 @@ indexer and selection, MTP stem) is the same code in Transformers (`qwen4_moe` s
 
 ### 4.1 Other engines
 
+The table below was checked about 03:00-04:00 GMT on 2026-12-04. The external implementations survey of ~20:00 GMT
+([Flash-Next design §23](qwen3_8-flash-next-design.md#23-external-implementations-survey-2026-12-04)) holds what
+changed since: each engine's state (§23.1), corrections applied here (§23.2), kernel numbers to bench against
+(§23.3), test candidates (§23.4, taken into §14.2 below) and speed comparators (§23.5).
+
 | Source | Taken | Not taken, and why |
 |---|---|---|
 | **SGLang** (G; main @ 41b48d9d3 + PR #55182; serves the RadixArk checkpoint) | Layer order and HC algebra (combine reuses the stage's normed streams; combine fused with the next norm when no PLE intervenes); weight-free indexer (Σ relu(q·k)/√128 over FP32-mean pooled keys, top-512 + tail = 2,051 keys); index sharing across MTP draft steps; PLE prefetch one layer ahead with a zero-copy UVA gather from a pinned table; the 5090 recipe as a speed and capacity comparator; Q1 and Q2 above | SM120 attention by gathering into a BF16 scratch (an extra pass); Marlin W4A16 experts and FlashInfer kernels (Infernix has its own NVFP4 kernels); BF16 GDN state by default; 16-32K context caps (VRAM: no PLE offload of the embedding is needed in Infernix's plan, §13) |
@@ -197,23 +202,32 @@ indexer and selection, MTP stem) is the same code in Transformers (`qwen4_moe` s
 | **vLLM** (#71659 draft, #71737 recipe) | NVFP4 KV + FP8 indexer keys as the reference recipe; `index_share_for_mtp_iteration`; fused HC kernel split (down + SiLU, up + gate + mix) | AMD monokernel; FlashInfer PrimTS (SM100/103) |
 | **llama.cpp** (#33626 and the ggml-org GGUFs) | The quality bar: its BF16 GGUF as the KLD reference source (cross-checked), its Q4_K_M / Q6_K / Q8_0 KLD on the same corpus, its 5090 speed as a comparator; GGUF bit-exact import through Flash-Next's importer (llama.cpp quality by construction) | Its kernels |
 | **Basalt** (D; #1242 merged 12-04: Qwen4 on its Flash-Next engine, tiny-model parity only) | Radix top-k select, an exact two-pass indexer scorer, fused QSA decode and int8 HC copies as ideas to compare against | Nothing measured at real weights yet |
-| **Strata PR #7774** (opened 2026-12-04 02:52Z, open; 3× V100, Unsloth Q4_K_M GGUF) | The GGUF facts for the importer: (1) Unsloth's file has `block_count` 41 with the MTP block in-file (`nextn_predict_layers` 1), so the trunk is `block_count − nextn_predict_layers`; (2) llama.cpp fuses `attn_qkv_gate` [2048, 12288], `ssm_beta_alpha` [2048, 64] and `hc_*_down_inject` [8192, 260], which match Infernix's QSA parent, GDN a/b and HC down\|inject parents; (3) the MTP GGUF sidecar uses `nextn.hc_head_down/up/norm`, not Flash-Next's `fc_*` layout; (4) tokenizer `pre = qwen4` is qwen35 + `ignore_merges`; (5) Unsloth's engram table is IQ4_NL (11.5 GB) in shard 2; (6) Strata had pinned the QSA group to 12, the same group-8 gap as §9.2. 1M context with KV mostly in pinned host memory (`--kv-resident 20480` cells in VRAM, 3.09 GiB pinned): QSA's ≤ 2,051-key reads make host-resident KV viable (§13, P4 candidate). Its numbers: decode 100-104 tok/s, prefill 2.6K (4K) / 4.6K (16K) tok/s, a 1M-token prompt at 2,883 tok/s | MTP not yet ported; V100 numbers are not comparable to a 5090 |
+| **Strata PR #7774** (opened 2026-12-04 02:52Z, open; 3× V100, Unsloth Q4_K_M GGUF) | The GGUF facts for the importer: (1) Unsloth's file has `block_count` 41 with the MTP block in-file (`nextn_predict_layers` 1), so the trunk is `block_count − nextn_predict_layers`; (2) llama.cpp fuses `attn_qkv_gate` [2048, 12288], `ssm_beta_alpha` [2048, 64] and `hc_*_down_inject` [8192, 260], which match Infernix's QSA parent, GDN a/b and HC down\|inject parents; (3) the MTP GGUF sidecar uses `nextn.hc_head_down/up/norm`, not Flash-Next's `fc_*` layout; (4) tokenizer `pre = qwen4` is qwen35 + `ignore_merges`; (5) Unsloth's engram table is IQ4_NL (11.5 GB) in shard 2; (6) Strata had pinned the QSA group to 12, the same group-8 gap as §9.2. 1M context with KV mostly in pinned host memory (`--kv-resident 20480` cells in VRAM, 3.09 GiB pinned, not a per-token figure: §13): QSA's ≤ 2,051-key reads make host-resident KV viable (§13, P4 candidate). Its numbers: decode 100-104 tok/s, prefill 2.6K (4K) / 4.6K (16K) tok/s, a 1M-token prompt at 2,883 tok/s | MTP not yet ported; V100 numbers are not comparable to a 5090 |
 | **Basalt** #1257 (open 03:31Z) and #1242 | RadixArk's FP8 table scale is F32 [1], which stopped Basalt's converter. Infernix's `NgramTable.scale()` already accepts F32 or BF16 [1] and checks BF16 exactness (`tools/convert/qwen4_exp.py:619-626`). Basalt converts RadixArk (42.2 GiB, 120 s) and serves it on an RTX 5080 (16 GB) with correct greedy spot answers; no speed or quality numbers | – |
-| **NInfer** (checked 03:40 GMT) | Nothing new: `Neroued/ninfer` dev/master last changed 11-29, `feat/qwen4-27b-ops` unchanged since the 11-11 re-land, and no NInfer Qwen4 artifact on Hugging Face | – |
+| **NInfer** (checked 03:40 GMT; superseded by the survey, below) | At 03:40 nothing new. By ~19:00: `Neroued/ninfer` master carries Qwen4-35B-A3B (commits 04:14Z-18:48Z): NVFP4 experts with calibrated A4 allowed; projections, HC, shared expert, embedding and head in row-scaled FP8 with A8 allowed; the PLE table NF4 (10.7 GiB) in RAM; ~20.5 GiB resident, FP8 KV, MTP depth 3 with a full-vocabulary Q4 A16 proposal head, no DFlash2. No speed or quality numbers | A recipe comparator; nothing measured to compare |
 | **Local Inference Lab** `Qwen4-35B-A3B-NVFP4` (03:23Z, ModelOpt, post-training) | Third-party evidence: experts NVFP4, GDN/QSA projections MXFP8 (W8A8), the rest BF16, FP8 table, FP8 KV; 23.4 GiB of GPU weights. A possible later artifact (Infernix runs MXFP8 dense for FP4-Local) and a second source of post-training NVFP4 experts for the amalgam experiment | It does not change the dense-activation rule, which follows Qwen's own release |
 | **NInfer** (C; master 11-11) | The Qwen4-27B op preparations (HC H 5120, FP8 hc_mix at rank 640, 4-head QSA, partitioned top-512 indexer, compact sparse GQA, hc_combine_norm, ReplaySSM fold) are 27B-shaped: they inform §9's kernel structure, not its shapes | No NInfer Qwen4 model or 35B shapes exist |
 
 ### 4.2 What no engine has on SM120 (the opening for "fastest")
 
-- **Hyper-connections.** No engine has an SM120 fused mixer at H 2,048: SGLang runs a persistent Triton kernel with
-  non-deterministic atomics or a `torch.compile` chain.
-- **QSA decode.** No engine reads the QSA decode's KV through its 2,051 indices in place; SGLang and TokenSpeed both
-  gather first.
+Written ~04:00 GMT; the survey (§23.2) corrected the first three points the same day.
+
+- **Hyper-connections.** At ~04:00 no engine had an SM120 fused mixer at H 2,048 (SGLang ran a persistent Triton
+  kernel with non-deterministic atomics or a `torch.compile` chain). Since then SGLang #55375/#55378 (deterministic
+  SM120 kernels for the HC mix and the layer boundary) and vLLM #71783 (CuTe SM120 HC up + gate + mix) are open, none
+  merged.
+- **QSA decode.** At ~04:00 no engine read the QSA decode's KV through its 2,051 indices in place. SGLang #55371
+  (open) now reads in place on SM120 with FP4 dequantization in registers; TokenSpeed still gathers first.
 - **W4A4 experts.** No engine runs native W4A4 resident experts with per-expert static scales: SGLang collapses them
-  to one scalar per layer on CUTLASS, and its 5090 recipe runs W4A16 Marlin.
+  to one scalar per layer on CUTLASS (opt-in, `flashinfer_cutlass`), and its 5090 default is W4A16 Marlin (its new
+  SM120 expert kernel #55373 is W4A16 too). This is not a present difference: the 35B's own default is exact W4A16
+  and its A4 kernels are not built at 2,048 × 512, so on this model every engine defaults to W4A16 (the owner
+  confirmed W4A16 as the default, 2026-12-04).
 - **SSD tier.** No engine reads the PLE table from SSD with gated reads. SGLang has a sparse mmap file; TokenSpeed
   has no SSD tier.
-- **Context.** No engine fits more than 16-32K context on the 5090 (SGLang's recipe).
+- **Context.** No engine fits more than 16-32K context on the 5090 (SGLang's recipe). vLLM's 5090 recipe (#71847, open, 32K) found NVFP4 KV slower than FP8 there (TPOT 4.27 against
+  3.94 ms at 32,704 tokens) and holding fewer tokens (56,880 against 59,941; its description, not re-run): a caution
+  for any claim that NVFP4 KV decodes faster.
 
 ### 4.3 Infernix lessons that bind this design (Inkling 2 design §3.2, L1-L27)
 
@@ -902,13 +916,45 @@ and battery.
     decode plain). DFlash2 is the auto choice at every lane count measured.
   - **Request-coupling paths registered (owner, 2026-12-04).** `dflash2-pairs`, `adaptive-speculation`, `preemption`
     and `free-cache-resume` are registered for the 35B's Dense8 and bit-exact configurations on every KV format, ahead
-    of a gate, as for Flash-Next; one quality run with them all on against llama.cpp's measurements follows
-    (model-quality 6.7). Two-row rounds now draft.
-  - **Batched drafting is this model's open lever.** Rounds of three or more rows decode plain on every Qwen4Exp
-    configuration (Flash-Next's offloaded experts made wider verification pay its misses). With resident experts a
-    verified draft costs 0.09 of a plain round, so batched DFlash2 rounds at C = 3-8 (Inkling 2's Program drafts its
-    rows together and shares the round's drafts out) are the next serving speedup to build (the owner's decision,
-    2026-12-04); they are a request-coupling path.
+    of a gate, as for Flash-Next; one quality run with them all on follows (model-quality 6.7), against SGLang on the
+    same checkpoint (§14.5; postponed by the owner, 2026-12-04). Two-row rounds now draft.
+  - **Batched drafting (`dflash2-rows`, 2026-12-04).** Measured first with temporary switches (rounds of up to C rows
+    at a fixed K drafts a row; `infernix_decode_quality_gen`, Dense8, INT8 KV, sampled at temperature 1, 16 segments
+    of 512 + 256 tokens, wall seconds for the 4,096 tokens, two runs each within 0.3 %):
+
+    | Lanes | plain | auto before | K = 1 | K = 2 | K = 4 | K = 7 |
+    |---|---|---|---|---|---|---|
+    | 2 | 9.58 | 7.51 (pairs) | 7.88 | 7.28 | 9.66 | 11.55 |
+    | 3 | 8.10 | 7.62 | 6.57 | 7.72 | 8.51 | 10.28 |
+    | 4 | 6.36 | 6.51 | 5.47 | 6.79 | 7.91 | 8.78 |
+    | 8 | 4.53 | 4.59 | 5.37 | 5.55 | 5.98 | 6.90 |
+
+    Read by columns a round (rounds = row-rounds / lanes), the cost is a step, not acceptance: 2 columns 4.7 ms, 3 6.0,
+    4 6.2-6.4, 6 7.3-8.1, 8 8.9-9.0, then 9 11.7, 10 11.5, 12 13.6, 16 17.4 ms; first-draft acceptance was 66 % in
+    every arm. Past 8 columns the calls leave the narrow decode routes (Q8 SIMT, the experts' narrow and fork
+    routes, the fused hyper-connection mix). So `dflash2-rows` (its own fast path, registered at 2,048, taken only
+    with resident experts) forms rounds of two to four rows within 8 columns, chooses each round's drafts per row
+    from the rows' calibrated probabilities against the measured cycle of rounds of that many rows at that width
+    (priors from this table until measured), and leaves a row count plain without a proposal while its rounds expect,
+    in the long run, less than 0.95 of a plain round's tokens per time (a slow average, weight 0.02; probing every 8th
+    round; no gate in the first 64 drafted rounds, while the calibration warms up; a plain round chosen after a
+    proposal is charged the proposal spent). It takes over two-row rounds from `dflash2-pairs`. Each round's proposal
+    computes only the drafts its rows can verify (rows_ceiling: three a row at two rows, one at three or four): the
+    drafter is causal within its block (row i sees rows 0..i, the dynamic convolution its predecessor, the selector
+    walks left to right), so in exact arithmetic those are the full block's first drafts (the drafter's kernels are not
+    column-invariant between 8 and 32 columns, so bits may differ). The startup capture holds every rows round's
+    verify, commit and proposal graph. Final A/B against the same build without the path (16 segments of 512 + 256
+    tokens, wall seconds, two runs each): two lanes sampled 7.51-7.53 -> 7.13-7.18, greedy 7.01-7.02 -> 6.49; three
+    lanes greedy 7.54-7.55 -> 6.29-6.30; eight lanes sampled 4.60 -> 4.59-4.61 (rounds of eight decode plain); then
+    the shorter proposal against the full block: four lanes 5.63 -> 5.41 sampled and 5.52 -> 5.32 greedy, three
+    6.50 -> 6.18, two 7.16-7.19 -> 7.08 (at two lanes the same rounds and accepted drafts; at three and four the
+    rounds' widths, chosen from measured costs, differed slightly). Four lanes now beat the earlier fixed one draft a
+    row (5.47), which the full-block proposal had trailed by 3 %. Greedy output equalled plain decode on all 16
+    measured segments at two, three and four lanes. A single row of 8 columns took about 6.3 ms against 8.9 for 4 x 2 or 8 x 1 (different
+    workloads: greedy against sampled; unconfirmed like for like): every multi-row round pays per-row costs.
+    Widening the narrow routes to 16 columns would let rounds of 3-4 rows verify 2-3 drafts and rounds of 5-8 rows
+    draft at all (phase-2 kernel work). Auto at 4 and 8 lanes was 1.3-2.4 % slower than plain without drafting;
+    attributed to the drafter's per-round catch-up by inference only.
   - **Still owed:** the served corpus (B3) and C = 8.
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range
     gets its own.
@@ -946,8 +992,9 @@ and battery.
   `--kv-capacity auto` and `--max-context auto`. The upper bound is 1,048,576 × `--rope-yarn-factor`. Capacity is
   fixed at startup and never shrinks. `--plan` and the launcher's "Will it fit?" use the same planner.
 - **Host-resident KV (P4 candidate, from Strata #7774).** Strata holds 1M context with most K/V in pinned host memory
-  and a 20,480-cell resident window. It can, because QSA reads ≤ 2,051 keys a query. Its 3.09 GiB for 1M tokens is
-  about 3 KB a token against Infernix's 12.0 KiB for INT8; its guide does not explain the gap [U]. For Infernix this would raise
+  and a 20,480-cell resident window. It can, because QSA reads ≤ 2,051 keys a query. Its "3.09 GiB for 1M tokens"
+  is not a comparison: its own INT8 table gives 10,560 B a token plus 1,280 B of indexer, about 10.3 GiB at 1M (the
+  3.09 GiB is likely the pinned share of its 3-GPU split [U]; survey §23.2). For Infernix this would raise
   context or concurrency beyond VRAM. The selected blocks change slowly between adjacent tokens, so only new blocks
   cross PCIe. Measured only if B6 needs more than VRAM-resident KV gives.
 - **Indexer keys** stay BF16 (exact). FP8 indexer keys (SGLang and vLLM default) are a fast-path candidate. They
@@ -969,6 +1016,22 @@ Follows `docs/maintainer/op-development.md`:
 - Packed inputs (NVFP4, Q8, `bf16_p12`, FP8 rows) are decoded independently with their stored scales.
 - Exact codecs (`bf16_p12`, the GGUF import, the device hash) use exact oracles.
 - Production routes are qualified directly against the oracle.
+
+**Tests to add, from bugs other engines found (survey §23.4, 2026-12-04; none written or run yet):**
+
+- **QSA pending ring at verify widths.** SGLang #54413: a pending ring of `ratio` rows corrupted compressed keys when
+  the verify width exceeded it. Infernix commits only accepted columns (`qsa_commit_tails`), which probably avoids it
+  [U]. Test: verification of 4, 8 and 12 columns gives equal output on the reproducible route.
+- **Padded rows on index-sharing MTP steps.** vLLM #71919: padding rows read a stale `valid_count` on draft steps that
+  skip top-k. Check Infernix's padded columns on the same steps.
+- **Segmented indexer append.** Basalt f16feaf7: a multi-segment append rotated later segments' keys with the first
+  row's position, and the pooled key of a block completed in that window was wrong. Test a multi-segment append whose
+  segments complete a pooled block.
+- **Root boundary with Qwen4's reasoning-effort turn.** Basalt c97d9d66: the encoder's own short system turn put the
+  prefix cache's root boundary below its minimum, so no root checkpoint was taken. Check Infernix's root-boundary rule
+  against the Qwen4 template (§15).
+- **MTP stem.** NInfer `7525a87e`, Basalt, Strata and vLLM read the pre-mixer 4-stream residual with a global RMSNorm
+  over the full 4H width before `fc_hidden`. Confirm Infernix's MTP stem matches (§9.8).
 
 ### 14.3 Routes
 
@@ -1003,6 +1066,14 @@ Follows `docs/maintainer/op-development.md`:
 
 ### 14.5 Model-level quality (R2: "in line with llama.cpp")
 
+- **Owner, 2026-12-04: the engine comparison uses SGLang, and the quality runs wait.** llama.cpp's Q4_K_M quantizes
+  Qwen's BF16 weights itself, so its KLD against Infernix's lossless reference mixes other weights with engine
+  arithmetic. SGLang serves RadixArk's NVFP4 checkpoint on the RTX 5090 (PR #55182; Marlin W4A16 experts on SM12x,
+  the PLE table in host RAM), so against the same reference (the bit-exact artifact's lossless route, WikiText-2,
+  `tools/quality/engine_compare.py`) it measures engine arithmetic alone. It replaces llama.cpp in the comparison;
+  the runs are postponed until the owner resumes them. Prepared: `engine_compare`'s `infernix` engine kind (another
+  artifact's default route as an engine) and the 35B configuration's Infernix arms; still to write: an SGLang rows
+  adapter (full logits from its process, as `vllm_rows.py` does for vLLM).
 - **Two kinds of check, kept apart.**
   - **Same-weights correctness** (the P1 exit). Per-block FP64 checks (`tools/flash_next/block_check.py`) and
     Transformers-module checks (`upstream_check.py`: Transformers modules in BF16 with RadixArk's own weights, one

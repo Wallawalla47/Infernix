@@ -561,7 +561,8 @@ constexpr std::array kQualified{
     Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
     // Qwen4-35B-A3B (hidden 2,048; Dense8's Q8 dense and the bit-exact artifact's BF16, 16-bit expert activations):
     // the request-coupling paths on every KV format by the owner's decision (2026-12-04), ahead of a gate, as
-    // Flash-Next's were; one quality run with them all on against llama.cpp's measurements follows. Measured: two
+    // Flash-Next's were; one quality run with them all on follows (against SGLang on the same checkpoint; postponed by
+    // the owner, 2026-12-04). Measured: two
     // lanes of DFlash2 (sampled, 16 segments of 512 + 256 tokens, Dense8, INT8 KV, RTX 5090, 2026-12-04) 7.82 / 7.74 s
     // with dflash2-pairs against 9.87 / 9.83 s without (27 % faster).
     Qualification{FastPath::AdaptiveSpeculation, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
@@ -620,6 +621,31 @@ constexpr std::array kQualified{
     Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::Preemption, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B's rounds of two to four rows (dflash2-rows; its resident experts), measured faster on Dense8 with
+    // INT8 KV (RTX 5090, 2026-12-04; infernix_decode_quality_gen, 16 segments of 512 + 256 tokens, wall seconds
+    // without it -> with it, two runs each): two lanes sampled at temperature 1 7.51-7.53 -> 7.13-7.18 s, greedy
+    // 7.01-7.02 -> 6.49; three lanes greedy 7.54-7.55 -> 6.29-6.30; eight lanes sampled 4.60 -> 4.59-4.61 (rounds of
+    // eight rows decode plain). Before the startup capture held the rows rounds' graphs (the rows arm captured them at
+    // their first use): three lanes sampled 7.61-7.65 -> 6.49-6.50, four 6.49-6.51 -> 5.65, four greedy 6.49-6.50 ->
+    // 5.55. Each round then proposing only the drafts it can verify (in exact arithmetic the full block's first),
+    // against the full block: four lanes 5.63 -> 5.41 sampled and 5.52 -> 5.32 greedy, three 6.50 -> 6.18, two
+    // 7.16-7.19 -> 7.08. Rounds wider than 8 columns lost (a route step: 8.9 ms a round at 8 columns, 11.7 at 9), so
+    // the path caps a round at 8. Greedy output equalled plain decode on all 16 measured segments at two to four
+    // lanes. Registered by the owner's rule for request-coupling paths (2026-12-04).
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
 };
 
 const char* dense_name(DenseKernels dense) {
@@ -702,6 +728,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The same two-row rounds with the DFlash2 drafter: its own entry, since a configuration's
     // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it.
     case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
+    // Rounds of two to four rows with DFlash2 (Qwen4-35B-A3B's resident experts: the Program takes it only there,
+    // ProgramOptions::row_speculation): several lanes.
+    case FastPath::DFlash2Rows:
+        return options.speculative.backend == SpeculativeBackend::DFlash2 && options.max_concurrency > 1;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
     // Prefill groups across width-routed expert jobs: several prompts at once.
@@ -821,7 +851,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // gdn-f16-accumulate couples nothing: without free-cache-resume a prompt's calls start on the prefill chunk
         // grid, and the chunked GDN gives the same bits for calls cut there (64-token multiples) as for one call, in
         // either arithmetic (test_gated_delta_net split_bits_case, the Flash-Next and 27B geometries).
-        return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs ||
+        return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs || path == FastPath::DFlash2Rows ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
                path == FastPath::ExpertA4ResidualDecode ||

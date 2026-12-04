@@ -82,8 +82,10 @@ void ProgramImpl::capture_graph_set() {
 
     const std::int32_t lanes = plan_.lanes;
     // The rounds that verify, by rows, with their widest verification (decode()): one row up to max_width_
-    // (its drafts, or a longer n-gram copy); with pair speculation and a neural drafter two rows, at one shared
-    // draft length of at most kPairMaxDrafts (n-gram copies included). Every other round decodes plain.
+    // (its drafts, or a longer n-gram copy); with dflash2-rows two to verify_rows rows at up to rows_ceiling drafts
+    // a row (the rounds pair speculation would otherwise take); else with pair speculation and a neural drafter two
+    // rows, at one shared draft length of at most kPairMaxDrafts (n-gram copies included). Every other round decodes
+    // plain.
     std::vector<std::pair<std::int32_t, std::int32_t>> verified;
     if (max_width_ > 1) {
         // A one-row round's widths past its drafter's are n-gram copies', which copy_choice takes only where they beat
@@ -93,7 +95,11 @@ void ProgramImpl::capture_graph_set() {
         const std::int32_t drafter_width = neural_k() > 0 ? 1 + neural_k() : 1;
         verified.emplace_back(1, drafter_width > 1 ? std::min(max_width_, drafter_width) : max_width_);
         const std::int32_t pair_width = 1 + std::min(kPairMaxDrafts, neural_k());
-        if (options_.pair_speculation && pair_width > 1 && lanes >= 2 && (mtp_ || dflash2_)) {
+        if (row_speculation_) {
+            for (std::int32_t rows = 2; rows <= plan_.verify_rows; ++rows) {
+                if (rows_ceiling(rows) > 0) { verified.emplace_back(rows, 1 + rows_ceiling(rows)); }
+            }
+        } else if (options_.pair_speculation && pair_width > 1 && lanes >= 2 && (mtp_ || dflash2_)) {
             verified.emplace_back(2, pair_width);
         }
     }

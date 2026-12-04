@@ -67,6 +67,9 @@ constexpr Registration kSwitches[] = {
     // The planner's link factor (runtime/expert_offload/mult_miss_controller.h mult_link_factor):
     // =<factor> 0.1..20 fixes it in place of the one the measured link rate gives (tuning on other links).
     {"INFERNIX_TMP_MULT_LINK_FACTOR", Scope::Qwen4Exp, Kind::Value},
+    // TEMPORARY (2026-12-04): =N (2..16), dflash2-rows' rounds take up to N columns instead of 8 (program_impl.h,
+    // rows_max_columns): rounds past the narrow decode routes, measured and profiled. Draft-only.
+    {"INFERNIX_TMP_ROWS_MAX_COLUMNS", Scope::Qwen4Exp, Kind::Value},
     // Qwen3.5 automatic KV capacity: =<percent> 1..20; idle-wide-prefill may take up to that share of the
     // automatic capacity's pages for its wider prefill buffers and workspace (runtime/engine/model_instance.cpp).
     // Unset: it takes pages only while every lane's full context still fits, so a pool below

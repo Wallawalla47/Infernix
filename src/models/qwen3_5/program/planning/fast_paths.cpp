@@ -683,7 +683,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::ExpertA4ResidualDecode: return false;
     // Qwen3.8-Flash-Next's two-row DFlash2 rounds; Qwen3.5's several-row DFlash2 rounds are
     // adaptive-speculation's.
-    case FastPath::DFlash2Pairs: return false;
+    case FastPath::DFlash2Pairs:
+    case FastPath::DFlash2Rows: return false; // Qwen4-35B-A3B's several-row DFlash2 rounds
     // Prompts admitted together prefill their last passes in one call (KJ-02): text prompts of resident models
     // without MTP, two or more lanes. A looping loop adapter (--loop-adapter, two or more passes; 0 is the default
     // 3) is not: the group's call runs the stored layers' order, not a depth's visits with their entry and mixers.

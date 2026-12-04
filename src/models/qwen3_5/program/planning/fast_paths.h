@@ -98,6 +98,7 @@ struct FastPathConfiguration {
     case FastPath::AdaptiveMtp:
     case FastPath::AdaptiveDFlash:
     case FastPath::DFlash2Pairs:
+    case FastPath::DFlash2Rows:
     case FastPath::IdleWidePrefill:
     case FastPath::GgmlBf16Prefill:
     case FastPath::F16AccumulatePrefill:

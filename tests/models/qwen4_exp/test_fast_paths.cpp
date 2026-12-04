@@ -605,12 +605,22 @@ int main() {
                 const q::FastPathSelection with_dflash2 = q::select_fast_paths(*config, true, dflash2);
                 const q::FastPathSelection with_mtp     = q::select_fast_paths(*config, true, mtp);
                 failures += check(with_dflash2.selected(FastPath::DFlash2Pairs) &&
+                                      with_dflash2.selected(FastPath::DFlash2Rows) &&
                                       with_dflash2.selected(FastPath::FreeCacheResume) &&
                                       with_dflash2.selected(FastPath::Preemption) &&
                                       with_mtp.selected(FastPath::AdaptiveSpeculation) &&
-                                      with_mtp.paths.size() == 3 && with_dflash2.paths.size() == 3,
-                                  "Qwen4-35B-A3B selects the request-coupling paths and no kernel path");
+                                      !with_mtp.selected(FastPath::DFlash2Rows) &&
+                                      with_mtp.paths.size() == 3 && with_dflash2.paths.size() == 4,
+                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and no "
+                                  "kernel path");
             }
+            // dflash2-rows is Qwen4-35B-A3B's (resident experts): Flash-Next's configurations keep two-row rounds.
+            infernix::EngineOptions flash_dflash2 = served;
+            flash_dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
+            const q::Config flash_dense8          = model(QType::Q8_G32_FP16, false, QType::NVFP4_MUL, 0);
+            const q::FastPathSelection flash      = q::select_fast_paths(flash_dense8, true, flash_dflash2);
+            failures += check(flash.selected(FastPath::DFlash2Pairs) && !flash.selected(FastPath::DFlash2Rows),
+                              "Flash-Next keeps dflash2-pairs and does not select dflash2-rows");
         }
         q::Config other_35b        = nvfp4_dense8; // 4-bit expert activations at 2,048: not registered
         other_35b.text.hidden_size = 2048;

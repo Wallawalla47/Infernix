@@ -41,8 +41,13 @@ void ProgramImpl::create_dflash2_drafter() {
                                                     static_cast<std::uint32_t*>(device_error_.data()));
 }
 
+std::int32_t ProgramImpl::proposal_drafts(std::int32_t batch) const noexcept {
+    const bool rows = row_speculation_ && batch >= 2 && batch <= plan_.verify_rows && rows_ceiling(batch) > 0;
+    return rows && plan_.dflash2_config->causal ? rows_ceiling(batch) : dflash_k_;
+}
+
 execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t batch) {
-    const std::int32_t K = dflash_k_, W = K + 1;
+    const std::int32_t K = proposal_drafts(batch), W = K + 1;
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
     return {.anchors       = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {batch}),
             .frontiers     = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {batch}),
@@ -62,10 +67,11 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
 void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting) {
     const cudaStream_t s = device_.stream;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
-    const std::int32_t K = dflash_k_, W = K + 1;
+    const std::int32_t K = proposal_drafts(batch), W = K + 1;
     // Each row's block starts at its unprocessed anchor; the ring holds every earlier position. The
     // selector draws a sampled row's drafts with its seed (verify uploads the configs again, with
-    // grammar masks, after this round's synchronize).
+    // grammar masks, after this round's synchronize). The rows' drafts, candidates and laws stand at
+    // stride K (row b's draft j at b * K + j).
     auto* configs = static_cast<ops::SamplingConfig*>(host_configs_.data());
     for (std::int32_t b = 0; b < batch; ++b) {
         const Lane& lane                     = lanes_[lanes[b]];
@@ -109,7 +115,8 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
     bool copies              = false;
     for (std::int32_t b = 0; b < batch; ++b) { copies = copies || (from_ngram_[b] && !drafts_[b].empty()); }
     // Row b's plane j stands at (b * K + j) * C in both layouts when K is the proposal's.
-    if (!copies && K == dflash_k_) { return {dflash_io_.candidates, dflash_io_.q}; }
+    const std::int32_t proposed = proposal_drafts(batch);
+    if (!copies && K == proposed) { return {dflash_io_.candidates, dflash_io_.q}; }
     std::int32_t* host_candidates = dflash_host(dflash_io_.verify_candidates);
     auto* host_q                  = reinterpret_cast<float*>(dflash_host(dflash_io_.verify_q));
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -128,7 +135,7 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
             upload_pinned(dflash_device(dflash_io_.verify_q + row), host_q + row, 4ULL * C * n, s);
             continue;
         }
-        const std::size_t from = static_cast<std::size_t>(b) * dflash_k_ * C;
+        const std::size_t from = static_cast<std::size_t>(b) * proposed * C;
         CUDA_CHECK(cudaMemcpyAsync(dflash_device(dflash_io_.verify_candidates + row), dflash_device(dflash_io_.candidates + from),
                                    4ULL * C * n, cudaMemcpyDeviceToDevice, s));
         CUDA_CHECK(cudaMemcpyAsync(dflash_device(dflash_io_.verify_q + row), dflash_device(dflash_io_.q + from),

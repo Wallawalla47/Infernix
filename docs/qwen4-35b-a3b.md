@@ -11,7 +11,9 @@ of through Flash-Next's expert cache.
 
 Generation works through `infernix` and `infernix-serve` with MTP or DFlash2 drafting, one to eight lanes and
 `--max-context auto`. This guide is the 35B's own; where it says nothing, the [Flash-Next guide](qwen3_8-flash-next.md)
-applies. The implementation is in progress: [what is not supported yet](#not-supported-yet) lists the gaps.
+applies. The implementation is in progress: [what is not supported yet](#not-supported-yet) lists the gaps, and the
+[design document](maintainer/qwen4_35b_a3b-design.md) gives the plan, the measurements behind each choice and every
+feature's status (§16).
 
 ## Model
 
@@ -125,7 +127,8 @@ DFlash2 decodes 1.8-2.2 times as fast as MTP on every prompt, so `--spec auto` t
 10.8 % faster on the word problem, 2.8 % slower on the code and 1.6 % faster or more on the quadratic (measured with
 Flash-Next's draft costs). With this model's own costs (a verified draft about 0.09 of a plain round, against
 Flash-Next's 0.31) the automatic length decodes 3.5-9 % faster than with Flash-Next's and 0-8 % faster than 7 drafts
-every round. Drafting never changes the output: on both artifacts the drafted runs give the plain runs' text, since
+every round. Drafting never changes a request's output while it decodes alone: on both artifacts the drafted runs
+give the plain runs' text, since
 every decode and verification width computes a column alike.
 
 ## Routes and precision
@@ -133,10 +136,27 @@ every decode and verification width computes a column alike.
 - The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
   DFlash2 (`dflash2-pairs`) or MTP (`adaptive-speculation`), preemption under KV pressure, and resuming the prefix
   cache at any position (`free-cache-resume`). They are registered ahead of a quality gate, as Flash-Next's were.
-  With them a request's output can depend on the requests beside it. Two DFlash2 lanes finish 27 % sooner. Rounds of
-  three or more rows still decode plain. Every kernel runs its exact counterpart: no kernel fast path is qualified at
-  this model's widths.
-- `--reproducible` turns the four off: a request's output then never depends on the other requests (decoding beside
+  With them a request's output can depend on the requests beside it. Two DFlash2 lanes finish 27 % sooner.
+- A fifth, `dflash2-rows`, drafts rounds of two to four requests with DFlash2: one proposal for all of them and one
+  verify call of at most 8 columns (a ninth column costs about four times another: the calls leave the narrow decode
+  routes), the drafts per request chosen each round from their calibrated probabilities against the rounds'
+  measured cost, and a plain round where drafting would not pay. Rounds of five or more requests decode plain. A
+  round's proposal computes only the drafts its rows can verify (three a row in rounds of two, one in rounds of three
+  or four): the drafter is causal within its block, so in exact arithmetic they are the full block's first drafts (at
+  two lanes the drafts accepted were identical; at three and four the rounds' widths, which follow measured costs,
+  differed slightly). Four lanes then finish 3.6-3.9 % sooner than with the full 7-draft block (sampled 5.63 -> 5.41
+  s, greedy 5.52 -> 5.32), three 4.9 % (6.50 -> 6.18) and two 1.3-1.6 % (7.16-7.19 -> 7.08). Against the same build without the path (the full
+  block then; Dense8, INT8 KV, 16 requests of 512 + 256 tokens, wall seconds):
+  - two lanes: sampled at temperature 1 7.51-7.53 -> 7.13-7.18 s, greedy 7.01-7.02 -> 6.49;
+  - three lanes greedy: 7.54-7.55 -> 6.29-6.30;
+  - eight lanes sampled: 4.60 -> 4.59-4.61;
+  - measured before the startup capture held the rows rounds' graphs (the rows arm captured them at their first use):
+    three lanes sampled 7.61-7.65 -> 6.49-6.50, four 6.49-6.51 -> 5.65, four greedy 6.49-6.50 -> 5.55.
+
+  Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
+  still depend on the requests beside it: see the next point). Every kernel runs its exact counterpart: no kernel fast
+  path is qualified at this model's widths.
+- `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
   chunk.
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
