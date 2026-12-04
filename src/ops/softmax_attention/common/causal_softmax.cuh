@@ -24,4 +24,12 @@ __device__ __forceinline__ float causal_rescale(float previous, float scaled_max
     return exp2_approx(__fsub_rn(__fmul_rn(previous, scale), scaled_maximum));
 }
 
+// Whether a key tile must rescale the output accumulators of the warp's rows: false when every lane's two row
+// factors are exactly 1 (no row moved its maximum), where x * 1 is x for every accumulator (the build flushes no
+// subnormals; only a NaN's payload could differ) and the multiplies can be skipped with the same bits. At depth the
+// running maxima rarely move. The vote keeps the branch warp-uniform; every lane of the warp must call it.
+__device__ __forceinline__ bool causal_warp_rescales(float factor0, float factor1) {
+    return __any_sync(0xffffffffu, factor0 != 1.0f || factor1 != 1.0f);
+}
+
 } // namespace infernix::ops::detail

@@ -301,12 +301,14 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_kv_tiled_mma_kern
         l1 = __fmaf_rn(l1, alpha1, bl1);
         m0 = nm0;
         m1 = nm1;
+        if (causal_warp_rescales(alpha0, alpha1)) {
 #pragma unroll
-        for (int n = 0; n < PVNt; ++n) {
-            acc[n][0] *= alpha0;
-            acc[n][1] *= alpha0;
-            acc[n][2] *= alpha1;
-            acc[n][3] *= alpha1;
+            for (int n = 0; n < PVNt; ++n) {
+                acc[n][0] *= alpha0;
+                acc[n][1] *= alpha0;
+                acc[n][2] *= alpha1;
+                acc[n][3] *= alpha1;
+            }
         }
 
         cta_mbarrier_wait(&barriers->v_full, full_phase);
