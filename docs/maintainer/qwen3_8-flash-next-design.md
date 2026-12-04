@@ -13964,7 +13964,32 @@ neither a stall nor a cancel. Those were 176 like-for-like reps (tg 256, 20 GiB 
 and 63 at 30 GiB RAM / 10 GiB pinned, which fetches a median of ~7,000 records a request against ~25. In every timed
 rep at both budgets, the one decode round between the two prompts' walks made exactly one layer-0 fetch request
 (counted in a local build), so each rep meets that boundary once. 0 in 176 against 2 in 105 has P ~ 0.14 under one
-rate, so the cause stays open.
+rate, so the cause stays open. A later code reading (2026-12-04, no GPU) ruled out a fetch record waiting for a ring
+slot: the tier layout's ring is max(128, 256 CPU jobs + 2 × 64 staging slots) = 384 slots, at most ring/16 = 24 of
+them sit out for record fills, and `begin_round` rebuilds the ring, so the first layers of a decode or verification
+round hold a handful of slots (assisted prefill calls, with up to 256 CPU jobs, were not checked). It found one path
+that gives this error: the agent read the tier's round under its lock but polled the channel
+after unlocking. A new round's first request, published while the agent thread was descheduled between the two, was
+taken under the last round's state. The agent's next pass then processed the round change and dropped the request from
+its bookkeeping, so its records were read but never landed (`kErrorFetchStalled` with the responder beating). Only a
+round's first fetch request is exposed, and in every timed rep the decode round between the walks made one at layer 0. With the
+backstop, the same race fails the request with ECANCELED, which the 444 reps never showed. The walk closes its round
+when its last span is sampled, a few milliseconds before that decode round begins, so there the race needs the agent
+descheduled inside a window of about 100 ns for that long. Between decode rounds the deferred settle and the next
+`begin_round` run back to back, so less is needed, but those rounds rarely fetch at their first layers. Its rate is not
+known. The poll now shares the round check's critical section, so a polled request
+always belongs to the current round. Checked on the GPU (2026-12-04, RTX 5090, QAD Dense8, the tier workload at C=2):
+the unit test that parks the agent between its round check and its poll fails on the old loop (the new round's request
+cancelled, 0 of 3 records landed) and passes on the new one. With a 3 ms sleep in the agent's idle passes between the
+round check and the poll, the old loop failed its first tier run (pp 8192, tg 64) with ECANCELED at layer 0 at a round
+change, the agent holding the new round's first request; the new loop, with the same sleep after its critical section,
+ran its warm-up and 3 reps clean (its prefill of the same 8192-token prompts ran 10-14 % slower than without the
+sleep). On the stall workload (pp 8192, tg 256, 10 reps a run, untimed) fix, old and fix ran clean at 68.4, 70.3 and
+70.1 decode tok/s (output 50.3, 52.1, 52.1; per-rep spread about 5 %): no cost was resolved, and one of a couple of
+percent is not excluded without a timed A/B. So, with the agent descheduled across a round boundary, the race fails a
+round's first fetch request, at layer 0, where both stalls were seen (`kErrorFetchStalled` with the responder beating,
+before the backstop). No other path to that error has been found; whether the race caused the two stalls is not
+established, as neither was caught with the agent's view.
 
 **Not taken from the PR.** Its tier change (SSD-only misses to the fetch channel instead of the CPU; tier with 20 GiB
 pinned and 20 GiB unpinned expert RAM, C=2, one pair: −12.5 % decode, fetched records 2,100 → 8,986 a request); its
