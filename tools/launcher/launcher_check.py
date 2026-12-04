@@ -134,9 +134,12 @@ class Launcher:
             kwargs = {"startupinfo": startup,
                       "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NEW_CONSOLE}
         self.out = open(self.data / "launcher-console.log", "ab")
+        # stdin=DEVNULL: stop() attaches to a launcher's console and frees it, which leaves this process's standard
+        # input handle closed when it was a console; a child inheriting it would fail to start ("The handle is
+        # invalid") in every later group of a harness started on a console.
         self.proc = subprocess.Popen([str(self.exe), "--port", str(self.port), "--data-dir", str(self.data),
                                       "--serve", str(self.fake), "--no-browser", *self.extra],
-                                     stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
+                                     stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
         if not wait_for(lambda: self._healthy(), 20, 0.1):
             raise RuntimeError("the launcher did not start")
 
@@ -1489,7 +1492,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         pids = [json.loads(p.read_text(encoding="utf-8"))["pid"] for p in engines]
         second = subprocess.run([str(launcher.exe), "--port", str(port + 7), "--data-dir", str(data),
                                  "--serve", str(launcher.fake), "--no-browser"],
-                                capture_output=True, text=True, errors="replace", timeout=60)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
         check("ablation: a second launcher on the folder refuses to start",
               second.returncode != 0 and "another infernix-launcher uses the data folder" in second.stderr,
               f"exit {second.returncode}: {second.stderr.strip()[-300:]}")
