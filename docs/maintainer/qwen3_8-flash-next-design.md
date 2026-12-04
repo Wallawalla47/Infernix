@@ -56,6 +56,7 @@ UD-Q4_K_XL, a 4-bit model comparable to NVFP4, at **72-80 tok/s decode** on the 
 20. [Documentation and authority changes](#20-documentation-and-authority-changes)
 21. [Risks and open questions](#21-risks-and-open-questions)
 22. [Sources](#22-sources)
+23. [External implementations survey](#23-external-implementations-survey-2026-12-04)
 - [Appendix A. Review findings and changes](#appendix-a-review-findings-and-changes)
 
 ---
@@ -14172,6 +14173,137 @@ Open questions answered by measurement, not assumption:
   [tensor formats](tensor-formats.md) §3.3-§3.4, [paged KV cache](paged-kv-cache.md) §4.3 and §9.3,
   [tree verification](tree-verification.md) (decode-vs-prefill agreement criterion), and
   [CLI](../cli.md) (`--kv-dtype`).
+
+## 23. External implementations survey (2026-12-04)
+
+Scope: what Strata, Basalt, TokenSpeed, SGLang, vLLM, Infernix forks and NInfer derivatives published for
+Qwen4-35B-A3B (`qwen4_exp`) by 2026-12-04 ~20:00 GMT, read against the Qwen4-35B-A3B design
+([§4.1 Other engines](qwen4_35b_a3b-design.md), checked ~03:00-04:00 GMT) and this design. That table is not
+repeated here; this section holds only what is new, what contradicts it, and which ideas are worth a test.
+Nothing here was run: every figure is read from a source file, a commit or PR description, or a release note, and
+is labelled **S** (source or doc text), **D** (description or commit message, not re-run) or **U** (inference).
+No engine published a Qwen4-35B-A3B figure measured on a W4A4 NVFP4 route on an RTX 5090 with this design's kernels;
+the SGLang SM120 numbers are RTX PRO 6000, Basalt's use q8_1 activations, and Strata's are V100/A6000/R9700/3060.
+
+### 23.1 State of each engine
+
+| Engine | State at 2026-12-04 | Relevance |
+|---|---|---|
+| **SGLang** | PR #55182 (Qwen4 model) open, head b69214f35. Cookbook: RTX 5090 with RadixArk NVFP4, PLE table offloaded to host RAM (`--ple-offload-embedding`, ~25 GiB); on SM12x ModelOpt NVFP4 routed experts auto-select Marlin (W4A16), W4A4 only by `--moe-runner-backend flashinfer_cutlass`. Image `lmsysorg/sglang:qwen4`. Nine open SM120 kernel PRs (#55371-#55378, #55099 and others), measured on an RTX PRO 6000 (188 SMs, ~1.79 TB/s), none merged. | The comparator for the postponed quality run (it runs RadixArk's NVFP4 weights). Kernel numbers in §23.3. |
+| **vLLM** | Day-0 image `vllm/vllm-openai:qwen4`; blog: NVFP4 KV works on SM12x, n-gram table in pinned host memory, example uses Qwen's FP8 checkpoint. Open: #71847 (5090 NVFP4 recipe, 32K), #71783 (CuTe SM120 HC up+gate+mix, draft), #71869 (PRO 6000 FP8, 308.6 tok/s at 7.39 ms/step, MTP K=2), #71876 (SM100), #71906 (SM8x), #71919 (padded-row bug). | Kernel numbers and two bug classes (§23.3, §23.4). |
+| **TokenSpeed** | Core `qwen4_exp*.py` unchanged since #4147/#4148; #4193 serves Qwen4-35B-A3B on gfx950 with existing kernels (+32 % at concurrency 1 with MTP 3, D). | Nothing new for sm_120. |
+| **Basalt** (v0.6.2; `main` newer) | Qwen4-35B-A3B on its own engine, today's commits and issues #1263, #1290, #1297 (`--kv nvfp4`), #1305, #1306, #1326. RTX 5090 at 400 W, `--kv int8`: plain decode 310-319 tok/s (Q6_K/Q8_0 dense, NVFP4 experts, D); prefill 15.2-16.4K tok/s at 16K, 18.1K at 64K (D). Activations are quantized to q8_1, so its experts are not W4A4 (S). | Plain-decode comparator (§23.5) and kernel and bug ideas. |
+| **Strata** v0.2.26 | Engine `strata-q4-lite`, tiers Compact 11.49 GB / Balanced 22.64 GB / Ultra 28.08 GB; top-1 against BF16 89.3 / 96.8 / 97.6 % on 36 prompts; `.strata` to 512K context (1M next release), Unsloth GGUF to 1M; MTP and a Loop add-on. No 5090 speed published; tier composition not published. | Facts in §23.6. |
+| **NInfer family** | `Neroued/ninfer` master has Qwen4-35B-A3B from 04:14Z to 18:48Z today: converter, loader, `qwen4` family, 5090 config. Experts NVFP4 with calibrated A4 allowed; projections, HC, shared expert, embedding and head row-scaled FP8 with A8 allowed; PLE NF4 10.7 GiB in RAM; ~20.5 GiB resident, FP8 KV, MTP depth 3 with a full-vocabulary Q4 A16 proposal head, no DFlash2 (S). No speed or quality numbers. **This supersedes the §4.1 NInfer row ("no NInfer Qwen4 model").** | Recipe comparator. |
+| **Forks** | Only `zubkovgb/Infernix-RTX5090` (branch `qwen4-35b-rtx5090`) and an `eugene-kamenev` GB10 fork carry Qwen4 work beyond merged items; others carry merged items only. | §23.5. |
+
+### 23.2 Corrections to the Qwen4-35B-A3B design
+
+1. **§4.2 "No engine has an SM120 fused mixer at H 2,048" is outdated.** SGLang #55375 and #55378 (deterministic
+   SM120 CUDA kernels for the HC mix and the layer boundary) and vLLM #71783 exist, all open. The §4.2 claim about
+   W4A4 resident experts is about a kernel the 35B does not ship: its experts run W4A16 by default and the A4 kernels
+   are not built at 2,048 × 512 (`docs/qwen4-35b-a3b.md`, Not supported yet). SGLang's new SM120 expert kernel
+   (#55373) is W4A16 on Marlin layouts, and its W4A4 is opt-in, so on this model every engine's default is W4A16
+   and Infernix's W4A4 lead is a future item, not a present difference.
+2. **§4.2 "No engine reads QSA decode KV in place" is outdated for SM120.** SGLang #55371 reads in place with FP4
+   dequantization in registers. It still holds for TokenSpeed.
+3. **§4.1 NInfer row** is stale (above).
+4. **§4.1 Strata row and §13: "3.09 GiB for 1M tokens".** Strata's own table gives INT8 KV as 10,560 B/token plus
+   1,280 B/token of indexer, about 10.3 GiB at 1M. The 3.09 GiB is likely the pinned share of a 3-GPU split (U, not
+   resolved). Do not use it as a comparison for §13 until its meaning is established.
+5. **vLLM's 5090 recipe (#71847, 32K context):** NVFP4 KV was slower than FP8 there (TPOT 4.27 vs 3.94 ms at 32,704
+   tokens) and held fewer tokens (56,880 vs 59,941) (D). It supports the §4.1 "16-32K caps" row and is a caution for
+   any claim that NVFP4 KV is faster at decode.
+
+### 23.3 Kernel numbers worth keeping as bench targets
+
+None is an Infernix measurement; each is a figure to beat or a floor to sanity-check on this design's own bench.
+
+| Item | External figure | Source (evidence) | Design section |
+|---|---|---|---|
+| QSA decode, in place, FP4 in registers, split-K | per layer 20.6 µs at 8 rows vs 34.5 µs gather; 12.2 vs 27.9 µs at 4 rows; 64-key splits at 8 rows (FP4) | SGLang #55371 (kernel S, numbers D; PRO 6000) | §9.2: this design splits at 128 keys; the bench should state the split choice at 4/8 rows |
+| HC layer boundary | combine deferred into the next stage's first kernel, four inject dots as extra rows of the down GEMV, weights loaded before `griddepcontrol.wait`: 16.5 → 9.3 µs at 4 rows, 14.7 → 9.8 µs at 8; +8 % end to end with NEXTN | SGLang #55378 (S, D) | §9.1: places the combine in the next kernel's prologue, this design in the epilogue; 9.3 µs against ~5 µs of bytes is consistent with §8.1's non-bandwidth allowance |
+| HC up + gate + mix | 2.7-2.9 µs at M ≤ 8, 3.7-3.8 µs at M 10-15, vs 5.3-5.9 µs unfused | vLLM #71783 (D) | §9.1 kernel B |
+| HC on a 5090 | fused two-kernel mix 6.5-6.9 µs at T=1 (DRAM bound 2.68 µs), unfused 18.4 µs, T=16 15.4 µs; a PDL wait costs ~3.5 µs per kernel; a cluster/DSMEM reduce saves 1.7-2.0 µs; decoding weights before the wait gave nothing; triggering after the wait costs 1.6-1.9 µs | Brontir/NInferno `kernel-proposals.md` (S; Q8_0 weights) | §8.1, §9.1: measures ~3.8-4.2 µs above the byte bound against §8.1's 2.5-4.0 µs allowance |
+| Wide-window HC | 8-token tiles side by side through PDL, each waiting only on its predecessor: HC share of GPU time 20 → 16 % at 32 streams, 64 streams 877 → 973 tok/s | Basalt 82e932df (D) | §12.1 route step past 8 columns |
+| NVFP4 2048×512 experts | 1,105 GB/s gate/up and 775 GB/s down over distinct experts at 32-row windows; 128-call unrolled gate/up row; single-stream MTP +4-7 % | Basalt c658d57b (D; q8_1 activations) | §9.4: bandwidth comparator, structure already L9-L12 |
+| W4A16 expert, 2-8 tokens | 41.1 → 31.7 µs at 4 tokens, 59.0 → 52.4 µs at 8; Marlin ~1.2 TB/s against ~1.5 TB/s plain read | SGLang #55373 (D) | §9.4: reference for the plain-read ceiling only |
+| BF16 PDL GEMV, weights in registers before the wait | router 2048→256 at 4 rows 4.70 → 1.25 µs; GDN `out_proj` 13.11 → 11.11 µs | SGLang #55372 (D) | §9.5, L14: 1.25 µs is the target for the single-CTA router |
+| GDN verify, 8-column value tiles | 32 V heads gave 128 single-warp CTAs on 188 SMs; tiles of 8 columns made the 4-8-token verify kernel 24 % faster, bit-identical | SGLang #55370 (D) | §9.3: state the CTA count at 16K/32V on 170 SMs |
+| QSA prompt kernels | INT8 attention at 42.5 KB/block, two blocks per SM: 23.8 → 19.0 ms/layer at 33K; fused norm+RoPE 23.0 → 11.0 ms and a gate epilogue −4 ms per 32K prompt | Basalt 45901112, b988940e, 86f29b42 (D) | §11, prompt attention comparators |
+| Union-sparse QSA decode | the 6-node chain loses to dense at 4K (42.0 vs 34.7 µs), wins 1.4× at 8K and 4.1× at 32K; at T=8 the union is 1.5-3 rows' worth | NInferno (S; RTX 4070 Ti) | §9.2: check on sm_120 whether short context wants a dense route |
+| Exact prefill top-512 | sample a threshold, rescore the keys above it, radix-select: 2.55 → 0.65 ms per layer on 5×48K | SGLang #55099 (D; SM100 only) | §9.2 prefill; the algorithm carries over, the kernel does not |
+| Draft candidates over a 64K hot-token map | head per step 684 → 180 µs (BF16, 248K rows), acceptance 3.31 → 3.21, +5 % DFlash, +16 % NEXTN | SGLang #55374 (D) | §9.7: `--lm-head-draft` is already a Q4 head, ~0.1 ms; estimated about even (U), low priority |
+| cuBLAS `lm_head` cliff | 248,320×2,048 is 3.2× slower at M=24 than M=32 (2,091 vs 645 µs) | vLLM #71869 (D) | §9.7: not applicable to own kernels; add M=24 to the head bench to confirm no cliff |
+
+### 23.4 Correctness hazards found elsewhere: tests to add
+
+- **QSA pending ring.** SGLang #54413 found that a pending ring of `ratio` rows corrupts compressed keys when the
+  verify width exceeds it (4 and 8 verify rows differed on 24 of 24 prompts, 8 and 12 were identical;
+  compressed-key error 0.60 relative L2 at 4 rows against 0.08 at 8, D). Infernix commits only accepted columns
+  (`qsa_commit_tails`), which probably avoids it (U). Test: verify widths 4, 8 and 12 give equal output on the
+  reproducible route.
+- **Padded rows on index-sharing MTP steps.** vLLM #71919: padding rows read a stale `valid_count` on draft steps that
+  skip top-k (D). Check Infernix's padded columns on the same steps.
+- **Segmented batch windows.** Basalt f16feaf7 (issue #1326): the indexer append left `pos_k` at the window's first
+  row, so later segments rotated their keys with the wrong positions and the pooled key of a block completed in
+  that window was wrong, also after the commit (S). Test the multi-segment indexer append with segments that
+  complete a pooled block.
+- **Root-boundary rule.** Basalt c97d9d66: Qwen4's encoder puts the reasoning-effort line in its own short system
+  turn before the client's, so the cache's root boundary landed a few tokens in, below the root minimum, and no
+  root checkpoint was taken; leading system turns now count as one (6.7K-token system prompt TTFT 0.45 → 0.05 s, D).
+  Check Infernix's root-boundary rule against the Qwen4 template.
+- **MTP conditioning.** NInfer `7525a87e`: the MTP stem takes the pre-mixer 4-stream residual with a global RMSNorm
+  over the full 4H width before `fc_hidden` (`pre_fc_norm_hidden`) (S). Basalt 891bfb62 (D), Strata
+  `docs/QWEN4_35B.md` §13 and vLLM report the same tap. Confirm Infernix's MTP stem matches (§9.8).
+
+### 23.5 Speed comparators and open questions
+
+- **Plain decode.** Basalt's 310-319 tok/s (drafter off, 5090, 400 W, INT8 KV, Q6_K/Q8_0 dense, NVFP4 experts, D)
+  is above this design's measured Dense8 plain 272 tok/s and inside the 305-324 tok/s B1 prediction of §2. Weights,
+  activation precision and power differ, so this is a flag to look at, not a verdict. The doc's decision to keep
+  dense decode at A16 (L24) is unaffected.
+- **Drafting.** Basalt's DFlash2 loses to MTP on prose (363 vs 394 tok/s, 62 % kept) and wins on structured output
+  (level on conversation, 500 vs 474); this design found DFlash2 1.8-2.2× MTP on three prompts and 29 % faster
+  over 16 segments (§12.1). Both fit "choose per round", not a contradiction, but Basalt's prose loss is a
+  segment class to include in the next A/B. NInferno's MTP:2 with a ranked head reached 521 tok/s at C1 on 3-bit
+  weights (not comparable).
+- **1M context.** The `zubkovgb` fork reports a cold 1,047,947-token needle in 72.1 s (~14.5K tok/s) on one 5090
+  with INT8 KV: 12 GiB KV pool in VRAM, all experts in host RAM (16.9 GiB), GPU expert cache 10,239 → 2,990 slots,
+  decode 269-374 tok/s offloaded against ~393 resident (D, one run each, synthetic records). It is a different trade
+  from §13's K4V2/VQ2 plan: capacity bought with decode speed.
+- **Recipe.** `eugene-kamenev`'s FastQ-RHT16 (21.2 GiB): HC and head Q8 g32 A16; shared expert and GDN output and
+  qkvz projections NVFP4, layers 14-33 plain and the rest in a 16-wide Hadamard-rotated layout
+  (`block_scale_k16_m128x4_rht16_v1`) (S for the recipe; no quality numbers published). The rotation is new relative
+  to the Dense4 variants in §6.1 and §8.2 R3 and would need the §14 qualification before it counted.
+
+### 23.6 Strata Qwen4 facts and the Loop add-on
+
+- **Tiers and context.** As in §23.1; INT8 KV costs 10,560 B/token plus 1,280 B/token of indexer (S). The PLE table is
+  IQ4_NL (11.52 GB), Q8_0 (21.76 GB) when RAM allows. GGUF reaches 1M with `--kv-resident 20480` and pinned host KV.
+  Compact's "experts 8.2 GiB" implies about 2.2 bits per expert weight (U).
+- **Speed.** Public figures are 100-104 tok/s on 3× V100 and MTP gains of 1.35× (A6000, Compact) and 1.59× (R9700)
+  at K=2; none on a 5090.
+- **Loop add-on** (`engine/src/q4lite/q4_loop.hpp`, S): two extra passes over core layers 12-27 with a gated mixer
+  and a LoRA (0.25·B(A x)) per pass, plus a coda LoRA on layers 28-39 after `</think>`; adapter
+  `Qwen4-35B-A3B-Loop.safetensors`, format `strata_dual_coda_loop_v1`. Quality and speed are unmeasured here.
+  Infernix has `--loop-adapter` for the 27B only; this is a candidate for the product owner's decision, not a
+  design change (it is a new mathematical variant, which AGENTS.md reserves for an explicit product change).
+
+### 23.7 Disposition
+
+| Item | Disposition |
+|---|---|
+| §23.2 corrections 1-5 | Apply to `qwen4_35b_a3b-design.md` §4.1/§4.2/§13 (owned by the Qwen4 session) |
+| §23.4 tests (ring widths, padded MTP rows, segmented indexer append, root boundary, MTP tap) | Candidates for the Qwen4 test list; none run |
+| §23.3 targets | Use as comparators when each op bench is written (L27); no design change |
+| GDN CTA count, M=24 head bench, short-context dense QSA | Cheap checks; may change a tile plan, not the architecture |
+| Wide-window HC, hot-token map, FastQ-RHT16, Loop add-on, 1M host-KV trade | Considered; no action without a measurement or an owner decision |
+
+**Not read or not accessible:** Strata `.strata` internals and tier composition; NInferno `qwen4-model.md` and
+`qwen4-qsa.md` (downloaded, not read); Basalt #1242, #1265 and its `docs/runs/rtx5090/qwen4-35b-a3b.md` in full;
+Neroued's feature branches; the SGLang BF16 routed-MoE, sparse GQA prefill and `hc_mix_sm120.cuh` diffs; vLLM
+#71783 end-to-end numbers; private or Discord material.
 
 ---
 
