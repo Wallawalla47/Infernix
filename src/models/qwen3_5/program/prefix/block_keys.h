@@ -25,8 +25,13 @@ struct VisionTokenRange {
 
 [[nodiscard]] std::uint64_t accumulate_vision(std::uint64_t cumulative, std::uint64_t key) noexcept;
 
-// The block hashes of every full block of the prompt's tokens, and one cumulative Vision key per
-// block (empty for a text-only prompt).
+// A block's extra key with the prompt's own identity mixed into its Vision key: a prompt that runs without
+// LoopCD-Hidden (PreparedPromptData::loop_cd_off) marks every block, so no state crosses between the two.
+[[nodiscard]] std::uint64_t prompt_identity_extra(const PreparedPromptData& prompt, std::uint64_t vision) noexcept;
+
+// The block hashes of every full block of the prompt's tokens, and one extra key per block: its
+// cumulative Vision key marked by prompt_identity_extra (empty for a text-only prompt it leaves
+// unmarked).
 void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64_t>& hashes,
                        std::vector<std::uint64_t>& extras);
 

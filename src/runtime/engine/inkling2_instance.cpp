@@ -305,6 +305,12 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
            "lossless_noise_scale must be in (0, 1]");
     // The other families' options, which nothing on Inkling 2's path reads (docs/inkling2-mini.md, "Not supported").
     // Options that take a default are refused when they differ from it: a default given explicitly asks for nothing.
+    // The loop adapter is the Qwen3.8-27B's (docs/looped-qwen.md); its options ask for nothing here.
+    constexpr const char* kQwenLoop = "applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only";
+    refuse_option(!options.loop_adapter_path.empty(), "--loop-adapter", kQwenLoop);
+    refuse_option(options.loop_passes != 0, "--loop-passes", kQwenLoop);
+    refuse_option(options.loop_default_passes != 0, "--loop-default-passes", kQwenLoop);
+    refuse_option(options.loop_cd_omega != 0.0F, "--loop-cd-omega", kQwenLoop);
     refuse_option(options.original_int8_prefill_kernel, "--use-original-int8-prefill-kernel", kQwenPromptKernel);
     refuse_option(options.original_nvfp4_prefill_kernel, "--use-original-nvfp4-prefill-kernel", kQwenPromptKernel);
     refuse_option(options.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB, "--prefill-split-workspace-mib",

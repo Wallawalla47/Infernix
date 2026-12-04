@@ -190,6 +190,9 @@ struct RequestRecord {
     std::optional<Clock::time_point> admitted_at;
     std::optional<Clock::time_point> first_token;
     std::optional<Clock::time_point> last_token;
+    // The longest wall time between two successive output commits after the first (observed wall timings only);
+    // unset until a second commit.
+    std::optional<Clock::duration> max_output_gap;
     // The last committed unit that advanced the request: prompt tokens prefilled, history replayed,
     // or output or forced control tokens committed (the monitor's last progress).
     std::optional<Clock::time_point> last_progress;

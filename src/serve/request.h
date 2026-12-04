@@ -291,6 +291,8 @@ struct GenerationRequest {
     std::size_t tool_name_max_length = kMaximumToolNameLength;
     ToolChoice tool_choice;
     std::vector<std::string> stop_strings;
+    // vLLM's include_stop_str_in_output: a matched stop string stays at the end of the answer.
+    bool include_stop_strings = false;
     // Benchmark/serving extension shared with vLLM, SGLang and llama.cpp: suppress the
     // checkpoint's default stop tokens so generation runs to the requested token budget.
     // Caller-supplied stop tokens and stop strings still apply.
@@ -299,6 +301,8 @@ struct GenerationRequest {
     std::optional<bool> enable_thinking;      // unset => use the server default
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> reasoning_effort;
+    // The loop depth the request names (loop_passes, infernix::PromptOptions::loop_passes); unset => the server's.
+    std::optional<std::uint32_t> loop_passes;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     infernix::PromptContinuationMode continuation = infernix::PromptContinuationMode::NewAssistantTurn;
@@ -311,7 +315,8 @@ struct GenerationRequest {
     bool open_answer = false;
     // Restricts each output token to its step's set (/v1/decide's generated primitives).
     infernix::TokenConstraint token_constraint;
-    // Tokens that end generation once committed (a scalar's closing brace).
+    // Tokens that end generation once committed and that the output leaves out: Chat Completions'
+    // stop_token_ids, or /v1/decide's scalar closing brace.
     std::vector<infernix::TokenId> stop_token_ids;
     // A /v1/decide question: scheduled as a decision (ExecutionOptions::decision, --decision-lanes).
     bool decision = false;

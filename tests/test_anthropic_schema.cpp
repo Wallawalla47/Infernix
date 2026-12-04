@@ -175,6 +175,18 @@ int test_envelope_and_field_policy() {
     body["container"] = "container_1";
     failures += check(api_code([&] { (void)parse(body); }) == "container_not_supported",
                       "container execution was silently ignored");
+    // loop_passes (a loop adapter's per-request depth): 1 to 8 reaches the Engine, absent or null leaves the server's.
+    body = base_request();
+    failures += check(!parse(body).generation.loop_passes.has_value(), "no loop_passes leaves the server's depth");
+    body["loop_passes"] = 1;
+    failures += check(parse(body).generation.loop_passes == 1u, "loop_passes 1 did not reach the Engine");
+    body["loop_passes"] = nullptr;
+    failures += check(!parse(body).generation.loop_passes.has_value(), "a null loop_passes is not neutral");
+    for (const Json& bad : {Json(0), Json(9), Json(1.5)}) {
+        body["loop_passes"] = bad;
+        failures += check(api_param([&] { (void)parse(body); }) == "loop_passes",
+                          "loop_passes " + bad.dump() + " was accepted");
+    }
     return failures;
 }
 
@@ -2454,6 +2466,20 @@ int test_multi_round_cache_creation() {
     failures +=
         check(totals.reused_prompt_tokens == 52 + 90 && totals.cached_block_tokens == 64 + 90,
               "three generations did not sum their cached block tokens");
+    // The longest output pause is the longest inside any one generation, never a sum; a generation that committed
+    // at once has none.
+    {
+        GenerationOutcome first = one, middle = two, last = three;
+        first.timings.max_output_gap_seconds = 0.12;
+        middle.timings.max_output_gap_seconds = 0.74;
+        last.timings.max_output_gap_seconds.reset();
+        const std::vector<ServerToolRound> paused{ServerToolRound{.outcome = first}, ServerToolRound{.outcome = middle}};
+        const GenerationOutcome merged = combine_round_outcomes(paused, last);
+        const GenerationOutcome none   = combine_round_outcomes(rounds, three);
+        failures += check(merged.timings.max_output_gap_seconds == std::optional<double>(0.74) &&
+                              !none.timings.max_output_gap_seconds,
+                          "the longest output pause merges by maximum across generations");
+    }
 
     // The per-request counters every round reports: n-gram archive drafts, tree rounds, the per-position and
     // per-round records, and the expert cache's lookups (audit 2026-11-18 F-14: the archive and expert-cache

@@ -336,6 +336,7 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.continuation              = request.continuation;
     input.options.enable_thinking           = semantics.enable_thinking;
     input.options.reasoning_effort          = semantics.reasoning_effort;
+    input.options.loop_passes               = request.loop_passes;
     input.options.preserve_thinking         = semantics.preserve_thinking;
     input.options.chat_template_kwargs_json = semantics.chat_template_kwargs_json;
     input.options.add_vision_id             = false;
@@ -398,7 +399,7 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
             options.stop.strings.push_back(
                 infernix::StopString{.text              = stop,
                                    .channel           = infernix::OutputChannel::Content,
-                                   .include_in_output = false});
+                                   .include_in_output = request.include_stop_strings});
         }
     }
     return options;

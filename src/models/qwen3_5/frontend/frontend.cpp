@@ -660,7 +660,8 @@ public:
         : chat_template(compile_chat_template(resources, options.chat_template_path)),
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
-          vision_enabled(options.vision_enabled), max_context(options.max_context) {
+          vision_enabled(options.vision_enabled), max_context(options.max_context), loop_cd(options.loop_cd),
+          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
@@ -775,7 +776,27 @@ public:
     std::vector<TokenId> ngram_boundaries;
     bool vision_enabled             = true;
     std::uint32_t max_context       = 0;
+    bool loop_cd                    = false;
+    std::uint32_t loop_max_passes     = 0;
+    std::uint32_t loop_default_passes = 0;
     std::size_t grammar_cache_bytes = 0;
+
+    // The loop depth a prompt runs (FrontendOptions::loop_max_passes; 0 without a loop adapter) and its block keys'
+    // mark (the depth when shallower than the visits, else 0). A single pass is the base model: no depth to carry.
+    void assign_loop_depth(PreparedPromptData& prompt, const PromptOptions* options) const {
+        if (loop_max_passes == 0) { return; }
+        std::uint32_t depth = loop_default_passes;
+        if (options != nullptr && options->loop_passes) {
+            depth = *options->loop_passes;
+            if (depth < 1 || depth > loop_max_passes) {
+                throw std::invalid_argument("loop_passes " + std::to_string(depth) + " is outside 1 to " +
+                                            std::to_string(loop_max_passes) + " (the server's --loop-passes)");
+            }
+        }
+        if (loop_max_passes == 1) { return; }
+        prompt.loop_passes = depth;
+        prompt.loop_mark   = depth != loop_max_passes ? depth : 0U;
+    }
     mutable std::once_flag grammar_once;
     mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
@@ -1130,6 +1151,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.tap_hints = prepare_tap_hints(cache_hints, message_boundaries, cache_boundaries, engine_tool_marker_index,
                                          leading_boundary, result.identity.rewrite_checkpoint, media_end);
     validate_context_cache_hints(cache_hints, message_count, rendered_markers, cache_boundaries);
+    // A chat prompt that does not open in reasoning runs without LoopCD-Hidden (its block keys say so).
+    result.loop_cd_off = impl_->loop_cd && !result.starts_in_reasoning;
+    impl_->assign_loop_depth(result, &options);
     detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
     if (impl_->ngram_sources_enabled) {
         fi::check_preparation_control(control, "ngram index");
@@ -1213,6 +1237,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
         result.ngram_archive_sources.push_back({result.token_ids, NgramSourceKind::Text});
     }
     assign_text_positions(result);
+    impl_->assign_loop_depth(result, nullptr);
     detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
     result.identity.reusable = allow_prefix_identity;
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();

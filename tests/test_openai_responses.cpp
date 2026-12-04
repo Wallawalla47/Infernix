@@ -214,6 +214,23 @@ int test_budgets_and_nonsemantic_hints() {
                       }).param == "max_output_tokens",
                       "max_output_tokens below -1 rejected");
 
+    // loop_passes (a loop adapter's per-request depth): 1 to 8 reaches the Engine, absent or null leaves the server's.
+    Json looped = base;
+    failures += check(!parse_openai_responses_create_request(looped, limits()).prompt.generation.loop_passes,
+                      "no loop_passes leaves the server's depth");
+    looped["loop_passes"] = 3;
+    failures += check(parse_openai_responses_create_request(looped, limits()).prompt.generation.loop_passes == 3u,
+                      "loop_passes 3 did not reach the Engine");
+    looped["loop_passes"] = nullptr;
+    failures += check(!parse_openai_responses_create_request(looped, limits()).prompt.generation.loop_passes,
+                      "a null loop_passes is not neutral");
+    for (const Json& bad : {Json(0), Json(9), Json("2")}) {
+        looped["loop_passes"] = bad;
+        failures += check(api_error([&] { (void)parse_openai_responses_create_request(looped, limits()); }).param ==
+                              "loop_passes",
+                          "loop_passes " + bad.dump() + " was accepted");
+    }
+
     Json hints = base;
     hints.update({{"background", false},
                   {"client_metadata", Json{{"session_id", "session-1"}, {"trace", Json::array()}}},

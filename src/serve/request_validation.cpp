@@ -178,6 +178,10 @@ void parse_structured_outputs(const RequestJson& body, GenerationRequest& reques
                     request.constraint_param);
     if (request.constrains_tools() && !request.stop_strings.empty())
         bad_request("constrained tools require model EOS and cannot use custom stops", "stop");
+    if (!request.stop_token_ids.empty() && (request.constraint || request.constrains_tools()))
+        bad_request(std::string(request.constraint ? "output constraints" : "constrained tools") +
+                        " require model EOS and cannot use custom stops",
+                    "stop_token_ids");
 }
 
 void require_bounded_arguments(std::string_view arguments, const std::string& param) {
@@ -186,6 +190,15 @@ void require_bounded_arguments(std::string_view arguments, const std::string& pa
                         std::to_string(text::kMaxJsonNesting) + " levels",
                     param);
     }
+}
+
+void parse_loop_passes(const RequestJson& body, GenerationRequest& request) {
+    if (!body.contains("loop_passes") || body.at("loop_passes").is_null()) { return; }
+    const RequestJson& value = body.at("loop_passes");
+    if (!value.is_number_integer() || value.get<std::int64_t>() < 1 || value.get<std::int64_t>() > 8) {
+        bad_request("loop_passes must be an integer from 1 to 8", "loop_passes");
+    }
+    request.loop_passes = static_cast<std::uint32_t>(value.get<std::int64_t>());
 }
 
 [[noreturn]] void bad_request(std::string message, std::string param, std::string code) {

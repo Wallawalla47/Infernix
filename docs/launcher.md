@@ -494,7 +494,12 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   model takes no new requests; once its running requests finish (or after the drain timeout, which
   cancels them) it stops and the next model starts. They fail with HTTP 503 (Anthropic: 529
   `overloaded_error`) if the model does not load within the load timeout (`Retry-After: 10`: the load
-  goes on). **Load** in the UI queues the same way, or switches at once when asked to.
+  goes on). **Load** in the UI queues the same way, or switches at once when asked to. Each switch
+  that ends in a ready model logs its split as one event, for example `switched from A to B in 24.1 s
+  (waited 2.3 s, 2.1 s of it draining; stopping A 1.4 s; starting B until ready 20.4 s)`, timed from
+  the first request for B (or **Load**); its fields `total_s`, `wait_s`, `drain_s`, `stop_s`,
+  `start_s` and `forced` carry the same seconds. The new server's own console log splits its start
+  further (CUDA initialization, weights, CUDA graphs).
 - **After a failed load** the model is held for 2 minutes: its requests are refused at once with the
   load's error and `Retry-After` in whole seconds (over 60, so Claude Code reports the error instead
   of retrying), rather than each retry starting another load that fails the same way (coding tools

@@ -47,6 +47,9 @@ struct MetricsJsonRequest {
     double prefill_seconds                = 0.0;
     double decode_seconds                 = 0.0;
     double total_seconds                  = 0.0;
+    // GenerationTimings::max_output_gap_seconds and time_per_output_token (unset: rendered null).
+    std::optional<double> output_pause_max_seconds;
+    std::optional<double> per_output_token_seconds;
     std::uint64_t speculative_draft_tokens    = 0;
     std::uint64_t speculative_accepted_tokens = 0;
     std::uint64_t ngram_draft_tokens          = 0;

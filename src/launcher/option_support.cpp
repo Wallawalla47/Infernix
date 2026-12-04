@@ -28,6 +28,11 @@ struct Rule {
 constexpr std::array kRules = {
     // Adapters and weights.
     Rule{"--lora", kDense | kInkling},      // the Qwen MoE models refuse it (validate_engine_options, bind_lora)
+    // The Looped Qwen3.8-27B adapter: the other models refuse it (validate_engine_options, Inkling 2's normalize).
+    Rule{"--loop-adapter", kDense},
+    Rule{"--loop-passes", kDense},
+    Rule{"--loop-default-passes", kDense},
+    Rule{"--loop-cd-omega", kDense},
     Rule{"--q8-weights", kInkling},         // normalize_engine_options refuses it elsewhere
     // Routed experts held off the GPU.
     Rule{"--expert-ram-mib", kOffload},

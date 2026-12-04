@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -211,6 +212,30 @@ void validate_compatibility_hints(const Json& body) {
                 "a non-neutral repetition_penalty requires a sampler transform that Infernix does "
                 "not provide; only repetition_penalty=1 is accepted",
                 "repetition_penalty", "repetition_penalty_not_supported");
+        }
+    }
+
+    // vLLM's sampler-shaping fields, which Infernix's Engine has no transform for: a request that sets one asks for
+    // behavior it would not get, so only the neutral value (omitted, null, 0, an empty list) is accepted.
+    if (body.contains("min_tokens") && !body.at("min_tokens").is_null()) {
+        const Json& value = body.at("min_tokens");
+        if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<std::int64_t>() < 0)) {
+            bad_request("min_tokens must be a nonnegative integer", "min_tokens");
+        }
+        if (value.get<std::uint64_t>() != 0) {
+            bad_request("min_tokens requires withholding the end-of-sequence and stop tokens from sampling, which "
+                        "Infernix does not provide; only min_tokens=0 is accepted",
+                        "min_tokens", "min_tokens_not_supported");
+        }
+    }
+    for (const char* key : {"bad_words", "allowed_token_ids"}) {
+        if (!body.contains(key) || body.at(key).is_null()) { continue; }
+        if (!body.at(key).is_array()) { bad_request(std::string(key) + " must be an array", key); }
+        if (!body.at(key).empty()) {
+            bad_request(std::string(key) +
+                            " requires a logit mask over the vocabulary, which Infernix's sampler does not "
+                            "provide; only an empty list is accepted",
+                        key, std::string(key) + "_not_supported");
         }
     }
 
@@ -827,7 +852,23 @@ void parse_parallel_tool_calls(const Json& body, GenerationRequest& output) {
 }
 
 void parse_stop(const Json& body, GenerationRequest& output) {
-    output.ignore_eos = get_bool(body, "ignore_eos", false);
+    output.ignore_eos           = get_bool(body, "ignore_eos", false);
+    output.include_stop_strings = get_bool(body, "include_stop_str_in_output", false);
+    // vLLM's stop_token_ids: generation ends once one of them is generated, which the output then leaves out (as
+    // it does the model's own end-of-sequence token). The vocabulary bound is checked against the artifact
+    // (GenerationService::prepare).
+    if (body.contains("stop_token_ids") && !body.at("stop_token_ids").is_null()) {
+        const Json& ids = body.at("stop_token_ids");
+        if (!ids.is_array()) { bad_request("stop_token_ids must be an array of token ids", "stop_token_ids"); }
+        output.stop_token_ids.reserve(ids.size());
+        for (const Json& id : ids) {
+            if (!id.is_number_integer() || (!id.is_number_unsigned() && id.get<std::int64_t>() < 0) ||
+                id.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<infernix::TokenId>::max())) {
+                bad_request("stop_token_ids entries must be nonnegative token ids", "stop_token_ids");
+            }
+            output.stop_token_ids.push_back(static_cast<infernix::TokenId>(id.get<std::uint64_t>()));
+        }
+    }
     if (!body.contains("stop") || body.at("stop").is_null()) { return; }
     const Json& stop = body.at("stop");
     auto append      = [&](const Json& value) {
@@ -989,6 +1030,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_response_observations(body, output);
     parse_output_limit(body, limits, output);
     parse_reasoning_effort(body, output.generation);
+    parse_loop_passes(body, output.generation);
     const TemplateOptions template_options      = parse_template_options(body);
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;

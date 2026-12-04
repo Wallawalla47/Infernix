@@ -185,6 +185,8 @@ int main() {
     failures += check(server.at("artifact").at("size_bytes") == 123456, "artifact size missing");
     failures += check(server.at("artifact").at("ablate_sidecar").is_null(),
                       "server_start names no ablation sidecar when none was applied");
+    failures += check(server.at("artifact").at("loop_adapter").is_null(),
+                      "server_start names no loop adapter when none was applied");
     failures += check(server.at("engine").at("max_context") == 262144, "max context missing");
     failures += check(server.at("engine").at("kv_capacity") == 524288, "KV capacity missing");
     failures += check(server.at("engine").at("kv_capacity_mode") == "explicit" &&
@@ -518,6 +520,8 @@ int main() {
     outcome.timings.prefill_seconds         = 0.2345678901234;
     outcome.timings.decode_seconds          = 5.3456789012345;
     outcome.timings.total_seconds           = 5.7037035803702;
+    outcome.timings.generation_wall_seconds = 5.115; // 1,023 intervals of 5 ms
+    outcome.timings.max_output_gap_seconds  = 0.7425;
     outcome.reused_prompt_tokens            = 101;
     outcome.computed_prefill_tokens         = 300;
     outcome.prefilled_tokens                = 300;
@@ -701,6 +705,18 @@ int main() {
     failures += check(done.at("timings_seconds").at("ttft").get<double>() ==
                           outcome.timings.first_token_seconds,
                       "TTFT missing or lost precision");
+    failures += check(done.at("timings_seconds").at("output_pause_max").get<double>() == 0.7425 &&
+                          std::abs(done.at("timings_seconds").at("per_output_token").get<double>() - 0.005) < 1e-12,
+                      "longest output pause and time per output token recorded");
+    {
+        GenerationOutcome one_commit = outcome;
+        one_commit.timings.max_output_gap_seconds.reset();
+        one_commit.timings.generation_wall_seconds = 0.0;
+        const Json single = Json::parse(format_request_done_json("server", 1, context, one_commit));
+        failures += check(single.at("timings_seconds").at("output_pause_max").is_null() &&
+                              single.at("timings_seconds").at("per_output_token").is_null(),
+                          "one commit records neither a pause nor a time per output token");
+    }
     failures += check(done.at("speculative").at("backend") == "mtp", "speculative backend missing");
     failures += check(done.at("speculative").at("tree_side_accepted_tokens") == 11 &&
                           done.at("speculative").at("tree_rounds") == 0,

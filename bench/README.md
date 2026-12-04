@@ -960,7 +960,9 @@ cmake --build build --parallel --target infernix_sliding_window_attention_bench
 
 `infernix_packed_softmax_attention_bench` measures both public dense Attention overloads: a uniform
 plain-segment entry and a packed entry driven by cumulative segment lengths. Equal-length inputs
-can compare both public entries; nonuniform inputs select only `packed`.
+can compare both public entries; nonuniform inputs select only `packed`. Each row (and CSV line)
+ends with `out_fnv1a`, the FNV-1a hash of the output after the timed calls: equal hashes in two
+builds' rows are bit-identical outputs.
 
 ```bash
 cmake --build build --parallel --target infernix_packed_softmax_attention_bench

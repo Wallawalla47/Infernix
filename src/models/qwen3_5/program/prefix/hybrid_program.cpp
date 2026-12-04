@@ -71,12 +71,14 @@ private:
 // may wait for blocks it is about to resume over.
 constexpr std::uint32_t kPrefetchBatchBlocks = 256;
 
-std::uint64_t all_vision_key(std::span<const VisionTokenRange> ranges) noexcept {
+// The extra key the blocks past a prompt carry: every Vision item's (ranges, the prompt's), with the prompt's LoopCD
+// mark (prompt_identity_extra).
+std::uint64_t trailing_extra_key(const PreparedPromptData& prompt, std::span<const VisionTokenRange> ranges) noexcept {
     std::uint64_t cumulative = 0;
     for (const VisionTokenRange& range : ranges) {
         cumulative = accumulate_vision(cumulative, range.key);
     }
-    return cumulative;
+    return prompt_identity_extra(prompt, cumulative);
 }
 
 // A frontier inside an item's exclusion (pc::media_exclusion): inside its tokens, or past its start
@@ -383,7 +385,7 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
     const std::vector<VisionTokenRange> ranges =
         prompt.vision_items.empty() ? std::vector<VisionTokenRange>{} : vision_ranges(prompt);
     const HistoryKeys keys = history_keys(prompt, resume ? resume_ledger(*resume) : std::span<const TokenId>{},
-                                          all_vision_key(ranges));
+                                          trailing_extra_key(prompt, ranges));
     // The history a source leaves at least one token of: the prompt to prefill, or a paused
     // request's ledger through its next input.
     const auto n = static_cast<std::uint32_t>(keys.tokens.size());
@@ -644,7 +646,7 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         const std::vector<VisionTokenRange> ranges =
             prompt.vision_items.empty() ? std::vector<VisionTokenRange>{} : vision_ranges(prompt);
         const HistoryKeys keys = history_keys(prompt, resume ? resume_ledger(*resume) : std::span<const TokenId>{},
-                                              all_vision_key(ranges));
+                                              trailing_extra_key(prompt, ranges));
         const auto n                   = static_cast<std::uint32_t>(keys.tokens.size());
         const std::uint32_t maximum    = resume ? resume->frontier() : UINT32_MAX;
         pc::MatchResult match          = index.match(keys.tokens, keys.hashes, keys.extras, n);
@@ -871,8 +873,9 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
         if (!cache->valid(quote.snapshot)) { return {.source_valid = false}; }
         snapshot = cache->snapshot(quote.snapshot);
         const HistoryKeys keys = history_keys(
-            prompt, history, all_vision_key(prompt.vision_items.empty() ? std::vector<VisionTokenRange>{}
-                                                                         : vision_ranges(prompt)));
+            prompt, history,
+            trailing_extra_key(prompt, prompt.vision_items.empty() ? std::vector<VisionTokenRange>{}
+                                                                   : vision_ranges(prompt)));
         pc::MatchResult match = cache->match(keys.tokens, keys.hashes, keys.extras, n);
         const auto filling = [&] {
             return std::any_of(match.path.begin(), match.path.begin() + std::min<std::size_t>(full, match.path.size()),
@@ -1272,7 +1275,7 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     lane_state.publish          = publish;
     lane_state.publish_endpoint = base.summary.publish_endpoint;
     lane_state.path_hash        = full == 0 ? pc::kRootLookupHash : hb.path_hash;
-    lane_state.trailing_extra   = all_vision_key(ranges);
+    lane_state.trailing_extra   = trailing_extra_key(prompt, ranges);
     lane_state.deepest_snapshot = reuse;
     lane_state.prompt_tokens    = n;
     lane_state.resume_snapshot  = reuse != 0 ? quote.snapshot : pc::SnapshotRef{};

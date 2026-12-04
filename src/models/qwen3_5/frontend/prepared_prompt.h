@@ -169,6 +169,14 @@ struct PreparedPromptData {
     std::vector<std::uint32_t> reply_frontiers;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
     bool starts_in_reasoning = false;
+    // A chat prompt with thinking off on a model that runs LoopCD-Hidden (FrontendOptions::loop_cd): it runs without it,
+    // and its block keys carry that (prompt_block_keys), so it shares no cached state with prompts that run with it.
+    bool loop_cd_off = false;
+    // A model with a loop adapter: the passes this prompt runs (PromptOptions::loop_passes resolved; 0 without a loop),
+    // and its block keys' mark: the depth when shallower than the visits' (a state of another depth is not this one's),
+    // else 0.
+    std::uint32_t loop_passes = 0;
+    std::uint32_t loop_mark   = 0;
     std::string continuation_content;
     PrepareStats prepare;
 

@@ -133,7 +133,10 @@ same route as generation; `--ngram-volume FILE` names their n-gram volume when i
 (the same refusals), recorded as `q8_weights`. `--kv-window-dtype auto|bf16|bf16p|int8` scores Inkling 2 with its
 sliding windows in that format, as in `infernix-serve` (`auto`, the default, follows `--kv-dtype`: `int8` under the
 default `fp8`), recorded as `kv_window_dtype`. `--lora PATH` scores the model with a LoRA adapter applied
-([LoRA adapters](lora.md)); `report.json` names it in `execution.lora_adapter` (`null` without one). `--ablate FILE`
+([LoRA adapters](lora.md)); `report.json` names it in `execution.lora_adapter` (`null` without one). `--loop-adapter
+PATH` with `--loop-passes N`, `--loop-default-passes D` and `--loop-cd-omega X` scores the model with the Looped
+Qwen3.8-27B adapter ([Looped Qwen3.8-27B](looped-qwen.md)); `report.json` names it in `execution.loop_adapter`
+(`null` without one). `--ablate FILE`
 scores the model with an ablation sidecar applied ([Ablation sidecars](ablate.md)); `report.json` names it in
 `execution.ablate_sidecar` (`null` without one). The
 [numerical acceptance policy](maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths)

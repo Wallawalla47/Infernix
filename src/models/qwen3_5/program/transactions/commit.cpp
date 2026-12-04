@@ -203,6 +203,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
         require_unit(lane, ExecutionUnitKind::Control, row_stride);
         lanes[row] = lane;
     }
+    select_loop_depth(std::span<const std::uint32_t>(lanes.data(), members.size()));
 
     const bool count_forced_tokens = std::any_of(
         lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(members.size()),

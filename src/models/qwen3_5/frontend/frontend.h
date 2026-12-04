@@ -41,6 +41,12 @@ struct FrontendOptions {
     // preserves the built-in canonical control suffix; a message lacking the canonical
     // </think> close serialization gets it appended at startup.
     std::string thinking_budget_message;
+    // The model runs LoopCD-Hidden (a loop adapter with --loop-cd-omega): a chat prompt that does not open in reasoning
+    // is marked to run without it (PreparedPromptData::loop_cd_off).
+    bool loop_cd = false;
+    // A loop adapter's depths (0 without one): the deepest a prompt may name and the default.
+    std::uint32_t loop_max_passes     = 0;
+    std::uint32_t loop_default_passes = 0;
 };
 
 struct FrontendResources;

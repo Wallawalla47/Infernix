@@ -91,6 +91,10 @@ std::string engine_error(EngineOptions options) {
 
 void test_refused_options() {
     // Read by the Qwen families only.
+    refused({"--loop-adapter", "adapters/looped"}, "--loop-adapter");
+    refused({"--loop-passes", "3"}, "--loop-passes");
+    refused({"--loop-default-passes", "2"}, "--loop-default-passes");
+    refused({"--loop-cd-omega", "0.15"}, "--loop-cd-omega");
     refused({"--kv-dtype", "int8", "--use-original-int8-prefill-kernel"}, "--use-original-int8-prefill-kernel");
     refused({"--kv-dtype", "nvfp4", "--use-original-nvfp4-prefill-kernel"}, "--use-original-nvfp4-prefill-kernel");
     refused({"--prefill-split-workspace-mib", "512"}, "--prefill-split-workspace-mib");

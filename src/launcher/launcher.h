@@ -60,6 +60,11 @@ struct LauncherOptions {
 // Codex CLI's model-catalog refresh reads.
 [[nodiscard]] Json models_list_body(Json page, bool has_more);
 
+// The event line of a switch that ended in a ready model (Router::Switch): "switched from A to B in 24.1 s (waited
+// 2.3 s, 2.1 s of it draining; stopping A 1.4 s; starting B until ready 20.4 s)", or "loaded B in ..." when no
+// model ran.
+[[nodiscard]] std::string switch_summary(const Router::Switch& timing);
+
 class Launcher {
 public:
     explicit Launcher(LauncherOptions options);

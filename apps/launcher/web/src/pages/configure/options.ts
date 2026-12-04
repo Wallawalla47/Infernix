@@ -14,6 +14,7 @@ import {
   Image as ImageIcon,
   Layers,
   Puzzle,
+  Repeat,
   Scissors,
   ScrollText,
   Sparkles,
@@ -964,6 +965,56 @@ const LORA: FormSection = {
   controls: [],
 };
 
+const LOOP: FormSection = {
+  id: "loop",
+  title: "Loop adapter",
+  description: "Looped Qwen3.8-27B: the middle layers run several times per token (docs/looped-qwen.md)",
+  icon: Repeat,
+  controls: [
+    {
+      kind: "text",
+      flag: "--loop-adapter",
+      label: "Loop adapter folder",
+      help: "The Looped Qwen3.8-27B adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B only; not with a LoRA adapter or an ablation sidecar.",
+      placeholder: "none",
+      mono: true,
+      path: "folder",
+      wide: true,
+    },
+    {
+      kind: "number",
+      flag: "--loop-passes",
+      label: "Passes",
+      help: "Passes over the adapter's core layers, 1-8 (1 is the base model). Also the deepest a request may ask for with its loop_passes field; each pass costs KV and decode speed.",
+      placeholder: "3 (default)",
+      min: 1,
+      max: 8,
+      step: 1,
+    },
+    {
+      kind: "number",
+      flag: "--loop-default-passes",
+      label: "Default passes",
+      help: "Passes a request runs when it names none (1 to Passes).",
+      placeholder: "= Passes (default)",
+      min: 1,
+      max: 8,
+      step: 1,
+      more: true,
+    },
+    {
+      kind: "number",
+      flag: "--loop-cd-omega",
+      label: "LoopCD-Hidden weight",
+      help: "Pushes the last pass's output away from the one before, for requests that think (the release uses 0.15). 0 is off; needs two passes or more.",
+      placeholder: "0 (off)",
+      min: 0,
+      step: 0.05,
+      more: true,
+    },
+  ],
+};
+
 const ABLATE: FormSection = {
   id: "ablate",
   title: "Ablation sidecar",
@@ -1076,6 +1127,7 @@ export const FORM_SECTIONS: readonly FormSection[] = [
   VISION,
   ROUTES,
   LORA,
+  LOOP,
   ABLATE,
   LOGGING,
 ];

@@ -57,6 +57,11 @@ struct ScoreQueue {
     std::uint64_t next = 0;
 };
 
+std::optional<double> time_per_output_token(const GenerationOutcome& outcome) noexcept {
+    if (outcome.completion_tokens < 2 || !(outcome.timings.generation_wall_seconds > 0.0)) { return std::nullopt; }
+    return outcome.timings.generation_wall_seconds / static_cast<double>(outcome.completion_tokens - 1);
+}
+
 std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) noexcept {
     if (result.ablation_gate && result.ablation_gate->cut) {
         return result.ablation_gate->stock_prefill_tokens + result.ablation_gate->cut_prefill_tokens;
@@ -410,6 +415,10 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     infernix::EngineOptions engine_options;
     engine_options.artifact_path            = options.artifact_path;
     engine_options.lora_path                = options.lora_path;
+    engine_options.loop_adapter_path        = options.loop_adapter_path;
+    engine_options.loop_passes              = options.loop_passes;
+    engine_options.loop_cd_omega            = options.loop_cd_omega;
+    engine_options.loop_default_passes      = options.loop_default_passes;
     engine_options.ablate_sidecar_path      = options.ablate_sidecar_path;
     engine_options.dynamic_ablation         = options.dynamic_ablation;
     engine_options.chat_template_path       = options.chat_template_path;
@@ -576,6 +585,20 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     if (request_has_media && !options_.enable_vision) {
         const std::invalid_argument error("Vision is disabled for this server");
         throw_invalid_input(error, "vision_disabled");
+    }
+    if (!request.stop_token_ids.empty()) {
+        const std::uint64_t vocabulary = engine_->model_metadata().vocab_size;
+        for (const infernix::TokenId id : request.stop_token_ids) {
+            if (id < 0 || static_cast<std::uint64_t>(id) >= vocabulary) {
+                ApiError error;
+                error.status  = 400;
+                error.param   = "stop_token_ids";
+                error.code    = "invalid_token_id";
+                error.message = "stop token id " + std::to_string(id) + " is outside the model's vocabulary of " +
+                                std::to_string(vocabulary) + " tokens";
+                throw ApiException(std::move(error));
+            }
+        }
     }
     prepared.lifetime = acquire_request_lifetime(deadline_policy, admitted);
     prepared.started  = prepared.lifetime->started;

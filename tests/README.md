@@ -128,6 +128,12 @@ Mini's, which its kernels are built for, is refused at load;
 `infernix_inkling2_adapters_real_test` (a real artifact, generated adapter and sidecar) that a zero adapter keeps the
 logits' bits on the default, reproducible and lossless routes.
 
+`--loop-adapter` ([Looped Qwen3.8-27B](../docs/looped-qwen.md)): `infernix_loop_test` (the `elementwise` family) checks
+the workspace entry, the cross-pass mixer (alone, and a pass's mixers from one product, byte for byte as the mixer alone
+writes them), LoopCD-Hidden and their low-rank products against FP64 oracles at the 27B adapter's shapes, at decode,
+verification and prompt widths. It also checks that a column's bytes do not change with the width of a call of up to
+64 columns, and every refusal.
+
 `--ablate` ([Ablation sidecars](../docs/ablate.md)): `infernix_direction_cut_test` checks the cut injects (the plain
 lane form and the fused MoE combine) at Flash-Next's shapes and the single-stream cut after a lane's write
 (`residual_delta_cut`) at the Qwen3.5 family's against an FP64 oracle (the latter also against the lane's ideal

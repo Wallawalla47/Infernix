@@ -198,6 +198,20 @@ int run_tests() {
     failures +=
         check(ngram.speculative.ngram_draft_tokens == 15 && ngram.speculative.draft_tokens == 5,
               "CLI ngram widths changed");
+    // The loop adapter's options parse as infernix-serve's (the same helpers): passes 1 to 8, LoopCD weight 0 or more.
+    const auto looped = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
+                               "--loop-passes", "3", "--loop-default-passes", "2", "--loop-cd-omega", "0.15"});
+    failures += check(looped.loop_adapter_path == std::filesystem::path("adapters/looped") && looped.loop_passes == 3 &&
+                          looped.loop_default_passes == 2 && looped.loop_cd_omega == 0.15F,
+                      "CLI loop adapter options did not parse");
+    failures += check(rejects([] { (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-passes", "9"}); }) &&
+                          rejects([] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-default-passes", "0"});
+                          }) &&
+                          rejects([] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-cd-omega", "-1"});
+                          }),
+                      "CLI admitted loop passes outside 1 to 8 or a negative LoopCD weight");
     // auto leaves the copy window to the Engine; it needs a neural drafter.
     const auto ngram_auto = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dflash2",
                                    "--draft-tokens", "auto", "--ngram-draft-tokens", "auto"});

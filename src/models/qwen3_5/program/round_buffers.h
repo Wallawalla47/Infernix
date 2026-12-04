@@ -55,6 +55,8 @@ struct RoundStateSpec {
     // Tree rounds of a DFlash drafter: its frame carries the sparse laws and tree tables that a
     // DFlash2 frame always has.
     bool tree = false;
+    // LoopCD-Hidden (LoopConfig::contrasts): its lanes, one per KV table row; 0 without it.
+    std::uint32_t loop_lanes = 0;
 };
 
 struct PrefillRoundHost {
@@ -305,6 +307,7 @@ struct RoundStateLayout {
     TensorRegion logits;
     TensorRegion text_kv_table_row;
     TensorRegion backend_kv_table_row;
+    TensorRegion loop_lane_omega;
     std::optional<MtpPrefillStateLayout> mtp;
     std::optional<DFlashPrefillStateLayout> dflash_prefill;
     std::optional<MtpDecodeStateLayout> mtp_decode;
@@ -545,6 +548,12 @@ struct RoundState {
     Tensor logits;
     Tensor text_kv_table_row;
     Tensor backend_kv_table_row;
+    // LoopCD-Hidden's weight of each lane, FP32 [lanes] by KV table row: the model's omega, or 0 for a request that
+    // runs without it (ProgramImpl::write_loop_lane). Empty without LoopCD.
+    Tensor loop_lane_omega;
+    // Host only: the loop depth the next forward runs (execution::LoopParameters::depth; 0 the deepest), set by the
+    // Program before each forward from its rows' depth (ProgramImpl::select_loop_depth).
+    std::uint32_t loop_depth = 0;
     std::optional<MtpPrefillState> mtp;
     std::optional<DFlashPrefillState> dflash_prefill;
     std::optional<MtpDecodeState> mtp_decode;

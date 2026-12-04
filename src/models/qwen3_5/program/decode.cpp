@@ -499,7 +499,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
         ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
-        if (use_cuda_graph) {
+        if (round_graphs()) {
             DecodeGraphProfile& profile =
                 ordinary_graphs.select(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
             executable = &ordinary_graphs.install(profile);
@@ -918,7 +918,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         DecodeGraphExecutable* finish                    = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes = mtp_causal_attention_envelopes(
             maximum_frontier, verify_drafts, capacity, mtp_ar_depth);
-        if (use_cuda_graph) {
+        if (round_graphs()) {
             const auto batch = static_cast<std::uint32_t>(lanes.size());
             auto& profile    = family.forward.select(batch, maximum_frontier);
             forward          = &family.forward.install(profile);
@@ -1369,7 +1369,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         const auto batch_rows_u              = static_cast<std::uint32_t>(lanes.size());
         // The round family's graphs; a block round's drafter envelopes are its proposal graph's.
         const auto install_family = [&] {
-            if (!use_cuda_graph) { return; }
+            if (!round_graphs()) { return; }
             auto& profile = family->forward.select(batch_rows_u, maximum_frontier);
             forward       = &family->forward.install(profile);
             finish = &family->finish.install(family->finish.select(batch_rows_u, maximum_frontier));
@@ -1381,7 +1381,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         };
         if (!block_round) {
             install_family();
-        } else if (use_cuda_graph) {
+        } else if (round_graphs()) {
             auto& profile = dflash_propose_graphs.select(batch_rows_u, maximum_frontier);
             propose       = &dflash_propose_graphs.install(profile);
             envelopes = dflash_envelopes(profile.min_execution_frontier, profile.max_execution_frontier,
@@ -1636,6 +1636,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
 runtime::BatchedGeneratedRound ProgramImpl::decode_raw(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
     runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
+    select_loop_depth(lanes);
     if (speculative_backend == SpeculativeBackend::None) {
         return decode_ordinary_batch(lanes, budgets, failed_timing, masks);
     }

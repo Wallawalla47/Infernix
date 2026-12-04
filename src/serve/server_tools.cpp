@@ -50,6 +50,12 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         total.timings.decode_share_seconds += earlier.timings.decode_share_seconds;
         total.timings.prompt_wall_seconds += earlier.timings.prompt_wall_seconds;
         total.timings.generation_wall_seconds += earlier.timings.generation_wall_seconds;
+        // The longest pause inside any one generation (the time a server-side tool round takes between two
+        // generations is not an output pause of either).
+        if (earlier.timings.max_output_gap_seconds) {
+            total.timings.max_output_gap_seconds =
+                std::max(total.timings.max_output_gap_seconds.value_or(0.0), *earlier.timings.max_output_gap_seconds);
+        }
         total.timings.total_seconds += earlier.timings.total_seconds;
         total.speculative.rounds += earlier.speculative.rounds;
         total.speculative.drafted_tokens += earlier.speculative.drafted_tokens;

@@ -17,6 +17,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 #include "core/device.h"
 #include "core/vmm_arena.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/argmax.h"
 #include "core/temporary_switches.h"
 #include "infernix/ops/gated_delta_net.h"
@@ -505,7 +506,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                                                                   plan.max_concurrency),
                                          .logits         = plan.execution_schedule.logits,
                                          .block_drafts   = plan_has_split(plan) ? plan.neural_draft_window : 0U,
-                                         .tree           = plan_verifies_tree(plan)});
+                                         .tree           = plan_verifies_tree(plan),
+                                         .loop_lanes     = config.loop && config.loop->contrasts()
+                                                               ? std::max(plan.max_concurrency, 1U)
+                                                               : 0U});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -624,6 +628,29 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 (void)at.alloc(DType::BF16, {dimension(config.hidden_size), last});
             }
         };
+        // --loop-adapter: the anchor and the previous pass's output, held through the layers (TextContext::run_layers).
+        if (text.loop) {
+            (void)workspace::matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+            (void)workspace::matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+            // A narrow call's mixer products of a pass and their statistics (TextContext::run_layers).
+            if (text.loop->pass_mixer_rank != 0 && first <= execution::kLoopMixTogetherColumns) {
+                const std::int32_t columns = std::min(last, execution::kLoopMixTogetherColumns);
+                (void)layout.alloc(DType::FP32, {text.loop->pass_mixer_rank, columns});
+                (void)layout.alloc(DType::FP32, {columns});
+            }
+        }
+        // The entry and mixers' scratch (every depth's have the deepest's ranks); a depth variant's block has its visit's
+        // shapes, so the visits below cover them.
+        if (text.loop) {
+            for (const execution::LoopStep& step : text.loop->depth(0).steps) {
+                if (step.ops.entry) {
+                    scratch(layout, ops::loop_entry_workspace_bytes(step.ops.entry->down.ne[1], first, last));
+                }
+                if (step.ops.mixer) {
+                    scratch(layout, ops::loop_mix_workspace_bytes(step.ops.mixer->down.ne[1], first, last));
+                }
+            }
+        }
         for (const auto& block : text.layers) {
             const auto layer = static_cast<std::size_t>(&block - text.layers.data());
             {

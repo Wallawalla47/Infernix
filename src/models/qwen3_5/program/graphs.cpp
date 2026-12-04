@@ -121,6 +121,8 @@ DecodeGraphExecutable& DecodeGraphFamily::install(DecodeGraphProfile& profile) {
 
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
+    // The graphs are captured at the default loop depth; a round at another depth runs eagerly (round_graphs).
+    io.loop_depth = graph_loop_depth;
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
 
     std::array<StateImageHandle, kMaximumConcurrency> capture_states{};

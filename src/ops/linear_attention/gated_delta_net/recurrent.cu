@@ -363,6 +363,34 @@ void launch_replay_fold_any(const GdnReplayRecords& records, LinearAttentionStat
     if (matches_fold_geometry<FoldGeometry36x64>(records)) {
         return launch_replay_fold_geometry<FoldGeometry36x64>(records, states, rows, device_rows, active_rows, stream);
     }
+    if (matches_fold_geometry<FoldGeometryLooped27B<2>>(records)) {
+        return launch_replay_fold_geometry<FoldGeometryLooped27B<2>>(records, states, rows, device_rows, active_rows,
+                                                                     stream);
+    }
+    if (matches_fold_geometry<FoldGeometryLooped27B<3>>(records)) {
+        return launch_replay_fold_geometry<FoldGeometryLooped27B<3>>(records, states, rows, device_rows, active_rows,
+                                                                     stream);
+    }
+    if (matches_fold_geometry<FoldGeometryLooped27B<4>>(records)) {
+        return launch_replay_fold_geometry<FoldGeometryLooped27B<4>>(records, states, rows, device_rows, active_rows,
+                                                                     stream);
+    }
+    if (matches_fold_geometry<FoldGeometryLooped27B<5>>(records)) {
+        return launch_replay_fold_geometry<FoldGeometryLooped27B<5>>(records, states, rows, device_rows, active_rows,
+                                                                     stream);
+    }
+    if (matches_fold_geometry<FoldGeometryLooped27B<6>>(records)) {
+        return launch_replay_fold_geometry<FoldGeometryLooped27B<6>>(records, states, rows, device_rows, active_rows,
+                                                                     stream);
+    }
+    if (matches_fold_geometry<FoldGeometryLooped27B<7>>(records)) {
+        return launch_replay_fold_geometry<FoldGeometryLooped27B<7>>(records, states, rows, device_rows, active_rows,
+                                                                     stream);
+    }
+    if (matches_fold_geometry<FoldGeometryLooped27B<8>>(records)) {
+        return launch_replay_fold_geometry<FoldGeometryLooped27B<8>>(records, states, rows, device_rows, active_rows,
+                                                                     stream);
+    }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
 }
 

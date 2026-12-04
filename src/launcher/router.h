@@ -27,6 +27,28 @@ public:
         int port               = 0;
         std::uint32_t instance = 0;
         bool cancelled         = false; // ended by cancel_load: not held as a failed load
+        // What a successful load took, as Hooks::load measured it: the model's alias, the alias of the model it
+        // replaced (empty when none ran), the seconds stopping that one took (0 with none), and the seconds from
+        // starting the new server until it was ready.
+        std::string alias;
+        std::string replaced;
+        double stop_seconds  = 0.0;
+        double start_seconds = 0.0;
+    };
+
+    // One switch that ended in a ready model (Hooks::switched): its epoch's first request (or Load) to the model
+    // being ready, and that time's parts.
+    struct Switch {
+        std::string key;
+        std::string alias;
+        std::string replaced;
+        double total_seconds = 0.0; // the first request (or Load) to ready
+        // The first request to the load's start: the epochs ahead of it and the running requests' drain.
+        double wait_seconds  = 0.0;
+        double drain_seconds = 0.0; // of wait_seconds, the drain (0 when no request ran, or a forced load)
+        double stop_seconds  = 0.0; // stopping the replaced server
+        double start_seconds = 0.0; // starting the new server until it was ready
+        bool forced          = false;
     };
 
     struct Hooks {
@@ -40,6 +62,8 @@ public:
         // Stops the current instance (blocking).
         std::function<void()> stop;
         std::function<void()> changed;
+        // A switch ended in a ready model (optional; called without the router's lock).
+        std::function<void(const Switch& timing)> switched;
         // Seconds: drain timeout and request wait limit; minutes the loaded `key` may sit idle
         // before it is unloaded (0: never).
         std::function<int()> drain_timeout_s;
@@ -121,6 +145,7 @@ private:
     struct Epoch {
         std::uint64_t id = 0;
         std::string key;
+        std::chrono::steady_clock::time_point queued; // its first request (or Load)
         int waiting = 0;
         bool forced = false;
         bool failed = false;

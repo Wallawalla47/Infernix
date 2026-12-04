@@ -30,7 +30,8 @@ set(infernix_op_tests
   top_logprobs
   token_constraint
   position
-  ple)
+  ple
+  loop)
 set(infernix_op_family_add_bias elementwise)
 set(infernix_op_family_gelu elementwise)
 set(infernix_op_family_silu_mul elementwise)
@@ -63,6 +64,7 @@ set(infernix_op_family_top_logprobs sampling)
 set(infernix_op_family_token_constraint sampling)
 set(infernix_op_family_position elementwise)
 set(infernix_op_family_ple elementwise)
+set(infernix_op_family_loop elementwise)
 foreach(op IN LISTS infernix_op_tests)
   infernix_add_family_op_test(infernix_${op}_test FAMILY ${infernix_op_family_${op}}
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"

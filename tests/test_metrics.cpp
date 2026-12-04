@@ -181,6 +181,23 @@ int main() {
           "durations");
     check(final.find("infernix_time_to_first_token_seconds_count 1\n") != std::string::npos,
           "request settlement must not count the first token again");
+    check(final.find("infernix_output_pause_max_seconds_count 0\n") != std::string::npos,
+          "outcomes without a second output commit are not observed as pauses");
+    {
+        Metrics paused;
+        paused.configure("paused", options, memory, baseline);
+        GenerationOutcome stalled;
+        stalled.finish_reason                  = FinishReason::StopToken;
+        stalled.timings.max_output_gap_seconds = 0.74;
+        paused.done(stalled);
+        stalled.timings.max_output_gap_seconds = 0.004;
+        paused.done(stalled);
+        const auto rendered = paused.render(running, true);
+        check(rendered.find("infernix_output_pause_max_seconds_bucket{le=\"0.005\"} 1\n") != std::string::npos &&
+                  rendered.find("infernix_output_pause_max_seconds_bucket{le=\"1\"} 2\n") != std::string::npos &&
+                  rendered.find("infernix_output_pause_max_seconds_count 2\n") != std::string::npos,
+              "each request's longest output pause lands in the pause histogram");
+    }
     const Metrics::RequestCounts counts = metrics.counts();
     check(counts.completed == 400 && counts.cancelled == 2 && counts.failed == 1 &&
               counts.rejected == 1,
