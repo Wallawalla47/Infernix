@@ -66,6 +66,7 @@ struct Result {
     double useful_bytes;
     double useful_flops;
     bench::ColdTiming timing;
+    std::uint64_t output_hash = 0; // FNV-1a of the output after the timed calls (bits across builds)
 };
 
 [[noreturn]] void usage(const char* message) {
@@ -241,6 +242,17 @@ public:
 
     [[nodiscard]] std::int32_t tokens() const noexcept { return tokens_; }
 
+    // FNV-1a over the output's bytes (every call of a case writes the same output): equal hashes in two builds'
+    // rows are bit-identical outputs.
+    [[nodiscard]] std::uint64_t output_hash() const {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<unsigned char> bytes(output_.bytes);
+        CUDA_CHECK(cudaMemcpy(bytes.data(), output_.p, output_.bytes, cudaMemcpyDeviceToHost));
+        std::uint64_t hash = 0xCBF29CE484222325ULL;
+        for (const unsigned char byte : bytes) { hash = (hash ^ byte) * 0x100000001B3ULL; }
+        return hash;
+    }
+
     [[nodiscard]] std::int32_t segments() const noexcept {
         return static_cast<std::int32_t>(segment_lengths_.size());
     }
@@ -306,13 +318,13 @@ void report(const Result& result) {
     const double tflops  = result.useful_flops / seconds / 1.0e12;
     std::printf("entry=%-7s execution=%-5s cache=%-4s P=%6d S=%4d workspace=%8zu "
                 "median=%9.3f us min=%9.3f us p95=%9.3f us useful=%8.1f GB/s "
-                "(%5.1f%% of %.0f) math=%7.2f TFLOP/s (%5.1f%% of %.1f)\n",
+                "(%5.1f%% of %.0f) math=%7.2f TFLOP/s (%5.1f%% of %.1f) out_fnv1a=%016llx\n",
                 entry_name(result.entry), execution_name(result.execution),
                 cache_name(result.cache), result.tokens, result.segments, result.workspace_bytes,
                 result.timing.median_us, result.timing.min_us, result.timing.p95_us, gbps,
                 gbps / roofline::kDramSpecGBs * 100.0, roofline::kDramSpecGBs, tflops,
                 tflops / roofline::kBf16Fp32AccumulateTFLOPs * 100.0,
-                roofline::kBf16Fp32AccumulateTFLOPs);
+                roofline::kBf16Fp32AccumulateTFLOPs, static_cast<unsigned long long>(result.output_hash));
 }
 
 void write_csv(const Options& options, const std::vector<Result>& results) {
@@ -322,13 +334,15 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
     std::ofstream output(path);
     if (!output) { throw std::runtime_error("failed to open CSV output"); }
     output << "entry,execution,cache,tokens,segments,workspace_bytes,useful_bytes,useful_flops,"
-              "median_us,min_us,p95_us\n";
+              "median_us,min_us,p95_us,out_fnv1a\n";
     for (const Result& result : results) {
+        char hash[17];
+        std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(result.output_hash));
         output << entry_name(result.entry) << ',' << execution_name(result.execution) << ','
                << cache_name(result.cache) << ',' << result.tokens << ',' << result.segments << ','
                << result.workspace_bytes << ',' << result.useful_bytes << ',' << result.useful_flops
                << ',' << result.timing.median_us << ',' << result.timing.min_us << ','
-               << result.timing.p95_us << '\n';
+               << result.timing.p95_us << ',' << hash << '\n';
     }
 }
 
@@ -417,6 +431,7 @@ int main(int argc, char** argv) {
                                   data.useful_flops(),
                                   measure(data, entry, execution, cache, &graph, flush, stream,
                                           options.warmup, options.repeat)};
+                    result.output_hash = data.output_hash();
                     report(result);
                     results.push_back(result);
                 }
