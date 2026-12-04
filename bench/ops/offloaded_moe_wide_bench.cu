@@ -1,6 +1,7 @@
 // Prefill-shape benchmark of offloaded_sparse_moe's routed experts (moe_experts) for the
 // Qwen3.8-Flash-Next layer (512 experts, top-10, H = 2560, I = 640) or, with --geometry 122b, the
-// Qwen3.5-122B-A10B layer (256 experts, top-8, H = 3072, I = 1024; W4A16 only), `nvfp4_expert_rg16_v1`
+// Qwen3.5-122B-A10B layer (256 experts, top-8, H = 3072, I = 1024; W4A16 only), with --geometry 35b the
+// Qwen4-35B-A3B layer (256 experts, top-8, H = 2048, I = 512; W4A16 only), `nvfp4_expert_rg16_v1`
 // records, or with --bank ggml GGUF records (Flash-Next's geometry; gate/up and down formats from --formats).
 //
 // Each point routes T columns with a fixed skewed expert popularity (a Zipf-like law, so a few
@@ -29,7 +30,7 @@
 //   infernix_offloaded_moe_wide_bench [--tokens 64,256,1024,4096] [--placement frames|staged|both]
 //                                   [--activation a4|a16|a16x2|a16x3|a8] [--narrow exact|a4r] [--cold] [--warmup 3]
 //                                   [--repeat 10] [--seed N]
-//                                   [--columns-per-expert C] [--split-scales] [--geometry flash-next|122b]
+//                                   [--columns-per-expert C] [--split-scales] [--geometry flash-next|122b|35b]
 //                                   [--bank nvfp4|ggml] [--formats iq3_s,iq4_nl] [--ggml-wide exact|bf16|a8]
 //                                   [--staging-slots 64] [--graph] [--dump <prefix>] [--realistic-scales] [--csf]
 //
@@ -91,7 +92,7 @@ struct Options {
     int fill_workspace    = -1;     // --fill-workspace <byte>: the workspace set to that byte before each width's calls
     int columns_per_expert = 0;     // > 0: uniform routing, every used expert has exactly this many columns
     bool split_scales      = false; // distinct gate and up input scales: no expert takes the wide route
-    bool geometry_122b     = false;
+    std::string geometry   = "flash-next"; // --geometry: flash-next, 122b or 35b
     bool ggml              = false; // --bank ggml: GGUF records
     QType ggml_gate_up     = QType::GGML_IQ3_S;
     QType ggml_down        = QType::GGML_IQ4_NL;
@@ -199,8 +200,10 @@ Options parse_options(int argc, char** argv) {
             options.split_scales = true;
         } else if (arg == "--geometry") {
             const std::string v = value();
-            if (v != "flash-next" && v != "122b") { throw std::invalid_argument("--geometry takes flash-next or 122b"); }
-            options.geometry_122b = v == "122b";
+            if (v != "flash-next" && v != "122b" && v != "35b") {
+                throw std::invalid_argument("--geometry takes flash-next, 122b or 35b");
+            }
+            options.geometry = v;
         } else if (arg == "--bank") {
             const std::string v = value();
             if (v != "nvfp4" && v != "ggml") { throw std::invalid_argument("--bank takes nvfp4 or ggml"); }
@@ -238,7 +241,7 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--staging-slots 0 takes --placement frames (no record is staged)");
     }
     if (options.ggml) {
-        if (options.geometry_122b || options.a16 || options.narrow_a16 != moe::NarrowA16::kExact) {
+        if (options.geometry != "flash-next" || options.a16 || options.narrow_a16 != moe::NarrowA16::kExact) {
             throw std::invalid_argument("--bank ggml takes Flash-Next's geometry and --ggml-wide, not --activation or --narrow");
         }
         options.a16      = true; // GGUF banks take the A16 workspace
@@ -250,11 +253,12 @@ Options parse_options(int argc, char** argv) {
     if ((options.csf || options.realistic_scales) && options.ggml) {
         throw std::invalid_argument("--csf and --realistic-scales take NVFP4 banks");
     }
-    if (options.geometry_122b && !options.a16) {
-        throw std::invalid_argument("--geometry 122b registers W4A16 experts only: add --activation a16, a16x2, a16x3 or a8");
+    if (options.geometry != "flash-next" && !options.a16) {
+        throw std::invalid_argument("--geometry " + options.geometry +
+                                    " registers W4A16 experts only: add --activation a16, a16x2, a16x3 or a8");
     }
-    if (options.narrow_a16 == moe::NarrowA16::kA4Residual && (!options.a16 || options.geometry_122b)) {
-        throw std::invalid_argument("--narrow a4r takes Flash-Next's W4A16 experts: add --activation a16");
+    if (options.narrow_a16 == moe::NarrowA16::kA4Residual && (!options.a16 || options.geometry == "122b")) {
+        throw std::invalid_argument("--narrow a4r takes Flash-Next's or the 35B's W4A16 experts: add --activation a16");
     }
     return options;
 }
@@ -588,7 +592,8 @@ const char* wide_name(moe::WideA16 wide) {
 int main(int argc, char** argv) {
     try {
         const Options options = parse_options(argc, argv);
-        if (options.geometry_122b) { g_geometry = {256, 8, moe::kQwen3_5_122BShape}; }
+        if (options.geometry == "122b") { g_geometry = {256, 8, moe::kQwen3_5_122BShape}; }
+        if (options.geometry == "35b") { g_geometry = {256, 8, moe::kQwen4_35BShape}; }
         if (options.ggml) {
             g_geometry.ggml    = true;
             g_geometry.gate_up = options.ggml_gate_up;
@@ -597,7 +602,7 @@ int main(int argc, char** argv) {
         DeviceContext context;
         std::printf("# gpu=%s geometry=%s bank=%s timed=moe_experts (routing and dispatch untimed%s%s) activation=%s narrow=%s "
                     "wide=%s staging_slots=%d\n",
-                    context.props.name, options.geometry_122b ? "122b" : "flash-next", options.ggml ? "ggml" : "nvfp4",
+                    context.props.name, options.geometry.c_str(), options.ggml ? "ggml" : "nvfp4",
                     options.cold ? ", L2 flushed before each call" : "",
                     options.graph ? ", a CUDA graph replay, x prepared before it" : "", options.a16 ? "a16" : "a4",
                     options.narrow_a16 == moe::NarrowA16::kA4Residual ? "a4r"
