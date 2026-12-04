@@ -1662,13 +1662,13 @@ public:
             // assist_max_columns take the assist cap (wider chunks stream or stage on the GPU).
             const int decode_columns = std::max(ops::offloaded_moe::kMaxCpuColumns, lanes * max_width_);
             const bool assist        = assist_jobs > 0 && decode_columns < assist_max_columns();
-            // When the fused multiplicity planner is enabled on multi-lane or speculative decode,
-            // scale the decode CPU job capacity with the round's column budget (lanes * max_width_ *
-            // top_k, capped at min(E, kMaxCpuJobs)) so the greedy cost equalizer—not the single-lane
-            // default cap of 16—governs how many thin misses spill to CPU. Legacy path is unchanged.
+            // With the multiplicity planner (mult_miss_plan) the channels' job cap scales
+            // with the round's column budget (lanes * max_width_ * top_k, at most min(E, kMaxCpuJobs)), so
+            // the planner's cost cut, not the cap of cpu_expert_jobs, decides how many thin misses go to the
+            // CPU. The calls the planner does not plan keep cpu_expert_jobs (ForwardExperts::unplanned_cpu_jobs).
             const std::uint32_t decode_cpu_jobs = [&]() -> std::uint32_t {
                 const std::uint32_t limit = static_cast<std::uint32_t>(ops::offloaded_moe::kMaxCpuJobs);
-                if (!mult_miss_plan_) { return std::min<std::uint32_t>(cpu_jobs, limit); }
+                if (!mult_miss_plan()) { return std::min<std::uint32_t>(cpu_jobs, limit); }
                 const std::uint64_t upper = static_cast<std::uint64_t>(lanes) *
                                             static_cast<std::uint64_t>(max_width_) *
                                             static_cast<std::uint64_t>(c_.moe.top_k);
@@ -1715,6 +1715,9 @@ public:
                     experts.cpu.back().one_column_divisor_device =
                         reinterpret_cast<const std::int32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.divisor);
                 }
+            }
+            if (decode_cpu_jobs != std::min<std::uint32_t>(cpu_jobs, ops::offloaded_moe::kMaxCpuJobs)) {
+                experts.unplanned_cpu_jobs = static_cast<std::int32_t>(std::min<std::uint32_t>(cpu_jobs, ops::offloaded_moe::kMaxCpuJobs));
             }
             if (assist && expert_stream_ && options_.prefill_cpu_split) {
                 split_policy_                 = std::make_unique<SplitPolicy>(*this);
@@ -1814,7 +1817,7 @@ public:
                 channel.assist_ramp_from  = assist.ramp_from;
             }
         }
-        if (mult_miss_plan_) { init_mult_miss_plan(experts); }
+        if (mult_miss_plan()) { init_mult_miss_plan(experts); }
         if (!options_.route_trace.empty()) {
             trace_ = std::make_unique<RouteTrace>(
                 options_.route_trace,
@@ -4097,50 +4100,54 @@ private:
                c_.moe.intermediate == 640 && c_.moe.shared_intermediate == 640;
     }
 
-    // INFERNIX_TMP_MULT_MISS_PLAN: calibrates the fused multiplicity planner's cost parameters
-    // from startup link bandwidth and settled CPU rates (zero VRAM scratch, zero host feeder
-    // thread). In tier mode, also initializes the unpinned-tier device table (refreshed only on
-    // RAM shrink/growth) and wires CpuMissService's local unpinned resolver.
+    // Calibrates the fused multiplicity planner's cost parameters from the startup link rate (with its link factor,
+    // runtime/expert_offload/mult_miss_controller.h) and the settled CPU rates (no VRAM scratch, no host feeder
+    // thread).
+    // Whether generation rounds split their misses by the multiplicity planner: by default on NVFP4 W4A4 banks (the
+    // Dense8 and NVFP4-QAD artifacts and recipe A, whose CPU route the planner was measured on), the divisor/share
+    // plan elsewhere; INFERNIX_TMP_MULT_MISS_PLAN=off (or 0) keeps the divisor/share plan, =on (or 1) runs the planner
+    // on every bank; another value is reported and ignored.
+    [[nodiscard]] bool mult_miss_plan() {
+        if (!mult_miss_plan_) {
+            const auto& bank = *parameters_.layers.front().moe.bank;
+            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank();
+            if (const auto value = temporary_switches::value("INFERNIX_TMP_MULT_MISS_PLAN")) {
+                if (*value == "off" || *value == "0") {
+                    mult_miss_plan_ = false;
+                } else if (*value == "on" || *value == "1") {
+                    mult_miss_plan_ = true;
+                } else {
+                    diagnostic("INFERNIX_TMP_MULT_MISS_PLAN=" + *value + " ignored (on, off, 1 or 0)",
+                               DiagnosticLevel::Warning);
+                }
+            }
+        }
+        return *mult_miss_plan_;
+    }
+
     void init_mult_miss_plan(execution::ForwardExperts& experts) {
-        if (cpu_service_ == nullptr || experts.cpu.empty()) {
-            diagnostic("INFERNIX_TMP_MULT_MISS_PLAN: the miss planner needs the CPU expert service; ignored",
-                       DiagnosticLevel::Warning);
-            return;
-        }
-        if (tier_ == nullptr && parameters_.layers.front().moe.bank->planes.records == nullptr) {
-            diagnostic("INFERNIX_TMP_MULT_MISS_PLAN: the miss planner needs the SSD expert tier or host-readable "
-                       "expert banks; ignored",
-                       DiagnosticLevel::Warning);
-            return;
-        }
-        if (c_.moe.experts > static_cast<std::uint32_t>(ops::offloaded_moe::kPlanExpertsPerLayer)) {
-            diagnostic("INFERNIX_TMP_MULT_MISS_PLAN: expert count exceeds planner limit (512); ignored",
-                       DiagnosticLevel::Warning);
-            return;
-        }
+        if (cpu_service_ == nullptr || experts.cpu.empty()) { return; } // no CPU team: nothing to split
+        if (tier_ == nullptr && parameters_.layers.front().moe.bank->planes.records == nullptr) { return; }
         const std::uint64_t record_bytes = parameters_.layers.front().moe.bank->planes.record_stride;
         const auto& ch0                  = experts.cpu.front();
-        const auto calibrated            = runtime::expert_offload::calibrate_mult_cost_params(
-            record_bytes, link_bytes_per_second_, cpu_expert_rate(), cpu_column_rate(),
+        // The link factor follows the measured link rate (mult_link_factor); INFERNIX_TMP_MULT_LINK_FACTOR fixes it.
+        const double link_factor = temporary_switches::number(
+            "INFERNIX_TMP_MULT_LINK_FACTOR", runtime::expert_offload::mult_link_factor(link_bytes_per_second_), 0.1, 20.0);
+        auto calibrated = runtime::expert_offload::calibrate_mult_cost_params(
+            record_bytes, link_bytes_per_second_, link_factor, cpu_expert_rate(), cpu_column_rate(),
             static_cast<std::uint16_t>(ch0.max_jobs), static_cast<std::uint16_t>(ch0.max_job_columns));
+        // Misses outside pinned RAM (tier mode) keep the divisor plan's cap, for which the tier's ring is sized; the
+        // CPU reads them through the tier (HostExpertTier::demand).
+        calibrated.max_forced_cpu_jobs = static_cast<std::uint16_t>(
+            std::min<std::uint32_t>(options_.cpu_expert_jobs, ops::offloaded_moe::kMaxCpuJobs));
         mult_plans_              = std::make_unique<MultMissPlanBuffers>(calibrated, options_.reproducible);
         experts.mult_cost_params = mult_plans_->cost_params();
-        if (tier_ != nullptr) {
-            residency_->init_mult_plan_table(device_.stream);
-            experts.mult_tier_table = residency_->mult_plan_tiers();
-            const std::uint32_t experts_per_layer = c_.moe.experts;
-            cpu_service_->set_unpinned_resolver([tier = tier_.get(), experts_per_layer](int layer, int expert) {
-                return tier->unpinned_record(static_cast<std::uint32_t>(layer) * experts_per_layer +
-                                             static_cast<std::uint32_t>(expert));
-            });
-        }
         char msg[256];
         std::snprintf(msg, sizeof(msg),
-                      "multiplicity miss planner (fused): pcie=%.1f us/expert, cpu=%.1f+%.1f*m us, max_cpu_jobs=%u "
-                      "(%s; 0 MiB extra VRAM)",
-                      calibrated.pcie_expert_us, calibrated.cpu_base_us, calibrated.cpu_per_col_us,
-                      static_cast<unsigned>(calibrated.max_cpu_jobs),
-                      tier_ != nullptr ? "tier mode with host unpinned resolver" : "full mode");
+                      "expert misses split by the multiplicity planner: link %.1f us/expert (factor %.2f at %.1f GB/s), "
+                      "CPU %.1f + %.1f us/column, up to %u CPU jobs",
+                      calibrated.pcie_expert_us, link_factor, link_bytes_per_second_ / 1e9, calibrated.cpu_base_us,
+                      calibrated.cpu_per_col_us, static_cast<unsigned>(calibrated.max_cpu_jobs));
         diagnostic(msg, DiagnosticLevel::Info);
     }
 
@@ -4386,8 +4393,8 @@ public:
                                    : code == ops::offloaded_moe::kErrorDownStalled  ? "an expert's down pass waited past its bound for its h"
                                    : code == ops::offloaded_moe::kErrorHostStalled  ? "the CPU expert service did not answer within its bound"
                                    : code == ops::offloaded_moe::kErrorFetchStalled ? "the SSD expert tier's read agent did not land a record within its bound"
-                                                                                    : "an expert record could not be read (" +
-                                                                                      std::generic_category().message(static_cast<int>(code)) + ")";
+                                                                                     : "an expert record could not be read (" +
+                                                                                       std::generic_category().message(static_cast<int>(code)) + ")";
         throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next layer " + std::to_string(value >> 16U) + ": " + what);
     }
 
@@ -8050,9 +8057,9 @@ private:
     bool clear_prefix_on_release_ = false;
     std::unique_ptr<ExpertResidency> residency_;
     std::unique_ptr<ExpertStream> expert_stream_;
-    // The fused multiplicity miss planner (INFERNIX_TMP_MULT_MISS_PLAN): the switch is read once;
-    // the 64-byte pinned cost parameters exist only when it runs (init_mult_miss_plan).
-    const bool mult_miss_plan_ = temporary_switches::flag("INFERNIX_TMP_MULT_MISS_PLAN");
+    // The fused multiplicity miss planner: whether it runs (mult_miss_plan, resolved once) and its 64-byte pinned cost
+    // parameters, which exist only when it runs (init_mult_miss_plan).
+    std::optional<bool> mult_miss_plan_;
     std::unique_ptr<MultMissPlanBuffers> mult_plans_;
     // The drafter pool (candidates §22 VM-01): the MTP drafter's pooled experts (their memory is
     // declared first, so the pool, whose copies write it, goes first) and when it last reported.

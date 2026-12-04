@@ -6,14 +6,23 @@
 
 namespace infernix::runtime::expert_offload {
 
+double mult_link_factor(double link_bytes_per_second) noexcept {
+    if (!(link_bytes_per_second > 0.0) || !std::isfinite(link_bytes_per_second)) { return kMultLinkFactorX8; }
+    if (link_bytes_per_second >= kMultLinkX16) { return 1.0; }
+    const double t = std::log(kMultLinkX16 / link_bytes_per_second) / std::log(kMultLinkX16 / kMultLinkX8);
+    return std::clamp(1.0 + (kMultLinkFactorX8 - 1.0) * t, 1.0, kMultLinkFactorMax);
+}
+
 ops::offloaded_moe::MissCostParams calibrate_mult_cost_params(std::uint64_t record_bytes, double link_bytes_per_second,
-                                                              double cpu_expert_rate, double cpu_column_rate,
+                                                              double link_factor, double cpu_expert_rate,
+                                                              double cpu_column_rate,
                                                               std::uint16_t max_cpu_jobs,
                                                               std::uint16_t max_cpu_job_columns) noexcept {
     ops::offloaded_moe::MissCostParams p{};
     p.pcie_expert_us =
         (record_bytes > 0 && link_bytes_per_second > 0.0 && std::isfinite(link_bytes_per_second))
-            ? static_cast<float>(std::clamp(1e6 * static_cast<double>(record_bytes) / link_bytes_per_second, 1.0, 5000.0))
+            ? static_cast<float>(std::clamp(1e6 * static_cast<double>(record_bytes) / link_bytes_per_second * link_factor,
+                                            1.0, 20000.0))
             : 52.0F;
     p.gpu_mma_per_col_us = 1.8F;
     if (cpu_expert_rate > 0.0 && std::isfinite(cpu_expert_rate)) {
@@ -34,6 +43,7 @@ ops::offloaded_moe::MissCostParams calibrate_mult_cost_params(std::uint64_t reco
     }
     p.max_cpu_jobs          = max_cpu_jobs;
     p.max_cpu_job_columns   = max_cpu_job_columns;
+    p.max_forced_cpu_jobs   = 0;
     p.pad                   = 0;
     return p;
 }

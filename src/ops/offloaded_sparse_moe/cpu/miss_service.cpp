@@ -344,15 +344,9 @@ void CpuMissService::serve() {
             for (int j = 0; j < count; ++j) {
                 CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
                 const auto expert = static_cast<std::uint64_t>(r.expert[j]);
-                // A tiered request's records are the tier's (tagged when compressed); a null device
-                // record may still sit in host unpinned pageable RAM (WDDM overflow) resolved here
-                // before falling back to SSD demand.
+                // A tiered request's records are the tier's (tagged when compressed); the bank's may be CSF records.
                 if (r.tiered != 0) {
-                    const auto* rec = reinterpret_cast<const std::uint8_t*>(r.record[j]);
-                    if (rec == nullptr && unpinned_resolver_) {
-                        rec = unpinned_resolver_(r.layer, static_cast<int>(expert));
-                    }
-                    if (!tiered_record(job, rec)) {
+                    if (!tiered_record(job, reinterpret_cast<const std::uint8_t*>(r.record[j]))) {
                         job.ncols = 0;
                         status    = EINVAL;
                         continue;

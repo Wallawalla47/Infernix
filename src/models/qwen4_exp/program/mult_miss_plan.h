@@ -1,7 +1,7 @@
 #pragma once
 
 // Lightweight Program-owned cost parameters for the fused multiplicity miss planner
-// (INFERNIX_TMP_MULT_MISS_PLAN; ops/expert_miss_plan.h). Holds one 64-byte pinned mapped
+// (ops/expert_miss_plan.h; ProgramImpl::mult_miss_plan). Holds one 64-byte pinned mapped
 // MissCostParams line (so between-round updates from CpuMissService::speed_ratio() require no
 // CUDA graph re-capture), with zero VRAM allocation and zero background host threads.
 

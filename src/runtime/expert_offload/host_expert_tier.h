@@ -256,11 +256,6 @@ public:
         return i >= 0 ? reinterpret_cast<const std::uint8_t*>(unpinned_->data()) + static_cast<std::size_t>(i) * store_.record_bytes()
                       : nullptr;
     }
-    // key's index among the unpinned records, or -1.
-    [[nodiscard]] std::int32_t unpinned_of(std::uint32_t key) const noexcept { return unpinned_of_[key]; }
-    // Monotonic counter bumped whenever any unpinned_of_ entry changes (shrink, fill, or undo), so
-    // ExpertResidency knows to refresh the multiplicity planner's merged tier table.
-    [[nodiscard]] std::uint64_t unpinned_generation() const noexcept { return unpinned_generation_; }
     // Any host copy of `key` the host may read (its slot, else its unpinned record), or null.
     [[nodiscard]] const std::uint8_t* host_record(std::uint32_t key) const noexcept {
         const std::uint8_t* slot = record(key);
@@ -615,7 +610,6 @@ private:
     // Unpinned records: key -> index (-1 none), the buffer, how many it has, the committed indices holding no record
     // (the lowest last, taken first) and those shrink decommitted.
     std::vector<std::int32_t> unpinned_of_;
-    std::uint64_t unpinned_generation_ = 0;
     std::unique_ptr<ResidentHostBuffer> unpinned_;
     std::uint32_t unpinned_count_ = 0;
     std::vector<std::uint32_t> unpinned_free_, unpinned_decommitted_;

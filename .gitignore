@@ -81,6 +81,3 @@ profiles/
 
 # Claude Code personal/local settings (may contain API tokens)
 .claude/settings.local.json
-
-# Local environment files (may contain API keys)
-.env

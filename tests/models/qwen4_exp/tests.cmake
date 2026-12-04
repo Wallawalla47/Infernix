@@ -17,7 +17,8 @@ infernix_add_test(infernix_qwen4_exp_host_tier_test
   LIBRARIES infernix_expert_offload_cache)
 
 # The fused multiplicity miss planner inside moe_route_dispatch_plan, startup calibration, skew
-# controller, and CpuMissService's host-side unpinned resolver. Skips GPU sections without a GPU.
+# controller and link factor, and a non-pinned miss read through the CPU service's RecordProvider. Skips GPU
+# sections without a GPU.
 infernix_add_test(infernix_qwen4_exp_multiplicity_planner_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_multiplicity_planner.cpp"
   LIBRARIES infernix_model_runtime)

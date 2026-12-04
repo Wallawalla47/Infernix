@@ -9505,7 +9505,8 @@ elastic pool does the same job with no kernel change:
   in tests). The Debug diagnostic `PCIe link to the GPU: ...` reports it and the choices below.
 - It rescales the link-bound costs from the reference rate at which they were fitted (27.5 GB/s): the
   prefix cost's restore rate and the walk-span cost.
-- The decode miss split keeps misses / d of a call's misses on the link, d = max(1, floor(1.65 + C t))
+- The decode miss split keeps misses / d of a call's misses on the link (NVFP4 W4A4 banks' generation rounds take the
+  multiplicity planner instead since 2026-12-04, §19.3.58), d = max(1, floor(1.65 + C t))
   for C experts per second on the CPU team (one-column jobs) and t seconds per record on the link.
   1 + C t balances the two parts; the switches sit between the measured fastest divisors (below):
   d steps from 2 to 3 at C t = 1.35, midway between 3 workers (1.0, d = 2) and 6 workers (1.5-1.7,
@@ -13878,6 +13879,87 @@ bursts, which rose; by the owner's decision (2026-11-29) it is registered where 
 and INT8 KV: QAD Dense8's configuration (model-quality 6.7), where INT8 KV's makespan fell by 1.8-7.6 % in all
 sixteen cell-rounds (plain C4 P200 3272 → 3026 / 3267 → 3019 ms). `--prefill-groups off` (EngineOptions::
 prefill_groups) turns every group off, the exact ones included.
+
+### 19.3.58 The multiplicity miss planner and its link factor (PR #97; 2026-12-04; same bits; default on NVFP4 W4A4 banks)
+
+**What it does.** PR #97 (young-developer) replaces, in generation rounds (decode and verification calls of at most the
+CPU channel's max_columns), the divisor/share split of a call's host-memory misses between the link and the CPU team
+(§19.3.12, §19.3.43, §19.3.47) by a cost cut (`ops/expert_miss_plan.h`; `cpu_plan_body`, fused in the route kernel up
+to 32 columns). The divisor plan already gave the CPU the narrowest misses first; the planner moves the cut to where
+max(link time, CPU time) is least. Link time: each staged miss costs the record's bulk copy time (record bytes over the
+measured link rate) times the link factor below, plus 1.8 µs a column. CPU time: base + per-column cost from the
+settled CPU rates (one-column experts/s, eight-column expert columns/s). Its CPU jobs run widest first. Its rounds' CPU
+job cap rises to lanes × max_width × top_k (at most min(E, 512)); every other call keeps `cpu_expert_jobs`. Between
+rounds (not on `--reproducible`) the link cost follows `CpuMissService::speed_ratio` (smoothed 0.9/0.1, within
+0.55-1.8; at factor 1, C=1, it is worth 1.5 %). Misses outside pinned RAM keep the divisor plan's rule: the CPU first,
+up to `cpu_expert_jobs` (the SSD tier's ring is sized for it), the fetch channel the rest. Thin experts give the same
+bits on either device (§16.2): speculative counters are identical between arms in every run below, the reproducible
+route at C=4 included.
+
+**The link factor.** As submitted, the link cost was the bulk copy time alone, and on this machine (RTX 5090 at PCIe 5.0
+x8, 27.6 GB/s; i9-13900K, 6 workers) the planner lost: QAD Dense8, DFlash2 auto, INT8 KV, `infernix_bench` pp8192 +
+tg256, 10 reps, against the same build with the planner off, full layout C=1 −8.1 % decode (three rounds, every
+planner run below every off run), default layout C=1 −5.4 %. A staged miss costs the round more than its copy. The
+scan, CPU rates pinned at 22,600 experts/s and 82,000 expert columns/s in every arm (the startup readings otherwise
+moved the planner's runs by up to 9 %):
+
+| Link factor | full layout C=1, decode (off 289.8 tok/s) | default layout C=2, decode (off 129.2 tok/s) |
+|---|---|---|
+| 1.0 | 271.7 (−6.5 %) | 133.3 (+3.1 %) |
+| 1.3 | 287.9 (−0.9 %) | — |
+| 1.6 | 293.3 (+1.2 %) | 142.3 (+10.1 %; repetition wall 5.364 → 5.171 s, −3.6 %) |
+| 2.0 | 295.5 (+2.0 %) | 141.6 (+9.6 %) |
+| 2.5 | 296.3 (one run) | 140.0 (+8.3 %) |
+| 3.0 | 294.1 (one run) | 139.5 (+7.9 %) |
+
+At C=2 the divisor plan with its divisor one step up (1/4, which a startup reading above ~23,450 experts/s picks on this
+link) decodes 141.7 tok/s: the old rule kept too many of a two-request round's misses on the link. This machine's
+saved quiet settles (20,300-20,900 experts/s) give it 1/3. `mult_link_factor` (runtime/expert_offload/
+mult_miss_controller.h) follows the measured rate: 1.0 at 47.9 GB/s (PCIe 5.0 x16, the PR's measurements, where the
+planner at 1.0 decoded +1.5 % at C=1 and +3.1 % at C=4 against the divisor plan), 2.0 at 27.6 GB/s, log-linear between
+and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 1.0 above, 6.0 at most;
+`INFERNIX_TMP_MULT_LINK_FACTOR` fixes it. At 2.0, rates pinned as above: full layout C=4 (one clean round; a
+machine-wide slowdown voided the first) off 57.49 tok/s with a repetition wall of 11.353 s, 2.0 62.61 (+8.9 %;
+10.988 s, −3.2 %), 1.6 62.69 (+9.0 %), the divisor plan at 1/4 62.32 (+8.4 %); tier (20 GiB pinned, 20 GiB unpinned)
+C=2 off 71.43 (one run: its other run failed on the divisor plan's path, the SSD tier's read agent not landing a record
+within its bound with a cold page cache), 2.0 72.95 (two runs, +2.1 %; wall −1.4 %), 1.6 71.25 (−0.3 %); full layout
+C=1 (a third round) off 289.50, 2.0 297.37 (+2.7 %), the divisor plan at 1/4 299.49 (+3.5 %). On this link the planner
+at 2.0 is level with the divisor plan one step up (C=1 −0.7 %, C=2 level, C=4 +0.5 %): most of its gain over the 1/3
+this machine's settles give comes from sending more of the misses to the CPU.
+
+**Against main** (final build, planner on by default, against origin/main's bench; natural CPU rates, interleaved
+pairs, 10 reps each; both benches on 183692e73's engine sources; main picked divisor 1/3 in every run but one):
+
+| Configuration | main decode | planner decode | repetition wall | pairs ahead |
+|---|---|---|---|---|
+| default layout C=2 (3 pairs) | 129.55 tok/s | 142.11 (+9.7 %) | 5.368 → 5.184 s (−3.4 %) | 3 of 3 |
+| full layout C=4 (2 pairs) | 57.45 | 62.39 (+8.6 %) | 11.368 → 11.000 s (−3.2 %) | 2 of 2 |
+| full layout C=1 (2 pairs) | 290.85 | 294.96 (+1.4 %) | 2.539 → 2.525 s (−0.6 %) | 2 of 2 |
+| default layout C=1 (3 pairs) | 291.09 | 291.30 (+0.1 %) | 2.551 → 2.544 s (−0.3 %) | 2 of 3 (one −1.2 %) |
+| tier C=2 (one valid pair) | 72.42 (two runs) | 72.28 (−0.2 %) | 9.616 → 9.630 s (+0.1 %) | 1 of 1 |
+
+The full layout's planner runs started with CPU readings of 20,300-20,650 experts/s (this machine's saved settles:
+20,300-20,900); the default layout's read 21,150-24,670, so that layout was measured again at the saved rates
+(experiment build, CPU rates pinned at 20,500 experts/s and 80,000 expert columns/s in both arms, the planner at factor
+2.0 against the divisor plan, which picked 1/3 in every run; interleaved pairs, 10 reps each, speculative counters
+identical; no discard run, so the divisor plan's first C=2 run was the block's first run). C=2 (2 pairs): 119.58 →
+139.81 tok/s decode (+16.9 %; pairs +20.7 % and +13.4 %), repetition wall 5.646 → 5.292 s (−6.3 %); the divisor plan's
+two runs differ by 7 % and read below main's 129.55 above, so the size of that gain is uncertain, its sign is not.
+C=1 (3 pairs): 290.52 → 292.68 (+0.7 %; pairs +1.6 %, +0.7 %, −0.1 %), wall 2.557 → 2.549 s (−0.3 %). The planner's C=2
+decode at the saved rates is 1.6 % below its natural-rate reading above. The planner's other tier run failed two requests at layer 0, right after a prompt whose expert stream read 32.8 GiB from the
+SSD: the SSD tier's read agent did not land a fetch-served record within its bound (`kErrorFetchStalled`, 60 s with
+the responder beating). The same failure ended a planner-off run of the experiment build (block A, page cache cold);
+main's bench ran clean in both its tier runs. Fetched records a request are unchanged (193 under the divisor plan, 197
+under the planner), so the planner adds no load on that channel; the stall is undiagnosed.
+
+**Not taken from the PR.** Its tier change (SSD-only misses to the fetch channel instead of the CPU; tier with 20 GiB
+pinned and 20 GiB unpinned expert RAM, C=2, one pair: −12.5 % decode, fetched records 2,100 → 8,986 a request); its
+CPU-side unpinned resolver (the tier's `demand` already reads an unpinned record in place, with its ticket and its
+count); the raised cap alone under the divisor plan (full layout C=4: −3.1 %).
+
+**Unmeasured:** PCIe 5.0 x16 in the default layout; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
+banks and CPU route as QAD Dense8); PCIe 4.0 x8; other banks keep the divisor plan (`INFERNIX_TMP_MULT_MISS_PLAN=on`
+runs the planner on them, `=off` keeps the divisor plan everywhere).
 
 ## 20. Documentation and authority changes
 

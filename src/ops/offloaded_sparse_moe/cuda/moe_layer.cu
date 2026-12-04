@@ -2265,7 +2265,7 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
     const int chunks      = (jobs + kThreads - 1) / kThreads; // at most kChunks (cpu_plan)
     const int max_width   = channel.max_job_columns;
     const int cap = channel.wide_from > 0 && columns >= channel.wide_from ? channel.wide_jobs : channel.max_jobs;
-    // Fused multiplicity-aware greedy PCIe-vs-CPU split (INFERNIX_TMP_MULT_MISS_PLAN): runs in
+    // The multiplicity planner's PCIe-vs-CPU split (ops/expert_miss_plan.h): runs in
     // place inside this same CTA (fused in route_dispatch_plan_kernel up to kRouteDispatchColumns,
     // or in cpu_plan_kernel for wider decode/verification calls) with no host feeder and no scratch
     // copy whenever the caller wires plan_cost_params.
@@ -2303,8 +2303,8 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                     cpu_flags[j] = 2;
                 } else if (mult_plan) {
                     // Live VRAM and pinned-RAM residency come from source.frames and source.host_table.
-                    // Categories 1..kWidths: forced CPU (kHostUnpinned, or SSD without a fetch channel).
-                    // Categories kWidths+1..2*kWidths: pinned RAM misses split greedily by descending multiplicity.
+                    // Categories 1..kWidths: misses outside pinned RAM, CPU first up to max_forced_cpu_jobs.
+                    // Categories kWidths+1..2*kWidths: pinned RAM misses, cut by multiplicity at the cost balance.
                     const bool pinned_host = source.host_table == nullptr || source.host_table[expert] != nullptr;
                     const bool fits_cpu    = count <= max_width && moe::route_count(dispatch, expert) <= moe::kMaxColumns;
                     if (pinned_host) {
@@ -2315,14 +2315,11 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                             ++local_wide_jobs;
                             local_wide_cols += count;
                         }
-                    } else {
-                        const bool unpinned =
-                            source.plan_tiers != nullptr && expert < offloaded_moe::kPlanExpertsPerLayer &&
-                            source.plan_tiers[expert].tier ==
-                                static_cast<std::uint8_t>(offloaded_moe::ExpertTier::kHostUnpinned);
-                        if ((unpinned || source.fetch.request == nullptr) && fits_cpu) {
-                            cat = count;
-                        }
+                    } else if (fits_cpu) {
+                        // Outside pinned RAM (an unpinned record or an SSD-only one): first to the CPU up to
+                        // max_forced_cpu_jobs, which reads it through the tier, as in the divisor plan; the
+                        // fetch channel takes the rest.
+                        cat = count;
                     }
                 } else {
                     const bool ssd = source.host_table != nullptr && source.host_table[expert] == nullptr;
@@ -2389,10 +2386,13 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
                                 static_cast<float>(wide_cols) * cfg.gpu_mma_per_col_us;
                 float t_cpu   = 0.0F;
                 int cpu_used  = 0;
-                // Forced CPU misses (kHostUnpinned, or SSD without a fetch channel) pre-load t_cpu.
+                // Misses outside pinned RAM, up to the divisor plan's cap, pre-load t_cpu.
+                const int forced_cap = cfg.max_forced_cpu_jobs != 0
+                                           ? min(eff_cap, static_cast<int>(cfg.max_forced_cpu_jobs))
+                                           : eff_cap;
                 for (int w = 1; w <= kWidths; ++w) {
                     const int cnt  = sm.take[w];
-                    const int take = w <= eff_col_cap ? min(cnt, eff_cap - cpu_used) : 0;
+                    const int take = w <= eff_col_cap ? min(cnt, forced_cap - cpu_used) : 0;
                     sm.skip[w]       = 0;
                     sm.take[w]       = take;
                     sm.first_slot[w] = cpu_used;

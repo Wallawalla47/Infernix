@@ -145,14 +145,14 @@ struct ForwardExperts {
     Weight drafter_gate_up, drafter_down;
     Tensor drafter_slot_of;
     std::int32_t* drafter_demand = nullptr;
-    // Multiplicity miss planner (INFERNIX_TMP_MULT_MISS_PLAN; ops/expert_miss_plan.h): when
-    // mult_cost_params is non-null, decode and verification calls (<= 16 columns) run the fused
-    // tier- and multiplicity-aware greedy PCIe-vs-CPU split inside `moe_route_dispatch_plan`'s
-    // `cpu_plan_body` with zero extra kernel launches, zero host round-trips, and zero extra VRAM
-    // scratch. `mult_tier_table` (device [layers][E], null in full mode) distinguishes unpinned
-    // pageable RAM from SSD-only records whenever `host_table[e]` is null. Null: legacy plan.
+    // Multiplicity miss planner (ops/expert_miss_plan.h; the Program's mult_miss_plan): when
+    // mult_cost_params is non-null, generation rounds of at most the CPU channel's max_columns run the
+    // planner's cost cut inside `cpu_plan_body` (fused in `moe_route_dispatch_plan` up to 32 columns)
+    // in place of the divisor/share plan. Null: the divisor/share plan.
     const ops::offloaded_moe::MissCostParams* mult_cost_params = nullptr;
-    const ops::offloaded_moe::ExpertTierEntry* mult_tier_table = nullptr;
+    // With the planner the channels' max_jobs is raised for the planner's rounds; every call the planner
+    // does not plan (prefill, forced and scored calls, or no planner) keeps this cap. 0: no change.
+    std::int32_t unplanned_cpu_jobs = 0;
 };
 
 // A speculative verification call (design §11): `batch` sequences of `width` >= 2 positions. It
