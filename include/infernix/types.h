@@ -1872,6 +1872,10 @@ struct GenerationTimings {
     // therefore has N-1 token intervals.
     double prompt_wall_seconds     = 0.0;
     double generation_wall_seconds = 0.0;
+    // The longest wall time between two successive output commits (a speculative round commits several tokens at
+    // once): the longest pause the consumer saw after its first token, a preemption's included. Observed with
+    // phase timings, as generation_wall_seconds is; unset for fewer than two commits.
+    std::optional<double> max_output_gap_seconds;
     double total_seconds           = 0.0;
     // Vision offload: duration and traffic of the encode window that streamed the vision tower
     // from system RAM through borrowed device memory.

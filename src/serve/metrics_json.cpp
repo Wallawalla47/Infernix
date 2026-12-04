@@ -223,6 +223,8 @@ MetricsJsonRequest make_metrics_json_request(std::uint64_t id, const RequestLogC
     row.prefill_seconds         = outcome.timings.prefill_seconds;
     row.decode_seconds          = outcome.timings.decode_share_seconds;
     row.total_seconds           = outcome.timings.total_seconds;
+    row.output_pause_max_seconds = outcome.timings.max_output_gap_seconds;
+    row.per_output_token_seconds = time_per_output_token(outcome);
     row.speculative_draft_tokens    = outcome.speculative.drafted_tokens;
     row.speculative_accepted_tokens = outcome.speculative.accepted_tokens;
     row.ngram_draft_tokens          = outcome.speculative.ngram_drafted_tokens;
@@ -292,6 +294,9 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
             {"decode_ms", milliseconds(r.decode_seconds)},
             {"prefill_tok_s", r.prefill_seconds > 0.0 ? Json(prefill_tps) : Json(nullptr)},
             {"decode_tok_s", r.decode_seconds > 0.0 ? Json(decode_tps) : Json(nullptr)},
+            {"pause_max_ms", r.output_pause_max_seconds ? Json(milliseconds(*r.output_pause_max_seconds))
+                                                        : Json(nullptr)},
+            {"tpot_ms", r.per_output_token_seconds ? Json(milliseconds(*r.per_output_token_seconds)) : Json(nullptr)},
             {"hit_rate", r.prompt_tokens > 0 ? Json(hit_rate) : Json(nullptr)},
             {"drafts_offered", r.speculative_draft_tokens},
             {"drafts_accepted", r.speculative_accepted_tokens},

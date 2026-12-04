@@ -3,6 +3,8 @@
 #include "graph_prepare_probe.h"
 #include "kv_cache_storage.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -198,6 +200,11 @@ public:
                               timing.generation_elapsed_ns < last_timing_.generation_elapsed_ns))) {
             valid_ = false;
         }
+        // One observation per output commit: successive generation times differ by the gap between two commits.
+        if (timing_seen_ && timing.generation_elapsed_ns >= last_timing_.generation_elapsed_ns) {
+            max_gap_ns_ = std::max(max_gap_ns_, timing.generation_elapsed_ns - last_timing_.generation_elapsed_ns);
+        }
+        ++commits_;
         timing_seen_ = true;
         last_timing_ = timing;
     }
@@ -214,7 +221,16 @@ public:
                last_processed_ == start_.prompt.prompt_tokens &&
                last_timing_.generated_tokens == result.generated_token_ids.size() &&
                result.timings.prompt_wall_seconds > 0.0 &&
-               result.timings.generation_wall_seconds >= 0.0;
+               result.timings.generation_wall_seconds >= 0.0 && pause_matches(result);
+    }
+
+    // The result's longest output pause is the longest gap between two of the commits this sink saw (none for one
+    // commit).
+    [[nodiscard]] bool pause_matches(const infernix::GenerationResult& result) const {
+        const std::optional<double>& gap = result.timings.max_output_gap_seconds;
+        if (commits_ < 2) { return !gap; }
+        return gap && std::abs(*gap - static_cast<double>(max_gap_ns_) * 1.0e-9) <= 1.0e-9 &&
+               *gap <= result.timings.generation_wall_seconds + 1.0e-9;
     }
 
     [[nodiscard]] bool published_output() const noexcept { return published_output_; }
@@ -224,6 +240,8 @@ private:
     infernix::GenerationTimingObservation last_timing_;
     std::uint32_t last_processed_           = 0;
     std::uint64_t last_progress_elapsed_ns_ = 0;
+    std::uint64_t max_gap_ns_               = 0;
+    std::uint32_t commits_                  = 0;
     bool started_                           = false;
     bool timing_seen_                       = false;
     bool valid_                             = true;

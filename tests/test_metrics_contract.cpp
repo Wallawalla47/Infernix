@@ -64,6 +64,8 @@ int main() {
     outcome.timings.prefill_seconds             = 0.09;
     outcome.timings.decode_share_seconds        = 1.60;
     outcome.timings.total_seconds               = 1.75;
+    outcome.timings.generation_wall_seconds     = 1.28; // 64 intervals of 20 ms
+    outcome.timings.max_output_gap_seconds      = 0.25;
     outcome.computed_prefill_tokens     = 200;
     outcome.prefilled_tokens            = 200;
     outcome.reused_prompt_tokens     = 1000;
@@ -131,6 +133,21 @@ int main() {
                       "row speculative counts");
     failures += check(row["prefilled_tokens"] == 200, "row prefilled tokens: the prompt past the cache");
     failures += check(row["ablated"] == false && row["ablation_gate"].is_null(), "row: a stock request, no gate");
+    failures += check(near(row["pause_max_ms"].get<double>(), 250.0) && near(row["tpot_ms"].get<double>(), 20.0),
+                      "row: longest output pause and time per output token in milliseconds");
+    {
+        GenerationOutcome single                  = outcome; // every token in one commit
+        single.completion_tokens                  = 1;
+        single.timings.generation_wall_seconds    = 0.0;
+        single.timings.max_output_gap_seconds.reset();
+        const Json single_row = Json::parse(render_metrics_json([&] {
+                                    MetricsJsonSnapshot s = snapshot;
+                                    s.requests            = {make_metrics_json_request(43, context, single, 1002.0)};
+                                    return s;
+                                }()))["requests"][0];
+        failures += check(single_row["pause_max_ms"].is_null() && single_row["tpot_ms"].is_null(),
+                          "row: one commit has no pause and no time per output token");
+    }
 
     // --dynamic-ablation on: the probe cut a request after its stock pass computed 180 positions past the 1,000
     // reused; its cut pass prefilled all 1,200 again. The row says it ran cut and counts both passes, never the
@@ -198,8 +215,8 @@ int main() {
     const std::vector<std::string> expected_keys{
         "ablated", "ablation_gate", "decode_ms", "decode_tok_s", "drafts_accepted", "drafts_offered",
         "duration_s", "expert_hits", "expert_lookups", "finish", "hit_rate", "id", "label",
-        "ngram_accepted", "ngram_drafts", "output_tokens", "prefill_tok_s", "prefilled_tokens",
-        "prompt_ms", "prompt_tokens", "protocol", "reused", "time", "ttft_ms"};
+        "ngram_accepted", "ngram_drafts", "output_tokens", "pause_max_ms", "prefill_tok_s", "prefilled_tokens",
+        "prompt_ms", "prompt_tokens", "protocol", "reused", "time", "tpot_ms", "ttft_ms"};
     failures += check(keys == expected_keys, "row must carry no prompt or output text");
     failures += check(root["live"]["active"].is_array() && root["live"]["active"].empty(),
                       "live.active is an empty array with nothing in flight");
