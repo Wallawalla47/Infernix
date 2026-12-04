@@ -273,7 +273,7 @@ int test_anthropic(ScriptedBackend& backend, const test::LoopbackServer& server)
         };
         failures += check(backend.runs() == 2 && row.is_object() && row.value("output_tokens", 0) == 6 &&
                               close_to(row["pause_max_ms"], 20.0) && close_to(row["tpot_ms"], 20.0) &&
-                              close_to(row["decode_tok_s"], 50.0) &&
+                              row.value("decode_tokens", 0) == 4 && close_to(row["decode_tok_s"], 50.0) &&
                               close_to(answer["timings"]["predicted_per_token_ms"], 20.0),
                           "anthropic: time per output token across a search " + row.dump() + " " +
                               answer["timings"].dump());

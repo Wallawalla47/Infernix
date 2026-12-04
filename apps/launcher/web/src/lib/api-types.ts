@@ -659,6 +659,10 @@ export interface MetricsRequestRow {
    * pass's and its cut pass's together. Absent from servers built before 2026-12-02. */
   prefilled_tokens?: number;
   output_tokens: number;
+  /** Output tokens decode produced: those past each generation's first, which its prefill produced (a response
+   * that continued after a server-side tool has one generation per round). Absent from servers built before
+   * 2026-12-04. */
+  decode_tokens?: number;
   ttft_ms: number;
   prompt_ms: number;
   decode_ms: number;
@@ -1397,6 +1401,9 @@ export interface UsageRow {
   /** Prompt tokens computed (not from the cache). */
   prefill_tokens: number;
   output_tokens: number;
+  /** Output tokens decode produced (each generation's first came from its prefill); the decode rate is these over
+   * decode_s. Estimated for days saved before 2026-12-04 as the output less one per request. */
+  decode_tokens: number;
   prefill_s: number;
   decode_s: number;
 }

@@ -313,6 +313,8 @@ Json metrics_json() {
                         {"hit_rate", it->prompt > 0 ? Json(static_cast<double>(it->cached) / static_cast<double>(it->prompt))
                                                     : Json(nullptr)},
                         {"output_tokens", it->output},
+                        // One generation each: decode produced the tokens after the first.
+                        {"decode_tokens", it->output > 0 ? it->output - 1 : 0},
                         {"ttft_ms", it->ttft_s * 1000.0},
                         {"prompt_ms", it->prefill_s * 1000.0},
                         {"decode_ms", it->decode_s * 1000.0},

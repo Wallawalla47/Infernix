@@ -287,6 +287,7 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
             {"reused", r.cached_prompt_tokens},
             {"prefilled_tokens", r.prefilled_tokens},
             {"output_tokens", r.output_tokens},
+            {"decode_tokens", r.decode_tokens},
             {"ttft_ms", milliseconds(r.ttft_seconds)},
             {"prompt_ms", milliseconds(r.prefill_seconds)},
             {"decode_ms", milliseconds(r.decode_seconds)},

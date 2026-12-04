@@ -55,7 +55,7 @@ export function deriveStatsRow(rows: readonly MetricsRequestRow[]): StatsRow {
       prefillSeconds += row.prompt_ms / 1000;
     }
     if (row.decode_ms > 0) {
-      decodeTokens += Math.max(0, row.output_tokens - 1);
+      decodeTokens += row.decode_tokens ?? Math.max(0, row.output_tokens - 1);
       decodeSeconds += row.decode_ms / 1000;
     }
     drafted += Math.max(0, row.drafts_offered - row.ngram_drafts);

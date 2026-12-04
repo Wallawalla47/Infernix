@@ -785,6 +785,10 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         by_key = {r["client"] for r in rows if r["config_id"] == named_id}
         check("...by configuration and client", {r["config_id"] for r in rows} == {key, named_id} and "check" in by_key and
               all(r["prompt_tokens"] > 0 and r["output_tokens"] > 0 for r in rows), str(sorted(by_key)))
+        # The fake serve's requests are one generation each: decode produced every token after the first.
+        check("...with the server's decode tokens", all(r["decode_tokens"] == r["output_tokens"] - r["requests"]
+                                                        for r in rows),
+              str([(r["output_tokens"], r["decode_tokens"], r["requests"]) for r in rows]))
 
     with section("Chats"):
         # Chats.

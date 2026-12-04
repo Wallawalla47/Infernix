@@ -123,6 +123,7 @@ int main() {
     failures += check(row["prompt_tokens"] == 1200, "row prompt tokens");
     failures += check(row["reused"] == 1000, "row cached tokens");
     failures += check(row["output_tokens"] == 65, "row output tokens");
+    failures += check(row["decode_tokens"] == 64, "row decode tokens exclude the first, which prefill produced");
     failures += check(row["prompt_ms"] == 90.0, "row prompt milliseconds");
     failures += check(row["decode_ms"] == 1600.0, "row decode milliseconds");
     failures += check(row["ttft_ms"] == 50.0, "row ttft milliseconds");
@@ -213,7 +214,7 @@ int main() {
     for (const auto& item : row.items()) { keys.push_back(item.key()); }
     std::sort(keys.begin(), keys.end());
     const std::vector<std::string> expected_keys{
-        "ablated", "ablation_gate", "decode_ms", "decode_tok_s", "drafts_accepted", "drafts_offered",
+        "ablated", "ablation_gate", "decode_ms", "decode_tok_s", "decode_tokens", "drafts_accepted", "drafts_offered",
         "duration_s", "expert_hits", "expert_lookups", "finish", "hit_rate", "id", "label",
         "ngram_accepted", "ngram_drafts", "output_tokens", "pause_max_ms", "prefill_tok_s", "prefilled_tokens",
         "prompt_ms", "prompt_tokens", "protocol", "reused", "time", "tpot_ms", "ttft_ms"};
