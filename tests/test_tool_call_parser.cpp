@@ -2444,8 +2444,8 @@ int test_quoted_call_closers() {
     const auto kept = parse(trailed, 64, *free_contract, true);
     failures += check(kept.tool_calls.size() == 1 && Json::parse(kept.tool_calls[0].arguments_json)["content"] == "x",
                       "tolerant did not keep a call before trailing prose");
-    // Another call after the prose: the first call's closers stay its closers (no value holds the
-    // `<tool_call>` token), as before: strict takes the second call, tolerant the first.
+    // Another call after the prose: the first call's closers stay its closers (no later closer ends a
+    // call before the next `<tool_call>` token), as before: strict takes the second call, tolerant the first.
     const std::string two = plain + "\nNext one.\n" + tool_call("write_file", {{"path", "/tmp/b"}, {"content", "y"}});
     const auto strict_two = parse(two, 64, *free_contract);
     failures += check(strict_two.tool_calls.size() == 1 &&
@@ -2455,6 +2455,177 @@ int test_quoted_call_closers() {
     failures += check(tolerant_two.tool_calls.size() == 1 &&
                           Json::parse(tolerant_two.tool_calls[0].arguments_json)["content"] == "x",
                       "tolerant let a value swallow the next call");
+    return failures;
+}
+
+// A value can quote whole calls, each opened by the model's `<tool_call>` token (the tokenizer encodes the
+// spelling as the token): a file documenting the call format. Wherever the output ends (a budget or
+// cancellation cut, or the model's own stop, which models trained to end a turn after `</tool_call>` take right
+// after a quoted call), no quoted call runs: not as a later candidate once the value's call fails (H1), not
+// from open thinking, and the value's call is never read as complete with its value cut at a quoted call's
+// closers (H2). The value's call is complete with the document intact, or a truncation (tolerant, cut short)
+// of a prefix of it, flagged. Every prefix of the answer, strict and tolerant.
+int quoted_calls_never_run(const std::shared_ptr<const fi::ToolCallOutputContract>& contract,
+                           const std::string& document) {
+    const std::string label  = " [" + document.substr(0, document.find('\n')) + "]";
+    const std::string answer = "I'll write it.\n" + tool_call("write_file", {{"path", "docs/format.md"}, {"content", document}});
+    int failures             = 0;
+    for (const bool tolerant : {false, true}) {
+        const auto whole = parse(answer, 64, *contract, tolerant);
+        failures += check(whole.tool_calls.size() == 1 && whole.tool_calls[0].name == "write_file" &&
+                              Json::parse(whole.tool_calls[0].arguments_json).value("content", "") == document &&
+                              whole.diagnostics.fallback_reason == infernix::ToolCallParseFallbackReason::None,
+                          std::string("a document quoting calls was not one intact call") +
+                              (tolerant ? " (tolerant)" : " (strict)") + label);
+    }
+    // One message per route and kind (the first prefix), with the count.
+    std::vector<std::tuple<std::string, std::size_t, std::size_t>> found;
+    const auto report = [&](const std::string& what, std::size_t size) {
+        for (auto& [message, first, count] : found) {
+            if (message == what) {
+                ++count;
+                return;
+            }
+        }
+        found.emplace_back(what, size, 1);
+    };
+    const auto judge = [&](const std::vector<infernix::GeneratedToolCall>& calls,
+                           const infernix::ToolCallParseDiagnostics& diagnostics, bool may_truncate,
+                           const std::string& route, std::size_t size) {
+        for (const auto& call : calls) {
+            if (call.name != "write_file") {
+                report("a quoted " + call.name + " call ran" + route, size);
+                continue;
+            }
+            // A cut inside the grammar's next token (the function's closer, the next parameter's opener) leaves
+            // none of it in the value before.
+            const Json arguments = Json::parse(call.arguments_json);
+            const std::string content = arguments.value("content", "");
+            const std::string path    = arguments.value("path", "");
+            const bool intact         = path == "docs/format.md" && content == document;
+            const bool truncation     = may_truncate && diagnostics.tolerant_recovered &&
+                                    diagnostics.fallback_reason == infernix::ToolCallParseFallbackReason::TruncatedTail &&
+                                    std::string_view("docs/format.md").starts_with(path) && document.starts_with(content);
+            if (!intact && !truncation) { report("write_file ran neither intact nor a flagged truncation" + route, size); }
+        }
+    };
+    for (std::size_t size = 0; size < answer.size(); ++size) {
+        const std::string prefix = answer.substr(0, size);
+        for (const bool tolerant : {false, true}) {
+            for (const bool cut_short : {false, true}) {
+                const std::string route = std::string(tolerant ? " (tolerant" : " (strict") +
+                                          (cut_short ? ", cut short)" : ", model stop)");
+                const auto parsed = parse(prefix, 64, *contract, tolerant, cut_short);
+                judge(parsed.tool_calls, parsed.diagnostics, tolerant && cut_short, route, size);
+                // The decoder's terminal parse reads the same calls.
+                fi::ToolCallOutputDecoder decoder(contract, 64, tolerant);
+                const std::string visible = feed(decoder, prefix);
+                const auto terminal = decoder.finish(cut_short ? infernix::FinishReason::OutputLimit
+                                                               : infernix::FinishReason::StopToken);
+                judge(terminal.tool_calls, terminal.diagnostics, tolerant && cut_short, route + " streamed", size);
+                if (terminal.tool_calls.empty() && visible + terminal.content != prefix) {
+                    report("the decoder lost or added bytes" + route, size);
+                }
+            }
+        }
+        // Thinking the turn ended inside (tolerant, the model's stop) recovers only whole calls.
+        fi::ToolCallOutputDecoder decoder(contract, 64, true);
+        const auto recovered = decoder.finish(infernix::FinishReason::StopToken, {prefix, tool_call_tokens(prefix)});
+        judge(recovered.tool_calls, recovered.diagnostics, false, " (open thinking)", size);
+    }
+    for (const auto& [message, first, count] : found) {
+        failures += fail(message + label + ": " + std::to_string(count) + " prefixes, the first " +
+                         std::to_string(first) + " bytes long");
+    }
+    return failures;
+}
+
+std::shared_ptr<const fi::ToolCallOutputContract> weather_and_write_file() {
+    return contract_from_definitions(
+        {tool_definition("get_weather", Json{{"city", Json{{"type", "string"}}}}),
+         tool_definition("write_file", Json{{"path", Json{{"type", "string"}}}, {"content", Json{{"type", "string"}}}})});
+}
+
+int test_quoted_calls_in_a_value_never_run() {
+    const auto quoted = [](std::string_view city) { return tool_call("get_weather", {{"city", city}}); };
+    return quoted_calls_never_run(weather_and_write_file(), "Two calls in one turn:\n" + quoted("Paris") + "\n" +
+                                                                quoted("Rome") + "\nEach call is its own region.");
+}
+
+// A value quoting a call's closing lines and then a call: the later closer that shows the closing lines quoted lies
+// past the quoted call, so the whole answer is one intact call on both routes (before, strict returned text and
+// tolerant the call with its value cut at the quoted closing lines). An output cut before that later closer is
+// the closing-lines ambiguity, unchanged: it reads as a call, prose and a call.
+int test_closing_lines_then_a_quoted_call() {
+    const auto contract       = weather_and_write_file();
+    const std::string document = "A call ends with:\n</parameter>\n</function>\n</tool_call>\nFor example:\n" +
+                                 tool_call("get_weather", {{"city", "Paris"}}) + "\nDone.";
+    const std::string answer =
+        "I'll write it.\n" + tool_call("write_file", {{"path", "docs/format.md"}, {"content", document}});
+    int failures = 0;
+    for (const bool tolerant : {false, true}) {
+        const auto whole = parse(answer, 64, *contract, tolerant);
+        failures += check(whole.tool_calls.size() == 1 && whole.tool_calls[0].name == "write_file" &&
+                              Json::parse(whole.tool_calls[0].arguments_json).value("content", "") == document &&
+                              whole.diagnostics.fallback_reason == infernix::ToolCallParseFallbackReason::None,
+                          std::string("a document quoting closing lines and then a call was not one intact call") +
+                              (tolerant ? " (tolerant)" : " (strict)"));
+    }
+    return failures;
+}
+
+// A call the strict parser rejects for its name (a tool the request does not declare) has its values read too: a
+// value of it quoting calls holds them, whole or cut, so none runs after the rejection (strict, open thinking).
+int test_quoted_calls_in_a_rejected_call_never_run() {
+    const auto contract       = weather_and_write_file();
+    const auto quoted         = [](std::string_view city) { return tool_call("get_weather", {{"city", city}}); };
+    const std::string document = "Two calls in one turn:\n" + quoted("Paris") + "\n" + quoted("Rome") + "\nDone.";
+    const std::string answer =
+        "I'll save it.\n" + tool_call("save_file", {{"path", "docs/format.md"}, {"content", document}});
+    std::size_t ran = 0, first = 0;
+    for (std::size_t size = 0; size <= answer.size(); ++size) {
+        const std::string prefix = answer.substr(0, size);
+        const auto parsed        = parse(prefix, 64, *contract);
+        fi::ToolCallOutputDecoder decoder(contract, 64, true);
+        const auto recovered = decoder.finish(infernix::FinishReason::StopToken, {prefix, tool_call_tokens(prefix)});
+        if (!parsed.tool_calls.empty() || !recovered.tool_calls.empty()) {
+            if (ran++ == 0) { first = size; }
+        }
+    }
+    return check(ran == 0, "a call quoted in a rejected call's value ran: " + std::to_string(ran) +
+                               " prefixes, the first " + std::to_string(first) + " bytes long");
+}
+
+// The cost of reading a quoted call as value text: the parser cannot tell a call the model abandons inside a value
+// (no closer ends it) and then writes again from a document quoting a call, so the rest of the output is that
+// value's on every free route. The output stays text (strict, and tolerant after the model's stop), or the cut call
+// is kept as a flagged truncation (tolerant, cut short); the later call never runs, nor does a value swallow it.
+int test_call_abandoned_inside_a_value() {
+    const auto contract     = contract_for("bash", Json{{"command", Json{{"type", "string"}}}});
+    const std::string again = tool_call("bash", {{"command", "ls -la"}});
+    const std::string text  = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n" + again;
+    int failures            = 0;
+    for (const bool tolerant : {false, true}) {
+        const auto parsed = parse(text, 64, contract, tolerant);
+        failures += check(!parsed.is_tool_call_response && parsed.tool_calls.empty() && parsed.content == text &&
+                              parsed.diagnostics.marker_seen,
+                          std::string("a call written again inside an abandoned value ran") +
+                              (tolerant ? " (tolerant)" : " (strict)"));
+    }
+    const auto cut = parse(text, 64, contract, true, true);
+    failures += check(cut.tool_calls.size() == 1 && cut.diagnostics.tolerant_recovered &&
+                          cut.diagnostics.fallback_reason == infernix::ToolCallParseFallbackReason::TruncatedTail &&
+                          Json::parse(cut.tool_calls[0].arguments_json).value("command", "") ==
+                              "ls\n" + again,
+                      "a cut abandoned value was not kept whole as a flagged truncation (tolerant, cut short)");
+    // A failed region whose values close keeps its later calls: a `<tool_call>` token after the values (here a
+    // call the model began again after its function's closer, without the wrapper's) is a candidate.
+    const std::string restarted =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n" + again;
+    const auto strict_restart  = parse(restarted, 64, contract);
+    failures += check(strict_restart.tool_calls.size() == 1 &&
+                          Json::parse(strict_restart.tool_calls[0].arguments_json).value("command", "") == "ls -la",
+                      "a call begun again after a closed value was not taken (strict)");
     return failures;
 }
 
@@ -2838,6 +3009,10 @@ int run_tests() {
     failures += test_open_reasoning_recovery();
     failures += test_markdown_quoted_calls();
     failures += test_quoted_call_closers();
+    failures += test_quoted_calls_in_a_value_never_run();
+    failures += test_closing_lines_then_a_quoted_call();
+    failures += test_quoted_calls_in_a_rejected_call_never_run();
+    failures += test_call_abandoned_inside_a_value();
     failures += test_unclosed_values();
     failures += test_value_cut_inside_closer();
     failures += test_lone_arguments_parameter();

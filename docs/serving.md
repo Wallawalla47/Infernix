@@ -566,15 +566,27 @@ Basic protection's included (it keeps a call's form, not its schema; a strict to
 On the unconstrained route, string parameters preserve function/tool-call markers and balanced nested
 `<parameter=...>...</parameter>` text as value bytes. The Qwen wire format has no delimiter escape,
 so a standalone `</parameter>` ends a value only when whitespace and then another parameter, the
-function's closer, or the end of the output follow it; any other one is value text, such as a shell
-command that echoes the markup. When the call's own closers follow it and then other text that is
-not another call, a later closer that ends the call (before the next `<tool_call>` token) makes those
-closing lines value text: a file whose content documents the call format keeps them, and so does a
-command such as `echo '</parameter></function>'`. An unmatched nested parameter opener, or a quoted
+function's closer, or the end of the output (which may fall inside that tag) follow it; any other one
+is value text, such as a shell command that echoes the markup. When the call's own closers follow it
+and then other text that is not another call, a later closer that ends the call makes those closing
+lines value text: a file whose content documents the call format keeps them, and so does a command
+such as `echo '</parameter></function>'`. The search for that later closer skips the calls the value
+quotes (a `<tool_call>` token and a function opener, up to its `</tool_call>`) and stops at any other
+`<tool_call>` token. An unmatched nested parameter opener, or a quoted
 closer followed by another parameter's opener, cannot be represented unambiguously and makes that
 tool-call region ordinary content. Later content is still examined:
 the first tool-call region (any accepted marker form) that parses becomes the structured turn, and any
-quoted markup before it stays ordinary content. One `<tool_call>` may hold several `<function=...>`
+quoted markup before it stays ordinary content. A marker inside a parameter value that a region which
+did not parse read is that value's text, never a later candidate: the model writes a quoted
+`<tool_call>` as its token, so a file documenting the call format holds whole calls. A value no closer
+ends runs to its call's own closing lines where the output ends or another call begins (the calls it
+quotes skipped), else to the end of the output, so a cut write of such a file never runs a call quoted
+inside its value, nor does a call rejected for its tool name. A value that quotes a call's closing lines
+and then a call stays ambiguous when the output is cut before the value's own closer: those closing
+lines end the value there, and what follows reads as prose and a call. The cost: a call the model
+abandons inside a value and then writes again is text too (with `--tolerant-tool-calls` and a cut
+generation, the first call is kept cut, holding the second).
+One `<tool_call>` may hold several `<function=...>`
 blocks in a row before its `</tool_call>` (Qwen models sometimes write them so); each is a call, and a
 malformed one among them fails the region like any other. A marker inside Markdown code of the answer is a
 quoted example and stays content even when it is a complete call, on this route and on the
@@ -603,7 +615,9 @@ its closing tags, or the closing bracket after the function name is missing: the
 reported structurally with a `truncated_tail` diagnostic (logged at Info severity) rather than
 demoted to text, and an undeclared tool name stays structured for the consumer to judge. A value cut
 inside its closer keeps no part of it: a trailing line break and start of `</parameter>` (such as
-`\n</param`) is dropped, so a cut file write or command ends with its own last byte. A final
+`\n</param`) is dropped, so a cut file write or command ends with its own last byte. An output cut
+inside the tag after a complete closer (the call's `</function>`, or the next parameter's opener)
+keeps that value whole and the call cut there. A final
 call is kept cut only when the generation was cut short (the output limit, the context window, or
 a cancellation); when the model itself ended the turn inside a parameter value or before the
 function's closing tag (its end-of-turn token, or a stop string), the call may be missing input, so
@@ -631,7 +645,11 @@ parameter the tool declares and the call has not given is the call's next parame
 skipped the value's closer before it. When no closer ends the value, the model skipped its closer,
 or the closer lost its `>`: the value ends at the first later line that opens a parameter the tool
 declares and the call has not given, else before the call's `</function>`, and a trailing
-`</parameter` without its `>` is dropped. A call read either way reports `tolerant_recovered`. Any
+`</parameter` without its `>` is dropped. A call the value quotes, opened by a `<tool_call>` token and
+a function opener, is value text up to its `</tool_call>`: none of its closers ends the value, and
+none of its lines is the call's next parameter, so an output cut right after a quoted call's closing
+lines leaves the value's call cut there (kept only when the generation was cut short), never complete
+with the rest of its value lost. A call read either way reports `tolerant_recovered`. Any
 other opener on a line of its own (`Example:\n<parameter=limit>\n25\n</parameter>` then `</function>`)
 is the same bytes as a quoted unmatched opener, and keeps that reading. A parameter name holds no
 line break or `<` (as the constraint's names do not), so a parameter opener that lost its `>` is not
@@ -642,7 +660,8 @@ its stop token without closing the thinking, so no call reached the answer. Unde
 `--end-in-thinking refuse` neither the call token nor the stop token can be produced inside thinking (see
 below), so this applies with `allow`. If, from some marker to
 the end of that thinking, there is nothing but complete calls to declared tools (parsed strictly),
-those calls become the structured turn (logged at Info severity). The thinking before them stays
+those calls become the structured turn (logged at Info severity); a marker inside a parameter value
+of an earlier marker's region is that value's text, as in the answer. The thinking before them stays
 reasoning and is never published as content. Nothing is recovered when the thinking was closed,
 when the turn published any content, when it ended at the output limit, context capacity or a
 cancellation, or when prose or a cut call follows the last call. Constrained tool output (below) is
@@ -656,8 +675,9 @@ thinking. A `</think>` token after the reasoning has closed (or in a turn withou
 stray framing and publishes nothing, so it never enters the history a client sends back; the CLI's raw
 output (`--raw-output`, preserved special tokens; the server has none) keeps its bytes. The same spellings written with ordinary text
 tokens (for example while the model discusses a chat template) stay text in their channel. The model writes the marker tokens when it
-quotes them too: a quoted `</think>` token ends the reasoning, and a quoted `<tool_call>` token stays
-text only by the Markdown code rule above or when its region does not parse. Leading whitespace of
+quotes them too: a quoted `<tool_call>` token stays text by the Markdown code rule above, inside a
+parameter value (above), or when its region does not parse, and a quoted `</think>` token ends the
+reasoning. Leading whitespace of
 the answer after `</think>` is dropped; with an output constraint the grammar requires exactly `\n\n`
 after the token, and only that separator is dropped. The wrapper-less forms agent harnesses drift
 into (`<function=...>`, `<invoke ...>`, `<function_calls>`) have no token of their own and are read
@@ -2805,8 +2825,8 @@ demoting the call to text (a constrained call cannot repeat a name).
 Fallback reasons are `none`, `malformed_structure`, `invalid_tool_name`, `undeclared_tool`,
 `trailing_content`, and `truncated_tail`. `truncated_tail` occurs only with `--tolerant-tool-calls on`:
 with a nonzero `structured_call_count` the recovered calls were returned structurally (a discarded
-suffix or a call cut at the region end, a cut value without any part of its closer), and with none
-the region was returned as text.
+suffix or a call cut at the region end, a cut value without any part of its closer, or a cut inside
+the tag after a complete value), and with none the region was returned as text.
 `tolerant_recovered` is true when `--tolerant-tool-calls on` turned output the strict parser rejects
 into structured calls: a recovered `truncated_tail`, a kept call whose opener (a dropped `<` or
 keyword, a missing `>` after the name) was repaired or whose name is not a declared tool, or a value
