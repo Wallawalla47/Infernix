@@ -1,7 +1,11 @@
-"""Word-equality qualification of a Qwen3.8-Flash-Next artifact against its checkpoint (design §6.1, §16.3).
+"""Word-equality qualification of a qwen4_exp artifact against its checkpoint (design §6.1, §16.3).
 
     python -m tools.flash_next.verify_artifact --model CHECKPOINT --artifact OUT.infernix \
-        (--ngram OUT.ngram [--ngram-rows all|N] | --no-ngram)
+        (--ngram OUT.ngram [--ngram-rows all|N] | --no-ngram) [--drafter DFLASH2_CHECKPOINT]
+
+An artifact that bundles a DFlash2 drafter (component ``dflash2``, Qwen4-35B-A3B's) takes the drafter's checkpoint
+with ``--drafter``: its BF16 tensors are compared as the model's are, and its re-quantized projections (Q8, and the
+MLP's ``nvfp4`` from BF16) are listed under ``requantized``.
 
 Every logical parameter the recipe stores as the checkpoint has it must equal the checkpoint's words:
 
@@ -35,6 +39,7 @@ recipe and the bindings; the model's semantics are proven by tools/flash_next/re
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import random
@@ -257,16 +262,23 @@ def main() -> int:
                         help="leave the n-gram volume unchecked (the report says so); the artifact is then not "
                              "qualified as a whole")
     parser.add_argument("--ngram-rows", default="200000", help="'all' or a sample size")
+    parser.add_argument("--drafter", type=Path, help="the bundled DFlash2 drafter's checkpoint (component dflash2)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     start = time.time()
     report = {"experts": 0, "expert_mismatches": 0, "tensors": 0, "tensor_mismatches": [],
               "input_scale_mismatches": 0, "requantized": {}, "rounded": {},
               "ngram": "not checked (--no-ngram)" if args.no_ngram else str(args.ngram)}
-    with SafetensorsSource(args.model) as store, Artifact(args.artifact) as artifact:
+    with ExitStack() as stack:
+        store = stack.enter_context(SafetensorsSource(args.model))
+        artifact = stack.enter_context(Artifact(args.artifact))
+        drafter = stack.enter_context(SafetensorsSource(args.drafter)) if args.drafter is not None else None
         text = artifact.directory.components["text"]["config"]
         components = tuple(artifact.directory.components)
-        model = qwen4_exp.build_model(store, components=components, ngram_format=text["ngram_table"]["format"])
+        if ("dflash2" in components) != (drafter is not None):
+            raise SystemExit("an artifact with a dflash2 component takes --drafter (its checkpoint), and only it")
+        model = qwen4_exp.build_model(store, components=components, ngram_format=text["ngram_table"]["format"],
+                                      drafter=drafter)
         # The proposal head (--lm-head-draft) is built from a frequency ranking, and the heads' 2-bit screens
         # (--screen-heads) from the LM head, outside the logical model.
         bindings = {k: v for k, v in artifact.directory.bindings.items() if not k.startswith(("proposal/", "screen/"))}
@@ -288,7 +300,8 @@ def main() -> int:
                 print(f"{name}: {source.shape[0]} experts verified ({time.time() - start:.0f}s)", flush=True)
                 continue
             formats = _binding_formats(artifact, binding)
-            if formats & _REQUANTIZED:
+            # The bundled DFlash2 drafter's MLP is stored in NVFP4 from its BF16 weights (a re-quantization).
+            if formats & _REQUANTIZED or (name.startswith("dflash2/") and formats == {"nvfp4"}):
                 component = name.split("/", 1)[0]
                 report["requantized"][component] = report["requantized"].get(component, 0) + 1
                 continue
