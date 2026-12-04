@@ -761,6 +761,66 @@ void check_framing(const Vocabulary& vocabulary, infernix::text::GrammarCompiler
             "the turn did not end exactly after the whole answer");
 }
 
+// A program's mask slots keep the fixed masks (the reasoning's, free text's) across rounds: GrammarSession::masks
+// with `held` writes only the positions whose slot holds another mask, names what each slot then holds, and every
+// position's mask (written, or the slot's) is the one a fill without slots gives.
+void check_held_masks(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
+    infernix::text::ReasoningFraming reasoning;
+    reasoning.close_token   = vocabulary.think_end;
+    reasoning.separator     = frontend::kReasoningCloseSeparator;
+    const auto contract_ptr = contract(false, infernix::ToolChoice{});
+    auto session = frontend::compile_tool_grammar(compiler, *contract_ptr, vocabulary.tool_call, reasoning, {});
+    const std::size_t words = session->mask_words();
+    std::vector<const std::uint32_t*> held(17, nullptr);
+    std::vector<std::uint32_t> slots(17 * words); // the program's device slots
+    const auto round = [&](const std::string& drafts_text) {
+        const std::vector<std::int32_t> drafts = tokenize(vocabulary, drafts_text);
+        const std::size_t positions            = drafts.size() + 1;
+        std::vector<std::uint32_t> mask(positions * words), plain(positions * words);
+        const auto before = std::vector<const std::uint32_t*>(held.begin(), held.begin() + static_cast<std::ptrdiff_t>(positions));
+        const auto fill   = session->masks(drafts, mask, std::span(held.data(), positions));
+        const std::uint64_t dead = session->masks(drafts, plain);
+        require(fill.dead == dead, "masks with slots changed the dead ends");
+        for (std::size_t p = 0; p < positions; ++p) {
+            const bool written = ((fill.written >> p) & 1U) != 0;
+            require(written || (before[p] != nullptr && held[p] == before[p]),
+                    "a position was left unwritten where its slot held no fixed mask");
+            if (written) {
+                std::copy_n(mask.begin() + static_cast<std::ptrdiff_t>(p * words), words,
+                            slots.begin() + static_cast<std::ptrdiff_t>(p * words));
+            }
+            require(std::equal(slots.begin() + static_cast<std::ptrdiff_t>(p * words),
+                               slots.begin() + static_cast<std::ptrdiff_t>((p + 1) * words),
+                               plain.begin() + static_cast<std::ptrdiff_t>(p * words)),
+                    "a slot's mask is not the one a fill without slots gives");
+        }
+        return fill.written;
+    };
+    // The reasoning: written once, then kept; a draft position whose slot is new is written.
+    require(round("") == 1U && held[0] != nullptr, "the reasoning's first mask was not written and held");
+    require(round("") == 0U, "the reasoning's held mask was written again");
+    require(round("ab") == 0b110U && held[1] == held[0] && held[2] == held[0],
+            "draft positions in the reasoning were not written once and held");
+    // Across the close: the separator's positions are the request's own (written, held null); free text is fixed.
+    require(round("ab</think>\n") == 0b11000U && held[3] == nullptr && held[4] == nullptr,
+            "the separator's positions were not written as the request's own masks");
+    for (const std::int32_t token : tokenize(vocabulary, "plan</think>\n\n")) {
+        session->accept(token);
+        session->confirm();
+    }
+    const std::uint32_t* const reasoning_mask = held[0];
+    require(round("hi") == 0b111U && held[0] != nullptr && held[0] != reasoning_mask && held[1] == held[0],
+            "free text's fixed mask did not replace the reasoning's");
+    require(round("hi") == 0U, "free text's held masks were written again");
+    // In a call every position is the request's own.
+    for (const std::int32_t token : tokenize(vocabulary, "<tool_call>\n<function=")) {
+        session->accept(token);
+        session->confirm();
+    }
+    require(round("no") == 0b111U && held[0] == nullptr && held[1] == nullptr && held[2] == nullptr,
+            "a call's positions were held as fixed masks");
+}
+
 // The decisions the masks take, as the decoder takes them.
 void check_decisions(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
     const infernix::ToolChoice automatic;
@@ -842,6 +902,7 @@ void check(const Vocabulary& vocabulary, bool every_depth) {
     infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
     check_walks(vocabulary, compiler);
     check_framing(vocabulary, compiler);
+    check_held_masks(vocabulary, compiler);
     check_decisions(vocabulary, compiler);
 }
 

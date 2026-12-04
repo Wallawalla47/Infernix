@@ -170,6 +170,13 @@ public:
         if (body_) { body_->prepare(); }
     }
     [[nodiscard]] bool terminated() const noexcept override { return cursor_.ended; }
+    // The reasoning's and the free text's masks are the vocabulary's (ToolMasks, shared by every request).
+    [[nodiscard]] const std::uint32_t* constant() const noexcept override {
+        if (cursor_.ended) { return nullptr; }
+        if (cursor_.phase == Phase::Text) { return masks_->text.data(); }
+        if (cursor_.phase == Phase::Reasoning && cursor_.reasoning.reasoning()) { return masks_->reasoning.data(); }
+        return nullptr;
+    }
     // Where the output may end: free text, a whole JSON answer, the calls where the decoder's Complete (or closing lines
     // whose call may close) lets them end, and after the turn's end.
     [[nodiscard]] bool complete() const noexcept override {
@@ -189,7 +196,7 @@ public:
         }
         switch (cursor_.phase) {
         case Phase::Reasoning:
-            if (cursor_.reasoning.reasoning()) {
+            if (cursor_.reasoning.reasoning()) { // constant()
                 std::copy(masks_->reasoning.begin(), masks_->reasoning.end(), mask.begin());
             } else {
                 std::fill(mask.begin(), mask.end(), 0U);

@@ -150,10 +150,13 @@ public:
     virtual ~TokenMaskProvider()                                           = default;
     [[nodiscard]] virtual bool constrained(std::size_t row) const noexcept = 0;
     [[nodiscard]] virtual ReasoningBan reasoning_ban(std::size_t /*row*/) const noexcept { return {}; }
-    // Returns dead-end position bits. Even dead/unreachable positions receive a safe nonempty
-    // device mask. A dead end fails a row only if verification reaches that position.
-    [[nodiscard]] virtual std::uint64_t fill(std::size_t row, std::span<const TokenId> drafts,
-                                             std::span<std::uint32_t> words) = 0;
+    // Fills row `row`'s masks at its committed position and after each draft. Even dead/unreachable positions receive
+    // a safe nonempty mask; a dead end fails a row only if verification reaches that position. `held` (empty, or one
+    // entry a position): what the caller's slot of each position holds, a model's fixed mask (an address the output
+    // names; null: anything else). A position whose mask is the one its slot holds is not written; on return `held`
+    // names what every slot holds once the written positions are uploaded.
+    [[nodiscard]] virtual MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                        std::span<const std::uint32_t*> held)    = 0;
     virtual void uploaded(std::size_t row, std::size_t bytes) noexcept       = 0;
 };
 

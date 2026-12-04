@@ -8,6 +8,7 @@
 #include "regex_converter.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -369,6 +370,9 @@ public:
 
     [[nodiscard]] bool terminated() const { return native ? companion->terminated() : matcher->IsTerminated(); }
 
+    // The state's fixed mask (a native companion's), or null.
+    [[nodiscard]] const std::uint32_t* constant() const noexcept { return native ? companion->constant() : nullptr; }
+
     void rollback(int steps) {
         if (!native && steps > 0) { matcher->Rollback(steps); }
     }
@@ -703,10 +707,17 @@ std::size_t GrammarSession::mask_words() const noexcept { return impl_->words; }
 
 std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
                                     std::span<std::uint32_t> words) {
+    return masks(drafts, words, {}).dead;
+}
+
+GrammarSession::Masks GrammarSession::masks(std::span<const std::int32_t> drafts, std::span<std::uint32_t> words,
+                                            std::span<const std::uint32_t*> held) {
     if (drafts.size() >= 64 || impl_->tentative ||
-        words.size() != (drafts.size() + 1) * impl_->words) {
+        words.size() != (drafts.size() + 1) * impl_->words ||
+        (!held.empty() && held.size() != drafts.size() + 1)) {
         throw std::logic_error("invalid grammar lookahead transaction");
     }
+    const std::uint64_t every = (std::uint64_t{2} << drafts.size()) - 1U; // drafts.size() < 64
     // A deferred compile is waited for here, outside the mask work's time.
     const bool ready = impl_->ready();
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.mask_seconds);
@@ -717,23 +728,41 @@ std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
             std::fill(mask.begin(), mask.end(), 0);
             mask[0] = 1;
         }
-        return 1;
+        std::fill(held.begin(), held.end(), nullptr);
+        return {1, every};
     }
-    int advanced       = 0;
-    bool reachable     = true;
-    std::uint64_t dead = 0;
+    // What each slot holds once this call returns (committed to `held` only then).
+    std::array<const std::uint32_t*, 64> holds{};
+    int advanced          = 0;
+    bool reachable        = true;
+    std::uint64_t dead    = 0;
+    std::uint64_t written = 0;
     try {
         for (std::size_t position = 0; position <= drafts.size(); ++position) {
-            auto mask = words.subspan(position * impl_->words, impl_->words);
+            auto mask              = words.subspan(position * impl_->words, impl_->words);
+            const std::uint64_t at = std::uint64_t{1} << position;
+            // The position's mask (an unwritten position's is the fixed mask its slot holds).
+            const std::uint32_t* allowed = mask.data();
             if (reachable && !impl_->terminated()) {
-                const bool allowed = impl_->fill(mask);
                 ++impl_->observed.mask_positions;
-                if (!allowed) {
-                    dead |= std::uint64_t{1} << position;
-                    reachable = false;
-                    mask[0]   = 1;
+                if (const std::uint32_t* fixed = impl_->constant()) {
+                    // A fixed mask (never empty): written only where the slot holds another.
+                    holds[position] = fixed;
+                    allowed         = fixed;
+                    if (held.empty() || held[position] != fixed) {
+                        std::copy_n(fixed, impl_->words, mask.begin());
+                        written |= at;
+                    }
+                } else {
+                    written |= at;
+                    if (!impl_->fill(mask)) {
+                        dead |= at;
+                        reachable = false;
+                        mask[0]   = 1;
+                    }
                 }
             } else {
+                written |= at;
                 std::fill(mask.begin(), mask.end(), 0);
                 mask[0] = 1;
             }
@@ -742,7 +771,7 @@ std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
             const auto draft = drafts[position];
             std::optional<bool> moved;
             if (reachable && !impl_->terminated() && draft >= 0 && draft < impl_->vocabulary &&
-                (mask[draft / 32] & (1u << (draft % 32))) != 0) {
+                (allowed[draft / 32] & (1u << (draft % 32))) != 0) {
                 moved = impl_->advance(draft);
             }
             if (!moved) {
@@ -759,7 +788,8 @@ std::uint64_t GrammarSession::masks(std::span<const std::int32_t> drafts,
     impl_->rollback(advanced);
     // No token was tentative on entry, so the committed state is the one the lookahead began at.
     if (impl_->companion) { impl_->companion->discard(); }
-    return dead;
+    std::copy_n(holds.begin(), held.size(), held.begin());
+    return {dead, written};
 }
 
 void GrammarSession::accept(std::int32_t token) { accept(std::span(&token, 1)); }

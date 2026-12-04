@@ -109,9 +109,11 @@ public:
     void observe_constraint(bool timings, double prepare_seconds) noexcept;
     void constraint_uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
-    // Waits for a grammar compile still running beside the prefill (GrammarCompiler::Compile).
-    [[nodiscard]] std::uint64_t grammar_masks(std::span<const TokenId> drafts,
-                                              std::span<std::uint32_t> words);
+    // The legal tokens of the committed position and of each draft's after it (text::GrammarSession::masks, `held` as
+    // there: empty, or what each position's slot holds); waits for a grammar compile still running beside the prefill
+    // (GrammarCompiler::Compile).
+    [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                                  std::span<const std::uint32_t*> held);
     // Whether the grammar's compile is still running (grammar_masks would wait for it).
     [[nodiscard]] bool constraint_pending() const noexcept;
     // The grammar compile's error once grammar_masks met it (the masks then report a dead end).

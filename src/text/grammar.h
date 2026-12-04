@@ -102,6 +102,10 @@ public:
     virtual bool fill(std::span<std::uint32_t> mask);
     // Whether a native companion read the turn's end (nothing may follow).
     [[nodiscard]] virtual bool terminated() const noexcept { return false; }
+    // A native companion's mask in the current state when it is one of the vocabulary's fixed masks (free text, the
+    // reasoning): an address every request shares for the compiler's lifetime, whose words fill() would write; null
+    // otherwise.
+    [[nodiscard]] virtual const std::uint32_t* constant() const noexcept { return nullptr; }
     // Whether the companion still waits for a deferred compile of its own (a GrammarPart).
     [[nodiscard]] virtual bool pending() const noexcept { return false; }
     // Waits for the companion's own compiles (the session's first use, or a continuation); throws their error.
@@ -136,6 +140,16 @@ public:
     // position with failure() as the reason, as for any dead end.
     [[nodiscard]] std::uint64_t masks(std::span<const std::int32_t> drafts,
                                       std::span<std::uint32_t> words);
+    struct Masks {
+        std::uint64_t dead    = 0; // the dead-end positions, as masks() returns them
+        std::uint64_t written = 0; // the positions whose words were written
+    };
+    // masks() for a caller whose mask slots remember what they hold: `held[p]` is the fixed mask
+    // (GrammarStateConstraint::constant()) position p's slot holds, or null. A position whose mask is that one is left
+    // unwritten; every other position is written, and on return `held` names what each slot holds (null: a request's
+    // own mask). A throw leaves `held` unchanged. held.size() == drafts.size() + 1.
+    [[nodiscard]] Masks masks(std::span<const std::int32_t> drafts, std::span<std::uint32_t> words,
+                              std::span<const std::uint32_t*> held);
     // Whether a deferred compile is still running (masks() would wait for it).
     [[nodiscard]] bool pending() const noexcept;
     // A deferred compile's error, once masks() met it; null otherwise.

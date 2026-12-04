@@ -1126,7 +1126,11 @@ small per-position state and draft ids. This is a capacity estimate, not transfe
 The main optimizations: vocabulary and compile reuse; matchers advanced per request; no per-round
 replay of the whole output; preallocated mask buffers; bitmasks consumed directly on the GPU;
 speculative CPU masks overlapped with the target forward (Qwen3.5); constrained and unconstrained rows
-sharing one execution.
+sharing one execution. The Qwen programs' mask slots (row, position) remember which of the
+vocabulary's fixed masks they hold (a tool request's reasoning and free text,
+`GrammarStateConstraint::constant`): a position whose mask is the one its slot holds is neither
+filled nor uploaded (`runtime::TokenMaskProvider::fill`'s `held`), so a row writing reasoning or text
+uploads its masks once rather than every round; each run of written positions is one upload.
 
 Row masks are produced sequentially on the worker. Ordinary decode prepares them before sampling;
 speculative decode after the Forward is submitted (Qwen3.5) or just before acceptance
@@ -1150,7 +1154,7 @@ show complete=true, terminated=false with the finish reason unchanged.
 The same object records compile-cache hit/built/waited (for a Qwen tool request, built when its values
 grammar or its JSON answer's grammar was built, and the longer of their deferred compiles; hit when it
 compiles neither), the positions masks were actually computed for
-and the mask H2D bytes of successful commits. With `phase_timings` it also records CPU seconds for
+and the mask H2D bytes uploaded (positions whose slot held their fixed mask upload none). With `phase_timings` it also records CPU seconds for
 OutputSession preparation, mask/lookahead/rollback and matcher accept/discard. Rolled-back lookahead is
 work already paid and its counts are not rolled back. The three HTTP entries and the inference bench
 enable these timings.
