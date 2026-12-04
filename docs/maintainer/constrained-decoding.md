@@ -172,9 +172,11 @@ part (1.0-1.15 s for a new 20-tool set against 0.2 s of its 2K-token prefill, ca
 Qwen tool grammar still held its tools; since 2026-12-03 a tool set compiles only its strict tools'
 values grammar, and since 2026-12-04 a tool request no session grammar at all, section 4.3), then
 runs on one of the compiler's two workers (`text::GrammarCompiler::Compile::Deferred`) while the
-request is admitted and prefilled; the request's first mask waits for it. A cache hit, an assistant
-continuation (checked against the grammar during submit) and a key another request is compiling take
-the synchronous path. Strict tools' argument-representation analysis is request preparation and uses
+request is admitted and prefilled; the request's first mask waits for it. A request whose key another
+request's deferred compile has taken (queued for a worker or running) shares that compile: its first mask
+waits for it, and it reports `waited` and no compile time of its own. A cache hit and an assistant
+continuation (checked against the grammar during submit) take the synchronous path, which also waits for
+such a shared compile. Strict tools' argument-representation analysis is request preparation and uses
 the same schema reduction as the grammar.
 
 Where the first mask is filled decides the overlap: both families fill it once the prompt's last pass
@@ -243,7 +245,10 @@ key on kind, source text and model framing; choice uses the normalized literal s
 validation, conversion and framing run on the submit thread and only the vocabulary compilation on the
 worker; on a synchronous miss they all happen inside the same bounded build. A hit does not parse or
 convert again (the vendored compiler's `HasCachedGrammar` tells a hit or an in-flight key from a miss
-without building). Continuation bytes only initialize the matcher.
+without building). The library's in-flight entry exists only once a worker starts the compile, so the
+compiler also keeps each deferred compile's key from the moment it is queued until the cache holds the
+result: a request in that window shares the compile instead of building the key again and reporting a
+build of its own. Continuation bytes only initialize the matcher.
 
 The default compile-cache budget is 256 MiB, the Engine startup option `grammar_cache_bytes`. It bounds
 the compiled results the cache keeps; objects still used by requests outlive eviction, so it is not a

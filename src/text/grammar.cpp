@@ -214,6 +214,13 @@ struct DeferredGrammar {
     ConstraintCacheAccess cache;
 };
 
+// The deferred compile a request takes: its own, or one another request's compile of the same key that is still
+// queued or running, which it shares (joined: it reports waited and no compile time of its own).
+struct Deferral {
+    std::shared_future<DeferredGrammar> compile;
+    bool joined = false;
+};
+
 class GrammarCompiler::Impl {
 public:
     // The workers deferred compiles run on: the vendored compiler admits two cold compiles at once.
@@ -236,13 +243,31 @@ public:
         // Compiles still queued are destroyed unrun: their sessions see a broken promise.
     }
 
-    // Compiles `grammar` (already built and validated) under `key` on a worker. A compile error
-    // the library reports becomes a RequestError of `error_kind` when one is given, as compile()'s
-    // own path reports it.
-    std::shared_future<DeferredGrammar> defer(std::string key, xgrammar::Grammar grammar,
-                                              std::optional<RequestErrorKind> error_kind) {
+    // A deferred compile of `key`: the one another request's compile of the key is (queued or on a worker), shared;
+    // nullopt when the cache holds the key (a hit, or a synchronous compile in flight), for the caller's synchronous
+    // path; else a new one of build()'s grammar, built and validated here on the caller's thread. The library's own
+    // in-flight entry exists only once a worker starts the compile; `running` covers the queued wait as well, so a
+    // key is never compiled twice and only its first request reports a build. A compile error the library reports
+    // becomes a RequestError of `error_kind` when one is given, as compile()'s own path reports it.
+    std::optional<Deferral> defer(const std::string& key, const std::function<xgrammar::Grammar()>& build,
+                                  std::optional<RequestErrorKind> error_kind) {
+        {
+            std::lock_guard lock(jobs_mutex);
+            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second, true}; }
+            if (compiler.HasCachedGrammar(key)) { return std::nullopt; }
+        }
+        auto grammar = build(); // outside the lock: an error leaves nothing behind
         std::packaged_task<DeferredGrammar()> job(
-            [this, key = std::move(key), grammar = std::move(grammar), error_kind]() {
+            [this, key, grammar = std::move(grammar), error_kind]() {
+                // Once the cache holds the result (or the compile failed), later requests of the key read the cache.
+                struct Finished {
+                    Impl& impl;
+                    const std::string& key;
+                    ~Finished() {
+                        std::lock_guard lock(impl.jobs_mutex);
+                        impl.running.erase(key);
+                    }
+                } finished{*this, key};
                 const auto started = std::chrono::steady_clock::now();
                 xgrammar::CompilationCacheAccess access;
                 auto compiled = [&] {
@@ -262,13 +287,37 @@ public:
         {
             std::lock_guard lock(jobs_mutex);
             if (stopping) { throw std::logic_error("grammar compiler is stopping"); }
+            // Another request may have taken the key while this one built its grammar.
+            if (const auto found = running.find(key); found != running.end()) { return Deferral{found->second, true}; }
+            if (compiler.HasCachedGrammar(key)) { return std::nullopt; }
+            running.emplace(key, result);
             jobs.push_back(std::move(job));
             if (workers.size() < kWorkers && jobs.size() > idle) {
                 workers.emplace_back([this] { work(); });
             }
         }
         jobs_ready.notify_one();
-        return result;
+        return Deferral{std::move(result), false};
+    }
+
+    // The synchronous path: `key` compiled now, waiting for the deferred compile of it another request runs if there
+    // is one (waited), else through the library's cache.
+    xgrammar::CompiledGrammar compile_now(const std::string& key, const std::function<xgrammar::Grammar()>& build,
+                                          ConstraintCacheAccess& access) {
+        std::shared_future<DeferredGrammar> shared;
+        {
+            std::lock_guard lock(jobs_mutex);
+            if (const auto found = running.find(key); found != running.end()) { shared = found->second; }
+        }
+        if (shared.valid()) {
+            auto compiled = shared.get().grammar;
+            access        = ConstraintCacheAccess::Waited;
+            return compiled;
+        }
+        xgrammar::CompilationCacheAccess library;
+        auto compiled = compiler.CompileCachedGrammar(key, build, &library);
+        access        = cache_access(library);
+        return compiled;
     }
 
     std::shared_ptr<const std::vector<std::string>> vocab;
@@ -304,6 +353,8 @@ private:
     std::mutex jobs_mutex;
     std::condition_variable jobs_ready;
     std::deque<std::packaged_task<DeferredGrammar()>> jobs;
+    // The deferred compiles queued or running, by key, until the cache holds their result.
+    std::unordered_map<std::string, std::shared_future<DeferredGrammar>> running;
     std::size_t idle = 0;
     bool stopping    = false;
     std::vector<std::thread> workers;
@@ -314,8 +365,10 @@ public:
     Impl(const xgrammar::CompiledGrammar& grammar, int vocab)
         : matcher(std::in_place, grammar), vocabulary(vocab), words((vocab + 31) / 32) {}
 
-    Impl(std::shared_future<DeferredGrammar> compile, int vocab)
-        : deferred(std::move(compile)), vocabulary(vocab), words((vocab + 31) / 32) {}
+    Impl(Deferral compile, int vocab)
+        : deferred(std::move(compile.compile)), joined(compile.joined), vocabulary(vocab), words((vocab + 31) / 32) {
+        observed.cache = joined ? ConstraintCacheAccess::Waited : ConstraintCacheAccess::Built;
+    }
 
     // A native session (GrammarCompiler::native_session): no matcher, the companion reads the whole output.
     Impl(std::unique_ptr<GrammarStateConstraint> reader, int vocab)
@@ -324,6 +377,7 @@ public:
     std::optional<xgrammar::GrammarMatcher> matcher;
     // A deferred compile until the matcher exists (or the compile failed).
     std::shared_future<DeferredGrammar> deferred;
+    bool joined = false; // the deferred compile is another request's
     std::exception_ptr failure;
     int vocabulary;
     std::size_t words;
@@ -351,8 +405,10 @@ public:
             if (!native && !matcher) {
                 const DeferredGrammar& done = deferred.get();
                 matcher.emplace(done.grammar);
-                observed.cache = done.cache;
-                if (observed.timings_collected) { observed.compile_seconds = done.seconds; }
+                if (!joined) {
+                    observed.cache = done.cache;
+                    if (observed.timings_collected) { observed.compile_seconds = done.seconds; }
+                }
             }
             if (companion) { companion->prepare(); }
             prepared = true;
@@ -410,10 +466,13 @@ public:
 class GrammarPart::Impl {
 public:
     Impl(const xgrammar::CompiledGrammar& compiled, int vocab) : grammar(compiled), vocabulary(vocab) {}
-    Impl(std::shared_future<DeferredGrammar> compile, int vocab) : deferred(std::move(compile)), vocabulary(vocab) {}
+    Impl(Deferral compile, int vocab)
+        : deferred(std::move(compile.compile)), joined(compile.joined), vocabulary(vocab),
+          cache(joined ? ConstraintCacheAccess::Waited : ConstraintCacheAccess::Built) {}
 
     std::optional<xgrammar::CompiledGrammar> grammar;
     std::shared_future<DeferredGrammar> deferred; // until the deferred compile is taken up
+    bool joined = false;                          // the deferred compile is another request's
     std::exception_ptr failure;
     int vocabulary;
     ConstraintCacheAccess cache = ConstraintCacheAccess::Hit;
@@ -425,8 +484,10 @@ public:
         try {
             const DeferredGrammar& done = deferred.get();
             grammar.emplace(done.grammar);
-            cache   = done.cache;
-            seconds = done.seconds;
+            if (!joined) {
+                cache   = done.cache;
+                seconds = done.seconds;
+            }
         } catch (...) {
             failure  = std::current_exception();
             deferred = {};
@@ -529,15 +590,16 @@ GrammarCompiler::compile_model(std::string_view identity,
     };
     const int vocabulary = static_cast<int>(impl_->vocab->size());
     std::unique_ptr<GrammarSession::Impl> session;
-    if (mode == Compile::Deferred && continuation.empty() && !impl_->compiler.HasCachedGrammar(key)) {
-        session = std::make_unique<GrammarSession::Impl>(impl_->defer(key, framed(), std::nullopt),
-                                                         vocabulary);
-        session->observed.cache = ConstraintCacheAccess::Built;
-    } else {
-        xgrammar::CompilationCacheAccess access;
-        auto compiled = impl_->compiler.CompileCachedGrammar(key, framed, &access);
+    if (mode == Compile::Deferred && continuation.empty()) {
+        if (auto deferral = impl_->defer(key, framed, std::nullopt)) {
+            session = std::make_unique<GrammarSession::Impl>(std::move(*deferral), vocabulary);
+        }
+    }
+    if (!session) {
+        ConstraintCacheAccess access;
+        auto compiled = impl_->compile_now(key, framed, access);
         session       = std::make_unique<GrammarSession::Impl>(compiled, vocabulary);
-        session->observed.cache = cache_access(access);
+        session->observed.cache = access;
     }
     session->companion = std::move(companion);
     // A continuation is read now, by the companion's own grammars too.
@@ -593,15 +655,16 @@ std::shared_ptr<GrammarPart> GrammarCompiler::compile_part(std::string_view iden
                                                            Compile mode) {
     const std::string key = "part:" + std::string(identity);
     const int vocabulary  = static_cast<int>(impl_->vocab->size());
-    if (mode == Compile::Deferred && !impl_->compiler.HasCachedGrammar(key)) {
-        auto part   = std::make_unique<GrammarPart::Impl>(impl_->defer(key, build(), std::nullopt), vocabulary);
-        part->cache = ConstraintCacheAccess::Built;
-        return std::shared_ptr<GrammarPart>(new GrammarPart(std::move(part)));
+    if (mode == Compile::Deferred) {
+        if (auto deferral = impl_->defer(key, build, std::nullopt)) {
+            return std::shared_ptr<GrammarPart>(
+                new GrammarPart(std::make_unique<GrammarPart::Impl>(std::move(*deferral), vocabulary)));
+        }
     }
-    xgrammar::CompilationCacheAccess access;
-    auto compiled = impl_->compiler.CompileCachedGrammar(key, build, &access);
+    ConstraintCacheAccess access;
+    auto compiled = impl_->compile_now(key, build, access);
     auto part     = std::make_unique<GrammarPart::Impl>(compiled, vocabulary);
-    part->cache   = cache_access(access);
+    part->cache   = access;
     return std::shared_ptr<GrammarPart>(new GrammarPart(std::move(part)));
 }
 
@@ -665,17 +728,16 @@ GrammarCompiler::compile_content(const OutputConstraint& constraint, std::string
             return frame ? frame(grammar) : grammar;
         };
         const int vocabulary = static_cast<int>(impl_->vocab->size());
-        if (mode == Compile::Deferred && continuation.empty() &&
-            !impl_->compiler.HasCachedGrammar(key)) {
-            auto session = std::make_unique<GrammarSession::Impl>(
-                impl_->defer(key, build(), error_kind), vocabulary);
-            session->observed.cache = ConstraintCacheAccess::Built;
-            return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+        if (mode == Compile::Deferred && continuation.empty()) {
+            if (auto deferral = impl_->defer(key, build, error_kind)) {
+                return std::unique_ptr<GrammarSession>(
+                    new GrammarSession(std::make_unique<GrammarSession::Impl>(std::move(*deferral), vocabulary)));
+            }
         }
-        xgrammar::CompilationCacheAccess access;
-        auto compiled = impl_->compiler.CompileCachedGrammar(key, build, &access);
+        ConstraintCacheAccess access;
+        auto compiled = impl_->compile_now(key, build, access);
         auto session  = std::make_unique<GrammarSession::Impl>(compiled, vocabulary);
-        session->observed.cache = cache_access(access);
+        session->observed.cache = access;
         if (!continuation.empty() && !session->matcher->AcceptString(std::string(continuation))) {
             throw std::invalid_argument("assistant continuation is not a prefix of the grammar");
         }

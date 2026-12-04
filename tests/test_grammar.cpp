@@ -376,6 +376,45 @@ void check_deferred_compile() {
     }
     const int large_eos = static_cast<int>(large.size());
     large.emplace_back();
+
+    // A request of a grammar whose deferred compile another request started shares that compile, whether it still
+    // waits for a worker or runs: one build, reported by the first request only; the second reports no build and no
+    // compile time of its own, at once and once taken up, and reads the same masks. Before, a compile still queued
+    // was started again and both requests reported a build.
+    {
+        infernix::text::GrammarCompiler sharing(large, {large_eos}, 64 * 1024 * 1024);
+        // Two slow compiles hold both workers, so the shared one is still queued when its second request arrives.
+        std::vector<std::unique_ptr<infernix::text::GrammarSession>> busy;
+        for (int i = 0; i < 2; ++i) {
+            busy.push_back(sharing.compile(
+                infernix::OutputConstraint::grammar("root ::= \"b" + std::to_string(i) + "\" [a-z]{1,8}"), {}, {},
+                Compile::Deferred));
+        }
+        const auto constraint = infernix::OutputConstraint::grammar("root ::= \"s\" [a-z]{1,8}");
+        auto first            = sharing.compile(constraint, {}, {}, Compile::Deferred);
+        auto second           = sharing.compile(constraint, {}, {}, Compile::Deferred);
+        first->observe(true, 0.0);
+        second->observe(true, 0.0);
+        // The second request normally shares the queued compile (waited); a thread descheduled until that compile
+        // ended would find it cached (a hit). Neither is a build.
+        require(first->observation().cache == infernix::ConstraintCacheAccess::Built,
+                "the first request of a new grammar did not report its build");
+        require(second->observation().cache != infernix::ConstraintCacheAccess::Built,
+                "a request sharing another's queued compile reported a build");
+        consume(*first, "s");
+        consume(*second, "s");
+        require(mask(*first) == mask(*second), "a shared deferred compile changed a mask");
+        require(first->observation().cache == infernix::ConstraintCacheAccess::Built &&
+                    first->observation().compile_seconds > 0.0,
+                "the compiling request lost its build or its compile time");
+        require(second->observation().cache != infernix::ConstraintCacheAccess::Built &&
+                    second->observation().compile_seconds == 0.0,
+                "a request sharing another's compile reported a build or its compile time");
+        auto later = sharing.compile(constraint, {}, {}, Compile::Deferred);
+        require(!later->pending() && later->observation().cache == infernix::ConstraintCacheAccess::Hit,
+                "a request after the shared compile ended did not hit the cache");
+    }
+
     std::vector<std::unique_ptr<infernix::text::GrammarSession>> orphans;
     {
         infernix::text::GrammarCompiler stopping(large, {large_eos}, 64 * 1024 * 1024);
