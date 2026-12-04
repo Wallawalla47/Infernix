@@ -62,6 +62,12 @@ struct GenerationOutcome {
     bool ablated = false;
     infernix::PrefixReusePath prefix_reuse_path = infernix::PrefixReusePath::Root;
     infernix::GenerationTimings timings;
+    // A response that continued after server-side tools (combine_round_outcomes): the intervals between successive
+    // output tokens inside its generations, each generation's tokens minus one, summed. timings.generation_wall_seconds
+    // is those generations' summed walls, so the time a tool round takes between two generations is neither in the
+    // wall nor an interval. Unset for one generation, whose intervals are its completion tokens minus one
+    // (output_token_intervals).
+    std::optional<std::uint32_t> merged_output_intervals;
     infernix::GenerationEngineTiming engine_timing;
     std::optional<infernix::GenerationFirstOutputTiming> first_output_timing;
     infernix::GenerationSchedulingStats scheduling;
@@ -113,9 +119,15 @@ request_error_to_api_error(const infernix::RequestError& exception,
                            std::span<const std::string> tool_schema_params = {},
                            std::uint32_t retry_after_seconds               = 0);
 
+// The intervals between the outcome's successive output tokens that its generation wall
+// (GenerationTimings::generation_wall_seconds) spans: completion tokens minus one, or for a response that continued
+// after server-side tools the sum inside its generations (GenerationOutcome::merged_output_intervals).
+[[nodiscard]] std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept;
+
 // The outcome's time per output token: the wall time from its first output token to its last
-// (GenerationTimings::generation_wall_seconds) over the intervals between its output tokens (completion tokens minus
-// one). None for fewer than two output tokens, or when all of them came in one commit.
+// (GenerationTimings::generation_wall_seconds) over the intervals between its output tokens (output_token_intervals);
+// for a response that continued after server-side tools, its generations' walls over their intervals, the tool
+// rounds between them in neither. None for fewer than two output tokens, or when all of them came in one commit.
 [[nodiscard]] std::optional<double> time_per_output_token(const GenerationOutcome& outcome) noexcept;
 
 // GenerationOutcome::prefilled_tokens of one generation: its computed prefill, or for a request the gate cut its stock

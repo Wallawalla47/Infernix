@@ -139,12 +139,11 @@ ConsoleRequestSample make_console_request_sample(const GenerationOutcome& outcom
         // The prompt past the cache, both passes of a request the ablation gate cut: the work prefill_seconds timed.
         .computed_prefill_tokens = outcome.prefilled_tokens,
         .prefill_seconds         = outcome.timings.prefill_seconds,
-        // The first output token comes from prefill; the decode rate covers the rest, as the
+        // Each generation's first output token comes from prefill; the decode rate covers the rest
+        // (output_token_intervals: one fewer per generation of a response that ran server-side tools), as the
         // request-done record does. The time is this request's share of each batched decode unit,
         // so the summed rate is aggregate throughput, not the per-stream rate the record prints.
-        .decode_tokens = outcome.completion_tokens > 0
-                             ? static_cast<std::uint64_t>(outcome.completion_tokens - 1)
-                             : 0,
+        .decode_tokens = output_token_intervals(outcome),
         // Each round's elapsed time over this request's share of it is that round's batch size, so
         // the summed ratio weighs each round's batch by its duration.
         .decode_seconds       = outcome.timings.decode_share_seconds,

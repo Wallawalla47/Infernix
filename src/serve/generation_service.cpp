@@ -57,9 +57,15 @@ struct ScoreQueue {
     std::uint64_t next = 0;
 };
 
+std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept {
+    if (outcome.merged_output_intervals) { return *outcome.merged_output_intervals; }
+    return outcome.completion_tokens > 1 ? static_cast<std::uint32_t>(outcome.completion_tokens - 1) : 0;
+}
+
 std::optional<double> time_per_output_token(const GenerationOutcome& outcome) noexcept {
-    if (outcome.completion_tokens < 2 || !(outcome.timings.generation_wall_seconds > 0.0)) { return std::nullopt; }
-    return outcome.timings.generation_wall_seconds / static_cast<double>(outcome.completion_tokens - 1);
+    const std::uint32_t intervals = output_token_intervals(outcome);
+    if (intervals == 0 || !(outcome.timings.generation_wall_seconds > 0.0)) { return std::nullopt; }
+    return outcome.timings.generation_wall_seconds / static_cast<double>(intervals);
 }
 
 std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) noexcept {

@@ -224,8 +224,8 @@ OperationalRecord render_request_done(const RequestLogContext& context,
                                       const GenerationOutcome& outcome) {
     // The prefill rate's work: the prompt past the cache, both passes of a request the ablation gate cut.
     const double computed_prefill_tokens = static_cast<double>(outcome.prefilled_tokens);
-    const double decode_tokens =
-        outcome.completion_tokens > 0 ? static_cast<double>(outcome.completion_tokens - 1) : 0.0;
+    // Each generation's first output token comes from prefill (output_token_intervals).
+    const double decode_tokens = static_cast<double>(output_token_intervals(outcome));
     std::ostringstream out;
     out << "req#" << context.id << " done | " << protocol_name(context.protocol) << " | ";
     if (outcome.tool_calls.empty()) {

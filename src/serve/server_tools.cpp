@@ -9,6 +9,9 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
                                          GenerationOutcome final_round) {
     if (rounds.empty()) { return final_round; }
     GenerationOutcome total = std::move(final_round);
+    // Each generation's wall spans only its own output tokens, so the summed walls cover each generation's
+    // intervals and none across a tool round.
+    std::uint32_t intervals = output_token_intervals(total);
     std::vector<infernix::TokenId> generated;
     std::vector<infernix::SpeculativeStats::RoundStep> steps; // the earlier generations' rounds, in order
     const auto add_counts = [](std::vector<std::uint64_t>& into, const std::vector<std::uint64_t>& from) {
@@ -50,6 +53,7 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         total.timings.decode_share_seconds += earlier.timings.decode_share_seconds;
         total.timings.prompt_wall_seconds += earlier.timings.prompt_wall_seconds;
         total.timings.generation_wall_seconds += earlier.timings.generation_wall_seconds;
+        intervals += output_token_intervals(earlier);
         // The longest pause inside any one generation (the time a server-side tool round takes between two
         // generations is not an output pause of either).
         if (earlier.timings.max_output_gap_seconds) {
@@ -93,6 +97,7 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
     total.generated_token_ids = std::move(generated);
     steps.insert(steps.end(), total.speculative.round_steps.begin(), total.speculative.round_steps.end());
     total.speculative.round_steps = std::move(steps);
+    total.merged_output_intervals = intervals;
     return total;
 }
 
