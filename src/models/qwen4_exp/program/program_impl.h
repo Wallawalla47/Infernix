@@ -4395,6 +4395,9 @@ public:
                                    : code == ops::offloaded_moe::kErrorFetchStalled ? "the SSD expert tier's read agent did not land a record within its bound"
                                                                                      : "an expert record could not be read (" +
                                                                                        std::generic_category().message(static_cast<int>(code)) + ")";
+        if (code == ops::offloaded_moe::kErrorFetchStalled && tier_) {
+            if (const std::string report = tier_->fetch_stall_report(); !report.empty()) { what += " [" + report + "]"; }
+        }
         throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next layer " + std::to_string(value >> 16U) + ": " + what);
     }
 

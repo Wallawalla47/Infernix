@@ -418,6 +418,12 @@ public:
     // while it runs. Its pending and later demands then fail at once instead of waiting, and the
     // caller treats the tier as failed.
     [[nodiscard]] std::string failure() const;
+    // For kErrorFetchStalled's message (empty without a fetch channel): the channel's words (FetchChannel::describe),
+    // and while the current request has stayed open past kFetchStallReport with records not landed, the agent's view
+    // of it (refreshed every kFetchStallReport): the first unlanded record's ticket, the waiting queue, the ring and
+    // its holders, the round and the reads in flight. The SSD tier's fetch stall (2026-12-04, about 1 in 40 C = 2
+    // bench reps, its cause not established) is to say which part failed.
+    [[nodiscard]] std::string fetch_stall_report() const;
     // Test seam: the agent thread stops as on an error of its read queue, with `why` as failure() (non-empty), the
     // reads it has issued left in flight.
     void stop_agent_for_test(std::string why);
@@ -654,6 +660,7 @@ private:
     bool stop_ = false;
     std::string agent_failure_; // non-empty once the agent thread has stopped on an error
     std::string agent_abort_;   // stop_agent_for_test: the agent throws it at its next turn
+    std::string fetch_stall_report_; // fetch_stall_report
     std::vector<std::uint32_t> new_demands_; // ticket indices
     std::vector<RingSlot> ring_;             // free ring slots of this round, taken from the back
     std::deque<std::uint32_t> holding_;      // tickets holding a ring slot, oldest first

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace infernix::ops::offloaded_moe {
 namespace {
@@ -111,5 +112,15 @@ std::uint32_t FetchChannel::consumed() const noexcept {
 }
 
 void FetchChannel::beat() noexcept { *reinterpret_cast<volatile std::uint32_t*>(heartbeat_) = ++beat_; }
+
+std::string FetchChannel::describe() const {
+    const auto word = [](const auto& w) { return *reinterpret_cast<const volatile std::remove_reference_t<decltype(w)>*>(&w); };
+    const std::uint64_t consumed = *reinterpret_cast<const volatile std::uint64_t*>(consumed_);
+    return "device request " + std::to_string(word(request_->sequence)) + " (layer " + std::to_string(word(request_->layer)) +
+           ", " + std::to_string(word(request_->count)) + " records); response " + std::to_string(word(response_->sequence)) +
+           " (" + std::to_string(word(response_->landed)) + " landed, status " + std::to_string(word(response_->status)) +
+           "); consumed " + std::to_string(static_cast<std::uint32_t>(consumed)) + " of request " +
+           std::to_string(static_cast<std::uint32_t>(consumed >> 32U));
+}
 
 } // namespace infernix::ops::offloaded_moe
