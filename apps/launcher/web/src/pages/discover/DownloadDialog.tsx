@@ -96,7 +96,8 @@ function hasDrafterFor(entry: CatalogEntry, library: Library | undefined): boole
   return library.drafters.some(
     (drafter) =>
       drafter.file_name.toLowerCase().startsWith(name) ||
-      (entry.family === "qwen3.8-flash-next" && drafter.target_architecture === "Qwen4ExpForCausalLM"),
+      (entry.family === "qwen3.8-flash-next" && drafter.target_architecture === "Qwen4ExpForCausalLM") ||
+      (entry.family === "qwen4-35b-a3b" && drafter.target_architecture === "Qwen4MoeForCausalLM"),
   );
 }
 

@@ -480,6 +480,43 @@ void test_library() {
     check(!has_flag(args, "--host-context-mib"), "Flash-Next sizes its own Host tier");
     check(default_alias(scan, model) == "Next", "the alias drops the part numbering");
 
+    {
+        // Qwen4-35B-A3B (Qwen4MoeForCausalLM, qwen4_moe_text): its routed experts stay resident, so it is its own family
+        // with an automatic context; it needs an n-gram volume and takes a companion drafter as Flash-Next does.
+        Json q35_directory  = flash_next_directory();
+        Json& text          = q35_directory["components"]["text"]["config"];
+        text["model_type"]  = "qwen4_moe_text";
+        text["hidden_size"] = 2048;
+        text["num_hidden_layers"]               = 40;
+        text["num_experts"]                     = 256;
+        q35_directory["components"]["dflash2"] = {{"config", Json::object()}, {"target", "text"}};
+        q35_directory["metadata"]              = {{"name", "Qwen4-35B-A3B-NVFP4-Dense8-Infernix"}};
+        const ParsedEntry q35 = parse_artifact_directory("Z:/models/q35.infernix", id, q35_directory, 4096);
+        check(q35.model && q35.model->family == "qwen4-35b-a3b" && q35.model->family_label == "Qwen4-35B-A3B" &&
+                  q35.model->architecture == "Qwen4MoeForCausalLM" && model_kind(*q35.model) == ModelKind::FlashNext &&
+                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && q35.model->accepts_draft_model &&
+                  q35.model->has_dflash2 && q35.model->has_mtp,
+              "Qwen4-35B-A3B: its own family, resident experts, bundled drafters");
+        if (q35.model) {
+            const ScannedModel& q35_model = *q35.model;
+            LibraryScan q35_scan;
+            q35_scan.models.push_back(q35_model);
+            const Args q35_args = default_args(q35_scan, q35_model);
+            check(contains(q35_args, {"--max-context", "auto"}) && supports_context_auto(q35_model),
+                  "the 35B's context is the server's to size");
+            check(contains(q35_args, {"--spec", "auto"}), "the 35B drafts with what it bundles");
+            const std::vector<std::string> specs = spec_values(q35_model);
+            check(std::find(specs.begin(), specs.end(), "dflash2") != specs.end() &&
+                      std::find(specs.begin(), specs.end(), "mtp") != specs.end(),
+                  "the 35B offers its bundled drafters");
+            check(!supports_option(q35_model, "--expert-a4-activations") &&
+                      !supports_option(q35_model, "--a16-activations") && !supports_option(q35_model, "--a8-activations"),
+                  "the 35B's experts already run 16-bit, and its W4A4 and W4A8 routes are not built");
+            check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
+                  "the 35B takes the Qwen4Exp options");
+        }
+    }
+
     ScannedModel dense;
     dense.key          = "ff";
     dense.path         = "Z:/models/qwen3_8_27b_nvfp4.ninfer";

@@ -564,10 +564,15 @@ const THINKING: FormSection = {
       unsetLabel: "off (default)",
     },
     {
-      kind: "switch",
+      kind: "select",
       flag: "--tolerant-tool-calls",
       label: "Tolerant tool calls",
-      help: "Recover complete tool calls cut by a malformed wrapper, a trailing suffix or the output budget, and calls stranded in unclosed thinking.",
+      help: "On: recover complete tool calls cut by a malformed wrapper, a trailing suffix or the output budget, and calls stranded in unclosed thinking. Off: strict; Qwen4-35B-A3B then reads its calls exactly as its release's reference parser does.",
+      options: [
+        { value: "on", label: "on" },
+        { value: "off", label: "off" },
+      ],
+      unsetLabel: "model default (on for Qwen4-35B-A3B, off otherwise)",
     },
     {
       kind: "select",

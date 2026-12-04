@@ -112,6 +112,8 @@ bool takes_a16(const ScannedModel& model) {
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");
     case ModelKind::FlashNext: {
+        // Qwen4-35B-A3B's experts run 16-bit unless --expert-a4-activations asks for W4A4 (its recipes' default).
+        if (model.family == "qwen4-35b-a3b") { return false; }
         const std::string named = recipe_of(model) + " " + lower(model.name);
         return contains_text(formats, "nvfp4") && !fp4_local(model) && !contains_text(named, "orcarouter") &&
                !contains_text(named, "uncensored");
@@ -128,7 +130,7 @@ ModelKind model_kind(const ScannedModel& model) {
     if (model.model_type == "qwen3_5_moe_text") {
         return model.offloaded_experts ? ModelKind::Qwen35MoeOffloaded : ModelKind::Qwen35Moe;
     }
-    if (model.model_type == "qwen4_exp_text") { return ModelKind::FlashNext; }
+    if (model.model_type == "qwen4_exp_text" || model.model_type == "qwen4_moe_text") { return ModelKind::FlashNext; }
     if (model.model_type == "inkling2_loop_text") { return ModelKind::Inkling2; }
     return ModelKind::Unknown;
 }
@@ -138,6 +140,9 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (kind == ModelKind::Unknown) { return true; }
     if (flag == "--expert-a4-activations") { return kind == ModelKind::FlashNext && fp4_local(model); }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    // Qwen4-35B-A3B has no 8-bit activation route yet (its experts' W4A8 kernels are qualified at Flash-Next's width
+    // only), so the Engine refuses the option there.
+    if (flag == "--a8-activations" && model.family == "qwen4-35b-a3b") { return false; }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).
@@ -163,8 +168,8 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
 }
 
 bool supports_context_auto(const ScannedModel& model) {
-    const ModelKind kind = model_kind(model);
-    return kind == ModelKind::Unknown || (!model.offloaded_experts && kind != ModelKind::FlashNext);
+    // Resident experts (Qwen4-35B-A3B's) leave the KV pool all the VRAM it may take.
+    return model_kind(model) == ModelKind::Unknown || !model.offloaded_experts;
 }
 
 std::vector<std::string> strip_unsupported_options(Args& args, const ScannedModel& model, const TakesValue& takes_value) {

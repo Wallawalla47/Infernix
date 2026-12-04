@@ -5,6 +5,7 @@
 export type UnixMs = number;
 
 export type ModelFamily =
+  | "qwen4-35b-a3b"
   | "qwen3.8-flash-next"
   | "qwen3.5-122b-a10b"
   | "qwen3.6-35b-a3b"
@@ -216,7 +217,7 @@ export interface ModelArtifact {
     context_auto: boolean;
   };
   offloaded_experts: boolean;
-  /** Qwen3.8-Flash-Next: needs an n-gram volume and takes --draft-model. */
+  /** Qwen3.8-Flash-Next and Qwen4-35B-A3B: need an n-gram volume and take --draft-model. */
   needs_ngram_volume: boolean;
   /** Takes a drafter artifact (--draft-model): Flash-Next a DFlash2 companion, the Qwen3.8-27B a DSpine drafter. */
   accepts_draft_model: boolean;

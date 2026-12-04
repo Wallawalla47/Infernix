@@ -102,6 +102,7 @@ std::uint32_t row_bytes_for(std::string_view format, std::uint32_t width) {
 
 std::string architecture_for(std::string_view model_type) {
     if (model_type == "qwen4_exp_text") { return "Qwen4ExpForCausalLM"; }
+    if (model_type == "qwen4_moe_text") { return "Qwen4MoeForCausalLM"; }
     if (model_type == "qwen3_5_moe_text") { return "Qwen3_5MoeForCausalLM"; }
     if (model_type == "qwen3_5_text") { return "Qwen3_5ForCausalLM"; }
     if (model_type == "inkling2_loop_text") { return "Inkling2LoopForCausalLM"; }
@@ -116,6 +117,17 @@ void classify_family(ScannedModel& model) {
         model.family              = "qwen3.8-flash-next";
         model.family_label        = "Qwen3.8-Flash-Next";
         model.offloaded_experts   = true;
+        model.needs_ngram_volume  = true;
+        model.accepts_draft_model = true;
+        return;
+    }
+    if (model.model_type == "qwen4_moe_text") {
+        // Qwen4-35B-A3B (Qwen4MoeForCausalLM, the Qwen4Exp implementation): its routed experts fit the card beside the
+        // dense weights, so the Engine keeps them resident (construct_qwen4_exp: resident_expert_banks) and every KV
+        // page stays on the GPU.
+        model.family              = "qwen4-35b-a3b";
+        model.family_label        = "Qwen4-35B-A3B";
+        model.offloaded_experts   = false;
         model.needs_ngram_volume  = true;
         model.accepts_draft_model = true;
         return;

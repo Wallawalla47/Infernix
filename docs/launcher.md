@@ -301,7 +301,7 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 
 | Family | Default launch parameters |
 |---|---|
-| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
+| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
 | Qwen3.8-Flash-Next | `--max-context 262144 --lm-head-draft`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
 | Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below); `--lm-head-draft` except on the NVFP4 conversions, whose DFlash2 drafts from the screened full head |
 | Qwen3.6-27B, Qwen3.6-35B-A3B | `--lm-head-draft` where the artifact has a proposal head; the 27B's context as for Qwen3.8-27B |

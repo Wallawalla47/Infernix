@@ -22,7 +22,8 @@ enum class ModelKind {
     Qwen35Dense,        // qwen3_5_text: the 27Bs
     Qwen35Moe,          // qwen3_5_moe_text with resident experts: the 35B-A3B
     Qwen35MoeOffloaded, // qwen3_5_moe_text with offloaded experts: the 122B-A10B
-    FlashNext,          // qwen4_exp_text
+    FlashNext,          // the Qwen4Exp implementation: qwen4_exp_text (Qwen3.8-Flash-Next, offloaded experts) and
+                        // qwen4_moe_text (Qwen4-35B-A3B, resident experts)
     Inkling2,           // inkling2_loop_text
     Unknown,
 };
