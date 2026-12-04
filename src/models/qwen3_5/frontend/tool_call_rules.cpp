@@ -61,9 +61,59 @@ void clear(std::span<std::uint32_t> mask, std::int32_t token) noexcept {
     mask[static_cast<std::size_t>(token) / 32] &= ~(1U << (static_cast<std::uint32_t>(token) % 32));
 }
 
-// The constrained tool route's reading of the output, beside the grammar's matcher, which reads the reasoning and the
-// free text or JSON answer and lets the calls through as any tokens (tool_grammar.cpp): the reasoning with
-// ReasoningCursor and the calls with CallFraming. In the calls it holds the decoder's decisions on names
+// The masks the tool route starts from, one set per vocabulary (and call token, close token and turn's end), shared by
+// every request: the output's free text and the calls' base (every token with bytes, the `<tool_call>` token among
+// them, and the turn's end tokens; the other tokens without bytes are never written), the reasoning (every token with
+// bytes and the close token, but the withheld `<tool_call>` token; the turn cannot end there), and from each byte of
+// the separator after the close on, the tokens that spell a prefix of its rest and those that spell its whole rest and
+// go on into the answer (separator_allows()).
+struct ToolMasks {
+    std::vector<std::uint32_t> text;
+    std::vector<std::uint32_t> reasoning;
+    std::vector<std::vector<std::int32_t>> separator; // per byte of the separator read: its rest's prefixes
+    std::vector<std::vector<std::int32_t>> crossing;  // per byte of the separator read: its rest, then more bytes
+};
+
+std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>& vocabulary, std::int32_t tool_call,
+                                                 std::optional<std::int32_t> close, const std::vector<std::int32_t>& eos) {
+    auto masks         = std::make_shared<ToolMasks>();
+    const std::size_t words = (vocabulary.size() + 31) / 32;
+    masks->text.assign(words, 0U);
+    for (std::size_t id = 0; id < vocabulary.size(); ++id) {
+        if (!vocabulary[id].empty()) { set(masks->text, static_cast<std::int32_t>(id)); }
+    }
+    masks->reasoning = masks->text;
+    for (const std::int32_t token : eos) {
+        if (token >= 0 && static_cast<std::size_t>(token) < vocabulary.size()) { set(masks->text, token); }
+    }
+    if (close) {
+        set(masks->reasoning, *close);
+        clear(masks->reasoning, tool_call);
+        // The separator's tokens: from `matched` bytes on, a token spelling a prefix of its rest, or its whole rest and
+        // the answer's first bytes.
+        masks->separator.resize(kReasoningCloseSeparator.size());
+        masks->crossing.resize(kReasoningCloseSeparator.size());
+        for (std::size_t matched = 0; matched < kReasoningCloseSeparator.size(); ++matched) {
+            const std::string_view rest = kReasoningCloseSeparator.substr(matched);
+            for (std::size_t id = 0; id < vocabulary.size(); ++id) {
+                const std::string_view bytes = vocabulary[id];
+                if (bytes.empty()) { continue; }
+                if (rest.starts_with(bytes)) {
+                    masks->separator[matched].push_back(static_cast<std::int32_t>(id));
+                } else if (bytes.starts_with(rest)) {
+                    masks->crossing[matched].push_back(static_cast<std::int32_t>(id));
+                }
+            }
+        }
+    }
+    return masks;
+}
+
+// The constrained tool route's reading of the whole output, its session's only reader (a native companion: no grammar
+// matcher): the reasoning with ReasoningCursor (any token with bytes and the close token, never the `<tool_call>` token;
+// then exactly the separator's bytes), the answer (free text: any token with bytes, the turn's end, or the call token;
+// a required call's opening token; a JSON answer read by its own compiled grammar, beside the call token where either
+// may begin) and the calls with CallFraming. In the calls it holds the decoder's decisions on names
 // (call_framing.h: an unknown tool, an empty or repeated parameter, a strict tool's undeclared or out-of-order one end
 // the call) and the route's rules on what the decoder reads anyway: a function name is a prefix of a tool's; a strict
 // call names a parameter after its last one and skips no required one, and closes only after every required one; a
@@ -79,20 +129,23 @@ void clear(std::span<std::uint32_t> mask, std::int32_t token) noexcept {
 // CallFramingTable says how each token reads from the call's framing state (and which tokens leave a value), its name
 // index gives a finite name set's tokens, and the tokens either leaves to the request's state are read here.
 // `quotes`: in the answer's free text, a `<tool_call>` token inside Markdown code is a quoted example
-// (MarkdownCodeTracker, as the parser reads it), so the matcher does not see it and the text goes on; elsewhere it
-// opens a call. Masking the token there instead would change what the model writes.
+// (MarkdownCodeTracker, as the parser reads it): the text goes on; elsewhere it opens a call. Masking the token there
+// instead would change what the model writes.
 class ToolCallRules final : public text::GrammarStateConstraint {
 public:
-    ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::int32_t tool_call,
-                  const text::ReasoningFraming& reasoning, bool combined, bool parallel, bool quotes,
-                  std::shared_ptr<const CallShapes> shapes, std::vector<std::int32_t> eos,
-                  std::shared_ptr<text::GrammarPart> values)
-        : table_(std::move(table)), tool_call_(tool_call), reasoning_close_(reasoning.close_token),
-          body_phase_(combined ? Phase::Branch : Phase::Text), parallel_(parallel), quotes_rule_(quotes),
-          shapes_(std::move(shapes)), eos_(std::move(eos)), values_(std::move(values)) {
+    ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::shared_ptr<const ToolMasks> masks,
+                  std::int32_t tool_call, const text::ReasoningFraming& reasoning, bool combined, bool required,
+                  bool parallel, bool quotes, std::shared_ptr<const CallShapes> shapes, std::vector<std::int32_t> eos,
+                  std::shared_ptr<text::GrammarPart> values, std::shared_ptr<text::GrammarPart> body)
+        : table_(std::move(table)), masks_(std::move(masks)), tool_call_(tool_call),
+          reasoning_close_(reasoning.close_token),
+          body_phase_(required ? Phase::Opening : combined ? Phase::Branch : Phase::Text), parallel_(parallel),
+          quotes_rule_(quotes), shapes_(std::move(shapes)), eos_(std::move(eos)), values_(std::move(values)),
+          body_(std::move(body)) {
         if (reasoning_close_ && reasoning.separator != kReasoningCloseSeparator) {
             throw std::invalid_argument("the tool grammar's reasoning separator is not Qwen's");
         }
+        if (combined && !body_) { throw std::logic_error("a JSON answer beside the calls needs its grammar"); }
         cursor_.phase     = reasoning_close_ ? Phase::Reasoning : body_phase_;
         cursor_.reasoning = ReasoningCursor(reasoning_close_.has_value());
         committed_        = {cursor_, names_};
@@ -102,15 +155,69 @@ public:
         }
     }
 
-    [[nodiscard]] bool pending() const noexcept override { return values_ && values_->pending(); }
-    [[nodiscard]] const text::GrammarPart* part() const noexcept override { return values_.get(); }
+    [[nodiscard]] bool native() const noexcept override { return true; }
+    [[nodiscard]] bool pending() const noexcept override {
+        return (values_ && values_->pending()) || (body_ && body_->pending());
+    }
+    [[nodiscard]] std::vector<const text::GrammarPart*> parts() const override {
+        std::vector<const text::GrammarPart*> out;
+        if (values_) { out.push_back(values_.get()); }
+        if (body_) { out.push_back(body_.get()); }
+        return out;
+    }
     void prepare() override {
         if (values_) { values_->prepare(); }
+        if (body_) { body_->prepare(); }
     }
-    // The calls may end here (the decoder's Complete, or closing lines whose call may close); outside them the matcher
-    // decides.
+    [[nodiscard]] bool terminated() const noexcept override { return cursor_.ended; }
+    // Where the output may end: free text, a whole JSON answer, the calls where the decoder's Complete (or closing lines
+    // whose call may close) lets them end, and after the turn's end.
     [[nodiscard]] bool complete() const noexcept override {
-        return cursor_.phase != Phase::Call || may_end(cursor_);
+        if (cursor_.ended) { return true; }
+        switch (cursor_.phase) {
+        case Phase::Text: return true;
+        case Phase::Body: return body_complete();
+        case Phase::Call: return may_end(cursor_);
+        default: return false;
+        }
+    }
+
+    bool fill(std::span<std::uint32_t> mask) override {
+        if (cursor_.ended) {
+            std::fill(mask.begin(), mask.end(), 0U);
+            return false;
+        }
+        switch (cursor_.phase) {
+        case Phase::Reasoning:
+            if (cursor_.reasoning.reasoning()) {
+                std::copy(masks_->reasoning.begin(), masks_->reasoning.end(), mask.begin());
+            } else {
+                std::fill(mask.begin(), mask.end(), 0U);
+                const std::size_t matched = cursor_.reasoning.matched();
+                for (const std::int32_t token : masks_->separator[matched]) { set(mask, token); }
+                for (const std::int32_t token : masks_->crossing[matched]) {
+                    if (crosses(matched, token, nullptr)) { set(mask, token); }
+                }
+            }
+            return true;
+        case Phase::Opening:
+            std::fill(mask.begin(), mask.end(), 0U);
+            set(mask, tool_call_);
+            return true;
+        case Phase::Text: std::copy(masks_->text.begin(), masks_->text.end(), mask.begin()); return true;
+        case Phase::Branch:
+            body_matcher().fill(mask);
+            set(mask, tool_call_);
+            return true;
+        case Phase::Body:
+            body_matcher().fill(mask);
+            return std::any_of(mask.begin(), mask.end(), [](std::uint32_t word) { return word != 0; });
+        case Phase::Call:
+            std::copy(masks_->text.begin(), masks_->text.end(), mask.begin());
+            filter(mask);
+            return std::any_of(mask.begin(), mask.end(), [](std::uint32_t word) { return word != 0; });
+        }
+        return false;
     }
 
     void filter(std::span<std::uint32_t> mask) override {
@@ -223,6 +330,7 @@ public:
 private:
     enum class Phase : std::uint8_t {
         Reasoning, // the reasoning and the separator after its close (read by ReasoningCursor)
+        Opening,   // a required call's first output token: the `<tool_call>` token
         Branch,    // a combined grammar's first output token: calls or the JSON answer
         Text,      // free text before the first call
         Body,      // the JSON answer
@@ -240,6 +348,7 @@ private:
         bool json                 = false;   // the parameter being read has a JSON value
         bool plain                = true;    // the raw value being read is free text
         std::int32_t value        = -1;      // the matcher of the value the values grammar reads (a slot), or -1
+        bool ended                = false;   // the turn's end token was read
     };
 
     // A token's or a reading's matcher work, undone in order from the end: `steps` accepted by a slot's matcher, or a
@@ -535,25 +644,40 @@ private:
         return quotes_rule_ && token == tool_call_ && cursor.phase == Phase::Text && cursor.code.in_code();
     }
 
+    [[nodiscard]] bool turn_end(std::int32_t token) const noexcept {
+        return std::find(eos_.begin(), eos_.end(), token) != eos_.end();
+    }
+
+    // False (the cursor then undefined) when the output may not take `token` here.
     bool step(Cursor& cursor, Names& names, std::int32_t token, Feed& feed) {
         const std::vector<std::string>& vocabulary = table_->vocabulary();
+        if (cursor.ended || token < 0 || static_cast<std::size_t>(token) >= vocabulary.size()) { return false; }
+        const std::string& bytes = vocabulary[static_cast<std::size_t>(token)];
         if (cursor.phase == Phase::Reasoning) {
-            // The matcher withholds `<tool_call>` in the reasoning and requires the separator after the close. The
-            // companion reads no canonical flag, so only the separator's tokens are read by their bytes.
-            const bool separator         = cursor.reasoning.phase() == ReasoningCursor::Phase::Separator;
-            const std::string_view bytes = separator && token >= 0 && static_cast<std::size_t>(token) < vocabulary.size()
-                                               ? std::string_view(vocabulary[static_cast<std::size_t>(token)])
-                                               : std::string_view{};
-            const ReasoningCursor::Step step = cursor.reasoning.step(token == *reasoning_close_, bytes);
+            if (cursor.reasoning.reasoning()) {
+                // Any token with bytes and the close token, never the withheld `<tool_call>` token (a call written in
+                // the reasoning never runs); the turn cannot end here. Only the close token's identity ends it.
+                if (token == tool_call_ || (bytes.empty() && token != *reasoning_close_)) { return false; }
+                (void)cursor.reasoning.step(token == *reasoning_close_, {});
+                return true;
+            }
+            // Exactly the separator's bytes; the answer begins after them, in this token when its bytes go on.
+            const std::size_t matched = cursor.reasoning.matched();
+            const auto& prefixes      = masks_->separator[matched];
+            const auto& crossing      = masks_->crossing[matched];
+            const bool crosses_rest   = std::find(crossing.begin(), crossing.end(), token) != crossing.end();
+            if (!crosses_rest && std::find(prefixes.begin(), prefixes.end(), token) == prefixes.end()) { return false; }
+            if (crosses_rest && !crosses(matched, token, &feed)) { return false; }
+            const ReasoningCursor::Step step = cursor.reasoning.step(false, bytes);
             if (!cursor.reasoning.answering()) { return true; }
-            // The answer begins after the separator, in this token when its bytes go on.
-            const std::string_view answer = bytes.substr(step.separator);
-            cursor.phase                  = body_phase_;
-            if (answer.empty()) { return true; }
-            if (cursor.phase == Phase::Branch) {
-                cursor.phase = Phase::Body;
-            } else if (quotes_rule_) {
-                cursor.code.feed(answer);
+            cursor.phase = body_phase_;
+            if (crosses_rest) {
+                const std::string_view answer = std::string_view(bytes).substr(step.separator);
+                if (body_phase_ == Phase::Text) {
+                    if (quotes_rule_) { cursor.code.feed(answer); }
+                } else {
+                    cursor.phase = Phase::Body; // crosses() fed the JSON answer's matcher
+                }
             }
             return true;
         }
@@ -561,39 +685,77 @@ private:
             cursor.code.feed(kToolCallOpen); // text, spelled as the decoder publishes it
             return true;
         }
-        if (token == tool_call_) {
-            // The token opens a call from free text, a combined grammar's first token, or after a call's closing
-            // lines and their `\n`; anywhere else in a call the decoder reads its bytes (a value holds its spelling).
-            if (cursor.phase == Phase::Text || cursor.phase == Phase::Branch) {
+        if (token == tool_call_ && cursor.phase != Phase::Body) {
+            // The token opens a call from free text, a required or combined grammar's first token, or after a call's
+            // closing lines and their `\n`; anywhere else in a call the decoder reads its bytes (a value holds its
+            // spelling), as the JSON answer's grammar does (its strings may hold them).
+            if (cursor.phase == Phase::Text || cursor.phase == Phase::Opening || cursor.phase == Phase::Branch) {
                 cursor.phase = Phase::Call;
                 cursor.call  = {};
                 cursor.shape = nullptr;
                 names.clear();
                 return read_call(cursor, names, kToolCallOpen, true, feed);
             }
-            if (cursor.phase != Phase::Call) { return true; }
+            if (cursor.phase != Phase::Call) { return false; }
             if (cursor.call.after_call()) {
                 if (!cursor.call.opens_next(parallel_)) { return false; }
                 names.clear();
             }
             return read_call(cursor, names, kToolCallOpen, true, feed);
         }
-        if (token < 0 || static_cast<std::size_t>(token) >= vocabulary.size()) { return true; }
-        const std::string& bytes = vocabulary[static_cast<std::size_t>(token)];
-        if (cursor.phase == Phase::Text) {
+        switch (cursor.phase) {
+        case Phase::Opening: return false;
+        case Phase::Text:
+            // Any token with bytes, or the turn's end; no other token without bytes is written.
+            if (bytes.empty()) { return cursor.ended = turn_end(token); }
             if (quotes_rule_) { cursor.code.feed(bytes); }
             return true;
-        }
-        if (cursor.phase == Phase::Call) {
+        case Phase::Branch:
+        case Phase::Body:
+            // The JSON answer's grammar reads it (a combined grammar's first byte that is not the `<tool_call>` token
+            // begins it); the turn ends after a whole answer.
+            if (bytes.empty()) { return cursor.phase == Phase::Body && turn_end(token) && (cursor.ended = body_complete()); }
+            if (!body_matcher().accept(bytes)) { return false; }
+            feed.log->push_back({body_slot_, 1, false});
+            cursor.phase = Phase::Body;
+            return true;
+        case Phase::Call:
             // A token without bytes: the turn's end where the calls may end; no other.
-            if (bytes.empty()) {
-                return may_end(cursor) && std::find(eos_.begin(), eos_.end(), token) != eos_.end();
-            }
+            if (bytes.empty()) { return cursor.ended = may_end(cursor) && turn_end(token); }
             return read_call(cursor, names, bytes, false, feed);
+        case Phase::Reasoning: break;
         }
-        // A combined grammar's first byte that is not the `<tool_call>` token begins the JSON answer.
-        if (cursor.phase == Phase::Branch && !bytes.empty()) { cursor.phase = Phase::Body; }
-        return true;
+        return false;
+    }
+
+    // The JSON answer's matcher (made at its first use: its grammar is ready by then).
+    text::GrammarPart::Matcher& body_matcher() {
+        if (body_slot_ < 0) { body_slot_ = hold(body_->matcher({}), false); }
+        return *matchers_[static_cast<std::size_t>(body_slot_)];
+    }
+    [[nodiscard]] bool body_complete() const {
+        return body_slot_ >= 0 && matchers_[static_cast<std::size_t>(body_slot_)]->complete();
+    }
+
+    // Whether the answer may begin with the bytes of a token that spells the separator's rest after `matched` bytes and
+    // goes on: free text takes any, a required call's opening token none, and the JSON answer what its grammar reads
+    // (fed to its matcher and logged in `feed`; without one, only tried).
+    bool crosses(std::size_t matched, std::int32_t token, Feed* feed) {
+        switch (body_phase_) {
+        case Phase::Text: return true;
+        case Phase::Branch: {
+            const std::string_view answer = std::string_view(table_->vocabulary()[static_cast<std::size_t>(token)])
+                                                .substr(kReasoningCloseSeparator.size() - matched);
+            if (!body_matcher().accept(answer)) { return false; }
+            if (feed != nullptr) {
+                feed->log->push_back({body_slot_, 1, false});
+            } else {
+                body_matcher().rollback(1);
+            }
+            return true;
+        }
+        default: return false;
+        }
     }
 
     // False when the framing, the decoder's decisions or the values grammar refuse the bytes; `token`: they spell the
@@ -626,6 +788,7 @@ private:
     }
 
     std::shared_ptr<const CallFramingTable> table_;
+    std::shared_ptr<const ToolMasks> masks_;
     std::int32_t tool_call_;
     std::optional<std::int32_t> reasoning_close_;
     Phase body_phase_;
@@ -648,6 +811,9 @@ private:
     // The values grammar (null without a value it reads); its matchers in slots: per tool and parameter the one that
     // read `<function=T>\n<parameter=P>` (kNoMatcher until a value or a reading needs it), and each value's fork.
     std::shared_ptr<text::GrammarPart> values_;
+    // The JSON answer's grammar beside the calls (null without one) and its matcher's slot (-1 until its first use).
+    std::shared_ptr<text::GrammarPart> body_;
+    std::int32_t body_slot_ = -1;
     std::vector<std::vector<std::int32_t>> starts_;
     std::vector<std::unique_ptr<text::GrammarPart::Matcher>> matchers_;
     std::vector<bool> forked_;
@@ -662,8 +828,8 @@ private:
 
 std::unique_ptr<text::GrammarStateConstraint>
 make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutputContract& contract,
-                     std::int32_t tool_call_token, const text::ReasoningFraming& reasoning, bool json_answer,
-                     std::shared_ptr<text::GrammarPart> values) {
+                     std::int32_t tool_call_token, const text::ReasoningFraming& reasoning,
+                     std::shared_ptr<text::GrammarPart> values, std::shared_ptr<text::GrammarPart> answer) {
     auto shapes = std::make_shared<CallShapes>();
     for (const auto& tool : contract.tools) {
         CallShape shape{.name = tool.name, .strict = tool.strict, .declared = contract.declared_names(tool)};
@@ -688,11 +854,20 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
     auto table = compiler.derived<CallFramingTable>("qwen3_5.call_framing." + std::to_string(tool_call_token), [&] {
         return std::make_shared<const CallFramingTable>(compiler.vocabulary(), tool_call_token);
     });
-    // Only a grammar with free text before its calls (an auto choice without a JSON answer) needs quotes.
-    const bool quotes = !contract.required && !json_answer;
-    return std::make_unique<ToolCallRules>(std::move(table), tool_call_token, reasoning,
-                                           json_answer && !contract.required, contract.parallel, quotes,
-                                           std::move(shapes), compiler.eos(), std::move(values));
+    const std::string close = reasoning.close_token ? std::to_string(*reasoning.close_token) : std::string("-");
+    auto masks = compiler.derived<ToolMasks>("qwen3_5.tool_masks." + std::to_string(tool_call_token) + "." + close,
+                                             [&] {
+                                                 return make_tool_masks(*compiler.vocabulary(), tool_call_token,
+                                                                        reasoning.close_token, compiler.eos());
+                                             });
+    // A JSON answer is read beside the calls only where calls are not required (otherwise the answer's grammar goes
+    // unused); only a grammar with free text before its calls (an auto choice without a JSON answer) needs quotes.
+    const bool combined = answer && !contract.required;
+    const bool quotes   = !contract.required && !answer;
+    return std::make_unique<ToolCallRules>(std::move(table), std::move(masks), tool_call_token, reasoning, combined,
+                                           contract.required, contract.parallel, quotes, std::move(shapes),
+                                           compiler.eos(), std::move(values),
+                                           combined ? std::move(answer) : std::shared_ptr<text::GrammarPart>());
 }
 
 bool constrained(const ToolCallOutputContract::Tool& tool, const ToolCallOutputContract::Parameter& parameter) noexcept {

@@ -53,27 +53,12 @@ bool has_constrained(const Contract::Tool& tool) {
                        [&](const Contract::Parameter& parameter) { return constrained(tool, parameter); });
 }
 
-// The output's grammar: free text or the JSON answer, and the calls from the model's `<tool_call>` token on as any
-// tokens. The companion (tool_call_rules.cpp) reads the calls: their framing, names and free-text values, and with
-// the values grammar's matchers the rest of their values.
-xgrammar::Grammar build(const Contract& contract, const std::optional<OutputConstraint>& body,
-                        std::int32_t tool_call) {
-    std::optional<xgrammar::Grammar> json;
-    if (body) json = text::build_json_grammar(*body);
-    if (json && contract.tools.empty()) return *json;
+// The output's grammar without calls (tool choice none; with calls the companion reads the whole output): the JSON
+// answer, or token-level free text with any token but the `<tool_call>` token.
+xgrammar::Grammar build(const std::optional<OutputConstraint>& body, std::int32_t tool_call) {
+    if (body) return text::build_json_grammar(*body);
     xgrammar::GrammarBuilder builder;
-    // Free text is token-level: any token but the `<tool_call>` token, which opens the calls.
-    if (contract.tools.empty())
-        return builder.Get(builder.AddRuleWithHint(
-            "root", builder.AddTokenTagDispatch({{}, false, {tool_call}})));
-    const auto calls = builder.AddRuleWithHint("calls", builder.AddTokenTagDispatch({{}, false, {}}));
-    const auto root =
-        (contract.required || body)
-            ? builder.AddSequence({builder.AddTokenSet({tool_call}), builder.AddRuleRef(calls)})
-            : builder.AddTokenTagDispatch({{{tool_call, calls}}, false, {}});
-    auto grammar =
-        xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", root)));
-    return json && !contract.required ? xgrammar::Grammar::Union({*json, grammar}) : grammar;
+    return builder.Get(builder.AddRuleWithHint("root", builder.AddTokenTagDispatch({{}, false, {tool_call}})));
 }
 
 // The values grammar: each strict tool's schema checked as the request's (its request errors), and for the tools with
@@ -100,29 +85,44 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
                      std::int32_t tool_call_token, const text::ReasoningFraming& reasoning,
                      std::span<const std::int32_t> continuation,
                      const std::optional<OutputConstraint>& body, text::GrammarCompiler::Compile mode) {
-    Json identity{{"qwen_calls", !contract.tools.empty()},
-                  {"required", contract.required},
-                  {"tool_call_token", tool_call_token}};
     if (body && !body->choices.empty())
         throw RequestError(RequestErrorKind::InvalidJsonSchema,
                            "JSON constraints do not accept literal alternatives");
-    if (body) identity["body"] = {{"kind", static_cast<int>(body->kind)}, {"source", body->source}};
-    // Every grammar with calls has the companion: its masks are the decoder's reading of the calls. A continuation is
-    // read now, by the values grammar too.
-    std::unique_ptr<text::GrammarStateConstraint> companion;
+    const text::GrammarCompiler::Compile part_mode = continuation.empty() ? mode : text::GrammarCompiler::Compile::Now;
     if (!contract.tools.empty()) {
-        companion = make_tool_call_rules(
-            compiler, contract, tool_call_token, reasoning, body.has_value(),
-            compile_tool_values(compiler, contract, continuation.empty() ? mode : text::GrammarCompiler::Compile::Now));
+        // The companion reads the whole output (a native session: nothing compiles for the framing); only the strict
+        // tools' values and a JSON answer beside the calls have grammars of their own. A required call leaves no room
+        // for the answer, whose schema is still the request's to check. A continuation is read now, by those grammars
+        // too.
+        std::shared_ptr<text::GrammarPart> values = compile_tool_values(compiler, contract, part_mode);
+        std::shared_ptr<text::GrammarPart> answer = compile_tool_answer(compiler, contract, body, part_mode);
+        return compiler.native_session(
+            make_tool_call_rules(compiler, contract, tool_call_token, reasoning, std::move(values), std::move(answer)),
+            continuation);
     }
+    Json identity{{"qwen_calls", false}, {"required", contract.required}, {"tool_call_token", tool_call_token}};
+    if (body) identity["body"] = {{"kind", static_cast<int>(body->kind)}, {"source", body->source}};
     // The reasoning may not write the `<tool_call>` token: a call there never runs, and the reasoning,
     // which cannot end the turn, would go on to its budget. Its spelling in ordinary tokens stays
     // reasoning text, as `</think>`'s does.
     text::ReasoningFraming framing = reasoning;
     framing.withheld_token         = tool_call_token;
     return compiler.compile_model(
-        identity.dump(), [&] { return build(contract, body, tool_call_token); }, framing,
-        continuation, std::move(companion), mode);
+        identity.dump(), [&] { return build(body, tool_call_token); }, framing, continuation, {}, mode);
+}
+
+std::shared_ptr<text::GrammarPart> compile_tool_answer(text::GrammarCompiler& compiler, const Contract& contract,
+                                                       const std::optional<OutputConstraint>& body,
+                                                       text::GrammarCompiler::Compile mode) {
+    if (!body) return nullptr;
+    const std::string identity =
+        Json{{"qwen_answer", {{"kind", static_cast<int>(body->kind)}, {"source", body->source}}}}.dump();
+    if (contract.required) {
+        // The request's schema all the same, checked once per schema.
+        compiler.checked(identity, [&] { (void)text::build_json_grammar(*body); });
+        return nullptr;
+    }
+    return compiler.compile_part(identity, [&] { return text::build_json_grammar(*body); }, mode);
 }
 
 std::shared_ptr<text::GrammarPart> compile_tool_values(text::GrammarCompiler& compiler, const Contract& contract,

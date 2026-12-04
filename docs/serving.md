@@ -476,7 +476,8 @@ The `grammar` and `guided_*` aliases are not accepted.
 Constrained responses include a Infernix `constraint` observation. `branch` is `undecided`, `content`,
 or `tools`; `complete` means the committed language can end, and `terminated` means it accepted EOS.
 A complete JSON value can therefore have `complete:true`, `terminated:false` and a length finish
-reason. The observation also includes `cache` (`hit`, `built`, `waited`), `mask_positions`,
+reason. The observation also includes `cache` (`hit`, `built`, `waited`; a Qwen tool request that
+compiles no grammar, with no strict tool and no JSON answer beside its calls, reports `hit`), `mask_positions`,
 `mask_upload_bytes`, and `timings_seconds` for preparation, a new grammar's compile run beside the
 prefill (`compile`) and the time the first mask waited for it (`wait`), CPU mask work and matcher work.
 These times are parts of existing request time and can overlap GPU execution. A new grammar (a cache

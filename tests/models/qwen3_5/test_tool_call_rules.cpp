@@ -458,15 +458,20 @@ std::unique_ptr<infernix::text::GrammarStateConstraint> rules(const Vocabulary& 
         reasoning.close_token = vocabulary.think_end;
         reasoning.separator   = frontend::kReasoningCloseSeparator;
     }
-    return frontend::make_tool_call_rules(compiler, *walk.contract, vocabulary.tool_call, reasoning, walk.json_answer,
-                                          frontend::compile_tool_values(compiler, *walk.contract));
+    const std::optional<infernix::OutputConstraint> answer =
+        walk.json_answer ? std::optional(infernix::OutputConstraint::json_object()) : std::nullopt;
+    auto companion = frontend::make_tool_call_rules(compiler, *walk.contract, vocabulary.tool_call, reasoning,
+                                                    frontend::compile_tool_values(compiler, *walk.contract),
+                                                    frontend::compile_tool_answer(compiler, *walk.contract, answer));
+    require(companion->native(), "the tool route's companion reads the whole output");
+    companion->prepare();
+    return companion;
 }
 
-// The companion's mask of an all-ones mask.
+// The companion's mask.
 std::vector<std::uint32_t> filtered(const Vocabulary& vocabulary, infernix::text::GrammarStateConstraint& companion) {
     std::vector<std::uint32_t> mask((vocabulary.tokens.size() + 31) / 32, 0U);
-    for (std::size_t id = 0; id < vocabulary.tokens.size(); ++id) { mask[id / 32] |= 1U << (id % 32); }
-    companion.filter(mask);
+    (void)companion.fill(mask);
     return mask;
 }
 
@@ -522,7 +527,7 @@ std::vector<Walk> walks() {
          "</parameter>\n</function>\n</tool_call>"},
         {"required single call", single, false, false, strict_call("v", "-1", "{}")},
         {"reasoning, then a call where a JSON answer may come", open, true, true,
-         "plan <tool_call> no</think>\n\n<tool_call>\n<function=note>\n<parameter=k>\nv\n</parameter>\n</function>\n"
+         "plan, no call here</think>\n\n<tool_call>\n<function=note>\n<parameter=k>\nv\n</parameter>\n</function>\n"
          "</tool_call>"},
         {"reasoning, then the JSON answer", open, true, true, "plan</think>\n\n{\"k\": 1}"},
     };
@@ -686,6 +691,76 @@ void check_grammar_rules(const Vocabulary& vocabulary, infernix::text::GrammarCo
     }
 }
 
+// The output's framing outside the calls, which the companion alone reads (no grammar matcher): the reasoning, its
+// separator, free text, a required call's opening and a JSON answer beside the calls.
+void check_framing(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
+    const infernix::ToolChoice automatic;
+    const Walk text{"framing: free text", contract(false, automatic), false, true};
+    const Walk answer{"framing: JSON answer", contract(false, automatic), true, true};
+    const Walk plain_answer{"framing: JSON answer without reasoning", contract(false, automatic), true, false};
+    const Walk single{"framing: required call", contract(false, required_single()), false, true};
+    const auto byte    = [&](unsigned char value) { return vocabulary.bytes[value]; };
+    const auto allows  = [&](const Walk& walk, std::string_view prefix, std::int32_t token) {
+        return allowed(vocabulary, compiler, walk, prefix, token);
+    };
+    const auto any_eos = [&](const Walk& walk, std::string_view prefix) {
+        return std::any_of(vocabulary.eos.begin(), vocabulary.eos.end(),
+                           [&](std::int32_t eos) { return allows(walk, prefix, eos); });
+    };
+    // The tokens without bytes but the turn's end and the model's two tokens: never written outside a call either.
+    std::vector<std::int32_t> silent;
+    for (std::size_t id = 0; id < vocabulary.tokens.size(); ++id) {
+        const auto token = static_cast<std::int32_t>(id);
+        if (vocabulary.tokens[id].empty() &&
+            std::find(vocabulary.eos.begin(), vocabulary.eos.end(), token) == vocabulary.eos.end()) {
+            silent.push_back(token);
+        }
+    }
+
+    // The reasoning: any token with bytes and the close token, never the `<tool_call>` token; the turn cannot end.
+    require(allows(text, "plan", byte('x')) && allows(text, "plan", vocabulary.think_end),
+            "the reasoning refused its text or its close");
+    require(!allows(text, "plan", vocabulary.tool_call), "the reasoning allowed the <tool_call> token");
+    require(!any_eos(text, "plan"), "the turn ended inside the reasoning");
+    // Then exactly the separator: the turn ends only after it, in free text.
+    require(allows(text, "plan</think>", byte('\n')) && !allows(text, "plan</think>", byte('x')),
+            "the separator's first byte was not the only one allowed");
+    require(!allows(text, "plan</think>", vocabulary.tool_call) && !any_eos(text, "plan</think>\n"),
+            "a call or the turn's end came before the separator's end");
+    require(allows(text, "plan</think>\n\n", vocabulary.tool_call) && any_eos(text, "plan</think>\n\n") &&
+                allows(text, "plan</think>\n\n", byte('x')),
+            "free text after the separator refused text, a call or the turn's end");
+    for (const std::int32_t token : silent) {
+        require(!allows(text, "plan", token) && !allows(text, "plan</think>\n\n", token),
+                "a token without bytes was allowed outside a call: " + std::to_string(token));
+    }
+    // A token that spells the separator's rest and goes on: the answer's first bytes, as the answer reads them.
+    const auto crossing = std::find(vocabulary.tokens.begin(), vocabulary.tokens.end(), std::string("\n<"));
+    if (crossing != vocabulary.tokens.end()) {
+        const auto token = static_cast<std::int32_t>(crossing - vocabulary.tokens.begin());
+        require(allows(text, "plan</think>\n", token), "free text did not begin in the separator's last token");
+        require(!allows(answer, "plan</think>\n", token), "a JSON answer began with a byte its grammar refuses");
+        require(!allows(single, "plan</think>\n", token), "a required call began with bytes");
+    }
+
+    // A required call: its token only, right after the separator.
+    require(allows(single, "plan</think>\n\n", vocabulary.tool_call) &&
+                !allows(single, "plan</think>\n\n", byte('x')) && !any_eos(single, "plan</think>\n\n"),
+            "a required call's opening allowed more than its token");
+
+    // A JSON answer beside the calls: either may begin; in its strings the `<tool_call>` token is the answer's bytes.
+    require(allows(answer, "plan</think>\n\n", vocabulary.tool_call) && allows(answer, "plan</think>\n\n", byte('{')) &&
+                !allows(answer, "plan</think>\n\n", byte('x')) && !any_eos(answer, "plan</think>\n\n"),
+            "the JSON answer's or the calls' first token was refused, or another allowed");
+    require(allows(plain_answer, "{\"k\": \"", vocabulary.tool_call), "a JSON string refused the <tool_call> token");
+    require(allows(plain_answer, "{\"k\": \"<tool_call>", byte('"')) &&
+                !allows(plain_answer, "{\"k\": \"<tool_call>", byte('\n')),
+            "the <tool_call> token in a JSON string was not read as its bytes");
+    require(!allows(plain_answer, "{\"k\": 1", vocabulary.tool_call), "the <tool_call> token opened a call in JSON");
+    require(!any_eos(plain_answer, "{\"k\": 1") && any_eos(plain_answer, "{\"k\": 1}"),
+            "the turn did not end exactly after the whole answer");
+}
+
 // The decisions the masks take, as the decoder takes them.
 void check_decisions(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
     const infernix::ToolChoice automatic;
@@ -766,6 +841,7 @@ void check(const Vocabulary& vocabulary, bool every_depth) {
     check_tables(vocabulary, every_depth);
     infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
     check_walks(vocabulary, compiler);
+    check_framing(vocabulary, compiler);
     check_decisions(vocabulary, compiler);
 }
 

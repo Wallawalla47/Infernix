@@ -1997,8 +1997,8 @@ struct ConstraintObservation {
     ConstraintOutputBranch branch   = ConstraintOutputBranch::Undecided;
     bool complete                   = false;
     bool terminated                 = false;
-    // The request's grammars (a Qwen tool request's values grammar with its matcher's): Built when one was built,
-    // else Waited when one waited for another request's compile.
+    // The request's grammars (a Qwen tool request's: its values grammar and its JSON answer's, Hit with neither):
+    // Built when one was built, else Waited when one waited for another request's compile.
     ConstraintCacheAccess cache     = ConstraintCacheAccess::Hit;
     bool timings_collected          = false;
     double prepare_seconds          = 0.0;
