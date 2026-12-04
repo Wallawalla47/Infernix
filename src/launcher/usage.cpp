@@ -38,6 +38,11 @@ void UsageBook::load() {
         totals.cached_tokens  = json_or<std::uint64_t>(row, "cached_tokens", 0);
         totals.prefill_tokens = json_or<std::uint64_t>(row, "prefill_tokens", 0);
         totals.output_tokens  = json_or<std::uint64_t>(row, "output_tokens", 0);
+        // A row saved before 2026-12-04 has no decode tokens: one fewer than the output per request is its best
+        // estimate (exact when every request produced output in one generation).
+        totals.decode_tokens = json_or<std::uint64_t>(
+            row, "decode_tokens",
+            totals.output_tokens > totals.requests ? totals.output_tokens - totals.requests : 0);
         totals.prefill_s      = json_or<double>(row, "prefill_s", 0.0);
         totals.decode_s       = json_or<double>(row, "decode_s", 0.0);
         rows_[{json_or<std::string>(row, "day", ""), json_or<std::string>(row, "config_id", ""),
@@ -55,6 +60,7 @@ void UsageBook::add(const UsageSample& sample) {
     totals.cached_tokens += sample.cached_tokens;
     totals.prefill_tokens += sample.prefill_tokens;
     totals.output_tokens += sample.output_tokens;
+    totals.decode_tokens += sample.decode_tokens;
     totals.prefill_s += sample.prefill_s;
     totals.decode_s += sample.decode_s;
     dirty_ = true;
@@ -77,6 +83,7 @@ Json UsageBook::rows(const std::string& from, const std::string& to) const {
                        {"cached_tokens", totals.cached_tokens},
                        {"prefill_tokens", totals.prefill_tokens},
                        {"output_tokens", totals.output_tokens},
+                       {"decode_tokens", totals.decode_tokens},
                        {"prefill_s", totals.prefill_s},
                        {"decode_s", totals.decode_s}});
     }
@@ -104,6 +111,7 @@ void UsageBook::save_locked() {
                         {"cached_tokens", totals.cached_tokens},
                         {"prefill_tokens", totals.prefill_tokens},
                         {"output_tokens", totals.output_tokens},
+                        {"decode_tokens", totals.decode_tokens},
                         {"prefill_s", totals.prefill_s},
                         {"decode_s", totals.decode_s}});
     }

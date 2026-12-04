@@ -1,5 +1,6 @@
 #include "serve/operational_log.h"
 #include "serve/request_log.h"
+#include "serve/server_tools.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -647,6 +649,18 @@ int main() {
     failures += check(render_request_done(context, cancelled).message.find("prefill 512.0 tok/s") !=
                           std::string::npos,
                       "cancelled prefill rate must use completed work, not the remaining prompt");
+    {
+        // A response that continued after a server-side tool (issue #98): two generations of three tokens decoded
+        // four in their 80 ms of decode, each first token coming from its generation's prefill.
+        GenerationOutcome generation;
+        generation.completion_tokens      = 3;
+        generation.timings.decode_seconds = 0.040;
+        const ServerToolRound search{.outcome = generation};
+        const GenerationOutcome merged = combine_round_outcomes(std::span(&search, 1), generation);
+        const std::string line         = render_request_done(context, merged).message;
+        failures += check(line.find("decode 50.0 tok/s") != std::string::npos,
+                          ("a response's decode rate must exclude every generation's first token: " + line).c_str());
+    }
     failures += check(done.at("result").at("prefix_reuse_path") == "hybrid_snapshot",
                       "prefix reuse path missing");
     // Cached blocks past the reused prefix with no state to resume from (issue #59: a restored

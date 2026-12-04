@@ -1,10 +1,12 @@
 #include "product/logging/logging.h"
 #include "serve/console_stats.h"
+#include "serve/server_tools.h"
 
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -67,6 +69,15 @@ int main() {
                       "a gated cut's prefill work must count both passes, its cache hit the stock pass's");
     failures += check(sample.decode_tokens == 100,
                       "decode tokens must exclude the first token emitted by prefill");
+    // A response that continued after a server-side tool (issue #98): each generation's first token came from its
+    // prefill, so two generations of three tokens decoded four.
+    {
+        const ServerToolRound search{.outcome = outcome(40, 0, 3, 0.1, 0.05, 0.04)};
+        const ConsoleRequestSample merged =
+            make_console_request_sample(combine_round_outcomes(std::span(&search, 1), outcome(48, 40, 3, 0.1, 0.01, 0.04)));
+        failures += check(merged.decode_tokens == 4 && std::abs(merged.decode_seconds - 0.08) < 1e-12,
+                          "a response's decode tokens must exclude every generation's first token");
+    }
     failures += check(sample.model_rounds == 20 && sample.model_drafted_tokens == 200 &&
                           sample.model_accepted_tokens == 80,
                       "model-drafter totals must exclude n-gram rounds");

@@ -133,6 +133,9 @@ void Launcher::absorb_metrics(const Json& metrics) {
             sample.prefill_tokens = row.value(
                 "prefilled_tokens", sample.prompt_tokens - std::min(sample.cached_tokens, sample.prompt_tokens));
             sample.output_tokens     = row.value("output_tokens", std::uint64_t{0});
+            // The server's count (each generation's first token came from its prefill); a server built before
+            // 2026-12-04 reports none, and one fewer than its output is what it decoded in one generation.
+            sample.decode_tokens = row.value("decode_tokens", sample.output_tokens > 0 ? sample.output_tokens - 1 : 0);
             sample.prefill_s         = row.value("prompt_ms", 0.0) / 1000.0;
             sample.decode_s          = row.value("decode_ms", 0.0) / 1000.0;
             sample.config_id         = serving;

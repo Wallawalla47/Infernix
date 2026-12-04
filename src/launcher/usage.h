@@ -26,6 +26,9 @@ struct UsageSample {
     std::uint64_t cached_tokens  = 0;
     std::uint64_t prefill_tokens = 0;
     std::uint64_t output_tokens  = 0;
+    // The output tokens decode produced (the server row's decode_tokens): each generation's first came from its
+    // prefill. The decode rate is these over decode_s.
+    std::uint64_t decode_tokens  = 0;
     double prefill_s = 0.0;
     double decode_s  = 0.0;
 };
@@ -50,7 +53,7 @@ private:
     struct Totals {
         std::string model;
         std::uint64_t requests = 0, failed = 0, prompt_tokens = 0, cached_tokens = 0, prefill_tokens = 0,
-                      output_tokens = 0;
+                      output_tokens = 0, decode_tokens = 0;
         double prefill_s = 0.0, decode_s = 0.0;
     };
     using Key = std::tuple<std::string, std::string, std::string>; // day, configuration, client

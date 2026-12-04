@@ -605,7 +605,10 @@ closed mid-reply keeps the chat without that reply.
 **Usage** totals the requests the launcher served, per day, model and client (the API key's name,
 `launcher chat` for the Chat page, else the client's address): requests, failures, prompt tokens and those from the prefix cache,
 computed prefill tokens, output tokens, and prefill and decode time, with a chart and a table over
-the last 7, 30 or 90 days or this month. The figures are the server's own for each request, matched to the
+the last 7, 30 or 90 days or this month. The decode rate counts the output tokens decode produced:
+each generation's first token comes from its prefill (a response that continued after a server-side
+tool has one generation per round). For days saved before 2026-12-04, which kept no such count, it
+is estimated as the output tokens less one per request. The figures are the server's own for each request, matched to the
 launcher's record by its request label, and are kept in `infernix-launcher-usage.json` (written at
 most every 30 seconds and when the launcher stops). Requests a server ended before they reached its
 records (a crash) are not counted.

@@ -1173,16 +1173,29 @@ void test_usage_book() {
         sample.prompt_tokens = 1000;
         sample.cached_tokens = 600;
         sample.output_tokens = 50;
+        sample.decode_tokens = 49;
         book.add(sample);
-        sample.failed = true;
+        // A response that ran a server-side tool: two generations, so 48 of its 50 tokens were decoded.
+        sample.decode_tokens = 48;
+        sample.failed        = true;
         book.add(sample);
     }
     UsageBook reread(dir);
     const Json rows = reread.rows(local_day(now), local_day(now));
     check(rows.size() == 1 && rows[0]["requests"] == 2 && rows[0]["failed"] == 1 && rows[0]["cached_tokens"] == 1200 &&
-              rows[0]["client"] == "hermes",
+              rows[0]["client"] == "hermes" && rows[0]["output_tokens"] == 100 && rows[0]["decode_tokens"] == 97,
           "usage adds up per day, configuration and client, and survives a restart");
     check(reread.rows("1999-01-01", "1999-12-31").empty(), "outside the range nothing");
+    {
+        // A file saved before rows kept decode tokens: one fewer than the output per request.
+        std::ofstream(dir / UsageBook::kFile, std::ios::binary | std::ios::trunc)
+            << R"({"schema":1,"rows":[{"day":"2026-11-30","config_id":"k","model":"m","client":"c","requests":3,)"
+               R"("failed":0,"prompt_tokens":10,"cached_tokens":0,"prefill_tokens":10,"output_tokens":30,)"
+               R"("prefill_s":0.1,"decode_s":0.5}]})";
+    }
+    const Json old_rows = UsageBook(dir).rows("2026-11-30", "2026-11-30");
+    check(old_rows.size() == 1 && old_rows[0]["decode_tokens"] == 27,
+          "a row saved without decode tokens estimates them as the output less one per request");
     std::filesystem::remove_all(dir, ignored);
 }
 

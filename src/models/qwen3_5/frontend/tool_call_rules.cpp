@@ -424,6 +424,11 @@ private:
             return cursor.shape != nullptr;
         }
         [[nodiscard]] bool defers() const noexcept { return cursor.shape->declared; }
+        // Defined before its uses: a deduced return type cannot be used before its definition (GCC and Clang
+        // refuse it).
+        [[nodiscard]] auto given() const {
+            return [this](const std::string& name) { return names.contains(name); };
+        }
         [[nodiscard]] bool takes(const std::string& name) const {
             return takes_parameter(cursor.shape->index(name), given(), name);
         }
@@ -447,9 +452,6 @@ private:
             cursor.plain     = index < 0 || shape.plain[static_cast<std::size_t>(index)];
             names.added.push_back(std::move(name));
             return true;
-        }
-        [[nodiscard]] auto given() const {
-            return [this](const std::string& name) { return names.contains(name); };
         }
         [[nodiscard]] bool json_value() const noexcept { return cursor.json; }
         [[nodiscard]] bool continues() const noexcept { return cursor.plain; }

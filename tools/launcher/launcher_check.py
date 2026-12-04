@@ -5,7 +5,8 @@ python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake
 Runs on Windows and Linux. <dir> holds at least one supported artifact (only its header is read;
 nothing in it is changed). The groups configure its first Qwen3.8-27B, for which every check was written, else
 its first supported model, on which a check of an option that model does not take is skipped by name. Each group starts its own launcher with its memory and logs in a fresh
-temporary folder (printed; removed afterwards unless --keep).
+folder. Every folder a run makes is under one temporary folder (printed), removed at the end unless --keep; a
+removal that fails is reported with the folder's path.
 
 features: model ids, the folder and file picker, named configurations, environment, the memory breakdown, script export and
           import, the fit plan, keep-alive streams while a model loads (OpenAI and Anthropic, a
@@ -47,10 +48,27 @@ WINDOWS = os.name == "nt"
 results: list[tuple[str, bool, str]] = []
 skipped: list[tuple[str, str]] = []
 t0 = time.monotonic()
+run_root: Path | None = None   # the one temporary folder of a run: every folder it makes is inside it
 
 
 def log(text: str) -> None:
     print(f"[{time.monotonic() - t0:7.1f}s] {text}", flush=True)
+
+
+def scratch(prefix: str) -> Path:
+    """A new folder inside the run's temporary folder."""
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=run_root))
+
+
+def remove_tree(path: Path) -> bool:
+    """Removes a folder, waiting a few seconds for a process that has just ended to let go of its files (Windows
+    refuses to delete an open file)."""
+    for _ in range(20):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -134,9 +152,12 @@ class Launcher:
             kwargs = {"startupinfo": startup,
                       "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NEW_CONSOLE}
         self.out = open(self.data / "launcher-console.log", "ab")
+        # stdin=DEVNULL: stop() attaches to a launcher's console and frees it, which leaves this process's standard
+        # input handle closed when it was a console; a child inheriting it would fail to start ("The handle is
+        # invalid") in every later group of a harness started on a console.
         self.proc = subprocess.Popen([str(self.exe), "--port", str(self.port), "--data-dir", str(self.data),
                                       "--serve", str(self.fake), "--no-browser", *self.extra],
-                                     stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
+                                     stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
         if not wait_for(lambda: self._healthy(), 20, 0.1):
             raise RuntimeError("the launcher did not start")
 
@@ -216,7 +237,7 @@ def first_model(port: int) -> dict:
 
 def run_group(name: str, options, settings: dict, body, windowless: bool = False, extra: tuple[str, ...] = ()) -> None:
     """Starts a launcher on a fresh data folder and runs `body(launcher, port)` against it."""
-    data = Path(tempfile.mkdtemp(prefix=f"infernix-launcher-{name}-"))
+    data = scratch(f"{name}-")
     log(f"== {name}: data folder {data}")
     (data / "infernix-launcher.json").write_text(json.dumps({"schema": 1, "settings": {
         "model_dirs": [options.models], "open_browser": False, **settings}}), encoding="utf-8")
@@ -229,8 +250,6 @@ def run_group(name: str, options, settings: dict, body, windowless: bool = False
         check(f"{name}: harness", False, repr(error))
     finally:
         launcher.kill()
-        if not options.keep:
-            shutil.rmtree(data, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -508,7 +527,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         check("a plan that fits", status == 200 and plan.get("fits") is True and plan.get("max_context") and
               plan.get("vram") and plan["vram"]["parts"], str(plan)[:200])
         # A LoRA adapter's factors are a part of the plan beside the weights, and count in what it plans.
-        adapter_dir = Path(tempfile.mkdtemp(prefix="infernix-launcher-lora-"))
+        adapter_dir = scratch("lora-")
         status, plain = call(port, "POST", f"{cfg}/plan", {"args": fast + ["--max-context", "65536"]})
         status_lora, adapted = call(port, "POST", f"{cfg}/plan",
                                     {"args": fast + ["--max-context", "65536", "--lora", str(adapter_dir)]})
@@ -525,7 +544,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         else:
             skip("a LoRA adapter's VRAM is a part of the plan and of what it plans", no_lora)
         # So is an ablation sidecar's direction (a dense 27B's 20 KiB), alone and beside a LoRA adapter's factors.
-        sidecar = Path(tempfile.mkdtemp(prefix="infernix-launcher-ablate-")) / "sidecar.json"
+        sidecar = scratch("ablate-") / "sidecar.json"
         sidecar.write_text("{}", encoding="utf-8")
         status_cut, cut = call(port, "POST", f"{cfg}/plan",
                                {"args": fast + ["--max-context", "65536", "--ablate", str(sidecar)]})
@@ -785,6 +804,10 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         by_key = {r["client"] for r in rows if r["config_id"] == named_id}
         check("...by configuration and client", {r["config_id"] for r in rows} == {key, named_id} and "check" in by_key and
               all(r["prompt_tokens"] > 0 and r["output_tokens"] > 0 for r in rows), str(sorted(by_key)))
+        # The fake serve's requests are one generation each: decode produced every token after the first.
+        check("...with the server's decode tokens", all(r["decode_tokens"] == r["output_tokens"] - r["requests"]
+                                                        for r in rows),
+              str([(r["output_tokens"], r["decode_tokens"], r["requests"]) for r in rows]))
 
     with section("Chats"):
         # Chats.
@@ -862,7 +885,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         if not takes_lora(model):
             skip(name, f"{model['family']} does not take --ablate")
         else:
-            sidecar = Path(tempfile.mkdtemp(prefix="infernix-launcher-gate-")) / "sidecar.json"
+            sidecar = scratch("gate-") / "sidecar.json"
             sidecar.write_text("{}", encoding="utf-8")
             status, gated = call(port, "POST", f"{cfg}/configs",
                                  {"name": "Gated", "args": fast + ["--ablate", str(sidecar), "--dynamic-ablation", "on"]})
@@ -1485,7 +1508,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         pids = [json.loads(p.read_text(encoding="utf-8"))["pid"] for p in engines]
         second = subprocess.run([str(launcher.exe), "--port", str(port + 7), "--data-dir", str(data),
                                  "--serve", str(launcher.fake), "--no-browser"],
-                                capture_output=True, text=True, errors="replace", timeout=60)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
         check("ablation: a second launcher on the folder refuses to start",
               second.returncode != 0 and "another infernix-launcher uses the data folder" in second.stderr,
               f"exit {second.returncode}: {second.stderr.strip()[-300:]}")
@@ -1547,16 +1570,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         check("ablation: an orderly stop", code == 0, str(code))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--launcher", required=True)
-    parser.add_argument("--fake", required=True)
-    parser.add_argument("--models", required=True)
-    parser.add_argument("--port", type=int, default=1238)
-    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation")
-    parser.add_argument("--skip-ram", action="store_true")
-    parser.add_argument("--keep", action="store_true", help="keep the temporary folders")
-    options = parser.parse_args()
+def run_groups(options: argparse.Namespace) -> None:
     groups = [g.strip() for g in options.groups.split(",") if g.strip()]
     if "features" in groups:
         run_group("features", options, {"load_timeout_s": 60, "drain_timeout_s": 5, "stop_timeout_s": 10}, features)
@@ -1571,15 +1585,33 @@ def main() -> int:
     if "cutoff" in groups:
         run_group("cutoff", options, {"load_timeout_s": 60, "stop_timeout_s": 10}, cutoff)
     if "ablation" in groups:
-        tool_root = Path(tempfile.mkdtemp(prefix="infernix-launcher-ablate-tool-"))
-        try:
-            tool = make_stub_tool(tool_root)
-            run_group("ablation", options, {"load_timeout_s": 60, "stop_timeout_s": 10},
-                      lambda launcher, port, data: ablation(launcher, port, data, tool),
-                      extra=("--ablate-tool", str(tool)))
-        finally:
-            if not options.keep:
-                shutil.rmtree(tool_root, ignore_errors=True)
+        tool = make_stub_tool(scratch("ablate-tool-"))
+        run_group("ablation", options, {"load_timeout_s": 60, "stop_timeout_s": 10},
+                  lambda launcher, port, data: ablation(launcher, port, data, tool),
+                  extra=("--ablate-tool", str(tool)))
+
+
+def main() -> int:
+    global run_root
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--launcher", required=True)
+    parser.add_argument("--fake", required=True)
+    parser.add_argument("--models", required=True)
+    parser.add_argument("--port", type=int, default=1238)
+    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation")
+    parser.add_argument("--skip-ram", action="store_true")
+    parser.add_argument("--keep", action="store_true", help="keep the run's temporary folder")
+    options = parser.parse_args()
+    run_root = Path(tempfile.mkdtemp(prefix="infernix-launcher-check-"))
+    log(f"temporary folder {run_root}")
+    try:
+        run_groups(options)
+    finally:
+        if options.keep:
+            log(f"kept {run_root}")
+        else:
+            # A file still held after the launchers were killed means a process the run started outlived them.
+            check("the run's temporary folder is removed", remove_tree(run_root), str(run_root))
     failed = [r for r in results if not r[1]]
     log(f"SUMMARY: {len(results) - len(failed)} passed, {len(failed)} failed, {len(skipped)} skipped")
     for name, _, detail in failed:

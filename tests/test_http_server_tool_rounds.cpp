@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -246,6 +247,37 @@ int test_anthropic(ScriptedBackend& backend, const test::LoopbackServer& server)
                           count(blocks, "server_tool_use") == 1 && count(blocks, "tool_search_tool_result") == 1 &&
                           !blocks.empty() && blocks.back() == "text",
                       "anthropic: a search followed by an answer " + answer.dump());
+
+    // The response's time per output token (issue #98): two generations of three tokens, each 40 ms from its first
+    // token to its last with a longest pause of 20 ms, are four intervals of 20 ms; the search between them is in
+    // neither. The dashboard's request row, the response's `timings` and the pause all read 20 ms; the row's decode
+    // rate is the four tokens past each generation's first over the 80 ms of decode, 50 tok/s.
+    backend.script([](int n) {
+        GenerationOutcome outcome = n == 0 ? generation({kAnthropicSearch}) : generation({}, "Sunny.");
+        outcome.completion_tokens                     = 3;
+        outcome.timings.generation_wall_seconds       = 0.040;
+        outcome.timings.max_output_gap_seconds        = 0.020;
+        outcome.timings.decode_share_seconds          = 0.040;
+        return outcome;
+    });
+    answer = request("search_then_answer_timed", anthropic_body());
+    {
+        httplib::Client client("127.0.0.1", server.port());
+        const httplib::Result metrics = client.Get("/metrics?format=json");
+        const Json body = metrics ? Json::parse(metrics->body, nullptr, false) : Json();
+        const Json row  = body.is_object() && body.contains("requests") && !body["requests"].empty()
+                              ? body["requests"].back()
+                              : Json();
+        const auto close_to = [](const Json& value, double expected) {
+            return value.is_number() && std::abs(value.get<double>() - expected) < 1e-6;
+        };
+        failures += check(backend.runs() == 2 && row.is_object() && row.value("output_tokens", 0) == 6 &&
+                              close_to(row["pause_max_ms"], 20.0) && close_to(row["tpot_ms"], 20.0) &&
+                              row.value("decode_tokens", 0) == 4 && close_to(row["decode_tok_s"], 50.0) &&
+                              close_to(answer["timings"]["predicted_per_token_ms"], 20.0),
+                          "anthropic: time per output token across a search " + row.dump() + " " +
+                              answer["timings"].dump());
+    }
 
     // A search beside a client call: the search runs, the turn ends at the client's call.
     backend.script([](int) { return generation({kAnthropicSearch, kAnthropicClient}); });

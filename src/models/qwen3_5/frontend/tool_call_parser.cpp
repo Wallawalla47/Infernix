@@ -1629,6 +1629,12 @@ private:
     // raw value's terminator by its name.
     [[nodiscard]] bool defers() const noexcept { return declared_; }
 
+    // The names the call gave. Defined before its uses: a deduced return type cannot be used before its definition
+    // (GCC and Clang refuse it).
+    [[nodiscard]] auto given() const {
+        return [this](const std::string& name) { return std::find(names_.begin(), names_.end(), name) != names_.end(); };
+    }
+
     // A name it declares and has not given opens that parameter; any other makes the line the value's text, as
     // the grammar reads it too.
     [[nodiscard]] bool takes(const std::string& name) const { return takes_parameter(index(name), given(), name); }
@@ -1641,13 +1647,10 @@ private:
         return true;
     }
 
-    // The call's tool's parameter NAME's declaration index (-1: it declares none), and the names the call gave.
+    // The call's tool's parameter NAME's declaration index (-1: it declares none).
     [[nodiscard]] std::ptrdiff_t index(const std::string& name) const {
         const Contract::Parameter* parameter = find_parameter_contract(*tool_, name);
         return parameter == nullptr ? -1 : parameter - tool_->parameters.data();
-    }
-    [[nodiscard]] auto given() const {
-        return [this](const std::string& name) { return std::find(names_.begin(), names_.end(), name) != names_.end(); };
     }
 
     bool json_value() {

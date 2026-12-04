@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 from tools.artifact.codecs.row_split import (
@@ -226,12 +227,17 @@ def test_mse_codes_roundtrip_through_row_split_codec() -> None:
     assert torch.equal(decoded, expected)
 
 
-def test_mse_cuda_matches_cpu() -> None:
+@pytest.mark.parametrize("format", ["q6_g64_fp16", "q2_g64_fp16"])
+def test_mse_cuda_matches_cpu(format: str) -> None:
+    # The canonical scales come from the host; the search on a CUDA target must take them to the device
+    # (issue #99: grouped_mse failed on every CUDA target) and still give the host's bits.
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
     torch.manual_seed(3)
     weight = torch.randn(8, 256, dtype=torch.float32)
     weight[4, 17] = 30.0
-    cpu = quantize_matrix_mse(weight, "q6_g64_fp16", device="cpu")
-    if torch.cuda.is_available():
-        cuda = quantize_matrix_mse(weight, "q6_g64_fp16", device="cuda")
-        assert torch.equal(cuda.codes.cpu(), cpu.codes)
-        assert torch.equal(cuda.scales.cpu(), cpu.scales)
+    cpu = quantize_matrix_mse(weight, format, device="cpu")
+    cuda = quantize_matrix_mse(weight, format, device="cuda")
+    assert cuda.codes.device.type == "cuda" and cuda.scales.device.type == "cuda"
+    assert torch.equal(cuda.codes.cpu(), cpu.codes)
+    assert torch.equal(cuda.scales.cpu().view(torch.int16), cpu.scales.view(torch.int16))

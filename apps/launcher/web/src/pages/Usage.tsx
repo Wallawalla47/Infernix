@@ -58,12 +58,14 @@ interface Totals {
   cached: number;
   prefill: number;
   output: number;
+  /** Output tokens decode produced (each generation's first came from its prefill). */
+  decode: number;
   prefillS: number;
   decodeS: number;
 }
 
 function emptyTotals(): Totals {
-  return { requests: 0, failed: 0, prompt: 0, cached: 0, prefill: 0, output: 0, prefillS: 0, decodeS: 0 };
+  return { requests: 0, failed: 0, prompt: 0, cached: 0, prefill: 0, output: 0, decode: 0, prefillS: 0, decodeS: 0 };
 }
 
 function add(totals: Totals, row: UsageRow): void {
@@ -73,13 +75,14 @@ function add(totals: Totals, row: UsageRow): void {
   totals.cached += row.cached_tokens;
   totals.prefill += row.prefill_tokens;
   totals.output += row.output_tokens;
+  totals.decode += row.decode_tokens;
   totals.prefillS += row.prefill_s;
   totals.decodeS += row.decode_s;
 }
 
 const cachedShare = (t: Totals) => (t.prompt > 0 ? t.cached / t.prompt : null);
 const prefillRate = (t: Totals) => (t.prefillS > 0 ? t.prefill / t.prefillS : null);
-const decodeRate = (t: Totals) => (t.decodeS > 0 ? t.output / t.decodeS : null);
+const decodeRate = (t: Totals) => (t.decodeS > 0 ? t.decode / t.decodeS : null);
 
 interface Group {
   id: string;

@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -2479,6 +2480,40 @@ int test_multi_round_cache_creation() {
         failures += check(merged.timings.max_output_gap_seconds == std::optional<double>(0.74) &&
                               !none.timings.max_output_gap_seconds,
                           "the longest output pause merges by maximum across generations");
+    }
+    // Time per output token is the generations' walls over the intervals inside them (issue #98): 12, 8 and 6
+    // tokens give 11 + 7 + 5 intervals, not 26 - 1; the tool rounds between them are in neither.
+    {
+        GenerationOutcome first = one, middle = two, last = three;
+        first.timings.generation_wall_seconds  = 0.110;
+        middle.timings.generation_wall_seconds = 0.070;
+        last.timings.generation_wall_seconds   = 0.050;
+        const std::vector<ServerToolRound> timed{ServerToolRound{.outcome = first}, ServerToolRound{.outcome = middle}};
+        const GenerationOutcome merged = combine_round_outcomes(timed, last);
+        const std::optional<double> tpot = time_per_output_token(merged);
+        const Json timed_response =
+            Json::parse(make_anthropic_messages_response(identity, segments, merged, std::nullopt));
+        const Json& timings = timed_response.at("timings");
+        failures += check(output_token_intervals(merged) == 11 + 7 + 5 && tpot && std::abs(*tpot - 0.010) < 1e-12 &&
+                              timings.at("predicted_n") == 26 &&
+                              std::abs(timings.at("predicted_per_token_ms").get<double>() - 10.0) < 1e-9 &&
+                              std::abs(timings.at("predicted_per_second").get<double>() - 100.0) < 1e-6,
+                          "time per output token counts only the intervals inside the generations " + timings.dump());
+        // One generation: its wall over its tokens minus one, unset when they all came in one commit.
+        GenerationOutcome single = three;
+        single.timings.generation_wall_seconds = 0.050;
+        GenerationOutcome at_once = three;
+        failures += check(output_token_intervals(single) == 5 && time_per_output_token(single) &&
+                              std::abs(*time_per_output_token(single) - 0.010) < 1e-12 &&
+                              !time_per_output_token(at_once),
+                          "one generation's time per output token is its wall over its tokens minus one");
+        // A generation that committed its tokens at once adds its intervals (each of no time) and no wall, as tokens
+        // a speculative round commits together do inside one generation: 11 + 5 intervals over 50 ms.
+        const ServerToolRound burst{.outcome = one};
+        const GenerationOutcome with_burst = combine_round_outcomes(std::span(&burst, 1), single);
+        failures += check(output_token_intervals(with_burst) == 11 + 5 && time_per_output_token(with_burst) &&
+                              std::abs(*time_per_output_token(with_burst) - 0.050 / 16.0) < 1e-12,
+                          "a generation committed at once adds its intervals to the response's");
     }
 
     // The per-request counters every round reports: n-gram archive drafts, tree rounds, the per-position and
