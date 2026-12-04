@@ -87,9 +87,9 @@ public:
             return outputs[row] && (outputs[row]->constrained() || outputs[row]->reasoning_ban().active());
         }
 
-        std::uint64_t fill(std::size_t row, std::span<const TokenId> drafts,
-                           std::span<std::uint32_t> words) override {
-            return outputs[row]->grammar_masks(drafts, words);
+        MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                      std::span<const std::uint32_t*> held) override {
+            return outputs[row]->grammar_masks(drafts, words, held);
         }
 
         void uploaded(std::size_t row, std::size_t bytes) noexcept override {
@@ -773,6 +773,12 @@ private:
         if (!request->admitted_at || !request->first_token) {
             throw std::logic_error("committed output has no observed admission boundary");
         }
+        // The client's pause between two outputs: a speculative round commits several tokens at once, so the gap
+        // runs commit to commit.
+        if (request->last_token) {
+            const Clock::duration gap = now - *request->last_token;
+            if (!request->max_output_gap || gap > *request->max_output_gap) { request->max_output_gap = gap; }
+        }
         request->last_token = now;
         if (!request->observation.live_timings) { return std::nullopt; }
         if (request->generated.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -1068,6 +1074,10 @@ private:
         }
         result.timings.prompt_wall_seconds     = prompt_wall_seconds;
         result.timings.generation_wall_seconds = generation_wall_seconds;
+        if (request->observation.phase_timings && request->max_output_gap) {
+            result.timings.max_output_gap_seconds =
+                std::chrono::duration<double>(*request->max_output_gap).count();
+        }
         result.timings.total_seconds =
             request->prepare_seconds +
             std::chrono::duration<double>(Clock::now() - request->submitted).count();

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace infernix::ops::offloaded_moe {
@@ -43,6 +44,10 @@ public:
     [[nodiscard]] std::uint32_t count() const noexcept { return count_; }
     // Keeps the device's waits alive: call at least every few milliseconds while a request is open.
     void beat() noexcept;
+    // The mapped words as they stand (any thread; a diagnostic, read without the responder's order): the request
+    // the device published last (sequence, layer, count), the response the responder wrote (sequence, landed,
+    // status) and the device's consumed word.
+    [[nodiscard]] std::string describe() const;
 
 private:
     void release() noexcept; // the words taken (the destructor's, and a constructor's that throws partway)

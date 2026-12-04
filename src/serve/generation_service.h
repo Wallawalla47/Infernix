@@ -113,6 +113,11 @@ request_error_to_api_error(const infernix::RequestError& exception,
                            std::span<const std::string> tool_schema_params = {},
                            std::uint32_t retry_after_seconds               = 0);
 
+// The outcome's time per output token: the wall time from its first output token to its last
+// (GenerationTimings::generation_wall_seconds) over the intervals between its output tokens (completion tokens minus
+// one). None for fewer than two output tokens, or when all of them came in one commit.
+[[nodiscard]] std::optional<double> time_per_output_token(const GenerationOutcome& outcome) noexcept;
+
 // GenerationOutcome::prefilled_tokens of one generation: its computed prefill, or for a request the gate cut its stock
 // pass's and its cut pass's positions.
 [[nodiscard]] std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) noexcept;

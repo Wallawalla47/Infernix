@@ -1872,6 +1872,10 @@ struct GenerationTimings {
     // therefore has N-1 token intervals.
     double prompt_wall_seconds     = 0.0;
     double generation_wall_seconds = 0.0;
+    // The longest wall time between two successive output commits (a speculative round commits several tokens at
+    // once): the longest pause the consumer saw after its first token, a preemption's included. Observed with
+    // phase timings, as generation_wall_seconds is; unset for fewer than two commits.
+    std::optional<double> max_output_gap_seconds;
     double total_seconds           = 0.0;
     // Vision offload: duration and traffic of the encode window that streamed the vision tower
     // from system RAM through borrowed device memory.
@@ -2012,8 +2016,8 @@ struct ConstraintObservation {
     ConstraintOutputBranch branch   = ConstraintOutputBranch::Undecided;
     bool complete                   = false;
     bool terminated                 = false;
-    // The request's grammars (a Qwen tool request's values grammar with its matcher's): Built when one was built,
-    // else Waited when one waited for another request's compile.
+    // The request's grammars (a Qwen tool request's: its values grammar and its JSON answer's, Hit with neither):
+    // Built when one was built, else Waited when one waited for another request's compile.
     ConstraintCacheAccess cache     = ConstraintCacheAccess::Hit;
     bool timings_collected          = false;
     double prepare_seconds          = 0.0;

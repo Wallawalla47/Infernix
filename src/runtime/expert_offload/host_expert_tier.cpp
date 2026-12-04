@@ -47,6 +47,9 @@ constexpr std::size_t kFetchRunBytes = std::size_t{12} << 20;
 // Read-ahead (Options::ahead_min, ahead) keeps the drive reading while the device finishes a layer
 // and routes the next. Decode calls (a few records each) never read ahead.
 constexpr std::int32_t kAheadFetch = -2; // Ticket::fetch of a read-ahead ticket not yet adopted
+// A fetch request open this long with records not landed is described (fetch_stall_report): a live agent lands a
+// record in milliseconds to a few seconds, and the device gives up after 60 s.
+constexpr auto kFetchStallReport = std::chrono::seconds(5);
 // Ticket::holders bits.
 constexpr std::uint8_t kDeviceHolder = 1;
 constexpr std::uint8_t kCpuHolder    = 2;
@@ -1756,6 +1759,22 @@ std::string HostExpertTier::failure() const {
     return agent_failure_;
 }
 
+std::string HostExpertTier::fetch_stall_report() const {
+    if (options_.fetch == nullptr) { return {}; }
+    std::string report = options_.fetch->describe();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!fetch_stall_report_.empty()) { report += "; " + fetch_stall_report_; }
+    return report;
+}
+
+std::string HostExpertTier::fetch_cancel_report() const {
+    if (options_.fetch == nullptr) { return {}; }
+    std::string report = options_.fetch->describe();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!fetch_cancel_report_.empty()) { report += "; " + fetch_cancel_report_; }
+    return report;
+}
+
 void HostExpertTier::finish_copy(const Copy& copy) {
     namespace csf = ops::offloaded_moe::csf;
     switch (copy.kind) {
@@ -2045,9 +2064,70 @@ void HostExpertTier::agent_loop() {
         if (failed) {
             fetch->fail(EIO);
             fetch_failed = true;
-        } else {
+        } else if (!lose_landing_.load(std::memory_order_relaxed) || !lose_landing_.exchange(false)) {
             fetch->land(static_cast<std::uint32_t>(ticket.fetch), slot_bytes(ticket.slot));
         }
+    };
+    // The current request's layer, sequence and poll time, and its description (fetch_stall_report).
+    std::int32_t fetch_layer     = -1;
+    std::uint32_t fetch_sequence = 0;
+    Clock::time_point fetch_opened{}, stall_described{};
+    bool stall_reported = false; // fetch_stall_report_ is set
+    const auto set_stall_report = [&](std::string report) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stall_reported      = !report.empty();
+        fetch_stall_report_ = std::move(report);
+    };
+    // `locked`: the caller holds mutex_ (the round-change backstop), so the ring is read under it and the copy queue
+    // is left out (copy_mutex_ is not taken under mutex_).
+    const auto stall_snapshot = [&](Clock::time_point now, bool locked) {
+        const std::uint32_t landed = fetch->landed(), count = fetch->count();
+        const auto open_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - fetch_opened).count();
+        std::string s = "the agent's request " + std::to_string(fetch_sequence) + " (layer " + std::to_string(fetch_layer) +
+                        ") open " + std::to_string(open_ms) + " ms: " + std::to_string(landed) + " of " +
+                        std::to_string(count) + " landed, " + std::to_string(released) + " released";
+        const std::uint32_t t = landed < fetch_ticket.size() ? fetch_ticket[landed] : kNoTicket;
+        if (t >= ticket_capacity_) {
+            s += "; record " + std::to_string(landed) + " has no ticket";
+        } else {
+            const Ticket& ticket = tickets_[t];
+            const auto at        = std::find(waiting.begin(), waiting.end(), t);
+            s += "; record " + std::to_string(landed) + ": ticket " + std::to_string(t) + " (key " + std::to_string(ticket.key) +
+                 ", state " + std::to_string(ticket.state.load(std::memory_order_acquire)) + ", holders " +
+                 std::to_string(ticket.holders.load(std::memory_order_acquire)) + ", index " + std::to_string(ticket.fetch) +
+                 (ticket.resident ? ", resident" : ticket.copy_from == nullptr ? ", read" : ticket.expand ? ", expand" : ", copy") +
+                 ", " + std::to_string(ticket.remaining) + " segments in flight, " +
+                 (at != waiting.end() ? "waiting at " + std::to_string(at - waiting.begin()) : std::string("not waiting")) + ")";
+        }
+        std::uint32_t wait_fetch = 0, wait_ahead = 0, wait_cpu = 0;
+        for (const std::uint32_t w : waiting) {
+            ++(tickets_[w].fetch >= 0 ? wait_fetch : tickets_[w].fetch == kAheadFetch ? wait_ahead : wait_cpu);
+        }
+        s += "; waiting " + std::to_string(wait_fetch) + " fetch, " + std::to_string(wait_ahead) + " ahead, " +
+             std::to_string(wait_cpu) + " CPU";
+        {
+            std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+            if (!locked) { lock.lock(); }
+            std::uint32_t device = 0, cpu = 0, reading = 0, idle = 0;
+            for (const std::uint32_t h : holding_) {
+                const std::uint8_t holders = tickets_[h].holders.load(std::memory_order_acquire);
+                device += (holders & kDeviceHolder) != 0 ? 1U : 0U;
+                cpu += (holders & kCpuHolder) != 0 ? 1U : 0U;
+                if (holders == 0) { ++(tickets_[h].state.load(std::memory_order_acquire) == 0 ? reading : idle); }
+            }
+            s += "; ring " + std::to_string(ring_.size()) + " free, " + std::to_string(holding_.size()) + " held (device " +
+                 std::to_string(device) + ", CPU " + std::to_string(cpu) + ", unheld reading " + std::to_string(reading) +
+                 ", unheld landed " + std::to_string(idle) + "); round " + std::to_string(round_) + (open_ ? " open" : " closed");
+        }
+        s += ", " + std::to_string(std::min(ticket_count_.load(std::memory_order_acquire), ticket_capacity_)) +
+             " tickets, " + std::to_string(in_flight_.load(std::memory_order_acquire)) + " in flight; " +
+             std::to_string(outstanding) + " reads and copies outstanding (" + std::to_string(streaming.left) + " stream, " +
+             std::to_string(prefilling.left) + " prefill)";
+        if (!locked) {
+            std::lock_guard<std::mutex> lock(copy_mutex_);
+            s += ", " + std::to_string(copies_.size()) + " copies queued, " + std::to_string(fills_left_) + " fills left";
+        }
+        return s;
     };
     for (;;) {
         bool open = false;
@@ -2069,7 +2149,19 @@ void HostExpertTier::agent_loop() {
             refills.swap(refill_jobs_);
             open = open_;
             if (round_ != round) { // a boundary reset the tickets: the last request is over
+                const std::uint64_t ended = round;
                 round = round_;
+                // Every boundary follows an idle device, so a request still open here is not expected: its records
+                // would never land (the reset recycled its tickets and ring slots). It fails at once instead of the
+                // device waiting out its bound (60 s of a spinning GPU, then kErrorFetchStalled), and the agent's view
+                // of it at the change goes to the ECANCELED message (fetch_cancel_report).
+                if (fetch != nullptr && !fetch_ticket.empty() && !fetch_failed && fetch->landed() < fetch->count()) {
+                    fetch_cancel_report_ = "cancelled at the round change " + std::to_string(ended) + " -> " +
+                                           std::to_string(round_) + ": " + stall_snapshot(Clock::now(), true);
+                    fetch->fail(ECANCELED);
+                }
+                fetch_stall_report_.clear();
+                stall_reported = false;
                 fetch_ticket.clear();
                 for (const auto& [t, k] : ahead) { ahead_of_key[k] = 0; }
                 ahead.clear();
@@ -2089,6 +2181,10 @@ void HostExpertTier::agent_loop() {
                 fetch_ticket.assign(request.experts.size(), kNoTicket);
                 released     = 0;
                 fetch_failed = false;
+                fetch_layer    = request.layer;
+                fetch_sequence = request.sequence;
+                fetch_opened   = Clock::now();
+                if (stall_reported) { set_stall_report({}); }
                 agent_fetch_requests_.fetch_add(1, std::memory_order_relaxed);
                 agent_fetch_records_.fetch_add(request.experts.size(), std::memory_order_relaxed);
                 for (std::size_t i = 0; i < request.experts.size(); ++i) {
@@ -2311,6 +2407,20 @@ void HostExpertTier::agent_loop() {
         }
         if (!refills.empty()) { last_work = Clock::now(); }
         refills.clear();
+        // A request open past kFetchStallReport with records not landed is described, again every kFetchStallReport
+        // while it stays so (fetch_stall_report); the description goes once its records have landed or it failed.
+        if (fetch != nullptr) {
+            const bool unlanded = !fetch_ticket.empty() && !fetch_failed && fetch->landed() < fetch->count();
+            if (unlanded) {
+                const auto now = Clock::now();
+                if (now - fetch_opened >= kFetchStallReport && (!stall_reported || now - stall_described >= kFetchStallReport)) {
+                    set_stall_report(stall_snapshot(now, false));
+                    stall_described = now;
+                }
+            } else if (stall_reported) {
+                set_stall_report({});
+            }
+        }
         done.clear();
         // While a round is open the agent spins (a fetch request must not wait for a timer).
         queue_->poll(done, outstanding != 0 && !open ? std::chrono::microseconds(200) : std::chrono::microseconds(0));

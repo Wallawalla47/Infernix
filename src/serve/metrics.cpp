@@ -97,6 +97,9 @@ void Metrics::done(const GenerationOutcome& outcome) {
     requests_.tool_notation_calls += outcome.tool_call_parse.notation_calls;
     requests_.duration.observe(outcome.timings.total_seconds);
     requests_.queue.observe(outcome.engine_timing.queue_wait_seconds);
+    if (outcome.timings.max_output_gap_seconds) {
+        requests_.output_pause.observe(*outcome.timings.max_output_gap_seconds);
+    }
 }
 
 void Metrics::rejected() {
@@ -417,6 +420,9 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready) const {
               "Generation request duration through settlement, including cancellation.");
     histogram("request_queue_seconds", requests.queue,
               "Initial Engine queue wait of settled generation requests.");
+    histogram("output_pause_max_seconds", requests.output_pause,
+              "Longest wall time between two successive output commits of a settled generation request, after "
+              "its first token; requests with fewer than two commits are not observed.");
     return out.str();
 }
 

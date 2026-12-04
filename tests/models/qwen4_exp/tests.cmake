@@ -39,6 +39,14 @@ infernix_add_test(infernix_qwen4_exp_host_tier_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_host_tier.cpp"
   LIBRARIES infernix_expert_offload_cache)
 
+# The fused multiplicity miss planner inside moe_route_dispatch_plan, startup calibration, skew
+# controller and link factor, and a non-pinned miss read through the CPU service's RecordProvider. Skips GPU
+# sections without a GPU.
+infernix_add_test(infernix_qwen4_exp_multiplicity_planner_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_multiplicity_planner.cpp"
+  LIBRARIES infernix_model_runtime)
+set_tests_properties(infernix_qwen4_exp_multiplicity_planner_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 600)
+
 infernix_add_test(infernix_qwen4_exp_ngram_hash_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash.cpp"
   LIBRARIES infernix_model_loading

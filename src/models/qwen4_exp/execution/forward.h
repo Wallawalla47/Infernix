@@ -145,6 +145,14 @@ struct ForwardExperts {
     Weight drafter_gate_up, drafter_down;
     Tensor drafter_slot_of;
     std::int32_t* drafter_demand = nullptr;
+    // Multiplicity miss planner (ops/expert_miss_plan.h; the Program's mult_miss_plan): when
+    // mult_cost_params is non-null, generation rounds of at most the CPU channel's max_columns run the
+    // planner's cost cut inside `cpu_plan_body` (fused in `moe_route_dispatch_plan` up to 32 columns)
+    // in place of the divisor/share plan. Null: the divisor/share plan.
+    const ops::offloaded_moe::MissCostParams* mult_cost_params = nullptr;
+    // With the planner the channels' max_jobs is raised for the planner's rounds; every call the planner
+    // does not plan (prefill, forced and scored calls, or no planner) keeps this cap. 0: no change.
+    std::int32_t unplanned_cpu_jobs = 0;
 };
 
 // A speculative verification call (design §11): `batch` sequences of `width` >= 2 positions. It
@@ -218,7 +226,7 @@ struct ForwardBatch {
     std::int32_t width = 0;
     const ForwardVerify* verify = nullptr; // set for a speculative verification call
     // A generation round (decode or verification), not a prefill chunk, forced token or scored
-    // position: the only calls ForwardExperts::tail_skip_rank applies to.
+    // position: the only calls ForwardExperts::tail_skip_rank and mult_cost_params apply to.
     bool decode_round = false;
     // The screened-lm-head fast path's round (Parameters::output_head_screen bound, at most 16 logit
     // columns): the head's logits come from ops::screened_head_logits.

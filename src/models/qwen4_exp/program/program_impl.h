@@ -25,6 +25,7 @@
 #include "models/qwen4_exp/execution/dflash2.h"
 #include "models/qwen4_exp/execution/forward.h"
 #include "models/qwen4_exp/program/ngram_tree_testing.h"
+#include "models/qwen4_exp/program/mult_miss_plan.h"
 #include "models/qwen4_exp/program/prefix/test_taps.h"
 #include "runtime/speculative/draft_length.h"
 #include "models/qwen4_exp/execution/parameters.h"
@@ -1262,6 +1263,7 @@ public:
         constraint_pinned_ = PinnedHostBuffer(constraint_bytes(lanes, max_width_));
         allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
         grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
+        grammar_held_.assign(static_cast<std::size_t>(lanes) * static_cast<std::size_t>(max_width_), nullptr);
         if (options_.causal_scoring) {
             allocate(score_residuals_, plan_.score_residuals, allocated);
             allocate(score_logits_, plan_.score_logits, allocated);
@@ -1689,6 +1691,19 @@ public:
             // assist_max_columns take the assist cap (wider chunks stream or stage on the GPU).
             const int decode_columns = std::max(ops::offloaded_moe::kMaxCpuColumns, lanes * max_width_);
             const bool assist        = assist_jobs > 0 && decode_columns < assist_max_columns();
+            // With the multiplicity planner (mult_miss_plan) the channels' job cap scales
+            // with the round's column budget (lanes * max_width_ * top_k, at most min(E, kMaxCpuJobs)), so
+            // the planner's cost cut, not the cap of cpu_expert_jobs, decides how many thin misses go to the
+            // CPU. The calls the planner does not plan keep cpu_expert_jobs (ForwardExperts::unplanned_cpu_jobs).
+            const std::uint32_t decode_cpu_jobs = [&]() -> std::uint32_t {
+                const std::uint32_t limit = static_cast<std::uint32_t>(ops::offloaded_moe::kMaxCpuJobs);
+                if (!mult_miss_plan()) { return std::min<std::uint32_t>(cpu_jobs, limit); }
+                const std::uint64_t upper = static_cast<std::uint64_t>(lanes) *
+                                            static_cast<std::uint64_t>(max_width_) *
+                                            static_cast<std::uint64_t>(c_.moe.top_k);
+                const std::uint64_t cap   = std::min<std::uint64_t>(c_.moe.experts, limit);
+                return static_cast<std::uint32_t>(std::min<std::uint64_t>(cap, std::max<std::uint64_t>(cpu_jobs, upper)));
+            }();
             std::vector<ops::offloaded_moe::CpuMissService::Layer> service_layers;
             for (const auto& layer : parameters_.layers) {
                 service_layers.push_back({.records       = reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.records),
@@ -1702,7 +1717,7 @@ public:
                 std::move(service_layers),
                 ops::offloaded_moe::CpuMissService::Options{
                     .workers     = static_cast<int>(cpu_workers),
-                    .max_jobs    = static_cast<int>(std::min<std::uint32_t>(cpu_jobs, ops::offloaded_moe::kMaxCpuJobs)),
+                    .max_jobs    = static_cast<int>(decode_cpu_jobs),
                     .max_columns = assist ? assist_max_columns() : decode_columns,
                     .pcie_divisor = pcie_divisor(),
                     .one_column_divisor = one_column_divisor(),
@@ -1732,6 +1747,9 @@ public:
                     experts.cpu.back().one_column_divisor_device =
                         reinterpret_cast<const std::int32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.divisor);
                 }
+            }
+            if (decode_cpu_jobs != std::min<std::uint32_t>(cpu_jobs, ops::offloaded_moe::kMaxCpuJobs)) {
+                experts.unplanned_cpu_jobs = static_cast<std::int32_t>(std::min<std::uint32_t>(cpu_jobs, ops::offloaded_moe::kMaxCpuJobs));
             }
             if (assist && expert_stream_ && options_.prefill_cpu_split) {
                 split_policy_                 = std::make_unique<SplitPolicy>(*this);
@@ -1833,6 +1851,7 @@ public:
                 channel.assist_ramp_from  = assist.ramp_from;
             }
         }
+        if (mult_miss_plan()) { init_mult_miss_plan(experts); }
         if (!options_.route_trace.empty() && !options_.resident_experts) { // resident: no route log to trace
             trace_ = std::make_unique<RouteTrace>(
                 options_.route_trace,
@@ -4115,6 +4134,57 @@ private:
                c_.moe.intermediate == 640 && c_.moe.shared_intermediate == 640;
     }
 
+    // Calibrates the fused multiplicity planner's cost parameters from the startup link rate (with its link factor,
+    // runtime/expert_offload/mult_miss_controller.h) and the settled CPU rates (no VRAM scratch, no host feeder
+    // thread).
+    // Whether generation rounds split their misses by the multiplicity planner: by default on NVFP4 W4A4 banks (the
+    // Dense8 and NVFP4-QAD artifacts and recipe A, whose CPU route the planner was measured on), the divisor/share
+    // plan elsewhere; INFERNIX_TMP_MULT_MISS_PLAN=off (or 0) keeps the divisor/share plan, =on (or 1) runs the planner
+    // on every bank; another value is reported and ignored.
+    [[nodiscard]] bool mult_miss_plan() {
+        if (!mult_miss_plan_) {
+            const auto& bank = *parameters_.layers.front().moe.bank;
+            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank();
+            if (const auto value = temporary_switches::value("INFERNIX_TMP_MULT_MISS_PLAN")) {
+                if (*value == "off" || *value == "0") {
+                    mult_miss_plan_ = false;
+                } else if (*value == "on" || *value == "1") {
+                    mult_miss_plan_ = true;
+                } else {
+                    diagnostic("INFERNIX_TMP_MULT_MISS_PLAN=" + *value + " ignored (on, off, 1 or 0)",
+                               DiagnosticLevel::Warning);
+                }
+            }
+        }
+        return *mult_miss_plan_;
+    }
+
+    void init_mult_miss_plan(execution::ForwardExperts& experts) {
+        if (cpu_service_ == nullptr || experts.cpu.empty()) { return; } // no CPU team: nothing to split
+        if (tier_ == nullptr && parameters_.layers.front().moe.bank->planes.records == nullptr) { return; }
+        const std::uint64_t record_bytes = parameters_.layers.front().moe.bank->planes.record_stride;
+        const auto& ch0                  = experts.cpu.front();
+        // The link factor follows the measured link rate (mult_link_factor); INFERNIX_TMP_MULT_LINK_FACTOR fixes it.
+        const double link_factor = temporary_switches::number(
+            "INFERNIX_TMP_MULT_LINK_FACTOR", runtime::expert_offload::mult_link_factor(link_bytes_per_second_), 0.1, 20.0);
+        auto calibrated = runtime::expert_offload::calibrate_mult_cost_params(
+            record_bytes, link_bytes_per_second_, link_factor, cpu_expert_rate(), cpu_column_rate(),
+            static_cast<std::uint16_t>(ch0.max_jobs), static_cast<std::uint16_t>(ch0.max_job_columns));
+        // Misses outside pinned RAM (tier mode) keep the divisor plan's cap, for which the tier's ring is sized; the
+        // CPU reads them through the tier (HostExpertTier::demand).
+        calibrated.max_forced_cpu_jobs = static_cast<std::uint16_t>(
+            std::min<std::uint32_t>(options_.cpu_expert_jobs, ops::offloaded_moe::kMaxCpuJobs));
+        mult_plans_              = std::make_unique<MultMissPlanBuffers>(calibrated, options_.reproducible);
+        experts.mult_cost_params = mult_plans_->cost_params();
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "expert misses split by the multiplicity planner: link %.1f us/expert (factor %.2f at %.1f GB/s), "
+                      "CPU %.1f + %.1f us/column, up to %u CPU jobs",
+                      calibrated.pcie_expert_us, link_factor, link_bytes_per_second_ / 1e9, calibrated.cpu_base_us,
+                      calibrated.cpu_per_col_us, static_cast<unsigned>(calibrated.max_cpu_jobs));
+        diagnostic(msg, DiagnosticLevel::Info);
+    }
+
     // The SSD tier's startup fill: its key order, how many keys the first pass read, and its time.
     struct TierFill {
         std::vector<std::uint32_t> order;
@@ -4351,14 +4421,21 @@ public:
             throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next: a verification round's commit was not released within " +
                                                      std::to_string(kPinnedGateTimeoutNs / 1000000000ULL) + " s");
         }
+        // ECANCELED comes only from the SSD tier's round-change backstop (HostExpertTier::fetch_cancel_report).
+        const bool cancelled     = code == static_cast<std::uint32_t>(ECANCELED) && tier_ != nullptr;
         std::string what         = code == ops::offloaded_moe::kErrorUnservedRecord ? "an SSD-only expert had no path to it"
                                    : code == ops::offloaded_moe::kErrorHostSilent   ? "the CPU expert service stopped answering"
                                    : code == ops::offloaded_moe::kErrorFetchSilent  ? "the SSD expert tier's read agent stopped answering"
                                    : code == ops::offloaded_moe::kErrorDownStalled  ? "an expert's down pass waited past its bound for its h"
                                    : code == ops::offloaded_moe::kErrorHostStalled  ? "the CPU expert service did not answer within its bound"
                                    : code == ops::offloaded_moe::kErrorFetchStalled ? "the SSD expert tier's read agent did not land a record within its bound"
-                                                                                     : "an expert record could not be read (" +
-                                                                                       std::generic_category().message(static_cast<int>(code)) + ")";
+                                   : cancelled ? "the SSD expert tier cancelled a fetch request still open when the next tier round began"
+                                               : "an expert record could not be read (" +
+                                                     std::generic_category().message(static_cast<int>(code)) + ")";
+        if (tier_ && (code == ops::offloaded_moe::kErrorFetchStalled || cancelled)) {
+            const std::string report = cancelled ? tier_->fetch_cancel_report() : tier_->fetch_stall_report();
+            if (!report.empty()) { what += " [" + report + "]"; }
+        }
         throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next layer " + std::to_string(value >> 16U) + ": " + what);
     }
 
@@ -5840,6 +5917,12 @@ private:
     // later rounds replay it.
     // `position`: the first sequence's (a one-column round's context, for the plain divisor). `graph`: the
     // round kind's graph for this batch (graphs_, or screened_graphs_ for a screened round).
+    void update_mult_plan_skew() {
+        if (mult_plans_ == nullptr || cpu_service_ == nullptr) { return; }
+        // Zero-overhead closed-loop balance from CpuMissService::speed_ratio() (no-op under --reproducible).
+        mult_plans_->update_from_cpu_speed(cpu_service_->speed_ratio());
+    }
+
     struct DecodeGraph; // below, with the graphs
     void run_decode(std::int32_t batch, std::int32_t position, DecodeGraph& graph, bool screened) {
         const cudaStream_t s = device_.stream;
@@ -5847,6 +5930,7 @@ private:
         upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
         if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
         settle_round(); // a deferred update precedes the next forward
+        update_mult_plan_skew();
         residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
         // The lossless route runs eagerly (its experts' pass reads job counts on the host).
         if (c_.lossless) {
@@ -6267,6 +6351,7 @@ private:
         upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
         if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
         settle_round(); // a deferred update precedes the next forward
+        update_mult_plan_skew();
         residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
         replay(graph, [&] { verify_graph_body(batch, W, screened); });
         if (gated) { read_behind_gate(lanes_[lanes[0]], word, io_prefix(batch * W) - io_layout_.ngram, read_rows); }
@@ -7882,15 +7967,32 @@ private:
         if (drafts.size() + 1 > static_cast<std::size_t>(max_width_)) {
             throw std::logic_error("Qwen4Exp: a constrained row verifies more positions than its mask holds");
         }
-        const std::size_t words  = (static_cast<std::size_t>(token_domain_) + 31) / 32;
-        const std::size_t offset = row * static_cast<std::size_t>(max_width_) * words;
-        std::span<std::uint32_t> host(static_cast<std::uint32_t*>(grammar_host_.data()) + offset,
-                                      (drafts.size() + 1) * words);
-        grammar_dead_[row] = grammar_->fill(row, drafts, host);
-        auto* device_words = static_cast<std::uint32_t*>(grammar_masks_.p) + offset;
-        // Read through the host mapping: a copy-engine copy would wait behind expert promotions.
-        upload_pinned(device_words, host.data(), host.size_bytes(), device_.stream);
-        grammar_->uploaded(row, host.size_bytes());
+        const std::size_t words     = (static_cast<std::size_t>(token_domain_) + 31) / 32;
+        const std::size_t offset    = row * static_cast<std::size_t>(max_width_) * words;
+        const std::size_t positions = drafts.size() + 1;
+        std::span<std::uint32_t> host(static_cast<std::uint32_t*>(grammar_host_.data()) + offset, positions * words);
+        // The slots keep a fixed mask (free text, the reasoning) across rounds: only the positions whose mask changed
+        // are written and uploaded.
+        const std::span<const std::uint32_t*> held(grammar_held_.data() + row * static_cast<std::size_t>(max_width_),
+                                                   positions);
+        const runtime::MaskFill fill = grammar_->fill(row, drafts, host, held);
+        grammar_dead_[row]           = fill.dead;
+        auto* device_words           = static_cast<std::uint32_t*>(grammar_masks_.p) + offset;
+        std::size_t uploaded         = 0;
+        for (std::size_t first = 0; first < positions;) {
+            if (((fill.written >> first) & 1U) == 0) {
+                ++first;
+                continue;
+            }
+            std::size_t end = first + 1;
+            while (end < positions && ((fill.written >> end) & 1U) != 0) { ++end; }
+            // Read through the host mapping: a copy-engine copy would wait behind expert promotions.
+            const std::size_t bytes = (end - first) * words * sizeof(std::uint32_t);
+            upload_pinned(device_words + first * words, host.data() + first * words, bytes, device_.stream);
+            uploaded += bytes;
+            first = end;
+        }
+        grammar_->uploaded(row, uploaded);
         return {device_words, static_cast<std::int32_t>(words)};
     }
     // Row `row`'s end-of-turn exclusion while its thinking is open (runtime::ReasoningBan; none without the round's
@@ -7955,6 +8057,8 @@ private:
     };
     DeviceBuffer grammar_masks_;
     PinnedHostBuffer grammar_host_{1};
+    // The fixed mask each grammar_masks_ slot (row, position) holds, or null (runtime::TokenMaskProvider::fill).
+    std::vector<const std::uint32_t*> grammar_held_;
     runtime::TokenMaskProvider* grammar_ = nullptr;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_{};
 
@@ -8015,6 +8119,10 @@ private:
     bool clear_prefix_on_release_ = false;
     std::unique_ptr<ExpertResidency> residency_;
     std::unique_ptr<ExpertStream> expert_stream_;
+    // The fused multiplicity miss planner: whether it runs (mult_miss_plan, resolved once) and its 64-byte pinned cost
+    // parameters, which exist only when it runs (init_mult_miss_plan).
+    std::optional<bool> mult_miss_plan_;
+    std::unique_ptr<MultMissPlanBuffers> mult_plans_;
     // The drafter pool (candidates §22 VM-01): the MTP drafter's pooled experts (their memory is
     // declared first, so the pool, whose copies write it, goes first) and when it last reported.
     DeviceBuffer drafter_pool_memory_;

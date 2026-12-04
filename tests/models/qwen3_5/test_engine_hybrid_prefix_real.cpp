@@ -85,6 +85,37 @@ infernix::RequestOptions greedy(std::uint32_t outputs) {
     return options;
 }
 
+// runtime_stats() is a snapshot the Engine publishes at its own boundaries, and it answers a request before it
+// publishes the statistics of that answer (settle_terminal_requests completes the request, which wakes its waiter, then
+// publishes): a reader woken by a reply can still read the snapshot from before the reply's finish (a loaded CPU
+// preempts the worker between the two; the decision-lanes control read no endpoint that way, 2026-12-03/04, while its
+// result counted the endpoint's tokens). Counters the finish moves (endpoints) are read from a snapshot published after
+// it, and so after the call:
+// - settled_stats: once the Engine holds no request (every snapshot published while one ran counts it);
+// - stats_after_round: while requests decode, the snapshot after the next decode round (or once the Engine is idle).
+// Both give up after 30 s and return the last snapshot, so a check on it fails as it would have.
+infernix::RuntimeStats settled_stats(const infernix::Engine& engine) {
+    infernix::RuntimeStats stats = engine.runtime_stats();
+    for (int i = 0; i < 30000; ++i) {
+        if (stats.running_requests == 0 && stats.waiting_requests == 0 && stats.paused_requests == 0 &&
+            stats.replaying_requests == 0 && stats.materializing_requests == 0 && stats.terminal_pending_requests == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        stats = engine.runtime_stats();
+    }
+    return stats;
+}
+
+infernix::RuntimeStats stats_after_round(const infernix::Engine& engine) {
+    const std::uint64_t rounds   = engine.runtime_stats().execution.decode.count;
+    infernix::RuntimeStats stats = engine.runtime_stats();
+    for (int i = 0; i < 30000 && stats.execution.decode.count == rounds && stats.running_requests != 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        stats = engine.runtime_stats();    }
+    return stats.execution.decode.count == rounds ? settled_stats(engine) : stats;
+}
+
 template <typename Call>
 bool fails_unavailable(Call&& call) {
     try {
@@ -152,7 +183,7 @@ int exercise_issue29(const char* artifact) {
     const std::array<std::pair<std::size_t, std::uint32_t>, 3> ladder{{{37000, 11}, {15000, 12}, {25000, 13}}};
     for (const auto& [tokens, seed] : ladder) {
         const std::vector<infernix::TokenId> prompt = synthetic_tokens(tokens, seed);
-        const std::uint64_t endpoints_before        = engine.runtime_stats().hybrid_endpoints_created;
+        const std::uint64_t endpoints_before        = settled_stats(engine).hybrid_endpoints_created;
         std::uint32_t reused = 0;
         for (int attempt = 0; attempt < 3; ++attempt) {
             const infernix::GenerationResult result = engine.generate(engine.prepare_tokens(prompt), greedy(16));
@@ -164,7 +195,7 @@ int exercise_issue29(const char* artifact) {
             std::cerr << "issue29: neither repeat of the " << tokens << "-token prompt reused anything\n";
             ++failures;
         }
-        if (engine.runtime_stats().hybrid_endpoints_created == endpoints_before) {
+        if (settled_stats(engine).hybrid_endpoints_created == endpoints_before) {
             std::cerr << "issue29: the " << tokens << "-token prompt published no endpoint\n";
             ++failures;
         }
@@ -868,7 +899,8 @@ int exercise_decision_lanes(const char* artifact) {
             break;
         }
     }
-    if (engine.runtime_stats().hybrid_endpoints_created != endpoints) {
+    // The generations still decode: the snapshot after their next round counts every decision's finish.
+    if (stats_after_round(engine).hybrid_endpoints_created != endpoints) {
         fail("a decision published an endpoint snapshot");
     }
 
@@ -876,10 +908,25 @@ int exercise_decision_lanes(const char* artifact) {
     (void)a.wait(&sink, stopped);
     (void)b.wait(&sink, stopped);
     (void)queued.wait(&sink);
-    const std::uint64_t before = engine.runtime_stats().hybrid_endpoints_created;
-    (void)engine.generate(engine.prepare_tokens(synthetic_tokens(500, 40)), greedy(4));
-    if (engine.runtime_stats().hybrid_endpoints_created == before) {
+    const infernix::RuntimeStats before = settled_stats(engine);
+    const infernix::GenerationResult control =
+        engine.generate(engine.prepare_tokens(synthetic_tokens(500, 40)), greedy(4));
+    const infernix::RuntimeStats after = settled_stats(engine);
+    if (after.hybrid_endpoints_created == before.hybrid_endpoints_created) {
         fail("an ordinary request of the decision's shape published no endpoint either (the check is not engaged)");
+        // What kept it: a Device slot refusal counts a skip; a gate (a snapshot within 64 tokens, a short block path)
+        // counts nothing. The result's created tokens reach the deepest snapshot the request published.
+        std::cerr << "decision-lanes: the control generated " << control.generated_token_ids.size() << " tokens in "
+                  << control.engine_timing.prefill_units << " prefill units, reused " << control.reused_prompt_tokens
+                  << ", created "
+                  << (control.cache_created_prompt_tokens ? static_cast<long>(*control.cache_created_prompt_tokens) : -1L)
+                  << " prompt tokens; endpoints skipped +" << after.hybrid_endpoints_skipped - before.hybrid_endpoints_skipped
+                  << ", taps created +" << after.hybrid_taps_created - before.hybrid_taps_created << ", taps skipped +"
+                  << after.hybrid_taps_skipped - before.hybrid_taps_skipped << ", slot refusals +"
+                  << after.hybrid_device_slot_refusals - before.hybrid_device_slot_refusals << ", free slots "
+                  << before.hybrid_free_device_snapshot_slots << " -> " << after.hybrid_free_device_snapshot_slots
+                  << ", snapshots " << before.hybrid_snapshots << " -> " << after.hybrid_snapshots << ", running "
+                  << after.running_requests << '\n';
     }
     std::cout << "decision-lanes: queue wait " << decided.engine_timing.queue_wait_seconds << " s, "
               << (failures == 0 ? "passed" : "FAILED") << '\n';

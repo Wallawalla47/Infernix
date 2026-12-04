@@ -648,6 +648,8 @@ public:
     Tensor sampling_config;
     Tensor grammar_masks_device;
     std::optional<PinnedHostBuffer> grammar_masks_host;
+    // The fixed mask each grammar_masks_device slot (row, position) holds, or null (runtime::TokenMaskProvider::fill).
+    std::vector<const std::uint32_t*> grammar_held;
     std::optional<DFlashDraftHandoff> dflash_draft_handoff;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_positions{};
     ops::SamplingMask bind_grammar_mask(runtime::TokenMaskProvider*, std::size_t row);

@@ -400,7 +400,7 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
             options.stop.strings.push_back(
                 infernix::StopString{.text              = stop,
                                    .channel           = infernix::OutputChannel::Content,
-                                   .include_in_output = false});
+                                   .include_in_output = request.include_stop_strings});
         }
     }
     return options;

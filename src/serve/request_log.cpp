@@ -771,10 +771,14 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"reasoning_loop_run_on_chars", outcome.thinking.loop_run_on_chars},
              {"tool_call_count", outcome.tool_calls.size()},
              {"tool_call_parse", tool_call_parse_json(outcome.tool_call_parse)}};
+    const std::optional<double> per_output_token = time_per_output_token(outcome);
     record["timings_seconds"] = Json{
         {"prepare", outcome.timings.prepare_seconds}, {"ttft", outcome.timings.first_token_seconds},
         {"vision", outcome.timings.vision_seconds},   {"prefill", outcome.timings.prefill_seconds},
-        {"decode", outcome.timings.decode_seconds},   {"total", outcome.timings.total_seconds}};
+        {"decode", outcome.timings.decode_seconds},   {"total", outcome.timings.total_seconds},
+        {"output_pause_max", outcome.timings.max_output_gap_seconds ? Json(*outcome.timings.max_output_gap_seconds)
+                                                                    : Json(nullptr)},
+        {"per_output_token", per_output_token ? Json(*per_output_token) : Json(nullptr)}};
     record["engine_timing"]       = request_engine_timing_json(outcome.engine_timing);
     record["constraint"]    = product::constraint_observation_json(outcome.constraint);
     record["first_output_timing"] = outcome.first_output_timing

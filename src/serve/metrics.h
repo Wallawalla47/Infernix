@@ -65,6 +65,7 @@ private:
         Histogram ttft;
         Histogram duration;
         Histogram queue;
+        Histogram output_pause; // GenerationTimings::max_output_gap_seconds, when observed
     };
 
     std::string model_;

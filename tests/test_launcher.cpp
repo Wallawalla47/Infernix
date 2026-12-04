@@ -777,6 +777,7 @@ void test_library_part_paths() {
 void test_router() {
     std::mutex mutex;
     std::vector<std::string> events;
+    std::vector<Router::Switch> switches;
     std::atomic<std::uint32_t> instance{0};
     std::atomic<bool> fail_next{false};
     std::atomic<bool> end_next{false};
@@ -803,10 +804,19 @@ void test_router() {
                 loaded.port     = 1000 + static_cast<int>(loaded.instance);
                 // The server exits between becoming ready and the load returning.
                 if (end_next.exchange(false)) { routed->instance_ended(loaded.instance); }
+                loaded.alias         = key;
+                loaded.replaced      = loaded.instance > 1 ? "previous" : "";
+                loaded.stop_seconds  = 0.25;
+                loaded.start_seconds = 0.03;
                 return loaded;
             },
-        .stop            = [&] { record("stop"); },
-        .changed         = [] {},
+        .stop     = [&] { record("stop"); },
+        .changed  = [] {},
+        .switched =
+            [&](const Router::Switch& timing) {
+                std::lock_guard lock(mutex);
+                switches.push_back(timing);
+            },
         .drain_timeout_s = [] { return 60; },
         .load_timeout_s  = [] { return 30; },
         .idle_unload_min = [](const std::string&) { return 0; },
@@ -837,6 +847,22 @@ void test_router() {
     a2.reset();
     wants_b.join();
     check(b && b->instance() == 2, "the next model loads once the running requests finish");
+    {
+        // The switch's split: b's request waited the 300 ms drain of a's requests, then the load (30 ms) ran. The
+        // router reports it just after it admits b's request.
+        (void)settle([&] {
+            std::lock_guard lock(mutex);
+            return switches.size() >= 2;
+        });
+        std::lock_guard lock(mutex);
+        const bool split =
+            switches.size() == 2 && switches[0].key == "a" && switches[0].drain_seconds == 0.0 &&
+            switches[1].key == "b" && switches[1].alias == "b" && switches[1].replaced == "previous" &&
+            switches[1].drain_seconds >= 0.25 && switches[1].wait_seconds >= switches[1].drain_seconds &&
+            switches[1].total_seconds >= switches[1].wait_seconds + 0.025 && switches[1].stop_seconds == 0.25 &&
+            switches[1].start_seconds == 0.03 && !switches[1].forced;
+        check(split, "each switch reports its wait, drain, stop and start");
+    }
     std::this_thread::sleep_for(300ms);
     check(!a3, "a later request for the previous model waits behind the switch");
     b.reset();
@@ -1788,6 +1814,28 @@ void test_json_nesting() {
     check(refused, "malformed JSON still fails as a parse error");
 }
 
+// The event line of a model switch names its parts, so the log says where a switch's time went (candidates HB-04).
+void test_switch_summary() {
+    Router::Switch timing{.key           = "q27",
+                          .alias         = "qwen-27b",
+                          .replaced      = "inkling",
+                          .total_seconds = 24.06,
+                          .wait_seconds  = 2.31,
+                          .drain_seconds = 2.1,
+                          .stop_seconds  = 1.4,
+                          .start_seconds = 20.36};
+    check(switch_summary(timing) == "switched from inkling to qwen-27b in 24.1 s (waited 2.3 s, 2.1 s of it draining; "
+                                    "stopping inkling 1.4 s; starting qwen-27b until ready 20.4 s)",
+          "a switch names the model it replaced, the drain, the stop and the start");
+    timing.replaced      = "";
+    timing.drain_seconds = 0.0;
+    timing.wait_seconds  = 0.004;
+    timing.forced        = true;
+    check(switch_summary(timing) == "loaded qwen-27b in 24.1 s (waited 4 ms, forced; starting qwen-27b until ready "
+                                    "20.4 s)",
+          "a load with nothing to replace names no stop");
+}
+
 void test_models_list_body() {
     const Json page = Json::array({Json{{"id", "a"}, {"object", "model"}}, Json{{"id", "b"}, {"object", "model"}}});
     const Json body = models_list_body(page, true);
@@ -1811,6 +1859,7 @@ int main(int argc, char** argv) {
 #endif
     test_gpu_order();
     test_models_list_body();
+    test_switch_summary();
     test_json_nesting();
     test_args();
     test_http_access();

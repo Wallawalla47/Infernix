@@ -1030,6 +1030,34 @@ int test_reasoning_and_extensions() {
         failures += check(error.param == "loop_passes" && error.type == "invalid_request_error",
                           "loop_passes " + bad.dump() + " was accepted");
     }
+
+    // vLLM's sampler-shaping fields: neutral values accepted, behavior-requesting ones refused (HB-01).
+    body                      = base_request();
+    body["min_tokens"]        = 0;
+    body["bad_words"]         = Json::array();
+    body["allowed_token_ids"] = nullptr;
+    failures += check(parse(body).generation.messages.size() == 1, "neutral vLLM sampler fields accepted");
+    body["min_tokens"] = Json::parse("0");
+    failures += check(parse(body).generation.messages.size() == 1, "parsed min_tokens 0 accepted");
+    body["min_tokens"] = 200;
+    failures += check(api_error([&] { (void)parse(body); }).code == "min_tokens_not_supported",
+                      "min_tokens above 0 refused");
+    for (const Json& bad : {Json(-1), Json(2.5), Json("10")}) {
+        body["min_tokens"] = bad;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "min_tokens" && error.code.empty(), "malformed min_tokens rejected");
+    }
+    body = base_request();
+    body["bad_words"] = Json::array({"forbidden"});
+    failures += check(api_error([&] { (void)parse(body); }).code == "bad_words_not_supported",
+                      "non-empty bad_words refused");
+    body = base_request();
+    body["allowed_token_ids"] = Json::array({1, 2});
+    failures += check(api_error([&] { (void)parse(body); }).code == "allowed_token_ids_not_supported",
+                      "non-empty allowed_token_ids refused");
+    body["allowed_token_ids"] = "1";
+    failures += check(api_error([&] { (void)parse(body); }).param == "allowed_token_ids",
+                      "non-array allowed_token_ids rejected");
     return failures;
 }
 
@@ -1049,6 +1077,39 @@ int test_stops_and_ranges() {
     body["stop"] = "";
     failures +=
         check(api_error([&] { (void)parse(body); }).param == "stop", "empty stop string rejected");
+
+    // vLLM's stop controls reach the Engine's stop policy (HB-01).
+    body                               = base_request();
+    body["stop"]                       = "END";
+    body["include_stop_str_in_output"] = true;
+    body["stop_token_ids"]             = Json::array({151645, 0});
+    const infernix::RequestOptions kept = options(parse(body).generation);
+    failures += check(kept.stop.strings.size() == 1 && kept.stop.strings[0].include_in_output &&
+                          kept.stop.token_ids == std::vector<infernix::TokenId>{151645, 0} &&
+                          kept.stop.include_model_defaults,
+                      "include_stop_str_in_output keeps the stop string; stop_token_ids add to the defaults");
+    body.erase("include_stop_str_in_output");
+    body.erase("stop_token_ids");
+    failures += check(!options(parse(body).generation).stop.strings[0].include_in_output &&
+                          options(parse(body).generation).stop.token_ids.empty(),
+                      "a stop string is left out of the answer by default");
+    body["stop_token_ids"] = nullptr;
+    failures += check(options(parse(body).generation).stop.token_ids.empty(), "null stop_token_ids is none");
+    for (const Json& bad : {Json(5), Json::array({-1}), Json::array({1.5}), Json::array({"7"}),
+                            Json::array({std::uint64_t{1} << 40})}) {
+        body["stop_token_ids"] = bad;
+        failures += check(api_error([&] { (void)parse(body); }).param == "stop_token_ids",
+                          "malformed stop_token_ids rejected");
+    }
+    body                              = base_request();
+    body["stop_token_ids"]            = Json::array({7});
+    body["structured_outputs"]        = Json{{"choice", {"yes", "no"}}};
+    failures += check(api_error([&] { (void)parse(body); }).param == "stop_token_ids",
+                      "stop_token_ids refused beside an output constraint");
+    body.erase("structured_outputs");
+    body["include_stop_str_in_output"] = "yes";
+    failures += check(api_error([&] { (void)parse(body); }).param == "include_stop_str_in_output",
+                      "include_stop_str_in_output must be a boolean");
 
     body                                  = base_request();
     body["top_k"]                         = -2;

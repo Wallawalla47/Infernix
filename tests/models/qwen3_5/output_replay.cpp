@@ -37,6 +37,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -63,6 +64,7 @@ using infernix::TokenId;
 
 // The time spent in GrammarSession::masks and the positions it filled, over the whole run.
 std::chrono::steady_clock::duration g_mask_time{};
+std::uint64_t g_mask_written   = 0; // the positions a fill wrote (the rest kept the fixed mask their slot held)
 std::uint64_t g_mask_positions = 0;
 
 std::string read_file(const std::string& path) {
@@ -281,6 +283,10 @@ Json run(const q::Frontend& frontend, const Prepared& prepared, const std::vecto
     std::size_t at        = 0;
     FinishReason finished = FinishReason::None;
     std::uint64_t masks_written = 0, masks_refusing = 0;
+    // The row's mask slots (17: a round's at most 16 tokens and the position after them) and the fixed mask each
+    // holds (runtime::TokenMaskProvider::fill).
+    std::vector<std::uint32_t> slots(with_masks ? 17 * mask_words : 0);
+    std::vector<const std::uint32_t*> held(17, nullptr);
     while (at < ids.size() && finished == FinishReason::None) {
         std::size_t size = ids.size() - at;
         if (partition == Partition::Single) { size = 1; }
@@ -297,14 +303,25 @@ Json run(const q::Frontend& frontend, const Prepared& prepared, const std::vecto
         if (with_masks) {
             // Before the preview, as the Engine asks: the round's tokens as drafts, one mask per position (the
             // position after the last token too). Each recorded token must be allowed at its position.
+            // As a program's row: the fill writes only the positions whose slot does not hold their mask already, and
+            // each recorded mask is what the slot holds after the round's upload.
+            if (size + 1 > held.size()) { throw std::logic_error("a round has more positions than the row's slots"); }
             std::vector<std::uint32_t> words((size + 1) * mask_words);
-            const auto started       = std::chrono::steady_clock::now();
-            const std::uint64_t dead = session.grammar_masks(tokens, words);
+            const auto started              = std::chrono::steady_clock::now();
+            const infernix::runtime::MaskFill fill =
+                session.grammar_masks(tokens, words, std::span(held.data(), size + 1));
             g_mask_time += std::chrono::steady_clock::now() - started;
             g_mask_positions += size + 1;
+            g_mask_written += static_cast<std::uint64_t>(std::popcount(fill.written));
+            for (std::size_t position = 0; position <= size; ++position) {
+                if (((fill.written >> position) & 1U) != 0) {
+                    std::copy_n(words.data() + position * mask_words, mask_words, slots.data() + position * mask_words);
+                }
+            }
+            const std::uint64_t dead = fill.dead;
             Json digests             = Json::array();
             for (std::size_t position = 0; position < size; ++position) {
-                const std::span<const std::uint32_t> mask(words.data() + position * mask_words, mask_words);
+                const std::span<const std::uint32_t> mask(slots.data() + position * mask_words, mask_words);
                 ++masks_written;
                 if (((dead >> position) & 1U) != 0) {
                     digests.push_back("dead");
@@ -561,6 +578,8 @@ int main(int argc, char** argv) {
     std::cerr << lines << " cases, " << failures << " runs failed\n";
     if (g_mask_positions != 0) {
         // The CPU cost of the masks (matcher and companion), the Engine's per-round grammar work: not in the records.
+        // The positions whose words a program would upload (its slots keep fixed masks across a row's rounds).
+        std::cerr << "slots: " << g_mask_written << " of " << g_mask_positions << " positions written\n";
         std::cerr << "masks: " << g_mask_positions << " positions, "
                   << std::chrono::duration<double, std::milli>(g_mask_time).count() << " ms\n";
     }

@@ -458,15 +458,20 @@ std::unique_ptr<infernix::text::GrammarStateConstraint> rules(const Vocabulary& 
         reasoning.close_token = vocabulary.think_end;
         reasoning.separator   = frontend::kReasoningCloseSeparator;
     }
-    return frontend::make_tool_call_rules(compiler, *walk.contract, vocabulary.tool_call, reasoning, walk.json_answer,
-                                          frontend::compile_tool_values(compiler, *walk.contract));
+    const std::optional<infernix::OutputConstraint> answer =
+        walk.json_answer ? std::optional(infernix::OutputConstraint::json_object()) : std::nullopt;
+    auto companion = frontend::make_tool_call_rules(compiler, *walk.contract, vocabulary.tool_call, reasoning,
+                                                    frontend::compile_tool_values(compiler, *walk.contract),
+                                                    frontend::compile_tool_answer(compiler, *walk.contract, answer));
+    require(companion->native(), "the tool route's companion reads the whole output");
+    companion->prepare();
+    return companion;
 }
 
-// The companion's mask of an all-ones mask.
+// The companion's mask.
 std::vector<std::uint32_t> filtered(const Vocabulary& vocabulary, infernix::text::GrammarStateConstraint& companion) {
     std::vector<std::uint32_t> mask((vocabulary.tokens.size() + 31) / 32, 0U);
-    for (std::size_t id = 0; id < vocabulary.tokens.size(); ++id) { mask[id / 32] |= 1U << (id % 32); }
-    companion.filter(mask);
+    (void)companion.fill(mask);
     return mask;
 }
 
@@ -522,7 +527,7 @@ std::vector<Walk> walks() {
          "</parameter>\n</function>\n</tool_call>"},
         {"required single call", single, false, false, strict_call("v", "-1", "{}")},
         {"reasoning, then a call where a JSON answer may come", open, true, true,
-         "plan <tool_call> no</think>\n\n<tool_call>\n<function=note>\n<parameter=k>\nv\n</parameter>\n</function>\n"
+         "plan, no call here</think>\n\n<tool_call>\n<function=note>\n<parameter=k>\nv\n</parameter>\n</function>\n"
          "</tool_call>"},
         {"reasoning, then the JSON answer", open, true, true, "plan</think>\n\n{\"k\": 1}"},
     };
@@ -686,6 +691,136 @@ void check_grammar_rules(const Vocabulary& vocabulary, infernix::text::GrammarCo
     }
 }
 
+// The output's framing outside the calls, which the companion alone reads (no grammar matcher): the reasoning, its
+// separator, free text, a required call's opening and a JSON answer beside the calls.
+void check_framing(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
+    const infernix::ToolChoice automatic;
+    const Walk text{"framing: free text", contract(false, automatic), false, true};
+    const Walk answer{"framing: JSON answer", contract(false, automatic), true, true};
+    const Walk plain_answer{"framing: JSON answer without reasoning", contract(false, automatic), true, false};
+    const Walk single{"framing: required call", contract(false, required_single()), false, true};
+    const auto byte    = [&](unsigned char value) { return vocabulary.bytes[value]; };
+    const auto allows  = [&](const Walk& walk, std::string_view prefix, std::int32_t token) {
+        return allowed(vocabulary, compiler, walk, prefix, token);
+    };
+    const auto any_eos = [&](const Walk& walk, std::string_view prefix) {
+        return std::any_of(vocabulary.eos.begin(), vocabulary.eos.end(),
+                           [&](std::int32_t eos) { return allows(walk, prefix, eos); });
+    };
+    // The tokens without bytes but the turn's end and the model's two tokens: never written outside a call either.
+    std::vector<std::int32_t> silent;
+    for (std::size_t id = 0; id < vocabulary.tokens.size(); ++id) {
+        const auto token = static_cast<std::int32_t>(id);
+        if (vocabulary.tokens[id].empty() &&
+            std::find(vocabulary.eos.begin(), vocabulary.eos.end(), token) == vocabulary.eos.end()) {
+            silent.push_back(token);
+        }
+    }
+
+    // The reasoning: any token with bytes and the close token, never the `<tool_call>` token; the turn cannot end.
+    require(allows(text, "plan", byte('x')) && allows(text, "plan", vocabulary.think_end),
+            "the reasoning refused its text or its close");
+    require(!allows(text, "plan", vocabulary.tool_call), "the reasoning allowed the <tool_call> token");
+    require(!any_eos(text, "plan"), "the turn ended inside the reasoning");
+    // Then exactly the separator: the turn ends only after it, in free text.
+    require(allows(text, "plan</think>", byte('\n')) && !allows(text, "plan</think>", byte('x')),
+            "the separator's first byte was not the only one allowed");
+    require(!allows(text, "plan</think>", vocabulary.tool_call) && !any_eos(text, "plan</think>\n"),
+            "a call or the turn's end came before the separator's end");
+    require(allows(text, "plan</think>\n\n", vocabulary.tool_call) && any_eos(text, "plan</think>\n\n") &&
+                allows(text, "plan</think>\n\n", byte('x')),
+            "free text after the separator refused text, a call or the turn's end");
+    for (const std::int32_t token : silent) {
+        require(!allows(text, "plan", token) && !allows(text, "plan</think>\n\n", token),
+                "a token without bytes was allowed outside a call: " + std::to_string(token));
+    }
+    // A token that spells the separator's rest and goes on: the answer's first bytes, as the answer reads them.
+    const auto crossing = std::find(vocabulary.tokens.begin(), vocabulary.tokens.end(), std::string("\n<"));
+    if (crossing != vocabulary.tokens.end()) {
+        const auto token = static_cast<std::int32_t>(crossing - vocabulary.tokens.begin());
+        require(allows(text, "plan</think>\n", token), "free text did not begin in the separator's last token");
+        require(!allows(answer, "plan</think>\n", token), "a JSON answer began with a byte its grammar refuses");
+        require(!allows(single, "plan</think>\n", token), "a required call began with bytes");
+    }
+
+    // A required call: its token only, right after the separator.
+    require(allows(single, "plan</think>\n\n", vocabulary.tool_call) &&
+                !allows(single, "plan</think>\n\n", byte('x')) && !any_eos(single, "plan</think>\n\n"),
+            "a required call's opening allowed more than its token");
+
+    // A JSON answer beside the calls: either may begin; in its strings the `<tool_call>` token is the answer's bytes.
+    require(allows(answer, "plan</think>\n\n", vocabulary.tool_call) && allows(answer, "plan</think>\n\n", byte('{')) &&
+                !allows(answer, "plan</think>\n\n", byte('x')) && !any_eos(answer, "plan</think>\n\n"),
+            "the JSON answer's or the calls' first token was refused, or another allowed");
+    require(allows(plain_answer, "{\"k\": \"", vocabulary.tool_call), "a JSON string refused the <tool_call> token");
+    require(allows(plain_answer, "{\"k\": \"<tool_call>", byte('"')) &&
+                !allows(plain_answer, "{\"k\": \"<tool_call>", byte('\n')),
+            "the <tool_call> token in a JSON string was not read as its bytes");
+    require(!allows(plain_answer, "{\"k\": 1", vocabulary.tool_call), "the <tool_call> token opened a call in JSON");
+    require(!any_eos(plain_answer, "{\"k\": 1") && any_eos(plain_answer, "{\"k\": 1}"),
+            "the turn did not end exactly after the whole answer");
+}
+
+// A program's mask slots keep the fixed masks (the reasoning's, free text's) across rounds: GrammarSession::masks
+// with `held` writes only the positions whose slot holds another mask, names what each slot then holds, and every
+// position's mask (written, or the slot's) is the one a fill without slots gives.
+void check_held_masks(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
+    infernix::text::ReasoningFraming reasoning;
+    reasoning.close_token   = vocabulary.think_end;
+    reasoning.separator     = frontend::kReasoningCloseSeparator;
+    const auto contract_ptr = contract(false, infernix::ToolChoice{});
+    auto session = frontend::compile_tool_grammar(compiler, *contract_ptr, vocabulary.tool_call, reasoning, {});
+    const std::size_t words = session->mask_words();
+    std::vector<const std::uint32_t*> held(17, nullptr);
+    std::vector<std::uint32_t> slots(17 * words); // the program's device slots
+    const auto round = [&](const std::string& drafts_text) {
+        const std::vector<std::int32_t> drafts = tokenize(vocabulary, drafts_text);
+        const std::size_t positions            = drafts.size() + 1;
+        std::vector<std::uint32_t> mask(positions * words), plain(positions * words);
+        const auto before = std::vector<const std::uint32_t*>(held.begin(), held.begin() + static_cast<std::ptrdiff_t>(positions));
+        const auto fill   = session->masks(drafts, mask, std::span(held.data(), positions));
+        const std::uint64_t dead = session->masks(drafts, plain);
+        require(fill.dead == dead, "masks with slots changed the dead ends");
+        for (std::size_t p = 0; p < positions; ++p) {
+            const bool written = ((fill.written >> p) & 1U) != 0;
+            require(written || (before[p] != nullptr && held[p] == before[p]),
+                    "a position was left unwritten where its slot held no fixed mask");
+            if (written) {
+                std::copy_n(mask.begin() + static_cast<std::ptrdiff_t>(p * words), words,
+                            slots.begin() + static_cast<std::ptrdiff_t>(p * words));
+            }
+            require(std::equal(slots.begin() + static_cast<std::ptrdiff_t>(p * words),
+                               slots.begin() + static_cast<std::ptrdiff_t>((p + 1) * words),
+                               plain.begin() + static_cast<std::ptrdiff_t>(p * words)),
+                    "a slot's mask is not the one a fill without slots gives");
+        }
+        return fill.written;
+    };
+    // The reasoning: written once, then kept; a draft position whose slot is new is written.
+    require(round("") == 1U && held[0] != nullptr, "the reasoning's first mask was not written and held");
+    require(round("") == 0U, "the reasoning's held mask was written again");
+    require(round("ab") == 0b110U && held[1] == held[0] && held[2] == held[0],
+            "draft positions in the reasoning were not written once and held");
+    // Across the close: the separator's positions are the request's own (written, held null); free text is fixed.
+    require(round("ab</think>\n") == 0b11000U && held[3] == nullptr && held[4] == nullptr,
+            "the separator's positions were not written as the request's own masks");
+    for (const std::int32_t token : tokenize(vocabulary, "plan</think>\n\n")) {
+        session->accept(token);
+        session->confirm();
+    }
+    const std::uint32_t* const reasoning_mask = held[0];
+    require(round("hi") == 0b111U && held[0] != nullptr && held[0] != reasoning_mask && held[1] == held[0],
+            "free text's fixed mask did not replace the reasoning's");
+    require(round("hi") == 0U, "free text's held masks were written again");
+    // In a call every position is the request's own.
+    for (const std::int32_t token : tokenize(vocabulary, "<tool_call>\n<function=")) {
+        session->accept(token);
+        session->confirm();
+    }
+    require(round("no") == 0b111U && held[0] == nullptr && held[1] == nullptr && held[2] == nullptr,
+            "a call's positions were held as fixed masks");
+}
+
 // The decisions the masks take, as the decoder takes them.
 void check_decisions(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
     const infernix::ToolChoice automatic;
@@ -766,6 +901,8 @@ void check(const Vocabulary& vocabulary, bool every_depth) {
     check_tables(vocabulary, every_depth);
     infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
     check_walks(vocabulary, compiler);
+    check_framing(vocabulary, compiler);
+    check_held_masks(vocabulary, compiler);
     check_decisions(vocabulary, compiler);
 }
 

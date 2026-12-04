@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -716,6 +717,35 @@ void values_grammar() {
     require(observe(*second) != infernix::ConstraintCacheAccess::Built, "a known values grammar was reported as built");
 }
 
+// A JSON answer beside the calls is the request's schema whether or not its grammar compiles (with required calls it
+// does not): an invalid one is refused with its own error every time, as alone; a valid one is taken every time.
+void answer_schemas() {
+    auto compiled = compiler();
+    const auto invalid =
+        infernix::OutputConstraint::json_schema(R"({"type":"object","properties":{"a":{"type":"strin"}}})");
+    const auto valid = infernix::OutputConstraint::json_schema(R"({"type":"object","properties":{"a":{"type":"string"}}})");
+    std::optional<infernix::RequestError> alone;
+    try {
+        (void)compiled.compile(invalid, {}, {});
+    } catch (const infernix::RequestError& error) { alone = error; }
+    require(alone.has_value(), "the invalid answer schema was accepted alone");
+    infernix::ToolChoice required;
+    required.mode = infernix::ToolChoiceMode::Required;
+    for (const auto& bound : {contract(schema({{"type", "string"}}), false),
+                              contract(schema({{"type", "string"}}), false, required)}) {
+        for (int round = 0; round < 2; ++round) {
+            std::optional<infernix::RequestError> beside;
+            try {
+                (void)frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {}, invalid);
+            } catch (const infernix::RequestError& error) { beside = error; }
+            require(beside && beside->kind() == alone->kind() && beside->pointer() == alone->pointer(),
+                    "an invalid answer schema beside tools lost its request error");
+            require(frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {}, valid) != nullptr,
+                    "a valid answer schema beside tools was refused");
+        }
+    }
+}
+
 // A parameter a declared non-strict tool does not declare counts as a schema mismatch on the constrained
 // (streamed) route, as the whole-text route counts it (candidates QA-14).
 void undeclared_parameters() {
@@ -758,6 +788,7 @@ void run() {
     auto compiled = compiler();
     withdrawn_declarations();
     undeclared_parameters();
+    answer_schemas();
     basic_contracts(compiled);
     selected_contracts(compiled);
     quoted_calls(compiled);

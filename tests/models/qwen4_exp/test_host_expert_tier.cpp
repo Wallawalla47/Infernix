@@ -290,6 +290,46 @@ void test_fetch(const ExpertStore& store) {
     tier.end_round();
 }
 
+// A request that cannot land (more records than the ring, none consumed: the device copies a staging pass's records
+// once all have landed) is described once it has been open 5 s: the first unlanded record waits for a ring slot that
+// device-held tickets fill. The description goes once the records have landed.
+void test_fetch_stall_report(const ExpertStore& store) {
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    auto o  = options();
+    o.fetch = &channel;
+    HostExpertTier tier(store, o);
+    DeviceSide device{channel.channel(0)};
+    tier.begin_round(32);
+    std::vector<std::int32_t> experts; // layer 2, experts 0..19 = keys 80..99: none in RAM, 20 reads for 8 ring slots
+    for (std::int32_t e = 0; e < 20; ++e) { experts.push_back(e); }
+    device.publish(2, experts);
+    std::uint32_t status = 0;
+    check(device.wait(7, status) != nullptr && status == 0, "fetch stall report: the ring's 8 records land");
+    const std::string early = tier.fetch_stall_report();
+    check(early.find("device request 1 (layer 2, 20 records)") != std::string::npos &&
+              early.find("the agent's request") == std::string::npos,
+          "fetch stall report: the channel's words, no description before 5 s");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+    const std::string report = tier.fetch_stall_report();
+    std::cout << "fetch stall report: " << report << "\n";
+    check(report.find("8 of 20 landed") != std::string::npos && report.find("record 8: ticket") != std::string::npos &&
+              report.find("waiting at 0") != std::string::npos && report.find("ring 0 free, 8 held (device 8") != std::string::npos,
+          "fetch stall report: the unlanded record waits for a ring slot the device holds");
+    bool all = true;
+    for (std::uint32_t i = 0; i < experts.size(); ++i) {
+        all = all && matches(device.wait(i, status), 2 * kExperts + i);
+        device.consume(i + 1);
+    }
+    check(all, "fetch stall report: consumed, every record lands with its bytes");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (tier.fetch_stall_report().find("the agent's request") != std::string::npos && std::chrono::steady_clock::now() < until) {
+        std::this_thread::yield();
+    }
+    check(tier.fetch_stall_report().find("the agent's request") == std::string::npos,
+          "fetch stall report: the description goes once the records have landed");
+    tier.end_round();
+}
+
 // One request of `layer`'s `experts`, consumed record by record: whether every record landed with
 // its bytes.
 bool fetch_all(DeviceSide& device, std::uint32_t layer, const std::vector<std::int32_t>& experts) {
@@ -302,6 +342,42 @@ bool fetch_all(DeviceSide& device, std::uint32_t layer, const std::vector<std::i
         device.consume(i + 1);
     }
     return all;
+}
+
+// A request still open at a round change with every ticket finished (a landing lost: lose_next_landing_for_test) fails
+// at once with ECANCELED instead of after the device's bound, and fetch_cancel_report keeps the agent's view of it at
+// that change. The tier serves the next request.
+void test_fetch_cancel_report(const ExpertStore& store) {
+    infernix::ops::offloaded_moe::FetchChannel channel;
+    auto o  = options();
+    o.fetch = &channel;
+    HostExpertTier tier(store, o);
+    DeviceSide device{channel.channel(0)};
+    tier.begin_round(32);
+    tier.lose_next_landing_for_test();
+    const std::vector<std::int32_t> experts{0, 1, 2}; // layer 2 = keys 80..82: none in RAM, read through the ring
+    device.publish(2, experts);
+    // The agent takes the request inside this round (its response carries the request's sequence).
+    const auto* response = reinterpret_cast<const volatile infernix::ops::offloaded_moe::FetchResponse*>(device.channel.response);
+    const auto until     = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (response->sequence != device.sequence && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
+    check(response->sequence == device.sequence, "fetch cancel report: the agent takes the request");
+    check(tier.fetch_cancel_report().find("cancelled") == std::string::npos, "fetch cancel report: none before a cancel");
+    tier.end_round();
+    tier.begin_round(32); // waits for the three reads, then the round change
+    std::uint32_t status = 0;
+    check(device.wait(2, status) == nullptr && status == ECANCELED,
+          "fetch cancel report: the request open at the round change fails with ECANCELED, not after the device's bound");
+    const std::string report = tier.fetch_cancel_report();
+    std::cout << "fetch cancel report: " << report << "\n";
+    check(report.find("device request 1 (layer 2, 3 records)") != std::string::npos &&
+              report.find("cancelled at the round change") != std::string::npos &&
+              report.find("(layer 2) open") != std::string::npos && report.find(" of 3 landed") != std::string::npos,
+          "fetch cancel report: the channel's words and the cancelled request's view at the change");
+    check(tier.fetch_stall_report().find("cancelled") == std::string::npos,
+          "fetch cancel report: not part of the stall report");
+    check(fetch_all(device, 1, {0, 1, 2}), "fetch cancel report: the next request lands with its bytes");
+    tier.end_round();
 }
 
 // Read-ahead (Options::ahead_min, ahead): a wide request also reads the next layer's first records
@@ -2054,6 +2130,8 @@ int main(int argc, char** argv) {
         test_round_ticket_recycled(store);
         if (argc > 1 && std::string_view(argv[1]) == "--fetch") {
             test_fetch(store);
+            test_fetch_stall_report(store);
+            test_fetch_cancel_report(store);
             test_read_ahead(store);
             test_fetch_unpinned(store);
             test_fetch_shared_ticket(store);

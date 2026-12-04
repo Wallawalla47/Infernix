@@ -279,12 +279,14 @@ public:
 
             bool constrained(std::size_t row) const noexcept override { return row == 0; }
 
-            std::uint64_t fill(std::size_t, std::span<const TokenId> drafts,
-                               std::span<std::uint32_t> words) override {
+            runtime::MaskFill fill(std::size_t, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                   std::span<const std::uint32_t*> held) override {
                 std::fill(words.begin(), words.end(), 0);
+                std::fill(held.begin(), held.end(), nullptr);
                 const auto stride = words.size() / (drafts.size() + 1);
                 for (std::size_t col = 0; col <= drafts.size(); ++col) words[col * stride] = 1;
-                return 1; // The first predicted position is a real dead end.
+                // The first predicted position is a real dead end; every position written.
+                return {.dead = 1, .written = (std::uint64_t{2} << drafts.size()) - 1U};
             }
         } masks;
 

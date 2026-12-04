@@ -84,9 +84,10 @@ std::shared_ptr<Router::Lease> Router::try_acquire(const std::string& key) {
 }
 
 std::shared_ptr<Router::Epoch> Router::push_epoch_locked(const std::string& key) {
-    auto epoch = std::make_shared<Epoch>();
-    epoch->id  = next_epoch_++;
-    epoch->key = key;
+    auto epoch    = std::make_shared<Epoch>();
+    epoch->id     = next_epoch_++;
+    epoch->key    = key;
+    epoch->queued = Clock::now();
     epochs_.push_back(epoch);
     return epoch;
 }
@@ -338,6 +339,9 @@ void Router::run() {
                 continue;
             }
         }
+        const Clock::time_point load_started = Clock::now();
+        const double drain_seconds =
+            drain_since_ ? std::chrono::duration<double>(load_started - *drain_since_).count() : 0.0;
         drain_since_.reset();
         const std::string key = front->key;
         loading_key_          = key;
@@ -366,8 +370,22 @@ void Router::run() {
             ready_instance_ = loaded.instance;
             touch_locked(); // the idle clock starts at the load
         }
+        std::optional<Switch> timing;
+        if (!loaded.error) {
+            const Clock::time_point ready = Clock::now();
+            timing = Switch{.key           = key,
+                            .alias         = loaded.alias,
+                            .replaced      = loaded.replaced,
+                            .total_seconds = std::chrono::duration<double>(ready - front->queued).count(),
+                            .wait_seconds  = std::chrono::duration<double>(load_started - front->queued).count(),
+                            .drain_seconds = drain_seconds,
+                            .stop_seconds  = loaded.stop_seconds,
+                            .start_seconds = loaded.start_seconds,
+                            .forced        = front->forced};
+        }
         lock.unlock();
         cv_.notify_all();
+        if (timing && hooks_.switched) { hooks_.switched(*timing); }
         if (hooks_.changed) { hooks_.changed(); }
         lock.lock();
     }

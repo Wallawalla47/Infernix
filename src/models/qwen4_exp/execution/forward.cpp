@@ -2202,6 +2202,16 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             }
         }
     }
+    // The multiplicity miss planner (ForwardExperts::mult_cost_params): applies to every CPU-served
+    // generation round (single- or multi-lane decode, pair speculation, n-gram tree, and multi-lane
+    // verification up to `source.cpu.max_columns`); prefill/forced/scored calls clear
+    // `plan_cost_params` so they keep the divisor/share CPU plan, with its own job cap.
+    if (batch == nullptr || !batch->decode_round || source.cpu.request == nullptr || T > source.cpu.max_columns) {
+        source.plan_cost_params = nullptr;
+    }
+    if (source.plan_cost_params == nullptr && experts_.unplanned_cpu_jobs > 0) {
+        source.cpu.max_jobs = std::min(source.cpu.max_jobs, experts_.unplanned_cpu_jobs);
+    }
     const bool planned = route_plans && ops::moe_route_dispatch_plan(logits, K, routing, dispatch, route_log, x, source,
                                                                      max_jobs, expert_ws.data, outputs, s,
                                                                      ops::RouterLogits::kFp32, shared_job);
@@ -2279,6 +2289,7 @@ ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_
     }
     source.error   = experts_.error;
     source.wait_ns = experts_.wait_ns;
+    source.plan_cost_params = experts_.mult_cost_params;
     source.a4_shared_input = p.a4_shared_input;
     // The layer's frame pool: its pitch is the layer's own record stride.
     const std::uint64_t pitch = experts_.frame_pitches.empty() ? 0 : experts_.frame_pitches.at(layer);

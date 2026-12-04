@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/expert_miss_plan.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_request.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_request.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
@@ -403,6 +404,12 @@ struct MoeExpertSource {
     // renormalisation). It changes the output; the routing and route log are unchanged, so the
     // expert is still credited as routed.
     std::int32_t tail_skip_rank = 0;
+    // Multiplicity miss planner (ops/expert_miss_plan.h): when `plan_cost_params` is non-null on a
+    // CPU-served generation call (decode or verification, across single or multiple lanes),
+    // `cpu_plan_body` cuts the PCIe-vs-CPU split by its cost model, fused inside
+    // `route_dispatch_plan_kernel` up to 32 columns and inside `cpu_plan_kernel` for wider
+    // verification calls. Null: the divisor/share plan.
+    const offloaded_moe::MissCostParams* plan_cost_params = nullptr;
 };
 
 /// Workspace of one moe_experts call of `columns` (T) columns and `entries` (k*T) routed entries
