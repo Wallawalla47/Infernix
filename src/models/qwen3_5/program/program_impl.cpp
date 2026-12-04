@@ -291,6 +291,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
 
     io = qwen3_5::RoundState(backing, plan.persistent.round);
+    if (const auto& loop = parameters.model.config().text.loop; loop && loop->looping()) {
+        graph_loop_depth = loop->default_passes;
+    }
+    if (io.loop_lane_omega.data != nullptr) {
+        // Until a request binds a lane, the lane runs the model's weight (a causal score runs on lane 0 with it).
+        const std::vector<float> omega(static_cast<std::size_t>(io.loop_lane_omega.ne[0]),
+                                       parameters.model.config().text.loop->cd_omega);
+        CUDA_CHECK(cudaMemcpy(io.loop_lane_omega.data, omega.data(), omega.size() * sizeof(float),
+                              cudaMemcpyHostToDevice));
+    }
     if (io.constraint) { io.constraint->capture = &logits_capture_; }
     if (io.mtp.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("round-state MTP extension does not match the sequence plan");
@@ -523,6 +533,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
         context_cache.enabled) {
         throw std::logic_error("causal scoring Program has generation-only startup features");
     }
+    if (parameters.model.config().text.loop) { io.loop_depth = prompt.loop_passes; }
     const std::size_t token_count_size = prompt.token_ids.size();
     if (token_count_size < 2 || token_count_size > capacity) {
         throw std::invalid_argument("causal score token count must be in [2,capacity]");

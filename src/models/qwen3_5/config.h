@@ -72,6 +72,90 @@ struct MoeConfig {
     std::uint32_t shared_expert_intermediate_size = 0;
 };
 
+// A recurrent-depth loop adapter (--loop-adapter, load/loop.h, docs/looped-qwen.md): the core layers
+// [core_begin, core_end) run `passes` times, the later passes through a workspace entry, a cross-pass mixer before
+// each core layer and per-pass low-rank updates of the core layers' projections; the coda layers
+// [core_end, coda_end) take ungated low-rank updates when the core loops. With passes > 1 the text configuration's
+// layers are the visits: visit v runs stored layer visits[v].layer, each with its own KV or Gated DeltaNet state.
+struct LoopVisit {
+    std::uint32_t layer = 0; // the stored layer the visit runs
+    std::uint32_t pass  = 0; // its pass over the core (0 outside the core)
+};
+
+// A request may run fewer passes than the visits hold (--loop-default-passes, the request's loop_passes): a request of
+// depth d runs the core visits of passes 0 .. d - 1, then the coda, with the gates of a d-pass run. The visits whose
+// operands differ from the full depth's are its depth variants: a core layer at pass p of a shallower depth d (its
+// low-rank updates gated for d), and at depth 1 the coda layers without their updates (pass 0).
+struct LoopVariant {
+    std::uint32_t layer = 0;
+    std::uint32_t pass  = 0;
+    std::uint32_t depth = 0;
+};
+
+struct LoopConfig {
+    std::uint32_t stored_layers = 0;
+    std::uint32_t core_begin    = 0;
+    std::uint32_t core_end      = 0;
+    std::uint32_t coda_end      = 0;
+    std::uint32_t lora_rank     = 0;
+    std::uint32_t mixer_rank    = 0;
+    std::uint32_t entry_rank    = 0;
+    float lora_scale            = 0; // lora_alpha / lora_rank
+    // Rows of the per-pass gate tables (max_passes - 1), and the pass count the adapter trained up to (T_max).
+    std::uint32_t gate_slots     = 0;
+    std::uint32_t trained_passes = 0;
+    std::uint32_t max_passes     = 0;
+    // The visits hold `passes` passes (--loop-passes, the deepest a request may run); a request that names no depth runs
+    // default_passes (--loop-default-passes, 1 .. passes).
+    std::uint32_t passes         = 1;
+    std::uint32_t default_passes = 1;
+    // LoopCD-Hidden (--loop-cd-omega): the last pass's output becomes h = m + omega (m - r) against the previous
+    // pass's output r, RMS-matched to m, for requests that think (a request with thinking off runs with 0). 0: off.
+    float cd_omega = 0;
+    std::vector<LoopVisit> visits;
+
+    [[nodiscard]] bool looping() const noexcept { return passes > 1; }
+    [[nodiscard]] bool contrasts() const noexcept { return looping() && cd_omega != 0.0F; }
+    [[nodiscard]] std::uint32_t core_layers() const noexcept { return core_end - core_begin; }
+    // The gate-table rows pass p (1 .. passes - 1) reads (the reference's p - 1 and passes - 1 - p, clamped to the
+    // trained slots as the reference clamps them).
+    [[nodiscard]] std::uint32_t pass_slot(std::uint32_t pass) const noexcept { return slot(pass - 1); }
+    [[nodiscard]] std::uint32_t remaining_slot(std::uint32_t pass) const noexcept { return slot(passes - 1 - pass); }
+    // ... in a run of `depth` passes.
+    [[nodiscard]] std::uint32_t remaining_slot(std::uint32_t pass, std::uint32_t depth) const noexcept {
+        return slot(depth - 1 - pass);
+    }
+    // The visit that leaves stored layer `layer`'s output in the residual: the last pass's for a core layer.
+    [[nodiscard]] std::uint32_t visit_of(std::uint32_t layer) const noexcept {
+        return layer < core_begin ? layer : layer + (passes - 1) * core_layers();
+    }
+    // The visit of stored layer `layer` at pass `pass` (a core layer), or its only visit (any other).
+    [[nodiscard]] std::uint32_t visit_at(std::uint32_t layer, std::uint32_t pass) const noexcept {
+        if (layer < core_begin) { return layer; }
+        if (layer < core_end) { return layer + pass * core_layers(); }
+        return layer + (passes - 1) * core_layers();
+    }
+    // The depth variants, in a fixed order: depths 1 .. passes - 1, each its passes 1 .. depth - 1 over the core
+    // layers, and depth 1's coda layers.
+    [[nodiscard]] std::vector<LoopVariant> variants() const {
+        std::vector<LoopVariant> out;
+        for (std::uint32_t depth = 1; looping() && depth < passes; ++depth) {
+            for (std::uint32_t pass = 1; pass < depth; ++pass) {
+                for (std::uint32_t layer = core_begin; layer < core_end; ++layer) { out.push_back({layer, pass, depth}); }
+            }
+            if (depth == 1) {
+                for (std::uint32_t layer = core_end; layer < coda_end; ++layer) { out.push_back({layer, 0, 1}); }
+            }
+        }
+        return out;
+    }
+
+private:
+    [[nodiscard]] std::uint32_t slot(std::uint32_t index) const noexcept {
+        return std::min(index, std::min(gate_slots - 1, trained_passes - 2));
+    }
+};
+
 struct TextConfig {
     Architecture architecture             = Architecture::Qwen3_5;
     std::uint32_t hidden_size             = 0;
@@ -91,6 +175,17 @@ struct TextConfig {
     // Set by the load plan: the text blocks store their routed experts as one bank each
     // (weights.h OffloadedMoeWeights), which the Program serves through its expert cache.
     bool offloaded_experts = false;
+    // Set by the load plan with --loop-adapter: the layers above are then its visits (LoopConfig::visits) once it
+    // loops, the artifact's own layers its stored layers.
+    std::optional<LoopConfig> loop;
+
+    [[nodiscard]] std::uint32_t stored_layers() const noexcept {
+        return loop && loop->looping() ? loop->stored_layers : num_hidden_layers;
+    }
+    // The visit index of each stored layer's output (identity without a looping adapter).
+    [[nodiscard]] std::uint32_t visit_of(std::uint32_t layer) const noexcept {
+        return loop && loop->looping() ? loop->visit_of(layer) : layer;
+    }
 };
 
 struct VisionConfig {

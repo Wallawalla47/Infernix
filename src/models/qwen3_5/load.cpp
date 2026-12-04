@@ -47,6 +47,7 @@ struct LoadPlan::Impl {
     std::uint64_t mtp_expert_pinned = 0; // the MTP drafter's routed experts' stored bytes, pinned behind the drafter pool
     std::optional<LoraBinding> lora;     // LoadOptions::lora
     std::optional<AblateSidecarBinding> ablate; // LoadOptions::ablate, read at planning so a broken one fails early
+    std::optional<LoopAdapter> loop;            // LoadOptions::loop_adapter
     // --spec dspine: the standalone drafter artifact, its own materialization, and the index of its first
     // weight in `pending` (its weights follow the main artifact's).
     std::unique_ptr<artifact::Reader> draft_reader;
@@ -265,6 +266,27 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->vision_overlay =
             compute_vision_overlay_layout(out->weights, out->pending, out->materialization);
     }
+    if (!options.loop_adapter.empty()) {
+        // The loop adapter (docs/looped-qwen.md): the layers above stay bound as stored; from here on the text
+        // configuration's layers are the visits, each with its own KV or Gated DeltaNet state, and its low-rank
+        // updates are a LoRA binding over the visits.
+        const auto refused = [&](const std::string& why) {
+            throw artifact::ArtifactError("loop adapter " + options.loop_adapter.string() + " is refused: " + why);
+        };
+        if (!options.lora.empty()) { refused("--lora and --loop-adapter cannot be combined"); }
+        if (!options.ablate.empty()) { refused("--ablate and --loop-adapter cannot be combined"); }
+        if (options.lossless || options.reference) { refused("the lossless and reference routes take no loop adapter"); }
+        LoopAdapter adapter = read_loop_adapter(options.loop_adapter, out->config.text, options.loop_passes,
+                                                     options.loop_default_passes, options.loop_cd_omega);
+        apply_loop(out->config.text, adapter);
+        // A drafter taps stored layers' outputs: with a looping core they leave the residual at their last visit.
+        if (out->config.draft) {
+            for (std::uint32_t& tap : out->config.draft->target_layer_ids) { tap = out->config.text.visit_of(tap); }
+        }
+        out->lora          = bind_loop_lora(adapter, out->config.text);
+        adapter.depth_lora = bind_loop_depth_lora(adapter, out->config.text);
+        out->loop = std::move(adapter);
+    }
     if (!options.lora.empty()) {
         // The adapter adapts a dense model's text projections on every route (the lossless route in PEFT's FP32
         // arithmetic, lossless-route.md §2).
@@ -407,6 +429,7 @@ std::unique_ptr<Model> plan_model(LoadPlan&& plan) {
         std::move(parts.shared_banks), std::move(parts.shared_multipliers), std::move(parts.store),
         runtime::expert_offload::CsfTables{}, std::move(data->lora), std::move(draft_backing)));
     model->ablate_ = std::move(data->ablate);
+    model->loop_   = std::move(data->loop);
     return model;
 }
 
@@ -488,6 +511,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         std::move(parts.shared_multipliers), std::move(parts.store), std::move(csf_tables), std::move(data->lora),
         std::move(draft_backing)));
     model->ablate_ = std::move(data->ablate);
+    model->loop_   = std::move(data->loop);
     return model;
 }
 

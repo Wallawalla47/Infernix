@@ -12,6 +12,7 @@
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/top_logprobs.h"
 #include "infernix/ops/attn_input_proj.h"
@@ -1467,14 +1468,38 @@ template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const bool prefill = ph == Phase::Prefill;
     const TextParameters& text = phase_text(ph, x.ne[1]);
-    for (std::size_t layer = 0; layer < text.layers.size(); ++layer) {
-        const auto& block  = text.layers[layer];
-        const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
-        const auto compact = dimension(config_.compact_layer_indices[layer]);
+    // --loop-adapter (docs/looped-qwen.md): the anchor the later passes enter from (the residual before the core's
+    // first pass) and the previous pass's output their entry and mixers read, held through the layers.
+    const LoopParameters* const loop = text.loop ? &*text.loop : nullptr;
+    Tensor loop_anchor, loop_previous;
+    // A narrow call's mixer products of the current pass, computed together at its entry, and the next mixer's rows.
+    Tensor loop_mix_u, loop_mix_stats;
+    std::int32_t loop_mix_next = 0;
+    if (loop != nullptr) {
+        loop_anchor   = workspace::matrix(work_, DType::BF16, dimension(config_.hidden_size), x.ne[1]);
+        loop_previous = workspace::matrix(work_, DType::BF16, dimension(config_.hidden_size), x.ne[1]);
+        if (loop->pass_mixer_rank != 0 && x.ne[1] <= kLoopMixTogetherColumns) {
+            loop_mix_u     = work_.alloc(DType::FP32, {loop->pass_mixer_rank, x.ne[1]});
+            loop_mix_stats = work_.alloc(DType::FP32, {x.ne[1]});
+        }
+    }
+    const auto copy_residual = [&](Tensor& destination) {
+        CUDA_CHECK(cudaMemcpyAsync(destination.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice, ctx_.stream));
+    };
+    // With a loop adapter the layers are the steps of the request's depth (io_.loop_depth; 0 the deepest): each runs a
+    // visit's state with the visit's operands or a depth variant's.
+    const LoopDepthParameters* const schedule = loop != nullptr ? &loop->depth(io_.loop_depth) : nullptr;
+    const std::size_t steps = schedule != nullptr ? schedule->steps.size() : text.layers.size();
+    for (std::size_t index = 0; index < steps; ++index) {
+        const LoopStep* const step = schedule != nullptr ? &schedule->steps[index] : nullptr;
+        const std::size_t layer    = step != nullptr ? step->visit : index;
+        const auto& block          = step != nullptr ? text.block(*step) : text.layers[layer];
+        const bool full            = config_.layer_types[layer] == MixerKind::FullAttention;
+        const auto compact         = dimension(config_.compact_layer_indices[layer]);
         // YC-01 (prefill_impl decides the width): the last layer's mixer output projection and MLP over the last
         // trim_last_columns_ columns only.
         const std::int32_t kept = trim_last_columns_;
-        const bool trim = prefill && kept > 0 && layer + 1 == text.layers.size() && x.ne[1] > kept;
+        const bool trim = prefill && kept > 0 && index + 1 == steps && x.ne[1] > kept;
         struct ResetColumns {
             std::int32_t& columns;
             ~ResetColumns() { columns = 0; }
@@ -1487,6 +1512,35 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         try {
             if (layer < layer_ready_.size()) {
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream, layer_ready_[layer], 0));
+            }
+            if (step != nullptr && step->ops.acts()) {
+                const LoopVisitParameters& visit = step->ops;
+                if (visit.anchor) { copy_residual(loop_anchor); }
+                if (visit.entry) {
+                    // The previous pass ends here: its output enters the next pass from the anchor.
+                    copy_residual(loop_previous);
+                    auto scope                        = work_.scope();
+                    const LoopEntryParameters& entry = *visit.entry;
+                    ops::loop_entry(loop_anchor, loop_previous, entry.state_norm, entry.anchor_norm, entry.down,
+                                    entry.up, entry.state_gate, entry.mix_gate, x, work_, ctx_.stream);
+                    if (loop_mix_u.data != nullptr) {
+                        ops::loop_mix_project(loop_previous, visit.pass_mixers, loop_mix_u, loop_mix_stats,
+                                              ctx_.stream);
+                        loop_mix_next = 0;
+                    }
+                }
+                if (visit.mixer) {
+                    const LoopMixerParameters& mixer = *visit.mixer;
+                    if (loop_mix_u.data != nullptr) {
+                        ops::loop_mix_apply(x, loop_mix_u, loop_mix_next, mixer.up, mixer.kappa, mixer.gamma,
+                                            ctx_.stream);
+                        loop_mix_next += mixer.down.ne[1];
+                    } else {
+                        auto scope = work_.scope();
+                        ops::loop_mix(x, loop_previous, mixer.norm, mixer.down, mixer.up, mixer.kappa, mixer.gamma,
+                                      work_, ctx_.stream);
+                    }
+                }
             }
             {
                 nvtx::ScopedRange mixer_range(
@@ -1517,8 +1571,16 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     mlp_tail(block, x, ph, next_projection_hints(static_cast<int>(layer)), layer);
                 }
             }
+            if (step != nullptr && step->ops.contrast) {
+                // LoopCD-Hidden: the last pass's output pushed away from the previous pass's, by each lane's weight.
+                const Tensor& rows =
+                    active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+                const ops::LoopLaneOmega omega{
+                    .lane_omega = io_.loop_lane_omega, .rows = rows, .row_width = row_width(x.ne[1])};
+                ops::loop_cd_hidden(x, loop_previous, omega, true, ctx_.stream);
+            }
             if constexpr (Tap::enabled) {
-                tap.capture_layer(static_cast<int>(layer), x, ctx_.stream);
+                tap.capture_layer(static_cast<int>(step != nullptr ? step->tap : layer), x, ctx_.stream);
             }
         } catch (const std::exception&) {
             runtime::rethrow_with_context("text/layers/" + std::to_string(layer) + (prefill ? " prefill" : " verify") +

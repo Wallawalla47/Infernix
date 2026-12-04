@@ -166,6 +166,33 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     return start_hybrid_binding(base, lane, candidate, resume, resume_kind, resume_tokens);
 }
 
+void ProgramImpl::write_loop_lane(const SequenceState& state) {
+    if (io.loop_lane_omega.data == nullptr) { return; }
+    const std::int32_t row = text_kv_addresses->bound_row(state.kv->text);
+    if (row < 0 || row >= io.loop_lane_omega.ne[0]) { throw std::logic_error("a lane's KV table row has no LoopCD weight"); }
+    // A request with thinking off runs without LoopCD-Hidden. The host value outlives the copy (a member per lane).
+    float& omega = loop_lane_omega_host_.at(static_cast<std::size_t>(row));
+    omega        = state.loop_cd_off ? 0.0F : parameters.model.config().text.loop->cd_omega;
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(io.loop_lane_omega.data) + row, &omega, sizeof(float),
+                               cudaMemcpyHostToDevice, device.stream));
+}
+
+void ProgramImpl::select_loop_depth(std::span<const std::uint32_t> lanes) {
+    if (!parameters.model.config().text.loop || lanes.empty()) { return; }
+    const std::uint32_t depth = sequences[lanes.front()].loop_depth;
+    for (const std::uint32_t lane : lanes) {
+        if (sequences[lane].loop_depth != depth) {
+            throw std::logic_error("a forward's rows run different loop depths");
+        }
+    }
+    io.loop_depth = depth;
+}
+
+std::uint32_t ProgramImpl::round_group(SequenceHandle handle) const {
+    if (!valid_sequence(handle)) { return 0; }
+    return sequences[ContractAccess::lane(handle).value].loop_depth;
+}
+
 void ProgramImpl::install_binding(ContextTransaction& tx) {
     auto& state        = sequences[tx.lane];
     auto& request      = requests[tx.lane];
@@ -208,6 +235,8 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
         state.dflash_context_frontier = tx.reuse_frontier;
         state.dflash_ring_from        = dflash_ring_whole_from(tx.reuse_frontier);
         state.tail_hidden_valid       = false;
+        state.loop_cd_off             = tx.base->prompt->loop_cd_off;
+        state.loop_depth              = tx.base->prompt->loop_passes;
         request.lifecycle             = Lifecycle::Prefilling;
         install_sampling(state, request, tx.base->sampling);
         // A paused request keeps its proposer in the saved control and resumes with it.
@@ -215,6 +244,7 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
     }
     // The rows' earlier appends belonged to other requests.
     clear_unpackable(state);
+    write_loop_lane(state);
     refresh_state_views(state);
     request.permit   = tx.first_unit;
     request.recovery = tx.recovery;

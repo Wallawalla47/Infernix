@@ -414,6 +414,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
     const auto permit = *requests[lane].permit;
     ensure_sequence_kv_mapped(state, permit.main_frontier, permit.backend_frontier);
     set_device_i32(io.text_kv_table_row, text_kv_addresses->bound_row(state.kv->text));
+    select_loop_depth(std::span<const std::uint32_t>(&lane, 1));
     if (state.kv->backend) {
         set_device_i32(io.backend_kv_table_row,
                        backend_kv_addresses->bound_row(*state.kv->backend));

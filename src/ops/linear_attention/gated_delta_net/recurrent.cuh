@@ -607,6 +607,9 @@ using FoldGeometry30x32 = FoldGeometry<30, 16, 32, 8192>;
 using FoldGeometry36x48 = FoldGeometry<36, 16, 48, 10240>;
 // Qwen3.5-122B-A10B: 36 GDN layers, 64 value heads (group 4), 12,288 conv channels.
 using FoldGeometry36x64 = FoldGeometry<36, 16, 64, 12288>;
+// Qwen3.8-27B with a loop adapter (docs/looped-qwen.md): 48 + 12 (T - 1) GDN layer visits for T = 2 .. 8 passes.
+template <int Passes>
+using FoldGeometryLooped27B = FoldGeometry<48 + 12 * (Passes - 1), 16, 48, 10240>;
 
 template <class Geometry, class State>
 struct FoldAccess {

@@ -4,6 +4,7 @@
 #include "models/ablate/parameters.h"
 #include "models/qwen3_5/model.h"
 #include "infernix/ops/lora.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/weight_input.h"
 
@@ -129,13 +130,87 @@ struct BlockParameters {
     ops::SparseMoeHints projection_prefetch;
 };
 
+// --loop-adapter (docs/looped-qwen.md): the workspace entry and cross-pass mixer operands of one visit, FP32 views of
+// Parameters::loop_storage with the gate rows of the visit's pass selected. The low-rank updates of the visit's
+// projections are its BlockParameters' LoRA sites (prepare_lora over Model::lora()).
+struct LoopEntryParameters {
+    Tensor state_norm, anchor_norm, down, up;
+    ops::LoopGateRow state_gate, mix_gate;
+};
+
+struct LoopMixerParameters {
+    Tensor norm, down, up;
+    ops::LoopGateRow kappa, gamma;
+};
+
+struct LoopVisitParameters {
+    // Before the visit: pass 0's first core visit keeps the residual as the anchor; a later pass's first core visit
+    // keeps the residual (the previous pass's output) and replaces it by the workspace entry.
+    bool anchor = false;
+    std::optional<LoopEntryParameters> entry;
+    // A later pass's core visit: the mixer, in place on the residual before the layer, reading the previous pass's
+    // output.
+    std::optional<LoopMixerParameters> mixer;
+    // A later pass's first core visit: the norms and down matrices of the pass's mixers, in visit order, whose products
+    // a narrow call computes together at the entry (ops::loop_mix_project).
+    std::vector<ops::LoopMixDown> pass_mixers;
+    // After the visit (--loop-cd-omega): LoopCD-Hidden on the residual against the previous pass's output, by the
+    // lane's weight (RoundState::loop_lane_omega). The last pass's last core visit only.
+    bool contrast = false;
+
+    [[nodiscard]] bool acts() const noexcept { return anchor || entry || mixer; }
+};
+
+// Calls of at most this many columns (decode, verification) compute a pass's mixer products at its entry; wider ones
+// (prompt chunks) run each mixer whole (ops::loop_mix).
+inline constexpr std::int32_t kLoopMixTogetherColumns = 64;
+
+// One layer a request of some depth runs (LoopDepthParameters): the visit whose KV or Gated DeltaNet state it uses
+// and whose configuration (layer type, compact index) it has, the operands it runs (TextParameters::layers[visit], or
+// a depth variant TextParameters::loop_blocks[variant]), the visit a drafter's taps know its output by (the full
+// depth's last-pass visit for a core layer at the request's last pass), and the loop's steps around it.
+struct LoopStep {
+    std::uint32_t visit   = 0;
+    std::int32_t variant  = -1;
+    std::uint32_t tap     = 0;
+    LoopVisitParameters ops;
+};
+
+// The layers a request of one depth runs, in order: the prelude, the core visits of its passes, the coda.
+struct LoopDepthParameters {
+    std::vector<LoopStep> steps;
+};
+
+struct LoopParameters {
+    // depths[d - 1] for depth d = 1 .. the visits' passes (TextConfig::loop).
+    std::vector<LoopDepthParameters> depths;
+    // The rank rows of one pass's mixers together (the u of ops::loop_mix_project).
+    std::int32_t pass_mixer_rank = 0;
+
+    // Depth d's layers; 0 is the deepest.
+    [[nodiscard]] const LoopDepthParameters& depth(std::uint32_t d) const {
+        return depths.at(d == 0 ? depths.size() - 1 : d - 1);
+    }
+};
+
 struct TextParameters {
     // Prepared once for the Text backbone and its MTP companion; absent for GDN-only data.
     std::optional<ops::PreparedRope> rope;
     Weight token_embedding;
     LinearParameters output_head;
     Tensor final_norm;
+    // With a looping adapter: one per visit (TextConfig::loop), each a copy of its stored layer's operands with the
+    // visit's own LoRA sites.
     std::vector<BlockParameters> layers;
+    std::optional<LoopParameters> loop;
+    // The loop's depth variants (LoopConfig::variants, in that order): the operands a shallower request runs in place of
+    // a visit's (LoopStep::variant), each a copy of its stored layer's with the variant's own LoRA sites.
+    std::vector<BlockParameters> loop_blocks;
+
+    // The operands step `step` runs.
+    [[nodiscard]] const BlockParameters& block(const LoopStep& step) const {
+        return step.variant < 0 ? layers.at(step.visit) : loop_blocks.at(static_cast<std::size_t>(step.variant));
+    }
 };
 
 struct MtpProjectionParameters {
@@ -325,6 +400,13 @@ public:
     // BF16 planes and FP32 B); the text layers' sites point into it. A plan-only model allocates nothing and counts
     // the bytes in planned_lora_bytes.
     DeviceBuffer lora_factors;
+    // --loop-adapter: the depth variants' factors (TextParameters::loop_blocks' sites point into it), counted with the
+    // LoRA bytes.
+    DeviceBuffer loop_depth_factors;
+    // --loop-adapter: the entry and mixers' FP32 parameters (TextParameters::loop points into it). A plan-only model
+    // allocates nothing and counts the bytes in planned_loop_bytes.
+    DeviceBuffer loop_storage;
+    std::uint64_t planned_loop_bytes = 0;
     // --spec dspine: the head-write table BF16 [R, V] (dspine_head_write), column v of which is the target
     // head's row v through the drafter's last write scaled by its final norm's weight; derived once here
     // from the target's head (243 MiB for the Qwen3.8-27B drafter). Empty otherwise.
@@ -339,7 +421,9 @@ public:
     [[nodiscard]] std::uint64_t draft_screen_bytes() const noexcept {
         return draft_screen.bytes + planned_draft_screen_bytes;
     }
-    [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_factors.bytes + planned_lora_bytes; }
+    [[nodiscard]] std::uint64_t lora_bytes() const noexcept {
+        return lora_factors.bytes + loop_depth_factors.bytes + planned_lora_bytes;
+    }
     // --spec dspine: the head-write table, allocated or (a plan-only model) planned.
     std::uint64_t planned_dspine_head_write_bytes = 0;
     [[nodiscard]] std::uint64_t dspine_head_write_bytes() const noexcept {
@@ -354,9 +438,12 @@ public:
     }
     // The adapters' device bytes beside the weights' arena (MemorySummary::adapter_bytes): a LoRA adapter's factors and
     // an ablation sidecar's direction, allocated or planned; allocated_adapter_bytes counts the allocated ones only.
-    [[nodiscard]] std::uint64_t adapter_bytes() const noexcept { return lora_bytes() + ablate_bytes(); }
+    [[nodiscard]] std::uint64_t adapter_bytes() const noexcept {
+        return lora_bytes() + ablate_bytes() + loop_storage.bytes + planned_loop_bytes;
+    }
     [[nodiscard]] std::uint64_t allocated_adapter_bytes() const noexcept {
-        return lora_factors.bytes + (ablate ? ablate->direction.bytes : 0);
+        return lora_factors.bytes + loop_depth_factors.bytes + (ablate ? ablate->direction.bytes : 0) +
+               loop_storage.bytes;
     }
     // A layer's lane cut: inactive without --ablate or where the sidecar leaves the lane uncut.
     [[nodiscard]] ops::DirectionCut ablate_cut(std::size_t layer, models::AblateParameters::Lane lane) const noexcept {

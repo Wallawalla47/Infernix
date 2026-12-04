@@ -6,6 +6,7 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/ablate/binding.h"
 #include "models/qwen3_5/load/lora.h"
+#include "models/qwen3_5/load/loop.h"
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/qwen3_5/weights.h"
 #include "infernix/ops/weight_input.h"
@@ -93,6 +94,10 @@ public:
     // LoadOptions::ablate (--ablate, docs/ablate.md): the sidecar read at load; null without one. Its direction's device
     // copy and the per-layer cuts are execution::Parameters'.
     [[nodiscard]] const AblateSidecarBinding* ablate() const noexcept { return ablate_ ? &*ablate_ : nullptr; }
+    // LoadOptions::loop_adapter (--loop-adapter, docs/looped-qwen.md): the adapter read at load, null without one. Its
+    // low-rank updates are lora() (one module per visit); the entry and mixers' device copies are
+    // execution::Parameters'.
+    [[nodiscard]] const LoopAdapter* loop() const noexcept { return loop_ ? &*loop_ : nullptr; }
     // With LoadOptions::stream_experts: where each routed record lies in the artifact (the SSD tier
     // reads them in place); null otherwise.
     [[nodiscard]] const runtime::expert_offload::ExpertStore* expert_store() const noexcept {
@@ -134,6 +139,7 @@ private:
     runtime::expert_offload::CsfTables csf_tables_; // expert_banks_' CSF tables
     std::optional<LoraBinding> lora_;
     std::optional<AblateSidecarBinding> ablate_;
+    std::optional<LoopAdapter> loop_;
 };
 
 } // namespace infernix::models::qwen3_5

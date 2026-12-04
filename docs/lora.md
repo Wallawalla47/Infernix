@@ -33,6 +33,9 @@ artifact's name. The startup log names the adapter, what it adapts and its VRAM:
 LoRA adapter C:\adapters\my-adapter: 64 attention and 192 MLP projections in 64 layers, rank 32, scale 2, BF16 factors, base Qwen/Qwen3.8-27B; 304 MiB of VRAM
 ```
 
+A recurrent-depth loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](looped-qwen.md)) uses the same machinery for
+its per-pass updates; the two options cannot be combined.
+
 ## What an adapter may adapt
 
 For a projection `y = W x` the adapter makes `y = W x + s B (A x)`, with `A` its `lora_A` ([r, in]), `B` its

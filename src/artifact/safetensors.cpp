@@ -91,6 +91,8 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path)
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& [name, entry] : json.items()) {
         if (name == "__metadata__") {
+            // MLX's writer stores a file without metadata as `"__metadata__": null` (the Looped Qwen adapter).
+            if (entry.is_null()) { continue; }
             if (!entry.is_object()) { throw ArtifactError(path_.string() + ": __metadata__ is not an object"); }
             for (const auto& [key, value] : entry.items()) {
                 if (value.is_string()) { metadata_[key] = value.get<std::string>(); }

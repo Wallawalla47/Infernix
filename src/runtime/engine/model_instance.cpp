@@ -62,6 +62,17 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
+    if (!options.loop_adapter_path.empty() && (architecture != models::Architecture::Qwen3_5 || offloaded_experts)) {
+        throw std::invalid_argument("loop adapter " + options.loop_adapter_path.string() +
+                                    " is refused: Infernix applies loop adapters to the dense Qwen3.5-family models "
+                                    "(the 27B) only");
+    }
+    if (options.loop_default_passes != 0 && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-default-passes needs a loop adapter (--loop-adapter)");
+    }
+    if (options.loop_cd_omega != 0.0F && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-cd-omega needs a loop adapter (--loop-adapter)");
+    }
     if (!options.lora_path.empty()) {
         if (architecture == models::Architecture::Qwen4Exp) {
             throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
@@ -287,6 +298,11 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                                                   : options.lora_path;
         const std::filesystem::path config = weights.parent_path() / "adapter_config.json";
         out += ";lora=" + stamp(weights) + "|" + stamp(config);
+    }
+    // A loop adapter changes the layers' visits and every update: its weights file and pass count name it.
+    if (!options.loop_adapter_path.empty()) {
+        out += ";loop=" + stamp(options.loop_adapter_path) + "|" + std::to_string(options.loop_passes) + "|cd=" +
+               std::to_string(options.loop_cd_omega);
     }
     // An ablation sidecar changes the residual writes of every layer it cuts: the sidecar and its direction file name
     // it the same way.
@@ -937,7 +953,10 @@ models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model,
          .media_preprocess_threads = options.media_preprocess_threads,
          .vision_max_merged_tokens = options.vision_max_merged_tokens,
          .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
-         .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0});
+         .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
+         .loop_cd                  = model.config().text.loop && model.config().text.loop->contrasts(),
+         .loop_max_passes     = model.config().text.loop && model.config().text.loop->looping() ? model.config().text.loop->passes : 0U,
+         .loop_default_passes = model.config().text.loop ? model.config().text.loop->default_passes : 0U});
 }
 
 } // namespace
@@ -1277,9 +1296,15 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (spill) { spill->begin(); }
     auto instance = std::make_unique<ModelInstance>(std::move(model), options);
     // The adapter's VRAM as allocated (or, for Engine::plan, as it would be): the lossless route's layout is larger.
-    if (const auto* lora = instance->model->lora()) {
+    if (const auto* loop = instance->model->loop()) {
+        // The loop adapter's updates are its LoRA binding: one line for both.
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "loop adapter %s: %s; %s; %llu MiB of VRAM", loop->source.string().c_str(),
+                           loop->describe().c_str(), instance->model->lora()->describe().c_str(),
+                           static_cast<unsigned long long>((instance->parameters.adapter_bytes() + (1U << 20) - 1) >> 20));
+    } else if (const auto* lora = instance->model->lora()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
-                           lora->adapter->weights_path().parent_path().string().c_str(), lora->describe().c_str(),
+                           lora->source.string().c_str(), lora->describe().c_str(),
                            static_cast<unsigned long long>((instance->parameters.lora_bytes() + (1U << 20) - 1) >> 20));
     }
     // --ablate: the cut applied, and a warning when the sidecar was fitted on another artifact.
@@ -1762,8 +1787,10 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     LoadSummary summary;
     summary.architecture = models::architecture_name(instance->model->config().text.architecture);
     summary.model_name   = instance->model->info().name;
-    if (const auto* lora = instance->model->lora()) {
-        summary.lora_adapter = lora->adapter->weights_path().parent_path().string() + ": " + lora->describe();
+    if (const auto* loop = instance->model->loop()) {
+        summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+    } else if (const auto* lora = instance->model->lora()) {
+        summary.lora_adapter = lora->source.string() + ": " + lora->describe();
     }
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();

@@ -464,8 +464,12 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
             ProposalParameters{prepare.linear(w.proposal->head), std::nullopt, w.proposal->rows};
         if (w.proposal->token_ids) { proposal->token_ids = prepare.tensor(*w.proposal->token_ids); }
     }
+    // --loop-adapter: the layers become the visits, before the LoRA sites (the adapter's updates, per visit) are set.
+    planned_loop_bytes = prepare_loop(model, text, loop_storage);
     // --lora: the adapter's factors beside the text layers' projections, before the copies below take them.
     planned_lora_bytes = prepare_lora(model, text, lora_factors);
+    // The loop's depth variants' factors (requests shallower than the visits).
+    planned_lora_bytes += prepare_loop_depth_lora(model, text, loop_depth_factors);
     // --ablate: the sidecar's direction and each layer's cuts (a plan-only model allocates nothing and counts them).
     if (const models::AblateSidecarBinding* binding = model.ablate()) {
         const auto& config = model.config().text;
@@ -653,7 +657,8 @@ column_by_column_projections(const TextParameters& text, const MtpParameters* mt
 TextParameters column_invariant_text(const TextParameters& text) {
     TextParameters out = text;
     make_invariant(out.output_head);
-    for (BlockParameters& block : out.layers) {
+    for (std::vector<BlockParameters>* blocks : {&out.layers, &out.loop_blocks}) {
+    for (BlockParameters& block : *blocks) {
         make_invariant(block.ffn);
         if (auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
             make_invariant(attention->projection);
@@ -664,6 +669,7 @@ TextParameters column_invariant_text(const TextParameters& text) {
             make_invariant(gdn.output);
             make_invariant(gdn.control);
         }
+    }
     }
     return out;
 }
@@ -686,7 +692,8 @@ TextParameters precision_decode_text(const TextParameters& text, DecodePrecision
     // The vocabulary head keeps 16-bit activations unless its class's one-term profile is on.
     limit_precision(out.output_head, {precision.a8, precision.a4, false, false}, false);
     const DecodePrecision input = a8_subset_projection(precision);
-    for (BlockParameters& block : out.layers) {
+    for (std::vector<BlockParameters>* blocks : {&out.layers, &out.loop_blocks}) {
+    for (BlockParameters& block : *blocks) {
         // A sparse MoE runs A16 at every policy.
         if (auto* dense = std::get_if<DenseParameters>(&block.ffn)) {
             limit_precision(dense->gate_up, input, true);
@@ -700,6 +707,7 @@ TextParameters precision_decode_text(const TextParameters& text, DecodePrecision
             limit_precision(gdn.projection, input);
             limit_precision(gdn.output, precision, false);
         }
+    }
     }
     return out;
 }

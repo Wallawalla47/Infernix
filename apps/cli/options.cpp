@@ -2,6 +2,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/loop_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -85,6 +86,10 @@ constexpr std::array kCliOptions{
     CliOption{"--messages"},
     CliOption{"--chat-template"},
     CliOption{"--lora"},
+    CliOption{"--loop-adapter"},
+    CliOption{"--loop-passes"},
+    CliOption{"--loop-cd-omega"},
+    CliOption{"--loop-default-passes"},
     CliOption{"--ablate"},
     CliOption{"--dynamic-ablation"},
     CliOption{"--ngram-volume"},
@@ -201,8 +206,9 @@ std::string usage_text(const char* argv0) {
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
-           "       [--chat-template FILE] [--lora PATH] [--ablate FILE] [--dynamic-ablation on|off]\n"
-           "       [--ngram-volume FILE]\n"
+           "       [--chat-template FILE] [--lora PATH] [--loop-adapter PATH] [--loop-passes N]\n"
+           "       [--loop-cd-omega X] [--loop-default-passes N]\n"
+           "       [--ablate FILE] [--dynamic-ablation on|off] [--ngram-volume FILE]\n"
            "       [--ngram-residency auto|ram|volume]\n"
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a16-activations]\n"
            "       [--a8-activations] [--q8-weights]\n"
@@ -408,6 +414,14 @@ std::string usage_text(const char* argv0) {
            "                           dspark; Qwen3.5/3.6 artifacts bundle theirs; Inkling 2\n"
            "                           then loads no DSpark); dspine: the DSpine drafter\n"
            "                           artifact (required)\n"
+           "  --loop-adapter PATH      apply a recurrent-depth loop adapter at runtime (the\n"
+           "                           Looped Qwen3.8-27B adapter's directory); Qwen3.5 dense\n"
+           "                           models (docs/looped-qwen.md)\n"
+           "  --loop-passes N          passes over its core (1-8; default 3; 1: the base model)\n"
+           "  --loop-cd-omega X        LoopCD-Hidden on the last pass, weight X (default 0, off;\n"
+           "                           the release uses 0.15); requests that think only\n"
+           "  --loop-default-passes N  passes the prompt runs (1 to --loop-passes; default\n"
+           "                           --loop-passes)\n"
            "  --lora PATH              apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                           adapter directory (or its adapter_model.safetensors,\n"
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
@@ -514,6 +528,18 @@ Options parse_options(int argc, char** argv) {
             options.chat_template_path = value(arg);
         } else if (arg == "--lora") {
             options.lora_path = value(arg);
+        } else if (arg == "--loop-adapter") {
+            options.loop_adapter_path = value(arg);
+        } else if (arg == "--loop-passes") {
+            const std::string passes = value(arg);
+            if (passes.size() != 1 || passes[0] < '1' || passes[0] > '8') {
+                throw std::invalid_argument("--loop-passes must be 1 to 8");
+            }
+            options.loop_passes = static_cast<std::uint32_t>(passes[0] - '0');
+        } else if (arg == "--loop-cd-omega") {
+            options.loop_cd_omega = product::parse_loop_cd_omega(value(arg));
+        } else if (arg == "--loop-default-passes") {
+            options.loop_default_passes = product::parse_loop_depth(arg, value(arg));
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value(arg);
         } else if (arg == "--dynamic-ablation") {
