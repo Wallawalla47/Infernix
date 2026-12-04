@@ -1467,16 +1467,20 @@ void ExpertOffload::check_error(const std::string& model) {
         }
     }
     const std::uint32_t code = value & 0xFFFFU;
+    // ECANCELED comes only from the SSD tier's round-change backstop (HostExpertTier::fetch_cancel_report).
+    const bool cancelled     = code == static_cast<std::uint32_t>(ECANCELED) && tier_ != nullptr;
     std::string what         = code == moe::kErrorUnservedRecord ? "an SSD-only expert had no path to it"
                                : code == moe::kErrorHostSilent   ? "the CPU expert service stopped answering"
                                : code == moe::kErrorFetchSilent  ? "the SSD expert tier's read agent stopped answering"
                                : code == moe::kErrorDownStalled  ? "an expert's down pass waited past its bound for its h"
                                : code == moe::kErrorHostStalled  ? "the CPU expert service did not answer within its bound"
                                : code == moe::kErrorFetchStalled ? "the SSD expert tier's read agent did not land a record within its bound"
-                                                                 : "an expert record could not be read (" +
-                                                                     std::generic_category().message(static_cast<int>(code)) + ")";
-    if (code == moe::kErrorFetchStalled && tier_) {
-        if (const std::string report = tier_->fetch_stall_report(); !report.empty()) { what += " [" + report + "]"; }
+                               : cancelled ? "the SSD expert tier cancelled a fetch request still open when the next tier round began"
+                                           : "an expert record could not be read (" +
+                                                 std::generic_category().message(static_cast<int>(code)) + ")";
+    if (tier_ && (code == moe::kErrorFetchStalled || cancelled)) {
+        const std::string report = cancelled ? tier_->fetch_cancel_report() : tier_->fetch_stall_report();
+        if (!report.empty()) { what += " [" + report + "]"; }
     }
     throw RecoverableExecutionError(model + " layer " + std::to_string(value >> 16U) + ": " + what);
 }

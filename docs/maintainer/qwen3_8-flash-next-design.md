@@ -13955,8 +13955,16 @@ round after the first prompt's walk, inside one open tier round (a walk's tail a
 span ends in `sample()`'s synchronize); the cause is not established. Since then a fetch request still unlanded after
 5 s gets a stall report (`HostExpertTier::fetch_stall_report`: the device's request, response and consumed words, the
 first unlanded record's ticket and its place in the agent's queues, the ring's free and held slots, the reads and copies
-outstanding), appended to the `kErrorFetchStalled` message; and a request still unlanded when the next tier round begins
-fails at once (ECANCELED) instead of waiting out the device's 60 s bound.
+outstanding), appended to the `kErrorFetchStalled` message. A request still unlanded when the next tier round begins
+fails at once (ECANCELED) instead of waiting out the device's 60 s bound. `begin_round` first drains every ticket
+already created, queued ones included, so this catches a finished record that never landed, not a slow read. Its message
+carries the agent's view of that request at the round change (`HostExpertTier::fetch_cancel_report`). Untimed reproduction runs after the merge
+(2026-12-04): the two stalls came in 105 tier reps of the pre-merge builds; builds with the backstop ran 444 reps with
+neither a stall nor a cancel. Those were 176 like-for-like reps (tg 256, 20 GiB pinned + 20 GiB unpinned), 205 at tg 64
+and 63 at 30 GiB RAM / 10 GiB pinned, which fetches a median of ~7,000 records a request against ~25. In every timed
+rep at both budgets, the one decode round between the two prompts' walks made exactly one layer-0 fetch request
+(counted in a local build), so each rep meets that boundary once. 0 in 176 against 2 in 105 has P ~ 0.14 under one
+rate, so the cause stays open.
 
 **Not taken from the PR.** Its tier change (SSD-only misses to the fetch channel instead of the CPU; tier with 20 GiB
 pinned and 20 GiB unpinned expert RAM, C=2, one pair: −12.5 % decode, fetched records 2,100 → 8,986 a request); its
