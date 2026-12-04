@@ -302,6 +302,14 @@ def _engine_step(config: dict, engine: dict) -> Step:
         base = _base(config) if "base_chunks" not in engine else _work(config) / f"reference.c{engine['base_chunks']}.kld"
         argv = [engine["binary"], "-m", engine["model"], "-c", str(config["context"]),
                 "--kl-divergence-base", str(base), "--kl-divergence", *engine.get("args", [])]
+    elif kind == "infernix":
+        # Infernix on another artifact of the model (Qwen4-35B-A3B's Dense8 beside the bit-exact artifact that writes
+        # the reference and the twin): its prompt (P) or decode (D) arm, the engine's "args" its route, scored against
+        # this configuration's reference as an Infernix arm is.
+        verb = "prefill" if protocol == "P" else "decode"
+        argv = [config["certify"], verb, engine["artifact"], "--llama-base", str(_base(config)), "--out", str(prefix),
+                *(["--threads", str(config["threads"])] if "threads" in config else []), *engine.get("args", []),
+                *(["--logits-dtype", "bf16"] if config["logits"] == "bf16" else [])]
     elif kind == "rows-command":
         # {base} the reference's path, {base_wsl} the same as WSL sees it (an engine that runs in WSL).
         from tools.quality.engines.basalt import wsl_path
@@ -359,6 +367,13 @@ def _run_engine(config: dict, step: Step, log) -> int:
                 log.write(b"no LLAMA_KLD_POSITIONS file: is the build patched?\n")
                 return 3
             meta["positions"] = str(prefix)
+    elif engine["kind"] == "infernix":
+        # infernix-certify writes PREFIX.positions.csv and PREFIX.summary.txt, as every Infernix arm does.
+        result = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT, timeout=step.minutes * 60, env=env)
+        if result.returncode != 0:
+            return result.returncode
+        meta["positions"] = str(prefix)
+        meta["artifact"] = engine["artifact"]
     elif engine["kind"] == "rows-command":
         # scorer_args: llama-rows options the engine's rows need (--softcap C: a softcapped model's rounding point;
         # --stride S: an adapter that gives every S-th position).

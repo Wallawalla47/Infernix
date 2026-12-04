@@ -222,3 +222,23 @@ def test_an_engine_printout_joins_the_table(tmp_path):
     result = engine_compare.report(config, resamples=50)
     assert "llama.cpp b10221 (-b 512)" in result["markdown"]
     assert result["arms"][engine.id]["stats"]["mean_kld"]["value"] == 0.001
+
+
+def test_infernix_on_another_artifact_is_an_engine(tmp_path):
+    # Qwen4-35B-A3B: the bit-exact artifact writes the reference and the twin, Dense8's arms run as engines against it.
+    config = _config(tmp_path, decode=False, spec=[], paths=[], threads=8,
+                     engines=[{"name": "Infernix Dense8 decode", "kind": "infernix", "protocol": "D",
+                               "artifact": "dense8.infernix", "args": ["--kv-dtype", "int8", "--concurrency", "1"]}])
+    steps, _ = engine_compare.plan(config)
+    engine = steps[-1]
+    assert engine.id == "E-Infernix-Dense8-decode"
+    argv = engine.argv
+    assert argv[:3] == ["certify.exe", "decode", "dense8.infernix"]
+    assert argv[argv.index("--llama-base") + 1] == str(tmp_path / "reference.kld")
+    assert argv[argv.index("--out") + 1] == str(tmp_path / "E-Infernix-Dense8-decode")
+    assert argv[argv.index("--threads") + 1] == "8" and "--kv-dtype" in argv
+    assert argv[argv.index("--logits-dtype") + 1] == "bf16"
+    # The prompt protocol runs certify's prefill arm.
+    prompt = dict(config, engines=[{"name": "Infernix Dense8 prompt", "kind": "infernix", "protocol": "P",
+                                    "artifact": "dense8.infernix"}])
+    assert engine_compare.plan(prompt)[0][-1].argv[1] == "prefill"
