@@ -180,6 +180,8 @@ export const NGRAM_FORMAT_LABELS: Record<NgramFormat, string> = {
   iq4_nl: "IQ4_NL",
   bf16: "BF16",
   nvfp4: "NVFP4",
+  q8_0: "Q8_0",
+  bf16_p12: "BF16 P12 (lossless)",
   unknown: "unknown",
 };
 

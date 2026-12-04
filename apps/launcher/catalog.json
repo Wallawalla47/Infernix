@@ -1,6 +1,76 @@
 {
   "entries": [
     {
+      "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
+      "title": "Qwen4-35B-A3B NVFP4 Dense8",
+      "family": "qwen4-35b-a3b",
+      "kind": "model",
+      "description": "RadixArk's NVFP4 experts and FP8 n-gram table bit-exact, dense projections in 8 bits, every routed expert resident in VRAM: 272 tok/s plain and about 980 tok/s drafted on a word problem, at the bit-exact conversion's quality (perplexity 4.7177 against 4.7195). Bundles the MTP and DFlash2 drafters, the vision tower and a proposal head.",
+      "recommended": true,
+      "source_repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+      "tags": [
+        "NVFP4",
+        "MoE",
+        "vision",
+        "MTP",
+        "DFlash2"
+      ],
+      "approx_bytes": 24018765273,
+      "drafter_repo": null,
+      "ngram_options": [
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
+          "file": "Qwen4-35B-A3B-NVFP4-Infernix.ngram",
+          "format": "fp8",
+          "bytes": 20480462848,
+          "recommended": true
+        },
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+          "file": "Qwen4-35B-A3B-BF16-P12.ngram",
+          "format": "bf16_p12",
+          "bytes": 34493411328,
+          "recommended": false
+        }
+      ],
+      "notes": "Needs a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
+    },
+    {
+      "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+      "title": "Qwen4-35B-A3B NVFP4 (bit-exact)",
+      "family": "qwen4-35b-a3b",
+      "kind": "model",
+      "description": "Every weight of the main model and vision tower exactly as RadixArk stores it: 213 tok/s plain and about 845 tok/s drafted on a word problem, at the same measured quality as Dense8. Its repository hosts the lossless BF16 P12 n-gram table (Qwen's BF16 table, every value bit for bit).",
+      "recommended": false,
+      "source_repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+      "tags": [
+        "NVFP4",
+        "bit-exact",
+        "MoE",
+        "vision",
+        "DFlash2"
+      ],
+      "approx_bytes": 25976481855,
+      "drafter_repo": null,
+      "ngram_options": [
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+          "file": "Qwen4-35B-A3B-BF16-P12.ngram",
+          "format": "bf16_p12",
+          "bytes": 34493411328,
+          "recommended": true
+        },
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
+          "file": "Qwen4-35B-A3B-NVFP4-Infernix.ngram",
+          "format": "fp8",
+          "bytes": 20480462848,
+          "recommended": false
+        }
+      ],
+      "notes": "Needs a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
+    },
+    {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix",
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4 Dense8",
       "family": "qwen3.8-flash-next",

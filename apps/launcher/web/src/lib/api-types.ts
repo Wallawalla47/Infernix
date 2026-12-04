@@ -251,7 +251,7 @@ export interface DrafterArtifact {
   modified: UnixMs;
 }
 
-export type NgramFormat = "fp8" | "iq4_nl" | "bf16" | "nvfp4" | "unknown";
+export type NgramFormat = "fp8" | "iq4_nl" | "bf16" | "nvfp4" | "q8_0" | "bf16_p12" | "unknown";
 
 export interface NgramVolume {
   /** volume_id, 32 hex digits. */

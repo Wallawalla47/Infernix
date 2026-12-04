@@ -18,8 +18,8 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
 ## Why Infernix
 
 - **Made for one GPU and agent work.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
-  Blackwell) to run coding and agent workloads on the leading local models: Qwen3.8-Flash-Next (its experts
-  stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B and Thinking Machines' Inkling 2 Mini.
+  Blackwell) to run coding and agent workloads on the leading local models: Qwen4-35B-A3B, Qwen3.8-Flash-Next
+  (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B and Thinking Machines' Inkling 2 Mini.
 - **Windows first.** Native Windows builds and a release zip, measured on Windows 11 and designed around
   Windows' GPU memory rules: it can use the VRAM the per-process budget holds back (`--vram-past-budget`),
   pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 build too.
@@ -111,6 +111,13 @@ chat, token usage by model and client, a watchdog and an Ablation page. Everythi
 `infernix-serve.exe`, in the same folder, runs one model and serves the same APIs on `http://127.0.0.1:8080`
 (`/v1` for OpenAI clients). Download the model's files from its repository ([Models](#models)), then:
 
+**Qwen4-35B-A3B** (every expert resident in 32 GB of VRAM; with the FP8 n-gram volume, on an NVMe drive; needs a
+build from `main` until the next release):
+
+```bat
+infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft
+```
+
 **Qwen3.8-27B** (fits in 32 GB of VRAM):
 
 ```bat
@@ -148,14 +155,25 @@ Without `--spec`, Infernix picks the drafter itself (`--spec auto`). `infernix-s
 option, `--config FILE` reads them from a TOML file ([example](infernix.example.toml)) and
 `--prefix-cache-file PATH` keeps the prefix cache across restarts. More:
 [recommended settings per model](docs/cli.md#recommended-settings-per-model), [serving](docs/serving.md),
-and the [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md), [Inkling 2 Mini](docs/inkling2-mini.md) and
-[Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
+and the [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
+[Inkling 2 Mini](docs/inkling2-mini.md) and [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
 
 ## Models
 
-Every model below runs on the latest release. Each repository's model card gives its files, requirements,
-quality and speed. To convert your own checkpoints: `python -m tools.convert`
-([weight conversion](docs/weight-conversion.md)).
+Every model below runs on the latest release except Qwen4-35B-A3B, which needs a build from `main` until the next
+one. Each repository's model card gives its files, requirements, quality and speed. To convert your own
+checkpoints: `python -m tools.convert` ([weight conversion](docs/weight-conversion.md)).
+
+### Qwen4-35B-A3B
+
+Every routed expert resident in VRAM; the PLE n-gram table is a volume read from an NVMe drive
+([guide](docs/qwen4-35b-a3b.md)). Both artifacts bundle the MTP and DFlash2 drafters, the vision tower and a
+proposal head for `--lm-head-draft`.
+
+| Repository | From | Notes |
+|---|---|---|
+| **[Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix)** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | **Recommended.** RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits: 272 tok/s plain and about 980 tok/s drafted on a word problem; holds the FP8 n-gram volume |
+| [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | the same | Every weight exactly as RadixArk stores it (213 and about 845 tok/s); holds the lossless BF16 P12 n-gram volume |
 
 ### Qwen3.8-Flash-Next
 
