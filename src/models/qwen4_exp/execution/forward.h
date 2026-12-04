@@ -145,6 +145,14 @@ struct ForwardExperts {
     Weight drafter_gate_up, drafter_down;
     Tensor drafter_slot_of;
     std::int32_t* drafter_demand = nullptr;
+    // Multiplicity miss planner (INFERNIX_TMP_MULT_MISS_PLAN; ops/expert_miss_plan.h): when
+    // mult_cost_params is non-null, decode and verification calls (<= 16 columns) run the fused
+    // tier- and multiplicity-aware greedy PCIe-vs-CPU split inside `moe_route_dispatch_plan`'s
+    // `cpu_plan_body` with zero extra kernel launches, zero host round-trips, and zero extra VRAM
+    // scratch. `mult_tier_table` (device [layers][E], null in full mode) distinguishes unpinned
+    // pageable RAM from SSD-only records whenever `host_table[e]` is null. Null: legacy plan.
+    const ops::offloaded_moe::MissCostParams* mult_cost_params = nullptr;
+    const ops::offloaded_moe::ExpertTierEntry* mult_tier_table = nullptr;
 };
 
 // A speculative verification call (design §11): `batch` sequences of `width` >= 2 positions. It
@@ -218,7 +226,7 @@ struct ForwardBatch {
     std::int32_t width = 0;
     const ForwardVerify* verify = nullptr; // set for a speculative verification call
     // A generation round (decode or verification), not a prefill chunk, forced token or scored
-    // position: the only calls ForwardExperts::tail_skip_rank applies to.
+    // position: the only calls ForwardExperts::tail_skip_rank and mult_cost_params apply to.
     bool decode_round = false;
     // The screened-lm-head fast path's round (Parameters::output_head_screen bound, at most 16 logit
     // columns): the head's logits come from ops::screened_head_logits.

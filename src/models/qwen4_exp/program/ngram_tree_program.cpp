@@ -219,6 +219,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
     if (cpu_service_) { cpu_service_->wake(); }
     settle_round();
+    update_mult_plan_skew();
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
     const bool screened = screened_round(path_lanes, R * W);
     {

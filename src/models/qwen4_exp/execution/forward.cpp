@@ -2136,6 +2136,14 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             }
         }
     }
+    // Fused multiplicity miss planner (INFERNIX_TMP_MULT_MISS_PLAN): applies to every CPU-served
+    // generation round (single- or multi-lane decode, pair speculation, n-gram tree, and multi-lane
+    // verification up to `source.cpu.max_columns`); prefill/forced/scored calls clear
+    // `plan_cost_params` so they keep the legacy divisor/share CPU plan.
+    if (batch == nullptr || !batch->decode_round || source.cpu.request == nullptr || T > source.cpu.max_columns) {
+        source.plan_cost_params = nullptr;
+        source.plan_tiers       = nullptr;
+    }
     const bool planned = route_plans && ops::moe_route_dispatch_plan(logits, K, routing, dispatch, route_log, x, source,
                                                                      max_jobs, expert_ws.data, outputs, s,
                                                                      ops::RouterLogits::kFp32, shared_job);
@@ -2212,6 +2220,12 @@ ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_
     }
     source.error   = experts_.error;
     source.wait_ns = experts_.wait_ns;
+    if (experts_.mult_cost_params != nullptr) {
+        source.plan_cost_params = experts_.mult_cost_params;
+        if (experts_.mult_tier_table != nullptr) {
+            source.plan_tiers = experts_.mult_tier_table + static_cast<std::size_t>(layer) * config_.moe.experts;
+        }
+    }
     source.a4_shared_input = p.a4_shared_input;
     // The layer's frame pool: its pitch is the layer's own record stride.
     const std::uint64_t pitch = experts_.frame_pitches.empty() ? 0 : experts_.frame_pitches.at(layer);

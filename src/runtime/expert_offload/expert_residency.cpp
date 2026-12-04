@@ -416,6 +416,35 @@ void ExpertResidency::attach_tier(HostExpertTier* tier, bool exclusive) {
     }
 }
 
+void ExpertResidency::init_mult_plan_table(cudaStream_t compute) {
+    if (tier_ == nullptr) { return; } // full mode: every non-VRAM expert is pinned, no tier table needed
+    const std::size_t keys = static_cast<std::size_t>(layers_) * experts_;
+    tiers_device_ = DeviceBuffer(keys * sizeof(ops::offloaded_moe::ExpertTierEntry));
+    tiers_host_   = PinnedHostBuffer(keys * sizeof(ops::offloaded_moe::ExpertTierEntry));
+    refresh_mult_plan_table(compute);
+    mult_plan_ = true;
+}
+
+void ExpertResidency::refresh_mult_plan_table(cudaStream_t compute) {
+    if (tier_ == nullptr || tiers_device_.p == nullptr) { return; }
+    const std::size_t keys = static_cast<std::size_t>(layers_) * experts_;
+    auto* entries          = static_cast<ops::offloaded_moe::ExpertTierEntry*>(tiers_host_.data());
+    // cpu_plan_body checks live source.frames (VRAM) and source.host_table (pinned RAM) directly,
+    // consulting this table only when both are absent. Marking every key held in unpinned_of_ as
+    // kHostUnpinned ensures the table stays exact across VRAM promotions/evictions without any
+    // per-round rebuilds, refreshing only when HostExpertTier::unpinned_generation() changes.
+    for (std::size_t k = 0; k < keys; ++k) {
+        const auto key = static_cast<std::uint32_t>(k);
+        entries[k]     = tier_->unpinned_of(key) >= 0
+                             ? ops::offloaded_moe::ExpertTierEntry{
+                                   static_cast<std::uint8_t>(ops::offloaded_moe::ExpertTier::kHostUnpinned)}
+                             : ops::offloaded_moe::ExpertTierEntry{
+                                   static_cast<std::uint8_t>(ops::offloaded_moe::ExpertTier::kSsdTier)};
+    }
+    upload_pinned(tiers_device_.p, tiers_host_.data(), tiers_device_.bytes, compute);
+    mult_plan_unpinned_gen_ = tier_->unpinned_generation();
+}
+
 void ExpertResidency::demote_or_drop(Pool& pool, const std::vector<Command>& commands, std::int32_t* table) {
     auto& host = tier_->controller();
     // A demotion reads the evicted expert's record from the artifact into its slot (the tier's agent, on the drive's
@@ -641,6 +670,7 @@ void ExpertResidency::tier_step(cudaStream_t compute) {
         for (const std::uint32_t key : dirty_) { records[key] = tier_->record_tagged(key); }
         upload_pinned(records_device_.p, records_host_.data(), records_device_.bytes, compute);
     }
+    if (mult_plan_ && tier_->unpinned_generation() != mult_plan_unpinned_gen_) { refresh_mult_plan_table(compute); }
 }
 
 void ExpertResidency::freeze(cudaStream_t compute) {
@@ -730,6 +760,10 @@ void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walk
     }
     if (per_layer > 0) { CUDA_CHECK(cudaMemsetAsync(landed_device_.p, 0xFF, landing_bytes, compute)); }
     if (table_dirty_) { upload_table(compute); }
+    // Refresh the unpinned-tier table only when unpinned membership changed (rare: RAM shrink/growth).
+    if (mult_plan_ && tier_ != nullptr && tier_->unpinned_generation() != mult_plan_unpinned_gen_) {
+        refresh_mult_plan_table(compute);
+    }
 }
 
 void ExpertResidency::release_reservations() {
