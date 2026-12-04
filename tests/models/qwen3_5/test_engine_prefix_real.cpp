@@ -1856,6 +1856,8 @@ int run_scenarios() {
         auto options          = engine_options(artifact);
         options.enable_vision = false;
         options.context_cache = infernix::ContextCacheOptions{.enabled = false};
+        // free-cache-resume applies only beside a prefix cache: without one the Engine refuses the candidate.
+        options.fast_path_candidates.clear();
         infernix::Engine engine(std::move(options));
         result = exercise_stream_observations(engine);
     } else {
