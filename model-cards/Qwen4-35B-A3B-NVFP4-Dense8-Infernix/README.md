@@ -31,7 +31,7 @@ tags:
 
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from
-> GitHub `main` at commit `00d2f6052` or later. No Windows release runs it yet. Older builds refuse it at startup
+> GitHub `main` at commit `d592f0fab` or later. No Windows release runs it yet. Older builds refuse it at startup
 > (they do not know `Qwen4MoeForCausalLM`).
 
 Qwen's [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), in RadixArk's
@@ -113,7 +113,8 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume <
 - `--kv-dtype int8` stores the KV cache in 8 bits, about half the memory of the default `bf16`.
 - `--spec dflash2` drafts with the bundled DFlash2 drafter (`--spec auto` picks it too); `--draft-tokens auto` verifies
   as many of its 7 drafts a round as their calibrated probabilities make worthwhile; `--lm-head-draft` drafts from the
-  proposal head (the 131,072 most frequent tokens). Drafting changes the speed, never the output.
+  proposal head (the 131,072 most frequent tokens). For a request decoding alone, drafting changes the speed,
+  never the output; requests drafting together (a fast path) can get slightly different output.
 - Add `--vision` for images and video, and `--max-concurrency N` (1 to 8) for several lanes.
 
 This command, with `--max-concurrency 2` added, was checked on this artifact on 2026-12-04 (RTX 5090, 96 GB RAM,
@@ -122,7 +123,7 @@ the engine version above), greedy with thinking on:
 - **Startup:** `--max-context auto` took 799,552 tokens (8.3 GiB of INT8 KV beside 19.9 GiB of weights and drafters);
   no warnings.
 - **One request** of 1,024 tokens decoded at 670 tok/s (62 % of the drafts accepted).
-- **Two at once** decoded at 426 and 460 tok/s each, drafting in pairs.
+- **Two at once** decoded at 426 and 460 tok/s each, drafting in pairs (the build before `dflash2-rows`).
 - **The first request again** gave its output exactly (4,183 characters of reasoning and answer).
 - **A 13,252-token prompt** prefilled at 12.3k tok/s (first token in 1.1 s).
 
@@ -169,13 +170,17 @@ place of FP8 this artifact scored 4.7186 (`int8` KV), and the bit-exact one 4.71
 ## Routes and precision
 
 - **Default:** the routed experts run RadixArk's NVFP4 weights on 16-bit activations; every other projection runs its
-  stored weights on 16-bit activations. Requests decoding together draft in pairs, are preempted and replayed under
-  KV pressure, and resume the prefix cache at any position: these request-coupling paths are registered ahead of a
-  quality gate, so a request's output can depend on the requests beside it.
+  stored weights on 16-bit activations. Requests decoding together draft together: rounds of two to four requests share one DFlash2
+  proposal and one verify call (`dflash2-rows`), the drafts per request chosen each round from their calibrated
+  probabilities against the rounds' measured cost. Requests are also preempted and replayed under KV pressure,
+  and resume the prefix cache at any position. These request-coupling paths are registered ahead of a quality gate,
+  so a request's output can depend on the requests beside it. Against the same build without `dflash2-rows`
+  (Dense8, INT8 KV, 16 requests of 512 + 256 tokens), two requests at a time finished 5-8 % sooner, three 17 % and four 13-17 %
+  (the bit-exact artifact at four sampled: 17 %); rounds of five or more requests decode without drafting.
 - **`--reproducible`:** deterministic and request-invariant: a request's output never depends on other requests.
 - **`--lossless`:** every operation correctly rounded (text, `--kv-dtype bf16`, no drafter; much slower).
 - Not supported yet: 4-bit (`--expert-a4-activations`) and 8-bit (`--a8-activations`) expert activations, LoRA
-  adapters, `--dynamic-ablation`, tree verification. Rounds of three or more requests decode without drafting.
+  adapters, `--dynamic-ablation`, tree verification. Rounds of five or more requests decode without drafting.
 
 ## What is stored
 
