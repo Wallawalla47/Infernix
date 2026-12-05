@@ -22,7 +22,7 @@
 // failed one does not stop the rest. The exit is 1 when any scenario failed, 77 when every one skipped, 0 otherwise.
 // A scenario skips without INFERNIX_QWEN4_ARTIFACT (INFERNIX_QWEN4_NGRAM: its n-gram volume, default
 // <artifact>.ngram), dflash2 without INFERNIX_QWEN4_DFLASH2, and a4* on an artifact whose experts do not offer 4-bit
-// activations as an option (every one but FP4-Local).
+// activations as an option (every one but FP4-Local and Qwen4-35B-A3B).
 
 #include "dflash2_drafter.h"
 #include "engine_host.h"
@@ -160,7 +160,7 @@ int check_scopes(const std::string& scenario) {
     return failures;
 }
 
-// Whether the artifact's routed experts offer 4-bit activations as an option (FP4-Local), which the a4 scenarios need:
+// Whether the artifact's routed experts offer 4-bit activations as an option (FP4-Local, Qwen4-35B-A3B), which the a4 scenarios need:
 // a plan with --expert-a4-activations starts on such an artifact and is refused on any other (its config check). Any
 // other refusal is not this one and fails the scenario.
 bool offers_optional_a4(infernix::EngineOptions options) {
@@ -228,7 +228,7 @@ int run_scenario(const std::string& scenario, const char* artifact) {
         if (scenario == "long") { options.max_context = 65536; }
         if (scenario.starts_with("a4") && !offers_optional_a4(options)) {
             std::printf("skip: %s needs an artifact whose routed experts offer 4-bit activations as an option "
-                        "(FP4-Local); this one refuses --expert-a4-activations\n", scenario.c_str());
+                        "(FP4-Local, Qwen4-35B-A3B); this one refuses --expert-a4-activations\n", scenario.c_str());
             return 77;
         }
         infernix::Engine engine(options, infernix::test::engine_host());

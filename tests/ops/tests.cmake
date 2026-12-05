@@ -131,6 +131,14 @@ infernix_add_family_op_test(infernix_offloaded_moe_b16_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_b16.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_offloaded_moe_b16_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The W4A4 routes (--expert-a4-activations) at Qwen4-35B-A3B's geometry (Flash-Next's as the oracle's control), 1 to
+# 16,384 columns with the shared expert as the call's last job: narrow entries against the canonical arithmetic bit for
+# bit (tensor-core narrow and one-column kernels), wide entries' A4(h), down sums and outputs against the exact sums and
+# the FP64 chain, resident / frames / staged determinism, non-finite inputs.
+infernix_add_family_op_test(infernix_offloaded_moe_a4_geometries_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_a4_geometries.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_offloaded_moe_a4_geometries_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 # CSF host records (csf_record.h): compression to a well-formed table and expansion back to the record's bytes on the
 # host (also in place), on the GPU chunk by chunk (mapped host or device sources) and in place in device memory, both
 # geometries, realistic / outlier / raw / constant / mixed scales.

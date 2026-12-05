@@ -78,7 +78,7 @@ struct MoeConfig {
     // The banks are W4A4 by their checkpoint: they carry activation scales that are not optional (NVIDIA's
     // NVFP4 recipes A and B), whatever a16_experts resolved to.
     bool a4_native = false;
-    // The text config's expert_a4_activations: optional (NVIDIA FP4-Local, design §6.1.2): the banks
+    // The text config's expert_a4_activations: optional (NVIDIA FP4-Local, design §6.1.2; Qwen4-35B-A3B): the banks
     // carry their calibrated activation scales and permit 4-bit activations, but default to 16-bit.
     bool a4_optional = false;
     // Every layer stores its shared expert as a one-record NVFP4 bank of the routed bank's layout (NVIDIA's

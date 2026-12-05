@@ -750,7 +750,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // lends each encode window's device memory (122B design D8), as on Qwen3.8-Flash-Next.
     if (offloaded_experts && options.vision_offload == VisionOffload::Auto) { options.vision_offload = VisionOffload::On; }
     if (options.expert_a4_activations && !qwen4_exp) {
-        throw std::invalid_argument("--expert-a4-activations applies to nvidia/Qwen3.8-Flash-Next-FP4-Local only");
+        throw std::invalid_argument(
+            "--expert-a4-activations applies to nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B only");
     }
     if (options.expert_a16_activations) {
         if (options.expert_a4_activations || options.a8_activations) {

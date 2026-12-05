@@ -123,8 +123,8 @@ configuration; it exists to measure a candidate. `--no-fast-path NAME` (repeatab
 without one path it selects (a leave-one-out arm; a path not selected fails startup). Qwen3.8-Flash-Next artifacts score through the
 same route as generation; `--ngram-volume FILE` names their n-gram volume when it is not
 `<artifact>.ngram`.
-`--expert-a4-activations` scores nvidia/Qwen3.8-Flash-Next-FP4-Local with 4-bit expert activations
-([guide](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint)); `report.json` records it as
+`--expert-a4-activations` scores nvidia/Qwen3.8-Flash-Next-FP4-Local or Qwen4-35B-A3B with 4-bit expert activations
+([FP4-Local](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint), [Qwen4-35B-A3B](qwen4-35b-a3b.md#routes-and-precision)); `report.json` records it as
 `expert_a4_activations`. `--a16-activations` scores the artifacts whose routed experts NVIDIA specifies as W4A4
 (NVFP4, NVFP4 Dense8 and NVFP4-QAD) with 16-bit expert activations and NVIDIA's NVFP4 Qwen3.8-27B artifacts with
 16-bit activations at every text projection, and `--a8-activations` scores infernix-serve's

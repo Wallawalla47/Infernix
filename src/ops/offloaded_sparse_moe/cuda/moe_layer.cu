@@ -1279,28 +1279,39 @@ constexpr int kGateUpSliceBytes = kGateUpGroups * moe::kGateUpBlocks * static_ca
 constexpr int kDownSliceBytes   = kDownGroups * moe::kDownBlocks * static_cast<int>(moe::kUnitBytes);     // 23,040
 static_assert(kGateUpSliceBytes % 16 == 0 && kDownSliceBytes % 16 == 0);
 
+// The W4A4 one-column kernels at geometry G (a4_shape): a gate/up CTA's slice of kGateUpGroups row groups (Flash-Next
+// 46,080 bytes, Qwen4-35B-A3B 36,864) and a down CTA's of kDownGroups (23,040 and 18,432).
+template <class G>
+inline constexpr int kGateUpSliceBytesA4 = kGateUpGroups * G::kGateUpBlocks * static_cast<int>(moe::kUnitBytes);
+template <class G>
+inline constexpr int kDownSliceBytesA4 = kDownGroups * G::kDownBlocks * static_cast<int>(moe::kUnitBytes);
+
+template <class G>
 struct GateUpShared {
-    alignas(16) std::uint8_t stage[kGateUpSliceBytes];
+    alignas(16) std::uint8_t stage[kGateUpSliceBytesA4<G>];
     // The activations are read only by unit_sums and the partial sums are written
-    // only after the barrier that follows it, so they share storage. That keeps the CTA (50,112 B)
-    // under half of an SM's 100 KB, so two of them fit per SM.
+    // only after the barrier that follows it, so they share storage. That keeps the CTA (50,112 B
+    // at Flash-Next's geometry) under half of an SM's 100 KB, so two of them fit per SM.
     union {
-        ActCodes acts[moe::kGateUpBlocks];
+        ActCodes acts[G::kGateUpBlocks];
         std::int64_t partial[kWarps][16 * kGateUpGroups];
     };
     std::uint16_t y[16 * kGateUpGroups];
     std::uint16_t h[16];
 };
 
-static_assert(sizeof(GateUpShared) + 1024 <= 102400 / 2, "two gate/up CTAs must fit an SM");
+static_assert(sizeof(GateUpShared<moe::FlashNextExperts>) + 1024 <= 102400 / 2 &&
+                  sizeof(GateUpShared<moe::Qwen4_35BExperts>) + 1024 <= 102400 / 2,
+              "two gate/up CTAs must fit an SM");
 
+template <class G>
 __global__ void __launch_bounds__(kThreads, 2)
     gate_up_kernel(const bf16* __restrict__ x, int hidden, MoeDispatch dispatch,
                    MoeExpertSource source, int top_k, const std::uint8_t* const* __restrict__ job_records,
                    const std::int32_t* __restrict__ cpu_flags, int job_base, canon::A4Block* __restrict__ h_blocks,
                    PassPhase phase) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    auto& sm       = *reinterpret_cast<GateUpShared*>(smem_raw);
+    auto& sm       = *reinterpret_cast<GateUpShared<G>*>(smem_raw);
     const int job  = job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
     const int expert = dispatch.jobs[job];
@@ -1312,22 +1323,22 @@ __global__ void __launch_bounds__(kThreads, 2)
     if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { return; }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const bool split_input = scales.input_up != scales.input_gate;
-    stage_async(record + static_cast<std::size_t>(kGateUpGroups * slice) * moe::kGateUpBlocks * moe::kUnitBytes,
-                sm.stage, kGateUpSliceBytes);
+    stage_async(record + static_cast<std::size_t>(kGateUpGroups * slice) * G::kGateUpBlocks * moe::kUnitBytes,
+                sm.stage, kGateUpSliceBytesA4<G>);
     for (int c = 0; c < count; ++c) { // one pass per column of the job
         // Gate rows are even, up rows odd; with distinct input scales the up rows use their own A4.
         for (int parity = 0; parity < (split_input ? 2 : 1); ++parity) {
             __syncthreads();
             const float input_scale = parity == 0 ? scales.input_gate : scales.input_up;
             quantize_column_codes(x, hidden, dispatch.entries, first + c, top_k, dispatch.shared_first, input_scale,
-                                  sm.acts, moe::kGateUpBlocks);
+                                  sm.acts, G::kGateUpBlocks);
             stage_wait();
             // The down pass (a programmatic dependent in captured graphs) may launch once every CTA has its
             // slice: its CTAs then fetch their weights while this pass computes and finishes.
             pdl::trigger_dependents();
             __syncthreads();
             std::int64_t s[kGateUpGroups];
-            unit_sums<kGateUpGroups>(sm.stage, moe::kGateUpBlocks, sm.acts, s);
+            unit_sums<kGateUpGroups>(sm.stage, G::kGateUpBlocks, sm.acts, s);
             __syncthreads(); // every warp has read sm.acts before sm.partial overwrites it
             if (lane < 16) {
 #pragma unroll
@@ -1348,25 +1359,27 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            h_blocks[static_cast<std::size_t>(first + c) * kHBlocks + slice] =
+            h_blocks[static_cast<std::size_t>(first + c) * G::kHBlocks + slice] =
                 canon::quantize_a4_block(sm.h, scales.input_down);
         }
     }
 }
 
+template <class G>
 struct DownShared {
-    alignas(16) std::uint8_t stage[kDownSliceBytes];
-    ActCodes acts[kHBlocks];
+    alignas(16) std::uint8_t stage[kDownSliceBytesA4<G>];
+    ActCodes acts[G::kHBlocks];
     std::int64_t partial[kWarps][16 * kDownGroups];
 };
 
+template <class G>
 __global__ void __launch_bounds__(kThreads)
     down_kernel(MoeDispatch dispatch, MoeExpertSource source, int hidden,
                 const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ cpu_flags,
                 int job_base, const canon::A4Block* __restrict__ h_blocks, int columns_out,
                 bf16* __restrict__ outputs, PassPhase phase) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    auto& sm      = *reinterpret_cast<DownShared*>(smem_raw);
+    auto& sm      = *reinterpret_cast<DownShared<G>*>(smem_raw);
     const int job = job_base + static_cast<int>(blockIdx.y);
     const int tile = blockIdx.x; // down row groups 4*tile .. 4*tile+3
     // Launched as a programmatic dependent of the gate/up pass: everything read before the PDL wait (the
@@ -1387,22 +1400,22 @@ __global__ void __launch_bounds__(kThreads)
         if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { record = nullptr; }
     }
     if (record != nullptr) {
-        stage_async(record + moe::kGateUpBytes +
-                        static_cast<std::size_t>(kDownGroups * tile) * moe::kDownBlocks * moe::kUnitBytes,
-                    sm.stage, kDownSliceBytes);
+        stage_async(record + G::kGateUpBytes +
+                        static_cast<std::size_t>(kDownGroups * tile) * G::kDownBlocks * moe::kUnitBytes,
+                    sm.stage, kDownSliceBytesA4<G>);
     }
     pdl::wait_for_dependencies();
     if (record == nullptr) { return; }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     for (int c = 0; c < count; ++c) { // one pass per column of the job
         __syncthreads();
-        for (int i = threadIdx.x; i < kHBlocks; i += blockDim.x) {
-            sm.acts[i] = act_codes_of(h_blocks[static_cast<std::size_t>(first + c) * kHBlocks + i]);
+        for (int i = threadIdx.x; i < G::kHBlocks; i += blockDim.x) {
+            sm.acts[i] = act_codes_of(h_blocks[static_cast<std::size_t>(first + c) * G::kHBlocks + i]);
         }
         stage_wait();
         __syncthreads();
         std::int64_t s[kDownGroups];
-        unit_sums<kDownGroups>(sm.stage, moe::kDownBlocks, sm.acts, s);
+        unit_sums<kDownGroups>(sm.stage, G::kDownBlocks, sm.acts, s);
         if (lane < 16) {
 #pragma unroll
             for (int g = 0; g < kDownGroups; ++g) { sm.partial[warp][g * 16 + lane] = s[g]; }
@@ -1420,33 +1433,47 @@ __global__ void __launch_bounds__(kThreads)
     (void)columns_out;
 }
 
-void launch_expert_pass(const bf16* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
-                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
-                        canon::A4Block* h_blocks, int columns_out, bf16* outputs, cudaStream_t stream,
-                        PassPhase phase = PassPhase::All, PassPart part = PassPart::Both) {
+// One pass of the W4A4 one-column kernels at geometry G (a4_shape): a gate/up CTA per 16 intermediates (one A4 block
+// of h) and a down CTA per 64 output rows of each job.
+template <class G>
+void launch_expert_pass_a4(const bf16* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
+                           const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
+                           canon::A4Block* h_blocks, int columns_out, bf16* outputs, cudaStream_t stream, PassPhase phase,
+                           PassPart part) {
+    static_assert(G::kGateUpRowGroups / kGateUpGroups == G::kHBlocks, "a gate/up CTA produces one A4 block of h");
+    static_assert(G::kDownRowGroups % kDownGroups == 0, "every down CTA owns whole row groups");
     static const bool configured = [] {
-        return cudaFuncSetAttribute(gate_up_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(sizeof(GateUpShared))) == cudaSuccess &&
-               cudaFuncSetAttribute(down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(sizeof(DownShared))) == cudaSuccess &&
-               cudaFuncSetAttribute(gate_up_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+        return cudaFuncSetAttribute(gate_up_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(sizeof(GateUpShared<G>))) == cudaSuccess &&
+               cudaFuncSetAttribute(down_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(sizeof(DownShared<G>))) == cudaSuccess &&
+               cudaFuncSetAttribute(gate_up_kernel<G>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
-               cudaFuncSetAttribute(down_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+               cudaFuncSetAttribute(down_kernel<G>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess;
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the W4A4 narrow kernels' shared memory"); }
     if (part != PassPart::Down) {
-        gate_up_kernel<<<dim3(kGateUpCtas, jobs), kThreads, sizeof(GateUpShared), stream>>>(
-            x, moe::kHidden, dispatch, source, top_k, job_records, flags, base, h_blocks, phase);
+        gate_up_kernel<G><<<dim3(G::kGateUpRowGroups / kGateUpGroups, jobs), kThreads, sizeof(GateUpShared<G>), stream>>>(
+            x, G::kHidden, dispatch, source, top_k, job_records, flags, base, h_blocks, phase);
         check_launch("gate/up");
     }
     if (part == PassPart::GateUp) { return; }
     // A programmatic dependent of the gate/up pass in captured graphs (down_kernel's PDL contract).
     CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
-                                {dim3(kDownCtas, jobs), dim3(kThreads), sizeof(DownShared), stream},
-                                down_kernel, dispatch, source, static_cast<int>(moe::kHidden), job_records,
-                                flags, base, static_cast<const canon::A4Block*>(h_blocks), columns_out, outputs,
-                                phase));
+                                {dim3(G::kDownRowGroups / kDownGroups, jobs), dim3(kThreads), sizeof(DownShared<G>), stream},
+                                down_kernel<G>, dispatch, source, static_cast<int>(G::kHidden), job_records, flags, base,
+                                static_cast<const canon::A4Block*>(h_blocks), columns_out, outputs, phase));
+}
+
+void launch_expert_pass(const bf16* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
+                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
+                        canon::A4Block* h_blocks, int columns_out, bf16* outputs, cudaStream_t stream,
+                        PassPhase phase = PassPhase::All, PassPart part = PassPart::Both) {
+    moe::with_nmma_geometry(source.shape, [&]<class G>() { // a4_shape (moe_experts checks)
+        launch_expert_pass_a4<G>(x, dispatch, source, top_k, job_records, flags, base, jobs, h_blocks, columns_out,
+                                 outputs, stream, phase, part);
+    });
 }
 
 // ------------------------------------------------------------------------ A16 narrow route (§16.2.1)
@@ -2088,7 +2115,8 @@ void launch_expert_pass_a4r(const bf16* x, const MoeDispatch& dispatch, const Mo
 
 // One pass of the narrow kernels in the source's arithmetic, for a call of `columns` columns. W4A4
 // jobs of a bank whose experts share their gate and up input scales take the tensor-core narrow kernels in calls of
-// at most kMaxColumns (narrow_a4_mma.cuh; design §19.3.53 for the row pairs they replaced), else the one-column
+// at most kMaxColumns, and at Qwen4-35B-A3B's geometry in every call (narrow_a4_mma.cuh; design §19.3.53 for the row
+// pairs they replaced), else the one-column
 // kernels (one pass per column over the
 // staged weights); W4A16 jobs at Flash-Next's geometry the row-pair kernels in calls of at most kA16RowsMaxColumns
 // columns (narrow_rows_a16.cuh), the tensor-core narrow kernels in calls of at most kMaxColumns (narrow_a16_mma.cuh);
@@ -3404,8 +3432,8 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     const bool ggml = ggml_bank(source);
     require(moe::wide::shape_supported(source.shape, source.activation, source.wide_a16,
                                        ggml || source.ggml.gate_up_format == QType::FP8_E4M3FN_B128),
-            "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual and "
-            "reference routes");
+            "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
+            "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route)");
     // A shared job (design §8.6) adds one entry per column after the k*T routed ones: the shared expert of an NVFP4
     // bank in the bank's record layout and arithmetic (W4A16, or W4A4 with its own input scales in scales[E]).
     const bool shared_job = source.shared_record != nullptr;

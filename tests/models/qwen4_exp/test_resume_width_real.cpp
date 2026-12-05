@@ -13,7 +13,8 @@
 // - r = 1008, L = 1024 + t: C's last call t tokens, B's (16 + t);
 // - r = 1024 (a chunk boundary): both the same calls (control);
 // - r = 1552, L = 2000: wide calls on both sides.
-// Skips (77) without INFERNIX_QWEN4_ARTIFACT. Arguments: none (all cases) or "r:L" pairs.
+// Skips (77) without INFERNIX_QWEN4_ARTIFACT. INFERNIX_QWEN4_EXPERT_A4 (set) runs the routed experts W4A4
+// (--expert-a4-activations). Arguments: none (all cases) or "r:L" pairs.
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] infernix_qwen4_exp_resume_width_real_test
 
@@ -51,6 +52,7 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram) 
     options.prefill_chunk                     = 512;
     options.context_cache.host_capacity_bytes = 1ULL << 30;
     options.fast_paths                        = false; // the reproducible route
+    options.expert_a4_activations             = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     return options;
 }
 

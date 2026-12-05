@@ -139,7 +139,11 @@ ModelKind model_kind(const ScannedModel& model) {
 bool supports_option(const ScannedModel& model, std::string_view flag) {
     const ModelKind kind = model_kind(model);
     if (kind == ModelKind::Unknown) { return true; }
-    if (flag == "--expert-a4-activations") { return kind == ModelKind::FlashNext && fp4_local(model); }
+    // The artifacts whose routed experts offer 4-bit activations as an option: NVIDIA FP4-Local and Qwen4-35B-A3B
+    // (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default).
+    if (flag == "--expert-a4-activations") {
+        return kind == ModelKind::FlashNext && (fp4_local(model) || model.family == "qwen4-35b-a3b");
+    }
     if (flag == "--a16-activations") { return takes_a16(model); }
     // Qwen4-35B-A3B has no 8-bit activation route yet (its experts' W4A8 kernels are qualified at Flash-Next's width
     // only), so the Engine refuses the option there.
