@@ -155,7 +155,9 @@ every decode and verification width computes a column alike.
 
   Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
   still depend on the requests beside it: see the next point).
-- One kernel path, `expert-a4-residual`: prompt calls give their routed experts' inputs (x and h) as two NVFP4 terms
+- Three kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
+  2.5-2.7 % faster). `qsa-prepare-fused`: the QSA decode prepare in one kernel (BF16, INT8, FP8, NVFP4 and K8V4 KV;
+  plain decode 1.9 % faster). And `expert-a4-residual`: prompt calls give their routed experts' inputs (x and h) as two NVFP4 terms
   each, the second holding the first's remainder (an 8-bit-class precision), on the FP4 tensor cores, instead of
   16-bit integer limbs. Experts with at most 8 of a call's columns, decode and verification keep 16 bits (so an
   expert's arithmetic follows its column count in the call: a path that couples requests too). Prompts run

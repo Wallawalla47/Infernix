@@ -228,6 +228,12 @@ int main() {
                               "expert-a4-residual-3 is not registered on Qwen4-35B-A3B");
             failures += check(!q::fast_path_applies(FastPath::ExpertA4ResidualDecode, moe35b, options),
                               "expert-a4-residual-decode does not apply at Qwen4-35B-A3B's geometry");
+            // gdn_input_proj_conv_snapshot's routes form has no [12288, 2048] parent: forcing gdn-conv-fused there failed
+            // at the startup capture; now it does not apply.
+            failures += check(!q::fast_path_applies(FastPath::GdnConvFused, moe35b, options),
+                              "gdn-conv-fused does not apply at Qwen4-35B-A3B's geometry");
+            failures += check(q::fast_path_qualified(FastPath::RouterMma, moe35b),
+                              "router-mma is qualified on Qwen4-35B-A3B with every KV format");
         }
     }
     // expert-a4-residual-decode, the narrow form (GPU narrow kernels and the CPU engine), serves the same
@@ -631,9 +637,13 @@ int main() {
                                       with_dflash2.selected(FastPath::ExpertA4Residual) &&
                                       with_mtp.selected(FastPath::ExpertA4Residual) &&
                                       !with_dflash2.selected(FastPath::ExpertA4Residual3) &&
-                                      with_mtp.paths.size() == 4 && with_dflash2.paths.size() == 5,
-                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and one "
-                                  "kernel path, expert-a4-residual");
+                                      with_dflash2.selected(FastPath::RouterMma) &&
+                                      with_dflash2.selected(FastPath::QsaPrepareFused) &&
+                                      !with_dflash2.selected(FastPath::Q8SlicedK) &&
+                                      !with_dflash2.selected(FastPath::GdnF16Accumulate) &&
+                                      with_mtp.paths.size() == 6 && with_dflash2.paths.size() == 7,
+                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and the "
+                                  "kernel paths expert-a4-residual, router-mma and qsa-prepare-fused");
                 failures += check(with_dflash2.forward().expert_a4_terms == 2 && !with_dflash2.forward().expert_a4_narrow,
                                   "Qwen4-35B-A3B's prompt experts take two terms; decode stays 16-bit");
             }

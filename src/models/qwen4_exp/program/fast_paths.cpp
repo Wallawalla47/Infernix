@@ -669,6 +669,45 @@ constexpr std::array kQualified{
                   {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::ExpertA4Residual, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B's kernel fast-path sweep (the owner's decision 7 and fast-path rule, 2026-12-04/05; Dense8, INT8 KV,
+    // RTX 5090, arms D X X D). router-mma (the prefill router [257, 2048] on BF16 tensor cores: products exact in FP32,
+    // another summation order), infernix_bench with production drafting, 3 repetitions after a warm-up: pp4096
+    // 21,396-21,448 -> 21,950-22,040 tok/s (+2.7 %), pp16384 20,681-20,701 -> 21,216-21,222 (+2.5 %).
+    // qsa-prepare-fused (the QSA decode prepare in one kernel per KV format; its decode gate passed on Flash-Next at
+    // 1,024 segments), decode_quality_gen 16 x (512 + 256): plain one request 15.17 -> 14.87-14.91 s (-1.9 %, the same
+    // steps); DFlash2 one request 9.32 -> 8.56-8.61 and four requests 4.83 -> 4.75-4.77, with other text (its rounding
+    // changes the sampled tokens). The bit-exact artifact takes Dense8's timing (the same router and QSA kernels).
+    // Not registered: q8-sliced-k (level to 0.4 % slower), gdn-f16-accumulate (pp4096 +2.1 %, pp16384 +2.2 %, but the
+    // compensated chunk arithmetic's state error 6.0e-5 against its 9.8e-4: the owner's call, as on FP4-Local),
+    // fp16-gdn-state (plain decode -1.0 %, the recurrent state rounded to FP16 every step: a precision question first).
+    Qualification{FastPath::RouterMma, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::RouterMma, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused,
+                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::QsaPrepareFused,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
 };
 
 const char* dense_name(DenseKernels dense) {
@@ -787,8 +826,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Fp8A8Pair: return configuration.dense == DenseKernels::Fp8Row;
     case FastPath::Fp8A8PairBlock32:
         return configuration.dense == DenseKernels::Fp8Row || configuration.dense == DenseKernels::Mxfp8;
-    case FastPath::Q8SlicedK:
-    case FastPath::GdnConvFused: return configuration.dense == DenseKernels::Q8;
+    case FastPath::Q8SlicedK: return configuration.dense == DenseKernels::Q8;
+    // The routes form of gdn_input_proj_conv_snapshot registers Flash-Next's [16384, 2560] parent only; Qwen4-35B-A3B's
+    // [12288, 2048] has none, so forcing the path there failed at the startup capture (2026-12-05): it does not apply.
+    case FastPath::GdnConvFused: return configuration.dense == DenseKernels::Q8 && configuration.hidden == kFlashNextHidden;
     // The wide route of NVFP4 W4A16 experts: recipe C's weight-only export (FP8-row dense) and NVIDIA
     // FP4-Local's banks at their default 16-bit activations (MXFP8 dense). GGUF and block-FP8 experts
     // also take 16-bit activations but have no such kernel.
