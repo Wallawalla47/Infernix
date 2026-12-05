@@ -171,18 +171,36 @@ std::size_t ProgramImpl::ablation_probe(const Lane& lane, std::int32_t begin, st
     }
     for (std::size_t t = g.first; t < g.turns.size() && g.turns[t].position < e; ++t) {
         if (gate_probe_columns_.size() == static_cast<std::size_t>(kGateProbeColumns)) {
-            if (!gate_warned_overflow_) {
-                gate_warned_overflow_ = true;
-                diagnostic("--dynamic-ablation: a prompt call holds more than " + std::to_string(kGateProbeColumns) +
-                               " user messages' ends; the gate reads the first " + std::to_string(kGateProbeColumns) +
-                               " of each such call",
-                           DiagnosticLevel::Warning);
-            }
-            break;
+            gate_probe_columns_.clear();
+            throw std::logic_error("Qwen4Exp: a prompt call holds more unread user messages' ends than the gate probe "
+                                   "reads (ablation_fit_call did not end it)");
         }
         gate_probe_columns_.push_back(static_cast<std::int32_t>(g.turns[t].position - b));
     }
     return gate_probe_columns_.size();
+}
+
+void ProgramImpl::ablation_fit_call(Lane& lane) {
+    const AblationGate& g = lane.ablation;
+    if (gate_ == nullptr || !g.undecided() || lane.next_call >= lane.calls.size()) { return; }
+    const std::uint32_t end = lane.calls[lane.next_call];
+    std::size_t pending     = 0;
+    for (std::size_t t = g.first; t < g.turns.size() && g.turns[t].position < end; ++t) {
+        if (++pending > static_cast<std::size_t>(kGateProbeColumns)) {
+            // The call ends after the kGateProbeColumns-th: the rest are the next call's.
+            const std::uint32_t cut = g.turns[t - 1].position + 1;
+            lane.calls.insert(lane.calls.begin() + static_cast<std::ptrdiff_t>(lane.next_call), cut);
+            ++gate_split_calls_;
+            if (gate_split_calls_ == 1) {
+                diagnostic("--dynamic-ablation: a prompt call held more than " + std::to_string(kGateProbeColumns) +
+                               " user messages' ends; it ends after the " + std::to_string(kGateProbeColumns) +
+                               "th (its prompt's call plan, and on the default route its bits, then differ from a run "
+                               "without the option)",
+                           DiagnosticLevel::Warning);
+            }
+            return;
+        }
+    }
 }
 
 void ProgramImpl::ablation_arm(execution::ForwardBatch& batch) {
@@ -280,8 +298,7 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
         lane.prefix.exclusions     = prefix_exclusions(data);
         const std::uint32_t pages  = binding_pages(*plan, lane.prompt_tokens);
         std::optional<PrefixSelection> selection;
-        if (reuse) { selection = prefix_select(keyed, *plan, index, nullptr); }
-        prefix_ssd_wait_ = false; // a binding's selection starts no SSD read
+        if (reuse) { selection = prefix_select(keyed, *plan, index, nullptr); } // a lane's selection reads no SSD
         if (!selection || !selection->snapshot) { selection = prefix_root(keyed, *plan); }
         prefix_pin(*selection);
         const auto take = [&](std::uint32_t need) {

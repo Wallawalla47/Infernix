@@ -752,8 +752,15 @@ bool ProgramImpl::pair_ready(const Lane& lane) const {
     const std::uint32_t p = lane.calls[lane.next_call], n = lane.calls[lane.next_call + 1];
     if (n != lane.prefill_end || p <= lane.state_tokens) { return false; }
     const std::uint32_t head = p - lane.state_tokens, tail = n - p, columns = head + tail;
-    // --dynamic-ablation: the gate probe reads the head's columns only.
+    // --dynamic-ablation: the gate probe reads the head's columns only (and at most kGateProbeColumns of them).
     if (ablation_pending_in(lane, p, n)) { return false; }
+    if (lane.ablation.undecided()) {
+        std::size_t pending = 0;
+        for (std::size_t t = lane.ablation.first; t < lane.ablation.turns.size(); ++t) {
+            pending += lane.ablation.turns[t].position < p ? 1U : 0U;
+        }
+        if (pending > static_cast<std::size_t>(kGateProbeColumns)) { return false; }
+    }
     // A one-token tail stays its own call (a sibling coalesces at a divergence there, walk_span_end), and a
     // one-token head too (its own call is a decode-form call, not a prefill chunk); a head wide enough to stream
     // walks with its tail; the DFlash2 ring takes the whole call's window.

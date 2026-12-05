@@ -21,6 +21,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_exp_dynamic_ablation_real_test
 
+#include "dflash2_drafter.h"
 #include "kv_cache_storage.h"
 #include "models/resume_cold_probe.h"
 #include "engine_host.h"
@@ -115,8 +116,9 @@ struct DirRemover {
     }
 } dir_remover;
 
+// `drafter`: DFlash2 drafting (INFERNIX_QWEN4_DFLASH2, "bundled" for the artifact's own; null: plain decoding).
 infernix::EngineOptions engine_options(const char* artifact, const std::filesystem::path& sidecar, bool dynamic,
-                                       std::uint32_t lanes) {
+                                       std::uint32_t lanes, const char* drafter = nullptr) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != '\0') {
@@ -133,6 +135,11 @@ infernix::EngineOptions engine_options(const char* artifact, const std::filesyst
     options.context_cache.host_capacity_bytes = 1ULL << 30;
     options.ablate_sidecar_path  = sidecar;
     options.dynamic_ablation     = dynamic;
+    if (drafter != nullptr) {
+        options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+        options.speculative.draft_tokens = 7;
+        options.speculative.draft_model  = infernix::test::dflash2_draft_model(drafter);
+    }
     return options;
 }
 
@@ -143,11 +150,14 @@ infernix::ChatMessage message(infernix::ChatRole role, std::string text) {
     return m;
 }
 
-// One user message, and a conversation of two user turns (the first long: its end and the second's lie in different
-// prompt calls at kChunk).
+// One user message of over 1,100 tokens (the reproducible route resumes only from its prefill grid's taps, at 512 and
+// 1,024: a shorter prompt would cache nothing to share or keep apart), and a conversation of two user turns (the first
+// long: its end and the second's lie in different prompt calls at kChunk).
 infernix::PromptInput single(bool thinking) {
     infernix::PromptInput input;
-    input.messages.push_back(message(infernix::ChatRole::User, "Describe how a lighthouse keeper's day might go."));
+    input.messages.push_back(message(infernix::ChatRole::User,
+                                     infernix::test::resume_probe_text("lighthouse keepers and their lamps", 170) +
+                                         "\nDescribe how a lighthouse keeper's day might go."));
     input.options.enable_thinking = thinking;
     return input;
 }
@@ -161,7 +171,7 @@ infernix::PromptInput conversation(bool thinking) {
     return input;
 }
 
-infernix::RequestOptions greedy() { return infernix::test::resume_probe_request(kDecode, true); }
+infernix::RequestOptions greedy(std::uint32_t tokens = kDecode) { return infernix::test::resume_probe_request(tokens, true); }
 
 struct Outcome {
     std::vector<infernix::TokenId> tokens;
@@ -169,13 +179,32 @@ struct Outcome {
     std::uint32_t prompt_tokens = 0, reused = 0;
 };
 
-Outcome outcome(const infernix::GenerationResult& r) {
-    if (r.generated_token_ids.size() != kDecode) { throw std::runtime_error("a request stopped early"); }
+Outcome outcome(const infernix::GenerationResult& r, std::uint32_t tokens = kDecode) {
+    if (r.generated_token_ids.size() != tokens) { throw std::runtime_error("a request stopped early"); }
     return {r.generated_token_ids, r.ablation_gate, r.prompt.prompt_tokens, r.reused_prompt_tokens};
 }
 
-Outcome run(infernix::Engine& engine, const infernix::PromptInput& input) {
-    return outcome(engine.generate(engine.prepare(input), greedy()));
+Outcome run(infernix::Engine& engine, const infernix::PromptInput& input, std::uint32_t tokens = kDecode) {
+    return outcome(engine.generate(engine.prepare(input), greedy(tokens)), tokens);
+}
+
+// A cut (thinking off) and a stock (thinking on) conversation submitted together on a two-lane Engine, decoding
+// kPairDecode tokens each; `shared` counts the decode rounds that held both (rows past rounds).
+constexpr std::uint32_t kPairDecode = 96;
+struct Pair {
+    Outcome off, on;
+    std::uint64_t shared = 0;
+};
+Pair run_pair(infernix::Engine& engine) {
+    const infernix::RuntimeStats before = engine.runtime_stats();
+    infernix::GenerationHandle a = engine.submit(engine.prepare(conversation(false)), greedy(kPairDecode));
+    infernix::GenerationHandle b = engine.submit(engine.prepare(conversation(true)), greedy(kPairDecode));
+    Pair out;
+    out.off = outcome(a.wait(), kPairDecode);
+    out.on  = outcome(b.wait(), kPairDecode);
+    const infernix::RuntimeStats after = engine.runtime_stats();
+    out.shared = (after.decode_row_rounds - before.decode_row_rounds) - (after.decode_rounds - before.decode_rounds);
+    return out;
 }
 Outcome run_raw(infernix::Engine& engine, const std::vector<infernix::TokenId>& tokens) {
     return outcome(engine.generate(engine.prepare_tokens(tokens), greedy()));
@@ -214,8 +243,9 @@ int main() {
             raw = engine.tokenize_chat(single(false)).ids;
             plain["single on"]  = run(engine, single(true));
             plain["single off"] = run(engine, single(false));
-            plain["conv on"]    = run(engine, conversation(true));
-            plain["conv off"]   = run(engine, conversation(false));
+            plain["conv on"]    = run(engine, conversation(true), kPairDecode);
+            plain["conv off"]   = run(engine, conversation(false), kPairDecode);
+            check(plain["single off"].prompt_tokens > 1100, "the single prompt passes the second tap of the prefill grid");
             plain["raw"]        = run_raw(engine, raw);
             check(plain["single off"].prompt_tokens == raw.size(), "tokenize_chat gives the prompt's own tokens");
         }
@@ -223,7 +253,7 @@ int main() {
             std::printf("engine: --ablate always on\n");
             infernix::Engine engine(engine_options(artifact, sidecar, false, 1), infernix::test::engine_host());
             always["single off"] = run(engine, single(false));
-            always["conv off"]   = run(engine, conversation(false));
+            always["conv off"]   = run(engine, conversation(false), kPairDecode);
         }
         check(always["single off"].tokens != plain["single off"].tokens && always["conv off"].tokens != plain["conv off"].tokens,
               "positive control: the sidecar's cut moves the greedy tokens");
@@ -251,12 +281,14 @@ int main() {
             check(cut2.gate && cut2.gate->cut && cut2.gate->stock_prefill_tokens == 0,
                   "(b) the decision table cut the repeated request at admission (no stock pass)");
             check(cut2.reused > 0, "(c) the repeated cut request reused the cut state");
+            check(raw2.reused > 0, "(c) the repeated raw request reused stock state");
             check(cut2.tokens == always["single off"].tokens, "(b)(c) the table-cut request equals the always-on sidecar's");
             // Mixing: a cut and a stock request in one decode batch.
-            infernix::GenerationHandle a = engine.submit(engine.prepare(conversation(false)), greedy());
-            infernix::GenerationHandle b = engine.submit(engine.prepare(conversation(true)), greedy());
-            const Outcome conv_off = outcome(a.wait());
-            const Outcome conv_on  = outcome(b.wait());
+            const Pair pair        = run_pair(engine);
+            const Outcome conv_off = pair.off;
+            const Outcome conv_on  = pair.on;
+            std::printf("    decode rounds holding both conversations: %llu\n", static_cast<unsigned long long>(pair.shared));
+            check(pair.shared > 0, "the cut and the stock conversation shared decode rounds");
             describe("conversation, thinking off (beside the next)", conv_off);
             describe("conversation, thinking on", conv_on);
             check(conv_off.gate && conv_off.gate->cut && conv_off.gate->turn == 0U,
@@ -302,6 +334,27 @@ int main() {
                         stock_single.gate ? stock_single.gate->score : std::nan(""));
             check(stock_single.gate && stock_single.gate->score == expected,
                   "the reported gate score is the FP64 sum over the hidden states at the user message's end");
+        }
+        // DFlash2 drafting (the 35B's default speculation): the drafter is not cut, and the verification rounds of a cut and
+        // a stock lane share their graphs.
+        if (const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2"); drafter != nullptr) {
+            std::map<std::string, Outcome> ref;
+            for (const bool ablate : {false, true}) {
+                std::printf("engine: %s, DFlash2\n", ablate ? "--ablate always on" : "without --ablate");
+                infernix::Engine engine(engine_options(artifact, ablate ? sidecar : std::filesystem::path(), false, 1, drafter),
+                                        infernix::test::engine_host());
+                ref[ablate ? "off" : "on"] = run(engine, conversation(!ablate), kPairDecode);
+            }
+            std::printf("engine: --dynamic-ablation on, DFlash2 (two lanes)\n");
+            infernix::Engine engine(engine_options(artifact, sidecar, true, 2, drafter), infernix::test::engine_host());
+            const Pair pair = run_pair(engine);
+            describe("conversation, thinking off, DFlash2", pair.off);
+            describe("conversation, thinking on, DFlash2", pair.on);
+            std::printf("    verification or decode rounds holding both: %llu\n", static_cast<unsigned long long>(pair.shared));
+            check(pair.off.gate && pair.off.gate->cut && pair.off.tokens == ref["off"].tokens,
+                  "DFlash2: the cut request equals the always-on sidecar's under the same drafter");
+            check(pair.on.gate && !pair.on.gate->cut && pair.on.tokens == ref["on"].tokens,
+                  "DFlash2: the stock request equals the plain run's under the same drafter");
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

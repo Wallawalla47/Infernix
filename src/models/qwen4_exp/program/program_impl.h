@@ -2881,6 +2881,7 @@ public:
                 ", state " + std::to_string(lane.state_tokens) + ", prompt end " + std::to_string(lane.prefill_end) + ")");
         }
         fit_calls_to_cache();
+        ablation_fit_call(lane);
         if (const std::size_t end = walk_span_end(lane, index); end > lane.next_call) {
             walk_begin(lane, index, end);
             return walk_step(lane, index, start);
@@ -8054,7 +8055,7 @@ private:
     PinnedHostBuffer gate_probe_host_{1};
     std::vector<std::uint8_t> gate_probe_rows_;
     std::vector<std::int32_t> gate_probe_columns_; // the armed call's probe columns (ablation_probe)
-    bool gate_warned_overflow_ = false;
+    std::uint64_t gate_split_calls_ = 0; // prompt calls ablation_fit_call ended early
     void init_ablation(std::uint64_t& allocated);
     // The ends of the prompt's user messages with their table keys (none for a prompt without one).
     [[nodiscard]] std::vector<GateTurn> gate_turns(const qwen3_5::PreparedPromptData& prompt) const;
@@ -8079,6 +8080,9 @@ private:
     // Arms the probe of the lane's pending user messages' ends in the call over positions [begin, begin + width)
     // (gate_probe_columns_); returns how many. ablation_arm then sets them on the call's batch.
     std::size_t ablation_probe(const Lane& lane, std::int32_t begin, std::int32_t width);
+    // Before a prompt unit: a planned call holding more than kGateProbeColumns unread user messages' ends ends after
+    // the kGateProbeColumns-th (only then does the option change a prompt's call plan).
+    void ablation_fit_call(Lane& lane);
     void ablation_arm(execution::ForwardBatch& batch);
     // After the armed call: synchronizes the stream, reads each probed turn's score into the table and decides the
     // lane (Cut once a score reaches the threshold, Stock once its last turn is read). Returns whether it was cut.

@@ -74,6 +74,11 @@ void test_parse() {
     check(!parse_score_request(e).hidden_states, "hidden_states defaults to off");
     e["hidden_states"] = true;
     check(parse_score_request(e).hidden_states, "hidden_states asked for");
+    check(!parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position defaults to the prompt's end");
+    e["hidden_states_position"] = "prompt_end";
+    check(!parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position prompt_end");
+    e["hidden_states_position"] = "last_user_end";
+    check(parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position last_user_end");
 }
 
 void test_refusals() {
@@ -141,6 +146,19 @@ void test_refusals() {
     body["hidden_states"] = "last";
     check(api_code(body) == "invalid_hidden_states" && api_param(body) == "hidden_states",
           "hidden_states takes a boolean");
+
+    body                           = templated();
+    body["hidden_states"]          = true;
+    body["hidden_states_position"] = "first";
+    check(api_code(body) == "invalid_hidden_states_position" && api_param(body) == "hidden_states_position",
+          "hidden_states_position takes prompt_end or last_user_end");
+    body                           = templated();
+    body["hidden_states_position"] = "last_user_end";
+    check(api_code(body) == "invalid_hidden_states_position", "last_user_end needs hidden_states");
+    body                           = raw();
+    body["hidden_states"]          = true;
+    body["hidden_states_position"] = "last_user_end";
+    check(api_code(body) == "invalid_hidden_states_position", "last_user_end needs a templated prompt");
 
     body             = templated();
     body["messages"] = Json::array({Json{
