@@ -59,9 +59,14 @@ struct Nmma4Shape {
 // measurement can see. Moving them back needs that probe (served Dense8, drafting on, another process taking 400 MiB,
 // fresh processes).
 inline bool a4_nmma_call(const MoeExpertSource& source, int columns, const moe::wide::ExpertsWorkspace& layout) {
+    // Qwen4-35B-A3B's wider calls run their narrow jobs here too (the same bits as the one-column kernels): RTX 5090,
+    // offloaded_moe_wide_bench --geometry 35b --activation a4, frames, 2026-12-05, with them on the one-column kernels a
+    // 512-column call took 769 us against 415-451 us for the two-term route's (whose narrow jobs take the A16
+    // tensor-core kernels), its 92 narrow jobs a pass per column.
     return source.activation == moe::ExpertActivation::kA4 && source.a4_shared_input && !ggml_bank(source) &&
            source.wide_a16 != moe::WideA16::kLossless && moe::a4_shape(source.shape) &&
-           columns <= moe::kMaxColumns && layout.h_blocks != nullptr && layout.x_acts == nullptr;
+           (columns <= moe::kMaxColumns || source.shape == moe::kQwen4_35BShape) && layout.h_blocks != nullptr &&
+           layout.x_acts == nullptr;
 }
 
 struct Nmma4Args {
