@@ -689,13 +689,26 @@ int main() {
             failures += check(flash.selected(FastPath::DFlash2Pairs) && !flash.selected(FastPath::DFlash2Rows),
                               "Flash-Next keeps dflash2-pairs and does not select dflash2-rows");
         }
-        q::Config other_35b        = nvfp4_dense8; // 4-bit expert activations at 2,048: not registered
-        other_35b.text.hidden_size = 2048;
-        const q::FastPathSelection other_35b_selection = q::select_fast_paths(other_35b, true, int8);
-        failures += check(other_35b_selection.paths.empty() &&
-                              q::describe(other_35b_selection.configuration).find("hidden 2048") != std::string::npos,
-                          "an unregistered 2,048-wide configuration selects no qualified path, and its configuration "
+        // Qwen4-35B-A3B Dense8 with --expert-a4-activations (4-bit expert activations at 2,048): the 16-bit
+        // configurations' paths are registered for it too (2026-12-05), the two-term route does not apply.
+        q::Config q35_w4a4        = nvfp4_dense8;
+        q35_w4a4.text.hidden_size = 2048;
+        const q::FastPathSelection w4a4 = q::select_fast_paths(q35_w4a4, true, int8);
+        failures += check(w4a4.selected(FastPath::RouterMma) && w4a4.selected(FastPath::QsaPrepareFused) &&
+                              w4a4.selected(FastPath::Q8DualInt8) && w4a4.selected(FastPath::Preemption) &&
+                              !w4a4.selected(FastPath::ExpertA4Residual) &&
+                              q::describe(w4a4.configuration).find("hidden 2048") != std::string::npos,
+                          "Qwen4-35B-A3B's 4-bit-expert configuration selects its kernel paths, and its configuration "
                           "names its geometry");
+        infernix::EngineOptions w4a4_served  = int8;
+        w4a4_served.max_concurrency          = 4;
+        w4a4_served.context_cache.enabled    = true;
+        w4a4_served.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+        const q::FastPathSelection w4a4_lanes = q::select_fast_paths(q35_w4a4, true, w4a4_served);
+        failures += check(w4a4_lanes.selected(FastPath::DFlash2Pairs) && w4a4_lanes.selected(FastPath::DFlash2Rows) &&
+                              w4a4_lanes.selected(FastPath::FreeCacheResume),
+                          "Qwen4-35B-A3B's 4-bit-expert configuration drafts two to four rows with DFlash2 and resumes "
+                          "the prefix cache anywhere");
         {
             // The screen kernels are built at 2,560 and 2,048: a screened-lm-head candidate applies at those widths only.
             infernix::EngineOptions screened = int8;
