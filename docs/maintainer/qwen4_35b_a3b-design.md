@@ -768,7 +768,8 @@ and battery.
     the exact limbs' 782-791 / 1,092 / 2,338-2,347 / 8,322-8,324 at 512 / 1,024 / 4,096 / 16,384. So W4A4 is not
     faster at decode and is faster only on wide prompt calls; the rule (A4 only if trained in 4-bit) keeps it an
     opt-in either way. No end-to-end measurement.
-  - **Real tests with the option (Dense8, INT8 KV, 2026-12-05).** Passed: `resume_width` (reproducible route), the
+  - **Real tests with the option (Dense8, INT8 KV, 2026-12-05).** Passed: `resume_width` (reproducible route), `prefill_width`
+    (1,024 / 3,072 / 6,144-token chunks give equal readouts), the
     reproducible half of `resume_cold` (resumed equals cold), `preemption`, the forward test's `--decode-widths`
     (every decode width 1-8 equals the solo row) and `--trim-last-layer` (every trimmed call equals the untrimmed).
     Failed, each traced to the configuration's fast paths and not to the kernels: the default halves of `resume_cold`
