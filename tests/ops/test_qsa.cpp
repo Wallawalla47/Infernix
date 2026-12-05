@@ -953,7 +953,9 @@ std::vector<std::vector<char>> attended_tokens(int r, int width, int start, cons
                                                const std::function<int(int)>& page_of) {
     const int keys = start + width;
     std::vector<std::vector<char>> attended(width, std::vector<char>(keys, 0));
-    for (int j = 0; j < width; ++j) {
+    // Columns are independent: each worker fills its own rows of `attended`.
+    t::parallel_ranges(width, t::threads_for_rows(width, 64), [&](std::int64_t begin, std::int64_t end) {
+    for (int j = static_cast<int>(begin); j < static_cast<int>(end); ++j) {
         const int p = start + j, complete = (p + 1) / kR;
         auto& visible = attended[j];
         if (complete <= kTopBlocks) {
@@ -984,6 +986,7 @@ std::vector<std::vector<char>> attended_tokens(int r, int width, int start, cons
         }
         std::fill(visible.begin() + kR * complete, visible.begin() + p + 1, 1);
     }
+    });
     return attended;
 }
 
@@ -1381,9 +1384,10 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
                tag + ": unpacked once a call (qsa_attention's unpack), the same bits");
     }
     // Width invariance inside the unsplit class: the row's last 100 columns as a call of their own
-    // (also unsplit) give the same bits; the prefix cache resumes rely on it.
-    if (rows == 1 && width >= 186) {
-        constexpr int kSub = 100;
+    // (also unsplit) give the same bits; the prefix cache resumes rely on it. The last 93 too: the two
+    // sub-calls start at different offsets from the 8-column groups of the shared-stage prompt kernel.
+    for (const int kSub : {100, 93}) {
+        if (rows != 1 || width < 186) { break; }
         const int first    = width - kSub;
         const ops::QsaBatch sub{.block_tables = Tensor(dtables.p, DType::I32, {pages_per_row, rows}),
                                 .table_rows   = Tensor(drows.p, DType::I32, {1}),
@@ -1406,7 +1410,8 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
         for (std::size_t i = 0; i < part.size() && same; ++i) {
             same = part[i] == got[static_cast<std::size_t>(first) * kD * kHeads + i];
         }
-        expect(same, tag + ": a 100-column call equals the same columns of the wider call bit for bit");
+        expect(same, tag + ": a " + std::to_string(kSub) +
+                         "-column call equals the same columns of the wider call bit for bit");
     }
     // Width invariance of decode and verification calls (at most 8 columns): the last row alone gives
     // the bits it gives beside the other rows, so concurrent sequences decode as they do alone (the
@@ -1436,6 +1441,22 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
             same = part[i] == got[static_cast<std::size_t>(first) * kD * kHeads + i];
         }
         expect(same, tag + ": the last row alone equals its columns of the batched call bit for bit");
+    }
+
+    // Where the shared-stage prompt kernel serves (8 heads a KV head), the per-column kernel it replaced, checked
+    // against the same oracle below for the record (its error beside the shared kernel's). Before the page spaces,
+    // which zero pool pages.
+    std::vector<double> per_column;
+    if (ops::detail::qsa_prompt_shared_supported(layer, kGeometry) && columns * kKvHeads >= 86) {
+        ops::detail::qsa_prompt_shared_force(0);
+        DeviceBuffer dold(static_cast<std::size_t>(kD) * kHeads * columns * 2);
+        Tensor old_out(dold.p, DType::BF16, {kD, kHeads, columns});
+        ops::qsa_attention(Tensor(dq.p, DType::BF16, {kD, kHeads, columns}),
+                           Tensor(diq.p, DType::BF16, {kDi, kIndexHeads, columns}), layer, batch, kGeometry,
+                           1.0F / 16.0F, max_context, workspace.p, workspace_bytes, old_out, nullptr);
+        synchronize("attention, per-column prompt kernel");
+        ops::detail::qsa_prompt_shared_force(-1);
+        per_column = t::from_device_bf16(dold, static_cast<std::size_t>(kD) * kHeads * columns);
     }
 
     // Page spaces (design §19.3.11): the same KV with every page whose id is 1 mod 3 in a mapped host
@@ -1571,9 +1592,13 @@ void test_attention(KvCacheStorage storage, const AttentionCase& c, std::uint32_
             [&](int j, int token) { return attended[j][token] != 0; },
             [&](int d, int h, int j, double v) {
                 ref[((static_cast<std::size_t>(r) * width + j) * kHeads + h) * kD + d] = v;
-            });
+            },
+            t::threads_for_rows(width * kKvHeads));
     }
     g_failures += t::verify_reduction(tag, got, ref, kAttentionCriterion);
+    if (!per_column.empty()) {
+        g_failures += t::verify_reduction(tag + " (per-column kernel)", per_column, ref, kAttentionCriterion);
+    }
 }
 
 // The prompt kernel's split stage against its combined gather,
@@ -2457,6 +2482,17 @@ void run_storage_part(KvCacheStorage storage, std::uint32_t prepare_seed) {
                                      {"16 heads prompt W=300 B=1 boundary", 300, {1901}},
                                      {"16 heads prompt W=256 B=2 selected", 256, {6001, 9013}}};
     for (const auto& c : cases16) { test_attention(storage, c, seed++); }
+    // The 8-head prompt kernels' storages (qsa_prompt_shared_supported): real prefill chunks, a 4K prompt's (dense,
+    // the boundary, selected), the last 4,096 of a 16K prompt and a 512-column chunk at 16K, and a call across
+    // position 4,096, where the shared-stage kernel hands over to column8.
+    const AttentionCase chunks16[] = {{"16 heads prompt W=4096 B=1 from 0", 4096, {0}},
+                                      {"16 heads prompt W=4096 B=1 from 12288", 4096, {12288}},
+                                      {"16 heads prompt W=512 B=1 across 4096", 512, {3840}},
+                                      {"16 heads prompt W=512 B=1 from 15872", 512, {15872}}};
+    if (storage == KvCacheStorage::Int8Group64 || storage == KvCacheStorage::BFloat16 ||
+        storage == KvCacheStorage::Bf16Packed) {
+        for (const auto& c : chunks16) { test_attention(storage, c, seed++); }
+    }
     kHeads          = 24;
     kGeometry.heads = 24;
 }

@@ -583,7 +583,32 @@ bounds.
   - **Splits.** 128-key splits (17 for 2,051 keys), cp.async 64-key tiles and register accumulators (L15), then an
     LSE merge fused with the sigmoid gate.
   - **Storages.** Each of the 8 KV storages decodes in registers. VQ2 and K4V2 keep their exact INT8 recent window.
-- **Sparse prefill.** Flash-Next's `qsa_prompt`, re-tiled for group 8: M = 8 heads × 8 tokens = 64 rows a KV head.
+- **Sparse prefill.** BF16, packed BF16 and INT8 KV take two 8-head kernels (2026-12-05). Both use NInfer's
+  `qsa_shared_kv` MMA mapping: keys on the MMA's 16 rows, the 8 heads on n = 8. Flash-Next's per-column
+  `qsa_prompt` pads the 8 heads to 16 rows. The other storages keep `qsa_prompt`.
+  - **Columns before position 4,096: the shared-stage kernel** (`ops/qsa/qsa_prompt_shared.cu`).
+    - One CTA per 8 consecutive columns and one KV head. The columns' block union is staged once, one warp a column.
+    - Width-invariance is kept. A warp never iterates the union: it forms its column's own tiles through per-lane
+      `ldmatrix` row addresses. Its blocks come in ascending order, four a tile, restarting at every span (16 blocks
+      for INT8, 8 for BF16). Slots that are not the column's read a zero row.
+  - **Later columns: column8** (`ops/qsa/qsa_prompt_column8.cu`). This is `qsa_prompt`'s structure with the 8-head
+    mapping:
+    - one CTA per (column, KV head);
+    - per-warp tiles of the column's list, merged in warp order;
+    - two CTAs an SM for INT8, three for BF16 (the query rows pass through the stages).
+  - **Routing.** Which kernel serves a column, and its arithmetic, depend on the column alone. A column's bits so
+    stay independent of its neighbours and of the call's start.
+  - **Why the split at 4,096.** The span restarts cost tiles where selections are sparse. On selections captured
+    from a 16K prefill:
+    - 1.07x the list's tiles in the first 4K chunk, and 1.49x in the last;
+    - the 8 columns' i-th tiles rarely coincide (26.7 distinct blocks of 32 a round at 16K), so a list-order shared
+      kernel was rejected (1.1-1.6x slower than `qsa_prompt`).
+  - **Speed.** Op bench on those selections, 4,096-column chunks, attention only, cold L2:
+    - INT8: 1.74 -> 1.07 ms in the first chunk, 2.26 -> 1.74 ms at 4K-16K;
+    - BF16: 2.15 -> 1.09 ms in the first chunk, 2.95 -> 2.66-2.71 ms at 4K-16K.
+  - **Not taken from NInfer.** Its INT8 keys decoded as code × scale rounded to FP16. Ours keep exact codes with
+    FP32 group-scale partials, as `qsa_prompt` does.
+  - **Oracle.** Errors equal `qsa_prompt`'s within 1e-6 relative L2.
 - **Oracle.** QSA oracle runs at 16/2 for all 8 storages (today's tests fix 24 heads, `test_qsa.cpp:88-89`), plus
   an FP64 attention reference over the selected sets and an exact top-k oracle.
 
