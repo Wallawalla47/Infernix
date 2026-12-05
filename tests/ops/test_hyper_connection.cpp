@@ -32,12 +32,19 @@
 // projection): the composed route against the same oracle over down's rows then the injection rows, at T = 1, 5, 16,
 // 17, 97 and 129, its workspace capacity covering each T; a call that asks for no injects runs hyper_connection_mix
 // over down alone.
+//
+// The prefill route (Qwen4-35B-A3B's geometry past 96 columns; its widths 97, 129 and 193 are in the sweep above
+// against the oracle) against the composed route bit for bit for Q8, BF16 and bf16_p12 matrices at full and partial
+// token tiles up to 4,096 columns; the split route on it (x the composed split route's bits, injects against the
+// oracle); hyper_connection_inject_norm against hyper_connection_inject + hyper_connection_normalize bit for bit at
+// both geometries; and the mixes given that normalized residual against the same mixes forming their own.
 
 #include "core/weight_view.h"
 #include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/op_family.h"
+#include "ops/hyper_connection/hyper_connection_prefill.h"
 #include "ops/hyper_connection/hyper_connection_up_collapse.h"
 #include "ops/linear/linear_test_common.h"
 #include "ops/op_tester.h"
@@ -295,8 +302,9 @@ struct Result {
     std::vector<float> inject;
 };
 
+// `composed`: the composed route (detail::hc_mix_composed) in place of hyper_connection_mix's choice.
 Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject, infernix::WorkspaceArena& ws,
-           cudaStream_t stream, bool graph = false, bool fp32_norm = false) {
+           cudaStream_t stream, bool graph = false, bool fp32_norm = false, bool composed = false) {
     Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
     t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
     const Tensor R(rd.p, DType::BF16, {kW, T});
@@ -304,8 +312,14 @@ Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject, 
     Tensor x(xd.p, DType::BF16, {kH, T});
     Tensor inj(id.p, DType::FP32, {kS, T});
     const auto call = [&] {
-        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, kEps,
-                                          x, inject ? &inj : nullptr, ws, stream);
+        constexpr auto policy = infernix::ops::LinearPolicy::A16Only;
+        if (composed) {
+            infernix::ops::detail::hc_mix_composed(R, w, p.down_w, nullptr, p.up_w, policy, policy, kS, kRank, kEps, x,
+                                                   inject ? &inj : nullptr, ws, stream);
+            return;
+        }
+        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, policy, kS, kRank, kEps, x, inject ? &inj : nullptr,
+                                            ws, stream);
     };
     if (graph) {
         cudaGraph_t g = nullptr;
@@ -630,6 +644,224 @@ void split_inject(cudaStream_t stream) {
     }
 }
 
+// The prefill route (Qwen4-35B-A3B's geometry past 96 columns: the matrices decoded to BF16, the down GEMM with the
+// gates in its store, the up GEMM with the collapse in its epilogue) against the composed route, bit for bit: x and
+// inject at full and partial token tiles of both GEMMs (128 and 64 columns), for Q8, BF16 and bf16_p12 (`packed`)
+// matrices, with and without injects, with a BF16 and an FP32 norm weight.
+void prefill_bit_identity(Codec codec, bool packed, cudaStream_t stream) {
+    std::printf("prefill route against the composed route (%s)\n", packed ? "bf16_p12" : codec == Codec::Q8 ? "q8" : "bf16");
+    constexpr int kMaxTokens = 4096;
+    for (const bool inject : {true, false}) {
+        Problem p = make_problem(inject, codec);
+        std::unique_ptr<PackedMatrix> down, up;
+        if (packed) {
+            down = pack_matrix(p.down_w, stream), up = pack_matrix(p.up_w, stream);
+            p.down_w = down->weight, p.up_w = up->weight;
+        }
+        const std::string tag = std::string("prefill ") + (packed ? "bf16_p12 " : codec == Codec::Q8 ? "q8 " : "bf16 ") +
+                                (inject ? "inject" : "no inject");
+        const std::size_t capacity = infernix::ops::hyper_connection_mix_workspace_capacity_bytes(
+            p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, kMaxTokens);
+        infernix::WorkspaceArena ws(capacity);
+        // The composed route past 96 columns (its own norm, z, m and u at the widest call) runs only here.
+        infernix::WorkspaceArena composed_ws(capacity + 4 * static_cast<std::size_t>(kW) * kMaxTokens * 2);
+        for (const bool fp32_norm : {false, true}) {
+            for (const int T : {97, 127, 128, 129, 200, 256, 1000, kMaxTokens}) {
+                const std::string label = tag + (fp32_norm ? " fp32-norm" : "") + " T=" + std::to_string(T);
+                check(infernix::ops::detail::hc_prefill_supported(p.down_w, nullptr, p.up_w, kH, kS, kRank, T,
+                                                                  infernix::ops::LinearPolicy::A16Only),
+                      label + ": the prefill route serves the call");
+                const auto r      = residual(T, 7000U + static_cast<std::uint32_t>(T));
+                const Result got  = run(p, r, T, inject, ws, stream, false, fp32_norm);
+                const Result want = run(p, r, T, inject, composed_ws, stream, false, fp32_norm, true);
+                std::size_t differ = 0;
+                for (std::size_t i = 0; i < got.x.size(); ++i) { differ += got.x[i] != want.x[i] ? 1U : 0U; }
+                check(differ == 0 && got.inject == want.inject,
+                      label + ": the composed route's bits (" + std::to_string(differ) + " of " +
+                          std::to_string(got.x.size()) + " x differ" +
+                          (got.inject == want.inject ? "" : ", injects differ") + ")");
+                check(ws.peak_used() <= capacity, label + ": the workspace capacity covers it");
+            }
+        }
+    }
+}
+
+// hyper_connection_inject_norm against hyper_connection_inject followed by the mix's own norm, bit for bit (the updated
+// residual and the normalized residual), at the current geometry with a BF16 and an FP32 norm weight, T = 1, 7, 129 and
+// 4,096; then (Qwen4-35B-A3B's geometry) hyper_connection_mix and hyper_connection_mix_split given that normalized
+// residual against the same calls forming their own, at T = 129.
+void inject_norm_identity(cudaStream_t stream) {
+    std::printf("inject norm at H=%d\n", kH);
+    for (const bool fp32_norm : {false, true}) {
+        std::uint32_t state = 4400U;
+        std::vector<std::uint16_t> w16(kW);
+        std::vector<float> w32(kW);
+        for (int i = 0; i < kW; ++i) {
+            w16[i] = t::f32_to_bf16(0.25F * uniform(state));
+            w32[i] = 0.25F * uniform(state) + 0x1p-20F * uniform(state);
+        }
+        Device wd(static_cast<std::size_t>(kW) * 4);
+        t::cuda_check(cudaMemcpy(wd.p, fp32_norm ? static_cast<const void*>(w32.data()) : w16.data(),
+                                 static_cast<std::size_t>(kW) * (fp32_norm ? 4 : 2), cudaMemcpyHostToDevice),
+                      "norm weight");
+        const Tensor w = fp32_norm ? Tensor(wd.p, DType::FP32, {kW}) : Tensor(wd.p, DType::BF16, {kW});
+        for (const int T : {1, 7, 129, 4096}) {
+            const std::string tag = "inject norm H=" + std::to_string(kH) + (fp32_norm ? " fp32-norm" : "") +
+                                    " T=" + std::to_string(T);
+            const auto r = residual(T, 4500U + static_cast<std::uint32_t>(T));
+            std::vector<std::uint16_t> y(static_cast<std::size_t>(kH) * T);
+            std::vector<float> a(static_cast<std::size_t>(kS) * T);
+            for (auto& v : y) { v = t::f32_to_bf16(2.0F * uniform(state)); }
+            for (auto& v : a) { v = 1.0F + uniform(state); }
+            const std::size_t rbytes = r.size() * 2;
+            Device ra(rbytes), rb(rbytes), na(rbytes), nb(rbytes), yd(y.size() * 2), ad(a.size() * 4);
+            t::cuda_check(cudaMemcpy(ra.p, r.data(), rbytes, cudaMemcpyHostToDevice), "residual");
+            t::cuda_check(cudaMemcpy(rb.p, r.data(), rbytes, cudaMemcpyHostToDevice), "residual");
+            t::cuda_check(cudaMemcpy(yd.p, y.data(), y.size() * 2, cudaMemcpyHostToDevice), "y");
+            t::cuda_check(cudaMemcpy(ad.p, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "inject");
+            const Tensor yt(yd.p, DType::BF16, {kH, T}), at(ad.p, DType::FP32, {kS, T});
+            Tensor rat(ra.p, DType::BF16, {kW, T}), rbt(rb.p, DType::BF16, {kW, T});
+            Tensor nat(na.p, DType::BF16, {kW, T}), nbt(nb.p, DType::BF16, {kW, T});
+            infernix::ops::hyper_connection_inject(yt, at, rat, stream);
+            infernix::ops::hyper_connection_normalize(rat, w, kS, kEps, nat, stream);
+            infernix::ops::hyper_connection_inject_norm(yt, at, rbt, w, kEps, nbt, stream);
+            t::cuda_check(cudaStreamSynchronize(stream), "sync");
+            std::vector<std::uint16_t> h[4];
+            for (auto& v : h) { v.resize(r.size()); }
+            t::cuda_check(cudaMemcpy(h[0].data(), ra.p, rbytes, cudaMemcpyDeviceToHost), "read");
+            t::cuda_check(cudaMemcpy(h[1].data(), rb.p, rbytes, cudaMemcpyDeviceToHost), "read");
+            t::cuda_check(cudaMemcpy(h[2].data(), na.p, rbytes, cudaMemcpyDeviceToHost), "read");
+            t::cuda_check(cudaMemcpy(h[3].data(), nb.p, rbytes, cudaMemcpyDeviceToHost), "read");
+            check(h[0] == h[1], tag + ": the residual has hyper_connection_inject's bits");
+            check(h[2] == h[3], tag + ": the normalized residual has the mix's own norm's bits");
+        }
+    }
+}
+
+// The mixes given a caller's normalized residual (hyper_connection_inject_norm's) against the same calls forming their
+// own, bit for bit, at Qwen4-35B-A3B's geometry and T = 129: hyper_connection_mix with injects (Q8) and
+// hyper_connection_mix_split (bf16_p12).
+void mix_given_normalized(cudaStream_t stream) {
+    std::printf("mixes given a normalized residual\n");
+    constexpr int T = 129;
+    const auto policy = infernix::ops::LinearPolicy::A16Only;
+    Problem p         = make_problem(true, Codec::Q8);
+    const auto r      = residual(T, 4800U);
+    const std::size_t rbytes = r.size() * 2;
+    Device rd(rbytes), nd(rbytes), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
+    t::cuda_check(cudaMemcpy(rd.p, r.data(), rbytes, cudaMemcpyHostToDevice), "residual");
+    const Tensor R(rd.p, DType::BF16, {kW, T});
+    const Tensor w(p.norm_device->p, DType::BF16, {kW});
+    Tensor N(nd.p, DType::BF16, {kW, T}), x(xd.p, DType::BF16, {kH, T}), inj(id.p, DType::FP32, {kS, T});
+    infernix::ops::hyper_connection_normalize(R, w, kS, kEps, N, stream);
+    const auto read = [&] {
+        t::cuda_check(cudaStreamSynchronize(stream), "sync");
+        Result out;
+        out.x.resize(static_cast<std::size_t>(kH) * T);
+        out.inject.resize(static_cast<std::size_t>(kS) * T);
+        t::cuda_check(cudaMemcpy(out.x.data(), xd.p, out.x.size() * 2, cudaMemcpyDeviceToHost), "x");
+        t::cuda_check(cudaMemcpy(out.inject.data(), id.p, out.inject.size() * 4, cudaMemcpyDeviceToHost), "inject");
+        return out;
+    };
+    {
+        check(infernix::ops::hyper_connection_mix_takes_normalized(p.down_w, nullptr, p.up_w, policy, kS, kRank, T),
+              "mix given normalized: the mix takes it");
+        const std::size_t capacity =
+            infernix::ops::hyper_connection_mix_workspace_capacity_bytes(p.down_w, p.up_w, policy, kS, kRank, T, true);
+        infernix::WorkspaceArena ws(capacity);
+        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, policy, kS, kRank, kEps, x, &inj, ws, stream, &N);
+        const Result given = read();
+        check(ws.peak_used() <= capacity, "mix given normalized: the workspace capacity covers it");
+        infernix::WorkspaceArena own_ws(
+            infernix::ops::hyper_connection_mix_workspace_capacity_bytes(p.down_w, p.up_w, policy, kS, kRank, T));
+        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, policy, kS, kRank, kEps, x, &inj, own_ws, stream);
+        const Result own = read();
+        check(given.x == own.x && given.inject == own.inject, "mix given normalized: the bits of the mix's own norm");
+    }
+    {
+        Problem q = make_problem(false, Codec::Bf16);
+        auto rows = t::linear::make_bf16_weight(kS, kW, 525U);
+        randomize_bf16(rows, 625U);
+        Device rows_payload(rows.payload.size());
+        t::cuda_check(cudaMemcpy(rows_payload.p, rows.payload.data(), rows.payload.size(), cudaMemcpyHostToDevice), "rows");
+        const auto down = pack_matrix(q.down_w, stream), up = pack_matrix(q.up_w, stream);
+        const auto inject_rows = pack_matrix(rows.device_weight(rows_payload.p), stream);
+        const Tensor qw(q.norm_device->p, DType::BF16, {kW});
+        infernix::ops::hyper_connection_normalize(R, qw, kS, kEps, N, stream);
+        check(infernix::ops::hyper_connection_mix_takes_normalized(down->weight, &inject_rows->weight, up->weight, policy,
+                                                                   kS, kRank, T),
+              "split mix given normalized: the mix takes it");
+        const std::size_t capacity = infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(
+            down->weight, inject_rows->weight, up->weight, policy, policy, kS, kRank, T, true);
+        infernix::WorkspaceArena ws(capacity);
+        infernix::ops::hyper_connection_mix_split(R, qw, down->weight, inject_rows->weight, up->weight, policy, policy, kS,
+                                                  kRank, kEps, x, inj, ws, stream, &N);
+        const Result given = read();
+        check(ws.peak_used() <= capacity, "split mix given normalized: the workspace capacity covers it");
+        infernix::WorkspaceArena own_ws(infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(
+            down->weight, inject_rows->weight, up->weight, policy, policy, kS, kRank, T));
+        infernix::ops::hyper_connection_mix_split(R, qw, down->weight, inject_rows->weight, up->weight, policy, policy, kS,
+                                                  kRank, kEps, x, inj, own_ws, stream);
+        const Result own = read();
+        check(given.x == own.x && given.inject == own.inject, "split mix given normalized: the bits of its own norm");
+    }
+}
+
+// hyper_connection_mix_split on the prefill route (the bit-exact artifact's mixers: down, injection rows and up each
+// bf16_p12): the injection rows decoded under down's, so one GEMM sums all of z. x keeps the composed split route's
+// bits (z's rank rows are the same GEMM's); the injects, summed in the MMA's order rather than the injection rows' own
+// projection's, are held to the oracle at T = 97 and 129, and the call is checked again at 4,096 columns for x.
+void split_prefill(cudaStream_t stream) {
+    std::printf("split mix on the prefill route\n");
+    Problem p = make_problem(false, Codec::Bf16); // down: the rank rows only
+    auto rows = t::linear::make_bf16_weight(kS, kW, 523U);
+    randomize_bf16(rows, 623U);
+    const std::vector<float> rows_values = decode_bf16(rows);
+    Device rows_payload(rows.payload.size());
+    t::cuda_check(cudaMemcpy(rows_payload.p, rows.payload.data(), rows.payload.size(), cudaMemcpyHostToDevice), "rows");
+    const auto down_packed = pack_matrix(p.down_w, stream), up_packed = pack_matrix(p.up_w, stream);
+    const auto rows_packed = pack_matrix(rows.device_weight(rows_payload.p), stream);
+    std::vector<float> down = p.down_values;
+    down.insert(down.end(), rows_values.begin(), rows_values.end());
+    const auto policy          = infernix::ops::LinearPolicy::A16Only;
+    const std::size_t capacity = infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(
+        down_packed->weight, rows_packed->weight, up_packed->weight, policy, policy, kS, kRank, 4096);
+    infernix::WorkspaceArena ws(capacity);
+    const std::vector<double> norm = p.norm_values(false);
+    for (const int T : {97, 129, 4096}) {
+        const std::string tag = "split prefill T=" + std::to_string(T);
+        check(infernix::ops::detail::hc_prefill_supported(down_packed->weight, &rows_packed->weight, up_packed->weight,
+                                                          kH, kS, kRank, T, policy),
+              tag + ": the prefill route serves the call");
+        const auto r = residual(T, 8000U + static_cast<std::uint32_t>(T));
+        Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
+        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+        const Tensor R(rd.p, DType::BF16, {kW, T});
+        const Tensor w(p.norm_device->p, DType::BF16, {kW});
+        Tensor x(xd.p, DType::BF16, {kH, T});
+        Tensor inj(id.p, DType::FP32, {kS, T});
+        const auto read = [&] {
+            t::cuda_check(cudaStreamSynchronize(stream), "sync");
+            Result out;
+            out.x.resize(static_cast<std::size_t>(kH) * T);
+            out.inject.resize(static_cast<std::size_t>(kS) * T);
+            t::cuda_check(cudaMemcpy(out.x.data(), xd.p, out.x.size() * 2, cudaMemcpyDeviceToHost), "x");
+            t::cuda_check(cudaMemcpy(out.inject.data(), id.p, out.inject.size() * 4, cudaMemcpyDeviceToHost), "inject");
+            return out;
+        };
+        infernix::ops::hyper_connection_mix_split(R, w, down_packed->weight, rows_packed->weight, up_packed->weight,
+                                                  policy, policy, kS, kRank, kEps, x, inj, ws, stream);
+        const Result got = read();
+        check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers it");
+        infernix::WorkspaceArena composed_ws(capacity + 4 * static_cast<std::size_t>(kW) * T * 2);
+        infernix::ops::detail::hc_mix_composed(R, w, down_packed->weight, &rows_packed->weight, up_packed->weight,
+                                               policy, policy, kS, kRank, kEps, x, &inj, composed_ws, stream);
+        const Result want = read();
+        check(got.x == want.x, tag + ": x keeps the composed split route's bits");
+        if (T <= 129) { compare(got, oracle(r, norm, down, kRank + kS, p.up_values, T), false, true, tag); }
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(hyper_connection) {
@@ -652,6 +884,7 @@ INFERNIX_OP_TEST(hyper_connection) {
             infernix::WorkspaceArena ws(capacity);
             const std::string tag = "H=" + std::to_string(kH) + " " + std::string(codec == Codec::Q8 ? "q8 " : "bf16 ") +
                                     (fp32_norm ? "fp32-norm " : "") + (inject ? "inject" : "no inject");
+            std::printf("%s\n", tag.c_str());
             const std::vector<double> norm = p.norm_values(fp32_norm);
             for (const int T : {1, 4, 5, 8, 9, 16, 17, 64, 96, 97, 129, 193}) {
                 const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
@@ -680,7 +913,15 @@ INFERNIX_OP_TEST(hyper_connection) {
             check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
         }
         }
+        kH = 2048, kRank = 256, kW = kS * kH; // the prefill route: Qwen4-35B-A3B's geometry
+        prefill_bit_identity(Codec::Q8, false, stream);
+        prefill_bit_identity(Codec::Bf16, false, stream);
+        prefill_bit_identity(Codec::Bf16, true, stream);
+        split_prefill(stream);
+        inject_norm_identity(stream);
+        mix_given_normalized(stream);
         kH = 2560, kRank = 320, kW = kS * kH; // the remaining checks: Flash-Next's geometry
+        inject_norm_identity(stream);
         up_collapse_bit_identity(Codec::Q8, stream);
         repack_q8(true, stream);
         repack_q8(false, stream);

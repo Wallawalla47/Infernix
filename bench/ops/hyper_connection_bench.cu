@@ -7,10 +7,12 @@
 // its weights from DRAM, as decode does; the graph, as decode's, keeps host launch time out), and
 // reports the time per call. The bandwidth figure counts one call's weights once. The FNV-1a hash of
 // the last call's outputs identifies the result bits. --a8 times hyper_connection_mix_a8_encoded instead (the mix
-// also writing x's 8-bit columns for a GGUF projection under --a8-activations; 2-16 columns).
+// also writing x's 8-bit columns for a GGUF projection under --a8-activations; 2-16 columns). --split times
+// hyper_connection_mix_split (the injection rows a matrix of their own, as the Qwen4-35B-A3B bit-exact artifact stores
+// them). --inject times hyper_connection_inject followed by the mix's own norm against hyper_connection_inject_norm.
 //
 //   infernix_hyper_connection_bench [--columns 1,2,5] [--codec q8|bf16|p12] [--layers 48] [--warmup 5] [--repeat 50]
-//                                   [--seed N] [--a8] [--hidden 2048 --rank 256 (Qwen4-35B-A3B)]
+//                                   [--seed N] [--a8 | --split | --inject] [--hidden 2048 --rank 256 (Qwen4-35B-A3B)]
 
 #include "infernix/ops/hyper_connection.h"
 
@@ -19,6 +21,7 @@
 #include "core/weight_view.h"
 #include "infernix/ops/bf16_p12.h"
 #include "infernix_bench_common.h"
+#include "ops/hyper_connection/hyper_connection_prefill.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -49,6 +52,8 @@ struct Options {
     bool bf16          = false;
     bool p12           = false;
     bool a8            = false;
+    bool split         = false;
+    bool inject        = false;
     int layers         = 48;
     int warmup         = 5;
     int repeat         = 50;
@@ -92,6 +97,10 @@ Options parse_options(int argc, char** argv) {
             options.seed = static_cast<std::uint32_t>(std::stoul(value()));
         } else if (arg == "--a8") {
             options.a8 = true;
+        } else if (arg == "--split") {
+            options.split = true;
+        } else if (arg == "--inject") {
+            options.inject = true;
         } else if (arg == "--hidden") {
             kHidden = std::stoi(value());
         } else if (arg == "--rank") {
@@ -181,19 +190,28 @@ int main(int argc, char** argv) {
         DeviceContext context;
         std::mt19937 rng(options.seed);
         if (options.layers < 1) { throw std::invalid_argument("--layers must be positive"); }
-        std::vector<std::unique_ptr<BenchWeight>> downs, ups;
+        if (options.split && options.a8) { throw std::invalid_argument("--split and --a8 do not combine"); }
+        std::vector<std::unique_ptr<BenchWeight>> downs, ups, injects;
         for (int l = 0; l < options.layers; ++l) {
-            downs.push_back(std::make_unique<BenchWeight>(kRank + kStreams, kWidth, options.bf16, options.p12, rng));
+            downs.push_back(std::make_unique<BenchWeight>(kRank + (options.split ? 0 : kStreams), kWidth, options.bf16,
+                                                          options.p12, rng));
             ups.push_back(std::make_unique<BenchWeight>(kWidth, kRank, options.bf16, options.p12, rng));
+            if (options.split) {
+                injects.push_back(std::make_unique<BenchWeight>(kStreams, kWidth, options.bf16, options.p12, rng));
+            }
         }
         const BenchWeight& down = *downs.front();
         const BenchWeight& up   = *ups.front();
         const DeviceBuffer norm = bench::make_bf16(kWidth, options.seed + 1, -0.2F, 0.2F);
         int max_columns = 1;
         for (const int c : options.columns) { max_columns = std::max(max_columns, c); }
+        constexpr auto policy = ops::LinearPolicy::A16Only;
         WorkspaceArena workspace(std::max<std::size_t>(
-            ops::hyper_connection_mix_workspace_capacity_bytes(down.weight, up.weight, ops::LinearPolicy::A16Only,
-                                                               kStreams, kRank, max_columns),
+            options.split ? ops::hyper_connection_mix_split_workspace_capacity_bytes(
+                                down.weight, injects.front()->weight, up.weight, policy, policy, kStreams, kRank,
+                                max_columns)
+                          : ops::hyper_connection_mix_workspace_capacity_bytes(down.weight, up.weight, policy,
+                                                                               kStreams, kRank, max_columns),
             1));
         std::printf("# gpu=%s timed=hyper_connection_mix (graph of %d calls, distinct weights) codec=%s S=%d H=%d "
                     "rank=%d weights=%.2f MB per call\n",
@@ -208,6 +226,36 @@ int main(int argc, char** argv) {
             const Tensor tw(norm.p, DType::BF16, {kWidth});
             Tensor tx(x.p, DType::BF16, {kHidden, columns});
             Tensor ti(inject.p, DType::FP32, {kStreams, columns});
+            if (options.inject) {
+                // --inject: hyper_connection_inject then the mix's own norm, against hyper_connection_inject_norm.
+                const DeviceBuffer y = bench::make_bf16(static_cast<std::size_t>(kHidden) * columns, options.seed + 3,
+                                                        -0.01F, 0.01F);
+                std::vector<float> ones(static_cast<std::size_t>(kStreams) * columns, 1.0F);
+                bench::upload(inject.p, ones.data(), inject.bytes);
+                DeviceBuffer normalized(sizeof(std::uint16_t) * static_cast<std::size_t>(kWidth) * columns);
+                const Tensor ty(y.p, DType::BF16, {kHidden, columns});
+                Tensor rw(residual.p, DType::BF16, {kWidth, columns});
+                Tensor tn(normalized.p, DType::BF16, {kWidth, columns});
+                for (const bool fused : {false, true}) {
+                    bench::TimedGraph graph;
+                    graph.capture(context.stream, [&](cudaStream_t s) {
+                        for (int l = 0; l < options.layers; ++l) {
+                            if (fused) {
+                                ops::hyper_connection_inject_norm(ty, ti, rw, tw, 1e-6F, tn, s);
+                            } else {
+                                ops::hyper_connection_inject(ty, ti, rw, s);
+                                ops::hyper_connection_normalize(rw, tw, kStreams, 1e-6F, tn, s);
+                            }
+                        }
+                    });
+                    const auto timing = bench::measure_graph(graph, context.stream, options.warmup, options.repeat);
+                    const double per  = 1.0 / options.layers;
+                    std::printf("T=%d | %s | per call median %7.2f us (min %7.2f, p95 %7.2f)\n", columns,
+                                fused ? "inject_norm" : "inject + norm", timing.median_us * per, timing.min_us * per,
+                                timing.p95_us * per);
+                }
+                continue;
+            }
             // --a8: the mix also writes x's 8-bit columns (slice sums on), 800 words a column.
             DeviceBuffer words(options.a8 ? sizeof(std::int32_t) * 800 * columns : 4);
             Tensor tw8(words.p, DType::I32, {800, columns});
@@ -223,9 +271,16 @@ int main(int argc, char** argv) {
                         }
                         continue;
                     }
+                    if (options.split) {
+                        ops::hyper_connection_mix_split(tr, tw, downs[static_cast<std::size_t>(l)]->weight,
+                                                        injects[static_cast<std::size_t>(l)]->weight,
+                                                        ups[static_cast<std::size_t>(l)]->weight, policy, policy,
+                                                        kStreams, kRank, 1e-6F, tx, ti, workspace, s);
+                        continue;
+                    }
                     ops::hyper_connection_mix(tr, tw, downs[static_cast<std::size_t>(l)]->weight,
-                                              ups[static_cast<std::size_t>(l)]->weight, ops::LinearPolicy::A16Only,
-                                              kStreams, kRank, 1e-6F, tx, &ti, workspace, s);
+                                              ups[static_cast<std::size_t>(l)]->weight, policy, kStreams, kRank, 1e-6F,
+                                              tx, &ti, workspace, s);
                 }
             });
             const auto timing = bench::measure_graph(graph, context.stream, options.warmup, options.repeat);

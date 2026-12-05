@@ -605,8 +605,16 @@ private:
                                      const CallShape& shape);
     template <class A> Tensor ple_embedding_impl(A& a, const PleParameters& p, const ForwardBatch* batch,
                                                  const CallShape& shape, std::int32_t columns);
+    // `normalized`: the residual's norm for the mix's prefill route (mix_takes_normalized), formed by the caller.
     template <class A> Tensor mix_impl(A& a, const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject,
-                                       Tensor* into = nullptr);
+                                       Tensor* into = nullptr, const Tensor* normalized = nullptr);
+    // Whether `p`'s mix of T columns reads a caller's normalized residual (ops::hyper_connection_mix_takes_normalized).
+    [[nodiscard]] bool mix_takes_normalized(const HyperConnectionParameters& p, std::int32_t T) const;
+    // The attention half's inject (inject_lane) of the mixer output y, then the MLP half's mix of `p` (into `into` when
+    // given). Where that mix takes a normalized residual and no --ablate cut acts on the lane, one Op injects and forms
+    // the norm (ops::hyper_connection_inject_norm): the same bits, one pass over the residual fewer.
+    template <class A> Tensor inject_mix_impl(A& a, const Tensor& y, std::uint32_t layer, const HyperConnectionParameters& p,
+                                              Tensor& inject, Tensor& residual, const ForwardBatch* batch, Tensor* into);
     template <class A> Tensor mix_mixer_input_impl(A& a, const BlockParameters& block, Tensor& residual, Tensor& inject,
                                                    Tensor& x_a8);
     template <class A> Tensor mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,

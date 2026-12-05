@@ -561,6 +561,19 @@ bounds.
 - **Oracle.** An FP64 mixer reference with the BF16 rounding points of Flash-Next §16.5.
 - **Bench.** `infernix_hyper_connection_bench` at 2048/256, T = 1-8 and the prefill widths. The target is ≤ 4 µs of
   non-bandwidth time a mixer at T = 1. Above that, §8's predictions drop by up to 0.13 ms a token.
+- **Prefill route (past 96 columns, `hyper_connection_prefill.cu`).** Both artifacts' mixers (Q8, BF16, bf16_p12; the
+  bit-exact artifact's separate injection rows decoded under down's) are decoded once a call to BF16 workspace copies
+  (a Q8 value as bf16(code × scale), what its Q8 MMA tiles dequantize). z = W_down Rn is one BF16 TMA GEMM with the
+  gates in its store (no z in memory, no gates launch); u = W_up m one more on persistent CTAs, whose tile rows are the
+  4 streams of 16 features (one striped 4-D TMA box), so each thread collapses its (feature, token)'s streams in
+  registers. Both keep one FP32 accumulator an output over ascending k16 steps, so the composed route's bits on Dense8
+  and on the bit-exact artifact's x; the bit-exact artifact's injects change (the merged GEMM's sums in place of the
+  [4, 8,192] FMA chain; within the op test's oracle bound). The MLP mix takes its Rn from the attention lane's inject
+  (`hyper_connection_inject_norm`: the inject and norm_kernel's per-thread order and reduction in one pass; a cut lane
+  keeps the separate inject and norm). The same fusion into the MoE combine + inject measured 246-348 µs against the
+  separate 180 + 56 µs and was dropped. Per 4,096-token chunk on Dense8 (nsys, 2026-12-05): down 128 → 101 µs, up +
+  collapse 121 → 111 µs, decode 2 × 3.4 µs, attention inject + MLP norm 97 + 56 → 133 µs; infernix_bench (INT8 KV,
+  DFlash2 auto, B N N B): Dense8 pp4096 +2.2 %, pp16384 +2.1 %; bit-exact +4.2 %, +4.1 %.
 
 ### 9.2 QSA, 16Q/2KV, d256, group 8 (D6)
 

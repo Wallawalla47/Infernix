@@ -797,10 +797,10 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
             }
         }
         Tensor y      = mixer_impl(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr);
-        // The attention half's inject, then the MLP half's mix. One fused Op folding the inject into the
-        // mixer's reads (candidates §7.3 D6) measured flat (removed 2026-10-28).
-        if constexpr (kRuns<A>) { inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, s, batch); }
-        Tensor xm = mix_impl(a, block.mlp_hc, residual, &inject);
+        // The attention half's inject, then the MLP half's mix (on its prefill route one Op injects and forms the
+        // mix's norm). One fused Op folding the inject into the mixer's reads (candidates §7.3 D6) measured flat
+        // (removed 2026-10-28).
+        Tensor xm = inject_mix_impl(a, y, layer, block.mlp_hc, inject, residual, batch, nullptr);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
         }
@@ -1031,10 +1031,7 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
             (void)capture;
         }
         Tensor y  = mixer_impl(a, layer, batch, shape, xa, nullptr);
-        if constexpr (kRuns<A>) {
-            inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, device_.stream, batch);
-        }
-        (void)mix_impl(a, block.mlp_hc, residual, &inject, &xm);
+        (void)inject_mix_impl(a, y, layer, block.mlp_hc, inject, residual, batch, &xm);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
         }
@@ -1242,7 +1239,8 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
 }
 
 template <class A>
-Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into) {
+Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into,
+                         const Tensor* normalized) {
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
     Tensor x = into != nullptr ? *into : a.alloc(DType::BF16, {H, T});
@@ -1252,21 +1250,55 @@ Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor&
             // Injection rows of their own (HyperConnectionParameters::inject): down holds the rank rows only.
             ops::hyper_connection_mix_split(residual, p.norm, p.down.weight, p.inject->weight, p.up.weight,
                                             p.down.policy, p.inject->policy, S, rank, config_.rms_norm_eps, x, *injects,
-                                            a, device_.stream);
+                                            a, device_.stream, normalized);
         } else {
             ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
-                                      config_.rms_norm_eps, x, p.inject ? nullptr : injects, a, device_.stream);
+                                      config_.rms_norm_eps, x, p.inject ? nullptr : injects, a, device_.stream,
+                                      normalized);
         }
     } else if (p.inject) {
         (void)inject;
-        plan_scratch(a, ops::hyper_connection_mix_split_workspace_capacity_bytes(p.down.weight, p.inject->weight,
-                                                                                 p.up.weight, p.down.policy,
-                                                                                 p.inject->policy, S, rank, T));
+        plan_scratch(a, ops::hyper_connection_mix_split_workspace_capacity_bytes(
+                            p.down.weight, p.inject->weight, p.up.weight, p.down.policy, p.inject->policy, S, rank, T,
+                            normalized != nullptr));
     } else {
         (void)inject;
         plan_scratch(a, ops::hyper_connection_mix_workspace_capacity_bytes(p.down.weight, p.up.weight, p.down.policy, S,
-                                                                           rank, T));
+                                                                           rank, T, normalized != nullptr));
     }
+    return x;
+}
+
+bool Forward::mix_takes_normalized(const HyperConnectionParameters& p, std::int32_t T) const {
+    // A mix asked for its injects runs the split route where its injection rows are their own (mix_impl).
+    if (p.inject && p.inject->policy != p.down.policy) { return false; }
+    return ops::hyper_connection_mix_takes_normalized(p.down.weight, p.inject ? &p.inject->weight : nullptr, p.up.weight,
+                                                      p.down.policy, dim(config_.hc.streams), dim(config_.hc.rank), T);
+}
+
+template <class A>
+Tensor Forward::inject_mix_impl(A& a, const Tensor& y, std::uint32_t layer, const HyperConnectionParameters& p,
+                                Tensor& inject, Tensor& residual, const ForwardBatch* batch, Tensor* into) {
+    const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
+    bool fused           = mix_takes_normalized(p, T);
+    if constexpr (kRuns<A>) { fused = fused && !ablate_cut(layer, AblateParameters::Lane::Attn, batch).active(); }
+    if (!fused) {
+        if constexpr (kRuns<A>) {
+            inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, device_.stream, batch);
+        } else {
+            (void)y, (void)layer, (void)batch;
+        }
+        return mix_impl(a, p, residual, &inject, into);
+    }
+    Tensor x   = into != nullptr ? *into : a.alloc(DType::BF16, {H, T});
+    auto scope = a.scope();
+    Tensor normalized = a.alloc(DType::BF16, {residual.ne[0], T});
+    if constexpr (kRuns<A>) {
+        ops::hyper_connection_inject_norm(y, inject, residual, p.norm, config_.rms_norm_eps, normalized, device_.stream);
+    } else {
+        (void)y, (void)layer, (void)batch;
+    }
+    (void)mix_impl(a, p, residual, &inject, &x, &normalized);
     return x;
 }
 
