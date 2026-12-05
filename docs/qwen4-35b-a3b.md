@@ -208,17 +208,22 @@ every decode and verification width computes a column alike.
   expert stays 16-bit (it is a dense projection). It needs the experts resident in VRAM (the default; the offload
   options refuse it) and is not combined with `--lossless --reference`. Its quality has not been measured on this
   model yet; the arithmetic is qualified kernel by kernel against an FP64 oracle. Measured per layer (op level, not end
-  to end), its decode is 0-25 % slower than the default's 16 bits and its prompt calls are 3-9 % slower than the
-  two-term route (`--a8-activations`) up to 1,024 columns and 13-18 % faster at 4,096-16,384. The fast paths above run
+  to end), its decode experts are level with the default's 16 bits at one and eight columns, 10 % faster at four and
+  17 % slower at two (18.5 / 28.7 / 38.9 / 63.5 against 18.5 / 24.6 / 43.0 / 63.5 us a layer at 1 / 2 / 4 / 8
+  columns, 2026-12-05), and its prompt calls are 3-9 % slower than the two-term route (`--a8-activations`) up to
+  1,024 columns and 13-18 % faster at 4,096-16,384. The fast paths above run
   with it too (since 2026-12-05: `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`, `dflash2-pairs`, `dflash2-rows`,
-  `free-cache-resume`, `preemption`; not `adaptive-speculation`, unmeasured with it), and an expert's arithmetic
-  follows its column count in a call (exact sums at up to 8 columns, FP32 tensor-core sums above). Against the 16-bit
+  `free-cache-resume`, `preemption`; not `adaptive-speculation`, unmeasured with it), and every expert takes one
+  arithmetic at every width: the block-scaled FP4 tensor cores' FP32 sums (since 2026-12-05; before, jobs of at most 8
+  columns summed exactly in int64, so an expert's arithmetic followed its column count in a call). Against the 16-bit
   default (Dense8, INT8 KV, DFlash2 auto, 2026-12-05, one window): prompts pp4096 26,075-26,119 tok/s and pp16384
   24,734-24,763 against 21,822-21,876 and 20,972-20,988 (with `--a8-activations` too: 28,485-28,553 and 26,962-26,964,
   the fastest prompts measured on this model); decode of 16 segments of 512 + 256 tokens sampled at T = 1 (seconds for
-  4,096 tokens) one lane 9.00 against 8.81 (greedy 8.00 against 7.84), two 6.38 against 6.53, four 4.76 against 4.89,
-  eight 4.02 against 4.05. Without those paths (before 2026-12-05) its two- and four-lane rounds did not draft: two
-  lanes 9.14 s, four 6.03 s.
+  4,096 tokens), with its FP4 narrow experts, two rounds: one lane 8.79-8.80 against 8.81-8.84 (greedy 7.77-7.78
+  against 7.85), two 6.14-6.16 against 6.53-6.55, four 4.63-4.64 against 4.89 (eight, before the FP4 narrow experts:
+  4.02 against 4.05). The int64 narrow experts they replaced read one lane 8.99-9.00 (greedy 8.00-8.01), two 6.36,
+  four 4.77-4.78, with the same rounds. Without the fast paths (before 2026-12-05) its two- and four-lane rounds did
+  not draft: two lanes 9.14 s, four 6.03 s.
 - `--a8-activations` (opt-in, lossy, never on the reproducible route) takes the 8-bit-class prompt routes. On both
   artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
   (above). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a

@@ -738,10 +738,12 @@ and battery.
   identical bits at every width, and its prompt class (the BF16 route, every job of a prompt call) one arithmetic at
   every width, so a token never depends on prefill chunk width or on the columns other lanes route to the same expert
   (a one-token prompt call is decode-form: below).
-- **W4A4 is not** (corrected 2026-12-05; this section said it was). Its narrow kernels sum exactly in int64, its wide
-  GEMM in the tensor core's FP32 order, as on Flash-Next (`wide_expert.h`), so an expert's bits follow its entry count
-  in the call (`moe_routes_by_width` is true for W4A4 banks). The route goes by the reference call's counts
-  (`route_offsets`), as for two-term FP4: deterministic, placement-invariant, not width-invariant.
+- **W4A4 is too at 2048/512, for shared-scale banks (since 2026-12-05).** Its narrow kernels (`narrow_a4_fp4.cuh`)
+  run the wide GEMM's arithmetic, so a narrow job's outputs are the wide route's to the bit (op test criterion W).
+  Before, they summed exactly in int64 while the wide GEMM summed in the tensor core's FP32 order, as on Flash-Next
+  (`wide_expert.h`), so an expert's bits followed its entry count in the call. Flash-Next and split-scale banks keep
+  that split (`moe_routes_by_width` stays true for W4A4 banks; the route goes by the reference call's counts,
+  `route_offsets`).
 - **Prompt and decode classes differ by contract.**
   - **Prompt class.** Each prompt arithmetic (two-term FP4, int8 A8, A16) runs one arithmetic at every prompt width,
     as Inkling 2's prompt route does. A prompt column's bits never depend on the call.
@@ -795,11 +797,17 @@ and battery.
     keeps a wider call's narrow jobs on the one-column kernels, its measured choice; at 2048/512 they made a
     512-column call 769 us against 429 us here, the same output hashes.) A bank whose experts' gate and up scales
     differ takes the one-column kernels (36,864-byte gate/up slices, two CTAs an SM). Both sum exactly in int64: the
-    canonical arithmetic's bits.
+    canonical arithmetic's bits. Since 2026-12-05 a shared-scale bank's narrow jobs take the block-scaled FP4 kernels
+    instead (`narrow_a4_fp4.cuh`, the same CTA shapes without the K split): x and h in the W4A4 plane layout, each
+    output one chain of m16n8k64 steps from the wide kernel's own B fragments (`rg16_fragments.cuh`), y =
+    bf16_rn(acc alpha), so a narrow job gives the wide route's bits. Op bench (frames, cold L2, CUDA graph): 1 / 2 / 4 /
+    8 columns 22.5 / 30.7 / 43.0 / 65.5 -> 18.5 / 28.7 / 38.9 / 63.5 us, 128 / 512-column calls -4.6 / -2 %; the
+    output hashes equalled the int64 kernels' at every width on the bench's records.
   - **Wide route.** The grouped `mxf4nvf4.block_scale` m16n8k64 pipeline (L13) at G = 2048/512: 8 gate/up and 16 down
     128-row blocks, 16 and 4 K tiles; 64-token warp tiles from 512 columns an expert. The A4(h) row reuses the entry's
     h block row (896 bytes), the A4(x) row is 1,152 bytes.
-  - **Bits.** Narrow exact, wide in FP32 tensor-core order (see Invariance); qualified against the FP64 oracle.
+  - **Bits.** Wide, and narrow on a shared-scale bank, in FP32 tensor-core order (one arithmetic at every width);
+    a split-scale bank's narrow exact (see Invariance); qualified against the FP64 oracle.
   - **Qualification (2026-12-05, RTX 5090).** `infernix_offloaded_moe_a4_geometries_test`: 32 experts top 8 plus the
     shared expert as the call's last job, resident / frames / 64 staging slots, 1-8, 24, 65, 160, 1,024, 4,096 and
     16,384 columns, a bank with split gate/up scales, +Inf and NaN inputs; Flash-Next's geometry as the oracle's

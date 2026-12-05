@@ -439,10 +439,21 @@ void launch_expert_pass_a4_nmma_g(const bf16* x, int columns, const MoeDispatch&
     check_launch("A4 tensor-core down");
 }
 
+// Qwen4-35B-A3B's narrow jobs take the block-scaled FP4 kernels (narrow_a4_fp4.cuh), defined after this header.
+void launch_expert_pass_a4_fp4(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                               int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
+                               int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
+                               PassPhase phase, PassPart part);
+
 void launch_expert_pass_a4_nmma(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source,
                                 int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
                                 int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
                                 PassPhase phase, PassPart part) {
+    if (source.shape == moe::kQwen4_35BShape) {
+        launch_expert_pass_a4_fp4(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs,
+                                  stream, phase, part);
+        return;
+    }
     moe::with_nmma_geometry(source.shape, [&]<class G>() { // a4_shape (a4_nmma_call)
         launch_expert_pass_a4_nmma_g<G>(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout,
                                         outputs, stream, phase, part);
