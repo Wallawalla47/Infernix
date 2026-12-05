@@ -82,6 +82,7 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
     }
     if (!measured) { return std::nullopt; }
     // The service's team and placement (its worker 0, the service thread, is this thread here).
+    const moe::ExpertShape shape = layers.front().moe.bank->shape(); // Flash-Next's, or Qwen4-35B-A3B's
     moe::CpuExpertTeam team({.workers    = static_cast<int>(cpu_workers()),
                              .max_jobs   = kRateJobs,
                              .activation = layers.front().moe.bank->activation,
@@ -89,6 +90,7 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
                              .ggml       = ggml_format(*layers.front().moe.bank).valid(),
                              .ggml_a8    = cpu_ggml_a8(), // decode's misses take the 8-bit route
                              .nvfp4_a8   = cpu_narrow_a16() == moe::NarrowA16::kA8, // likewise
+                             .shape      = shape,
                              .cpus       = placement_.cpus});
     // The engine thread's CPUs and the probe's stream come back on every way out (a CUDA error or a team failure
     // throws from rate()): left pinned to the placement's first CPU, the engine thread would compete with the team.
@@ -100,8 +102,9 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
             if (stream != nullptr) { (void)cudaStreamDestroy(stream); }
         }
     } stream_guard{stream};
-    std::vector<std::uint16_t> x(static_cast<std::size_t>(moe::kHidden) * kNarrowColumns);
-    std::vector<std::uint16_t> y(static_cast<std::size_t>(moe::kHidden) * kRateJobs * kNarrowColumns);
+    const auto H = static_cast<std::size_t>(shape.hidden);
+    std::vector<std::uint16_t> x(H * kNarrowColumns);
+    std::vector<std::uint16_t> y(H * kRateJobs * kNarrowColumns);
     for (std::size_t i = 0; i < x.size(); ++i) { x[i] = static_cast<std::uint16_t>(0x3C00U + (i * 7919U) % 640U); }
     std::vector<moe::CpuExpertJob> jobs(kRateJobs);
     const auto fill = [&](int round, int columns) {
@@ -122,8 +125,8 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
             job.scales = job.ggml.valid() ? moe::ExpertScales{} : bank.scales[expert];
             job.ncols  = columns;
             for (int c = 0; c < columns; ++c) {
-                job.x[c] = x.data() + static_cast<std::size_t>(c) * moe::kHidden;
-                job.y[c] = y.data() + (static_cast<std::size_t>(k) * kNarrowColumns + c) * moe::kHidden;
+                job.x[c] = x.data() + static_cast<std::size_t>(c) * H;
+                job.y[c] = y.data() + (static_cast<std::size_t>(k) * kNarrowColumns + c) * H;
             }
         }
     };

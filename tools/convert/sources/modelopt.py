@@ -254,7 +254,11 @@ def fp8_block_matrix_words(
 
 def fp8_block_matrix_raw(store: SafetensorsSource, leaf: str, shape: tuple[int, int], block: int = 128):
     """One block-FP8 matrix as stored: E4M3FN code bytes ``[N, K]`` (numpy uint8) and its BF16 tile
-    scale words ``[N/block, K/block]`` (numpy uint16), for a verbatim import (``fp8_e4m3fn_b128``)."""
+    scale words ``[N/block, K/block]`` (numpy uint16), for a verbatim import (``fp8_e4m3fn_b128``).
+
+    Qwen/Qwen3.8-Flash-Next-FP8 stores the tile scales in BF16. Qwen/Qwen4-35B-A3B-FP8 stores them in F32, every value
+    a BF16 value widened (its low 16 bits zero): such a scale is taken as its BF16 word, which is the same value, and
+    any F32 scale that is not exactly a BF16 value is refused, so the import stays exact."""
 
     n, k = shape
     if n % block or k % block:
@@ -262,11 +266,18 @@ def fp8_block_matrix_raw(store: SafetensorsSource, leaf: str, shape: tuple[int, 
     _signature(store, leaf + ".weight", (n, k), "F8_E4M3")
     scale = leaf + ".weight_scale_inv"
     info = store.describe(scale)
-    if tuple(info.shape) != (n // block, k // block) or info.dtype != "BF16":
-        raise ValueError(f"{scale}: fp8_e4m3fn_b128 stores BF16{(n // block, k // block)} scales verbatim, "
-                         f"got {info.dtype}{tuple(info.shape)}")
+    if tuple(info.shape) != (n // block, k // block) or info.dtype not in ("BF16", "F32"):
+        raise ValueError(f"{scale}: fp8_e4m3fn_b128 stores BF16{(n // block, k // block)} scales (or F32 ones exact in "
+                         f"BF16), got {info.dtype}{tuple(info.shape)}")
     codes = store.read_flat(leaf + ".weight").view(torch.uint8).reshape(n, k).numpy().copy()
-    words = store.read_flat(scale).reshape(n // block, k // block).view(torch.int16).numpy().view("<u2").copy()
+    stored = store.read_flat(scale).reshape(n // block, k // block)
+    if info.dtype == "BF16":
+        words = stored.view(torch.int16).numpy().view("<u2").copy()
+    else:
+        bits = stored.to(torch.float32).contiguous().view(torch.int32).numpy().view("<u4")
+        if (bits & 0xFFFF).any():
+            raise ValueError(f"{scale}: an F32 tile scale is not exactly a BF16 value (fp8_e4m3fn_b128 stores BF16)")
+        words = (bits >> 16).astype("<u2")
     return codes, words
 
 

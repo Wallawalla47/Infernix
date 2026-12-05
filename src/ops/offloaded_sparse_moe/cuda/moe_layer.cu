@@ -3274,6 +3274,7 @@ void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
             "CPU channel computes another W4A16 narrow arithmetic than the call");
     require(!ggml_bank(source) || (source.cpu.ggml_a8 != 0) == source.ggml.a8,
             "CPU channel computes another GGUF activation route than the call (--a8-activations)");
+    require(source.cpu.shape == source.shape, "CPU channel computes another expert geometry than the call");
 }
 
 bool fetch_served(const MoeExpertSource& source) { return source.fetch.request != nullptr; }
@@ -3309,7 +3310,7 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     if (ggml_bank(source) && a8_call(source, columns)) {
         launch_encode_x_ggml_a8(x, layout, stream);
     } else if (ggml_bank(source)) {
-        launch_encode_x_ggml(x, static_cast<int>(max_jobs), layout, stream);
+        launch_encode_x_ggml(x, source.shape, static_cast<int>(max_jobs), layout, stream);
     } else if (nvfp4_a8 || nvfp4_a8_wide) {
         launch_encode_x_nvfp4_a8(x, source, layout, stream);
     } else if (a16_rows_call(source, columns, layout)) {
@@ -3430,10 +3431,11 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                  cudaStream_t stream, bool wait_for_cpu, bool cpu_planned, bool x_prepared) {
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16), "experts need BF16 x and outputs");
     const bool ggml = ggml_bank(source);
-    require(moe::wide::shape_supported(source.shape, source.activation, source.wide_a16,
-                                       ggml || source.ggml.gate_up_format == QType::FP8_E4M3FN_B128),
+    const bool fp8  = source.ggml.gate_up_format == QType::FP8_E4M3FN_B128;
+    require(moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
-            "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route)");
+            "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route and block-FP8 banks on the "
+            "exact and lossless routes)");
     // A shared job (design §8.6) adds one entry per column after the k*T routed ones: the shared expert of an NVFP4
     // bank in the bank's record layout and arithmetic (W4A16, or W4A4 with its own input scales in scales[E]).
     const bool shared_job = source.shared_record != nullptr;

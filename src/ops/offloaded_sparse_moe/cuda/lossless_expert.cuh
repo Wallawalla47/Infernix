@@ -5,7 +5,8 @@
 // (x's columns through the tile's input map), h = bf16(bf16(silu(y_gate)) y_up) and the down projection
 // (written to each column's entry) through ops::lossless_linear_tiles. An output depends only on its
 // expert's record and its token's x. The pass reads the bank's geometry (source.shape) at run time:
-// Flash-Next's for every bank kind, Qwen3.5-122B-A10B's for its NVFP4 records (wide::shape_supported).
+// Flash-Next's for every bank kind, Qwen3.5-122B-A10B's for its NVFP4 records, Qwen4-35B-A3B's for its NVFP4 and
+// block-FP8 records (wide::shape_supported).
 //
 // The design reference (source.lossless_design, lossless-route.md §3b): a W4A4 bank's experts quantize their
 // inputs as the bank declares, each column with its expert's input scale g (ModelOpt's rule,
@@ -160,7 +161,7 @@ void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExp
     const int I = source.shape.intermediate, H = source.shape.hidden;
     const int entries = static_cast<int>(outputs.ne[1]);
     const LosslessRegion r = carve_lossless(layout.lossless, source.shape, max_jobs, entries);
-    // The banks' matrices within a record (block FP8 and GGUF banks at Flash-Next's geometry only).
+    // The banks' matrices within a record (GGUF banks at Flash-Next's geometry only).
     const QType gu = source.ggml.gate_up_format;
     LosslessBankMatrix gate_up = lossless_gate_up_matrix(gu, source.shape), down{};
     down.rows = H;
@@ -175,7 +176,8 @@ void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExp
         gate_up.scales_offset = scales;
         down.qtype            = QType::FP8_E4M3FN_B128;
         down.codes_offset     = 2ULL * I * H;
-        down.scales_offset    = scales + 2ULL * kFp8GateTiles * sizeof(std::uint16_t);
+        const std::uint64_t gate_tiles = static_cast<std::uint64_t>(I / kFp8Tile) * static_cast<std::uint64_t>(H / kFp8Tile);
+        down.scales_offset    = scales + 2ULL * gate_tiles * sizeof(std::uint16_t);
     } else {
         gate_up.row_bytes = static_cast<std::int32_t>(source.ggml.gate_row_bytes);
         down.qtype        = source.ggml.down_format;

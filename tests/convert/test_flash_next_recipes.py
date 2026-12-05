@@ -412,13 +412,24 @@ def test_fp8_bank_import_writes_each_expert_verbatim(tmp_path) -> None:
             assert np.array_equal(codes, got_codes) and np.array_equal(words, got_words)
         assert record[g.record_bytes :] == bytes(g.record_stride - g.record_bytes)
 
+    # Qwen4-35B-A3B-FP8 stores its tile scales as F32 widened from BF16: the same records. An F32 scale that is not
+    # exactly a BF16 value is refused.
     tensors["experts.1.down_proj.weight_scale_inv"] = tensors["experts.1.down_proj.weight_scale_inv"].float()
     save_file(tensors, str(tmp_path / "f32.safetensors"))
     with SafetensorsSource(tmp_path / "f32.safetensors") as store:
         bank = Fp8ExpertBankSource((experts, hidden, inter), BANK, store, "experts.")
-        out = Output(g.payload_bytes)
-        with pytest.raises(ValueError, match="BF16"):
-            import_fp8_expert_bank(PrepareRequest(spec, (MethodInput("experts", bank, ()),), {}, {})).produce(out)
+        widened = Output(g.payload_bytes)
+        import_fp8_expert_bank(PrepareRequest(spec, (MethodInput("experts", bank, ()),), {}, {})).produce(widened)
+    assert widened.data == out.data
+    scale = tensors["experts.1.down_proj.weight_scale_inv"].clone()
+    scale.view(torch.int32)[0, 0] += 1  # one F32 ulp off its BF16 value
+    tensors["experts.1.down_proj.weight_scale_inv"] = scale
+    save_file(tensors, str(tmp_path / "f32_inexact.safetensors"))
+    with SafetensorsSource(tmp_path / "f32_inexact.safetensors") as store:
+        bank = Fp8ExpertBankSource((experts, hidden, inter), BANK, store, "experts.")
+        with pytest.raises(ValueError, match="not exactly a BF16 value"):
+            import_fp8_expert_bank(PrepareRequest(spec, (MethodInput("experts", bank, ()),), {}, {})).produce(
+                Output(g.payload_bytes))
 
 
 # ---------------------------------------------------------------- DFlash2 companion (--draft-model)

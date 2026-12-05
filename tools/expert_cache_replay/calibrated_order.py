@@ -1,6 +1,8 @@
 """A calibrated expert order from route traces: each layer's routed experts ranked by how often a mixed task set
 routes to them, the expert cache's seed when no saved state exists (candidates §23 NU-43; the Qwen3.5-122B-A10B's
-table, src/models/qwen3_5/program/calibrated_order.inc, read by calibrated_order.h). Python 3.11 + numpy.
+table, src/models/qwen3_5/program/calibrated_order.inc, and Qwen4-35B-A3B's,
+src/models/qwen4_exp/program/calibrated_order_35b.inc, each declared by the calibrated_order.h beside it). Python
+3.11 + numpy.
 
 The method is the one behind Qwen3.8-Flash-Next's built-in order (NInfer c996baa8 / f8a774f73, design §19.3.24):
 
@@ -8,7 +10,9 @@ The method is the one behind Qwen3.8-Flash-Next's built-in order (NInfer c996baa
   one or more per speculative arm: plain decoding (--plain), MTP (--mtp) and DFlash2 (--dflash). collect_traces.py
   writes them.
 - Requests: a lane's rounds from a prefill chunk at position 0, or the first prefill chunk after its decoding, up to
-  its next request. Within a request, each layer's routed experts in the rounds of at most --max-columns columns
+  its next request. A trace with collect_traces' <arm>.requests.jsonl beside it begins with infernix-serve's warm-up
+  (one request, then one a lane), which is not counted; the requests after it must be as many as that file lists.
+  Within a request, each layer's routed experts in the rounds of at most --max-columns columns
   (decode and verification rounds, forced tokens and narrow prefill chunks: the calls the expert cache serves; every
   physical column counts, rejected drafts included, since each loads its experts) are counted and normalized to a
   frequency (uses / the request's uses in that layer), so a long request weighs as much as a short one.
@@ -55,6 +59,7 @@ class ArmCounts:
     frequency: np.ndarray        # float64 [layers, experts]: the sum over requests of each request's frequencies
     requests: int = 0            # requests that routed at least one counted column
     skipped: int = 0             # requests with no counted column (none of their rounds was narrow enough)
+    warmup: int = 0              # the server's warm-up requests at the head of the traces, not counted
     rounds: int = 0              # counted rounds
     columns: int = 0             # counted columns
     traces: list = field(default_factory=list)
@@ -108,11 +113,11 @@ def iter_rounds(path, max_columns):
             yield kind, rows, width, position, [int(x) for x in lanes], routes
 
 
-def request_counts(path, max_columns):
+def request_counts(path, max_columns, skip=0):
     """Splits a trace into requests and counts each one's routed experts per layer in its rounds of at most
     `max_columns` columns. A request is a lane's rounds from a prefill chunk at position 0, or the first prefill
-    chunk after the lane decoded, to its next request. Returns (list of int64 [layers, experts] arrays, counted
-    rounds, counted columns)."""
+    chunk after the lane decoded, to its next request; the first `skip` requests are not counted. Returns (list of
+    int64 [layers, experts] arrays, one per counted request; counted rounds, counted columns)."""
     header = read_header(path)
     layers, experts = header['layers'], header['experts']
     offsets = (np.arange(layers, dtype=np.int64) * experts)[:, None]
@@ -131,19 +136,40 @@ def request_counts(path, max_columns):
             decoded.update(lanes)
         if routes is None:
             continue
-        rounds += 1
+        counted = False
         for row, lane in enumerate(lanes):
             if lane not in current:  # a round on a lane whose prompt the trace does not hold
                 current[lane] = len(keys)
                 keys.append([])
             ids = routes[:, row * width:(row + 1) * width, :].reshape(layers, -1).astype(np.int64)
-            if (ids < 0).any() or (ids >= experts).any():
+            # -1: a column that layer routed no expert for (a prefill chunk's last layer computes only the column
+            # whose output is read), as host_tier reads it; an id past the experts is a damaged trace.
+            if (ids < -1).any() or (ids >= experts).any():
                 raise ValueError(f'{path}: a round routes an expert outside 0..{experts - 1}')
-            keys[current[lane]].append((ids + offsets).ravel())
+            if current[lane] < skip:
+                continue
+            keys[current[lane]].append((ids + offsets)[ids >= 0])
             columns += width
+            counted = True
+        rounds += counted
     counts = [np.bincount(np.concatenate(k), minlength=layers * experts).reshape(layers, experts) if k
-              else np.zeros((layers, experts), np.int64) for k in keys]
+              else np.zeros((layers, experts), np.int64) for k in keys[skip:]]
     return counts, rounds, columns
+
+
+def sent_requests(path):
+    """The number of requests collect_traces sent for a trace (the rows of the <arm>.requests.jsonl beside its
+    <arm>.bin), or None for a trace without that file."""
+    sidecar = Path(path).with_suffix('.requests.jsonl')
+    if not sidecar.exists():
+        return None
+    return sum(1 for line in sidecar.read_text(encoding='utf-8').splitlines() if line.strip())
+
+
+def warmup_requests(header):
+    """infernix-serve's warm-up at the head of its trace: before it is ready the server runs one request, then one
+    on each lane (GenerationService::warmup)."""
+    return 1 + header['lanes']
 
 
 def arm_counts(paths, max_columns, shape=None):
@@ -160,7 +186,14 @@ def arm_counts(paths, max_columns, shape=None):
                              f'{shape[0]} x {shape[1]}, top-{shape[2]}')
         if arm is None:
             arm = ArmCounts(np.zeros((shape[0], shape[1]), np.float64))
-        counts, rounds, columns = request_counts(path, max_columns)
+        # A trace collect_traces wrote begins with the server's warm-up requests, which are not the task set's.
+        sent = sent_requests(path)
+        skip = 0 if sent is None else warmup_requests(h)
+        counts, rounds, columns = request_counts(path, max_columns, skip)
+        if sent is not None and len(counts) != sent:
+            raise ValueError(f'{path}: {len(counts)} requests after the server\'s {skip} warm-up requests, but its '
+                             f'requests.jsonl lists {sent}')
+        arm.warmup += skip
         arm.rounds += rounds
         arm.columns += columns
         for c in counts:
@@ -203,20 +236,30 @@ def calibrated_order(arms, weights, max_columns=DEFAULT_MAX_COLUMNS, expect=None
     return rank(score), score, shape, counted, used
 
 
-def format_table(order, shape, counted, weights, max_columns, generated=None):
-    """The calibrated_order.inc text: its provenance, the table's counts and one row per layer."""
+def reader_of(out):
+    """The header that declares a table written to `out`: the calibrated_order.h beside it, as an include path."""
+    path = Path(out).resolve()
+    parts = path.parts
+    folder = Path(*parts[parts.index('src') + 1:-1]) if 'src' in parts else path.parent
+    return (folder / 'calibrated_order.h').as_posix()
+
+
+def format_table(order, shape, counted, weights, max_columns, generated=None,
+                 reader='models/qwen3_5/program/calibrated_order.h'):
+    """The table's text (calibrated_order.inc): its provenance, the table's counts and one row per layer. `reader`
+    is the header that declares the order the table holds."""
     layers, experts, top_k = shape
     generated = generated or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
     lines = [
         '// Generated by tools/expert_cache_replay/calibrated_order.py: the calibrated expert order of',
-        '// models/qwen3_5/program/calibrated_order.h (do not edit by hand; regenerate it from route traces).',
+        f'// {reader} (do not edit by hand; regenerate it from route traces).',
         f'// {generated}; rounds of at most {max_columns} columns; each request\'s per-layer frequencies, the mean',
         '// over an arm\'s requests, the arms mixed by weight; each layer\'s experts by that score, ties to the lower id.',
     ]
     for name, arm in counted.items():
         names = ', '.join(Path(t).name for t in arm.traces)
-        lines.append(f'// {name} {weights[name]:.3f}: {arm.requests} requests ({arm.skipped} without a counted round), '
-                     f'{arm.rounds} rounds, {arm.columns} columns; {names}')
+        lines.append(f'// {name} {weights[name]:.3f}: {arm.requests} requests ({arm.skipped} without a counted round, '
+                     f'{arm.warmup} warm-up not counted), {arm.rounds} rounds, {arm.columns} columns; {names}')
     lines += [
         f'constexpr std::uint32_t kTableLayers  = {layers};',
         f'constexpr std::uint32_t kTableExperts = {experts};',
@@ -281,8 +324,10 @@ def main(argv=None):
     ap.add_argument('--max-columns', type=int, default=DEFAULT_MAX_COLUMNS,
                     help='count rounds of at most this many columns (default 64)')
     ap.add_argument('--expect', default=None,
-                    help='layers,experts,top_k the traces must have (the 122B: 48,256,8)')
-    ap.add_argument('--out', required=True, help='the table to write (src/models/qwen3_5/program/calibrated_order.inc)')
+                    help='layers,experts,top_k the traces must have (the 122B: 48,256,8; Qwen4-35B-A3B: 40,256,8)')
+    ap.add_argument('--out', required=True,
+                    help='the table to write (src/models/qwen3_5/program/calibrated_order.inc, or '
+                         'src/models/qwen4_exp/program/calibrated_order_35b.inc)')
     ap.add_argument('--json', default=None, help='also write the order and scores as JSON')
     args = ap.parse_args(argv)
     weights = dict(zip(ARMS, (float(x) for x in args.weights.split(','))))
@@ -296,8 +341,8 @@ def main(argv=None):
             {'plain': args.plain, 'mtp': args.mtp, 'dflash': args.dflash}, weights, args.max_columns, expect)
     except ValueError as error:
         raise SystemExit(str(error))
-    Path(args.out).write_text(format_table(order, shape, counted, used, args.max_columns), encoding='utf-8',
-                              newline='\n')
+    Path(args.out).write_text(format_table(order, shape, counted, used, args.max_columns, reader=reader_of(args.out)),
+                              encoding='utf-8', newline='\n')
     for name, arm in counted.items():
         print(f'{name}: weight {used[name]:.3f}, {arm.requests} requests, {arm.rounds} rounds, {arm.columns} columns')
     # How concentrated the use is: the share of a layer's uses its top quarter of experts takes (mean over layers).

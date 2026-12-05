@@ -1558,6 +1558,13 @@ INFERNIX_OP_TEST(lossless_linear) {
             HostBank fp8 = make_bank("fp8 b128 bank", QType::FP8_E4M3FN_B128, 128, 640, 3, 4096,
                                      [&](int) { return gen_fp8b128(128, 640, rng); });
             run_tiles("fp8 b128 bank tiles bf16", fp8, 9, 40, true, rng);
+            // Qwen4-35B-A3B's block-FP8 experts: the down rows' K = 512 and the gate/up rows' K = 2048.
+            for (const int k : {512, 2048}) {
+                HostBank q35 = make_bank("fp8 b128 bank k=" + std::to_string(k), QType::FP8_E4M3FN_B128, 128, k, 3, 4096,
+                                         [&](int) { return gen_fp8b128(128, k, rng); });
+                run_tiles("fp8 b128 bank k=" + std::to_string(k) + " tiles bf16", q35, 9, 40, true, rng);
+                run_tiles("fp8 b128 bank k=" + std::to_string(k) + " one tile (narrow) fp32", q35, 1, 40, false, rng);
+            }
             HostBank iq3 = make_bank("iq3_s bank", QType::GGML_IQ3_S, 48, 512, 3, 1024,
                                      [&](int) { return gen_ggml(QType::GGML_IQ3_S, 48, 512, rng, false); });
             run_tiles("iq3_s bank tiles bf16", iq3, 9, 40, true, rng);

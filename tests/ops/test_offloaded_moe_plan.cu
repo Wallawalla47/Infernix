@@ -291,6 +291,7 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
         ch.y             = cy;
         ch.done          = done;
         ch.sequence      = d_sequence;
+        ch.shape         = g.shape; // the service's geometry, which moe_experts requires to equal the source's
         ch.layer         = pick(0, 47);
         ch.max_columns   = moe::kMaxCpuCallColumns;
         ch.max_jobs      = unit(rng) < 0.15 ? moe::kMaxCpuJobs : pick(1, 32);

@@ -13,7 +13,8 @@ The task set:
 Every request samples with the model's default settings and a fixed seed, at most --max-new tokens. Each arm writes
 <out>/<arm>.bin (the trace), <arm>.requests.jsonl (each request's name, domain and token counts) and <arm>.log (the
 server's output). The server runs with --expert-state off, so no saved expert state is read or overwritten, and one
-lane, so the trace's requests are the task set's in order.
+lane, so the trace's requests are the task set's in order after the server's warm-up (one request, then one a lane),
+which calibrated_order.py leaves out by the request list.
 
 Usage (from the repository root, with the GPU free):
 

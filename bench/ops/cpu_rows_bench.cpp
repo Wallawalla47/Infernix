@@ -379,7 +379,7 @@ int main(int argc, char** argv) {
         }
         kernel.weight_bytes = 2 * matrix_bytes;
         kernel.call = [&](moe::CpuIsa isa, int n) {
-            moe::fp8_gate_up(isa, matrix.data(), limb_ptrs.data(), emax.data(), n, 0, moe::kIntermediate, h_ptrs.data());
+            moe::fp8_gate_up(isa, moe::kFlashNextShape, matrix.data(), limb_ptrs.data(), emax.data(), n, 0, moe::kIntermediate, h_ptrs.data());
         };
         kernel.hash = [&] {
             std::uint64_t value = 0;

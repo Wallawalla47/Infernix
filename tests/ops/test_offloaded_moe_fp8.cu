@@ -4,15 +4,16 @@
 // Records are random E4M3FN codes (no NaN) with random positive BF16 tile scales spanning several
 // binades, in a pinned host bank, some copied into device frames whose pitch exceeds the record
 // stride. Misses are read zero-copy, staged through 3 or 64 slots, forked, or computed by the CPU
-// route through the miss service; calls of 1, 3, 9, 40 and 300 columns. Oracle: each routed
-// (column, expert) pair on the host by the scalar reference of ops/fp8_block/fp8_exact.h (x and h
-// A16-encoded, gate/up rounded to BF16, SwiGLU, the down rows); that reference is itself checked
+// route through the miss service; calls of 1, 3, 9, 40 and 300 columns, at both geometries the bank
+// format has routes at (moe::fp8_shape: Flash-Next's 2560 / 640 and Qwen4-35B-A3B's 2048 / 512). Oracle:
+// each routed (column, expert) pair on the host by the scalar reference of ops/fp8_block/fp8_exact.h (x
+// and h A16-encoded, gate/up rounded to BF16, SwiGLU, the down rows); that reference is itself checked
 // on sampled rows against an independent bignum sum of decoded values. Every output must be
 // bit-equal in every configuration. Calls of 40 and 300 columns run the tensor-core tiles for jobs
 // of more than 8 columns.
 //
-// `--bench [tokens]` times one layer's expert call of a prefill chunk (512 experts, top-10, every
-// record resident) instead.
+// `--bench [tokens] [35b]` times one layer's expert call of a prefill chunk (512 experts, top-10, every
+// record resident; with 35b, Qwen4-35B-A3B's geometry with 256 experts, top-8) instead.
 
 #include "ops/op_family.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -60,21 +61,36 @@ template <class T> T* device_copy(const std::vector<T>& v) {
     return p;
 }
 
-constexpr int H = moe::kHidden, I = moe::kIntermediate, T = fp8::kTile;
-constexpr std::size_t kGate   = static_cast<std::size_t>(I) * H;
-constexpr int kGateTiles      = (I / T) * (H / T);
-constexpr std::uint64_t kRecord = 3 * kGate + 3ULL * kGateTiles * 2;
+constexpr int T = fp8::kTile;
+
+// The bank geometry under test: H, I, one gate/up matrix's bytes and tiles, and the record's bytes.
+struct Geometry {
+    moe::ExpertShape shape;
+    int H, I;
+    std::size_t kGate;
+    int kGateTiles;
+    std::uint64_t kRecord;
+    const char* name;
+};
+Geometry geometry(const moe::ExpertShape& shape, const char* name) {
+    Geometry g{shape, shape.hidden, shape.intermediate, 0, 0, 0, name};
+    g.kGate      = static_cast<std::size_t>(g.I) * g.H;
+    g.kGateTiles = (g.I / T) * (g.H / T);
+    g.kRecord    = 3 * g.kGate + 3ULL * g.kGateTiles * 2;
+    return g;
+}
 
 // A random record: codes without NaN, BF16 scales 2^-14..2^-7 (mantissas random), so a row's tile
 // exponents differ by up to 7 binades.
-void random_record(std::mt19937& rng, std::uint8_t* r) {
+void random_record(const Geometry& g, std::mt19937& rng, std::uint8_t* r) {
+    const std::size_t kGate = g.kGate;
     for (std::size_t i = 0; i < 3 * kGate; ++i) {
         auto c = static_cast<std::uint8_t>(rng());
         if ((c & 0x7F) == 0x7F) { c ^= 0x01; }
         r[i] = c;
     }
     auto* s = reinterpret_cast<std::uint16_t*>(r + 3 * kGate);
-    for (int t = 0; t < 3 * kGateTiles; ++t) {
+    for (int t = 0; t < 3 * g.kGateTiles; ++t) {
         const int exponent = 127 - 14 + static_cast<int>(rng() % 8);
         s[t]               = static_cast<std::uint16_t>((exponent << 7) | (rng() & 0x7F));
     }
@@ -96,7 +112,9 @@ std::uint16_t row_output(const std::uint8_t* codes, const std::uint16_t* tiles, 
 }
 
 // The exact expert on the host.
-std::vector<std::uint16_t> expert(const std::uint8_t* record, const std::uint16_t* xv) {
+std::vector<std::uint16_t> expert(const Geometry& g, const std::uint8_t* record, const std::uint16_t* xv) {
+    const int H = g.H, I = g.I, kGateTiles = g.kGateTiles;
+    const std::size_t kGate = g.kGate;
     const auto* s = reinterpret_cast<const std::uint16_t*>(record + 3 * kGate);
     int ex = 0;
     const auto x = encode(xv, H, ex);
@@ -183,9 +201,11 @@ float bignum_row(const std::uint8_t* codes, const std::uint16_t* tiles, const st
     return sum.to_float(lowest + emax - 290);
 }
 
-void check_reference(std::mt19937& rng) {
-    std::vector<std::uint8_t> record(kRecord);
-    random_record(rng, record.data());
+void check_reference(const Geometry& g, std::mt19937& rng) {
+    const int H = g.H, I = g.I;
+    const std::size_t kGate = g.kGate;
+    std::vector<std::uint8_t> record(g.kRecord);
+    random_record(g, rng, record.data());
     std::normal_distribution<float> n(0.0F, 1.0F);
     std::vector<std::uint16_t> xv(H);
     for (auto& v : xv) { v = canon::f32_to_bf16_rn(n(rng)); }
@@ -200,17 +220,21 @@ void check_reference(std::mt19937& rng) {
         const float big = bignum_row(record.data() + static_cast<std::size_t>(i) * H, tiles, x.data(), H, emax);
         bad += std::memcmp(&ref, &big, 4) != 0;
     }
-    check(bad == 0, "the scalar FP8 reference differs from the bignum sum of decoded values");
+    char what[128];
+    std::snprintf(what, sizeof what, "%s: the scalar FP8 reference differs from the bignum sum of decoded values", g.name);
+    check(bad == 0, what);
 }
 
-void run(int columns, std::mt19937& rng) {
+void run(const Geometry& g, int columns, std::mt19937& rng) {
+    const int H = g.H, I = g.I;
+    const std::uint64_t kRecord = g.kRecord;
     constexpr int experts = 24, top_k = 4;
     const std::uint64_t stride = (kRecord + 4095) / 4096 * 4096;
     const std::uint64_t pitch  = stride + 8192; // the frame pool's pitch exceeds the record stride
     std::uint8_t* host = nullptr;
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * experts, cudaHostAllocMapped), "cudaHostAlloc");
     std::memset(host, 0, stride * experts);
-    for (int e = 0; e < experts; ++e) { random_record(rng, host + e * stride); }
+    for (int e = 0; e < experts; ++e) { random_record(g, rng, host + e * stride); }
     std::uint8_t* host_device = nullptr;
     cuda_check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_device), host, 0), "cudaHostGetDevicePointer");
     std::vector<std::int32_t> frames(experts, -1);
@@ -260,7 +284,7 @@ void run(int columns, std::mt19937& rng) {
             for (int i = next++; i < columns * top_k; i = next++) {
                 const int t = i / top_k;
                 const int e = ids[static_cast<std::size_t>(i)];
-                const auto y = expert(host + e * stride, &x[static_cast<std::size_t>(t) * H]);
+                const auto y = expert(g, host + e * stride, &x[static_cast<std::size_t>(t) * H]);
                 std::memcpy(&expected[static_cast<std::size_t>(i) * H], y.data(), H * sizeof(std::uint16_t));
             }
         };
@@ -273,7 +297,7 @@ void run(int columns, std::mt19937& rng) {
     std::uint8_t* d_staging = nullptr;
     cuda_check(cudaMalloc(&d_staging, pitch * 64), "cudaMalloc");
     void* d_workspace = nullptr;
-    cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(infernix::ops::offloaded_moe::kFlashNextShape, max_jobs, top_k * columns, columns,
+    cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(g.shape, max_jobs, top_k * columns, columns,
                                                                                   moe::ExpertActivation::kA16)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
@@ -294,7 +318,7 @@ void run(int columns, std::mt19937& rng) {
                                        .down_row_bytes = static_cast<std::uint32_t>(I)};
     moe::CpuMissService service({{.records = host, .record_stride = stride, .scales = no_scales.data(), .ggml = format}},
                                 {.workers = 4, .max_jobs = 8, .max_columns = 64, .pcie_divisor = 2, .cpus = {},
-                                 .activation = moe::ExpertActivation::kA16});
+                                 .activation = moe::ExpertActivation::kA16, .shape = g.shape});
 
     struct Config {
         int slots;
@@ -323,6 +347,7 @@ void run(int columns, std::mt19937& rng) {
                                               .staging_base  = config.slots > 0 ? d_staging : nullptr,
                                               .staging_slots = config.slots};
         source.activation   = moe::ExpertActivation::kA16;
+        source.shape        = g.shape;
         source.frame_stride = pitch;
         source.ggml         = {.gate_up_format = QType::FP8_E4M3FN_B128,
                                .down_format    = QType::FP8_E4M3FN_B128,
@@ -349,17 +374,18 @@ void run(int columns, std::mt19937& rng) {
         infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr);
         cuda_check(cudaDeviceSynchronize(), "moe_experts");
         if (config.cpu) {
-            char none[128];
-            std::snprintf(none, sizeof none, "fp8 experts at %d columns, %s: the CPU served no expert", columns, config.name);
+            char none[160];
+            std::snprintf(none, sizeof none, "%s fp8 experts at %d columns, %s: the CPU served no expert", g.name, columns,
+                          config.name);
             check(infernix::test::served_experts_past(service, served) > served, none);
         }
         std::vector<std::uint16_t> actual(expected.size());
         cuda_check(cudaMemcpy(actual.data(), d_out, actual.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "cudaMemcpy");
         std::size_t bad = 0;
         for (std::size_t i = 0; i < actual.size(); ++i) { bad += actual[i] != expected[i]; }
-        char what[160];
-        std::snprintf(what, sizeof what, "fp8 experts at %d columns, %s: %zu of %zu outputs differ", columns, config.name,
-                      bad, actual.size());
+        char what[192];
+        std::snprintf(what, sizeof what, "%s fp8 experts at %d columns, %s: %zu of %zu outputs differ", g.name, columns,
+                      config.name, bad, actual.size());
         check(bad == 0, what);
     }
     cudaFree(d_out);
@@ -381,14 +407,16 @@ void run(int columns, std::mt19937& rng) {
     for (auto e : split_events) { cudaEventDestroy(e); }
 }
 
-// --bench: one prefill chunk of the real geometry (512 experts, top-10, 4,096 tokens: about 80
-// columns per expert) with every record resident (16 random records repeated), timed over
-// repeated moe_experts calls.
-void bench(int columns, std::mt19937& rng) {
-    constexpr int experts = 512, top_k = 10, distinct = 16, reps = 5;
+// --bench: one prefill chunk of a real geometry (Flash-Next: 512 experts, top-10, 4,096 tokens: about 80
+// columns per expert; Qwen4-35B-A3B: 256 experts, top-8) with every record resident (16 random records
+// repeated), timed over repeated moe_experts calls.
+void bench(const Geometry& g, int experts, int top_k, int columns, std::mt19937& rng) {
+    const int H = g.H, I = g.I;
+    const std::uint64_t kRecord = g.kRecord;
+    constexpr int distinct = 16, reps = 5;
     const std::uint64_t stride = (kRecord + 4095) / 4096 * 4096;
     std::vector<std::uint8_t> records(stride * distinct, 0);
-    for (int e = 0; e < distinct; ++e) { random_record(rng, records.data() + e * stride); }
+    for (int e = 0; e < distinct; ++e) { random_record(g, rng, records.data() + e * stride); }
     std::uint8_t* d_frames_base = nullptr;
     cuda_check(cudaMalloc(&d_frames_base, stride * experts), "cudaMalloc");
     for (int e = 0; e < experts; ++e) {
@@ -418,7 +446,7 @@ void bench(int columns, std::mt19937& rng) {
     for (auto& v : x) { v = canon::f32_to_bf16_rn(n(rng)); }
     auto* d_x = device_copy(x);
     void* d_workspace = nullptr;
-    cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(infernix::ops::offloaded_moe::kFlashNextShape, experts, top_k * columns, columns,
+    cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(g.shape, experts, top_k * columns, columns,
                                                                                   moe::ExpertActivation::kA16)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
@@ -430,9 +458,11 @@ void bench(int columns, std::mt19937& rng) {
                                           .record_stride = stride, .scales = d_scales, .staging_base = nullptr,
                                           .staging_slots = 0};
     source.activation   = moe::ExpertActivation::kA16;
+    source.shape        = g.shape;
     source.frame_stride = stride;
     source.ggml         = {.gate_up_format = QType::FP8_E4M3FN_B128, .down_format = QType::FP8_E4M3FN_B128,
-                           .gate_row_bytes = H, .down_row_bytes = I, .record_bytes = (kRecord + 15) / 16 * 16};
+                           .gate_row_bytes = static_cast<std::uint32_t>(H), .down_row_bytes = static_cast<std::uint32_t>(I),
+                           .record_bytes = (kRecord + 15) / 16 * 16};
     Tensor tx(d_x, DType::BF16, {H, columns});
     Tensor out(d_out, DType::BF16, {H, top_k * columns});
     cudaEvent_t start, stop;
@@ -447,7 +477,7 @@ void bench(int columns, std::mt19937& rng) {
     cuda_check(cudaEventElapsedTime(&ms, start, stop), "event");
     ms /= reps;
     const double macs = static_cast<double>(top_k) * columns * 3.0 * I * H;
-    std::printf("fp8 experts x %d tokens: %8.3f ms per layer call, %6.1f effective TOPS\n", columns, ms,
+    std::printf("%s fp8 experts x %d tokens: %8.3f ms per layer call, %6.1f effective TOPS\n", g.name, columns, ms,
                 2.0 * macs / (ms * 1e-3) / 1e12);
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
@@ -462,21 +492,26 @@ void bench(int columns, std::mt19937& rng) {
 
 INFERNIX_OP_TEST(offloaded_moe_fp8) {
     std::mt19937 rng(20261011);
+    const Geometry flash_next = geometry(moe::kFlashNextShape, "Flash-Next");
+    const Geometry qwen4_35b  = geometry(moe::kQwen4_35BShape, "Qwen4-35B-A3B");
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         try {
-            bench(argc > 2 ? std::atoi(argv[2]) : 4096, rng);
+            const bool q35 = argc > 3 && std::strcmp(argv[3], "35b") == 0;
+            bench(q35 ? qwen4_35b : flash_next, q35 ? 256 : 512, q35 ? 8 : 10, argc > 2 ? std::atoi(argv[2]) : 4096, rng);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "bench: %s\n", e.what());
             return 1;
         }
         return 0;
     }
-    check_reference(rng);
-    for (const int columns : {1, 3, 9, 40, 300}) { run(columns, rng); }
+    for (const Geometry* g : {&flash_next, &qwen4_35b}) {
+        check_reference(*g, rng);
+        for (const int columns : {1, 3, 9, 40, 300}) { run(*g, columns, rng); }
+    }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d fp8 expert checks failed\n", g_failures);
         return 1;
     }
-    std::printf("fp8 experts: every width and placement bit-equal to the exact host expert\n");
+    std::printf("fp8 experts: every geometry, width and placement bit-equal to the exact host expert\n");
     return 0;
 }

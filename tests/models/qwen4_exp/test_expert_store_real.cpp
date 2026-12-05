@@ -10,6 +10,7 @@
 #include "core/device.h"
 #include "core/direct_read_queue.h"
 #include "core/ggml_format.h"
+#include "models/qwen4_exp/config.h"
 #include "runtime/expert_offload/expert_store.h"
 
 #include <algorithm>
@@ -60,7 +61,9 @@ int main() {
         artifact::Reader reader(path);
         std::uint32_t layers = 0;
         while (reader.directory().bindings.contains(bank_name(layers))) { ++layers; }
-        check(layers == 48, "48 MoE layers");
+        const auto model_layers = models::qwen4_exp::parse_config(reader.directory(), {}).text.num_hidden_layers;
+        check(layers > 0 && layers == model_layers,
+              "a MoE bank for each of the config's " + std::to_string(model_layers) + " layers");
 
         // Every bank streamed: the store over all layers, with the scale tails read here.
         artifact::Binder streamed_binder(reader);

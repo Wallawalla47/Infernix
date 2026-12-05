@@ -14,9 +14,21 @@ namespace {
 
 using fp8b128::kTile;
 
-constexpr std::size_t kGateBytes   = static_cast<std::size_t>(kIntermediate) * kHidden;
-constexpr std::size_t kScaleOffset = 3 * kGateBytes;
-constexpr int kGateTiles           = (kIntermediate / kTile) * (kHidden / kTile); // per matrix
+// A record's matrices at `shape` (fp8_shape): each gate/up matrix's bytes, where the tile scales start, and the
+// tiles of one gate/up matrix.
+struct Fp8Record {
+    std::size_t gate_bytes;
+    std::size_t scale_offset;
+    int gate_tiles;
+
+    explicit Fp8Record(const ExpertShape& shape)
+        : gate_bytes(static_cast<std::size_t>(shape.intermediate) * static_cast<std::size_t>(shape.hidden)),
+          scale_offset(3 * gate_bytes), gate_tiles((shape.intermediate / kTile) * (shape.hidden / kTile)) {
+        if (!fp8_shape(shape)) {
+            throw std::invalid_argument("offloaded_moe fp8: block-FP8 experts have no CPU route at this geometry");
+        }
+    }
+};
 
 // Exact R of rows [row_begin, row_end) of a [rows, k] block-FP8 matrix (codes row-major; its tile
 // scales [rows / 128][k / 128]) against `ncols` encoded columns: r[(row - row_begin) * ncols + c],
@@ -326,7 +338,8 @@ public:
     }
 
 private:
-    static constexpr int kMaxSlices = kHidden / 32;
+    static constexpr int kMaxSlices = kHidden / 32; // Flash-Next's, the widest fp8_shape
+    static_assert(kQwen4_35BShape.hidden <= kHidden && kQwen4_35BShape.intermediate <= kHidden);
     CpuIsa isa_;
     const CpuLimbSlice* const* columns_;
 #if defined(INFERNIX_CPU_X86)
@@ -345,17 +358,18 @@ thread_local PairSlice Columns::pair_storage_[kMaxColumns * (kMaxSlices / 2)];
 
 } // namespace
 
-void fp8_gate_up(CpuIsa isa, const std::uint8_t* record, const CpuLimbSlice* const* x, const int* x_emax, int ncols,
-                 int i_begin, int i_end, std::uint16_t* const* h) {
+void fp8_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const CpuLimbSlice* const* x,
+                 const int* x_emax, int ncols, int i_begin, int i_end, std::uint16_t* const* h) {
     constexpr int kUnit = 16;
     exact::I128 g[kUnit * kMaxColumns], u[kUnit * kMaxColumns];
     int ge[kUnit], ue[kUnit];
-    const auto* scales = reinterpret_cast<const std::uint16_t*>(record + kScaleOffset);
-    const Columns columns(isa, x, ncols, kHidden / 32);
+    const Fp8Record layout(shape);
+    const auto* scales = reinterpret_cast<const std::uint16_t*>(record + layout.scale_offset);
+    const Columns columns(isa, x, ncols, shape.hidden / 32);
     for (int i0 = i_begin; i0 < i_end; i0 += kUnit) {
         const int i1 = std::min(i_end, i0 + kUnit);
-        columns.row_sums(record, scales, kHidden, i0, i1, ncols, g, ge);
-        columns.row_sums(record + kGateBytes, scales + kGateTiles, kHidden, i0, i1, ncols, u, ue);
+        columns.row_sums(record, scales, shape.hidden, i0, i1, ncols, g, ge);
+        columns.row_sums(record + layout.gate_bytes, scales + layout.gate_tiles, shape.hidden, i0, i1, ncols, u, ue);
         for (int c = 0; c < ncols; ++c) {
             std::uint16_t gate[kUnit], value[kUnit];
             for (int i = i0; i < i1; ++i) {
@@ -368,16 +382,17 @@ void fp8_gate_up(CpuIsa isa, const std::uint8_t* record, const CpuLimbSlice* con
     }
 }
 
-void fp8_down(CpuIsa isa, const std::uint8_t* record, const CpuLimbSlice* const* h, const int* h_emax, int ncols,
-              int row_begin, int row_end, std::uint16_t* const* y) {
+void fp8_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const CpuLimbSlice* const* h,
+              const int* h_emax, int ncols, int row_begin, int row_end, std::uint16_t* const* y) {
     constexpr int kRows = 32;
     exact::I128 r[kRows * kMaxColumns];
     int e[kRows];
-    const auto* scales = reinterpret_cast<const std::uint16_t*>(record + kScaleOffset) + 2 * kGateTiles;
-    const Columns columns(isa, h, ncols, kIntermediate / 32);
+    const Fp8Record layout(shape);
+    const auto* scales = reinterpret_cast<const std::uint16_t*>(record + layout.scale_offset) + 2 * layout.gate_tiles;
+    const Columns columns(isa, h, ncols, shape.intermediate / 32);
     for (int r0 = row_begin; r0 < row_end; r0 += kRows) {
         const int r1 = std::min(row_end, r0 + kRows);
-        columns.row_sums(record + 2 * kGateBytes, scales, kIntermediate, r0, r1, ncols, r, e);
+        columns.row_sums(record + 2 * layout.gate_bytes, scales, shape.intermediate, r0, r1, ncols, r, e);
         for (int row = r0; row < r1; ++row) {
             for (int c = 0; c < ncols; ++c) {
                 y[c][row] = fp8b128::output_bf16(r[static_cast<std::size_t>(row - r0) * ncols + c], e[row - r0], h_emax[c]);

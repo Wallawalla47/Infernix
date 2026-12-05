@@ -89,19 +89,38 @@ __device__ __forceinline__ std::int64_t fp8_slice(const Fp8Slice& d, const std::
     return p;
 }
 
-// The record's tile scales: gate, up (each [I/128][H/128]) and down ([H/128][I/128]).
-__device__ __forceinline__ const std::uint16_t* fp8_scales(const std::uint8_t* record) {
-    return reinterpret_cast<const std::uint16_t*>(record + 3 * static_cast<std::size_t>(moe::kIntermediate) * moe::kHidden);
-}
-constexpr int kFp8GateTiles = (moe::kIntermediate / kFp8Tile) * (moe::kHidden / kFp8Tile);
+// The kernels below are instantiated per bank geometry G (moe::fp8_shape: Flash-Next's 2560 / 640 and
+// Qwen4-35B-A3B's 2048 / 512); x limb rows are A16Planes<G>::kXRowBytes apart, h rows A16Planes<G>::kHRowElements.
+template <class G>
+struct Fp8Geometry {
+    static constexpr int kXSlices   = G::kHidden / 32;       // 32-element slices of an x column
+    static constexpr int kHSlices   = G::kIntermediate / 32; // and of an h column
+    static constexpr int kXTiles    = G::kHidden / kFp8Tile; // scale tiles along a gate/up row
+    static constexpr int kHTiles    = G::kIntermediate / kFp8Tile; // and along a down row
+    static constexpr int kGateTiles = (G::kIntermediate / kFp8Tile) * kXTiles; // per gate or up matrix
+    static constexpr std::size_t kMatrixBytes = static_cast<std::size_t>(G::kIntermediate) * G::kHidden;
+    static_assert(G::kHidden % kFp8Tile == 0 && G::kIntermediate % kFp8Tile == 0,
+                  "a block-FP8 matrix is whole 128 x 128 scale tiles");
+    static_assert(kXSlices * ggml::fast::kSliceWords * 4 == moe::wide::A16Planes<G>::kXRowBytes &&
+                      kHSlices * ggml::fast::kSliceWords * 4 == moe::wide::A16Planes<G>::kHRowBytes,
+                  "the limb columns fill the A16 x and h rows exactly");
+};
 
+// The record's tile scales: gate, up (each [I/128][H/128]) and down ([H/128][I/128]).
+template <class G>
+__device__ __forceinline__ const std::uint16_t* fp8_scales(const std::uint8_t* record) {
+    return reinterpret_cast<const std::uint16_t*>(record + 3 * Fp8Geometry<G>::kMatrixBytes);
+}
+
+template <class G>
 __global__ void __launch_bounds__(kGgmlThreads)
     gate_up_kernel_fp8(const std::uint8_t* __restrict__ x_limbs, const std::int32_t* __restrict__ x_emax,
                        MoeDispatch dispatch, MoeExpertSource source, int top_k,
                        const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ cpu_flags,
                        int job_base, std::uint16_t* __restrict__ h_plane, PassPhase phase, int narrow_max) {
-    constexpr int C     = kGgmlColumns;
-    constexpr int kTiles = moe::kHidden / kFp8Tile; // 20 per row
+    using F              = Fp8Geometry<G>;
+    constexpr int C      = kGgmlColumns;
+    constexpr int kTiles = F::kXTiles; // 20 per row at Flash-Next's geometry
     const int job       = job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (cpu_flags != nullptr && cpu_flags[job] != 0)) { return; }
     const int expert = dispatch.jobs[job];
@@ -112,8 +131,8 @@ __global__ void __launch_bounds__(kGgmlThreads)
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int part = lane % 16, up = lane / 16;
     const int i    = blockIdx.x * kGgmlGateUpUnits + warp; // intermediate
-    const std::uint8_t* row = record + (static_cast<std::size_t>(up) * moe::kIntermediate + i) * moe::kHidden;
-    const std::uint16_t* tiles = fp8_scales(record) + up * kFp8GateTiles + (i / kFp8Tile) * kTiles;
+    const std::uint8_t* row = record + (static_cast<std::size_t>(up) * G::kIntermediate + i) * G::kHidden;
+    const std::uint16_t* tiles = fp8_scales<G>(record) + up * F::kGateTiles + (i / kFp8Tile) * kTiles;
     const int e_min = fp8b128::min_exponent(tiles, kTiles);
     __shared__ std::uint32_t digits[256];
     load_fp8_digits(digits);
@@ -127,10 +146,10 @@ __global__ void __launch_bounds__(kGgmlThreads)
         for (int c = 0; c < C; ++c) {
             tokens[c] = c < n ? dispatch.entries[first + pass + c] / top_k : 0;
             xs[c]     = reinterpret_cast<const std::int32_t*>(x_limbs + static_cast<std::size_t>(tokens[c]) *
-                                                                       moe::wide::kA16XRowBytes);
+                                                                       moe::wide::A16Planes<G>::kXRowBytes);
         }
         ggml::I128 acc[C];
-        for (int s = part; s < kGgmlXSlices; s += 16) {
+        for (int s = part; s < F::kXSlices; s += 16) {
             const std::uint16_t scale = tiles[s * 32 / kFp8Tile];
             const Fp8Slice ws         = fp8_decode(row + s * 32, digits);
 #pragma unroll
@@ -147,7 +166,7 @@ __global__ void __launch_bounds__(kGgmlThreads)
                 const std::uint16_t y     = fp8b128::output_bf16(acc[c], e_min, x_emax[tokens[c]]);
                 const std::uint16_t other = static_cast<std::uint16_t>(__shfl_xor_sync(0xFFFFFFFFU, y, 16));
                 if (lane == 0) {
-                    h_plane[static_cast<std::size_t>(first + pass + c) * moe::wide::kA16HRowElements + i] =
+                    h_plane[static_cast<std::size_t>(first + pass + c) * moe::wide::A16Planes<G>::kHRowElements + i] =
                         canon::swiglu_bf16(y, other);
                 }
             }
@@ -155,14 +174,16 @@ __global__ void __launch_bounds__(kGgmlThreads)
     }
 }
 
+template <class G>
 __global__ void __launch_bounds__(kGgmlThreads)
     down_kernel_fp8(MoeDispatch dispatch, MoeExpertSource source, int hidden,
                     const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ cpu_flags,
                     int job_base, const std::uint16_t* __restrict__ h_plane, bf16* __restrict__ outputs, PassPhase phase,
                     int narrow_max) {
+    using F              = Fp8Geometry<G>;
     constexpr int C      = kGgmlColumns;
-    constexpr int kTiles = moe::kIntermediate / kFp8Tile; // 5 per row
-    __shared__ __align__(16) std::int32_t limbs[C][kGgmlHSlices * ggml::fast::kSliceWords];
+    constexpr int kTiles = F::kHTiles; // 5 per row at Flash-Next's geometry
+    __shared__ __align__(16) std::int32_t limbs[C][F::kHSlices * ggml::fast::kSliceWords];
     __shared__ int emax[C];
     const int job = job_base + static_cast<int>(blockIdx.y);
     // A programmatic dependent of the gate/up pass (down_kernel's PDL contract): only h_plane is read
@@ -186,29 +207,29 @@ __global__ void __launch_bounds__(kGgmlThreads)
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int part = lane % kGgmlDownLanes;
     const int row  = blockIdx.x * kGgmlDownRows + threadIdx.x / kGgmlDownLanes;
-    const std::uint8_t* w = record + 2 * static_cast<std::size_t>(moe::kIntermediate) * moe::kHidden +
-                            static_cast<std::size_t>(row) * moe::kIntermediate;
-    const std::uint16_t* tiles = fp8_scales(record) + 2 * kFp8GateTiles + (row / kFp8Tile) * kTiles;
+    const std::uint8_t* w = record + 2 * F::kMatrixBytes + static_cast<std::size_t>(row) * G::kIntermediate;
+    const std::uint16_t* tiles = fp8_scales<G>(record) + 2 * F::kGateTiles + (row / kFp8Tile) * kTiles;
     const int e_min = fp8b128::min_exponent(tiles, kTiles);
     for (int pass = 0; pass < count; pass += C) {
         const int n = min(C, count - pass);
         // Warp c encodes column c's h: its exponent (a warp maximum), then its limbs.
         if (warp < n) {
-            const std::uint16_t* h = h_plane + static_cast<std::size_t>(first + pass + warp) * moe::wide::kA16HRowElements;
+            const std::uint16_t* h =
+                h_plane + static_cast<std::size_t>(first + pass + warp) * moe::wide::A16Planes<G>::kHRowElements;
             unsigned key = 0;
-            for (int j = lane; j < moe::kIntermediate; j += 32) { key = max(key, static_cast<unsigned>(h[j] & 0x7FFFU)); }
+            for (int j = lane; j < G::kIntermediate; j += 32) { key = max(key, static_cast<unsigned>(h[j] & 0x7FFFU)); }
             key = __reduce_max_sync(0xFFFFFFFFU, key);
             const int e = key >= 0x7F80U ? canon::kA16NonFinite : max(static_cast<int>(key >> 7), 1);
             if (lane == 0) { emax[warp] = e; }
             const auto value = [&](int j) { return e == canon::kA16NonFinite ? 0 : canon::a16_value(h[j], e); };
-            for (int g = lane; g < moe::kIntermediate / 4; g += 32) {
+            for (int g = lane; g < G::kIntermediate / 4; g += 32) {
                 (void)ggml::fast::store_group(limbs[warp], g, value(4 * g), value(4 * g + 1), value(4 * g + 2),
                                               value(4 * g + 3));
             }
         }
         __syncthreads();
         ggml::I128 acc[C];
-        for (int s = part; s < kGgmlHSlices; s += kGgmlDownLanes) {
+        for (int s = part; s < F::kHSlices; s += kGgmlDownLanes) {
             const std::uint16_t scale = tiles[s * 32 / kFp8Tile];
             const Fp8Slice ws         = fp8_decode(w + s * 32, digits);
 #pragma unroll
@@ -390,11 +411,14 @@ __device__ __forceinline__ void compute(Shared& sm, RowOf row_of, int slices, Co
 
 } // namespace fp8t
 
+template <class G>
 __global__ void __launch_bounds__(fp8t::kThreads, 3)
     gate_up_tile_fp8(const std::uint8_t* __restrict__ x_limbs, const std::int32_t* __restrict__ x_emax,
                      MoeDispatch dispatch, MoeExpertSource source, int top_k,
                      const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
                      const std::int32_t* __restrict__ first_tile, int job_base, int jobs, std::uint16_t* __restrict__ h_plane) {
+    using F = Fp8Geometry<G>;
+    static_assert(F::kXSlices % 4 == 0, "fp8t::compute takes whole scale tiles");
     __shared__ fp8t::Shared sm;
     GgmlTile tl;
     if (!ggml_tile_of(dispatch, tiles, first_tile, job_base, jobs, tl)) { return; }
@@ -404,19 +428,20 @@ __global__ void __launch_bounds__(fp8t::kThreads, 3)
     if (record == nullptr) { return; }
     const int i0 = static_cast<int>(blockIdx.x) * 16; // the CTA's 16 intermediates: their gate rows, then up rows
     const auto row_of = [&](int r) {
-        return record + (static_cast<std::size_t>(r < 16 ? 0 : moe::kIntermediate) + i0 + r % 16) * moe::kHidden;
+        return record + (static_cast<std::size_t>(r < 16 ? 0 : G::kIntermediate) + i0 + r % 16) * G::kHidden;
     };
     const auto token = [&](int c) { return dispatch.entries[tl.first + min(tl.column0 + c, tl.count - 1)] / top_k; };
     const auto limbs = [&](int c) {
-        return reinterpret_cast<const std::int32_t*>(x_limbs + static_cast<std::size_t>(token(c)) * moe::wide::kA16XRowBytes);
+        return reinterpret_cast<const std::int32_t*>(x_limbs +
+                                                     static_cast<std::size_t>(token(c)) * moe::wide::A16Planes<G>::kXRowBytes);
     };
     const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
     const bool up = warp >= 2; // warps 2-3 hold the up rows
-    constexpr int kTiles = moe::kHidden / kFp8Tile;
-    const std::uint16_t* scales = fp8_scales(record) + (up ? kFp8GateTiles : 0) + (i0 / kFp8Tile) * kTiles;
+    constexpr int kTiles = F::kXTiles;
+    const std::uint16_t* scales = fp8_scales<G>(record) + (up ? F::kGateTiles : 0) + (i0 / kFp8Tile) * kTiles;
     const int e_min = fp8b128::min_exponent(scales, kTiles);
     ggml::I128 acc[2][4];
-    fp8t::compute(sm, row_of, kGgmlXSlices, limbs, [&](int kt) { return scales[kt]; }, e_min, acc);
+    fp8t::compute(sm, row_of, F::kXSlices, limbs, [&](int kt) { return scales[kt]; }, e_min, acc);
     const int g = lane / 4, t = lane % 4, wn = warp % 2;
     if (up) {
 #pragma unroll
@@ -437,20 +462,23 @@ __global__ void __launch_bounds__(fp8t::kThreads, 3)
                 const int r = g + 8 * (q >> 1), c = 16 * wn + 8 * nt + 2 * t + (q & 1);
                 if (tl.column0 + c < tl.count) {
                     const std::uint16_t y = fp8b128::output_bf16(acc[nt][q], e_min, x_emax[token(c)]);
-                    h_plane[static_cast<std::size_t>(tl.first + tl.column0 + c) * moe::wide::kA16HRowElements + i0 + r] =
-                        canon::swiglu_bf16(y, sm.up[r][c]);
+                    h_plane[static_cast<std::size_t>(tl.first + tl.column0 + c) * moe::wide::A16Planes<G>::kHRowElements +
+                            i0 + r] = canon::swiglu_bf16(y, sm.up[r][c]);
                 }
             }
         }
     }
 }
 
+template <class G>
 __global__ void __launch_bounds__(fp8t::kThreads, 3)
     down_tile_fp8(MoeDispatch dispatch, MoeExpertSource source, int hidden,
                   const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ tiles,
                   const std::int32_t* __restrict__ first_tile, int job_base, int jobs,
                   const std::uint16_t* __restrict__ h_plane, const std::int32_t* __restrict__ h_emax,
                   bf16* __restrict__ outputs) {
+    using F = Fp8Geometry<G>;
+    static_assert(F::kHSlices % 4 == 0, "fp8t::compute takes whole scale tiles");
     __shared__ fp8t::Shared sm;
     GgmlTile tl;
     if (!ggml_tile_of(dispatch, tiles, first_tile, job_base, jobs, tl)) { return; }
@@ -459,17 +487,18 @@ __global__ void __launch_bounds__(fp8t::kThreads, 3)
     const std::uint8_t* record = job_records[tl.job];
     if (record == nullptr) { return; }
     const int row0 = static_cast<int>(blockIdx.x) * fp8t::kRows;
-    const std::uint8_t* down = record + 2 * static_cast<std::size_t>(moe::kIntermediate) * moe::kHidden;
-    const auto row_of = [&](int r) { return down + static_cast<std::size_t>(row0 + r) * moe::kIntermediate; };
+    const std::uint8_t* down = record + 2 * F::kMatrixBytes;
+    const auto row_of = [&](int r) { return down + static_cast<std::size_t>(row0 + r) * G::kIntermediate; };
     const auto entry  = [&](int c) { return tl.first + min(tl.column0 + c, tl.count - 1); };
     const auto limbs  = [&](int c) {
-        return reinterpret_cast<const std::int32_t*>(h_plane + static_cast<std::size_t>(entry(c)) * moe::wide::kA16HRowElements);
+        return reinterpret_cast<const std::int32_t*>(h_plane +
+                                                     static_cast<std::size_t>(entry(c)) * moe::wide::A16Planes<G>::kHRowElements);
     };
-    constexpr int kTiles = moe::kIntermediate / kFp8Tile;
-    const std::uint16_t* scales = fp8_scales(record) + 2 * kFp8GateTiles + (row0 / kFp8Tile) * kTiles;
+    constexpr int kTiles = F::kHTiles;
+    const std::uint16_t* scales = fp8_scales<G>(record) + 2 * F::kGateTiles + (row0 / kFp8Tile) * kTiles;
     const int e_min = fp8b128::min_exponent(scales, kTiles);
     ggml::I128 acc[2][4];
-    fp8t::compute(sm, row_of, kGgmlHSlices, limbs, [&](int kt) { return scales[kt]; }, e_min, acc);
+    fp8t::compute(sm, row_of, F::kHSlices, limbs, [&](int kt) { return scales[kt]; }, e_min, acc);
     const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
     const int g = lane / 4, t = lane % 4, wm = warp / 2, wn = warp % 2;
 #pragma unroll
@@ -499,27 +528,33 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
     }
     auto* h_plane        = reinterpret_cast<std::uint16_t*>(layout.h_rows);
     const int narrow_max = entries > 0 ? moe::kMaxColumns : std::numeric_limits<int>::max();
-    if (part != PassPart::Down) {
-        gate_up_kernel_fp8<<<dim3(moe::kIntermediate / kGgmlGateUpUnits, jobs), kGgmlThreads, 0, stream>>>(
-            layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, flags, base, h_plane, phase, narrow_max);
-        check_launch("fp8 gate/up");
-    }
-    if (part == PassPart::GateUp) { return; }
-    CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
-                                {dim3(moe::kHidden / kGgmlDownRows, jobs), dim3(kGgmlThreads), 0, stream},
-                                down_kernel_fp8, dispatch, source, static_cast<int>(moe::kHidden), job_records,
-                                flags, base, static_cast<const std::uint16_t*>(h_plane), outputs, phase, narrow_max));
-    if (entries == 0) { return; }
-    const unsigned tile_bound = static_cast<unsigned>(jobs + (entries + kGgmlTileColumns - 1) / kGgmlTileColumns);
-    gate_up_tile_fp8<<<dim3(moe::kIntermediate / 16, tile_bound, 2), fp8t::kThreads, 0, stream>>>(
-        layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs,
-        h_plane);
-    check_launch("fp8 gate/up tiles");
-    encode_h_ggml<<<ggml_encode_h_ctas(), kThreads, 0, stream>>>(dispatch, layout.tiles, layout.pass_tiles, base,
-                                                                         jobs, h_plane, layout.h_emax);
-    check_launch("fp8 encode h");
-    down_tile_fp8<<<dim3(moe::kHidden / fp8t::kRows, tile_bound, 2), fp8t::kThreads, 0, stream>>>(
-        dispatch, source, static_cast<int>(moe::kHidden), job_records, layout.tiles, layout.pass_tiles, base, jobs,
-        h_plane, layout.h_emax, outputs);
-    check_launch("fp8 down tiles");
+    // The bank's geometry (moe_experts checked moe::fp8_shape).
+    moe::with_nmma_geometry(source.shape, [&]<class G>() {
+        static_assert(G::kIntermediate % kGgmlGateUpUnits == 0 && G::kHidden % kGgmlDownRows == 0 &&
+                      G::kIntermediate % 16 == 0 && G::kHidden % fp8t::kRows == 0);
+        if (part != PassPart::Down) {
+            gate_up_kernel_fp8<G><<<dim3(G::kIntermediate / kGgmlGateUpUnits, jobs), kGgmlThreads, 0, stream>>>(
+                layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, flags, base, h_plane, phase,
+                narrow_max);
+            check_launch("fp8 gate/up");
+        }
+        if (part == PassPart::GateUp) { return; }
+        CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
+                                    {dim3(G::kHidden / kGgmlDownRows, jobs), dim3(kGgmlThreads), 0, stream},
+                                    down_kernel_fp8<G>, dispatch, source, static_cast<int>(G::kHidden), job_records,
+                                    flags, base, static_cast<const std::uint16_t*>(h_plane), outputs, phase, narrow_max));
+        if (entries == 0) { return; }
+        const unsigned tile_bound = static_cast<unsigned>(jobs + (entries + kGgmlTileColumns - 1) / kGgmlTileColumns);
+        gate_up_tile_fp8<G><<<dim3(G::kIntermediate / 16, tile_bound, 2), fp8t::kThreads, 0, stream>>>(
+            layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, base,
+            jobs, h_plane);
+        check_launch("fp8 gate/up tiles");
+        encode_h_ggml<G><<<ggml_encode_h_ctas(), kThreads, 0, stream>>>(dispatch, layout.tiles, layout.pass_tiles, base,
+                                                                        jobs, h_plane, layout.h_emax);
+        check_launch("fp8 encode h");
+        down_tile_fp8<G><<<dim3(G::kHidden / fp8t::kRows, tile_bound, 2), fp8t::kThreads, 0, stream>>>(
+            dispatch, source, static_cast<int>(G::kHidden), job_records, layout.tiles, layout.pass_tiles, base, jobs,
+            h_plane, layout.h_emax, outputs);
+        check_launch("fp8 down tiles");
+    });
 }

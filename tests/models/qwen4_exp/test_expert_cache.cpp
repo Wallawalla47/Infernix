@@ -30,8 +30,9 @@
 
 using namespace infernix::runtime::expert_offload::expert_cache;
 using infernix::models::qwen4_exp::calibrated_expert_order;
-using infernix::models::qwen4_exp::kCalibratedExperts;
-using infernix::models::qwen4_exp::kCalibratedLayers;
+using infernix::models::qwen4_exp::ExpertOrderShape;
+using infernix::models::qwen4_exp::kFlashNextOrderShape;
+using infernix::models::qwen4_exp::kQwen4_35BOrderShape;
 
 namespace {
 
@@ -43,6 +44,7 @@ void check(bool ok, const char* what) {
         ++g_failures;
     }
 }
+void check(bool ok, const std::string& what) { check(ok, what.c_str()); }
 
 void test_lfru_conformance() {
     const std::string path = std::string(INFERNIX_SOURCE_DIR) + "/tests/fixtures/expert_cache/lfru_conformance.txt";
@@ -740,35 +742,49 @@ void test_state_file() {
     check(!std::filesystem::exists(path.string() + ".tmp"), "no temporary file is left behind");
 }
 
-// The calibrated order, the seed of a start without a saved state: every layer ranks each of its
-// experts once, counts reverse the ranks, and the ranked list interleaves the layers by rank (layer
-// 0's first experts as NInfer f8a774f73 lists them: 90, 109, 93).
-void test_calibrated_order() {
-    const SavedState order = calibrated_expert_order();
-    constexpr std::uint32_t kKeys = kCalibratedLayers * kCalibratedExperts;
-    check(order.counts.size() == kKeys && order.ranked.size() == kKeys, "the order covers every key once");
+// The calibrated orders, the seed of a start without a saved state, looked up by the model's geometry: every layer
+// ranks each of its experts once, counts reverse the ranks, and the ranked list interleaves the layers by rank.
+void check_calibrated_order(const ExpertOrderShape& shape, const char* name) {
+    const SavedState* order = calibrated_expert_order(shape);
+    check(order != nullptr, std::string(name) + " has an order");
+    if (order == nullptr) { return; }
+    const std::uint32_t L = shape.layers, E = shape.experts, keys = L * E;
+    check(order->counts.size() == keys && order->ranked.size() == keys, std::string(name) + ": every key once");
     bool counts_ok = true;
-    for (std::uint32_t layer = 0; layer < kCalibratedLayers; ++layer) {
-        std::vector<std::uint32_t> counts(order.counts.begin() + layer * kCalibratedExperts,
-                                          order.counts.begin() + (layer + 1) * kCalibratedExperts);
+    for (std::uint32_t layer = 0; layer < L; ++layer) {
+        std::vector<std::uint32_t> counts(order->counts.begin() + layer * E, order->counts.begin() + (layer + 1) * E);
         std::sort(counts.begin(), counts.end());
-        for (std::uint32_t i = 0; i < kCalibratedExperts; ++i) { counts_ok = counts_ok && counts[i] == i + 1; }
+        for (std::uint32_t i = 0; i < E; ++i) { counts_ok = counts_ok && counts[i] == i + 1; }
     }
-    check(counts_ok, "each layer's counts are its ranks reversed, 1 to 512");
-    std::vector<std::uint32_t> ranked = order.ranked;
+    check(counts_ok, std::string(name) + ": each layer's counts are its ranks reversed, 1 to the expert count");
+    std::vector<std::uint32_t> ranked = order->ranked;
     std::sort(ranked.begin(), ranked.end());
     bool ranked_ok = true;
-    for (std::uint32_t key = 0; key < kKeys && ranked_ok; ++key) { ranked_ok = ranked[key] == key; }
-    check(ranked_ok, "the ranked list is a permutation of the keys");
+    for (std::uint32_t key = 0; key < keys && ranked_ok; ++key) { ranked_ok = ranked[key] == key; }
+    check(ranked_ok, std::string(name) + ": the ranked list is a permutation of the keys");
     bool interleaved = true;
-    for (std::uint32_t i = 0; i < kKeys; ++i) {
-        const std::uint32_t key = order.ranked[i], layer = key / kCalibratedExperts;
-        interleaved = interleaved && layer == i % kCalibratedLayers &&
-                      order.counts[key] == kCalibratedExperts - i / kCalibratedLayers;
+    for (std::uint32_t i = 0; i < keys; ++i) {
+        const std::uint32_t key = order->ranked[i], layer = key / E;
+        interleaved = interleaved && layer == i % L && order->counts[key] == E - i / L;
     }
-    check(interleaved, "the ranked list takes every layer's next-ranked expert in turn");
-    check(order.ranked[0] == 90 && order.ranked[kCalibratedLayers] == 109 && order.ranked[2 * kCalibratedLayers] == 93,
-          "layer 0's first experts are NInfer's");
+    check(interleaved, std::string(name) + ": the ranked list takes every layer's next-ranked expert in turn");
+    check(calibrated_expert_order(shape) == order, std::string(name) + ": the order is built once");
+}
+
+void test_calibrated_order() {
+    check_calibrated_order(kFlashNextOrderShape, "Qwen3.8-Flash-Next");
+    // Layer 0's first experts as NInfer f8a774f73 lists them: 90, 109, 93.
+    const SavedState& flash = *calibrated_expert_order(kFlashNextOrderShape);
+    const std::uint32_t L = kFlashNextOrderShape.layers;
+    check(flash.ranked[0] == 90 && flash.ranked[L] == 109 && flash.ranked[2 * L] == 93,
+          "Flash-Next's layer 0 first experts are NInfer's");
+    check_calibrated_order(kQwen4_35BOrderShape, "Qwen4-35B-A3B");
+    ExpertOrderShape near = kQwen4_35BOrderShape;
+    near.top_k = 10;
+    check(calibrated_expert_order(near) == nullptr, "the 35B's keys at another top-k have no order");
+    near = kFlashNextOrderShape;
+    near.hidden = 2048;
+    check(calibrated_expert_order(near) == nullptr, "Flash-Next's keys at another hidden size have no order");
 }
 
 // Fill-phase landing (design §19.3.5 S4): reserve_free pops free frames only while the policy has
