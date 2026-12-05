@@ -589,20 +589,29 @@ int main() {
             rejected = std::string(error.what()).find("--lossless") != std::string::npos;
         }
         failures += check(rejected, "--ablate with --lossless was not refused at validation");
-        // --dynamic-ablation: Inkling 2's Program gates its lanes; the families this validation serves refuse it.
+        // --dynamic-ablation: Inkling 2's and Qwen4-35B-A3B's Programs gate their lanes (the Qwen4Exp start refuses
+        // Qwen3.8-Flash-Next by its architecture); the Qwen3.5 families refuse it, and every family without --ablate.
         options.lossless         = false;
         options.dynamic_ablation = true;
-        for (const auto architecture : {infernix::models::Architecture::Qwen3_5, infernix::models::Architecture::Qwen3_5Moe,
-                                        infernix::models::Architecture::Qwen4Exp}) {
-            bool refused = false;
+        const auto dynamic_refused = [&](const EngineOptions& o, infernix::models::Architecture architecture) {
             try {
-                infernix::runtime::validate_engine_options(options, architecture,
+                infernix::runtime::validate_engine_options(o, architecture,
                                                            architecture == infernix::models::Architecture::Qwen4Exp);
             } catch (const std::invalid_argument& error) {
-                refused = std::string(error.what()).find("--dynamic-ablation") != std::string::npos;
+                return std::string(error.what()).find("--dynamic-ablation") != std::string::npos;
             }
-            failures += check(refused, "--dynamic-ablation was not refused by name on a model that does not gate");
+            return false;
+        };
+        for (const auto architecture : {infernix::models::Architecture::Qwen3_5, infernix::models::Architecture::Qwen3_5Moe}) {
+            failures += check(dynamic_refused(options, architecture),
+                              "--dynamic-ablation was not refused by name on a model that does not gate");
         }
+        failures += check(!dynamic_refused(options, infernix::models::Architecture::Qwen4Exp),
+                          "--dynamic-ablation with --ablate was refused on the Qwen4Exp family");
+        EngineOptions bare = options;
+        bare.ablate_sidecar_path.clear();
+        failures += check(dynamic_refused(bare, infernix::models::Architecture::Qwen4Exp),
+                          "--dynamic-ablation without --ablate was not refused by name");
     }
     // --draft-tokens auto on a Qwen3.5 artifact with offloaded experts: MTP keeps its drafter (its gated
     // drafts beat plain decode there), DFlash2 decodes without one (no policy beat plain decode); a fixed
