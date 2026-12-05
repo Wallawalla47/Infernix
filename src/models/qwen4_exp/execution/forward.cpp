@@ -451,6 +451,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
 
 void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
     eager_chunk_ = check_call(batch, logits);
+    cut_call_    = cut_call_for(batch, eager_chunk_);
     work_.reset();
 }
 
@@ -534,6 +535,7 @@ void Forward::run_split(const ForwardBatch& head, const ForwardBatch& tail, Tens
         throw std::invalid_argument("Qwen4Exp forward: a pair call's chunks are prefill chunks of two or more columns");
     }
     eager_chunk_ = true;
+    cut_call_    = cut_call_for(head, true); // one lane: its tail's state too
     work_.reset();
     run_split_impl(work_, &head, &tail, call_shape(head), call_shape(tail), logits, draft_features, &at_split);
 }
@@ -626,7 +628,7 @@ void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const st
         if (chunk.batch != 1 || chunk.verify != nullptr || chunk.mtp_chunk != nullptr || chunk.stream ||
             chunk.decode_round || chunk.trim_last_layer || chunk.residual_out.data != nullptr ||
             chunk.draft_features.data != nullptr || chunk.vision != nullptr || chunk.ngram_gate != nullptr ||
-            chunk.hidden_column >= 0) {
+            !chunk.hidden_columns.empty()) {
             throw std::invalid_argument("Qwen4Exp forward: a joint call takes plain one-row prefill chunks");
         }
         const std::int32_t column = logit_columns[c];
@@ -645,6 +647,13 @@ void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const st
         throw std::invalid_argument("Qwen4Exp forward: DFlash2 features exceed the joint call");
     }
     eager_chunk_ = true;
+    // --dynamic-ablation: the Program groups only lanes of one cut state (the joint MoE injects every chunk's columns).
+    cut_call_ = cut_call_for(chunks[0], true);
+    for (std::size_t c = 1; c < n; ++c) {
+        if (cut_call_for(chunks[c], true) != cut_call_ || cut_call_ == CutCall::Switched) {
+            throw std::invalid_argument("Qwen4Exp forward: a joint call's lanes differ in their --dynamic-ablation cut");
+        }
+    }
     work_.reset();
     const std::int32_t H = dim(config_.hidden_size), S = dim(config_.hc.streams);
     const std::uint32_t L = config_.num_hidden_layers;
@@ -700,9 +709,30 @@ void Forward::embed_impl(A& a, const ForwardBatch* batch, Tensor& residual) {
     }
 }
 
+Forward::CutCall Forward::cut_call_for(const ForwardBatch& batch, bool eager) const {
+    if (lane_cut_device_ == nullptr || !parameters_.ablate) { return CutCall::Always; }
+    if (!eager || batch.host_slots.empty()) { return CutCall::Switched; }
+    std::size_t cut = 0;
+    for (const std::int32_t slot : batch.host_slots) { cut += lane_cut_host_[slot] != 0 ? 1U : 0U; }
+    return cut == 0 ? CutCall::None : cut == batch.host_slots.size() ? CutCall::All : CutCall::Switched;
+}
+
+ops::DirectionCut Forward::ablate_cut(std::uint32_t layer, AblateParameters::Lane lane, const ForwardBatch* batch) const {
+    ops::DirectionCut cut = parameters_.ablate_cut(layer, lane);
+    if (!cut.active() || cut_call_ == CutCall::Always || cut_call_ == CutCall::All) { return cut; }
+    if (cut_call_ == CutCall::None) { return {}; }
+    if (batch == nullptr || batch->slots.data == nullptr) {
+        throw std::logic_error("Qwen4Exp forward: a switched --dynamic-ablation cut needs its call's slots");
+    }
+    cut.lane_on = lane_cut_device_;
+    cut.slots   = static_cast<const std::int32_t*>(batch->slots.data);
+    cut.width   = batch->width;
+    return cut;
+}
+
 void Forward::inject_lane(const Tensor& y, std::uint32_t layer, AblateParameters::Lane lane, const Tensor& inject,
-                          Tensor& residual, cudaStream_t stream) const {
-    if (const ops::DirectionCut cut = parameters_.ablate_cut(layer, lane); cut.active()) {
+                          Tensor& residual, cudaStream_t stream, const ForwardBatch* batch) const {
+    if (const ops::DirectionCut cut = ablate_cut(layer, lane, batch); cut.active()) {
         ops::hyper_connection_cut_inject(y, cut, inject, residual, stream);
     } else {
         ops::hyper_connection_inject(y, inject, residual, stream);
@@ -748,7 +778,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
         Tensor y      = mixer_impl(a, layer, batch, shape, xa, xa_a8.data != nullptr ? &xa_a8 : nullptr);
         // The attention half's inject, then the MLP half's mix. One fused Op folding the inject into the
         // mixer's reads (candidates §7.3 D6) measured flat (removed 2026-10-28).
-        if constexpr (kRuns<A>) { inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, s); }
+        if constexpr (kRuns<A>) { inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, s, batch); }
         Tensor xm = mix_impl(a, block.mlp_hc, residual, &inject);
         if constexpr (kRuns<A>) {
             if (layer + 1 == config_.num_hidden_layers) { capture_hidden(*batch, layer, xm); }
@@ -773,7 +803,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
                           fused_inject ? &inject : nullptr, fused_inject ? &residual : nullptr, 0, &residual, CallChunks{});
             if constexpr (kRuns<A>) {
                 // A tap records ym as the MoE formed it, before any --ablate cut.
-                if (!fused_inject) { inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, s); }
+                if (!fused_inject) { inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, s, batch); }
             }
         }
         if constexpr (kRuns<A>) {
@@ -811,19 +841,26 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
 }
 
 void Forward::capture_hidden(const ForwardBatch& batch, std::uint32_t row, const Tensor& x) {
-    if (batch.hidden_column < 0) { return; }
+    if (batch.hidden_columns.empty()) { return; }
     const std::int32_t H = dim(config_.hidden_size);
-    if (batch.hidden_out.dtype != DType::BF16 || batch.hidden_out.ne[0] != H ||
-        batch.hidden_out.ne[1] != static_cast<std::int32_t>(config_.num_hidden_layers) || x.dtype != DType::BF16 ||
-        x.ne[0] != H || batch.hidden_column >= x.ne[1] || batch.hidden_rows == nullptr ||
+    const auto L         = static_cast<std::int32_t>(config_.num_hidden_layers);
+    const auto n         = static_cast<std::int32_t>(batch.hidden_columns.size());
+    if (batch.hidden_out.dtype != DType::BF16 || batch.hidden_out.ne[0] != H || batch.hidden_out.ne[1] != L * n ||
+        x.dtype != DType::BF16 || x.ne[0] != H || batch.hidden_rows == nullptr ||
         batch.hidden_rows->size() != config_.num_hidden_layers) {
         throw std::invalid_argument("Qwen4Exp forward: the hidden-state capture does not match the call");
     }
     const std::size_t column_bytes = 2ULL * static_cast<std::size_t>(H);
-    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(batch.hidden_out.data) + row * column_bytes,
-                               static_cast<const std::byte*>(x.data) +
-                                   static_cast<std::size_t>(batch.hidden_column) * column_bytes,
-                               column_bytes, cudaMemcpyDeviceToDevice, device_.stream));
+    for (std::int32_t c = 0; c < n; ++c) {
+        const std::int32_t column = batch.hidden_columns[static_cast<std::size_t>(c)];
+        if (column < 0 || column >= x.ne[1]) {
+            throw std::invalid_argument("Qwen4Exp forward: a hidden-state column lies outside the call");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(batch.hidden_out.data) +
+                                       (static_cast<std::size_t>(c) * L + row) * column_bytes,
+                                   static_cast<const std::byte*>(x.data) + static_cast<std::size_t>(column) * column_bytes,
+                                   column_bytes, cudaMemcpyDeviceToDevice, device_.stream));
+    }
     ++(*batch.hidden_rows)[row];
 }
 
@@ -974,7 +1011,7 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
         }
         Tensor y  = mixer_impl(a, layer, batch, shape, xa, nullptr);
         if constexpr (kRuns<A>) {
-            inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, device_.stream);
+            inject_lane(y, layer, AblateParameters::Lane::Attn, inject, residual, device_.stream, batch);
         }
         (void)mix_impl(a, block.mlp_hc, residual, &inject, &xm);
         if constexpr (kRuns<A>) {
@@ -1037,7 +1074,7 @@ void Forward::layer_moe_impl(A& a, std::uint32_t layer, const ForwardBatch* batc
         Tensor ym  = moe_impl(a, parameters_.layers[layer].moe, xm, layer, nullptr, batch, shape, route_columns, nullptr,
                               nullptr, route_skipped, &residual, chunks, trimmed);
         if constexpr (kRuns<A>) {
-            inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, device_.stream);
+            inject_lane(ym, layer, AblateParameters::Lane::Mlp, inject, residual, device_.stream, batch);
         }
     } catch (const std::exception&) {
         runtime::rethrow_with_context("qwen4_exp/layers/" + std::to_string(layer) + ": ");
@@ -2271,7 +2308,12 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         }
         if (inject != nullptr) {
             // An --ablate cut on this layer's MLP lane joins the fused combine; without one the inject is unchanged.
-            if (const ops::DirectionCut cut = parameters_.ablate_cut(layer, AblateParameters::Lane::Mlp); cut.active()) {
+            // A switched cut indexes the call's sequences by column: only a call's whole MoE (no trimmed or joint
+            // part: those are eager prompt calls of one cut state).
+            if (cut_call_ == CutCall::Switched && (route_skipped != 0 || chunks.count != 0 || T != batch->batch * batch->width)) {
+                throw std::logic_error("Qwen4Exp forward: a switched --dynamic-ablation cut over part of a call");
+            }
+            if (const ops::DirectionCut cut = ablate_cut(layer, AblateParameters::Lane::Mlp, batch); cut.active()) {
                 ops::moe_combine_cut_inject(routed, routing, shared, cut, *inject, *residual, s);
             } else {
                 ops::moe_combine_inject(routed, routing, shared, *inject, *residual, s);

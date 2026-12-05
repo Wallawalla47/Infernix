@@ -234,11 +234,12 @@ struct ForwardBatch {
     // columns): the head's logits come from ops::screened_head_logits.
     bool screened_head = false;
     Tensor residual_out;                   // when set: BF16 [S*H, T] copy of the final residual
-    // A scored prompt's hidden states (ScoreOptions::prompt_hidden_states): when hidden_column >= 0, that column of the
-    // call writes layer L + 1's mixer input into hidden_out's column L and the last layer's MoE input into its last
-    // column (BF16 [H, layers]), counting each row it writes in (*hidden_rows)[L].
+    // A prompt's hidden states (ScoreOptions::prompt_hidden_states; --dynamic-ablation's gate probes): for each call
+    // column hidden_columns[c] (ascending, inside the call), the call writes layer L + 1's mixer input into hidden_out's
+    // column c * layers + L and the last layer's MoE input into column c * layers + layers - 1 (BF16 [H, layers * n]),
+    // counting each row it writes in (*hidden_rows)[L]. Empty: none.
     Tensor hidden_out;
-    std::int32_t hidden_column                = -1;
+    std::span<const std::int32_t> hidden_columns;
     std::vector<std::uint8_t>* hidden_rows    = nullptr;
     // DFlash2 target features (docs/maintainer/dflash.md): when set, BF16 [taps * H, n] receives,
     // for the call's last n columns, the stream mean of each tapped layer's completed residual
@@ -382,6 +383,16 @@ public:
     // Throws unless `batch` (with `logits`, when set) is a valid call; whether its steps run eagerly (a prefill
     // chunk or forced tokens) rather than as a capturable decode or verification round.
     [[nodiscard]] bool check_call(const ForwardBatch& batch, const Tensor* logits) const;
+    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): `device` holds one byte a lane (ops::DirectionCut::
+    // lane_on) and `host` its copy, which the Program keeps equal to what the stream last wrote. An eager call (a prompt
+    // call or forced tokens, check_call) whose lanes are all cut runs the --ablate cuts, one with none cut the plain
+    // injects (the stock model's kernels and bits), and one mixing both, or any decode and verification round (a CUDA
+    // Graph replays it for whichever lanes it holds), the cut injects switched per column by the bytes. Set once, before
+    // any graph is captured. Null (the default): every call runs the sidecar's cuts (--ablate always on).
+    void set_lane_cut(const std::uint8_t* device, const std::uint8_t* host) noexcept {
+        lane_cut_device_ = device;
+        lane_cut_host_   = host;
+    }
     void embed(const ForwardBatch& batch, Tensor& residual);
     void layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap = nullptr);
     // layer() in two halves, for a walk whose MoE runs once over several chunks' columns (the router, routed
@@ -467,7 +478,8 @@ public:
     [[nodiscard]] bool taps_mixer_inputs() const noexcept {
         return draft_tap_ == DFlash2Tap::MixerInput && !draft_taps_.empty();
     }
-    // ForwardBatch::hidden_out: column batch.hidden_column of `x` (BF16 [H, T]) into hidden_out's column `row`.
+    // ForwardBatch::hidden_out: each column batch.hidden_columns[c] of `x` (BF16 [H, T]) into hidden_out's column
+    // c * layers + row.
     void capture_hidden(const ForwardBatch& batch, std::uint32_t row, const Tensor& x);
 
     // Runs the MTP drafter (requires MTP parameters and state).
@@ -573,8 +585,17 @@ private:
                                            TrimmedCall trimmed = {});
     // A lane's output injected into the residual streams: hyper_connection_inject, or with an --ablate cut on this
     // layer's lane (Parameters::ablate_cut) its cut inject. Without --ablate it is the plain inject, unchanged.
+    // `batch`: the call whose columns `y` holds (all of them), for --dynamic-ablation's lane switch.
     void inject_lane(const Tensor& y, std::uint32_t layer, AblateParameters::Lane lane, const Tensor& inject,
-                     Tensor& residual, cudaStream_t stream) const;
+                     Tensor& residual, cudaStream_t stream, const ForwardBatch* batch) const;
+    // How the current call cuts (set_lane_cut): Always without dynamic ablation (the sidecar's cuts, or none without
+    // --ablate), else None, All or Switched (per column, by the lane bytes).
+    enum class CutCall : std::uint8_t { Always, None, All, Switched };
+    [[nodiscard]] CutCall cut_call_for(const ForwardBatch& batch, bool eager) const;
+    // A lane's cut at `layer` for the current call (cut_call_): inactive where it runs the plain inject; with the lane
+    // switch over `batch`'s sequences when Switched (`batch` must then hold every column the inject writes).
+    [[nodiscard]] ops::DirectionCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane,
+                                               const ForwardBatch* batch) const;
     template <class A> void finish_impl(A& a, const ForwardBatch* batch, const FinishShape& shape, Tensor& residual,
                                         Tensor* logits);
     template <class A> void ple_impl(A& a, const PleParameters& p, Tensor& residual, const ForwardBatch* batch,
@@ -698,6 +719,9 @@ private:
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
     bool eager_chunk_ = false;
+    const std::uint8_t* lane_cut_device_ = nullptr; // set_lane_cut
+    const std::uint8_t* lane_cut_host_   = nullptr;
+    CutCall cut_call_                    = CutCall::Always;
     // A gated call's layer routing on the host: the dispatch offsets (pinned I32 [2 (E + 1)]: the
     // layer's, then the copy-ahead's guess of the next layer's), the event that lands them, the
     // per-expert columns and CPU marks derived from them, the columns the CPU split prices (those

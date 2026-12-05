@@ -43,6 +43,18 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         }
     }
     const std::vector<TokenId> tokens(data.token_ids.begin(), data.token_ids.end());
+    // ScoreOptions::hidden_states_at_last_user_end: the last user message's end inside the prompt part.
+    std::int64_t hidden_position = -1;
+    if (options.hidden_states_at_last_user_end) {
+        if (!options.prompt_hidden_states || !options.prompt_templated) {
+            throw std::invalid_argument("hidden states at the last user message's end need a templated prompt's hidden states");
+        }
+        const std::optional<std::uint32_t> end = last_user_end(data);
+        if (!end || *end + 1 >= first_target) {
+            throw std::invalid_argument("hidden states at the last user message's end: the prompt has no user message");
+        }
+        hidden_position = *end;
+    }
 
     // The prompt binds and prefills as a one-token greedy request whose token is discarded.
     runtime::ResolvedExecutionOptions execution;
@@ -72,6 +84,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         // ScoreOptions::prompt_hidden_states: the call holding the last prompt position captures it (set_hidden_capture).
         if (options.prompt_hidden_states) {
             score_hidden_position_ = static_cast<std::int64_t>(first_target) - 1;
+            if (options.hidden_states_at_last_user_end) { score_hidden_position_ = hidden_position; }
             score_hidden_rows_.assign(c_.num_hidden_layers, 0);
         }
         for (;;) {

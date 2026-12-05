@@ -512,7 +512,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             its attention and/or MLP residual writes. Absent:\n"
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
-           "  --dynamic-ablation on|off  on (Inkling 2, with --ablate and a sidecar gate): each\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; --ablate, gated): each\n"
            "                             request runs on the stock model unless the gate, read\n"
            "                             at the end of one of its user messages, sends it to\n"
            "                             the cut (it then prefills again with the cut, and the\n"

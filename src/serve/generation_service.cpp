@@ -930,6 +930,7 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     infernix::ScoreOptions score_options;
     score_options.top_k                = request.top_k;
     score_options.prompt_hidden_states = request.hidden_states;
+    score_options.hidden_states_at_last_user_end = request.hidden_states_at_last_user_end;
     score_options.prompt_templated     = request.apply_chat_template; // --dynamic-ablation reads a templated prompt
     score_options.prompt_thinking      = prompt_thinking;
     infernix::ScoreResult result;

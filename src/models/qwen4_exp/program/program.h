@@ -10,6 +10,7 @@
 // shortage pauses a younger request (design §19.3.13). With the prefix cache, an admission resumes
 // from the deepest affordable snapshot and maps the cached blocks below it.
 
+#include "artifact/ablate_sidecar.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -241,6 +242,12 @@ public:
 struct PrefillProgress {
     runtime::BeginSummary summary;
     std::uint32_t processed_prompt_tokens = 0;
+    // --dynamic-ablation: a request its gate probe just cut prefills its prompt again with the cut. The prompt
+    // positions the Engine was told of that the cut pass starts below (the Engine takes them back, and the prompt's
+    // progress follows the cut pass), and the positions a cut-pass unit computed below the frontier it was admitted
+    // at (the server's prefill work, not the request's computed prompt).
+    std::uint32_t rewound_prompt_tokens = 0;
+    std::uint32_t recut_prompt_tokens   = 0;
     bool complete                         = false;
     // The expert frames lent to this prompt's calls are returnable now (between calls, and after
     // each layer-walk span), so a request waiting for KV growth may be admitted: the Engine re-runs
@@ -292,6 +299,7 @@ struct DiscardResult {
 struct FinishResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
+    std::optional<AblationGateDecision> ablation_gate; // --dynamic-ablation: the request's gate, once decided
     SpeculativeStats speculative;
     std::vector<ConstrainedDraw> constrained_draws;
     std::optional<ExpertCacheStats> expert_cache;
@@ -307,6 +315,7 @@ struct FinishResult {
 struct AbortResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
+    std::optional<AblationGateDecision> ablation_gate;
     SpeculativeStats speculative;
     // As FinishResult::device_error, for a release that hit a device failure.
     std::exception_ptr device_error;
@@ -402,6 +411,12 @@ struct ProgramOptions {
     // (ProgramImpl::nominal_snapshot), so other programs' memory at launch does not move it.
     std::optional<std::uint64_t> vram_in_use_before_load;
     bool reproducible = false; // the reproducible route (EngineOptions::fast_paths off)
+    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation; the Model's --ablate sidecar and its gate, which outlive
+    // the Program): every request starts on the stock model and is cut only when its gate score at the end of one of
+    // its user messages (gate_open_token <|im_start|>, then gate_user_token "user", ... up to the first gate_end_token
+    // <|im_end|>) reaches its form's threshold. Null: --ablate cuts every request (or none without a sidecar).
+    const artifact::AblateSidecar::Gate* ablation_gate = nullptr;
+    TokenId gate_open_token = -1, gate_user_token = -1, gate_end_token = -1;
     // EngineOptions::expert_tail_skip (approximate, 0: off): execution::ForwardExperts::tail_skip_rank.
     std::uint32_t expert_tail_skip = 0;
     bool expert_cache = true;

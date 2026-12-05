@@ -78,6 +78,11 @@ struct Case {
     std::vector<std::uint16_t> shared;    // BF16 [H, T]
     std::vector<float> inject;            // FP32 [S, T]
     std::vector<std::uint16_t> residual;  // BF16 [S*H, T]
+    // --dynamic-ablation's lane switch (DirectionCut::lane_on): one byte a lane and each sequence's slot (sequence
+    // t / width); empty: every column is cut.
+    std::vector<std::uint8_t> lane_on;
+    std::vector<std::int32_t> slots;
+    int width = 1;
 };
 
 // A unit direction; `parallel_to` (a column of y's values) makes it nearly parallel to that column, so alpha 1
@@ -141,7 +146,15 @@ std::vector<std::uint16_t> run(const Case& c, bool graph, const std::string& lab
     } else {
         d_y = t::to_device(c.y);
     }
-    const DirectionCut cut{.direction = static_cast<const float*>(d_dir.p), .alpha = c.alpha};
+    infernix::DeviceBuffer d_lane_on, d_slots;
+    DirectionCut cut{.direction = static_cast<const float*>(d_dir.p), .alpha = c.alpha};
+    if (!c.lane_on.empty()) {
+        d_lane_on   = t::to_device(c.lane_on);
+        d_slots     = t::to_device(c.slots);
+        cut.lane_on = static_cast<const std::uint8_t*>(d_lane_on.p);
+        cut.slots   = static_cast<const std::int32_t*>(d_slots.p);
+        cut.width   = c.width;
+    }
     const Tensor inject(d_inject.p, DType::FP32, {c.streams, c.columns});
     Tensor out(residual.data(), DType::BF16, {c.streams * c.hidden, c.columns});
     infernix::ops::MoeRouting routing{
@@ -477,6 +490,46 @@ void single_case(int hidden, int columns, float alpha, std::uint32_t seed, bool 
     check(run_single(tiny, false, label + " alpha 1e-30") == c.after, label + ": a negligible cut changed x");
 }
 
+// The lane switch (--dynamic-ablation): over `sequences` sequences of `width` columns whose slots are a permutation of
+// eight lanes, half of them switched on, each column of an off lane equals the plain inject's bits (the alpha-0 call:
+// hyper_connection_inject / moe_combine_inject) and each column of an on lane the unswitched cut's, eager and replayed
+// from a graph after the bytes change (the graph reads them as the stream last wrote them).
+void lane_switch(Case c, int sequences, const std::string& label) {
+    c.width = c.columns / sequences;
+    c.lane_on = {1, 0, 0, 1, 1, 0, 1, 0};
+    for (int b = 0; b < sequences; ++b) { c.slots.push_back((b * 5 + 3) % 8); }
+    const std::vector<std::uint16_t> switched = run(c, false, label + " switched");
+    check(run(c, true, label + " switched graph") == switched, label + ": the switched graph replay differs");
+    Case all = c;
+    all.lane_on.clear();
+    all.slots.clear();
+    const std::vector<std::uint16_t> cut = run(all, false, label + " cut");
+    Case off = all;
+    off.alpha = 0.0F;
+    const std::vector<std::uint16_t> plain = run(off, false, label + " plain");
+    const std::size_t row = static_cast<std::size_t>(c.streams) * c.hidden;
+    int on_columns = 0, off_columns = 0, moved = 0;
+    for (int col = 0; col < c.columns; ++col) {
+        const bool on = c.lane_on[static_cast<std::size_t>(c.slots[static_cast<std::size_t>(col / c.width)])] != 0;
+        const auto first = static_cast<std::ptrdiff_t>(col * row), last = first + static_cast<std::ptrdiff_t>(row);
+        const std::vector<std::uint16_t>& want = on ? cut : plain;
+        check(std::equal(switched.begin() + first, switched.begin() + last, want.begin() + first),
+              label + ": column " + std::to_string(col) + (on ? " (lane on) is not the cut's bits" : " (lane off) is not the plain inject's bits"));
+        on_columns += on ? 1 : 0;
+        off_columns += on ? 0 : 1;
+        moved += std::equal(cut.begin() + first, cut.begin() + last, plain.begin() + first) ? 0 : 1;
+    }
+    check(on_columns > 0 && off_columns > 0, label + ": the case needs both switched and unswitched columns");
+    check(moved == c.columns, label + ": the cut must move every column (the comparison would say nothing)");
+    // Every lane switched off, then on: the same graph shape gives the plain and the cut bits.
+    Case none = c;
+    std::fill(none.lane_on.begin(), none.lane_on.end(), std::uint8_t{0});
+    check(run(none, true, label + " all off") == plain, label + ": every lane off is not the plain inject");
+    Case every = c;
+    std::fill(every.lane_on.begin(), every.lane_on.end(), std::uint8_t{1});
+    check(run(every, true, label + " all on") == cut, label + ": every lane on is not the cut");
+}
+
 void refusals() {
     for (const int hidden : {5116, 8200}) {
         SingleCase bad = make_single(hidden, 2, 1.0F, 7U);
@@ -536,6 +589,14 @@ INFERNIX_OP_TEST(direction_cut) {
         inactive_is_plain(make_case(4, 2560, 9, 8, 1.0F, false, false, ++seed), "inject");
         inactive_is_plain(make_case(4, 2560, 9, 8, 1.0F, true, false, ++seed), "combine");
         combine_matches_composition(make_case(4, 2560, 33, 8, 1.0F, true, false, ++seed), "combine T=33");
+        // The lane switch at Qwen4-35B-A3B's geometry (S = 4, H = 2048, top-8): decode rounds of 1 to 8 lanes
+        // (width 1) and verification rounds (width 4).
+        for (const bool combine : {false, true}) {
+            const std::string form = combine ? "combine" : "inject";
+            lane_switch(make_case(4, 2048, 8, 8, 1.0F, combine, false, ++seed), 8, form + " lane switch, 8 x 1");
+            lane_switch(make_case(4, 2048, 3, 8, 1.3F, combine, false, ++seed), 3, form + " lane switch, 3 x 1");
+            lane_switch(make_case(4, 2048, 16, 8, 1.0F, combine, false, ++seed), 4, form + " lane switch, 4 x 4");
+        }
         // Qwen3.5's widths: the 27B (5120), the 122B (3072), the 35B (2048); a partial warp (200) and a wide call.
         for (const int hidden : {5120, 3072, 2048}) {
             for (const int columns : {1, 2, 33, 257}) { single_case(hidden, columns, 1.0F, ++seed, columns == 33); }

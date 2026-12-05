@@ -202,6 +202,12 @@ infernix_add_test(infernix_qwen4_exp_call_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_call_plan.cpp"
   LIBRARIES infernix_model_runtime)
 
+# --dynamic-ablation's host pieces (host only): the gate score against an FP64 oracle, the decision table, its saved
+# bytes, the cut's prefix-cache tag and Qwen4-35B-A3B's user turn ends.
+infernix_add_test(infernix_qwen4_exp_dynamic_ablation_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_ablation.cpp"
+  LIBRARIES infernix_model_runtime)
+
 # What a pause leaves in the prefix cache, as pause_replay_tokens prices it (host only).
 infernix_add_test(infernix_qwen4_exp_prefix_pause_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_pause.cpp"
