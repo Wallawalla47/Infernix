@@ -164,14 +164,19 @@ every decode and verification width computes a column alike.
   columns against 18.5 / 26.7 / 63.5) and the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's
   geometry) were never faster.
 - `--a16-activations` runs the experts on 16-bit activations in prompts as well as in decode: `expert-a4-residual` is
-  then off (`--fast-path expert-a4-residual` beside it is refused) and every other fast path stays.
+  then off (`--fast-path expert-a4-residual` beside it is refused) and every other fast path stays. Its prompt calls
+  (as the reproducible route's) run every expert on BF16 tensor cores with FP32 sums, one arithmetic at every width, so
+  a prompt token's bits depend on neither the chunk width nor the other tokens routed to its experts; decode and
+  verification keep the exact 16-bit sums. Prompts then read at pp4096 18,841-18,853 and pp16384 18,364-18,367 tok/s
+  against the default's 21,445-21,466 and 20,691-20,701 (Dense8, INT8 KV, 2026-12-05, indicative; the exact integer
+  sums these prompt calls replaced read 15,935-15,949 and 15,749-15,763).
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
   chunk.
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
 - Quality against the bit-exact artifact's lossless route (the perplexity corpus's quick set, 261,161 scored tokens,
   4,096-token windows; 2026-12-04, before `expert-a4-residual`: the default rows ran 16-bit prompt experts, as
-  `--reproducible` does):
+  `--reproducible` did before its BF16 prompt experts of 2026-12-05):
 
   | Artifact and route | Perplexity | KL divergence | Top-1 agreement |
   |---|---|---|---|

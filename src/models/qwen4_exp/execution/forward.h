@@ -9,7 +9,6 @@
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
-#include "core/temporary_switches.h"
 #include "core/tensor.h"
 #include "models/qwen4_exp/expert_offload.h"
 #include "models/qwen4_exp/execution/parameters.h"
@@ -699,8 +698,6 @@ private:
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
     bool eager_chunk_ = false;
-    // TEMPORARY (INFERNIX_TMP_LIMB_PROMPT, the A/B arm): 16-bit prompt experts keep the exact limb route.
-    bool limb_prompt_ = temporary_switches::flag("INFERNIX_TMP_LIMB_PROMPT");
     // A gated call's layer routing on the host: the dispatch offsets (pinned I32 [2 (E + 1)]: the
     // layer's, then the copy-ahead's guess of the next layer's), the event that lands them, the
     // per-expert columns and CPU marks derived from them, the columns the CPU split prices (those

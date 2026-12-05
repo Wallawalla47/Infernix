@@ -298,7 +298,7 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     // Decode and verification calls keep the exact route (the narrow kernels and, for jobs of more than eight
     // columns, the limb route: the same bits). The route computes every expert on the GPU: only a Program of resident
     // banks takes it (ForwardFastPaths::expert_b16_prompt), whose calls have no CPU or fetch channel.
-    const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && !limb_prompt_ && nvfp4_a16 &&
+    const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && nvfp4_a16 &&
                             ops::offloaded_moe::b16_shape(p.bank->shape());
     return fast_.a8_experts_wide && (ggml_bank || nvfp4_a16) ? ops::offloaded_moe::WideA16::kA8
            : fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL
