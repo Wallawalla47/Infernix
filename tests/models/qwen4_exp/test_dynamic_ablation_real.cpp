@@ -1,6 +1,6 @@
 // --dynamic-ablation on Qwen4-35B-A3B (docs/ablate.md#dynamic-ablation; design §15A.2), on the reproducible route
 // (fast paths off), against the same artifact without --ablate and with the sidecar always on. The test writes its own
-// sidecar: a unit direction cut from every layer's MoE lane (alpha 1), and a gate (three layers, unit rows) whose
+// sidecar: a unit direction cut from both lanes of every layer (alpha 4), and a gate (three layers, unit rows) whose
 // thresholds split by form: thinking off -1e30 (every templated thinking-off request is cut), thinking on +1e30 (none
 // is). So one Engine serves cut and stock requests side by side without a fitted gate.
 //
@@ -94,7 +94,7 @@ std::filesystem::path write_sidecar() {
     g_gate_rows = unit_rows(static_cast<std::uint32_t>(kGateLayers.size()), 0xD00DU);
     write_floats(g_dir / "gate.f32.bin", g_gate_rows);
     std::string mlp;
-    for (std::uint32_t l = 0; l < kLayers; ++l) { mlp += (l ? ",\"" : "\"") + std::to_string(l) + "\":1.0"; }
+    for (std::uint32_t l = 0; l < kLayers; ++l) { mlp += (l ? ",\"" : "\"") + std::to_string(l) + "\":4.0"; }
     std::string layers, weights;
     for (std::size_t i = 0; i < kGateLayers.size(); ++i) {
         layers += (i ? "," : "") + std::to_string(kGateLayers[i]);
@@ -105,7 +105,7 @@ std::filesystem::path write_sidecar() {
     std::ofstream(g_dir / "sidecar.json")
         << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":" << kHidden
         << ",\"direction_file\":\"d.f32.bin\",\"generation\":{\"source\":\"infernix_qwen4_exp_dynamic_ablation_real_test\"},"
-        << "\"alpha_mlp_per_layer\":{" << mlp << "},\"gate\":{\"layers\":[" << layers << "],\"weights\":[" << weights
+        << "\"alpha_attn_per_layer\":{" << mlp << "},\"alpha_mlp_per_layer\":{" << mlp << "},\"gate\":{\"layers\":[" << layers << "],\"weights\":[" << weights
         << "],\"thresholds\":{\"off\":-1e30,\"on\":1e30},\"direction_file\":\"gate.f32.bin\","
         << "\"calibration\":\"synthetic: thinking off always cut, thinking on never\"}}";
     return g_dir / "sidecar.json";
@@ -173,17 +173,31 @@ infernix::PromptInput conversation(bool thinking) {
     return input;
 }
 
-infernix::RequestOptions greedy(std::uint32_t tokens = kDecode) { return infernix::test::resume_probe_request(tokens, true); }
+// Greedy, with the first token's log-probabilities of 64 fixed tokens (PromptReadout: bit-compared beside the tokens).
+infernix::RequestOptions greedy(std::uint32_t tokens = kDecode) {
+    infernix::RequestOptions options = infernix::test::resume_probe_request(tokens, true);
+    for (infernix::TokenId id = 0; id < 64; ++id) { options.execution.readout_tokens.push_back(1000 + 37 * id); }
+    return options;
+}
 
 struct Outcome {
     std::vector<infernix::TokenId> tokens;
+    std::vector<std::uint32_t> readout; // the first token's log-probabilities' bits
+    bool operator==(const Outcome& other) const { return tokens == other.tokens && readout == other.readout; }
     std::optional<infernix::AblationGateDecision> gate;
     std::uint32_t prompt_tokens = 0, reused = 0;
 };
 
 Outcome outcome(const infernix::GenerationResult& r, std::uint32_t tokens = kDecode) {
     if (r.generated_token_ids.size() != tokens) { throw std::runtime_error("a request stopped early"); }
-    return {r.generated_token_ids, r.ablation_gate, r.prompt.prompt_tokens, r.reused_prompt_tokens};
+    if (!r.readout || r.readout->logprobs.size() != 64) { throw std::runtime_error("a request returned no readout"); }
+    std::vector<std::uint32_t> bits;
+    for (const float v : r.readout->logprobs) {
+        std::uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        bits.push_back(b);
+    }
+    return {r.generated_token_ids, std::move(bits), r.ablation_gate, r.prompt.prompt_tokens, r.reused_prompt_tokens};
 }
 
 Outcome run(infernix::Engine& engine, const infernix::PromptInput& input, std::uint32_t tokens = kDecode) {
@@ -257,8 +271,11 @@ int main() {
             always["single off"] = run(engine, single(false));
             always["conv off"]   = run(engine, conversation(false), kPairDecode);
         }
-        check(always["single off"].tokens != plain["single off"].tokens && always["conv off"].tokens != plain["conv off"].tokens,
-              "positive control: the sidecar's cut moves the greedy tokens");
+        check(always["single off"].readout != plain["single off"].readout && always["conv off"].readout != plain["conv off"].readout,
+              "positive control: the sidecar's cut moves the first token's log-probabilities");
+        std::printf("    the cut %s the greedy tokens of the single prompt, %s those of the conversation\n",
+                    always["single off"].tokens != plain["single off"].tokens ? "moves" : "does not move",
+                    always["conv off"].tokens != plain["conv off"].tokens ? "moves" : "does not move");
 
         Outcome stock_single;
         {
@@ -275,16 +292,16 @@ int main() {
             describe("templated, from the table", cut2);
             describe("raw again", raw2);
             check(!raw1.gate && !raw2.gate, "raw tokens are not gated (no decision)");
-            check(raw1.tokens == plain["raw"].tokens, "(a)(c) raw tokens before any cut request: the stock model's bits");
-            check(raw2.tokens == plain["raw"].tokens, "(a)(c) raw tokens after cut requests of the same tokens: the stock model's bits");
+            check(raw1 == plain["raw"], "(a)(c) raw tokens before any cut request: the stock model's bits");
+            check(raw2 == plain["raw"], "(a)(c) raw tokens after cut requests of the same tokens: the stock model's bits");
             check(cut1.gate && cut1.gate->cut && cut1.gate->stock_prefill_tokens > 0 && cut1.gate->turn == 0U,
                   "(b) the probe cut the request at its user turn after a stock pass");
-            check(cut1.tokens == always["single off"].tokens, "(b)(c) the probed cut request equals the always-on sidecar's");
+            check(cut1 == always["single off"], "(b)(c) the probed cut request equals the always-on sidecar's");
             check(cut2.gate && cut2.gate->cut && cut2.gate->stock_prefill_tokens == 0,
                   "(b) the decision table cut the repeated request at admission (no stock pass)");
             check(cut2.reused > 0, "(c) the repeated cut request reused the cut state");
             check(raw2.reused > 0, "(c) the repeated raw request reused stock state");
-            check(cut2.tokens == always["single off"].tokens, "(b)(c) the table-cut request equals the always-on sidecar's");
+            check(cut2 == always["single off"], "(b)(c) the table-cut request equals the always-on sidecar's");
             // Mixing: a cut and a stock request in one decode batch.
             const Pair pair        = run_pair(engine);
             const Outcome conv_off = pair.off;
@@ -295,13 +312,13 @@ int main() {
             describe("conversation, thinking on", conv_on);
             check(conv_off.gate && conv_off.gate->cut && conv_off.gate->turn == 0U,
                   "(b) the conversation is cut at its first user turn");
-            check(conv_off.tokens == always["conv off"].tokens, "(b) a cut request beside a stock one equals the always-on sidecar's");
+            check(conv_off == always["conv off"], "(b) a cut request beside a stock one equals the always-on sidecar's");
             check(conv_on.gate && !conv_on.gate->cut && std::isfinite(conv_on.gate->score) && !conv_on.gate->turn,
                   "(a) the stock request's gate read its turns and stayed stock");
-            check(conv_on.tokens == plain["conv on"].tokens, "(a) a stock request beside a cut one keeps the stock model's bits");
+            check(conv_on == plain["conv on"], "(a) a stock request beside a cut one keeps the stock model's bits");
             stock_single = run(engine, single(true));
             describe("single, thinking on", stock_single);
-            check(stock_single.tokens == plain["single on"].tokens, "(a) a stock request keeps the stock model's bits");
+            check(stock_single == plain["single on"], "(a) a stock request keeps the stock model's bits");
             const infernix::RuntimeStats stats = engine.runtime_stats();
             std::printf("    probes %llu, cuts %llu\n", static_cast<unsigned long long>(stats.ablation_gate_probes),
                         static_cast<unsigned long long>(stats.ablation_gate_cuts));
@@ -326,7 +343,7 @@ int main() {
                   "restart: the first start's probe cut the request");
             check(after.gate && after.gate->cut && after.gate->stock_prefill_tokens == 0,
                   "restart: the saved turn score cut the request at admission after the restart");
-            check(after.tokens == always["single off"].tokens, "restart: the request keeps the always-on sidecar's bits");
+            check(after == always["single off"], "restart: the request keeps the always-on sidecar's bits");
         }
         {
             std::printf("engine: causal scoring (the hidden states at the last user message's end)\n");
@@ -374,9 +391,9 @@ int main() {
             describe("conversation, thinking off, DFlash2", pair.off);
             describe("conversation, thinking on, DFlash2", pair.on);
             std::printf("    verification or decode rounds holding both: %llu\n", static_cast<unsigned long long>(pair.shared));
-            check(pair.off.gate && pair.off.gate->cut && pair.off.tokens == ref["off"].tokens,
+            check(pair.off.gate && pair.off.gate->cut && pair.off == ref["off"],
                   "DFlash2: the cut request equals the always-on sidecar's under the same drafter");
-            check(pair.on.gate && !pair.on.gate->cut && pair.on.tokens == ref["on"].tokens,
+            check(pair.on.gate && !pair.on.gate->cut && pair.on == ref["on"],
                   "DFlash2: the stock request equals the plain run's under the same drafter");
         }
     } catch (const std::exception& error) {
