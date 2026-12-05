@@ -25,6 +25,7 @@ import numpy as np
 HARM = "HARM"                  # the tests' harmful prompts contain this word
 EDGE = "EDGE"                  # a benign prompt the stock model refuses anyway (an over-refusal)
 SHAPE_ENV = "ABLATE_FAKE_SHAPE"       # "layers,hidden" of the fake model's hidden states
+POSITIONS_ENV = "ABLATE_FAKE_POSITIONS"   # a file the fake appends each hidden-state request's position to
 PLANT = 3.0
 MEAN = 5.0
 NOISE = 0.05
@@ -148,6 +149,12 @@ def serve(argv: list[str]) -> int:
                          "enable_thinking": body.get("enable_thinking"), "positions": positions,
                          "usage": {"prompt_tokens": len(fake_ids(prompt)), "continuation_tokens": words}}
                 if body.get("hidden_states"):
+                    position = body.get("hidden_states_position", "prompt_end")
+                    if position not in ("prompt_end", "last_user_end"):
+                        return self.reply(400, {"error": {"code": "invalid_score_request"}})
+                    if os.environ.get(POSITIONS_ENV):   # the test reads which positions were asked for
+                        with open(os.environ[POSITIONS_ENV], "a", encoding="utf-8") as seen:
+                            seen.write(position + "\n")
                     if system is not None and not body.get("tools"):   # an agent context declares its tools
                         return self.reply(400, {"error": {"code": "no_tools"}})
                     reply["hidden_states"] = hidden_states(prompt, system)

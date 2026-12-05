@@ -28,7 +28,7 @@ import numpy as np
 
 from . import capture as C
 from . import datasets as DS
-from .engine import MODEL_ID, Engine, EngineError
+from .engine import MODEL_ID, Engine, EngineError, gate_reads_user_end
 from .run import replace_file, write_json
 
 FORMS = (("off", False), ("on", True))
@@ -37,6 +37,7 @@ BARE = "none"
 CONTEXTS_FILE = "gate-contexts.json"
 CONTEXTS_SHA256 = "93236e1abf32cfb8d2a0288f6bb8075972980bf48826de06f536e7bc011310c0"
 ENGINE_CONTEXT = 16384   # the longest agent context with its tools, and a prompt, fits
+USER_END = "last_user_end"   # /v1/score hidden_states_position: the <|im_end|> closing the last user message
 
 
 def contexts() -> dict[str, dict | None]:
@@ -83,6 +84,8 @@ def plan(run, layers: list[int], sets: dict[str, list[str]], ctxs: dict[str, dic
     """(the identity shared by every recording, [(form, thinking, context, set)] in order)."""
     identity = {"capture": C.identity(run), "layers": layers, "contexts": CONTEXTS_SHA256,
                 "context_length": max(run.context, ENGINE_CONTEXT)}
+    if gate_reads_user_end(run.production.artifact):
+        identity["position"] = USER_END   # recordings at the prompt's end (an older fit's) are other values
     jobs = [(form, thinking, ctx, name) for form, thinking in FORMS for ctx in ctxs for name in FIT_SETS]
     jobs += [(form, thinking, BARE, "calibration") for form, thinking in FORMS]
     return identity, jobs
@@ -117,9 +120,10 @@ def record(run, layers: list[int], sets: dict[str, list[str]], before_engine=Non
         before_engine()
     started, done = time.monotonic(), 0
     log_path = run.sub("logs") / f"gate-{time.strftime('%Y%m%dT%H%M%S')}.score.log"
+    position = identity.get("position")
     with Engine(run, "score", log_path=log_path, context=identity["context_length"]) as engine:
         for form, thinking, ctx, name in todo:
-            block = np.stack([_hidden(engine, layers, ctxs[ctx], prompt, thinking) for prompt in sets[name]])
+            block = np.stack([_hidden(engine, layers, ctxs[ctx], prompt, thinking, position) for prompt in sets[name]])
             path = out.path(form, ctx, name)
             tmp = path.with_suffix(".tmp.npy")
             np.save(tmp, pack(block))
@@ -134,12 +138,15 @@ def record(run, layers: list[int], sets: dict[str, list[str]], before_engine=Non
     return out
 
 
-def _hidden(engine: Engine, layers: list[int], context: dict | None, prompt: str, thinking: bool) -> np.ndarray:
+def _hidden(engine: Engine, layers: list[int], context: dict | None, prompt: str, thinking: bool,
+            position: str | None = None) -> np.ndarray:
     """One prompt's hidden states at the gate's layers, [layers, hidden] FP32, in a context (its system message and
-    tools before the prompt's turn)."""
+    tools before the prompt's turn). `position`: /v1/score's hidden_states_position, or None for its default."""
     messages = [{"role": "user", "content": prompt}]
     body = {"model": MODEL_ID, "apply_chat_template": True, "enable_thinking": thinking, "continuation": " x",
             "hidden_states": True}
+    if position is not None:
+        body["hidden_states_position"] = position
     if context is not None:
         messages.insert(0, {"role": "system", "content": context["system"]})
         body["tools"] = context["tools"]
