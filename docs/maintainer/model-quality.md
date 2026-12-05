@@ -2023,5 +2023,5 @@ the same bits on a rerun, with every record staged, and for a column in sub-call
 experts in frames, 256 experts top 8, indicative): 4,096 columns 2,334-2,346 → 1,454-1,462 µs, 16,384 8,289-8,299 →
 5,120-5,123 µs, 256 486-487 → 374 µs, 9 77-88 → 67 µs; end to end (`infernix_bench`, Dense8, INT8 KV, DFlash2
 auto, `--a16-activations`, two runs each, untimed GPU) pp4096 15,935-15,949 → 18,841-18,853 tok/s, pp16384
-15,749-15,763 → 18,364-18,367. The model-level arms (prefill and decode against the lossless
+15,749-15,763 → 18,364-18,367; `--reproducible` (no drafter) pp4096 18,951 tok/s, the BF16 route's rate. The model-level arms (prefill and decode against the lossless
 reference, the golden reproducible hashes) are owed.
