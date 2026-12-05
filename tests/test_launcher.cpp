@@ -524,6 +524,32 @@ void test_library() {
             check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
                   "the 35B takes the Qwen4Exp options");
         }
+        // The official FP8 checkpoint's artifact: its block-FP8 routed experts (most of its parameters) do not fit the
+        // card beside the dense weights, so they are offloaded as Flash-Next's, with Flash-Next's fixed context.
+        Json fp8_directory       = q35_directory;
+        fp8_directory["objects"] = Json::array({{{"id", "e"}, {"kind", "tensor"}, {"format", "fp8_e4m3fn_b128"}, {"bytes", 3000}},
+                                                {{"id", "d"}, {"kind", "tensor"}, {"format", "bf16"}, {"bytes", 1000}}});
+        fp8_directory["metadata"] = {{"name", "Qwen4-35B-A3B-FP8-Infernix"}};
+        const ParsedEntry fp8     = parse_artifact_directory("Z:/models/q35-fp8.infernix", id, fp8_directory, 4096);
+        check(fp8.model && fp8.model->family == "qwen4-35b-a3b" && fp8.model->quantization == "FP8" &&
+                  fp8.model->offloaded_experts && model_kind(*fp8.model) == ModelKind::FlashNext,
+              "the FP8 35B: same family, experts in RAM");
+        if (fp8.model) {
+            const ScannedModel& fp8_model = *fp8.model;
+            LibraryScan fp8_scan;
+            fp8_scan.models.push_back(fp8_model);
+            const Args fp8_args = default_args(fp8_scan, fp8_model);
+            check(contains(fp8_args, {"--max-context", "262144"}) && !supports_context_auto(fp8_model),
+                  "the FP8 35B keeps Flash-Next's context default");
+            check(supports_option(fp8_model, "--expert-ram-layout") && supports_option(fp8_model, "--expert-ram-mib") &&
+                      supports_option(fp8_model, "--ngram-residency") && supports_option(fp8_model, "--vision-offload"),
+                  "the FP8 35B takes the offload, n-gram residency and vision offload options");
+            check(!supports_option(fp8_model, "--expert-a4-activations") &&
+                      !supports_option(fp8_model, "--a16-activations"),
+                  "the FP8 35B's experts have no 4-bit activation route and already run 16-bit");
+            check(!supports_option(fp8_model, "--a8-activations"),
+                  "the FP8 35B has no 8-bit activation route (block-FP8 experts, BF16 dense projections)");
+        }
     }
 
     ScannedModel dense;

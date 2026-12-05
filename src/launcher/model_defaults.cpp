@@ -76,7 +76,8 @@ Args default_args(const LibraryScan& scan, const ScannedModel& model) {
     const bool inkling               = model_kind(model) == ModelKind::Inkling2;
     const bool has_drafter_component = model.has_mtp || model.has_dflash || model.has_dflash2;
 
-    if (model.family == "qwen3.8-flash-next") {
+    if (model.family == "qwen3.8-flash-next" || (model.family == "qwen4-35b-a3b" && model.offloaded_experts)) {
+        // Offloaded experts (Flash-Next's, the FP8 35B's): the KV pool grows into the expert frames as contexts need it.
         add("--max-context", "262144");
     } else if (model.family == "qwen3.8-27b" || model.family == "qwen3.6-27b" || model.family == "qwen4-35b-a3b" ||
                inkling) {

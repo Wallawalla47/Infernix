@@ -102,6 +102,12 @@ bool fp4_local(const ScannedModel& model) {
     return contains_text(text, "fp4-local") || contains_text(text, "fp4_local") || contains_text(text, "fp4local");
 }
 
+// Qwen4-35B-A3B's NVFP4 artifacts (RadixArk's experts), not the FP8 artifact's block-FP8 experts: the routed experts
+// hold most of the model's parameters, so the quantization label names their format.
+bool qwen4_35b_nvfp4(const ScannedModel& model) {
+    return model.family == "qwen4-35b-a3b" && contains_text(lower(model.quantization.value_or("")), "nvfp4");
+}
+
 // --a16-activations has something to change: Inkling's routed experts, the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B,
 // Flash-Next's W4A4 experts and Qwen4-35B-A3B's prompt experts (other artifacts already run 16-bit: the option's help).
 bool takes_a16(const ScannedModel& model) {
@@ -112,9 +118,10 @@ bool takes_a16(const ScannedModel& model) {
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");
     case ModelKind::FlashNext: {
-        // Qwen4-35B-A3B's default route runs its prompt experts on two 4-bit terms (the expert-a4-residual fast path);
-        // --a16-activations keeps them 16-bit in prompts too, as its decode runs them.
-        if (model.family == "qwen4-35b-a3b") { return true; }
+        // Qwen4-35B-A3B's NVFP4 artifacts run their prompt experts on two 4-bit terms by default (the expert-a4-residual
+        // fast path); --a16-activations keeps them 16-bit in prompts too, as their decode runs them. The FP8 artifact's
+        // block-FP8 experts already run 16-bit.
+        if (model.family == "qwen4-35b-a3b") { return qwen4_35b_nvfp4(model); }
         const std::string named = recipe_of(model) + " " + lower(model.name);
         return contains_text(formats, "nvfp4") && !fp4_local(model) && !contains_text(named, "orcarouter") &&
                !contains_text(named, "uncensored");
@@ -139,11 +146,16 @@ ModelKind model_kind(const ScannedModel& model) {
 bool supports_option(const ScannedModel& model, std::string_view flag) {
     const ModelKind kind = model_kind(model);
     if (kind == ModelKind::Unknown) { return true; }
-    // The artifacts whose routed experts offer 4-bit activations as an option: NVIDIA FP4-Local and Qwen4-35B-A3B
-    // (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default).
+    // The artifacts whose routed experts offer 4-bit activations as an option: NVIDIA FP4-Local and Qwen4-35B-A3B's
+    // NVFP4 artifacts (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default;
+    // not the FP8 artifact's block-FP8 experts).
     if (flag == "--expert-a4-activations") {
-        return kind == ModelKind::FlashNext && (fp4_local(model) || model.family == "qwen4-35b-a3b");
+        return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
+    // Qwen4-35B-A3B's 8-bit routes are its NVFP4 artifacts' (Dense8's wide Q8 dense projections, the bit-exact
+    // artifact's prompt experts on two A4 terms); the FP8 artifact's block-FP8 experts and BF16 dense projections have
+    // none (models::qwen4_exp::a8_activation_routes), so its start would refuse the option.
+    if (flag == "--a8-activations" && model.family == "qwen4-35b-a3b") { return qwen4_35b_nvfp4(model); }
     if (flag == "--a16-activations") { return takes_a16(model); }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
@@ -170,7 +182,7 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
 }
 
 bool supports_context_auto(const ScannedModel& model) {
-    // Resident experts (Qwen4-35B-A3B's) leave the KV pool all the VRAM it may take.
+    // Resident experts (Qwen4-35B-A3B's NVFP4 artifacts) leave the KV pool all the VRAM it may take.
     return model_kind(model) == ModelKind::Unknown || !model.offloaded_experts;
 }
 

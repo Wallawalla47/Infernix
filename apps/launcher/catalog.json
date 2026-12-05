@@ -71,6 +71,41 @@
       "notes": "Needs a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
     },
     {
+      "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
+      "title": "Qwen4-35B-A3B FP8 (official, experts in RAM)",
+      "family": "qwen4-35b-a3b",
+      "kind": "model",
+      "description": "Qwen's official FP8 checkpoint bit-exact, with its own FP8 n-gram table. Its 30 GiB of FP8 experts live in RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next's do: about 250 tok/s drafted on sampled real text at one lane (164 tok/s plain, greedy), slower than the NVFP4 artifacts. Bundles the MTP and DFlash2 drafters, the vision tower and a proposal head.",
+      "recommended": false,
+      "source_repo": "Qwen/Qwen4-35B-A3B-FP8",
+      "tags": [
+        "FP8",
+        "bit-exact",
+        "MoE",
+        "vision",
+        "DFlash2"
+      ],
+      "approx_bytes": 40110949646,
+      "drafter_repo": null,
+      "ngram_options": [
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
+          "file": "Qwen4-35B-A3B-FP8-Infernix.ngram",
+          "format": "fp8",
+          "bytes": 20480462848,
+          "recommended": true
+        },
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+          "file": "Qwen4-35B-A3B-BF16-P12.ngram",
+          "format": "bf16_p12",
+          "bytes": 34493411328,
+          "recommended": false
+        }
+      ],
+      "notes": "Needs a 32 GB GPU and about 50 GB of free RAM (the experts VRAM does not hold, and the n-gram table). The artifact and the n-gram volume belong on an NVMe drive."
+    },
+    {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix",
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4 Dense8",
       "family": "qwen3.8-flash-next",

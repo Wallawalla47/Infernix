@@ -122,12 +122,14 @@ void classify_family(ScannedModel& model) {
         return;
     }
     if (model.model_type == "qwen4_moe_text") {
-        // Qwen4-35B-A3B (Qwen4MoeForCausalLM, the Qwen4Exp implementation): its routed experts fit the card beside the
-        // dense weights, so the Engine keeps them resident (construct_qwen4_exp: resident_expert_banks) and every KV
-        // page stays on the GPU.
+        // Qwen4-35B-A3B (Qwen4MoeForCausalLM, the Qwen4Exp implementation). Its routed experts hold most of its
+        // parameters, so the quantization label names their format. NVFP4 banks (18 GB) fit the card beside the dense
+        // weights: the Engine keeps them resident (construct_qwen4_exp: resident_expert_banks) and every KV page stays
+        // on the GPU. The official FP8 checkpoint's block-FP8 banks (32 GB) do not: the Engine offloads them to RAM
+        // behind the VRAM expert cache, as Flash-Next's.
         model.family              = "qwen4-35b-a3b";
         model.family_label        = "Qwen4-35B-A3B";
-        model.offloaded_experts   = false;
+        model.offloaded_experts   = lower(model.quantization.value_or("")).starts_with("fp8");
         model.needs_ngram_volume  = true;
         model.accepts_draft_model = true;
         return;
