@@ -1051,6 +1051,17 @@ A8Routes a8_activation_routes(const Config& config, const FastPathSelection& fas
                                 fast.selected(FastPath::ExpertA4ResidualDecode));
 }
 
+A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept {
+    A8Routes out;
+    // Qwen4-35B-A3B's W4A4 prompt calls (MoeConfig::a4_prompts): Dense8's wide Q8 dense projections of prompt calls on
+    // --a8-activations' one int8 code per value (owner, 2026-12-05: the 4-bit option's prompts are never more precise
+    // than the 8-bit option's), so the option takes the fastest prompt route on its own. The bit-exact artifact's BF16
+    // dense projections have no 8-bit route.
+    out.q8_dense_prefill =
+        config.text.moe.a4_prompts && configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
+    return out;
+}
+
 void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     if (ggml_dense) { fast.dense_routes = fast.dense_routes | ops::LinearRoutes::GgmlA8; }
     fast.a8_experts      = ggml_experts || nvfp4_experts;

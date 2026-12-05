@@ -815,7 +815,17 @@ and battery.
     faster a round. Consequences: the fast-path configuration is the 16-bit one (`a4_experts` names the banks; the
     4-bit-expert 35B rows were removed); saved prefix-cache states record `prompt_experts=w4a4`; `--lossless` keeps
     its own kernels (the option has no effect there, as before). Flash-Next's FP4-Local keeps W4A4 in every call
-    (NVIDIA's specification); the same decode check on the other artifacts is open. Measured (Dense8, INT8 KV,
+    (NVIDIA's specification). The same 16-bit decode on Flash-Next's W4A4 banks and Inkling 2 measured 17-34 % slower
+    at their drafters' verify widths (2026-12-05), so they keep their 4-bit decode until faster 16-bit decode kernels
+    exist. Since 2026-12-05 the option's prompt calls also take `--a8-activations`' 8-bit dense route on Dense8
+    (`a4_prompt_dense_routes`: the wide Q8 dense projections on one int8 code per value; not under `--reproducible`),
+    so the 4-bit option is never more precise or slower in prompts than the 8-bit one. With it (Dense8, INT8 KV,
+    DFlash2 auto, RTX 5090, 2026-12-05, one build, P/PA/PA/P after a discarded warm-up): pp4096 29,130-29,185 and
+    pp16384 27,522-27,528 tok/s, the same as with `--a8-activations` added (29,139-29,151 and 27,512-27,547), so the
+    remaining gap to it is closed; the reproducible route's prompt bits stay equal across call widths
+    (prefill_width_real, 24 comparisons). The route admits a projection by its shape alone, so every prompt width takes
+    it, and it is the one-limb instance of the kernel whose two-limb default that test covers. Measured before that
+    change, on an earlier build (before the hyper-connection prefill squash, Dense8 prompts +2.0 %) (Dense8, INT8 KV,
     DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 and pp16384 24,795-24,821 tok/s (the 16-bit
     default 21,822-21,876 and 20,972-20,988; with `--a8-activations` 28,604-28,609 and 27,007-27,027); eight-lane
     decode level with the default's (25.64-25.82 against 25.67-25.90 s); with one and two lanes the generated text
