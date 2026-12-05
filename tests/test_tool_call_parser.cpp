@@ -1838,7 +1838,13 @@ int test_markdown_quoted_calls() {
         "- Example:\n  > ```\n" + lines_after("  > ") + "\n  > ```",
         "10. Step:\n    ```xml\n" + lines_after("    ") + "\n    ```\nDone.",
         "- Step:\n\n      " + call,
-        "> Example:\n>\n>     " + call};
+        "> Example:\n>\n>     " + call,
+        // Only the model's token straight after a fence run opens a call there: after an info string or a
+        // blank, after a run shorter than the open fence's, after an indented run, after a two-backtick span,
+        // or a bare opener, it stays quoted.
+        "```xml" + call + "\n```\nDone.", "``` " + call + "\n```", "````\nx\n```" + call + "\n````",
+        "Text\n\n    ```" + call, "``" + call + "`` quoted.",
+        "```<function=write>\n<parameter=path>\n/tmp/a.txt\n</parameter>\n</function>\n```"};
     const std::vector<std::string> real{call,
                                         "Let me do it.\n\n" + call,
                                         "Let me do it. " + call,
@@ -1884,6 +1890,25 @@ int test_markdown_quoted_calls() {
                               "a top-level call after closed Markdown code did not fire" + route + ": " +
                                   body.substr(0, 30));
         }
+        // The model's token straight after a fence run (nothing between) opens a call, whether the run would
+        // open a fence or close the open one: the model closes its code on the call's line (a Qwen4-35B-A3B
+        // output closed a file it had shown, after a nested-looking ```tool_call line had left the fence
+        // closed). The run stays visible as content.
+        const std::vector<std::string> after_run{"```",
+                                                 "Text\n```",
+                                                 "Here:\n```\ncode\n```",
+                                                 "~~~\nx\n~~~",
+                                                 "````\nx\n`````",
+                                                 "> ```\n> x\n> ```",
+                                                 "- Step:\n  ```\n  x\n  ```",
+                                                 "```notes.md\n# Notes\n\n```tool_call\nx\n```\n\nMore.\n```"};
+        for (const std::string& before : after_run) {
+            const Outcome got = outcome(contract, before + call, tolerant);
+            failures += check(got.first == 1 && got.second == before,
+                              "a call straight after a fence run did not fire or lost the run" + route + ": " + before);
+        }
+        failures += check(outcome(contract, "```" + call + "\n" + call, tolerant).first == 2,
+                          "a call after one opened straight after a fence run did not fire" + route);
         failures += check(outcome(contract, call + "\n" + call, tolerant).first == 2,
                           "two top-level calls did not both fire" + route);
         // A quoted example before the real call stays text; the call still fires.

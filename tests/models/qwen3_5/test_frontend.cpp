@@ -3570,6 +3570,23 @@ int test_stop_strings_follow_call_openers() {
         const Published tie = publish_rounds(session_for(prompt, "<function="), tokens("Go.\n" + bare), round);
         failures += check(tie.content == "Go." && tie.calls == echo,
                           ("a stop string ending on a bare opener's last byte fired" + width).c_str());
+        // A call the model's token opened straight after a fence run took that run: no fence and no code span is
+        // left open after the call, so a later token opens a call too and the stop string in it is skipped, at a
+        // line's start, after text, and after a run that closed a fence.
+        const std::string stop_call = "<tool_call>\n<function=bash>\n<parameter=command>\necho STOP\n</parameter>\n"
+                                      "</function>\n</tool_call>";
+        const Published fenced = publish_rounds(session_for(prompt, "STOP"), tokens("```" + token + "\n" + stop_call),
+                                                round);
+        failures += check(fenced.calls == std::vector<std::string>{R"(bash {"command":"ls"})", echo.front()},
+                          ("a stop string cut a call after one opened straight after a fence run" + width).c_str());
+        for (const std::string& shape : {"```" + token + "\nThen " + stop_call, "```\nx\n```" + token + " Done.\n" + stop_call}) {
+            const Published later = publish_rounds(session_for(prompt, "STOP"), tokens(shape), round);
+            failures += check(later.content.find("echo STOP") != std::string::npos ||
+                                  std::find(later.calls.begin(), later.calls.end(), echo.front()) != later.calls.end(),
+                              ("a fence run a call took left code open for the stop strings" + width + ": [" +
+                               later.content + "]")
+                                  .c_str());
+        }
     }
     return failures;
 }

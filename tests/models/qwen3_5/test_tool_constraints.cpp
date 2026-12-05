@@ -274,12 +274,16 @@ void quoted_calls(infernix::text::GrammarCompiler& compiled) {
                                           "````markdown\n```xml\n" + call("a") + "\n```\n````\nDone.",
                                           "Use `" + call("a") + "` like this.",
                                           "Example:\n\n    " + call("a") + "\n\nDone.",
-                                          "> Format:\n> ```xml\n" + in_quote + "\n> ```\nDone."};
+                                          "> Format:\n> ```xml\n" + in_quote + "\n> ```\nDone.",
+                                          "```xml" + call("a") + "\n```\nDone.", "``` " + call("a") + "\n```"};
     // A span left open by a stray backtick on an earlier line does not reach the call at a line's start
-    // (Strata #4923); a list item's continuation paragraph four columns in is the item's text, not code.
+    // (Strata #4923); a list item's continuation paragraph four columns in is the item's text, not code. The
+    // model's token straight after a fence run opens a call, whether the run would open a fence or close one.
     const std::vector<std::string> real{"```\ncode\n```\n" + call("a"), "Example:\n    " + call("a"),
                                         "Use `x` then " + call("a"), "Let me use `run_commands to check.\n" + call("a"),
-                                        "- Step one.\n\n    " + call("a")};
+                                        "- Step one.\n\n    " + call("a"), "```" + call("a"),
+                                        "```\ncode\n```" + call("a"),
+                                        "```notes.md\n```tool_call\nx\n```\n\nMore.\n```" + call("a")};
     for (const bool strict : {false, true}) {
         const auto bound = contract(schema({{"type", "string"}}), strict);
         for (const std::string& text : quoted) {
@@ -301,6 +305,9 @@ void quoted_calls(infernix::text::GrammarCompiler& compiled) {
         }
         require(!accepts(compiled, *bound, "Use it: " + std::string(frontend::kToolCallOpen) + "` here."),
                 "a call token outside Markdown code did not open a call");
+        // The cost of that reading: a call token quoted in a three-backtick span at a line's start opens a call.
+        require(!accepts(compiled, *bound, "```" + std::string(frontend::kToolCallOpen) + "``` opens a call."),
+                "a call token straight after a fence run did not open a call");
         // Drafts through a quoted token: after it the answer's text goes on (inside a call the
         // backtick that follows would be refused).
         auto matcher      = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {});

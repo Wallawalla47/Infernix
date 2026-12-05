@@ -1462,7 +1462,7 @@ CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
     if (token) {
         // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
         if (marker_ != 0) { release_held(text); }
-        if (!quoted()) { return Open::Token; }
+        if (!quoted(true)) { return Open::Token; }
         // Quoted: its bytes continue as ordinary text below.
     }
     if (marker_ != 0) {
@@ -1471,7 +1471,7 @@ CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
         const std::string_view tag = std::string_view(held_).substr(held_.size() - marker_);
         if (matches_bare_marker(tag)) {
             // Quoted, or inside a `<tool_call>` that is text: text.
-            if (quoted() || after_text_wrapper()) {
+            if (quoted(false) || after_text_wrapper()) {
                 release_held(text);
                 return Open::None;
             }
@@ -1531,11 +1531,11 @@ void CallMarkers::release_held(std::string* text) {
     marker_ = 0;
 }
 
-bool CallMarkers::quoted() const {
+bool CallMarkers::quoted(bool token) const {
     if (!quotes_) { return false; }
     MarkdownCodeTracker before_marker = code_;
     before_marker.feed(std::string_view(held_).substr(0, held_.size() - marker_));
-    return before_marker.in_code();
+    return token ? before_marker.quotes_token() : before_marker.in_code();
 }
 
 bool CallMarkers::after_text_wrapper() const noexcept {
@@ -1549,6 +1549,7 @@ std::string_view CallMarkers::bare_close() const noexcept {
 }
 
 void CallMarkers::enter_call() noexcept {
+    if (quotes_ && held_.empty()) { code_.enter_call(); }
     held_.clear();
     marker_    = 0;
     tail_size_ = 0;

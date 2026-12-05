@@ -129,8 +129,8 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
 // CallFramingTable says how each token reads from the call's framing state (and which tokens leave a value), its name
 // index gives a finite name set's tokens, and the tokens either leaves to the request's state are read here.
 // `quotes`: in the answer's free text, a `<tool_call>` token inside Markdown code is a quoted example
-// (MarkdownCodeTracker, as the parser reads it): the text goes on; elsewhere it opens a call. Masking the token there
-// instead would change what the model writes.
+// (MarkdownCodeTracker::quotes_token, as the parser reads it): the text goes on; elsewhere, straight after a fence run
+// included, it opens a call. Masking the token there instead would change what the model writes.
 class ToolCallRules final : public text::GrammarStateConstraint {
 public:
     ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::shared_ptr<const ToolMasks> masks,
@@ -652,7 +652,7 @@ private:
     }
 
     bool quoted(const Cursor& cursor, std::int32_t token) const noexcept {
-        return quotes_rule_ && token == tool_call_ && cursor.phase == Phase::Text && cursor.code.in_code();
+        return quotes_rule_ && token == tool_call_ && cursor.phase == Phase::Text && cursor.code.quotes_token();
     }
 
     [[nodiscard]] bool turn_end(std::int32_t token) const noexcept {

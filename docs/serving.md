@@ -606,7 +606,15 @@ container's content (after at most three columns of indentation) is never inside
 earlier line: a response cannot know that such a backtick run is never closed (CommonMark then makes
 it text), and a stray backtick in a sentence before the call must not turn the call into text. Only
 the text before the marker decides, so streamed and complete responses agree. A marker after a closed
-fence, or after a sentence on the same line, still opens a call.
+fence, or after a sentence on the same line, still opens a call. So does the model's `<tool_call>` token
+straight after a fence's run (three or more backticks or tildes starting the line, nothing between), whether
+that run would open a fence or close the open one: the model closes its code on the call's line (a
+Qwen4-35B-A3B output closed a file it had shown that way, and its call was published as text), while a
+quoted example usually puts the token on the next line or in a code span. The cost: a quoted example that
+puts the token on the fence's own line (```` ```<tool_call> ```` with the call on the lines after), or quotes
+it in a three-backtick span at a line's start (```` ```<tool_call>``` ````), opens a call. An info string or a
+blank between the run and the token, a run shorter than the open fence's, and a bare opener after a run stay
+code.
 
 By default the unconstrained parser keeps that all-or-nothing behaviour (Qwen4-35B-A3B's default is the
 reverse, below). With `--tolerant-tool-calls on` the server recovers a call instead when the model adds a suffix after a

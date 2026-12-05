@@ -43,14 +43,24 @@ struct ParsedToolCallOutput {
 // Up to eight nested containers are read (consecutive quotes count as one); deeper ones are text. A
 // tool-call marker inside code is a quoted example and stays text; a marker at the start of a line or
 // of a container's content (after at most three columns of indentation) is outside any span opened on
-// an earlier line, whose run may never close. Only the text before a marker decides, so streamed and
-// whole outputs agree; the state is fixed-size, so a copy costs nothing.
+// an earlier line, whose run may never close. The model's `<tool_call>` token straight after a fence run
+// is no quote (quotes_token()). Only the text before a marker decides, so streamed and whole outputs
+// agree; the state is fixed-size, so a copy costs nothing.
 class MarkdownCodeTracker {
 public:
     void feed(std::string_view text);
     // Whether the next byte lies inside a fence (its opening line included), an indented code block
     // or a code span.
     [[nodiscard]] bool in_code() const noexcept;
+    // Whether the model's `<tool_call>` token at the next byte is quoted: in_code(), except straight after a
+    // fence run, a line's content that is so far a run of three or more ``` or ~~~ that would open a fence, or
+    // close the open one (its character, at least as long). The model writes its call there when it closes
+    // its code on the call's line (a Qwen4-35B-A3B output closed a file it had shown that way), and a quoted
+    // example puts the token on the next line or in a code span: the token opens a call there.
+    [[nodiscard]] bool quotes_token() const noexcept;
+    // The model's token at the next byte opened a call straight after the text read, and reading resumes after
+    // the call: a fence run right before it opens no fence, or closes the open one, and opens no code span.
+    void enter_call() noexcept;
 
 private:
     // Where the current line is: the open containers' prefixes (a quote's `>`, an item's indentation),
@@ -82,6 +92,8 @@ private:
     void next_container();
     void leaf(char c);
     [[nodiscard]] bool leaf_in_code() const noexcept;
+    // The line's content so far is a fence run that ends here (quotes_token()).
+    [[nodiscard]] bool after_fence_run() const noexcept;
     [[nodiscard]] std::uint32_t levels(std::size_t containers) const noexcept;
     [[nodiscard]] std::uint32_t indent() const noexcept { return column_ > base_ ? column_ - base_ : 0; }
     // A thematic break (`- - -`, `* * *`) is no list item: the line's content bytes are noted.
@@ -166,12 +178,14 @@ public:
     [[nodiscard]] std::string_view bare_close() const noexcept;
     // The call that just opened is the caller's to read up to its closer, and reading resumes after it: the held
     // bytes are the call's, and its bytes are not stepped (a reader of stop strings, which match no call's bytes).
+    // A token straight after a fence run (nothing held) took that run (MarkdownCodeTracker::enter_call).
     void enter_call() noexcept;
 
 private:
     void release(std::string_view bytes, std::string* text);
     void release_held(std::string* text);
-    [[nodiscard]] bool quoted() const;
+    // Whether the marker at the held bytes' end is quoted in Markdown code: the model's token (`token`) or a bare one.
+    [[nodiscard]] bool quoted(bool token) const;
     [[nodiscard]] bool after_text_wrapper() const noexcept;
 
     MarkdownCodeTracker code_;

@@ -477,7 +477,8 @@ which forbids repeats already.
 The same companion keeps a quoted call token in the answer's text. Before the first call of an Auto
 grammar without a JSON answer, it tracks the text's Markdown code (`MarkdownCodeTracker`, the rules
 the output decoder applies): a `<tool_call>` token inside a fence, an indented code block or a code
-span stays text there. The decoder publishes its spelling
+span stays text there, while one straight after a fence run (`MarkdownCodeTracker::quotes_token`) opens a
+call. The decoder publishes its spelling
 as content, streamed or whole. Masking the token inside code instead would change what the model
 writes; until 2026-10-31 the grammar opened a call at any such token (candidates SY-01, TM-03).
 
