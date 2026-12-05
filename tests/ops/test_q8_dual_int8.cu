@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -148,8 +149,9 @@ void run_dual(const Problem& p, int limbs, int token0, int tokens, __nv_bfloat16
     if (limbs == 2) launch_q8_dual_int8_encode<2>(x, p.k, p.k, tokens, planes, s);
     else launch_q8_dual_int8_encode<1>(x, p.k, p.k, tokens, planes, s);
     const LinearBf16Output output{out, p.n};
-    if (limbs == 2) launch_q8_dual_int8_linear<2>(operands(p, x, tokens), planes.view(), output, LinearIdentityEpilogue{}, s);
-    else launch_q8_dual_int8_linear<1>(operands(p, x, tokens), planes.view(), output, LinearIdentityEpilogue{}, s);
+    const auto ops = operands(p, x, tokens);
+    if (limbs == 2) launch_q8_dual_int8_linear<2>(ops, planes.view(), output, LinearIdentityEpilogue{}, s);
+    else launch_q8_dual_int8_linear<1>(ops, planes.view(), output, LinearIdentityEpilogue{}, s);
 }
 
 void run_ring(const Problem& p, __nv_bfloat16* out, cudaStream_t s) {
@@ -298,20 +300,14 @@ void bench_shape(int n, int k, int t) {
     const double tf = 2.0 * n * k * t / 1e6;
     std::printf("[%d,%d] x %d: ring %.1f us (%.0f TF); encode dual %.1f us, 8-bit %.1f us\n", n, k, t, ring, tf / ring, enc2,
                 enc1);
-    const auto tile_row = [&]<class Tile, int Producers>(const char* name) {
-        const float g2 = timed([&] {
-            launch_q8_dual_int8_linear<2, Tile, Producers>(operands(p, p.dx, t), p2.view(), output, LinearIdentityEpilogue{}, s);
-        });
-        const float g1 = timed([&] {
-            launch_q8_dual_int8_linear<1, Tile, Producers>(operands(p, p.dx, t), p1.view(), output, LinearIdentityEpilogue{}, s);
-        });
-        std::printf("   %-8s dual %.1f us (%.0f TF, %.2fx ring; %.2fx with encode) | 8-bit %.1f us (%.2fx ring)\n", name, g2,
-                    tf / g2, ring / g2, ring / (g2 + enc2), g1, ring / g1);
-    };
-    tile_row.template operator()<Q8DualInt8Tile64x32, 2>("64x32p2");
-    tile_row.template operator()<Q8DualInt8Tile64x32, 1>("64x32p1");
-    tile_row.template operator()<Q8DualInt8Tile32x64, 2>("32x64p2");
-    tile_row.template operator()<Q8DualInt8Tile32x64, 1>("32x64p1");
+    const float g2 = timed([&] {
+        launch_q8_dual_int8_linear<2>(operands(p, p.dx, t), p2.view(), output, LinearIdentityEpilogue{}, s);
+    });
+    const float g1 = timed([&] {
+        launch_q8_dual_int8_linear<1>(operands(p, p.dx, t), p1.view(), output, LinearIdentityEpilogue{}, s);
+    });
+    std::printf("   dual %.1f us (%.0f TF, %.2fx ring; %.2fx with encode) | 8-bit %.1f us (%.2fx ring)\n", g2, tf / g2,
+                ring / g2, ring / (g2 + enc2), g1, ring / g1);
     cudaFree(out), cudaFree(planes);
     free_problem(p);
 }
@@ -333,8 +329,8 @@ INFERNIX_OP_TEST(q8_dual_int8) {
             const Q8DualInt8Planes p2 = carve_q8_dual_int8_planes(planes, k, t, 2);
             launch_q8_dual_int8_encode<2>(p.dx, k, k, t, p2, nullptr);
             for (int i = 0; i < 4; ++i) {
-                launch_q8_dual_int8_linear<2, Q8DualInt8Tile64x32>(operands(p, p.dx, t), p2.view(), LinearBf16Output{out, n},
-                                                                   LinearIdentityEpilogue{}, nullptr);
+                launch_q8_dual_int8_linear<2>(operands(p, p.dx, t), p2.view(), LinearBf16Output{out, n},
+                                              LinearIdentityEpilogue{}, nullptr);
             }
             CUDA_CHECK(cudaDeviceSynchronize());
             cudaFree(out), cudaFree(planes);

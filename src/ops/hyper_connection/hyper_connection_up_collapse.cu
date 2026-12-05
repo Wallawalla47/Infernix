@@ -52,6 +52,24 @@ struct HcCollapseEpilogue {
         const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
         const int wm = warp / Cfg::kWarpGridTokens, wn = warp % Cfg::kWarpGridTokens;
         const int gid = lane >> 2, lid = lane & 3;
+        // This thread's normalized values, loaded before u is staged so their latency runs under it (the mixer at 4,096
+        // columns 357 -> 334 us, RTX 5090, 2026-12-05; the same bits). A correctly rounded reciprocal in the sigmoid (the
+        // same bits) and a 32-row tile were slower.
+        constexpr int kItems = (Features * BN + Cfg::kThreads - 1) / Cfg::kThreads;
+        const std::size_t width = static_cast<std::size_t>(kStreams) * hidden;
+        bf16 pre[kItems][kStreams];
+#pragma unroll
+        for (int it = 0; it < kItems; ++it) {
+            const int item = tid + it * Cfg::kThreads;
+            const int j = item % Features, c = item / Features;
+            const int t = n0 + c, d = m0 + j;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                pre[it][s] = (item < Features * BN && (Full || t < n))
+                                 ? normalized[static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d]
+                                 : __float2bfloat16_rn(0.0F);
+            }
+        }
         __syncthreads(); // the operand tiles are no longer read
 #pragma unroll
         for (int mi = 0; mi < Cfg::kMmaRows; ++mi) {
@@ -67,16 +85,17 @@ struct HcCollapseEpilogue {
             }
         }
         __syncthreads();
-        const std::size_t width = static_cast<std::size_t>(kStreams) * hidden;
-        for (int item = tid; item < Features * BN; item += Cfg::kThreads) {
+#pragma unroll
+        for (int it = 0; it < kItems; ++it) {
+            const int item = tid + it * Cfg::kThreads;
+            if (item >= Features * BN) { continue; }
             const int j = item % Features, c = item / Features;
             const int t = n0 + c, d = m0 + j;
             if (!Full && t >= n) { continue; }
             float sum = 0.0F;
 #pragma unroll
             for (int s = 0; s < kStreams; ++s) {
-                const std::size_t i = static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden + d;
-                sum += hc_sigmoid(u[c * Pitch + s * Features + j]) * __bfloat162float(normalized[i]);
+                sum += hc_sigmoid(u[c * Pitch + s * Features + j]) * __bfloat162float(pre[it][s]);
             }
             x[static_cast<std::size_t>(t) * hidden + d] = __float2bfloat16_rn(sum / static_cast<float>(kStreams));
         }

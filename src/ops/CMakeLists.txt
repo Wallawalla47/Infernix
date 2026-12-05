@@ -10,10 +10,10 @@ if(INFERNIX_CUDA_LINEINFO)
     PROPERTIES COMPILE_DEFINITIONS INFERNIX_CUDA_LINEINFO=1)
 endif()
 
-# Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from
-# producer to consumer warpgroups. RDC makes ptxas discard that contract. These
-# self-contained kernels therefore use a non-RDC archive and host launchers (and the
-# f16-accumulate split-register launches).
+# Warp-specialized SM120 kernels use setmaxnreg to transfer registers from producer to
+# consumer warpgroups. RDC makes ptxas discard that contract. These self-contained
+# kernels therefore use a non-RDC archive and host launchers: the NVFP4 kernels, the
+# f16-accumulate split-register launches and the q8-dual-int8 GEMM.
 add_library(infernix_nvfp4_non_rdc STATIC)
 infernix_internal_includes(infernix_nvfp4_non_rdc)
 infernix_cuda_non_rdc_archive(infernix_nvfp4_non_rdc)

@@ -11,9 +11,6 @@
 namespace infernix::ops::detail {
 namespace {
 
-// The tile measured fastest at the admitted problems (eight consumer warps of 64 rows x 32 tokens).
-using Tile = Q8DualInt8Tile64x32;
-
 template <class Output>
 void run(const Tensor& x, const Weight& weight, Output output, int limbs, WorkspaceArena& workspace, cudaStream_t stream) {
     if (limbs != 1 && limbs != 2) { throw std::invalid_argument("q8-dual-int8: limbs must be 1 or 2"); }
@@ -28,10 +25,10 @@ void run(const Tensor& x, const Weight& weight, Output output, int limbs, Worksp
     const auto* xs = static_cast<const __nv_bfloat16*>(x.data);
     if (limbs == 2) {
         launch_q8_dual_int8_encode<2>(xs, operands.k, operands.padded_k, operands.tokens, planes, stream);
-        launch_q8_dual_int8_linear<2, Tile>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
+        launch_q8_dual_int8_linear<2>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
     } else {
         launch_q8_dual_int8_encode<1>(xs, operands.k, operands.padded_k, operands.tokens, planes, stream);
-        launch_q8_dual_int8_linear<1, Tile>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
+        launch_q8_dual_int8_linear<1>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
     }
 }
 

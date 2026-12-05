@@ -5,7 +5,6 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8_gemv.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_dispatch.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/q8_g32_quantize.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/q8_dual_int8_ops.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n1024_k2048.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n1024_k5120.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n10240_k2560.cu"
@@ -44,4 +43,10 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2304_k9216.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/qwen4_35b.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k10240.cu"
+)
+
+# The q8-dual-int8 GEMM hands the producer warpgroup's registers to its consumers with setmaxnreg, which ptxas keeps
+# only without RDC (under RDC it dropped the instruction and the consumers spilled: Dense8 pp4096 22.8K -> 13.7K tok/s).
+target_sources(infernix_nvfp4_non_rdc PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/q8_dual_int8_ops.cu"
 )
