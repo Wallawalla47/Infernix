@@ -605,8 +605,9 @@ void detail::projection_fp32_route(const Tensor& x, const Weight& weight, Tensor
     // 490.2 / 1,115.3); Qwen4-35B-A3B Dense8, INT8 KV, 16 x (512 + 256), two runs each: plain decode 15.30-15.31 ->
     // 15.30 s, DFlash2 one request 9.44-9.45 -> 9.34-9.38, four requests 4.971 -> 4.865-4.877. (Its first form, which
     // read each lane's MMA bytes directly, 32-byte pieces of eight rows a load, was 4-14 % slower in those runs.)
-    if (!q4 && route == detail::ProjectionRoute::Automatic && rows >= kTallMinRows &&
-        detail::projection_q8_mma_supported(rows, k, padded_k, columns)) {
+    static_assert(kTallMinRows == detail::kQ8MmaMinRows);
+    if (!q4 && route == detail::ProjectionRoute::Automatic &&
+        detail::projection_q8_mma_route_supported(rows, k, padded_k, columns)) {
         detail::projection_q8_mma(static_cast<const bf16*>(x.data), k, padded_k, columns, rows,
                                   static_cast<const std::int8_t*>(weight.qdata),
                                   static_cast<const __half*>(weight.scales), static_cast<float*>(out.data), stream);

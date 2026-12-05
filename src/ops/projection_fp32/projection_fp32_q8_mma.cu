@@ -20,6 +20,7 @@
 #include "ops/projection_fp32/projection_fp32_q8_mma.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
 
 #include <cuda_bf16.h>
@@ -66,20 +67,30 @@ __device__ __forceinline__ uint4 ld_stream(const void* ptr, std::uint64_t policy
     return v;
 }
 
+template <bool Listed>
 __device__ __forceinline__ void load_slice(Slice& s, const std::int8_t* __restrict__ codes,
-                                           const __half* __restrict__ scales, int padded_k, int rows, int tile, int warp,
-                                           int lane, std::uint64_t policy) {
+                                           const __half* __restrict__ scales, int padded_k, int rows,
+                                           const std::int32_t* __restrict__ entries, int tile, int warp, int lane,
+                                           std::uint64_t policy) {
     const int row0 = tile * kTileRows;
 #pragma unroll
     for (int i = 0; i < kLoads; ++i) {
         int row = row0 + 2 * i + (lane >> 4);
-        row     = row < rows ? row : 0;
+        if constexpr (Listed) {
+            row = row < rows ? __ldcg(entries + row) : 0;
+        } else {
+            row = row < rows ? row : 0;
+        }
         s.piece[i] = ld_stream(codes + static_cast<std::size_t>(row) * padded_k + warp * kSliceBytes + 16 * (lane & 15),
                                policy);
     }
     if (lane < kTileRows) {
-        int row  = row0 + lane;
-        row      = row < rows ? row : 0;
+        int row = row0 + lane;
+        if constexpr (Listed) {
+            row = row < rows ? __ldcg(entries + row) : 0;
+        } else {
+            row = row < rows ? row : 0;
+        }
         s.scales = ld_stream(scales + static_cast<std::size_t>(row) * (padded_k / kGroup) + warp * kSliceGroups, policy);
     }
 }
@@ -155,9 +166,12 @@ __device__ __forceinline__ void compute_slice(const Slice& s, int warp, int lane
     }
 }
 
-template <int NTiles>
+template <int NTiles, bool Listed>
 __device__ __forceinline__ void finish_tile(const float (&total)[NTiles][4], int warp, int lane, int tile, int rows,
-                                            int columns, float* sums, float* __restrict__ out) {
+                                            int columns, int vocab_rows, int cap,
+                                            const std::int32_t* __restrict__ entries,
+                                            const std::int32_t* __restrict__ counts, float* sums,
+                                            float* __restrict__ out) {
     const int r = lane >> 2, j = lane & 3;
     __syncthreads(); // every warp has read its transpose buffer: the sums take it over
 #pragma unroll
@@ -175,16 +189,26 @@ __device__ __forceinline__ void finish_tile(const float (&total)[NTiles][4], int
         float sum = sums[row * kMaxColumns + column];
 #pragma unroll
         for (int w = 1; w < kWarps; ++w) { sum += sums[(w * kTileRows + row) * kMaxColumns + column]; }
-        out[static_cast<std::size_t>(column) * rows + out_row] = sum;
+        if constexpr (Listed) {
+            const int col_tile = out_row / cap;
+            const int entry_i  = out_row % cap;
+            if (column == col_tile && entry_i < __ldcg(counts + col_tile)) {
+                out[static_cast<std::size_t>(column) * vocab_rows + __ldcg(entries + out_row)] = sum;
+            }
+        } else {
+            out[static_cast<std::size_t>(column) * rows + out_row] = sum;
+        }
     }
     __syncthreads(); // the sums are read before the next tile's transpose overwrites them
 }
 
-template <int NTiles>
+template <int NTiles, bool Listed>
 __global__ void __launch_bounds__(kThreads, 1)
-    projection_q8_mma_kernel(const bf16* __restrict__ x, int columns, int rows, int padded_k,
+    projection_q8_mma_kernel(const bf16* __restrict__ x, int columns, int rows, int padded_k, int vocab_rows, int cap,
                              const std::int8_t* __restrict__ codes, const __half* __restrict__ scales,
+                             const std::int32_t* __restrict__ entries, const std::int32_t* __restrict__ counts,
                              float* __restrict__ out) {
+    if constexpr (Listed) { pdl::enter(); }
     extern __shared__ __align__(16) unsigned char smem[];
     bf16* xs              = reinterpret_cast<bf16*>(smem);                           // [NTiles * 8][kXStride]
     unsigned char* buffer = smem + static_cast<std::size_t>(NTiles) * 8 * kXStride * sizeof(bf16); // [warps][16][160]
@@ -195,8 +219,15 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int tiles = (rows + kTileRows - 1) / kTileRows;
     int tile        = static_cast<int>(blockIdx.x);
     const int step  = static_cast<int>(gridDim.x);
+    const auto active = [&](int t) {
+        if constexpr (!Listed) {
+            return t < tiles;
+        } else {
+            return t < tiles && (t * kTileRows) % cap < __ldcg(counts + (t * kTileRows) / cap);
+        }
+    };
     Slice a, b;
-    if (tile < tiles) { load_slice(a, codes, scales, padded_k, rows, tile, warp, lane, policy); }
+    if (active(tile)) { load_slice<Listed>(a, codes, scales, padded_k, rows, entries, tile, warp, lane, policy); }
     // x: columns past the call's are zero, so their MMA columns are zero and are not written.
     for (int i = static_cast<int>(threadIdx.x); i < NTiles * 8 * (kK / 8); i += kThreads) {
         const int t = i / (kK / 8), chunk = i % (kK / 8);
@@ -208,21 +239,32 @@ __global__ void __launch_bounds__(kThreads, 1)
     unsigned char* mine = buffer + warp * kWarpBuffer;
     float total[NTiles][4];
     for (; tile < tiles; tile += 2 * step) {
-        if (tile + step < tiles) { load_slice(b, codes, scales, padded_k, rows, tile + step, warp, lane, policy); }
-        compute_slice<NTiles>(a, warp, lane, mine, xs, total);
-        finish_tile<NTiles>(total, warp, lane, tile, rows, columns, sums, out);
+        if (active(tile + step)) {
+            load_slice<Listed>(b, codes, scales, padded_k, rows, entries, tile + step, warp, lane, policy);
+        }
+        if (active(tile)) {
+            compute_slice<NTiles>(a, warp, lane, mine, xs, total);
+            finish_tile<NTiles, Listed>(total, warp, lane, tile, rows, columns, vocab_rows, cap, entries, counts, sums,
+                                        out);
+        }
         if (tile + step >= tiles) { break; }
-        if (tile + 2 * step < tiles) { load_slice(a, codes, scales, padded_k, rows, tile + 2 * step, warp, lane, policy); }
-        compute_slice<NTiles>(b, warp, lane, mine, xs, total);
-        finish_tile<NTiles>(total, warp, lane, tile + step, rows, columns, sums, out);
+        if (active(tile + 2 * step)) {
+            load_slice<Listed>(a, codes, scales, padded_k, rows, entries, tile + 2 * step, warp, lane, policy);
+        }
+        if (active(tile + step)) {
+            compute_slice<NTiles>(b, warp, lane, mine, xs, total);
+            finish_tile<NTiles, Listed>(total, warp, lane, tile + step, rows, columns, vocab_rows, cap, entries, counts,
+                                        sums, out);
+        }
     }
 }
 
-template <int NTiles>
-void launch(const bf16* x, int columns, int rows, int padded_k, const std::int8_t* codes, const __half* scales,
-            float* out, cudaStream_t stream) {
+template <int NTiles, bool Listed>
+void launch(const bf16* x, int columns, int rows, int padded_k, int vocab_rows, int cap, const std::int8_t* codes,
+            const __half* scales, const std::int32_t* entries, const std::int32_t* counts, float* out,
+            cudaStream_t stream) {
     constexpr int kShared = NTiles * 8 * kXStride * static_cast<int>(sizeof(bf16)) + kWarps * kWarpBuffer;
-    static const bool configured = cudaFuncSetAttribute(projection_q8_mma_kernel<NTiles>,
+    static const bool configured = cudaFuncSetAttribute(projection_q8_mma_kernel<NTiles, Listed>,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, kShared) ==
                                    cudaSuccess;
     if (!configured) { throw std::runtime_error("projection_q8_mma: shared memory could not be configured"); }
@@ -234,14 +276,25 @@ void launch(const bf16* x, int columns, int rows, int padded_k, const std::int8_
     }();
     const int tiles = (rows + kTileRows - 1) / kTileRows;
     const int grid  = std::max(1, std::min(tiles, sms));
-    projection_q8_mma_kernel<NTiles><<<grid, kThreads, kShared, stream>>>(x, columns, rows, padded_k, codes, scales, out);
-    CUDA_CHECK(cudaGetLastError());
+    if constexpr (Listed) {
+        CUDA_CHECK(pdl::launch_consumer({dim3(grid), dim3(kThreads), kShared, stream},
+                                        projection_q8_mma_kernel<NTiles, true>, x, columns, rows, padded_k, vocab_rows,
+                                        cap, codes, scales, entries, counts, out));
+    } else {
+        projection_q8_mma_kernel<NTiles, false><<<grid, kThreads, kShared, stream>>>(
+            x, columns, rows, padded_k, vocab_rows, cap, codes, scales, entries, counts, out);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 } // namespace
 
 bool projection_q8_mma_supported(int rows, int k, int padded_k, int columns) noexcept {
     return rows > 0 && columns >= 1 && k == kK && padded_k == kK;
+}
+
+bool projection_q8_mma_route_supported(int rows, int k, int padded_k, int columns) noexcept {
+    return rows >= kQ8MmaMinRows && projection_q8_mma_supported(rows, k, padded_k, columns);
 }
 
 void projection_q8_mma(const bf16* x, int k, int padded_k, int columns, int rows, const std::int8_t* codes,
@@ -257,10 +310,25 @@ void projection_q8_mma(const bf16* x, int k, int padded_k, int columns, int rows
         const bf16* xc = x + static_cast<std::size_t>(first) * k;
         float* oc      = out + static_cast<std::size_t>(first) * rows;
         if (n <= 8) {
-            launch<1>(xc, n, rows, padded_k, codes, scales, oc, stream);
+            launch<1, false>(xc, n, rows, padded_k, 0, 0, codes, scales, nullptr, nullptr, oc, stream);
         } else {
-            launch<2>(xc, n, rows, padded_k, codes, scales, oc, stream);
+            launch<2, false>(xc, n, rows, padded_k, 0, 0, codes, scales, nullptr, nullptr, oc, stream);
         }
+    }
+}
+
+void projection_q8_mma_listed(const bf16* x, int k, int padded_k, int columns, int vocab_rows,
+                              const std::int8_t* codes, const __half* scales, const std::int32_t* entries,
+                              const std::int32_t* counts, std::int32_t cap, float* out, cudaStream_t stream) {
+    if (!projection_q8_mma_supported(vocab_rows, k, padded_k, columns) || columns > kMaxColumns || cap <= 0 ||
+        cap % kTileRows != 0) {
+        throw std::invalid_argument("projection_q8_mma_listed: unsupported geometry");
+    }
+    const int rows = columns * cap;
+    if (columns <= 8) {
+        launch<1, true>(x, columns, rows, padded_k, vocab_rows, cap, codes, scales, entries, counts, out, stream);
+    } else {
+        launch<2, true>(x, columns, rows, padded_k, vocab_rows, cap, codes, scales, entries, counts, out, stream);
     }
 }
 
