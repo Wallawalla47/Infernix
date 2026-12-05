@@ -52,7 +52,7 @@ py -3.11 -m tools.convert --model RadixArk-Qwen4-35B-A3B-NVFP4 --recipe qwen4_35
   query/gate/key/value/indexer group, the router and the embedding stay BF16. `qwen4_35b_a3b_nvfp4` keeps every BF16
   tensor (the bit-exact artifact).
 - The routed experts keep RadixArk's NVFP4 words in both. They carry their activation scales; 16-bit activations are the
-  default (4-bit activations are [not available yet](#not-supported-yet)).
+  default (`--expert-a4-activations` runs prompts W4A4: [Routes and precision](#routes-and-precision)).
 - The DFlash2 drafter's MLP is stored in NVFP4 at 16-bit activations and its other projections in Q8; its acceptance is
   within 0.5 % of a Q8 MLP's on four prompts, for a smaller artifact and more VRAM for the KV cache.
 - `--proposal` adds the proposal head (`--lm-head-draft`) and `--screen-heads` the 2-bit copies of the LM head and the
@@ -200,30 +200,26 @@ every decode and verification width computes a column alike.
   | Dense8, default (and `--reproducible`), `int8` KV | 4.7207 | 0.0193 | 94.8 % |
   | Dense8, `--lossless` | 4.7184 | 0.0176 | 95.1 % |
 
-- `--expert-a4-activations` (opt-in) runs the routed experts W4A4: x and h quantized to NVFP4 with RadixArk's
-  calibrated static input scales, as the checkpoint's ModelOpt export specifies, in every call (prompt, decode and
-  verification). It is lossier than the 16-bit default: each activation keeps a 1-bit E2M1 mantissa under its
-  16-value block's E4M3 scale, and the scales are static and shared by all 256 experts of a layer, so an input element
-  above 2,688 times the layer's scale is clipped (about 4.4 to 22 for x across the layers, 12 to 208 for h). The shared
-  expert stays 16-bit (it is a dense projection). It needs the experts resident in VRAM (the default; the offload
-  options refuse it) and is not combined with `--lossless --reference`. Its quality has not been measured on this
-  model yet; the arithmetic is qualified kernel by kernel against an FP64 oracle. Measured per layer (op level, not end
-  to end), its decode experts are level with the default's 16 bits at one and eight columns, 10 % faster at four and
-  17 % slower at two (18.5 / 28.7 / 38.9 / 63.5 against 18.5 / 24.6 / 43.0 / 63.5 us a layer at 1 / 2 / 4 / 8
-  columns, 2026-12-05), and its prompt calls are 3-9 % slower than the two-term route (`--a8-activations`) up to
-  1,024 columns and 13-18 % faster at 4,096-16,384. The fast paths above run
-  with it too (since 2026-12-05: `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`, `dflash2-pairs`, `dflash2-rows`,
-  `free-cache-resume`, `preemption`; not `adaptive-speculation`, unmeasured with it), and every expert takes one
-  arithmetic at every width: the block-scaled FP4 tensor cores' FP32 sums (since 2026-12-05; before, jobs of at most 8
-  columns summed exactly in int64, so an expert's arithmetic followed its column count in a call). Against the 16-bit
-  default (Dense8, INT8 KV, DFlash2 auto, 2026-12-05, one window): prompts pp4096 26,075-26,119 tok/s and pp16384
-  24,734-24,763 against 21,822-21,876 and 20,972-20,988 (with `--a8-activations` too: 28,485-28,553 and 26,962-26,964,
-  the fastest prompts measured on this model); decode of 16 segments of 512 + 256 tokens sampled at T = 1 (seconds for
-  4,096 tokens), with its FP4 narrow experts, two rounds: one lane 8.79-8.80 against 8.81-8.84 (greedy 7.77-7.78
-  against 7.85), two 6.14-6.16 against 6.53-6.55, four 4.63-4.64 against 4.89 (eight, before the FP4 narrow experts:
-  4.02 against 4.05). The int64 narrow experts they replaced read one lane 8.99-9.00 (greedy 8.00-8.01), two 6.36,
-  four 4.77-4.78, with the same rounds. Without the fast paths (before 2026-12-05) its two- and four-lane rounds did
-  not draft: two lanes 9.14 s, four 6.03 s.
+- `--expert-a4-activations` (opt-in) runs the routed experts' prompt calls W4A4: x and h quantized to NVFP4 with
+  RadixArk's calibrated static input scales, as the checkpoint's ModelOpt export specifies. Decode and verification
+  keep the default's 16-bit experts (since 2026-12-05), so the prompt's state comes from W4A4 and the generated
+  tokens' experts are the default's. W4A4 in every call was measured first and decoded too little faster to keep
+  (decode phase, 16 x (512 + 256) tokens, DFlash2 auto: one lane 0.3-0.6 % slower sampled and level greedy, two lanes
+  about 2 % and four about 4 % faster a round). It is lossier than the 16-bit default: each activation keeps a 1-bit
+  E2M1 mantissa under its 16-value block's E4M3 scale, and the scales are static and shared by all 256 experts of a
+  layer, so an input element above 2,688 times the layer's scale is clipped (about 4.4 to 22 for x across the layers,
+  12 to 208 for h). The shared expert stays 16-bit (it is a dense projection). It needs the experts resident in VRAM
+  (the default; the offload options refuse it), is not combined with `--lossless --reference`, and has no effect under
+  `--lossless`. Its quality has not been measured on this model yet; the arithmetic is qualified kernel by kernel
+  against an FP64 oracle. Every expert of a prompt call takes one arithmetic at every width (the block-scaled FP4
+  tensor cores' FP32 sums), and the option runs the default's fast paths. Against the 16-bit default (Dense8, INT8 KV,
+  DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 tok/s and pp16384 24,795-24,821 against
+  21,822-21,876 and 20,972-20,988 (+20 %, +18 %); with `--a8-activations` too 28,604-28,609 and 27,007-27,027, the
+  fastest prompts measured on this model. Decode runs the default's kernels: eight lanes, which barely draft, read the
+  same (decode phase of 16 x (512 + 256) tokens: 25.64-25.82 s against 25.67-25.90 s), and with one or two lanes the
+  W4A4 prompt state changes the generated text and with it the drafts' acceptance, at the default's time per step
+  (one lane sampled 8.26 s against 8.02-8.05 s, with 220 plain steps against 65: 4.72 against 4.79 ms a step; greedy
+  7.13-7.14 against 7.06-7.07 s; two lanes 10.87-10.88 against 11.23-11.24 s).
 - `--a8-activations` (opt-in, lossy, never on the reproducible route) takes the 8-bit-class prompt routes. On both
   artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
   (above). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a

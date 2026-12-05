@@ -560,6 +560,9 @@ private:
         bool key_records   = false;
         KvCacheStorage storage{};
     };
+    // The routed experts' activation in this call: the bank's, but W4A4 in a prompt call of a bank whose prompt
+    // calls run W4A4 (MoeConfig::a4_prompts; MoeParameters::prompt_scales). One expression for run and plan.
+    [[nodiscard]] ops::offloaded_moe::ExpertActivation expert_call_activation(const MoeParameters& p) const noexcept;
     // The routed experts' wide route for this layer's bank (moe's, one expression for run and plan).
     [[nodiscard]] ops::offloaded_moe::WideA16 expert_wide_a16(const MoeParameters& p) const;
     [[nodiscard]] ops::offloaded_moe::NarrowA16 expert_narrow_a16(const MoeParameters& p) const;

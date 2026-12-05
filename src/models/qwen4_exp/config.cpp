@@ -319,9 +319,12 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                                  ? options.reference_kv
                                  : KvCacheStorage::BFloat16;
         // Banks that are W4A4 by their checkpoint (scales, not optional) run 16-bit activations only when asked
-        // (--a16-activations, or --a8-activations, whose 8-bit route runs on the 16-bit banks).
+        // (--a16-activations, or --a8-activations, whose 8-bit route runs on the 16-bit banks). Optional 4-bit
+        // activations at Qwen4-35B-A3B's experts are a prompt arithmetic (MoeConfig::a4_prompts): decode and
+        // verification keep the 16-bit banks. The lossless route keeps its own correctly rounded expert kernels.
         out.text.moe.a4_native   = scales && !out.text.moe.a4_optional;
-        out.text.moe.a16_experts = out.text.moe.a4_optional ? !options.expert_a4_activations
+        out.text.moe.a4_prompts  = options.expert_a4_activations && !flash_next_experts && !options.lossless;
+        out.text.moe.a16_experts = out.text.moe.a4_optional ? !options.expert_a4_activations || !flash_next_experts
                                                             : !scales || options.expert_a16_activations;
         if (options.rope_yarn_factor > 1.0F && out.text.rope.theta <= 1.0F) {
             throw ArtifactError("YaRN needs a RoPE theta above 1");

@@ -346,10 +346,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(false, true)); }
-    // W4A4 experts at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU engine
-    // that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
-    if (!resident_experts && !plan.config().text.moe.a16_experts && plan.config().text.hidden_size != 2560) {
-        throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's experts W4A4 on resident banks only: "
+    // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
+    // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
+    if (const auto& moe = plan.config().text.moe;
+        !resident_experts && (moe.a4_prompts || (!moe.a16_experts && plan.config().text.hidden_size != 2560))) {
+        throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's prompt experts W4A4 on resident banks only: "
                                     "drop the offload option (--expert-csf, --expert-stripe, --expert-ram-mib, "
                                     "--expert-tail-skip) or free the VRAM their 18 GB need");
     }
@@ -1114,9 +1115,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
         // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the BF16 prompt route by default and under
         // --reproducible, the two-term A4 route under --a8-activations or its --fast-path; elsewhere --a8-activations'
-        // 8-bit tiles): prompt-computed state differs between them.
+        // 8-bit tiles; W4A4 under --expert-a4-activations, MoeConfig::a4_prompts): prompt-computed state differs
+        // between them.
         const auto& routes = program_options.fast_paths;
-        signature += routes.a8_experts_wide        ? ";prompt_experts=a8"
+        const bool a4_prompts = instance->model->config().text.moe.a4_prompts;
+        signature += a4_prompts                    ? ";prompt_experts=w4a4"
+                     : routes.a8_experts_wide      ? ";prompt_experts=a8"
                      : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
                      : routes.expert_b16_prompt    ? ";prompt_experts=b16"
                                                    : ";prompt_experts=a16";

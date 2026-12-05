@@ -342,14 +342,22 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
     const std::size_t routed_bytes = sizeof(ops::offloaded_moe::ExpertScales) * c.moe.experts;
     const std::size_t per_layer =
         routed_bytes + (shared_banks.empty() ? 0 : sizeof(ops::offloaded_moe::ExpertScales));
-    scales_ = DeviceBuffer(per_layer * banks.size());
-    for (std::size_t i = 0; i < banks.size(); ++i) {
-        scales_.copy_from_host(banks[i].scales.data(), routed_bytes, per_layer * i);
-        if (!shared_banks.empty()) {
-            scales_.copy_from_host(shared_banks[i].scales.data(), sizeof(ops::offloaded_moe::ExpertScales),
-                                   per_layer * i + routed_bytes);
+    // Each layer's table, and with MoeConfig::a4_prompts its prompt calls' W4A4 table in the same layout.
+    const auto upload = [&](DeviceBuffer& table, auto member) {
+        table = DeviceBuffer(per_layer * banks.size());
+        for (std::size_t i = 0; i < banks.size(); ++i) {
+            const auto& routed = banks[i].*member;
+            if (routed.size() != c.moe.experts) { throw std::logic_error("Qwen4Exp: an expert bank's scalars are not [E]"); }
+            table.copy_from_host(routed.data(), routed_bytes, per_layer * i);
+            if (!shared_banks.empty()) {
+                const auto& shared = shared_banks[i].*member;
+                if (shared.size() != 1) { throw std::logic_error("Qwen4Exp: a shared expert bank's scalars are not [1]"); }
+                table.copy_from_host(shared.data(), sizeof(ops::offloaded_moe::ExpertScales), per_layer * i + routed_bytes);
+            }
         }
-    }
+    };
+    upload(scales_, &ExpertBank::scales);
+    if (c.moe.a4_prompts) { upload(prompt_scales_, &ExpertBank::prompt_scales); }
     std::vector<ops::offloaded_moe::LosslessExpertDesign> lossless_design(banks.size());
     if (c.lossless) {
         // The weights' own multipliers (an NVFP4 bank's scale tail); zeros for banks without them. The design
@@ -433,11 +441,20 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
         out.moe.bank           = &banks[i];
         out.moe.device_scales  = reinterpret_cast<const ops::offloaded_moe::ExpertScales*>(
             static_cast<const std::byte*>(scales_.p) + per_layer * i);
+        if (c.moe.a4_prompts) {
+            out.moe.prompt_scales = reinterpret_cast<const ops::offloaded_moe::ExpertScales*>(
+                static_cast<const std::byte*>(prompt_scales_.p) + per_layer * i);
+        }
+        // The W4A4 scalars the bank's A4 calls read: a W4A4 bank's own, or a 16-bit bank's prompt calls'.
+        const bool a4_bank = banks[i].activation == ops::offloaded_moe::ExpertActivation::kA4;
+        const auto a4_scales = [&](const ExpertBank& bank) -> const std::vector<ops::offloaded_moe::ExpertScales>& {
+            return a4_bank ? bank.scales : bank.prompt_scales;
+        };
         const auto same_input = [](const ops::offloaded_moe::ExpertScales& s) { return s.input_up == s.input_gate; };
         out.moe.a4_shared_input =
-            banks[i].activation == ops::offloaded_moe::ExpertActivation::kA4 && !banks[i].scales.empty() &&
-            std::all_of(banks[i].scales.begin(), banks[i].scales.end(), same_input) &&
-            (shared_banks.empty() || std::all_of(shared_banks[i].scales.begin(), shared_banks[i].scales.end(), same_input));
+            (a4_bank || c.moe.a4_prompts) && !a4_scales(banks[i]).empty() &&
+            std::ranges::all_of(a4_scales(banks[i]), same_input) &&
+            (shared_banks.empty() || std::ranges::all_of(a4_scales(shared_banks[i]), same_input));
         if (c.lossless) {
             out.moe.lossless_scales = reinterpret_cast<const ops::offloaded_moe::ExpertScales*>(
                 static_cast<const std::byte*>(lossless_scales_.p) + per_layer * i);
