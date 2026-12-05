@@ -179,8 +179,8 @@ prints the same as one `machine:` line. Each test also carries `execution`: the 
 Engine execution units by kind (`prefill`, `replay`, `control`, `decode`: count, `mean_ms`, and
 `max_ms`, the maxima restarted after the warm-ups) and `decode_by_batch`, the decode rounds of each
 batch size that ran. Schema v26 adds `expert_state` to `config` (`calibrated`: no `--expert-state`, so
-an offloaded model's expert cache starts from its built-in calibrated order, where it has one (Qwen3.8-Flash-Next;
-the Qwen3.5-122B-A10B's is not generated yet, so it starts empty), and no file is read or
+an offloaded model's expert cache starts from its built-in calibrated order, where it has one (Qwen3.8-Flash-Next,
+the Qwen4-35B-A3B FP8 artifact; the Qwen3.5-122B-A10B's is not generated yet, so it starts empty), and no file is read or
 written; `off`: `--expert-state off`, an empty cache, as cold measurements need; otherwise the state
 file read at startup and written at exit), `ram_free_mib` (`--ram-free-mib`, the RAM the offloaded
 models' RAM plan leaves free) and `a8_activations` (`--a8-activations`, the approximate 8-bit

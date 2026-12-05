@@ -1,0 +1,11 @@
+{
+  "_comment": "Infernix does not read this file. It lets the Hugging Face Hub count downloads of this repository, which it does through requests for config.json. Give infernix-serve the first .infernix file (-00001-of-00002); it opens the second beside it.",
+  "format": "infernix-v3",
+  "engine": "https://github.com/Wallawalla47/Infernix",
+  "artifact": "Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix",
+  "ngram_volume": {
+    "recommended": "Qwen4-35B-A3B-FP8-Infernix.ngram",
+    "repository": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
+    "alternative": "Qwen4-35B-A3B-BF16-P12.ngram in wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix"
+  }
+}
