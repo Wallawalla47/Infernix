@@ -71,7 +71,11 @@ struct MoeParameters {
     const ExpertBank* shared_bank = nullptr;
     const ExpertBank* bank = nullptr;
     const ops::offloaded_moe::ExpertScales* device_scales = nullptr; // [E], or [E + 1] with shared_bank
-    // A W4A4 bank whose every expert's gate and up input scales are equal (MoeExpertSource::a4_shared_input).
+    // MoeConfig::a4_prompts: the W4A4 scalars a prompt call of the 16-bit bank reads (ExpertBank::prompt_scales,
+    // laid out as device_scales); null otherwise.
+    const ops::offloaded_moe::ExpertScales* prompt_scales = nullptr;
+    // The bank's W4A4 scalars (a W4A4 bank's, or its prompt calls') have equal gate and up input scales for every
+    // expert (MoeExpertSource::a4_shared_input).
     bool a4_shared_input = false;
     // The lossless route's (TextConfig::lossless): each NVFP4 matrix's weight multiplier in alpha_* (an
     // A4 bank's alpha also folds in its input scale); [E], null without the route. The design reference
@@ -178,6 +182,7 @@ public:
 private:
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.
     DeviceBuffer scales_;
+    DeviceBuffer prompt_scales_; // MoeConfig::a4_prompts: the W4A4 prompt calls' scalars, laid out as scales_
     DeviceBuffer lossless_scales_;
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).

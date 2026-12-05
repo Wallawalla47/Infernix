@@ -28,7 +28,9 @@ inline constexpr std::uint32_t kQwen4MoeHidden  = 2048;
 
 struct FastPathConfiguration {
     DenseKernels dense   = DenseKernels::Bf16;
-    bool a4_experts      = false; // W4A4 experts (NVFP4 with activation scales), else 16-bit activations
+    // W4A4 banks (NVFP4 with activation scales), else 16-bit banks: the decode class's experts. Qwen4-35B-A3B's W4A4
+    // prompt calls (MoeConfig::a4_prompts) keep 16-bit banks, so their configuration is the 16-bit one.
+    bool a4_experts      = false;
     KvCacheStorage kv    = KvCacheStorage::Int8Group64;
     std::uint32_t hidden = kFlashNextHidden; // the model geometry, by its hidden width
 

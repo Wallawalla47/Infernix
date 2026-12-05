@@ -18,8 +18,10 @@
 //   - the FP64 chain: FP64 products of the decoded weights and the A4 activations, BF16 at the semantic boundaries
 //     (y_gate, y_up, h), FP64 SiLU, the final output unrounded.
 // Criteria, fixed before the first run (the bounds of test_offloaded_moe_wide's C1-C5 for Flash-Next's W4A4 route):
-//   N  narrow entries (at most eight columns, or an expert whose gate and up input scales differ): the canonical
-//      arithmetic's bits, every sampled entry (every entry of a call of at most eight columns);
+//   N  narrow entries (at most eight columns, or an expert whose gate and up input scales differ) on the canonical
+//      kernels (Flash-Next's, and a split-scale bank's): the canonical arithmetic's bits, every sampled entry (every
+//      entry of a call of at most eight columns). Qwen4-35B-A3B's shared-scale narrow entries take the block-scaled FP4
+//      kernels (narrow_a4_fp4.cuh), the wide route's arithmetic: they take G, D and E as wide entries do, and W;
 //   G  wide entries' A4(h) as the gate/up GEMM's epilogue stores it in the call's h plane: relative L2 of the decoded
 //      codes times scales against the canonical A4(h) <= 2^-4 per entry and <= 2^-6 on average (an h code flips only
 //      where FP32 accumulation moves y across a BF16 or E2M1 boundary; a layout or scale error moves ~100 %);
@@ -32,7 +34,10 @@
 //   R  repeat determinism and placement: the outputs of a rerun, from frames and staged through 64 slots, equal the
 //      resident run's bit for bit (each expert's route depends on its column count and stored scales only);
 //   F  non-finite inputs (+Inf and NaN in two columns at 3 and 160 columns) take the canonical A4 rule's saturation
-//      and code on every route: narrow entries keep N, wide entries G, D and E.
+//      and code on every route: narrow entries keep N, wide entries G, D and E;
+//   W  (Qwen4-35B-A3B, shared-scale bank, calls of more than eight columns) the FP4 narrow entries equal, bit for bit,
+//      the same call's outputs with every job on the wide grouped GEMM (MoeDispatch::route_offsets giving every
+//      expert a reference count above kMaxColumns): an expert's bits do not follow its column count.
 // The shared expert's entries are sampled apart (kSharedSamples), so the shared job is checked at every width.
 
 #include "ops/op_family.h"
@@ -349,6 +354,9 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         const int count = offsets[static_cast<std::size_t>(expert) + 1] - offsets[static_cast<std::size_t>(expert)];
         return moe::wide_route(count, bank.experts[static_cast<std::size_t>(expert)].scales);
     };
+    // Qwen4-35B-A3B's shared-scale narrow entries run the wide route's arithmetic (narrow_a4_fp4.cuh).
+    const bool fp4_narrow = kShape == moe::kQwen4_35BShape && !bank.split;
+    const auto wide_arithmetic = [&](int expert) { return is_wide(expert) || fp4_narrow; };
 
     const int max_jobs = std::min(kExperts, kTopK * columns) + 1;
     const std::size_t workspace_bytes =
@@ -412,7 +420,7 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
     std::vector<int> wide_routed, wide_shared, narrow;
     for (int i = 0; i < entries; ++i) {
         const int e = expert_of[static_cast<std::size_t>(i)];
-        (is_wide(e) ? (e == kExperts ? wide_shared : wide_routed) : narrow).push_back(i);
+        (wide_arithmetic(e) ? (e == kExperts ? wide_shared : wide_routed) : narrow).push_back(i);
     }
     const auto spread = [](const std::vector<int>& all, int n) {
         std::vector<int> out;
@@ -516,6 +524,40 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
     }
     check(columns <= moe::kMaxColumns || bank.split || !wide_shared.empty(),
           where + ": a wide call has wide shared entries to check");
+
+    // W: the same call with every job on the wide route (reference counts above kMaxColumns), against the FP4 narrow
+    // entries of the resident run.
+    if (fp4_narrow && columns > moe::kMaxColumns) {
+        std::vector<std::int32_t> route(static_cast<std::size_t>(kExperts) + 2);
+        for (std::size_t e = 0; e < route.size(); ++e) { route[e] = static_cast<std::int32_t>(e) * (moe::kMaxColumns + 8); }
+        auto* d_route = device_copy(route);
+        auto forced = dispatch;
+        forced.route_offsets = d_route;
+        cuda_check(cudaMemset(d_out, 0xFF, out_elements * sizeof(std::uint16_t)), "cudaMemset");
+        infernix::ops::MoeExpertSource source{.frame_base = nullptr, .frames = bank.d_no_frames, .host_records = bank.d_bank,
+                                              .record_stride = bank.stride, .scales = bank.d_scales,
+                                              .staging_base = nullptr, .staging_slots = 0};
+        source.activation      = moe::ExpertActivation::kA4;
+        source.shape           = kShape;
+        source.a4_shared_input = true;
+        source.shared_expert   = kExperts;
+        source.shared_record   = bank.d_shared_record;
+        Tensor tx(d_x, DType::BF16, {H, columns});
+        Tensor out(d_out, DType::BF16, {H, entries});
+        infernix::ops::moe_experts(tx, forced, source, kTopK, max_jobs, d_workspace, out, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "moe_experts (every job wide)");
+        const auto wide_all = host_copy(d_out, out_elements);
+        long compared = 0, differing = 0;
+        for (int i = 0; i < entries; ++i) {
+            if (is_wide(expert_of[static_cast<std::size_t>(i)])) { continue; }
+            ++compared;
+            differing += std::memcmp(&wide_all[static_cast<std::size_t>(i) * H], &first[static_cast<std::size_t>(i) * H],
+                                     static_cast<std::size_t>(H) * 2) != 0;
+        }
+        std::printf("   W FP4 narrow entries differing from the all-wide run: %ld of %ld\n", differing, compared);
+        check(differing == 0, where + ": W every FP4 narrow entry equals the wide route's bits");
+        cudaFree(d_route);
+    }
 
     cudaFree(d_out);
     cudaFree(d_staging);

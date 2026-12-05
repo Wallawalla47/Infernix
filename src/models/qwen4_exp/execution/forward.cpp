@@ -284,6 +284,12 @@ Forward::CallShape Forward::call_shape(const ForwardBatch& batch) const {
             .trim_last_layer = batch.trim_last_layer};
 }
 
+ops::offloaded_moe::ExpertActivation Forward::expert_call_activation(const MoeParameters& p) const noexcept {
+    // A prompt call (an eager chunk) of a 16-bit bank whose prompts run W4A4 takes the W4A4 routes on the checkpoint's
+    // scales; decode-form and verification calls keep the bank's 16-bit routes (qwen4_35b_a3b-design.md §9.4).
+    return eager_chunk_ && p.prompt_scales != nullptr ? ops::offloaded_moe::ExpertActivation::kA4 : p.bank->activation;
+}
+
 ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) const {
     // --a8-activations' wide route (GGUF and NVFP4 W4A16 banks, beside their 8-bit narrow route) takes a call of
     // more than 128 columns first. The A4 residual routes exist for NVFP4 W4A16 banks only; their layouts carry no
@@ -291,7 +297,7 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     // flag. ggml-bf16-prefill takes a GGUF bank's wide jobs in prefill calls onto the BF16 stage-decode tiles.
     const QType format   = p.bank->planes.gate_up_format;
     const bool ggml_bank = format != QType::NVFP4_MUL && format != QType::FP8_E4M3FN_B128;
-    const bool nvfp4_a16 = p.bank->activation == ops::offloaded_moe::ExpertActivation::kA16 && format == QType::NVFP4_MUL;
+    const bool nvfp4_a16 = expert_call_activation(p) == ops::offloaded_moe::ExpertActivation::kA16 && format == QType::NVFP4_MUL;
     // The prompt class's 16-bit arithmetic (qwen4_35b_a3b-design.md §9.4): a prefill call (an eager chunk; a one-token
     // call is a decode-form call and takes the decode class) of an NVFP4 W4A16 bank at a geometry the BF16 prompt route
     // is built for runs every job on it, whatever the job's column count, unless a fast path above takes the call.
@@ -313,7 +319,7 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
 ops::offloaded_moe::NarrowA16 Forward::expert_narrow_a16(const MoeParameters& p) const {
     // expert-a4-residual-decode, else --a8-activations' 8-bit route (calls of at most 128 columns): an NVFP4 W4A16
     // bank's narrow jobs (the CPU service was created with the same choice, which moe_experts checks).
-    const bool nvfp4_a16 = p.bank->activation == ops::offloaded_moe::ExpertActivation::kA16 &&
+    const bool nvfp4_a16 = expert_call_activation(p) == ops::offloaded_moe::ExpertActivation::kA16 &&
                            p.bank->planes.gate_up_format == QType::NVFP4_MUL;
     return nvfp4_a16 && fast_.expert_a4_narrow ? ops::offloaded_moe::NarrowA16::kA4Residual
            : nvfp4_a16 && fast_.a8_experts     ? ops::offloaded_moe::NarrowA16::kA8
@@ -324,7 +330,7 @@ bool Forward::trimmed_routes(const MoeParameters& p, std::int32_t columns) const
     // The op decides from the bank's arithmetic in this call (expert_source's bank kind, expert_wide_a16,
     // expert_narrow_a16, the GGUF 8-bit flag).
     ops::MoeExpertSource arithmetic{};
-    arithmetic.activation = p.bank->activation;
+    arithmetic.activation = expert_call_activation(p);
     const QType format    = p.bank->planes.gate_up_format;
     if (format != QType::NVFP4_MUL) {
         arithmetic.ggml.gate_up_format = format;
@@ -442,9 +448,15 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
+    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs.
+    const auto experts_ws = [&](ops::offloaded_moe::ExpertActivation activation) {
+        return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
+                                                dim(c.moe.experts + sj), dim((k + sj) * t), std::max(columns, 1), activation,
+                                                wide_a16);
+    };
     bytes += h * (k + sj) * t * bf +
-             ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)}, dim(c.moe.experts + sj),
-                                              dim((k + sj) * t), std::max(columns, 1), expert_activation(c), wide_a16);
+             (c.moe.a4_prompts ? std::max(experts_ws(expert_activation(c)), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
+                               : experts_ws(expert_activation(c)));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
     // Linear and GDN scratch (chunked recurrence), plus alignment slack per allocation.
     bytes += ops::gated_delta_net_workspace_capacity_bytes(dim(c.gdn.key_heads), dim(c.gdn.value_heads), 1,
@@ -2030,7 +2042,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     source.narrow_a16 = expert_narrow_a16(p);
     // expert_source keeps MoeExpertSource's shape; a plan's source is the default too.
     const DeviceSpan expert_ws = a.alloc_bytes(ops::moe_experts_workspace_bytes(source.shape, max_jobs, (K + SJ) * T, T,
-                                                                                p.bank->activation, source.wide_a16));
+                                                                                expert_call_activation(p), source.wide_a16));
     const std::int32_t I = dim(m.shared_intermediate);
     // The dense shared expert's input and calls: x, as one call or a pair call's two chunks, else a trimmed last
     // layer's whole call (TrimmedCall::shared), whose trailing T columns are x.
@@ -2344,12 +2356,14 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
 
 
 ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_t layer) const {
+    // A 16-bit bank's W4A4 prompt call reads the checkpoint's W4A4 scalars (MoeParameters::prompt_scales).
+    const ops::offloaded_moe::ExpertActivation activation = expert_call_activation(p);
     ops::MoeExpertSource source{.frame_base   = experts_.frame_bases.empty() ? nullptr : experts_.frame_bases.at(layer),
                                 .frames       = experts_.frames.at(layer),
                                 .host_records = reinterpret_cast<const std::uint8_t*>(p.bank->planes.device_records),
                                 .record_stride = p.bank->planes.record_stride,
-                                .scales        = p.device_scales,
-                                .activation    = p.bank->activation,
+                                .scales        = activation != p.bank->activation ? p.prompt_scales : p.device_scales,
+                                .activation    = activation,
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,
                                 .cpu           = experts_.cpu.empty() ? ops::MoeCpuChannel{} : experts_.cpu.at(layer)};

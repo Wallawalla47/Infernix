@@ -24,6 +24,7 @@
 
 #include "infernix/ops/screened_head.h"
 #include "ops/screened_head/screened_head_launch.h"
+#include "ops/projection_fp32/projection_fp32_q8_mma.h"
 #include "ops/screened_head/screened_head_select.cuh"
 
 #include "core/device.h"
@@ -780,6 +781,11 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
     if (rows_bf16) {
         detail::screened_head::bf16_rescore(x, bf16_head.data, R, T, list.entries, list.counts, policy.rescored,
                                             static_cast<float*>(logits.data), stream);
+    } else if (detail::projection_q8_mma_route_supported(R, hidden, head.padded_shape[1], T)) {
+        detail::projection_q8_mma_listed(
+            static_cast<const bf16*>(x.data), hidden, head.padded_shape[1], T, R,
+            static_cast<const std::int8_t*>(head.qdata), static_cast<const __half*>(head.scales), list.entries,
+            list.counts, policy.rescored, static_cast<float*>(logits.data), stream);
     } else {
         const Q8RescoreParams q8{.x          = static_cast<const bf16*>(x.data),
                                  .codes      = static_cast<const std::int8_t*>(head.qdata),

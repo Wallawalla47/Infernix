@@ -25,6 +25,9 @@ struct ExpertBank {
     ExpertBankPlanes planes;
     ops::offloaded_moe::ExpertActivation activation = ops::offloaded_moe::ExpertActivation::kA4;
     std::vector<ops::offloaded_moe::ExpertScales> scales; // [experts]
+    // A W4A16 bank whose prompt calls run W4A4 (Qwen4Exp's MoeConfig::a4_prompts): its experts' W4A4 scalars from the
+    // checkpoint's activation scales, which those calls read in place of `scales`. Empty otherwise.
+    std::vector<ops::offloaded_moe::ExpertScales> prompt_scales; // [experts]
     // The bank's CSF tables when its pinned records were compressed at load (compress_banks; record e's table at
     // csf.host / csf.device + e * table words): every reader then takes them. Empty: the records as stored.
     ops::offloaded_moe::csf::BankTables csf;

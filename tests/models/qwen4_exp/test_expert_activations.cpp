@@ -1,8 +1,10 @@
 // The Qwen4Exp family's routed-expert arithmetic as parse_config resolves it (Flash-Next design §6.1.2): W4A4 for
 // banks that carry activation scales, W4A16 for banks without; banks whose 4-bit activations are
 // optional (NVIDIA FP4-Local's and Qwen4-35B-A3B's `expert_a4_activations: optional`) run W4A16 unless
-// --expert-a4-activations asks for W4A4, at any expert geometry (the bank refuses an unregistered one). Every other
-// artifact refuses the option, and so does the design reference (--reference) off Flash-Next's 2,560 x 640 experts.
+// --expert-a4-activations asks for W4A4: in every call at Flash-Next's 2,560 x 640 experts, in prompt calls alone
+// elsewhere (Qwen4-35B-A3B's 2,048 x 512; the bank refuses an unregistered geometry), whose banks stay 16-bit for decode
+// and verification (MoeConfig::a4_prompts; not under --lossless, whose kernels are its own). Every other artifact
+// refuses the option, and so does the design reference (--reference) off Flash-Next's experts.
 // W4A4 banks run W4A16 when --a16-activations (or --a8-activations, through the same load option) asks for it; it
 // leaves the other banks unchanged. Host only, on a synthetic directory (hidden 64, intermediate 32).
 
@@ -57,10 +59,12 @@ struct Case {
     std::optional<std::string> marker; // the text config's expert_a4_activations
     bool scales;                       // the banks store their activation scales
     bool expert_a4;                    // LoadOptions::expert_a4_activations
-    int expected;                     // 1: W4A16, 0: W4A4, -1: refused
+    int expected;                     // 1: W4A16, 0: W4A4, 2: W4A16 banks with W4A4 prompt calls, -1: refused
     const char* refusal = "";          // a fragment of the refusal
     bool expert_a16 = false;           // LoadOptions::expert_a16_activations
     bool reference  = false;           // LoadOptions::reference (with lossless)
+    bool flash_next = false;           // Flash-Next's 2,560 x 640 experts, else the fixture's 64 x 32
+    bool lossless   = false;           // LoadOptions::lossless alone
 };
 
 } // namespace
@@ -72,7 +76,9 @@ int main() {
         {"W4A4 bank, option", std::nullopt, true, true, -1, "--expert-a4-activations"},
         {"weight-only bank, option", std::nullopt, false, true, -1, "--expert-a4-activations"},
         {"optional bank", "optional", true, false, 1},
-        {"optional bank, option", "optional", true, true, 0},
+        {"optional bank, option", "optional", true, true, 2},
+        {"optional bank, option, Flash-Next experts", "optional", true, true, 0, "", false, false, true},
+        {"optional bank, option, lossless", "optional", true, true, 1, "", false, false, false, true},
         {"optional bank without scales", "optional", false, false, -1, "activation scales"},
         {"unknown marker", "required", true, false, -1, "must be optional"},
         {"W4A4 bank, 16-bit activations", std::nullopt, true, false, 1, "", true},
@@ -85,21 +91,27 @@ int main() {
         artifact::Directory directory;
         artifact::Json config = text_config();
         if (c.marker) { config["expert_a4_activations"] = *c.marker; }
+        if (c.flash_next) {
+            config["hidden_size"]           = 2560;
+            config["moe_intermediate_size"] = 640;
+        }
         directory.components["text"].config = std::move(config);
         if (c.scales) { directory.bindings[kScales] = artifact::Binding{}; }
         models::LoadOptions options;
         options.expert_a4_activations  = c.expert_a4;
         options.expert_a16_activations = c.expert_a16;
-        options.lossless               = c.reference;
+        options.lossless               = c.reference || c.lossless;
         options.reference              = c.reference;
         try {
             const models::qwen4_exp::Config parsed = parse_config(directory, options);
-            const int got       = parsed.text.moe.a16_experts ? 1 : 0;
+            // a4_prompts is never set beside W4A4 banks: -2 flags that.
+            const int got = parsed.text.moe.a4_prompts ? (parsed.text.moe.a16_experts ? 2 : -2)
+                                                       : (parsed.text.moe.a16_experts ? 1 : 0);
             // A bank is W4A4 by its checkpoint when it carries scales that are not optional, whatever ran.
             const bool native = c.scales && c.marker != "optional";
             if (got != c.expected || parsed.text.moe.a4_optional != (c.marker == "optional") ||
                 parsed.text.moe.a4_native != native) {
-                std::fprintf(stderr, "FAIL %s: resolved %s\n", c.name, got ? "W4A16" : "W4A4");
+                std::fprintf(stderr, "FAIL %s: resolved %d\n", c.name, got);
                 ++failures;
             }
         } catch (const std::exception& error) {

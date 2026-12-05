@@ -752,6 +752,10 @@ void markov_case(bool q8, bool list) {
     {
         std::normal_distribution<float> normal(0.0F, 3.0F);
         for (float& b : base) { b = normal(rng); }
+        if (list) {
+            // Token zero is listed. Give the first step a clear winner so the oracle compares a draft.
+            base[0] = 16.0F;
+        }
     }
     std::vector<std::int32_t> ids;
     for (int v = 0; v < V; ++v) {

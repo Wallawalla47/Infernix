@@ -81,6 +81,11 @@ struct MoeConfig {
     // The text config's expert_a4_activations: optional (NVIDIA FP4-Local, design §6.1.2; Qwen4-35B-A3B): the banks
     // carry their calibrated activation scales and permit 4-bit activations, but default to 16-bit.
     bool a4_optional = false;
+    // The 16-bit banks' prompt calls run W4A4 on the banks' calibrated activation scales (LoadOptions::
+    // expert_a4_activations at Qwen4-35B-A3B's 2,048 x 512 experts, qwen4_35b_a3b-design.md §9.4): the prompt class's
+    // arithmetic, while decode and verification keep the 16-bit route a16_experts names. False elsewhere: Flash-Next's
+    // option runs W4A4 in every call (a16_experts false).
+    bool a4_prompts = false;
     // Every layer stores its shared expert as a one-record NVFP4 bank of the routed bank's layout (NVIDIA's
     // NVFP4-QAD): the routed experts' call runs it as its last job, in the routed bank's arithmetic (load_plan).
     bool shared_bank = false;

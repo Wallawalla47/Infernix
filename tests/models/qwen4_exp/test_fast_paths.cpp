@@ -689,26 +689,23 @@ int main() {
             failures += check(flash.selected(FastPath::DFlash2Pairs) && !flash.selected(FastPath::DFlash2Rows),
                               "Flash-Next keeps dflash2-pairs and does not select dflash2-rows");
         }
-        // Qwen4-35B-A3B Dense8 with --expert-a4-activations (4-bit expert activations at 2,048): the 16-bit
-        // configurations' paths are registered for it too (2026-12-05), the two-term route does not apply.
-        q::Config q35_w4a4        = nvfp4_dense8;
-        q35_w4a4.text.hidden_size = 2048;
-        const q::FastPathSelection w4a4 = q::select_fast_paths(q35_w4a4, true, int8);
-        failures += check(w4a4.selected(FastPath::RouterMma) && w4a4.selected(FastPath::QsaPrepareFused) &&
-                              w4a4.selected(FastPath::Q8DualInt8) && w4a4.selected(FastPath::Preemption) &&
-                              !w4a4.selected(FastPath::ExpertA4Residual) &&
-                              q::describe(w4a4.configuration).find("hidden 2048") != std::string::npos,
-                          "Qwen4-35B-A3B's 4-bit-expert configuration selects its kernel paths, and its configuration "
-                          "names its geometry");
-        infernix::EngineOptions w4a4_served  = int8;
-        w4a4_served.max_concurrency          = 4;
-        w4a4_served.context_cache.enabled    = true;
-        w4a4_served.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
-        const q::FastPathSelection w4a4_lanes = q::select_fast_paths(q35_w4a4, true, w4a4_served);
-        failures += check(w4a4_lanes.selected(FastPath::DFlash2Pairs) && w4a4_lanes.selected(FastPath::DFlash2Rows) &&
-                              w4a4_lanes.selected(FastPath::FreeCacheResume),
-                          "Qwen4-35B-A3B's 4-bit-expert configuration drafts two to four rows with DFlash2 and resumes "
-                          "the prefix cache anywhere");
+        // Qwen4-35B-A3B Dense8 with --expert-a4-activations: W4A4 prompt calls on 16-bit banks (MoeConfig::a4_prompts),
+        // whose decode and verification are the 16-bit configuration's, so it selects that configuration's paths.
+        {
+            q::Config q35_prompt_a4         = qwen4_35b;
+            q35_prompt_a4.text.moe.a4_prompts = true;
+            infernix::EngineOptions served   = int8;
+            served.max_concurrency           = 4;
+            served.context_cache.enabled     = true;
+            served.speculative.backend       = infernix::SpeculativeBackend::DFlash2;
+            for (const infernix::EngineOptions& asked : {int8, served}) {
+                const q::FastPathSelection prompt_a4 = q::select_fast_paths(q35_prompt_a4, true, asked);
+                const q::FastPathSelection a16       = q::select_fast_paths(qwen4_35b, true, asked);
+                failures += check(!prompt_a4.configuration.a4_experts && prompt_a4.paths == a16.paths &&
+                                      prompt_a4.selected(FastPath::Q8DualInt8),
+                                  "Qwen4-35B-A3B's W4A4 prompt calls keep the 16-bit configuration and its paths");
+            }
+        }
         {
             // The screen kernels are built at 2,560 and 2,048: a screened-lm-head candidate applies at those widths only.
             infernix::EngineOptions screened = int8;

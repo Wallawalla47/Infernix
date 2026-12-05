@@ -771,10 +771,12 @@ and battery.
   identical bits at every width, and its prompt class (the BF16 route, every job of a prompt call) one arithmetic at
   every width, so a token never depends on prefill chunk width or on the columns other lanes route to the same expert
   (a one-token prompt call is decode-form: below).
-- **W4A4 is not** (corrected 2026-12-05; this section said it was). Its narrow kernels sum exactly in int64, its wide
-  GEMM in the tensor core's FP32 order, as on Flash-Next (`wide_expert.h`), so an expert's bits follow its entry count
-  in the call (`moe_routes_by_width` is true for W4A4 banks). The route goes by the reference call's counts
-  (`route_offsets`), as for two-term FP4: deterministic, placement-invariant, not width-invariant.
+- **W4A4 is too at 2048/512, for shared-scale banks (since 2026-12-05).** Its narrow kernels (`narrow_a4_fp4.cuh`)
+  run the wide GEMM's arithmetic, so a narrow job's outputs are the wide route's to the bit (op test criterion W).
+  Before, they summed exactly in int64 while the wide GEMM summed in the tensor core's FP32 order, as on Flash-Next
+  (`wide_expert.h`), so an expert's bits followed its entry count in the call. Flash-Next and split-scale banks keep
+  that split (`moe_routes_by_width` stays true for W4A4 banks; the route goes by the reference call's counts,
+  `route_offsets`).
 - **Prompt and decode classes differ by contract.**
   - **Prompt class.** Each prompt arithmetic (two-term FP4, int8 A8, A16) runs one arithmetic at every prompt width,
     as Inkling 2's prompt route does. A prompt column's bits never depend on the call.
@@ -823,16 +825,37 @@ and battery.
   expert geometry (`a4_shape`: 2560/640 and 2048/512), not copied; resident banks only (the CPU engine that serves an
   offloaded bank's misses computes W4A4 at 2560/640 alone, so an offloaded 35B start with the option is refused), and
   the design reference's A4 inputs (`--lossless --reference`) stay Flash-Next's.
+  - **Prompt calls only (since 2026-12-05, the owner's decision).** The option is a prompt-class arithmetic: the banks
+    stay 16-bit (`MoeConfig::a16_experts`, A16 scalars), `MoeConfig::a4_prompts` keeps the checkpoint's W4A4 scalars
+    beside them (`ExpertBank::prompt_scales`, `MoeParameters::prompt_scales`), and a prompt call (an eager chunk,
+    `Forward::expert_call_activation`) runs every job on the W4A4 routes below. Decode and verification keep the
+    16-bit decode class (the exact narrow kernels and limbs), so generated tokens' experts are the default's. W4A4 in
+    every call measured too little at decode to keep (Dense8, INT8 KV, DFlash2 auto, decode_quality_gen 16 x (512 +
+    256), decode phase): one lane 0.3-0.6 % slower sampled and level greedy, two lanes about 2 % and four about 4 %
+    faster a round. Consequences: the fast-path configuration is the 16-bit one (`a4_experts` names the banks; the
+    4-bit-expert 35B rows were removed); saved prefix-cache states record `prompt_experts=w4a4`; `--lossless` keeps
+    its own kernels (the option has no effect there, as before). Flash-Next's FP4-Local keeps W4A4 in every call
+    (NVIDIA's specification); the same decode check on the other artifacts is open. Measured (Dense8, INT8 KV,
+    DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 and pp16384 24,795-24,821 tok/s (the 16-bit
+    default 21,822-21,876 and 20,972-20,988; with `--a8-activations` 28,604-28,609 and 27,007-27,027); eight-lane
+    decode level with the default's (25.64-25.82 against 25.67-25.90 s); with one and two lanes the generated text
+    differs, so acceptance does, at the default's time per step (one lane sampled 4.72 against 4.79 ms).
   - **Narrow route.** Jobs of at most 8 columns, in calls of any width: the tensor-core narrow kernels (s8 MMA on
     doubled codes, L9; x encoded once a column from 2 columns, L10), 16 gate/up and 32 down CTAs a job. (Flash-Next
     keeps a wider call's narrow jobs on the one-column kernels, its measured choice; at 2048/512 they made a
     512-column call 769 us against 429 us here, the same output hashes.) A bank whose experts' gate and up scales
     differ takes the one-column kernels (36,864-byte gate/up slices, two CTAs an SM). Both sum exactly in int64: the
-    canonical arithmetic's bits.
+    canonical arithmetic's bits. Since 2026-12-05 a shared-scale bank's narrow jobs take the block-scaled FP4 kernels
+    instead (`narrow_a4_fp4.cuh`, the same CTA shapes without the K split): x and h in the W4A4 plane layout, each
+    output one chain of m16n8k64 steps from the wide kernel's own B fragments (`rg16_fragments.cuh`), y =
+    bf16_rn(acc alpha), so a narrow job gives the wide route's bits. Op bench (frames, cold L2, CUDA graph): 1 / 2 / 4 /
+    8 columns 22.5 / 30.7 / 43.0 / 65.5 -> 18.5 / 28.7 / 38.9 / 63.5 us, 128 / 512-column calls -4.6 / -2 %; the
+    output hashes equalled the int64 kernels' at every width on the bench's records.
   - **Wide route.** The grouped `mxf4nvf4.block_scale` m16n8k64 pipeline (L13) at G = 2048/512: 8 gate/up and 16 down
     128-row blocks, 16 and 4 K tiles; 64-token warp tiles from 512 columns an expert. The A4(h) row reuses the entry's
     h block row (896 bytes), the A4(x) row is 1,152 bytes.
-  - **Bits.** Narrow exact, wide in FP32 tensor-core order (see Invariance); qualified against the FP64 oracle.
+  - **Bits.** Wide, and narrow on a shared-scale bank, in FP32 tensor-core order (one arithmetic at every width);
+    a split-scale bank's narrow exact (see Invariance); qualified against the FP64 oracle.
   - **Qualification (2026-12-05, RTX 5090).** `infernix_offloaded_moe_a4_geometries_test`: 32 experts top 8 plus the
     shared expert as the call's last job, resident / frames / 64 staging slots, 1-8, 24, 65, 160, 1,024, 4,096 and
     16,384 columns, a bank with split gate/up scales, +Inf and NaN inputs; Flash-Next's geometry as the oracle's
@@ -859,9 +882,10 @@ and battery.
     `resume_cold` and `prefix_cache` ("next-turn prefill") expect resumes off the chunk grid, which need
     `free-cache-resume`. Every 35B row of the fast-path registry then named 16-bit experts, and selection needs an exact
     configuration match, so with the option none was selected. Since 2026-12-05 (the owner: W4A4 as fast as possible
-    with DFlash2) the 4-bit-expert configurations register `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`,
+    with DFlash2) the 4-bit-expert configurations registered `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`,
     `dflash2-pairs`, `dflash2-rows`, `free-cache-resume` and `preemption` (measured on Dense8: prompts +9.4 % /
-    +8.4 %, DFlash2 two lanes 9.14 -> 6.38 s and four 6.03 -> 4.76 s; model-quality.md §6.7 and the guide). The forward `--decode-widths` and
+    +8.4 %, DFlash2 two lanes 9.14 -> 6.38 s and four 6.03 -> 4.76 s; model-quality.md §6.7 and the guide); with the
+    option prompt-only (above) it takes the 16-bit configuration's rows instead. The forward `--decode-widths` and
     `--trim-last-layer` runs predate the move of wide calls' narrow jobs to the tensor-core kernels (same bits by the
     op test and the bench hashes; not rerun at the model level). The forward test's default check (600 random token ids: prefill's
     top token against decode's) flips a near tie (top-2 0.13-0.16 apart): max |decode - prefill| 1.55 (INT8 KV) and
@@ -1489,7 +1513,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 6 | `--reproducible` | build. 2026-12-04: the forward's decode-width check (`infernix_qwen4_exp_forward_real_test TOKENS --decode-widths`) found the one problem whose route changed arithmetic with the call's width: the GDN input projection Q8 [12288,2048] (Qwen3.6-35B's routes: DecodeR8Direct at one column, split-K MMA at 2-96), which made `startup_capture`, `preemption`, `queued_growth` and the vision contention case leave their solo ids. Decode and verification calls of up to 16 columns now take its column-invariant schedule (the same split-K reduction; only the one-column kernel changes). Verified 2026-12-04 15:02: the decode-width check passes (every width 1-8 bit for bit), and `startup_capture`, `preemption`, `queued_growth` and `vision_lend` pass; the invariant schedule costs nothing (one column 19.04-19.49 us against DecodeR8Direct's 19.58, graph-timed, cold L2; 2-16 columns the same kernels). Every other 35B problem passed (Q8 tables, HC, QSA, router, experts, the trimmed last layer) | `--decode-widths`, `startup_capture_real`, `preemption_real`, `queued_growth_real`, `vision_lend_real` |
 | 7 | `--lossless` | works (2026-12-04): `lossless_real` (deterministic, width- and selection-invariant scoring) and `lossless_generation_real` (the cache form equals the window form) pass on the screened Dense8; the lossless tile products checked at K 2,048 and 512 against the exact oracle (`infernix_lossless_linear_test`). The default and reproducible routes' KL against it: `quality_35b.ps1` | `lossless_real`, `lossless_generation_real`, `lossless_linear` |
 | 8 | `--logits-dtype`, `--fast-path`, `--no-fast-path` | reuse (registry with the geometry key) | fast-path unit test |
-| 8a | Expert activations by the owner's rule per route class (§9.4; A16 prompts and decode on both artifacts since 2026-12-05). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes, as the reproducible route: exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05; the lossless route keeps its own kernels), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-05): A16 on both artifacts** (BF16 tensor cores with FP32 sums; the owner moved the bit-exact artifact, then Dense8, whose dense prompt projections take `q8-dual-int8`'s 16-bit limbs). The two-term FP4 route (`expert-a4-residual`, Dense8's default from 2026-12-04 to 2026-12-05) is `--a8-activations`' on both: on the bit-exact artifact +13.6 % / +12.8 % there with the BF16 tiles of 2026-12-05 (bit-exact default pp4096 18,734-18,741, pp16384 18,240-18,264, +59.8 % / +58.0 % over the runtime-shape mixers); Dense8: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run; 2026-12-05: still 13.9 % / 12.7 % faster than A16's fastest prompt route, BF16 tensor cores, which `--a16-activations` and `--reproducible` now take for prompts: pp4096 +18.2 % and pp16384 +16.5 % over the limbs, indicative). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). **`--expert-a4-activations` built (2026-12-05):** canonical W4A4 at 2048/512 on resident banks, Flash-Next's narrow, one-column and wide kernels templated on the geometry, qualified against the FP64 oracle (§9.4), offered by the launcher as an opt-in; no model-level quality run yet. `--a8-activations` (2026-12-05): both artifacts' experts' prompt calls on two A4 terms, and Dense8's wide Q8 dense projections of prompt calls on int8 tensor cores, one int8 code per value under a power-of-two scale per 32; the experts' int8 W4A8 kernels are not used (qualified at Flash-Next's width only and slower here); the launcher offers it for both artifacts. **Dense prompt projections (2026-12-05): `q8-dual-int8` registered on Dense8** (two int8 limbs per value, a 16-bit fixed point per 32 values on int8 tensor cores; more precise than the BF16 route and prompts +2.4-3.6 %) | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
+| 8a | Expert activations by the owner's rule per route class (§9.4; A16 prompts and decode on both artifacts since 2026-12-05). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes, as the reproducible route: exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05; the lossless route keeps its own kernels), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales, in prompt calls since 2026-12-05; decode and verification stay A16). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-05): A16 on both artifacts** (BF16 tensor cores with FP32 sums; the owner moved the bit-exact artifact, then Dense8, whose dense prompt projections take `q8-dual-int8`'s 16-bit limbs). The two-term FP4 route (`expert-a4-residual`, Dense8's default from 2026-12-04 to 2026-12-05) is `--a8-activations`' on both: on the bit-exact artifact +13.6 % / +12.8 % there with the BF16 tiles of 2026-12-05 (bit-exact default pp4096 18,734-18,741, pp16384 18,240-18,264, +59.8 % / +58.0 % over the runtime-shape mixers); Dense8: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run; 2026-12-05: still 13.9 % / 12.7 % faster than A16's fastest prompt route, BF16 tensor cores, which `--a16-activations` and `--reproducible` now take for prompts: pp4096 +18.2 % and pp16384 +16.5 % over the limbs, indicative). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). **`--expert-a4-activations` built (2026-12-05):** canonical W4A4 at 2048/512 on resident banks, Flash-Next's narrow, one-column and wide kernels templated on the geometry, qualified against the FP64 oracle (§9.4), offered by the launcher as an opt-in; no model-level quality run yet. `--a8-activations` (2026-12-05): both artifacts' experts' prompt calls on two A4 terms, and Dense8's wide Q8 dense projections of prompt calls on int8 tensor cores, one int8 code per value under a power-of-two scale per 32; the experts' int8 W4A8 kernels are not used (qualified at Flash-Next's width only and slower here); the launcher offers it for both artifacts. **Dense prompt projections (2026-12-05): `q8-dual-int8` registered on Dense8** (two int8 limbs per value, a 16-bit fixed point per 32 values on int8 tensor cores; more precise than the BF16 route and prompts +2.4-3.6 %) | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
 | 9 | `--spec auto / mtp / dflash2 / off`, `--draft-tokens N / auto`, `--spec-min-p` | build (calibration, auto choice) | `spec_auto` startup test; B3 |
 | 10 | `--spec dflash` (v1), `--spec dspine` | N/A: no DFlash v1 or DSpine drafter exists for Qwen4 (built when one exists) | – |
 | 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | build in P3, after tracing trees through QSA | `dflash2_tree_greedy_real` on the 35B |

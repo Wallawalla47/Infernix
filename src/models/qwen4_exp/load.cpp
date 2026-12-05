@@ -181,9 +181,10 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix,
     // its activation scales; an A16-only bank is W4A16 (design §16.2.1) and has none. A bank whose
     // 4-bit activations are optional permits them and carries its scales, which only W4A4 reads; so does a
     // W4A4 bank run with 16-bit activations (--a16-activations). 16-bit activations everywhere bind every Use
-    // A16Only and leave stored scales unread.
+    // A16Only and leave stored scales unread. 16-bit banks whose prompt calls run W4A4 (MoeConfig::a4_prompts) bind
+    // their scales as W4A4 banks do.
     const bool a4_permitted = b.weights.at(out.experts.index).policy != ops::LinearPolicy::A16Only;
-    if (!c.moe.a16_experts) {
+    if (!c.moe.a16_experts || c.moe.a4_prompts) {
         if (!a4_permitted) { throw ArtifactError(p + "experts: 4-bit activations need a Use that permits them"); }
         out.input_scales = b.parameter(p + "expert_input_scales", {e, 3}, {}, QType::FP32, Residency::Values);
         if (shared_bank) {
@@ -802,8 +803,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         }
     }
     // Every layer's bank runs the arithmetic parse_config chose (bind_moe checked each against it);
-    // W4A4 banks read their activation scales.
-    if (!out->config.text.moe.a16_experts) {
+    // W4A4 banks and W4A4 prompt calls (MoeConfig::a4_prompts) read their activation scales.
+    if (!out->config.text.moe.a16_experts || out->config.text.moe.a4_prompts) {
         for (const auto& layer : out->weights.layers) {
             out->input_scales.push_back(
                 binder.values(bindings.weights.at(layer.moe.input_scales.index).reference.binding, QType::FP32));
@@ -871,7 +872,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             out->config.text.expert_frame_bytes = (stride_sum + layers - 1) / layers;
         }
         out->config.text.expert_frame_pools = static_cast<std::uint32_t>(runtime::expert_offload::frame_pools(strides));
-        if (out->config.text.exact_experts && !out->config.text.moe.a16_experts) {
+        if (out->config.text.exact_experts && (!out->config.text.moe.a16_experts || out->config.text.moe.a4_prompts)) {
             throw ArtifactError("Qwen4Exp: exact expert banks are A16 only (no activation scales)");
         }
     }
@@ -1098,6 +1099,11 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             } catch (const std::invalid_argument& error) {
                 throw ArtifactError(error.what());
             }
+            // W4A4 prompt calls (MoeConfig::a4_prompts) read the checkpoint's A4 scalars beside them.
+            if (data->config.text.moe.a4_prompts) {
+                bank.prompt_scales = expert_scales(bank.planes, data->input_scales.at(i),
+                                                   bound.at(layers[i].moe.input_scales.index).name);
+            }
         }
         banks.push_back(std::move(bank));
     }
@@ -1137,6 +1143,10 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     bank.scales = runtime::expert_offload::a16_expert_scales(bank.planes, weight.name);
                 } catch (const std::invalid_argument& error) {
                     throw ArtifactError(error.what());
+                }
+                if (data->config.text.moe.a4_prompts) {
+                    bank.prompt_scales = expert_scales(bank.planes, data->shared_input_scales.at(i),
+                                                       bound.at(layers[i].moe.shared_input_scales.index).name);
                 }
             }
             shared_banks.push_back(std::move(bank));
