@@ -54,14 +54,14 @@ enum class GdnChunkArithmetic : std::uint8_t { Compensated, Fp16Accumulate };
  * q/k are consumed as supplied. The oracle evaluates the complete recurrence and `ideal` naively
  * in FP64 from the represented inputs and FP32 initial state. The BF16 out is promoted and
  * compared directly with that result; output storage rounding belongs to the Op's numerical
- * criterion, not the oracle. The chunked route (GdnChunkArithmetic::Compensated) stores one private
- * packet of the represented BF16 Q/K per Q/K head and, with normalize_qk, each token's inverse norms,
- * applied in FP32 after the products, so no Q/K element is rounded. Every product accumulates in FP32
- * and the master state remains FP32 throughout; the FP32 operands a product rounds are carried as
- * high/low pairs: S as a TF32 pair in the prediction K S^T, both operands of the control-matrix
- * products as TF32 pairs (hi*hi + hi*lo + lo*hi), and the scaled Delta as a BF16 pair in the state
- * update; the readout Q S^T takes S rounded to BF16 (its output is stored in BF16). Scratch capacity
- * is independent of normalize_qk.
+ * criterion, not the oracle. The chunked route (GdnChunkArithmetic::Compensated) consumes the
+ * represented BF16 Q/K and, with normalize_qk, each token's inverse norms, applied in FP32 after the
+ * products, so no Q/K element is rounded. Every product accumulates in FP32 and the master state
+ * remains FP32 throughout; the FP32 operands a tensor product rounds are carried at higher precision:
+ * S as a BF16 pair (about 16 significant bits) in the prediction K S^T and the scaled Delta as a
+ * BF16 pair in the state update, and the control-matrix products run in FP32 FMAs; the readout Q S^T
+ * takes S rounded to BF16 (its output is stored in BF16). Scratch capacity is independent of
+ * normalize_qk and of the arithmetic.
  * `execution` supplies the stream and physical SM count for launch decomposition.
  * Inputs and out do not overlap state or one another. `ws` supplies transient storage reported by
  * gated_delta_net_workspace_capacity_bytes; scratch is scoped to the call. T may be any positive

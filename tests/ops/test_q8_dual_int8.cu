@@ -7,13 +7,16 @@
 // q8_dual_int8_encode.cuh). Criteria, fixed before the first run:
 //   B  every sampled output within 0.5 BF16 ulp of |got| + (K/32 + 3) 2^-23 sum |w x_enc| of ref_enc (the FP32 chain over
 //      K's groups, each group's exact integer sum rounded once into f = 256 h + l, times one rounded scale product);
+//   X  every sampled output equal, bit for bit, to the host's FP32 evaluation of that arithmetic (exact group sums of
+//      the codes and the encoded integers, each rounded once to FP32, times fl(s_g 2^(E_g - top)), fmaf in ascending
+//      K, rounded to BF16), both forms: the kernel's accumulator-bias conversion is exact;
 //   A  Limbs 2: the RMS error against ref at most that of the current Q8 route (the row-split ring, BF16 MMA over the
 //      weights decoded to BF16) on the same outputs (reported for Limbs 1, which is the 8-bit form);
 //   I  invariance: a sub-call over tokens [5, 42) (37 tokens: a partial token tile at another offset) gives those
 //      tokens the full call's bits; rows past a whole 128-row tile (N = 260) are covered by the shape list;
 //   F  a token holding an Inf: NaN in every one of its outputs, every other token's bits unchanged against the call
 //      without the Inf;
-//   adversarial x: a 1000x outlier group, an all-zero group, a group of values near 1e-35 (the exponent clamp), and a
+//   adversarial x: a 1000x outlier group, an all-zero group, a group of values near 1e-35 (the exponent clamp at -94), and a
 //   token whose values span 2^-20 .. 2^4 inside its groups.
 // --bench: CUDA-event timings (warm, 20 calls) of the ring, the dual-int8 GEMM (with and without its encode) and the
 // 8-bit form at 4,096 tokens for the 35B's shapes.
@@ -35,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -80,7 +84,7 @@ std::vector<double> host_encode(const std::vector<float>& x, int k, int padded_k
         if (finite && amax > 0.0f) {
             std::uint32_t bits;
             std::memcpy(&bits, &amax, 4);
-            E = std::max(-100, static_cast<int>((bits >> 23) & 0xFF) - 126);
+            E = std::max(-94, static_cast<int>((bits >> 23) & 0xFF) - 126);
         }
         const int top = limbs == 2 ? 15 : 7;
         for (int i = 0; i < 32; ++i) {
@@ -92,6 +96,31 @@ std::vector<double> host_encode(const std::vector<float>& x, int k, int padded_k
         }
     }
     return out;
+}
+
+// The host's FP32 evaluation of the GEMM's arithmetic for one output (criterion X).
+float host_chain(const std::vector<float>& x, const std::int8_t* q, const __half* s, int k, int limbs) {
+    const int top = limbs == 2 ? 15 : 7;
+    float acc = 0.0f;
+    for (int g = 0; g < k / 32; ++g) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(x[g * 32 + i]));
+        int E = 0;
+        if (amax > 0.0f) {
+            std::uint32_t bits;
+            std::memcpy(&bits, &amax, 4);
+            E = std::max(-94, static_cast<int>((bits >> 23) & 0xFF) - 126);
+        }
+        std::int64_t sum = 0;
+        for (int i = 0; i < 32; ++i) {
+            long v = std::lrint(std::ldexp(static_cast<double>(x[g * 32 + i]), top - E));
+            v = limbs == 2 ? std::max(-32768L, std::min(32767L, v)) : std::max(-128L, std::min(127L, v));
+            sum += static_cast<std::int64_t>(q[g * 32 + i]) * v;
+        }
+        const float scale = __half2float(s[g]) * std::ldexp(1.0f, E - top);
+        acc = std::fma(static_cast<float>(sum), scale, acc);
+    }
+    return acc;
 }
 
 struct Problem {
@@ -148,8 +177,9 @@ void run_dual(const Problem& p, int limbs, int token0, int tokens, __nv_bfloat16
     if (limbs == 2) launch_q8_dual_int8_encode<2>(x, p.k, p.k, tokens, planes, s);
     else launch_q8_dual_int8_encode<1>(x, p.k, p.k, tokens, planes, s);
     const LinearBf16Output output{out, p.n};
-    if (limbs == 2) launch_q8_dual_int8_linear<2>(operands(p, x, tokens), planes.view(), output, LinearIdentityEpilogue{}, s);
-    else launch_q8_dual_int8_linear<1>(operands(p, x, tokens), planes.view(), output, LinearIdentityEpilogue{}, s);
+    const auto ops = operands(p, x, tokens);
+    if (limbs == 2) launch_q8_dual_int8_linear<2>(ops, planes.view(), output, LinearIdentityEpilogue{}, s);
+    else launch_q8_dual_int8_linear<1>(ops, planes.view(), output, LinearIdentityEpilogue{}, s);
 }
 
 void run_ring(const Problem& p, __nv_bfloat16* out, cudaStream_t s) {
@@ -193,6 +223,7 @@ void verify_shape(int n, int k, int t, std::uint32_t seed) {
     std::mt19937 rng(seed ^ 0x9E3779B9u);
     std::uniform_int_distribution<int> nd(0, n - 1), td(0, t - 1);
     double se2 = 0, se1 = 0, ser = 0, worst2 = 0, worst1 = 0;
+    bool exact2 = true, exact1 = true;
     int samples = 0;
     for (int i = 0; i < 3000; ++i) {
         const int row = nd(rng), tok = i < 64 ? i % std::min(t, 8) : td(rng);
@@ -213,6 +244,10 @@ void verify_shape(int n, int k, int t, std::uint32_t seed) {
         const double g1 = __bfloat162float(h1[static_cast<std::size_t>(tok) * n + row]);
         const double gr = __bfloat162float(hr[static_cast<std::size_t>(tok) * n + row]);
         if (!fin2) continue; // no non-finite token here (F covers it)
+        const std::int8_t* qr = p.q.data() + static_cast<std::size_t>(row) * k;
+        const __half* sr      = p.s.data() + static_cast<std::size_t>(row) * (k / 32);
+        exact2 = exact2 && same_bits(h2[static_cast<std::size_t>(tok) * n + row], __float2bfloat16_rn(host_chain(xs, qr, sr, k, 2)));
+        exact1 = exact1 && same_bits(h1[static_cast<std::size_t>(tok) * n + row], __float2bfloat16_rn(host_chain(xs, qr, sr, k, 1)));
         const double chain = (k / 32 + 3) * std::ldexp(1.0, -23);
         const double b2 = 0.5 * bf16_ulp(g2) + chain * abs2, b1 = 0.5 * bf16_ulp(g1) + chain * abs1;
         worst2 = std::fmax(worst2, std::fabs(g2 - ref2) / b2);
@@ -220,6 +255,8 @@ void verify_shape(int n, int k, int t, std::uint32_t seed) {
         se2 += (g2 - ref) * (g2 - ref), se1 += (g1 - ref) * (g1 - ref), ser += (gr - ref) * (gr - ref);
         ++samples;
     }
+    check(exact2, tag + " X: a dual-int8 output differs from the host's evaluation of its arithmetic");
+    check(exact1, tag + " X: an 8-bit output differs from the host's evaluation of its arithmetic");
     check(worst2 <= 1.0, tag + " B: dual-int8 output outside its bound (worst " + std::to_string(worst2) + ")");
     check(worst1 <= 1.0, tag + " B: 8-bit output outside its bound (worst " + std::to_string(worst1) + ")");
     const double rms2 = std::sqrt(se2 / samples), rms1 = std::sqrt(se1 / samples), rmsr = std::sqrt(ser / samples);
@@ -298,20 +335,14 @@ void bench_shape(int n, int k, int t) {
     const double tf = 2.0 * n * k * t / 1e6;
     std::printf("[%d,%d] x %d: ring %.1f us (%.0f TF); encode dual %.1f us, 8-bit %.1f us\n", n, k, t, ring, tf / ring, enc2,
                 enc1);
-    const auto tile_row = [&]<class Tile, int Producers>(const char* name) {
-        const float g2 = timed([&] {
-            launch_q8_dual_int8_linear<2, Tile, Producers>(operands(p, p.dx, t), p2.view(), output, LinearIdentityEpilogue{}, s);
-        });
-        const float g1 = timed([&] {
-            launch_q8_dual_int8_linear<1, Tile, Producers>(operands(p, p.dx, t), p1.view(), output, LinearIdentityEpilogue{}, s);
-        });
-        std::printf("   %-8s dual %.1f us (%.0f TF, %.2fx ring; %.2fx with encode) | 8-bit %.1f us (%.2fx ring)\n", name, g2,
-                    tf / g2, ring / g2, ring / (g2 + enc2), g1, ring / g1);
-    };
-    tile_row.template operator()<Q8DualInt8Tile64x32, 2>("64x32p2");
-    tile_row.template operator()<Q8DualInt8Tile64x32, 1>("64x32p1");
-    tile_row.template operator()<Q8DualInt8Tile32x64, 2>("32x64p2");
-    tile_row.template operator()<Q8DualInt8Tile32x64, 1>("32x64p1");
+    const float g2 = timed([&] {
+        launch_q8_dual_int8_linear<2>(operands(p, p.dx, t), p2.view(), output, LinearIdentityEpilogue{}, s);
+    });
+    const float g1 = timed([&] {
+        launch_q8_dual_int8_linear<1>(operands(p, p.dx, t), p1.view(), output, LinearIdentityEpilogue{}, s);
+    });
+    std::printf("   dual %.1f us (%.0f TF, %.2fx ring; %.2fx with encode) | 8-bit %.1f us (%.2fx ring)\n", g2, tf / g2,
+                ring / g2, ring / (g2 + enc2), g1, ring / g1);
     cudaFree(out), cudaFree(planes);
     free_problem(p);
 }
@@ -333,8 +364,8 @@ INFERNIX_OP_TEST(q8_dual_int8) {
             const Q8DualInt8Planes p2 = carve_q8_dual_int8_planes(planes, k, t, 2);
             launch_q8_dual_int8_encode<2>(p.dx, k, k, t, p2, nullptr);
             for (int i = 0; i < 4; ++i) {
-                launch_q8_dual_int8_linear<2, Q8DualInt8Tile64x32>(operands(p, p.dx, t), p2.view(), LinearBf16Output{out, n},
-                                                                   LinearIdentityEpilogue{}, nullptr);
+                launch_q8_dual_int8_linear<2>(operands(p, p.dx, t), p2.view(), LinearBf16Output{out, n},
+                                              LinearIdentityEpilogue{}, nullptr);
             }
             CUDA_CHECK(cudaDeviceSynchronize());
             cudaFree(out), cudaFree(planes);
@@ -347,6 +378,6 @@ INFERNIX_OP_TEST(q8_dual_int8) {
     std::uint32_t seed = 20261205;
     for (const auto& sh : shapes) verify_shape(sh[0], sh[1], sh[0] * sh[1] > 8'000'000 ? 512 : 300, seed++);
     verify_shape(2048, 4096, 4096, seed++); // a full-width call
-    if (failures == 0) std::printf("PASS q8-dual-int8 (bound, accuracy, invariance, non-finite)\n");
+    if (failures == 0) std::printf("PASS q8-dual-int8 (bound, exact arithmetic, accuracy, invariance, non-finite)\n");
     return failures == 0 ? 0 : 1;
 }

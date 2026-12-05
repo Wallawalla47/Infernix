@@ -647,21 +647,14 @@ constexpr std::array kQualified{
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen4-35B-A3B's prompt experts on the two-term A4 route (expert-a4-residual: the wide calls' x and h as two NVFP4
-    // terms each on the FP4 tensor cores, an 8-bit-class precision), measured faster on Dense8 with INT8 KV (RTX 5090,
+    // terms each on the FP4 tensor cores, an 8-bit-class precision) are registered on neither artifact: both default to
+    // the 16-bit prompt class, every prompt expert on BF16 tensor cores with FP32 sums (the owner's decisions,
+    // 2026-12-05: the bit-exact artifact first, then Dense8, whose dense projections take q8-dual-int8's 16-bit limbs).
+    // `--a8-activations` takes the two-term route (A8Routes::a4r_experts_prefill) and `--fast-path expert-a4-residual`
+    // opts in. Measured on Dense8 with INT8 KV against the exact integer limbs it was registered over (RTX 5090,
     // 2026-12-04; infernix_bench, production drafting, 3 repetitions after a warm-up, arms D A A3 A3 A D): pp4096 15,888
     // -> 21,400-21,419 tok/s (+34.8 %), pp16384 15,737 -> 20,680-20,696 (+31.5 %); the three-term form, slower than two
-    // (20,479-20,482 and 19,800-19,817), is not registered. Registered by the owner's rule for fast paths (2026-12-04:
-    // registered where measured faster, no significant precision loss). The bit-exact (BF16 dense) artifact is not:
-    // its default is the A16 prompt class, every prompt expert on BF16 tensor cores (the owner's decision, 2026-12-05;
-    // `--fast-path expert-a4-residual` opts in).
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual,
-                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
-    Qualification{FastPath::ExpertA4Residual, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // (20,479-20,482 and 19,800-19,817).
     // Qwen4-35B-A3B Dense8's wide Q8 dense projections of prefill calls on int8 tensor cores, each activation a 16-bit
     // fixed point per 32 values as two int8 limbs (q8-dual-int8; RMS error against the FP64 sums 0.58-0.92x the exact
     // route's, infernix_q8_dual_int8_test). infernix_bench, Dense8, INT8 KV, production drafting, 3 repetitions after a
@@ -1032,9 +1025,9 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // level (RTX 5090, 2026-12-05); not yet measured end to end.
     out.q8_dense_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     // Prefill: Qwen4-35B-A3B's experts on expert-a4-residual's two A4 terms (owner 2026-12-05: the 8-bit class route of
-    // the BF16 bit-exact artifact, whose default keeps them on BF16 tensor cores; Dense8 runs it by default). On the
-    // bit-exact artifact (RTX 5090, INT8 KV, DFlash2 auto, infernix_bench, arms D A A D, 2026-12-05) pp4096 21,285-21,291
-    // tok/s and pp16384 20,579-20,583 against the 16-bit route's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %).
+    // both artifacts, whose defaults keep them on BF16 tensor cores). On the bit-exact artifact (RTX 5090, INT8 KV,
+    // DFlash2 auto, infernix_bench, arms D A A D, 2026-12-05) pp4096 21,285-21,291 tok/s and pp16384 20,579-20,583
+    // against the 16-bit route's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %).
     out.a4r_experts_prefill = nvfp4 && configuration.hidden == kQwen4MoeHidden && !configuration.a4_experts;
     return out;
 }

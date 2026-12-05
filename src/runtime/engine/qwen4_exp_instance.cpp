@@ -1112,9 +1112,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
-        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the two-term A4 fast path by default, the BF16 prompt
-        // route under --a16-activations and --reproducible; --a8-activations' 8-bit tiles): prompt-computed state
-        // differs between them.
+        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the BF16 prompt route by default and under
+        // --reproducible, the two-term A4 route under --a8-activations or its --fast-path; elsewhere --a8-activations'
+        // 8-bit tiles): prompt-computed state differs between them.
         const auto& routes = program_options.fast_paths;
         signature += routes.a8_experts_wide        ? ";prompt_experts=a8"
                      : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)

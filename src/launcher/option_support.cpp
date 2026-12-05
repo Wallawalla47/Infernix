@@ -108,8 +108,8 @@ bool qwen4_35b_nvfp4(const ScannedModel& model) {
     return model.family == "qwen4-35b-a3b" && contains_text(lower(model.quantization.value_or("")), "nvfp4");
 }
 
-// --a16-activations has something to change: Inkling's routed experts, the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B,
-// Flash-Next's W4A4 experts and Qwen4-35B-A3B's prompt experts (other artifacts already run 16-bit: the option's help).
+// --a16-activations has something to change: Inkling's routed experts, the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B
+// and Flash-Next's W4A4 experts (other artifacts, Qwen4-35B-A3B's included, already run 16-bit: the option's help).
 bool takes_a16(const ScannedModel& model) {
     const std::string formats = recipe_of(model) + " " + lower(model.quantization.value_or(""));
     switch (model_kind(model)) {
@@ -118,10 +118,9 @@ bool takes_a16(const ScannedModel& model) {
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");
     case ModelKind::FlashNext: {
-        // Qwen4-35B-A3B's NVFP4 artifacts run their prompt experts on two 4-bit terms by default (the expert-a4-residual
-        // fast path); --a16-activations keeps them 16-bit in prompts too, as their decode runs them. The FP8 artifact's
-        // block-FP8 experts already run 16-bit.
-        if (model.family == "qwen4-35b-a3b") { return qwen4_35b_nvfp4(model); }
+        // Qwen4-35B-A3B's experts run 16-bit activations by default in prompts and decode (every artifact; the NVFP4 ones' two-term
+        // A4 prompt route is --a8-activations'), so the option changes nothing there.
+        if (model.family == "qwen4-35b-a3b") { return false; }
         const std::string named = recipe_of(model) + " " + lower(model.name);
         return contains_text(formats, "nvfp4") && !fp4_local(model) && !contains_text(named, "orcarouter") &&
                !contains_text(named, "uncensored");

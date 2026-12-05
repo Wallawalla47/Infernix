@@ -254,7 +254,7 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
 
   Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
   still depend on the requests beside it: see the next point).
-- Four kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
+- Three kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
   2.5-2.7 % faster). `qsa-prepare-fused`: the QSA decode prepare in one kernel (BF16, INT8, FP8, NVFP4 and K8V4 KV;
   plain decode 1.9 % faster). `q8-dual-int8` (Dense8): the wide Q8 dense projections of prompt calls (the GDN input
   projection, the attention and GDN output projections and the shared expert's gate and up, K at least 2,048 and N at
@@ -263,18 +263,18 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   for every value within 2^8 of its group's largest) and each group's exact integer sum times its weight scale added in
   FP32, instead of BF16 MMA over weights rounded to BF16. More precise than the route it replaces (RMS error against
   FP64 sums 0.58-0.92x) and prompts 2.4-3.6 % faster (two windows, INT8 KV, 2026-12-05); every prompt call of those projections takes it whatever its
-  width, so a prompt's bits do not depend on where its calls start. And `expert-a4-residual` (Dense8): prompt calls give their routed experts' inputs (x and h) as two NVFP4 terms
-  each, the second holding the first's remainder (an 8-bit-class precision), on the FP4 tensor cores, instead of
-  16-bit integer limbs. Experts with at most 8 of a call's columns, decode and verification keep 16 bits (so an
-  expert's arithmetic follows its column count in the call: a path that couples requests too). Prompts run
-  a third faster (Dense8, INT8 KV, 2026-12-04): pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 ->
-  20,680-20,696. Decode and verification stay 16-bit: measured per layer, 8-bit (18.5 / 28.7 / 71.7 us at 1 / 2 / 8
-  columns against 18.5 / 26.7 / 63.5) and the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's
-  geometry) were never faster. The bit-exact artifact keeps its prompt experts on 16-bit activations by default (BF16
-  tensor cores with FP32 sums, as under `--a16-activations`; the owner's choice for the BF16 artifact, 2026-12-05) and
-  takes the two-term route under `--a8-activations` (below), whose prompts read faster: pp4096 21,285-21,291 tok/s and
-  pp16384 20,579-20,583 against the default's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %; INT8 KV, 2026-12-05,
-  arms D A A D).
+  width, so a prompt's bits do not depend on where its calls start. Prompt experts run 16-bit activations by default on both NVFP4 artifacts (the owner's decisions, 2026-12-05: the
+  bit-exact artifact first, then Dense8; the FP8 artifact's block-FP8 experts run their exact route in prompts too):
+  every expert of a prompt call on BF16 tensor cores with FP32 sums, one
+  arithmetic at every width, so a prompt token's bits depend on neither the chunk width nor the other tokens routed to
+  its experts; decode and verification keep the exact 16-bit sums. The 8-bit-class two-term route, `expert-a4-residual`
+  (x and h as two NVFP4 terms each, the second holding the first's remainder, on the FP4 tensor cores; experts with at
+  most 8 of a call's columns keep 16 bits, so an expert's arithmetic follows its column count: a request-coupling
+  path), is `--a8-activations`' (below) and a `--fast-path` opt-in. Dense8 prompts read pp4096 21,840-21,846 tok/s and pp16384 20,971-20,987 with it, against 25,359-25,380 and 24,039-24,047 with the two-term route (-13.9 %, -12.8 %; INT8 KV, DFlash2 auto with the proposal head, 2026-12-05, arms N O A A O N). Decode and verification stay 16-bit on
+  every route: measured per layer, 8-bit (18.5 / 28.7 / 71.7 us at 1 / 2 / 8 columns against 18.5 / 26.7 / 63.5) and
+  the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's geometry) were never faster. On the bit-exact
+  artifact the two-term route reads pp4096 21,285-21,291 tok/s and pp16384 20,579-20,583 against the default's
+  18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %; INT8 KV, 2026-12-05, arms D A A D).
 - The bit-exact artifact's BF16 projections and hyper-connection mixers run on tensor-core tiles chosen by call width
   (since 2026-12-05; the mixers took the runtime-shape GEMM before, 1,976 us a mix at 4,096 columns against 365):
   its prompts read pp4096 18,734-18,741 tok/s and pp16384 18,240-18,264 against 11,728 and 11,544-11,547 (+59.8 %,
@@ -282,13 +282,8 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
 - The Dense8 artifact's 8-bit vocabulary head runs on BF16 tensor cores at every width (since 2026-12-04, on every
   route: other bits than before within the same FP32 bound, a column's bits independent of the call's width), at the
   DRAM floor where the earlier kernels slowed with the columns: DFlash2 rounds 1-2 % faster.
-- `--a16-activations` runs the experts on 16-bit activations in prompts as well as in decode: `expert-a4-residual` is
-  then off (`--fast-path expert-a4-residual` beside it is refused) and every other fast path stays. Its prompt calls
-  (as the reproducible route's) run every expert on BF16 tensor cores with FP32 sums, one arithmetic at every width, so
-  a prompt token's bits depend on neither the chunk width nor the other tokens routed to its experts; decode and
-  verification keep the exact 16-bit sums. Prompts then read at pp4096 18,841-18,853 and pp16384 18,364-18,367 tok/s
-  against the default's 21,445-21,466 and 20,691-20,701 (Dense8, INT8 KV, 2026-12-05, indicative; the exact integer
-  sums these prompt calls replaced read 15,935-15,949 and 15,749-15,763).
+- `--a16-activations` changes nothing on this model: its experts already run 16-bit activations in prompts and
+  decode. It refuses a `--fast-path expert-a4-residual` request beside it.
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
   chunk.
@@ -314,18 +309,17 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   options refuse it) and is not combined with `--lossless --reference`. Its quality has not been measured on this
   model yet; the arithmetic is qualified kernel by kernel against an FP64 oracle. Measured per layer (op level, not end
   to end), its decode is 0-25 % slower than the default's 16 bits and its prompt calls are 3-9 % slower than the
-  default two-term route up to 1,024 columns and 13-18 % faster at 4,096-16,384. With it the five request-coupling paths
+  two-term route (`--a8-activations`) up to 1,024 columns and 13-18 % faster at 4,096-16,384. With it the five request-coupling paths
   above are not selected (they are registered for 16-bit experts: no two-row drafting rounds, no preemption, resumes
   on the prefill-chunk grid only), and an expert's arithmetic follows its column count
   in a call (exact sums at up to 8 columns, FP32 tensor-core sums above).
-- `--a8-activations` (opt-in, lossy, never on the reproducible route) takes the 8-bit-class prompt routes. On Dense8:
-  the same wide Q8 dense projections of prompt calls with one int8 code per value under a power-of-two scale per 32
-  values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op level); prompts 4.4-4.6 %
-  faster than the default, which runs `q8-dual-int8` (pp4096 23,751-23,807 against 22,754-22,768 tok/s, pp16384
-  22,839-22,845 against 21,855-21,873; INT8 KV, 2026-12-05). On the bit-exact artifact: its prompt experts on
-  `expert-a4-residual`'s two A4 terms in place of its 16-bit default (above); its BF16 dense projections keep their
-  route. On both, an expert-a4-residual path already selected keeps its terms; the experts' int8 W4A8 kernels are not
-  faster at this geometry, and decode and verification keep their arithmetic.
+- `--a8-activations` (opt-in, lossy, never on the reproducible route) takes the 8-bit-class prompt routes. On both
+  NVFP4 artifacts (the FP8 artifact refuses it): the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
+  (above). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a
+  power-of-two scale per 32 values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op
+  level). On Dense8 its prompts read pp4096 27,672-27,683 tok/s and pp16384 26,121-26,137 against the default's 21,840-21,846 and 20,971-20,987 (+26.7 %, +24.6 %; the same arms). The bit-exact artifact's BF16 dense projections keep their route. On both NVFP4 artifacts, an expert-a4-residual
+  path already selected keeps its terms; the experts' int8 W4A8 kernels are not faster at this geometry, and decode and
+  verification keep their arithmetic.
 
 ## Images and video
 

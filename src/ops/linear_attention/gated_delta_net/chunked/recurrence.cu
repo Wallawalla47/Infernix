@@ -1,64 +1,54 @@
+// The chunked recurrence's warp-local structure (one producer warp with a four-stage mbarrier packet
+// ring, each consumer warp owning all 128 keys of eight value columns in registers, the product B
+// operands transposed from accumulators with movmatrix, the control matrices in A-fragment order) is
+// ported from NInfer (Apache-2.0), src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/
+// chunk_recurrence.cuh. The arithmetic is Infernix's (launch.h): NInfer's single-BF16 S and Delta
+// operands and single-TF32 control products are not used.
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
+#include "ops/linear_attention/gated_delta_net/chunked/prepare.cuh"
 #include "ops/common/math.cuh"
+#include "ops/common/mbarrier.cuh"
 #include "ops/common/mma.cuh"
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <type_traits>
 
 namespace infernix::ops::detail::gated_delta_net::chunked {
 namespace {
 
 template <int DV>
-inline constexpr int kThreads = DV >= 32 ? 256 : 128;
-
-template <int Width>
-__device__ __forceinline__ int value_index(int row, int col) {
-    if constexpr (Width == 8) return row * Width + col;
-    if constexpr (Width == 16) return row * Width + (col ^ (((row >> 1) & 1) * 8));
-    return row * Width + (col ^ ((row & 3) * 8));
-}
-
-__device__ __forceinline__ void load_vector_tf32_a(const __nv_bfloat16* p, int k, int lane,
-                                                   unsigned (&a)[4]) {
-    unsigned low, high;
-    ldmatrix_x2(low, high, smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k)));
-    unpack_bf16x2_to_fp32_bits(low, a[0], a[2]);
-    unpack_bf16x2_to_fp32_bits(high, a[1], a[3]);
-}
-
-// Q/K retain their native BF16 coordinates. TF32 A expands adjacent pairs;
-// its FP32 B loads follow the corresponding even/odd inner-coordinate order.
-__device__ __forceinline__ void load_vector_bf16_a(const __nv_bfloat16* p, int k, int lane,
-                                                   unsigned (&a)[4]) {
-    ldmatrix_x4(
-        a[0], a[1], a[2], a[3],
-        smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
-}
-
-__device__ __forceinline__ void load_transposed_bf16_a(const __nv_bfloat16* p, int key, int lane,
-                                                       unsigned (&a)[4]) {
-    ldmatrix_x4_t(
-        a[0], a[1], a[2], a[3],
-        smem_addr(p + vector_index((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
-}
-
+inline constexpr int kConsumers = DV / 8;
 template <int DV>
-__device__ __forceinline__ void load_bf16_b(const float* p, int k, int n, int lane, unsigned& b0,
-                                            unsigned& b1) {
-    const int t = lane & 3, col = n * 8 + lane / 4;
-    b0 = pack_bf16x2(p[value_index<DV>(k + 2 * t, col)], p[value_index<DV>(k + 2 * t + 1, col)]);
-    b1 =
-        pack_bf16x2(p[value_index<DV>(k + 2 * t + 8, col)], p[value_index<DV>(k + 2 * t + 9, col)]);
+inline constexpr int kThreads = (kConsumers<DV> + 1) * 32;
+inline constexpr int kStages = 4;
+
+__device__ __forceinline__ void load_vector_a(const __nv_bfloat16* p, int k, int lane, unsigned (&a)[4]) {
+    ldmatrix_x4(a[0], a[1], a[2], a[3],
+                smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
 }
 
-// GdnChunkArithmetic::Compensated's helpers (after ninferpro dbf36e6): an FP32 operand as a high/low pair whose
-// products sum to it at about twice the high part's precision.
+__device__ __forceinline__ void load_transposed_a(const __nv_bfloat16* p, int key, int lane, unsigned (&a)[4]) {
+    ldmatrix_x4_t(a[0], a[1], a[2], a[3],
+                  smem_addr(p + vector_index((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
+}
 
-// TF32: the high part keeps the bits TF32 MMA reads; the low part is the exact remainder (read as TF32).
-__device__ __forceinline__ void split_tf32(float x, unsigned& high, unsigned& low) {
-    high = __float_as_uint(x) & 0xffffe000U;
-    low  = __float_as_uint(x - __uint_as_float(high));
+// An 8x8 tile of 16-bit pairs in accumulator order (row lane/4, columns 2(lane%4) and +1) becomes its
+// transpose in the same order: an accumulator's rows turn into a B operand's inner coordinates.
+__device__ __forceinline__ unsigned transpose_word(unsigned pair) {
+    unsigned v;
+    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
+    return v;
+}
+
+// The same transpose of an FP32 pair, its two 16-bit halves moved independently: lane (g, t) receives
+// rows 2t and 2t+1 of column g exactly.
+__device__ __forceinline__ void transpose_fp32(float x, float y, float& lo, float& hi) {
+    const unsigned a = __float_as_uint(x), b = __float_as_uint(y);
+    const unsigned low = transpose_word(__byte_perm(a, b, 0x5410)), high = transpose_word(__byte_perm(a, b, 0x7632));
+    lo = __uint_as_float(__byte_perm(low, high, 0x5410));
+    hi = __uint_as_float(__byte_perm(low, high, 0x7632));
 }
 
 // BF16 pairs of two adjacent elements (a in the low half): round to nearest, then the remainder.
@@ -67,31 +57,66 @@ __device__ __forceinline__ void split_bf16x2(float a, float b, unsigned& high, u
     low  = pack_bf16x2(a - __uint_as_float(high << 16), b - __uint_as_float(high & 0xffff0000U));
 }
 
-// An exact A (raw BF16 Q/K) against a B pair: A*B_lo first, then A*B_hi.
+// An exact A (raw BF16 K) against a B pair: A*B_lo first, then A*B_hi.
 __device__ __forceinline__ void mma_bf16_pair_b(float (&acc)[4], const unsigned (&a)[4], const unsigned (&high)[2],
                                                 const unsigned (&low)[2]) {
     mma_bf16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], low[0], low[1]);
     mma_bf16(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], high[0], high[1]);
 }
 
-__device__ __forceinline__ void mma_tf32_pair_b(float (&acc)[4], const unsigned (&a)[4], float b0, float b1) {
-    unsigned h0, l0, h1, l1;
-    split_tf32(b0, h0, l0);
-    split_tf32(b1, h1, l1);
-    mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], l0, l1);
-    mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2], a[3], h0, h1);
+// GdnChunkArithmetic::Compensated: one key tile of the prediction K S^T and the readout Q S^T. The S^T
+// tile (accumulator order) is split into a BF16 pair (high = RN(S), low = RN(S - high): about 16
+// significant bits), each half the movmatrix of its packed pair. The exact raw K takes both halves, each
+// into its own accumulator; the readout takes the high half (S rounded to BF16).
+__device__ __forceinline__ void compensated_tile(const QkChunk& qk, const float (&s)[4], int mi, int lane,
+                                                 float (&high)[4], float (&low)[4], float (&history)[4]) {
+    unsigned ka[4], qa[4];
+    load_vector_a(qk.k, mi * 16, lane, ka);
+    load_vector_a(qk.q, mi * 16, lane, qa);
+    unsigned level[2][2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const unsigned w = pack_bf16x2(s[2 * h], s[2 * h + 1]);
+        level[0][h]      = transpose_word(w);
+        level[1][h]      = transpose_word(
+            pack_bf16x2(s[2 * h] - __uint_as_float(w << 16), s[2 * h + 1] - __uint_as_float(w & 0xffff0000U)));
+    }
+    mma_bf16(low[0], low[1], low[2], low[3], ka[0], ka[1], ka[2], ka[3], level[1][0], level[1][1]);
+    mma_bf16(high[0], high[1], high[2], high[3], ka[0], ka[1], ka[2], ka[3], level[0][0], level[0][1]);
+    mma_bf16(history[0], history[1], history[2], history[3], qa[0], qa[1], qa[2], qa[3], level[0][0], level[0][1]);
 }
 
-// Both operands as TF32 pairs: hi*hi + hi*lo + lo*hi, the small products first.
-__device__ __forceinline__ void mma_tf32_compensated(float (&acc)[4], const unsigned (&a)[4], float b0, float b1) {
-    unsigned ah[4], al[4], h0, l0, h1, l1;
+// c += matrix * v in FP32 FMAs for a 16x16 control matrix (control_fragment_index order) and the 16x8
+// accumulator tile v (token rows, value columns): lane (g, t) gathers rows j and j+8 of its columns 2t,
+// 2t+1 from lane 4j+t and accumulates each output in the order j = 0..15 (exact products, FP32 sums).
+__device__ __forceinline__ void control_product_fp32(float (&c)[4], const float (&v)[4], const float* matrix,
+                                                     int lane) {
+    const int g = lane / 4, t = lane & 3;
+    float rows[16][2];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) split_tf32(__uint_as_float(a[i]), ah[i], al[i]);
-    split_tf32(b0, h0, l0);
-    split_tf32(b1, h1, l1);
-    mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], al[0], al[1], al[2], al[3], h0, h1);
-    mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], ah[0], ah[1], ah[2], ah[3], l0, l1);
-    mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], ah[0], ah[1], ah[2], ah[3], h0, h1);
+    for (int j = 0; j < 8; ++j) {
+        rows[j][0]     = __shfl_sync(0xffffffffU, v[0], j * 4 + t);
+        rows[j][1]     = __shfl_sync(0xffffffffU, v[1], j * 4 + t);
+        rows[j + 8][0] = __shfl_sync(0xffffffffU, v[2], j * 4 + t);
+        rows[j + 8][1] = __shfl_sync(0xffffffffU, v[3], j * 4 + t);
+    }
+#pragma unroll
+    for (int kb = 0; kb < 2; ++kb) {
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            // Columns kb*8+2jj and +1 of rows g and g+8.
+            const float4 m = load_vec<float4>(matrix + (kb * 32 + g * 4 + jj) * 4);
+            const int j    = kb * 8 + 2 * jj;
+            c[0]           = fmaf(m.x, rows[j][0], c[0]);
+            c[1]           = fmaf(m.x, rows[j][1], c[1]);
+            c[2]           = fmaf(m.y, rows[j][0], c[2]);
+            c[3]           = fmaf(m.y, rows[j][1], c[3]);
+            c[0]           = fmaf(m.z, rows[j + 1][0], c[0]);
+            c[1]           = fmaf(m.z, rows[j + 1][1], c[1]);
+            c[2]           = fmaf(m.w, rows[j + 1][0], c[2]);
+            c[3]           = fmaf(m.w, rows[j + 1][1], c[3]);
+        }
+    }
 }
 
 // GdnChunkArithmetic::Fp16Accumulate's helpers. Its packet holds FP16 Q/K; the 16-bit ldmatrix
@@ -104,26 +129,6 @@ __device__ __forceinline__ std::uint32_t pack_f16x2_sat(float lo, float hi) {
     std::uint32_t out;
     asm("cvt.rn.satfinite.f16x2.f32 %0, %1, %2;\n" : "=r"(out) : "f"(hi), "f"(lo));
     return out;
-}
-
-// Fp16Accumulate's shared snapshot: S^T as saturated FP16 (pack_f16x2_sat), [key][value], each 16-byte chunk of
-// eight values XOR-swizzled by its row, so the eight rows one ldmatrix reads and the eight keys one store
-// instruction writes fall on distinct banks. The B fragments of the prediction and readout load with one
-// ldmatrix.x2.trans. Each element is converted once, as when the FP32 snapshot was converted at each read, so the
-// bits are the same (candidates KR-S4, 2026-11-12, RTX 5090, gated_delta_net_bench --force-chunked fp16acc, output
-// and final-state hashes equal: the op -13.2..-14.8 % at 48 value heads and -13.9..-15.0 % at 32, 1K-32K tokens).
-template <int DV>
-__device__ __forceinline__ int half_snapshot_index(int key, int value) {
-    constexpr int kChunks = DV / 8;
-    const int chunk       = (value / 8) ^ ((key / (8 / kChunks)) & (kChunks - 1));
-    return key * DV + chunk * 8 + (value & 7);
-}
-
-// B fragments of keys k..k+15 at values n*8..n*8+7: lanes 0-15 address rows k..k+15 (the x2 form reads those).
-template <int DV>
-__device__ __forceinline__ void load_f16_b_snapshot(const __half* p, int k, int n, int lane, unsigned& b0,
-                                                    unsigned& b1) {
-    ldmatrix_x2_t(b0, b1, smem_addr(p + half_snapshot_index<DV>(k + (lane & 15), n * 8)));
 }
 
 // The k16 products an FP16 partial sum spans before its FP32 carry (measured 2026-10-16 against
@@ -150,92 +155,76 @@ __device__ __forceinline__ void mma_f16_partial(float (&acc)[4], unsigned (&part
     }
 }
 
+// Fp16Accumulate's control product: c += matrix * v as TF32 MMAs, v's FP32 rows transposed into the B
+// operand (the inner coordinates in control_fragment_index's even/odd order).
+__device__ __forceinline__ void control_product_tf32(float (&c)[4], const float (&v)[4], const float* matrix,
+                                                     int lane) {
+    float b[4];
+    transpose_fp32(v[0], v[1], b[0], b[1]);
+    transpose_fp32(v[2], v[3], b[2], b[3]);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint4 w = load_vec<uint4>(matrix + (k * 32 + lane) * 4);
+        mma_tf32_bits(c[0], c[1], c[2], c[3], w.x, w.y, w.z, w.w, __float_as_uint(b[2 * k]),
+                      __float_as_uint(b[2 * k + 1]));
+    }
+}
+
 template <int DV>
 struct RecurrenceShared {
     struct alignas(256) Stage {
         QkChunk qk;
         ControlChunk control;
         __nv_bfloat16 value[kChunkSize * DV];
-    } stage[2];
+    } stage[kStages];
 
-    float snapshot[kStateDim * DV];
-    float delta[kChunkSize * DV];
+    std::uint64_t full[kStages], empty[kStages];
 };
 
-template <int DV>
-__device__ __forceinline__ void load_stage(typename RecurrenceShared<DV>::Stage& stage,
-                                           const Arguments& args, const QkChunk* qk_workspace,
-                                           const ControlChunk* control_workspace, int head,
-                                           int value_start, int chunk, int tid) {
-    const int qh       = head / (args.value_heads / args.qk_heads);
-    const int chunks   = chunk_count(args.tokens);
-    const auto* qk_src = reinterpret_cast<const uint4*>(
-        qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk);
-    auto* qk_dst = reinterpret_cast<uint4*>(&stage.qk);
+// The producer warp's copies of one chunk; each lane's cp.async completions arrive on the stage's
+// full barrier (cp.async.mbarrier.arrive.noinc, 32 arrivals). RawQk (Compensated): the packet's Q/K
+// are the input's own BF16 rows, copied from the input into the swizzled layout (tokens past the end
+// zero-filled); prepare publishes no packet.
+template <int DV, bool RawQk>
+__device__ __forceinline__ void load_stage(typename RecurrenceShared<DV>::Stage& stage, const Arguments& args,
+                                           const QkChunk* qk, const ControlChunk* control, int qh, int head,
+                                           int value_start, int chunk, int lane) {
+    if constexpr (RawQk) {
+        constexpr int per_matrix = kChunkSize * kStateDim / 8;
 #pragma unroll
-    for (int i = tid; i < sizeof(QkChunk) / 16; i += kThreads<DV>)
-        cp_async<16, Cache::cg>(qk_dst + i, qk_src + i);
-    const auto* ctrl_src = reinterpret_cast<const uint4*>(
-        control_workspace + static_cast<std::int64_t>(head) * chunks + chunk);
-    auto* ctrl_dst = reinterpret_cast<uint4*>(&stage.control);
+        for (int i = lane; i < 2 * per_matrix; i += 32) {
+            const int j = i % per_matrix, row = j / (kStateDim / 8), col = j % (kStateDim / 8) * 8;
+            const int token       = chunk * kChunkSize + row;
+            const int valid_token = token < args.tokens ? token : 0;
+            const auto off        = (static_cast<std::int64_t>(valid_token) * args.qk_heads + qh) * kStateDim + col;
+            __nv_bfloat16* dst    = (i < per_matrix ? stage.qk.q : stage.qk.k) + vector_index(row, col);
+            cp_async_zfill<16, Cache::cg>(dst, (i < per_matrix ? args.q : args.k) + off, token < args.tokens ? 16 : 0);
+        }
+    } else {
+        const auto* qk_src = reinterpret_cast<const uint4*>(qk + chunk);
+        auto* qk_dst       = reinterpret_cast<uint4*>(&stage.qk);
 #pragma unroll
-    for (int i = tid; i < sizeof(ControlChunk) / 16; i += kThreads<DV>)
-        cp_async<16, Cache::cg>(ctrl_dst + i, ctrl_src + i);
+        for (int i = lane; i < sizeof(QkChunk) / 16; i += 32) cp_async<16, Cache::cg>(qk_dst + i, qk_src + i);
+    }
+    const auto* ctrl_src = reinterpret_cast<const uint4*>(control + chunk);
+    auto* ctrl_dst       = reinterpret_cast<uint4*>(&stage.control);
+#pragma unroll
+    for (int i = lane; i < sizeof(ControlChunk) / 16; i += 32) cp_async<16, Cache::cg>(ctrl_dst + i, ctrl_src + i);
     constexpr int vectors = kChunkSize * DV / 8;
 #pragma unroll
-    for (int i = tid; i < vectors; i += kThreads<DV>) {
+    for (int i = lane; i < vectors; i += 32) {
         const int row = i / (DV / 8), col = i % (DV / 8) * 8;
         const int token       = chunk * kChunkSize + row;
         const int valid_token = token < args.tokens ? token : 0;
         const auto off =
-            (static_cast<std::int64_t>(valid_token) * args.value_heads + head) * kStateDim +
-            value_start + col;
-        cp_async_zfill<16, Cache::cg>(stage.value + row * DV + col, args.v + off,
-                                      token < args.tokens ? 16 : 0);
-    }
-    cp_commit();
-}
-
-// `key_norm`: each token's inverse K norm (Compensated's raw packet), null elsewhere.
-template <int DV>
-__device__ __forceinline__ void store_residual(float* delta, const __nv_bfloat16* value,
-                                               const float (&prediction)[4], const float* prefix,
-                                               int n, int lane, const float* key_norm = nullptr) {
-    const int row = lane / 4, col = n * 8 + (lane & 3) * 2;
-    const float s0 = key_norm != nullptr ? prefix[row] * key_norm[row] : prefix[row];
-    const float s1 = key_norm != nullptr ? prefix[row + 8] * key_norm[row + 8] : prefix[row + 8];
-    const float2 v0 = __bfloat1622float2(load_vec<__nv_bfloat162>(value + row * DV + col));
-    const float2 v1 = __bfloat1622float2(load_vec<__nv_bfloat162>(value + (row + 8) * DV + col));
-    store_vec(delta + value_index<DV>(row, col),
-              make_float2(v0.x - s0 * prediction[0], v0.y - s0 * prediction[1]));
-    store_vec(delta + value_index<DV>(row + 8, col),
-              make_float2(v1.x - s1 * prediction[2], v1.y - s1 * prediction[3]));
-}
-
-template <int DV>
-__device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matrix,
-                                             const float* delta, int n, int lane, bool compensated = false) {
-    const int g = lane / 4, t = lane & 3;
-#pragma unroll
-    for (int k = 0; k < kChunkSize; k += 8) {
-        unsigned af[4];
-        ldmatrix_x4(af[0], af[1], af[2], af[3],
-                    smem_addr(matrix + square_index((lane & 7) + ((lane >> 3) & 1) * 8,
-                                                    k + (lane >> 4) * 4)));
-        if (compensated) {
-            mma_tf32_compensated(acc, af, delta[value_index<DV>(k + t, n * 8 + g)],
-                                 delta[value_index<DV>(k + t + 4, n * 8 + g)]);
-        } else {
-            mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], af[0], af[1], af[2], af[3],
-                          __float_as_uint(delta[value_index<DV>(k + t, n * 8 + g)]),
-                          __float_as_uint(delta[value_index<DV>(k + t + 4, n * 8 + g)]));
-        }
+            (static_cast<std::int64_t>(valid_token) * args.value_heads + head) * kStateDim + value_start + col;
+        cp_async_zfill<16, Cache::cg>(stage.value + row * DV + col, args.v + off, token < args.tokens ? 16 : 0);
     }
 }
 
-__device__ __forceinline__ void store_output(const Arguments& args, float (&acc)[4], int chunk,
-                                             int head, int value_start, int n, int lane) {
-    const int row = lane / 4, col = value_start + n * 8 + (lane & 3) * 2;
+__device__ __forceinline__ void store_output(const Arguments& args, const float (&acc)[4], int chunk, int head,
+                                             int column, int lane) {
+    const int row = lane / 4, col = column + (lane & 3) * 2;
     const int t0  = chunk * kChunkSize + row;
     const auto o0 = (static_cast<std::int64_t>(t0) * args.value_heads + head) * kStateDim + col;
     if (t0 < args.tokens) {
@@ -266,380 +255,310 @@ __device__ __forceinline__ State state_to_store(float value) {
     }
 }
 
-// Fp16 selects GdnChunkArithmetic::Fp16Accumulate (launch.h), whose shared snapshot holds FP16 pairs read by ldmatrix
-// (half_snapshot_index); without it GdnChunkArithmetic::Compensated, with an FP32 snapshot. State is the stored
-// state's element type (float, or __half under fp16-gdn-state).
-template <int DV, bool Fp16 = false, class State = float>
-__global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurrence_kernel(
-    Arguments args, const QkChunk* __restrict__ qk_workspace,
-    const ControlChunk* __restrict__ control_workspace) {
-    // GdnChunkArithmetic::Compensated (without Fp16): the raw packet with its norms, and the prediction, control-matrix
-    // and update operand pairs (launch.h).
-    [[maybe_unused]] constexpr bool raw_packet = !Fp16;
+// One consumer warp: value columns [column, column + 8) of `head`, every key. state[mi] is the
+// accumulator tile of S^T for keys mi*16..mi*16+15 (rows g and g+8) and value columns 2t, 2t+1.
+template <int DV, bool Fp16, class State>
+__device__ __forceinline__ void consume(RecurrenceShared<DV>& sm, const Arguments& args, int head, int column,
+                                        int chunks, int lane) {
+    const int g = lane / 4, t = lane & 3;
     const State* __restrict__ state_in = static_cast<const State*>(args.state_in);
     State* __restrict__ state_out      = static_cast<State*>(args.state_out);
-    constexpr int kWarps = kThreads<DV> / 32;
-    constexpr int NT     = DV / 8;
-    constexpr int MW     = NT < kWarps ? kWarps / NT : 1;
-    constexpr int MPW    = (kStateDim / 16) / MW;
-    constexpr int NPW    = NT > kWarps ? NT / kWarps : 1;
-    extern __shared__ __align__(256) unsigned char backing[];
-    auto& sm      = *reinterpret_cast<RecurrenceShared<DV>*>(backing);
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
-    const int g = lane / 4, t = lane & 3;
-    const int head        = blockIdx.x / (kStateDim / DV);
-    const int value_start = blockIdx.x % (kStateDim / DV) * DV;
-    const int n_start     = warp % NT;
-    const int m_start     = NT < kWarps ? warp / NT : 0;
-    const int chunks      = chunk_count(args.tokens);
-    const auto state_base = static_cast<std::int64_t>(head) * kStateDim * kStateDim;
-    [[maybe_unused]] __half* const half_snapshot = reinterpret_cast<__half*>(sm.snapshot); // Fp16 only
+    const auto state_base              = static_cast<std::int64_t>(head) * kStateDim * kStateDim;
+    const int value                    = column + 2 * t; // external state is [value][key]
 
-    // MMA accumulators describe S^T[key,value]. External state remains [value,key].
-    float state[NPW][MPW][4];
+    float state[kStateDim / 16][4];
 #pragma unroll
-    for (int ni = 0; ni < NPW; ++ni) {
-        const int n = n_start + ni * kWarps;
-#pragma unroll
-        for (int mi = 0; mi < MPW; ++mi) {
-            const int key    = (m_start + mi * MW) * 16 + g;
-            const int value  = value_start + n * 8 + t * 2;
-            state[ni][mi][0] = stored_state(state_in[state_base + value * kStateDim + key]);
-            state[ni][mi][1] = stored_state(state_in[state_base + (value + 1) * kStateDim + key]);
-            state[ni][mi][2] = stored_state(state_in[state_base + value * kStateDim + key + 8]);
-            state[ni][mi][3] = stored_state(state_in[state_base + (value + 1) * kStateDim + key + 8]);
-        }
+    for (int mi = 0; mi < kStateDim / 16; ++mi) {
+        const int key = mi * 16 + g;
+        state[mi][0]  = stored_state(state_in[state_base + value * kStateDim + key]);
+        state[mi][1]  = stored_state(state_in[state_base + (value + 1) * kStateDim + key]);
+        state[mi][2]  = stored_state(state_in[state_base + value * kStateDim + key + 8]);
+        state[mi][3]  = stored_state(state_in[state_base + (value + 1) * kStateDim + key + 8]);
     }
-    load_stage<DV>(sm.stage[0], args, qk_workspace, control_workspace, head, value_start, 0, tid);
-    if (chunks > 1)
-        load_stage<DV>(sm.stage[1], args, qk_workspace, control_workspace, head, value_start, 1,
-                       tid);
-
+    const int local = column % DV;
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        if (chunk + 1 < chunks)
-            cp_wait<1>();
-        else
-            cp_wait<0>();
-#pragma unroll
-        for (int ni = 0; ni < NPW; ++ni) {
-            const int n = n_start + ni * kWarps;
-#pragma unroll
-            for (int mi = 0; mi < MPW; ++mi) {
-                const int key = (m_start + mi * MW) * 16 + g;
-                const int col = n * 8 + t * 2;
-                if constexpr (Fp16) {
-                    *reinterpret_cast<std::uint32_t*>(half_snapshot + half_snapshot_index<DV>(key, col)) =
-                        pack_f16x2_sat(state[ni][mi][0], state[ni][mi][1]);
-                    *reinterpret_cast<std::uint32_t*>(half_snapshot + half_snapshot_index<DV>(key + 8, col)) =
-                        pack_f16x2_sat(state[ni][mi][2], state[ni][mi][3]);
-                } else {
-                    store_vec(sm.snapshot + value_index<DV>(key, col),
-                              make_float2(state[ni][mi][0], state[ni][mi][1]));
-                    store_vec(sm.snapshot + value_index<DV>(key + 8, col),
-                              make_float2(state[ni][mi][2], state[ni][mi][3]));
-                }
-            }
-        }
-        __syncthreads();
-        const auto& stage     = sm.stage[chunk & 1];
+        const int slot = chunk % kStages;
+        cta_mbarrier_wait(&sm.full[slot], (chunk / kStages) & 1);
+        const auto& stage     = sm.stage[slot];
         const ControlChunk& p = stage.control;
         const QkChunk& qk     = stage.qk;
-        float history[NPW][4]{};
 
-        if constexpr (NT >= kWarps) {
-            float prediction[NPW][4]{};
-            if constexpr (!Fp16) {
-#pragma unroll
-                for (int k = 0; k < kStateDim; k += 16) {
-                    unsigned ka0[4], ka1[4], qa[4];
-                    load_vector_tf32_a(qk.k, k, lane, ka0);
-                    load_vector_tf32_a(qk.k, k + 8, lane, ka1);
-                    load_vector_bf16_a(qk.q, k, lane, qa);
-#pragma unroll
-                    for (int ni = 0; ni < NPW; ++ni) {
-                        const int n    = warp + ni * kWarps;
-                        const float b0 = sm.snapshot[value_index<DV>(k + 2 * t, n * 8 + g)];
-                        const float b1 = sm.snapshot[value_index<DV>(k + 2 * t + 1, n * 8 + g)];
-                        const float b2 = sm.snapshot[value_index<DV>(k + 2 * t + 8, n * 8 + g)];
-                        const float b3 = sm.snapshot[value_index<DV>(k + 2 * t + 9, n * 8 + g)];
-                        // The prediction takes S as a TF32 pair, the readout S rounded to BF16.
-                        mma_tf32_pair_b(prediction[ni], ka0, b0, b1);
-                        mma_tf32_pair_b(prediction[ni], ka1, b2, b3);
-                        mma_bf16(history[ni][0], history[ni][1], history[ni][2], history[ni][3], qa[0], qa[1],
-                                 qa[2], qa[3], pack_bf16x2(b0, b1), pack_bf16x2(b2, b3));
-                    }
-                }
-            } else {
-                // S is rounded to FP16 once per element for both products.
-                unsigned prediction_part[NPW][2]{}, history_part[NPW][2]{};
-#pragma unroll
-                for (int k = 0; k < kStateDim; k += 16) {
-                    unsigned ka[4], qa[4];
-                    load_vector_bf16_a(qk.k, k, lane, ka);
-                    load_vector_bf16_a(qk.q, k, lane, qa);
-#pragma unroll
-                    for (int ni = 0; ni < NPW; ++ni) {
-                        const int n = warp + ni * kWarps;
-                        unsigned s0, s1;
-                        load_f16_b_snapshot<DV>(half_snapshot, k, n, lane, s0, s1);
-                        mma_f16_partial(prediction[ni], prediction_part[ni], k / 16, ka, s0, s1);
-                        mma_f16_partial(history[ni], history_part[ni], k / 16, qa, s0, s1);
-                    }
-                }
-            }
-#pragma unroll
-            for (int ni = 0; ni < NPW; ++ni) {
-                store_residual<DV>(sm.delta, stage.value, prediction[ni], p.prefix,
-                                   warp + ni * kWarps, lane, raw_packet ? p.qk_norm + kChunkSize : nullptr);
-            }
-        } else {
-            if (warp < 2 * NT) {
-                const bool query = warp >= NT;
-                const int n      = warp % NT;
-                if (query) {
-                    if constexpr (!Fp16) {
-#pragma unroll
-                        for (int k = 0; k < kStateDim; k += 16) {
-                            unsigned af[4];
-                            load_vector_bf16_a(qk.q, k, lane, af);
-                            unsigned b0, b1;
-                            load_bf16_b<DV>(sm.snapshot, k, n, lane, b0, b1);
-                            mma_bf16(history[0][0], history[0][1], history[0][2], history[0][3], af[0], af[1],
-                                     af[2], af[3], b0, b1);
-                        }
-                    } else {
-                        unsigned part[2]{};
-#pragma unroll
-                        for (int k = 0; k < kStateDim; k += 16) {
-                            unsigned af[4], b0, b1;
-                            load_vector_bf16_a(qk.q, k, lane, af);
-                            load_f16_b_snapshot<DV>(half_snapshot, k, n, lane, b0, b1);
-                            mma_f16_partial(history[0], part, k / 16, af, b0, b1);
-                        }
-                    }
-                } else {
-                    if constexpr (Fp16) {
-                        unsigned part[2]{};
-#pragma unroll
-                        for (int k = 0; k < kStateDim; k += 16) {
-                            unsigned af[4], b0, b1;
-                            load_vector_bf16_a(qk.k, k, lane, af);
-                            load_f16_b_snapshot<DV>(half_snapshot, k, n, lane, b0, b1);
-                            mma_f16_partial(history[0], part, k / 16, af, b0, b1);
-                        }
-                    } else {
-#pragma unroll
-                        for (int k = 0; k < kStateDim; k += 8) {
-                            unsigned af[4];
-                            load_vector_tf32_a(qk.k, k, lane, af);
-                            const float s0 = sm.snapshot[value_index<DV>(k + 2 * t, n * 8 + g)];
-                            const float s1 = sm.snapshot[value_index<DV>(k + 2 * t + 1, n * 8 + g)];
-                            mma_tf32_pair_b(history[0], af, s0, s1);
-                        }
-                    }
-                    store_residual<DV>(sm.delta, stage.value, history[0], p.prefix, n, lane,
-                                       raw_packet ? p.qk_norm + kChunkSize : nullptr);
-                }
-            }
-        }
-        __syncthreads();
-
-        // Each value tile reads only its own R columns, so R can become Delta in place.
-#pragma unroll
-        for (int n = warp; n < NT; n += kWarps) {
-            float delta[4]{};
-            matrix_delta<DV>(delta, p.solve, sm.delta, n, lane, !Fp16);
-            const int col = n * 8 + t * 2;
-            __syncwarp();
-            store_vec(sm.delta + value_index<DV>(g, col), make_float2(delta[0], delta[1]));
-            store_vec(sm.delta + value_index<DV>(g + 8, col), make_float2(delta[2], delta[3]));
-        }
-        __syncthreads();
-
-        if constexpr (NT >= kWarps) {
-#pragma unroll
-            for (int ni = 0; ni < NPW; ++ni) {
-                const int n = warp + ni * kWarps;
-                // A raw packet's readout rows take their inverse Q norms.
-                const float r0 = raw_packet ? p.prefix[g] * p.qk_norm[g] : p.prefix[g];
-                const float r1 = raw_packet ? p.prefix[g + 8] * p.qk_norm[g + 8] : p.prefix[g + 8];
-                history[ni][0] *= r0;
-                history[ni][1] *= r0;
-                history[ni][2] *= r1;
-                history[ni][3] *= r1;
-                matrix_delta<DV>(history[ni], p.mqk, sm.delta, n, lane, !Fp16);
-                store_output(args, history[ni], chunk, head, value_start, n, lane);
-            }
-        } else if (warp >= NT && warp < 2 * NT) {
-            const int n = warp - NT;
-            const float r0 = raw_packet ? p.prefix[g] * p.qk_norm[g] : p.prefix[g];
-            const float r1 = raw_packet ? p.prefix[g + 8] * p.qk_norm[g + 8] : p.prefix[g + 8];
-            history[0][0] *= r0;
-            history[0][1] *= r0;
-            history[0][2] *= r1;
-            history[0][3] *= r1;
-            matrix_delta<DV>(history[0], p.mqk, sm.delta, n, lane, !Fp16);
-            store_output(args, history[0], chunk, head, value_start, n, lane);
-        }
-
+        // The prediction K S^T and the readout Q S^T, S taken from the accumulators by transposition.
+        float prediction[4]{}, history[4]{};
         if constexpr (!Fp16) {
-            // S^T = gamma S^T + K^T diag(suffix) Delta. The master state stays FP32.
-            // Delta, scaled by the suffix and each token's inverse K norm (the raw packet), as a BF16 pair for this
-            // MMA (two against the exact raw K); its fragments serve every key tile. The output branch above
-            // consumes the FP32 Delta through the TF32 pairs.
-            const auto scale = [&](int i) { return p.suffix[i] * p.qk_norm[kChunkSize + i]; };
-            unsigned delta_b[NPW][2], delta_l[NPW][2];
+            float low[4]{};
 #pragma unroll
-            for (int ni = 0; ni < NPW; ++ni) {
-                const int col = (n_start + ni * kWarps) * 8 + g;
-                const float d0 = scale(2 * t) * sm.delta[value_index<DV>(2 * t, col)];
-                const float d1 = scale(2 * t + 1) * sm.delta[value_index<DV>(2 * t + 1, col)];
-                const float d2 = scale(2 * t + 8) * sm.delta[value_index<DV>(2 * t + 8, col)];
-                const float d3 = scale(2 * t + 9) * sm.delta[value_index<DV>(2 * t + 9, col)];
-                split_bf16x2(d0, d1, delta_b[ni][0], delta_l[ni][0]);
-                split_bf16x2(d2, d3, delta_b[ni][1], delta_l[ni][1]);
+            for (int mi = 0; mi < kStateDim / 16; ++mi) compensated_tile(qk, state[mi], mi, lane, prediction, low, history);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) prediction[i] += low[i];
+        } else {
+            // S is rounded to FP16 once per element for both products.
+            unsigned prediction_part[2]{}, history_part[2]{};
+#pragma unroll
+            for (int mi = 0; mi < kStateDim / 16; ++mi) {
+                unsigned ka[4], qa[4];
+                load_vector_a(qk.k, mi * 16, lane, ka);
+                load_vector_a(qk.q, mi * 16, lane, qa);
+                const unsigned s0 = transpose_word(pack_f16x2_sat(state[mi][0], state[mi][1]));
+                const unsigned s1 = transpose_word(pack_f16x2_sat(state[mi][2], state[mi][3]));
+                mma_f16_partial(prediction, prediction_part, mi, ka, s0, s1);
+                mma_f16_partial(history, history_part, mi, qa, s0, s1);
+            }
+        }
+
+        // R = V - diag(key_prefix) K S^T; Delta = solve R.
+        const float2 v0 = __bfloat1622float2(load_vec<__nv_bfloat162>(stage.value + g * DV + local + 2 * t));
+        const float2 v1 = __bfloat1622float2(load_vec<__nv_bfloat162>(stage.value + (g + 8) * DV + local + 2 * t));
+        const float k0 = p.key_prefix[g], k1 = p.key_prefix[g + 8];
+        const float residual[4]{v0.x - k0 * prediction[0], v0.y - k0 * prediction[1], v1.x - k1 * prediction[2],
+                                v1.y - k1 * prediction[3]};
+        float delta[4]{};
+        if constexpr (!Fp16) {
+            control_product_fp32(delta, residual, p.solve, lane);
+        } else {
+            control_product_tf32(delta, residual, p.solve, lane);
+        }
+
+        // O = diag(query_prefix) Q S^T + mqk Delta.
+        const float r0 = p.query_prefix[g], r1 = p.query_prefix[g + 8];
+        history[0] *= r0;
+        history[1] *= r0;
+        history[2] *= r1;
+        history[3] *= r1;
+        if constexpr (!Fp16) {
+            control_product_fp32(history, delta, p.mqk, lane);
+        } else {
+            control_product_tf32(history, delta, p.mqk, lane);
+        }
+        store_output(args, history, chunk, head, column, lane);
+
+        // S^T = gamma S^T + K^T diag(suffix) Delta. The master state stays FP32.
+        const float decay = p.prefix[kChunkSize - 1];
+        const float u0 = p.suffix[g], u1 = p.suffix[g + 8];
+        if constexpr (!Fp16) {
+            // The scaled Delta as a BF16 pair (two MMAs against the exact raw K); its fragments serve every
+            // key tile.
+            unsigned high[2], low[2];
+            split_bf16x2(u0 * delta[0], u0 * delta[1], high[0], low[0]);
+            split_bf16x2(u1 * delta[2], u1 * delta[3], high[1], low[1]);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                high[i] = transpose_word(high[i]);
+                low[i]  = transpose_word(low[i]);
             }
 #pragma unroll
-            for (int mi = 0; mi < MPW; ++mi) {
-                const int key     = (m_start + mi * MW) * 16 + g;
-                const float decay = p.prefix[kChunkSize - 1];
+            for (int mi = 0; mi < kStateDim / 16; ++mi) {
 #pragma unroll
-                for (int ni = 0; ni < NPW; ++ni) {
-                    state[ni][mi][0] *= decay;
-                    state[ni][mi][1] *= decay;
-                    state[ni][mi][2] *= decay;
-                    state[ni][mi][3] *= decay;
-                }
+                for (int i = 0; i < 4; ++i) state[mi][i] *= decay;
                 unsigned af[4];
-                load_transposed_bf16_a(qk.k, key - g, lane, af);
-#pragma unroll
-                for (int ni = 0; ni < NPW; ++ni) { mma_bf16_pair_b(state[ni][mi], af, delta_b[ni], delta_l[ni]); }
+                load_transposed_a(qk.k, mi * 16, lane, af);
+                mma_bf16_pair_b(state[mi], af, high, low);
             }
         } else {
             // The same update with FP16 operands. Each tile's 16-token product is rounded to FP16
             // once, from zero, and carried into the FP32 state together with the decay.
-            unsigned delta_b[NPW][2];
+            const unsigned d0 = transpose_word(pack_f16x2_sat(u0 * delta[0], u0 * delta[1]));
+            const unsigned d1 = transpose_word(pack_f16x2_sat(u1 * delta[2], u1 * delta[3]));
 #pragma unroll
-            for (int ni = 0; ni < NPW; ++ni) {
-                const int col = (n_start + ni * kWarps) * 8 + g;
-                delta_b[ni][0] =
-                    pack_f16x2_sat(p.suffix[2 * t] * sm.delta[value_index<DV>(2 * t, col)],
-                               p.suffix[2 * t + 1] * sm.delta[value_index<DV>(2 * t + 1, col)]);
-                delta_b[ni][1] =
-                    pack_f16x2_sat(p.suffix[2 * t + 8] * sm.delta[value_index<DV>(2 * t + 8, col)],
-                               p.suffix[2 * t + 9] * sm.delta[value_index<DV>(2 * t + 9, col)]);
+            for (int mi = 0; mi < kStateDim / 16; ++mi) {
+                unsigned af[4], part[2];
+                load_transposed_a(qk.k, mi * 16, lane, af);
+                mma_f16_f16acc_zero(part[0], part[1], af[0], af[1], af[2], af[3], d0, d1);
+                const float2 low  = __half22float2(half2_from_bits(part[0]));
+                const float2 high = __half22float2(half2_from_bits(part[1]));
+                state[mi][0]      = fmaf(state[mi][0], decay, low.x);
+                state[mi][1]      = fmaf(state[mi][1], decay, low.y);
+                state[mi][2]      = fmaf(state[mi][2], decay, high.x);
+                state[mi][3]      = fmaf(state[mi][3], decay, high.y);
             }
+        }
+        __syncwarp();
+        if (lane == 0) cta_mbarrier_arrive(&sm.empty[slot]);
+    }
 #pragma unroll
-            for (int mi = 0; mi < MPW; ++mi) {
-                const int key     = (m_start + mi * MW) * 16 + g;
-                const float decay = p.prefix[kChunkSize - 1];
-                unsigned af[4];
-                load_transposed_bf16_a(qk.k, key - g, lane, af);
-#pragma unroll
-                for (int ni = 0; ni < NPW; ++ni) {
-                    unsigned part[2];
-                    mma_f16_f16acc_zero(part[0], part[1], af[0], af[1], af[2], af[3],
-                                        delta_b[ni][0], delta_b[ni][1]);
-                    const float2 low  = __half22float2(half2_from_bits(part[0]));
-                    const float2 high = __half22float2(half2_from_bits(part[1]));
-                    state[ni][mi][0]  = fmaf(state[ni][mi][0], decay, low.x);
-                    state[ni][mi][1]  = fmaf(state[ni][mi][1], decay, low.y);
-                    state[ni][mi][2]  = fmaf(state[ni][mi][2], decay, high.x);
-                    state[ni][mi][3]  = fmaf(state[ni][mi][3], decay, high.y);
+    for (int mi = 0; mi < kStateDim / 16; ++mi) {
+        const int key                                             = mi * 16 + g;
+        state_out[state_base + value * kStateDim + key]           = state_to_store<State>(state[mi][0]);
+        state_out[state_base + (value + 1) * kStateDim + key]     = state_to_store<State>(state[mi][1]);
+        state_out[state_base + value * kStateDim + key + 8]       = state_to_store<State>(state[mi][2]);
+        state_out[state_base + (value + 1) * kStateDim + key + 8] = state_to_store<State>(state[mi][3]);
+    }
+}
+
+__device__ __forceinline__ int load_acquire(const int* p) {
+    int v;
+    asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void store_release(int* p, int v) {
+    asm volatile("st.release.gpu.global.b32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
+}
+
+// Fp16 selects GdnChunkArithmetic::Fp16Accumulate (launch.h), otherwise Compensated. State is the stored
+// state's element type (float, or __half under fp16-gdn-state). Each of the first value_heads * 128/DV CTAs
+// serves a DV-column stripe of one value head: DV/8 consumer warps and one producer warp. Fused: the CTAs
+// past those run prepare (prepare.cuh) for the work counter's items in chunk-major order and publish each
+// item's ready flag, on which the producers wait before they copy a chunk's packets.
+template <int DV, bool Fp16, class State, bool Fused, bool Normalize>
+__global__ __launch_bounds__(kThreads<DV>, (DV >= 64 ? 1 : 2)) void chunk_recurrence_kernel(
+    Arguments args, QkChunk* __restrict__ qk_workspace, ControlChunk* __restrict__ control_workspace,
+    int* __restrict__ ready) {
+    extern __shared__ __align__(256) unsigned char backing[];
+    const int lane   = threadIdx.x & 31, warp = threadIdx.x / 32;
+    const int chunks = chunk_count(args.tokens);
+    const int stripes = args.value_heads * (kStateDim / DV);
+    if constexpr (Fused) {
+        if (static_cast<int>(blockIdx.x) >= stripes) {
+            __shared__ int item_shared;
+            auto& psm       = *reinterpret_cast<PrepareShared*>(backing);
+            const int total = chunks * args.qk_heads;
+            for (;;) {
+                if (threadIdx.x == 0) item_shared = atomicAdd(ready + total, 1);
+                __syncthreads();
+                const int item = item_shared;
+                if (item >= total) return;
+                prepare_chunk<Normalize, Fp16>(args, qk_workspace, control_workspace, psm, item % args.qk_heads,
+                                               item / args.qk_heads);
+                // prepare_chunk ended with a block barrier after the last control store.
+                if (threadIdx.x == 0) {
+                    __threadfence();
+                    store_release(ready + item, 1);
                 }
             }
         }
-        __syncthreads();
-        if (chunk + 2 < chunks) {
-            load_stage<DV>(sm.stage[chunk & 1], args, qk_workspace, control_workspace, head,
-                           value_start, chunk + 2, tid);
-        }
     }
-#pragma unroll
-    for (int ni = 0; ni < NPW; ++ni) {
-        const int n = n_start + ni * kWarps;
-#pragma unroll
-        for (int mi = 0; mi < MPW; ++mi) {
-            const int key                                        = (m_start + mi * MW) * 16 + g;
-            const int value                                      = value_start + n * 8 + t * 2;
-            state_out[state_base + value * kStateDim + key]           = state_to_store<State>(state[ni][mi][0]);
-            state_out[state_base + (value + 1) * kStateDim + key]     = state_to_store<State>(state[ni][mi][1]);
-            state_out[state_base + value * kStateDim + key + 8]       = state_to_store<State>(state[ni][mi][2]);
-            state_out[state_base + (value + 1) * kStateDim + key + 8] = state_to_store<State>(state[ni][mi][3]);
+    auto& sm                    = *reinterpret_cast<RecurrenceShared<DV>*>(backing);
+    const int head              = blockIdx.x / (kStateDim / DV);
+    const int value_start       = blockIdx.x % (kStateDim / DV) * DV;
+    const int qh                = head / (args.value_heads / args.qk_heads);
+    const QkChunk* qk           = qk_workspace + static_cast<std::int64_t>(qh) * chunks;
+    const ControlChunk* control = control_workspace + static_cast<std::int64_t>(head) * chunks;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < kStages; ++i) {
+            cta_mbarrier_init(&sm.full[i], 32);
+            cta_mbarrier_init(&sm.empty[i], kConsumers<DV>);
         }
+        cta_mbarrier_fence_init();
+    }
+    __syncthreads();
+    if (warp == kConsumers<DV>) {
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const int slot = chunk % kStages;
+            if (chunk >= kStages) cta_mbarrier_wait(&sm.empty[slot], ((chunk / kStages) - 1) & 1);
+            if constexpr (Fused) {
+                const int* flag = ready + chunk * args.qk_heads + qh;
+                while (load_acquire(flag) == 0) __nanosleep(32);
+            }
+            load_stage<DV, !Fp16>(sm.stage[slot], args, qk, control, qh, head, value_start, chunk, lane);
+            asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(&sm.full[slot]))
+                         : "memory");
+        }
+    } else {
+        consume<DV, Fp16, State>(sm, args, head, value_start + warp * 8, chunks, lane);
     }
 }
 
-template <int DV, bool Fp16, class State>
-void launch(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
-            cudaStream_t stream) {
-    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
-    CUDA_CHECK(cudaFuncSetAttribute(chunk_recurrence_kernel<DV, Fp16, State>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
-    chunk_recurrence_kernel<DV, Fp16, State>
-        <<<args.value_heads*(kStateDim / DV), kThreads<DV>, shared_bytes, stream>>>(args, qk,
-                                                                                    control);
+template <int DV, bool Fp16, class State, bool Fused, bool Normalize>
+void launch(const Arguments& args, QkChunk* qk, ControlChunk* control, int* ready, DeviceExecutionView execution) {
+    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>) > sizeof(PrepareShared) ? sizeof(RecurrenceShared<DV>)
+                                                                                         : sizeof(PrepareShared);
+    const auto kernel = chunk_recurrence_kernel<DV, Fp16, State, Fused, Normalize>;
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    const int stripes = args.value_heads * (kStateDim / DV);
+    int blocks        = stripes;
+    if constexpr (Fused) {
+        // Only fused when every stripe CTA and at least one prepare CTA can be resident at once (the stripe CTAs
+        // wait on prepare, prepare waits on nothing); launch_chunked checked.
+        int per_sm = 0;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kThreads<DV>, shared_bytes));
+        const int items = chunk_count(args.tokens) * args.qk_heads;
+        blocks += std::min(per_sm * execution.multiprocessor_count - stripes, items);
+        CUDA_CHECK(cudaMemsetAsync(ready, 0, (static_cast<std::size_t>(items) + 1) * sizeof(int), execution.stream));
+    }
+    kernel<<<blocks, kThreads<DV>, shared_bytes, execution.stream>>>(args, qk, control, ready);
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int DV, class State>
-void dispatch_state(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
-                    cudaStream_t stream, GdnChunkArithmetic arithmetic) {
-    if (arithmetic == GdnChunkArithmetic::Fp16Accumulate) return launch<DV, true, State>(args, qk, control, stream);
-    return launch<DV, false, State>(args, qk, control, stream);
+template <int DV, bool Fused, bool Normalize>
+void dispatch(const Arguments& args, QkChunk* qk, ControlChunk* control, int* ready, DeviceExecutionView execution,
+              GdnChunkArithmetic arithmetic) {
+    const bool fp16 = arithmetic == GdnChunkArithmetic::Fp16Accumulate;
+    if (args.fp16_state) {
+        if (fp16) return launch<DV, true, __half, Fused, true>(args, qk, control, ready, execution);
+        return launch<DV, false, __half, Fused, Normalize>(args, qk, control, ready, execution);
+    }
+    if (fp16) return launch<DV, true, float, Fused, true>(args, qk, control, ready, execution);
+    return launch<DV, false, float, Fused, Normalize>(args, qk, control, ready, execution);
 }
 
+template <bool Fused, bool Normalize>
+void dispatch_tile(const Arguments& args, QkChunk* qk, ControlChunk* control, int* ready,
+                   DeviceExecutionView execution, GdnChunkArithmetic arithmetic) {
+    switch (value_tile(args.value_heads, execution.multiprocessor_count)) {
+    case 64:
+        return dispatch<64, Fused, Normalize>(args, qk, control, ready, execution, arithmetic);
+    case 32:
+        return dispatch<32, Fused, Normalize>(args, qk, control, ready, execution, arithmetic);
+    case 16:
+        return dispatch<16, Fused, Normalize>(args, qk, control, ready, execution, arithmetic);
+    default:
+        return dispatch<8, Fused, Normalize>(args, qk, control, ready, execution, arithmetic);
+    }
+}
+
+// Resident CTAs of the fused kernel for this tile (the largest dynamic shared memory of its forms).
 template <int DV>
-void dispatch(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
-              cudaStream_t stream, GdnChunkArithmetic arithmetic) {
-    if (args.fp16_state) return dispatch_state<DV, __half>(args, qk, control, stream, arithmetic);
-    return dispatch_state<DV, float>(args, qk, control, stream, arithmetic);
+int fused_capacity(int multiprocessor_count) {
+    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>) > sizeof(PrepareShared) ? sizeof(RecurrenceShared<DV>)
+                                                                                         : sizeof(PrepareShared);
+    const auto kernel = chunk_recurrence_kernel<DV, false, float, true, true>;
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    int per_sm = 0;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kThreads<DV>, shared_bytes));
+    return per_sm * multiprocessor_count;
 }
 
 } // namespace
 
 int value_tile(int value_heads, int multiprocessor_count) {
-    // Small grids need the narrowest stripe. Otherwise use fixed relative tile costs
-    // to weight the SM-wave count. These are launch-heuristic weights, not measured latency.
-    // Wider stripes reduce replicated packet reads but retain more state per CTA.
-    // RTX 5090, 2026-11-10 (gated_delta_net_bench, 16 / 48 heads, same output hash): the weights match
-    // Fp16Accumulate (stripe 16 +2 % at 1,024 tokens, +14 % at 3,584). Under Compensated the op alone is 8-12 %
-    // faster at stripe 16 (32: +2-3 %, 8: +11-13 %), but the 27B's prefill is 1.2 % slower with it on the
-    // default route and 0.8-1.1 % slower on --reproducible, as on 2026-10-16: the op bench has the 74 SMs the
-    // 64-wide stripes leave free to itself, the model does not. 32 value heads: stripe 16 is 9-12 % slower than
-    // 32 at the op.
-    if (static_cast<std::int64_t>(value_heads) * 16 <= multiprocessor_count) return 8;
-    int best               = 64;
-    std::int64_t best_work = INT64_MAX;
-
-    struct Choice {
-        int tile, cost;
-    };
-
-    for (const auto [tile, cost] : {Choice{64, 34}, Choice{32, 20}, Choice{16, 13}}) {
-        const auto blocks = static_cast<std::int64_t>(value_heads) * (kStateDim / tile);
-        const auto waves  = (blocks + multiprocessor_count - 1) / multiprocessor_count;
-        const auto work   = waves * cost;
-        if (work < best_work) {
-            best      = tile;
-            best_work = work;
-        }
-    }
-    return best;
+    // Each consumer warp's chain of tensor products is the critical path, so a warp wants an SM
+    // sub-partition of its own: the widest stripe (DV/8 consumers and one producer a CTA, one CTA an SM)
+    // whose CTAs still fit one wave, and 64 columns beyond that. RTX 5090, 2026-12-05
+    // (gated_delta_net_bench --force-chunked, 4,096 tokens, Compensated): 32 value heads 32 columns
+    // 222 us, 16 345, 64 343; 48 value heads 64 columns 349 us, 32 353 (the 22 SMs given a second CTA
+    // finish last), 16 522. Two CTAs on one SM put their consumers on the same sub-partitions.
+    const auto heads = static_cast<std::int64_t>(value_heads);
+    if (heads * 16 <= multiprocessor_count) return 8;
+    if (heads * 8 <= multiprocessor_count) return 16;
+    if (heads * 4 <= multiprocessor_count) return 32;
+    return 64;
 }
 
 void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
                        DeviceExecutionView execution, GdnChunkArithmetic arithmetic) {
-    switch (value_tile(args.value_heads, execution.multiprocessor_count)) {
-    case 64:
-        return dispatch<64>(args, qk, control, execution.stream, arithmetic);
-    case 32:
-        return dispatch<32>(args, qk, control, execution.stream, arithmetic);
-    case 16:
-        return dispatch<16>(args, qk, control, execution.stream, arithmetic);
-    default:
-        return dispatch<8>(args, qk, control, execution.stream, arithmetic);
+    dispatch_tile<false, true>(args, const_cast<QkChunk*>(qk), const_cast<ControlChunk*>(control), nullptr,
+                               execution, arithmetic);
+}
+
+void launch_chunked(const Arguments& args, QkChunk* qk, ControlChunk* control, int* ready, bool normalize_qk,
+                    DeviceExecutionView execution, GdnChunkArithmetic arithmetic) {
+    const int tile    = value_tile(args.value_heads, execution.multiprocessor_count);
+    const int stripes = args.value_heads * (kStateDim / tile);
+    int capacity      = 0;
+    switch (tile) {
+    case 64: capacity = fused_capacity<64>(execution.multiprocessor_count); break;
+    case 32: capacity = fused_capacity<32>(execution.multiprocessor_count); break;
+    case 16: capacity = fused_capacity<16>(execution.multiprocessor_count); break;
+    default: capacity = fused_capacity<8>(execution.multiprocessor_count); break;
     }
+    if (stripes >= capacity) {
+        launch_prepare(args, qk, control, normalize_qk, execution.stream, arithmetic);
+        launch_recurrence(args, qk, control, execution, arithmetic);
+        return;
+    }
+    if (normalize_qk) return dispatch_tile<true, true>(args, qk, control, ready, execution, arithmetic);
+    return dispatch_tile<true, false>(args, qk, control, ready, execution, arithmetic);
 }
 
 } // namespace infernix::ops::detail::gated_delta_net::chunked

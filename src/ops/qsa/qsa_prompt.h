@@ -61,6 +61,27 @@ void qsa_prompt_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBat
                           const std::int32_t* counts, Tensor& out, cudaStream_t stream,
                           const QsaVqWindow& vq);
 
+/// Eight query heads a KV head (Qwen4-35B-A3B) over BF16, packed BF16 or INT8-G64 KV: qsa_prompt_attention takes
+/// the 8-head kernels for these layers, the MMA mapping of NInfer's qsa_shared_kv (keys on the 16 rows of m16n8k16,
+/// the 8 heads on its 8 columns: no padded rows). Columns before position 4,096 take the shared-stage kernel
+/// (qsa_prompt_shared.cu: one CTA per 8 consecutive columns stages their blocks' union once; each warp forms its
+/// column's tiles, its blocks four a tile restarting at every 16-block span for 8-bit KV and 8-block span for 16-bit
+/// KV, through per-lane row addresses); later columns take column8 (qsa_prompt_column8.cu: the per-column kernel's
+/// structure with that mapping). Which kernel serves a column, and its arithmetic, depend on the column alone, so
+/// the route stays width-invariant.
+[[nodiscard]] bool qsa_prompt_shared_supported(const QsaKVLayer& layer, const QsaGeometry& geometry);
+void qsa_prompt_shared_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch,
+                                 const QsaGeometry& geometry, float scale, const std::int32_t* selected,
+                                 const std::int32_t* counts, Tensor& out, cudaStream_t stream);
+/// column8 over the call's columns at or past position `below`.
+void qsa_prompt_column8_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch,
+                                  const QsaGeometry& geometry, float scale, const std::int32_t* selected,
+                                  const std::int32_t* counts, Tensor& out, cudaStream_t stream, int below);
+/// Tests and the Op bench: -1 the 8-head kernels where they serve (the default), 0 the per-column kernel, for the
+/// calls that follow.
+void qsa_prompt_shared_force(int variant);
+[[nodiscard]] int qsa_prompt_shared_forced();
+
 /// Whether the one-stage calls (two CTAs per SM, 85+ columns at 2 KV heads) of `storage` run the split stage, in
 /// which each warp gathers its next tile's keys right after its scores and the values right after its P x V, and
 /// its first tile before the query rows, instead of the combined gather. Same tiles, arithmetic and merge, so the

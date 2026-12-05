@@ -9,8 +9,9 @@
 //   [260, 8,192]   5.80 / 7.21 / 9.77 / 56.4 / 56.9  ->  2.29 / 5.29 / 9.14 / 15.4 / 33.6
 //   [256, 8,192]   5.83 / 6.69 / 10.3 / 56.5 / 55.4  ->  2.34 / 5.23 / 9.13 / 15.3 / 33.4
 //   [8,192, 256]   3.50 / 3.77 / 5.67 at 1 / 4 / 8   ->  2.87 / 3.58 / 4.90; 256 and 1,024 columns -14 %
-//   [2,048, 512]   2.21 / 2.34 / 3.11-3.24 at 1 / 4 / 5-7 -> 2.04 / 2.23 / 2.72-2.85 (its 9-16 stream lost 2.4 %, so
-//                  those widths keep the MMA tile)
+//   [2,048, 512]   2.21 / 2.34 / 3.11-3.24 at 1 / 4 / 5-7 -> 2.04 / 2.23 / 2.72-2.85; at 9-16 the one-pass stream
+//                  below (2 rows a warp, 16 columns a pass) against the MMA tile, nsys kernel time, cold L2, 2026-12-05:
+//                  6.00 / 6.17 -> 4.36 / 4.57 us at 12 / 16 (two passes of 8 columns, 4 rows a warp: 4.88 / 5.24)
 //   [2,048, 2,048] 3.90 / 4.22 / 6.05-6.22 at 1 / 3 / 5-7 -> 3.11 / 3.58 / 5.29-5.83; 4 and 8 columns equal
 // Widths from 64 columns take the same kernels as before (equal within 0.6 %).
 namespace infernix::ops::detail {
@@ -25,6 +26,9 @@ using UpStream = Q8A16StreamSchedule<256, 4, 1, 8, MaxCols, ColsPerPass, Q8Strea
 // Shared expert down [2,048, 512] (Flash-Next's [2,560, 640]).
 template <int MaxCols, int ColsPerPass>
 using SharedDownStream = Q8A16StreamSchedule<512, 4, 1, 4, MaxCols, ColsPerPass, Q8StreamX::Shared, 2>;
+// Its 9-16 column calls: 2 rows a warp and 8 warps (16 rows a CTA, as above), every column in one pass. One K warp a
+// row like SharedDownStream, so a column's bits are the same at 1-16 columns.
+using SharedDownWide = Q8A16StreamSchedule<512, 2, 1, 8, 16, 16, Q8StreamX::Shared, 2>;
 // MTP embedding and hidden projections [2,048, 2,048] (Flash-Next's [2,560, 2,560]).
 template <int MaxCols, int ColsPerPass>
 using MtpStream = Q8A16StreamSchedule<2048, 2, 1, 8, MaxCols, ColsPerPass, Q8StreamX::Shared, 2>;
@@ -53,6 +57,7 @@ Q8Launch select_q8_n8192_k256(std::int32_t tokens) {
 Q8Launch select_q8_n2048_k512(std::int32_t tokens) {
     if (tokens <= 4) return launch_q8_a16_stream_linear<SharedDownStream<4, 4>>;
     if (tokens <= 8) return launch_q8_a16_stream_linear<SharedDownStream<8, 8>>;
+    if (tokens <= 16) return launch_q8_a16_stream_linear<SharedDownWide>;
     if (tokens <= 64) return launch_q8_a16_mma_r32_t64;
     if (tokens <= 96) return launch_q8_a16_mma_r32_t96;
     if (tokens <= 256) return launch_q8_a16_mma_r32_t64;

@@ -1118,6 +1118,10 @@ void qsa_prompt_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBat
                           const QsaGeometry& geometry, float scale, const std::int32_t* selected,
                           const std::int32_t* counts, Tensor& out, cudaStream_t stream, const QsaVqWindow& vq) {
     require(qsa_prompt_supported(layer, geometry), "the prompt route does not serve this layer");
+    if (qsa_prompt_shared_supported(layer, geometry)) {
+        qsa_prompt_shared_attention(q, layer, batch, geometry, scale, selected, counts, out, stream);
+        return;
+    }
     switch (layer.kv.storage) {
     case KvCacheStorage::Bf16Packed:
         launch<KvCacheStorage::Bf16Packed>(q, layer, batch, geometry, scale, selected, counts, out, stream, vq);

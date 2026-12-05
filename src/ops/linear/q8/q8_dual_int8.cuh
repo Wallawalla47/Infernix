@@ -9,17 +9,29 @@
 // on 2^(E_g - 15)); a smaller one is rounded there (an absolute error of at most 2^(E_g - 16)). Limbs = 1 keeps one
 // s8 code, v = rint(x * 2^(7 - E_g)) in [-128, 127]: the 8-bit form.
 //
-// Per K group and m16n8 output tile a consumer warp takes P = 256 * mma_s8s8(q, hi) + mma_s8u8(q, lo), the exact
-// integer group sum (|P| < 2^28) in int32, converts it to FP32 (one rounding) and adds it times s_g * 2^(E_g - 15) to an
-// FP32 chain in ascending K. Every
-// output is therefore the same function of its row's weights and its token's values at every call width: tokens are
-// the B operand, so a token's column never mixes with another's. A token with a non-finite value takes NaN in every
-// output (the encode marks it; acc is replaced before the epilogue), as a non-finite input surfaces on the BF16 route.
+// Per K group and m16n8 output tile a consumer warp forms the group's exact integer sum (Limbs 2: P = 256 H + L with
+// H = q . hi and L = q . lo, |P| < 2^28; Limbs 1: P = q . v), rounds it once to FP32, and adds it times s_g 2^(E_g - 15)
+// (Limbs 1: 2^(E_g - 7)) to an FP32 chain in ascending K with one FMA. The dual form converts P with I2F and takes the
+// scale product s_g 2^(E_g - 15) (exact). The 8-bit form does the rounding and the token scale in the MMA's accumulator
+// input: it starts from the bits of B = 1.5 * 2^(23 + E_g - 7 - kQ8DualInt8Shift) (q8_dual_int8_encode.cuh), so its
+// int32 result is the float B + P u exactly (u = 2^(E_g - 7 - shift); a float's bits plus an integer within half its
+// binade add that many units, and |P| < 2^22), and (B + P u) - B is P u exactly: one FP32 add and the FMA with s_g
+// where the dual form spends four instructions an output. On sm_120 the tensor pipe and the other instructions of a
+// sub-partition issue almost serially (2026-12-05 probe: an MMA warp beside an FMA warp 745 cycles, alone 590 and 177),
+// so those instructions are the kernel's lever; the same accumulator inputs on the dual form's two MMAs (two biased
+// limbs, (B_hi + 256 H u) - C + (B_lo + L u), three instructions) measured slower (822-836 against 786 us at
+// [12288, 2048] x 4,096, 2026-12-05): an MMA that reads an accumulator costs issue time the saved instruction does not
+// repay at two MMAs an output. The 8-bit chain runs 2^-shift below the sums (a power of two commutes with each rounding
+// while the values stay normal) and the finish multiplies it back. Every output is therefore the same function of its
+// row's weights and its token's values at every call width: tokens are the B operand, so a token's column never mixes
+// with another's. A token with a non-finite value takes NaN in every output (the encode marks it; acc is replaced
+// before the epilogue), as a non-finite input surfaces on the BF16 route.
 //
-// The CTA is the ring's (ops/common/rowsplit_ring.cuh): consumer warps over the tile, then producer warps that only
-// issue cp.async copies (the weights need no decode on integer tensor cores) and arrive on each stage's full barrier.
-// Stage storage: weight codes [BM][64] s8, hi [BN][64] s8, lo [BN][64] u8 (Limbs == 2), each row XOR-swizzled in
-// 16-byte chunks; the rows' FP16 scales [BM][2]; the tokens' FP32 scales [2][BN].
+// The CTA is warp-specialized (q8_dual_int8_linear.cuh): consumer warps over the tile, then one producer warpgroup that
+// only issues cp.async copies (the weights need no decode on integer tensor cores) and arrives on each stage's full
+// barrier; the producers hand registers to the consumers (setmaxnreg). Stage storage: weight codes [BM][64] s8, hi
+// [BN][64] s8, lo [BN][64] u8 (Limbs == 2), each row XOR-swizzled in 16-byte chunks; the rows' FP16 scales [BM][2]; the
+// tokens' FP32 scales [2][BN] (Limbs 2) or B bits [2][BN / 2][4] (Limbs 1).
 
 #include "core/device.h"
 #include "ops/common/mbarrier.cuh"
@@ -36,15 +48,36 @@
 
 namespace infernix::ops::detail {
 
-// The encoded activations of a call (q8_dual_int8_encode): planes [T][K]; each group's token scale 2^(E - 15) (Limbs 2)
-// or 2^(E - 7) (Limbs 1) as FP32, group-major [K / 32][exp_stride], so the GEMM copies it as it stands.
+// The power of two the 8-bit form's accumulator bias carries below each group's grid (q8_dual_int8_encode.cuh): 17 keeps
+// B and every nonzero scaled sum normal over the encode's exponents [-94, 128].
+inline constexpr int kQ8DualInt8Shift = 17;
+
+// The encoded activations of a call (q8_dual_int8_encode): planes [T][K]; each group's token scale or accumulator
+// bias, group-major [K / 32][exp_stride ...] as the GEMM copies them (q8_dual_int8_encode.cuh).
 struct Q8DualInt8X {
     const std::int8_t* hi         = nullptr;
     const std::uint8_t* lo        = nullptr; // Limbs == 2
-    const float* token_scales     = nullptr;
+    const float* token_scales     = nullptr; // Limbs == 2: [K / 32][exp_stride], 2^(E - 15)
+    const std::int32_t* hi_bias   = nullptr; // Limbs == 1: [K / 32][exp_stride / 2][4], B bits, column order of a pair
     const std::uint8_t* bad       = nullptr; // [T]: 1 where the token holds a non-finite value
-    std::int32_t exp_stride       = 0;       // tokens a group's scale row holds (a multiple of 16)
+    std::int32_t exp_stride       = 0;       // tokens a group's bias row holds (a multiple of 16)
 };
+
+// m16n8k32 integer products from a given accumulator input: D = C + A B (int32, wrapping), s8 x s8 and s8 x u8.
+__device__ __forceinline__ void q8_dual_mma_s8s8(int& d0, int& d1, int& d2, int& d3, unsigned a0, unsigned a1,
+                                                 unsigned a2, unsigned a3, unsigned b0, unsigned b1, uint4 c) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c.x), "r"(c.y), "r"(c.z), "r"(c.w));
+}
+__device__ __forceinline__ void q8_dual_mma_s8u8(int& d0, int& d1, int& d2, int& d3, unsigned a0, unsigned a1,
+                                                 unsigned a2, unsigned a3, unsigned b0, unsigned b1, uint4 c) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c.x), "r"(c.y), "r"(c.z), "r"(c.w));
+}
 
 // One 64-byte row of a stage's int8 tile in four 16-byte chunks, XOR-swizzled by row pair so the eight rows an
 // ldmatrix reads at one chunk column fall in distinct banks.
@@ -59,12 +92,12 @@ struct Q8DualInt8Ring {
     static constexpr int kThreads         = kConsumerThreads + kProducerThreads;
     static constexpr int kWeightBytes     = Tile::BM * 64;
     static constexpr int kPlaneBytes      = Tile::BN * 64;
-    // The rows' two FP16 group scales [BM][2] and the tokens' FP32 scales [2][BN], all copied by cp.async (a producer
-    // that converted them waited on its own loads every stage and starved the consumers: 864 -> 990 us at
-    // [12288, 2048], 2026-12-05).
+    // The rows' two FP16 group scales [BM][2] and the tokens' accumulator biases (B_hi bits [2][BN / 2][4]; Limbs 2:
+    // B_lo bits likewise and C [2][BN]), all copied by cp.async (a producer that converted the scales waited on its own
+    // loads every stage and starved the consumers: 864 -> 990 us at [12288, 2048], 2026-12-05).
     static constexpr int kScaleBytes      = Tile::BM * 4;
-    static constexpr int kExpBytes        = 2 * Tile::BN * 4;
-    static constexpr int kStageBytes      = (kWeightBytes + Limbs * kPlaneBytes + kScaleBytes + kExpBytes + 127) / 128 * 128;
+    static constexpr int kTokenBytes      = Limbs == 2 ? 2 * Tile::BN * 4 : 2 * Tile::BN * 8;
+    static constexpr int kStageBytes      = (kWeightBytes + Limbs * kPlaneBytes + kScaleBytes + kTokenBytes + 127) / 128 * 128;
     static constexpr int kBarrierOffset   = Stages * kStageBytes;
     static constexpr int kSharedBytes     = kBarrierOffset + Stages * 2 * static_cast<int>(sizeof(std::uint64_t));
     static_assert(Stages >= 2 && kThreads <= 1024 && kSharedBytes <= 99 * 1024);
@@ -77,7 +110,8 @@ struct Q8DualInt8Ring {
     __device__ static __forceinline__ unsigned char* hi(int stage) { return weights(stage) + kWeightBytes; }
     __device__ static __forceinline__ unsigned char* lo(int stage) { return hi(stage) + kPlaneBytes; }
     __device__ static __forceinline__ unsigned char* scales(int stage) { return hi(stage) + Limbs * kPlaneBytes; }
-    __device__ static __forceinline__ unsigned char* exponents(int stage) { return scales(stage) + kScaleBytes; }
+    // The tokens' FP32 scales [2][BN] (Limbs 2) or B bits [2][BN / 2][4] (Limbs 1).
+    __device__ static __forceinline__ unsigned char* token_data(int stage) { return scales(stage) + kScaleBytes; }
     __device__ static __forceinline__ std::uint64_t* full() {
         return reinterpret_cast<std::uint64_t*>(storage() + kBarrierOffset);
     }
@@ -110,7 +144,6 @@ struct Q8DualInt8Ring {
             cta_mbarrier_wait(empty() + stage, 1U ^ ((kt / Stages) & 1U));
             unsigned char* ws = weights(stage);
             unsigned char* sc = scales(stage);
-            unsigned char* ex = exponents(stage);
             const int k0 = kt * 64;
 #pragma unroll 1
             for (int c = p; c < Tile::BM * 4; c += kProducerThreads) {
@@ -136,94 +169,148 @@ struct Q8DualInt8Ring {
                                       (static_cast<std::int64_t>(valid ? grow : 0) * kg + kt * 2) * 2,
                                   valid ? 4 : 0);
             }
-            // Four tokens' FP32 scales a copy (the tile's tokens rounded up to 4: the scale rows' stride is a multiple of
-            // 16, so the copies stay inside them; values past the call's tokens feed columns the epilogue never stores).
-            const int quads = (tokens + 3) / 4;
+            if constexpr (Limbs == 2) {
+                // Four tokens' FP32 scales a copy (the tile's tokens rounded up to 4: the scale rows' stride is a multiple
+                // of 16, so the copies stay inside them; values past the call's tokens feed columns never stored).
+                const int quads = (tokens + 3) / 4;
 #pragma unroll 1
-            for (int c = p; c < 2 * quads; c += kProducerThreads) {
-                const int g = c / quads, q = c - g * quads;
-                cp_async<16, Cache::cg>(ex + (g * Tile::BN + q * 4) * 4,
-                                        x.token_scales + static_cast<std::int64_t>(kt * 2 + g) * x.exp_stride + token_begin + q * 4);
+                for (int c = p; c < 2 * quads; c += kProducerThreads) {
+                    const int g = c / quads, q = c - g * quads;
+                    cp_async<16, Cache::cg>(token_data(stage) + (g * Tile::BN + q * 4) * 4,
+                                            x.token_scales + static_cast<std::int64_t>(kt * 2 + g) * x.exp_stride + token_begin + q * 4);
+                }
+            } else {
+                // A token pair's B bits a copy (16 bytes; the tile's tokens rounded up to 2).
+                const int pairs = (tokens + 1) / 2;
+#pragma unroll 1
+                for (int c = p; c < 2 * pairs; c += kProducerThreads) {
+                    const int g = c / pairs, q = c - g * pairs;
+                    const std::int64_t at = (static_cast<std::int64_t>(kt * 2 + g) * x.exp_stride + token_begin) * 2 + q * 4;
+                    cp_async<16, Cache::cg>(token_data(stage) + (g * Tile::BN + q * 2) * 8, x.hi_bias + at);
+                }
             }
             asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(full() + stage)) : "memory");
         }
         asm volatile("cp.async.wait_all;\n" ::: "memory");
     }
 
-    // A consumer thread's MMAs over `k_tiles` stages into acc[mi][ni] (row tile mi x token tile ni of its warp's
-    // tile, the m16n8 accumulator layout of the BF16 kernels).
+    // A consumer thread's MMAs over `k_tiles` stages into acc[mi][ni] (row tile mi x token tile ni of its warp's tile,
+    // the m16n8 accumulator layout of the BF16 kernels), a K group at a time in three phases: the group's fragments,
+    // scales (and the 8-bit form's accumulator biases) into registers; the MMAs of every tile (both limbs from zero, or
+    // the 8-bit form's from its token pair's bias; independent, so the tensor pipe takes them back to back); the
+    // epilogue. A stage is released after its second group's loads, before that group's epilogue. Measured against the
+    // same arithmetic issued tile by tile with the release after the epilogue (RTX 5090, 2026-12-05, [12288, 2048] x
+    // 4,096: 823-841 -> 786-817 us with the producers' registers handed over); chaining the limbs through the
+    // accumulator, prefetching the next group's fragments, turn-taking consumer warpgroups, two CTAs of 64 rows an SM,
+    // an I2F replaced by an integer add and FP32 subtraction (839.5 -> 1,040 us; 8-bit 735 -> 782 us) and each octet's
+    // epilogue interleaved after the next octet's MMAs were slower.
     __device__ static __forceinline__ void consume(float (&acc)[Tile::MT][Tile::NT][4], int k_tiles) {
+        constexpr int MT = Tile::MT, NT = Tile::NT;
         const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
         const int wm = warp / Tile::WARPS_N, wn = warp % Tile::WARPS_N;
         const int gid = lane >> 2, lid = lane & 3;
-        for (int kt = 0; kt < k_tiles; ++kt) {
-            const int stage = kt % Stages;
-            cta_mbarrier_wait(full() + stage, (kt / Stages) & 1U);
+        const int groups = k_tiles * 2;
+        for (int gi = 0; gi < groups; ++gi) {
+            const int kt = gi >> 1, g = gi & 1, stage = kt % Stages;
+            if (g == 0) { cta_mbarrier_wait(full() + stage, (kt / Stages) & 1U); }
             const unsigned char* ws = weights(stage);
             const unsigned char* xh = hi(stage);
             const unsigned char* xl = lo(stage);
             const __half* sc        = reinterpret_cast<const __half*>(scales(stage));
-            const float* ex         = reinterpret_cast<const float*>(exponents(stage));
+            unsigned af[MT][4];
 #pragma unroll
-            for (int g = 0; g < 2; ++g) {
-                unsigned af[Tile::MT][4];
+            for (int mi = 0; mi < MT; ++mi) {
+                const int r = wm * Tile::WM + mi * 16 + (lane & 15);
+                ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3], smem_addr(ws + q8_dual_swz(r, g * 2 + (lane >> 4))));
+            }
+            unsigned bh[NT][2], bl[NT][2];
 #pragma unroll
-                for (int mi = 0; mi < Tile::MT; ++mi) {
-                    const int r = wm * Tile::WM + mi * 16 + (lane & 15);
-                    ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3], smem_addr(ws + q8_dual_swz(r, g * 2 + (lane >> 4))));
+            for (int ni = 0; ni < NT; ni += 2) {
+                // One x4: token octets ni and ni + 1, the group's two 16-byte K chunks each.
+                const int r = wn * Tile::WN + ni * 8 + (lane & 7) + ((lane >> 4) << 3);
+                const int c = g * 2 + ((lane >> 3) & 1);
+                ldmatrix_x4(bh[ni][0], bh[ni][1], bh[ni + 1][0], bh[ni + 1][1], smem_addr(xh + q8_dual_swz(r, c)));
+                if constexpr (Limbs == 2) {
+                    ldmatrix_x4(bl[ni][0], bl[ni][1], bl[ni + 1][0], bl[ni + 1][1], smem_addr(xl + q8_dual_swz(r, c)));
                 }
-                unsigned bh[Tile::NT][2], bl[Tile::NT][2];
+            }
+            float rs[MT][2];
 #pragma unroll
-                for (int ni = 0; ni < Tile::NT; ni += 2) {
-                    // One x4: token octets ni and ni + 1, the group's two 16-byte K chunks each.
-                    const int r = wn * Tile::WN + ni * 8 + (lane & 7) + ((lane >> 4) << 3);
-                    const int c = g * 2 + ((lane >> 3) & 1);
-                    ldmatrix_x4(bh[ni][0], bh[ni][1], bh[ni + 1][0], bh[ni + 1][1], smem_addr(xh + q8_dual_swz(r, c)));
-                    if constexpr (Limbs == 2) {
-                        ldmatrix_x4(bl[ni][0], bl[ni][1], bl[ni + 1][0], bl[ni + 1][1], smem_addr(xl + q8_dual_swz(r, c)));
-                    }
-                }
-                float rs[Tile::MT][2], ts[Tile::NT][2];
+            for (int mi = 0; mi < MT; ++mi) {
+                const int r = wm * Tile::WM + mi * 16 + gid;
+                rs[mi][0] = __half2float(sc[r * 2 + g]);
+                rs[mi][1] = __half2float(sc[(r + 8) * 2 + g]);
+            }
+            if constexpr (Limbs == 2) {
+                // Both limbs' MMAs from zero for every tile, the stage released, then P = 256 h + l (exact in int32,
+                // |P| < 2^28), rounded once by I2F, times s_g 2^(E_g - 15) into the chain.
+                float ts[NT][2];
 #pragma unroll
-                for (int mi = 0; mi < Tile::MT; ++mi) {
-                    const int r = wm * Tile::WM + mi * 16 + gid;
-                    rs[mi][0] = __half2float(sc[r * 2 + g]);
-                    rs[mi][1] = __half2float(sc[(r + 8) * 2 + g]);
-                }
-#pragma unroll
-                for (int ni = 0; ni < Tile::NT; ++ni) {
-                    // The token pair's 2^(E - 15) (Limbs 2) or 2^(E - 7) (Limbs 1), as the producers published them.
-                    const float2 pair = *reinterpret_cast<const float2*>(ex + g * Tile::BN + wn * Tile::WN + ni * 8 + 2 * lid);
+                for (int ni = 0; ni < NT; ++ni) {
+                    const float2 pair = *reinterpret_cast<const float2*>(token_data(stage) + (g * Tile::BN + wn * Tile::WN +
+                                                                                              ni * 8 + 2 * lid) * 4);
                     ts[ni][0] = pair.x;
                     ts[ni][1] = pair.y;
                 }
-                // P = 256 h + l is exact in int32 (|P| < 2^28); I2F rounds it once. Measured against an exact
-                // magic-constant conversion on the FMA pipe (RTX 5090, 2026-12-05, [12288, 2048] x 4,096): all I2F
-                // 839.5 us, half each 1,040 us; the 8-bit form all I2F 735 us, all magic 782 us.
+                int p[MT][NT][4], q[MT][NT][4];
 #pragma unroll
-                for (int mi = 0; mi < Tile::MT; ++mi) {
+                for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
-                    for (int ni = 0; ni < Tile::NT; ++ni) {
-                        int h0, h1, h2, h3;
-                        mma_s8s8_k32_zero(h0, h1, h2, h3, af[mi][0], af[mi][1], af[mi][2], af[mi][3], bh[ni][0], bh[ni][1]);
-                        if constexpr (Limbs == 2) {
-                            int l0, l1, l2, l3;
-                            mma_s8u8_k32_zero(l0, l1, l2, l3, af[mi][0], af[mi][1], af[mi][2], af[mi][3], bl[ni][0],
-                                              bl[ni][1]);
-                            h0 = h0 * 256 + l0, h1 = h1 * 256 + l1, h2 = h2 * 256 + l2, h3 = h3 * 256 + l3;
+                    for (int ni = 0; ni < NT; ++ni) {
+                        mma_s8s8_k32_zero(p[mi][ni][0], p[mi][ni][1], p[mi][ni][2], p[mi][ni][3], af[mi][0], af[mi][1],
+                                          af[mi][2], af[mi][3], bh[ni][0], bh[ni][1]);
+                        mma_s8u8_k32_zero(q[mi][ni][0], q[mi][ni][1], q[mi][ni][2], q[mi][ni][3], af[mi][0], af[mi][1],
+                                          af[mi][2], af[mi][3], bl[ni][0], bl[ni][1]);
+                    }
+                }
+                if (g == 1) {
+                    __syncwarp();
+                    if (lane == 0) cta_mbarrier_arrive(empty() + stage);
+                }
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+                    for (int ni = 0; ni < NT; ++ni) {
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int sum = p[mi][ni][e] * 256 + q[mi][ni][e];
+                            acc[mi][ni][e] = fmaf(static_cast<float>(sum), rs[mi][e >> 1] * ts[ni][e & 1], acc[mi][ni][e]);
                         }
-                        const float f0 = static_cast<float>(h0), f1 = static_cast<float>(h1);
-                        const float f2 = static_cast<float>(h2), f3 = static_cast<float>(h3);
-                        acc[mi][ni][0] = fmaf(f0, rs[mi][0] * ts[ni][0], acc[mi][ni][0]);
-                        acc[mi][ni][1] = fmaf(f1, rs[mi][0] * ts[ni][1], acc[mi][ni][1]);
-                        acc[mi][ni][2] = fmaf(f2, rs[mi][1] * ts[ni][0], acc[mi][ni][2]);
-                        acc[mi][ni][3] = fmaf(f3, rs[mi][1] * ts[ni][1], acc[mi][ni][3]);
+                    }
+                }
+            } else {
+                // Each token octet's MMAs from its token pair's B quad (accumulator column order, loaded just before
+                // them), the stage released, then (B + P u) - B (exact) times s_g into the chain. (The epilogue of
+                // octet ni - 1 interleaved after octet ni's MMAs measured slower: [12288, 2048] x 4,096 552-562 against
+                // 514 us, 2026-12-05.)
+                uint4 hb[NT];
+                int p[MT][NT][4];
+#pragma unroll
+                for (int ni = 0; ni < NT; ++ni) {
+                    hb[ni] = *reinterpret_cast<const uint4*>(token_data(stage) + (g * Tile::BN + wn * Tile::WN + ni * 8 + 2 * lid) * 8);
+#pragma unroll
+                    for (int mi = 0; mi < MT; ++mi) {
+                        q8_dual_mma_s8s8(p[mi][ni][0], p[mi][ni][1], p[mi][ni][2], p[mi][ni][3], af[mi][0], af[mi][1],
+                                         af[mi][2], af[mi][3], bh[ni][0], bh[ni][1], hb[ni]);
+                    }
+                }
+                if (g == 1) {
+                    __syncwarp();
+                    if (lane == 0) cta_mbarrier_arrive(empty() + stage);
+                }
+#pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+                    for (int ni = 0; ni < NT; ++ni) {
+                        const float b0 = __int_as_float(static_cast<int>(hb[ni].x)), b1 = __int_as_float(static_cast<int>(hb[ni].y));
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const float sum = __int_as_float(p[mi][ni][e]) - ((e & 1) ? b1 : b0);
+                            acc[mi][ni][e] = fmaf(sum, rs[mi][e >> 1], acc[mi][ni][e]);
+                        }
                     }
                 }
             }
-            // Release only after every lane of the warp has finished its reads of the stage.
-            __syncwarp();
-            if (lane == 0) cta_mbarrier_arrive(empty() + stage);
         }
     }
 };
