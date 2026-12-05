@@ -532,6 +532,20 @@ constexpr std::array kQualified{
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    // Qwen4-35B-A3B Dense8 (row-split q8_g32_fp16 head and its 2-bit screen at 2,048): screened-lm-head measured faster
+    // against the exact head (RTX 5090, 2026-12-05, INT8 KV, DFlash2 auto with the proposal head, decode_quality_gen
+    // 16 x (512 + 256), two rounds in reversed order; decode-phase seconds summed over requests): one lane greedy
+    // 7.058 / 7.071 -> 6.950 / 6.950 (-1.5 %, -1.7 %), eight lanes greedy 25.67 / 25.75 -> 24.92 / 24.86 (-2.9 %,
+    // -3.5 %), the greedy ids identical in all four; sampled rounds take the exact head (one, two, four and eight lanes
+    // level). The bit-exact artifact's BF16 head was not measured. The formats below INT8's precision by the owner's
+    // rule of 2026-11-01 (the head's kernels do not read the KV cache).
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead,
+                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},

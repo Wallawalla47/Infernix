@@ -131,6 +131,14 @@ every round. Drafting never changes a request's output while it decodes alone: o
 give the plain runs' text, since
 every decode and verification width computes a column alike.
 
+On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
+exactly (the `screened-lm-head` fast path, on by default since 2026-12-05). Against the exact head (INT8 KV, DFlash2
+auto with the proposal head, 16 requests of 512 + 256 tokens, two rounds, decode phase): one lane 6.95 s against
+7.06-7.07 (-1.5 %), eight lanes 24.86-24.92 against 25.67-25.75 (-3 %), the same tokens in all four runs; sampled
+rounds keep the exact head (one, two, four and eight lanes level). The drafter on the full text head (`full-head`, in
+place of the proposal head) was mixed in the same runs: one lane greedy 1.5 % slower, two lanes sampled 2 % faster,
+four lanes 0.5 % slower, eight level; the proposal head stays.
+
 ## Routes and precision
 
 - The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
@@ -255,9 +263,9 @@ it yet.
 ## Not supported yet
 
 - int8 (W4A8) expert activations: `--a8-activations` gives the experts two A4 terms instead (above).
-- The `screened-lm-head` fast path (the LM head scored from its 2-bit screen in greedy rounds) is not qualified at
-  this model's width; `--fast-path screened-lm-head` runs it for measurement only. The proposal head's screen
-  (`--screen-heads`) serves MTP with `--lm-head-draft`.
+- The `screened-lm-head` fast path on the bit-exact artifact (its BF16 head, unmeasured); `--fast-path
+  screened-lm-head` runs it there for measurement only. The proposal head's screen (`--screen-heads`) serves MTP with
+  `--lm-head-draft`.
 - LoRA adapters, tree verification and GGUF imports.
 
 ## Performance

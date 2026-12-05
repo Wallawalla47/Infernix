@@ -1050,7 +1050,8 @@ and battery.
     MTP on every prompt. `--lm-head-draft` against DFlash2's full head: +10.8 %, -2.8 %, +1.6 to +14 % (the full
     head's two runs on the third prompt differ by 11 %). The `screened-lm-head` candidate (verify head screened; not
     qualified at 2,048, so never a default) gave 767.1-989.3 / 755.8-841.3 / 887.9-975.3: its pairs differ by 8-25 %,
-    far more than the other arms', so it is not judged here. Some second runs read low (11:33:45-11:34:10 and
+    far more than the other arms', so it is not judged here (a decode-phase A/B on 2026-12-05 registered it on Dense8:
+    row 14). Some second runs read low (11:33:45-11:34:10 and
     11:45:40-11:47:10: the 1-draft arm 330.2 against 426.2, plain 263.1 against 271.8) with no other session's job
     running; they stay in the ranges above.
   - **DFlash2's draft costs at resident experts.** The fixed lengths 1 / 3 / 5 / 7 took 1.21-1.23 / 1.41-1.44 /
@@ -1486,7 +1487,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | build in P3, after tracing trees through QSA | `dflash2_tree_greedy_real` on the 35B |
 | 12 | N-gram copy proposals incl. `auto` | build `auto` by measurement | `ngram_*_real` |
 | 13 | `--lm-head-draft` | build (Q4 proposal head at K 2,048) | proposal-head test; acceptance unchanged in output |
-| 14 | Decode screen (screened full head), `--screen-heads` | build. Written 2026-12-04, not yet compiled or run: the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (no configuration at 2,048 is qualified, so it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Speed against the unscreened heads to be measured | `screened_head` op test at both widths; drafting A/B |
+| 14 | Decode screen (screened full head), `--screen-heads` | built (written 2026-12-04, measured 2026-12-05): the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (registered on Dense8 since 2026-12-05: greedy decode -1.5 % at one lane and -3 % at eight, the same tokens, model-quality.md §6.7; elsewhere it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Measured against the unscreened heads on Dense8 (above) | `screened_head` op test at both widths; drafting A/B |
 | 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
 | 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | built 2026-12-05 (§15A.3): engine port and `tools/ablate` support; a fitted sidecar with a gate is owed (owner) | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
