@@ -832,7 +832,8 @@ and battery.
     a split-scale bank's narrow exact (see Invariance); qualified against the FP64 oracle.
   - **Qualification (2026-12-05, RTX 5090).** `infernix_offloaded_moe_a4_geometries_test`: 32 experts top 8 plus the
     shared expert as the call's last job, resident / frames / 64 staging slots, 1-8, 24, 65, 160, 1,024, 4,096 and
-    16,384 columns, a bank with split gate/up scales, +Inf and NaN inputs; Flash-Next's geometry as the oracle's
+    16,384 columns, a bank with split gate/up scales, a bank with one gate and one down input scale for every routed
+    expert (the per-column A4(x) encode; 2 to 16,384 columns), +Inf and NaN inputs; Flash-Next's geometry as the oracle's
     control. Every narrow entry equals the canonical arithmetic bit for bit; every wide output lies inside the FP32
     bound of the exact down sums over its own A4(h); wide A4(h) equal the canonical A4(h) (relative L2 0 at 2048/512,
     one entry 0.0045 at Flash-Next's 4,096); end to end against the FP64 chain the wide entries' mean relative L2 is
@@ -851,16 +852,19 @@ and battery.
   - **Prompt-call speed work (2026-12-05, RTX 5090, CUDA 13.4, timed slots).** Diagnosis (nsys pp4096 per layer:
     gate/up GEMM 320 us, down 172 us, A4(x) encode 113 us; ncu of the gate/up kernel): the K loop ran its LSU pipe at
     64 % and the tensor pipe at 33 % (a warp per K tile: 16 MMAs beside ~44 LDS, 27 LOP3, 21 PRMT for the rg16 B
-    decode), the epilogue's canonical SwiGLU and A4(h) were half the kernel's executed instructions, and the
-    WarpTile64 instance at 16,384 columns ran 21 % occupancy (145 registers). Landed: the per-column A4(x) encode, the
+    decode), the instructions outside the K loop (the epilogue's canonical SwiGLU and A4(h), tile setup, the producer)
+    were half the kernel's executed instructions, and the WarpTile64 instance at 16,384 columns ran 21 % occupancy
+    (145 registers). Landed: the per-column A4(x) encode, the
     conversion-instruction encoders and the idle-tile skips above; the narrower calls' GEMM takes `ScheduleA4Skip`.
     Op bench (`--geometry 35b --staging-slots 0 --placement frames --layer-input-scales --distinct 256`: every expert its
     own record, best of three interleaved runs; the bits equal at every width): 376 / 411 / 437 / 664 / 2,140 us at 128
     / 512 / 1,024 / 4,096 / 16,384 columns before, 319 / 362 / 384 / 566 / 1,746 after (-15 %, -12 %, -12 %, -15 %,
     -18 %); the per-column encode is -11 to -15 % alone, the encoders -0.5 to -4 % (the most at 16,384; +1 % at
     1,024), the skip -1 % at 4,096. The two-term route on the same records: 353 / 414 / 427 / 775 / 2,619 (W4A4 now
-    takes 10 %, 13 %, 10 %, 27 % and 33 % less time). The GEMM schedules tried (`ScheduleA4Skip`'s comment) were within ±2 % or slower: the K loop is
-    latency-bound on its B decode and barrier waits, not on one pipe, and a trivial epilogue (a probe, not shipped)
+    takes 10 %, 13 %, 10 %, 27 % and 33 % less time). The GEMM schedules tried (`ScheduleA4Skip`'s comment) were
+    within ±2 % or slower. No single pipe
+    limits the K loop (its top stalls are the LDS queue, fixed-latency dependencies and stage waits); why the tensor
+    pipe stays near a third busy is not established. A trivial epilogue (a probe, not shipped)
     would save only 7 % at 4,096 and 13 % at 16,384. End to end (`infernix_bench`, Dense8, INT8 KV, `--spec dflash2
     --draft-tokens auto --lm-head-draft -p 4096,16384 -r 3 --warmup 1`, B N N B): `--expert-a4-activations`
     25,830 -> 26,615 tok/s at pp4096 (+3.0 %) and 24,573 -> 25,207 at pp16384 (+2.6 %); with `--a8-activations` too

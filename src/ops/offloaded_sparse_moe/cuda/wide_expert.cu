@@ -186,6 +186,7 @@ struct Offsets {
     bool has_ring;
     bool has_nmma; // the A4 residual routes' x limbs, x_emax and job_ctas for the tensor-core narrow jobs
     bool has_a4_counts; // a W4A4 call's job_ctas for the narrow kernels' per-job waits (kMaxColumns)
+    bool has_a4_columns; // a W4A4 call's x_slot_entries (Qwen4-35B-A3B's per-column A4(x) encode)
     std::size_t end;
 };
 
@@ -253,8 +254,9 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         o.x_plane  = take(e * static_cast<std::size_t>(with_nmma_geometry(shape, []<class G>() {
                                   return W4A4Planes<G>::kXRowBytes;
                               })));
-        // The entry of each dispatched value, for the per-column A4(x) encode of a wide call (a4_layer_input).
-        o.x_slot_entries = take(e * sizeof(std::int32_t));
+        // The entry of each dispatched value, for the per-column A4(x) encode of a wide call (a4_layer_input: Qwen4-35B-A3B).
+        o.has_a4_columns = shape == kQwen4_35BShape;
+        if (o.has_a4_columns) { o.x_slot_entries = take(e * sizeof(std::int32_t)); }
         // The tensor-core narrow kernels' per-job gate/up CTA counts at decode and verify widths (candidates ZK-04).
         o.has_a4_counts = columns <= kMaxColumns;
         if (o.has_a4_counts) { o.job_ctas = take(j * sizeof(std::uint32_t)); }
@@ -698,7 +700,7 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     } else {
         w.h_blocks = reinterpret_cast<canon::A4Block*>(p + o.h_blocks);
         w.x_plane  = reinterpret_cast<std::uint8_t*>(p + o.x_plane);
-        w.x_slot_entries = reinterpret_cast<std::int32_t*>(p + o.x_slot_entries);
+        if (o.has_a4_columns) { w.x_slot_entries = reinterpret_cast<std::int32_t*>(p + o.x_slot_entries); }
         if (o.has_a4_counts) { w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas); }
     }
     if (o.has_ring) {

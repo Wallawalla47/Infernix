@@ -276,7 +276,8 @@ struct ExpertsWorkspace {
     std::uint8_t* x_terms_plane;  // [entries][x_terms_row_bytes(shape, x terms)]; the 8-bit route's A8 codes (a8_x_rows)
     float* x_row_scale;           // [columns]
     std::int32_t* x_slot_entries; // [entries]: the entry of each dispatch value (column * top_k + slot, then
-                                  // shared_first + column): the x terms' rows a column writes
+                                  // shared_first + column): the x terms' rows a column writes; a Qwen4-35B-A3B W4A4
+                                  // call's per-column A4(x) rows (MoeExpertSource::a4_layer_input) likewise
     std::uint8_t* h_terms_plane;  // [entries][h_terms_row_bytes(shape, h terms)]
     float* h_row_scale;           // [entries]
     // kLossless: lossless_experts_bytes(shape, max_jobs, entries) (moe_layer.cu's lossless_expert.cuh)
