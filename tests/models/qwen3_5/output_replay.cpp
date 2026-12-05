@@ -442,7 +442,7 @@ std::vector<std::string> split(const std::string& text) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int replay(int argc, char** argv) {
     std::string resources_dir, cases_path, out_path, architecture_name = "qwen3_5";
     std::string partitions_arg = "whole,single,rounds", routes_arg = "recorded";
     bool masks = false;
@@ -498,7 +498,7 @@ int main(int argc, char** argv) {
         .tokenizer_json         = resources.tokenizer_json,
         .tokenizer_config_json  = resources.tokenizer_config_json,
         .generation_config_json = resources.generation_config_json,
-        .pipeline               = infernix::text::TokenizerPipeline::Qwen});
+        .pipeline               = infernix::text::qwen_tokenizer_pipeline(resources.tokenizer_json)});
 
     std::ifstream cases(cases_path, std::ios::binary);
     if (!cases) {
@@ -590,4 +590,15 @@ int main(int argc, char** argv) {
                   << std::chrono::duration<double, std::milli>(g_mask_time).count() << " ms\n";
     }
     return 0;
+}
+
+// An error outside a case's own handling (an argument, the resources, a frontend that cannot be made) names itself
+// instead of ending the process with no output.
+int main(int argc, char** argv) {
+    try {
+        return replay(argc, argv);
+    } catch (const std::exception& error) {
+        std::cerr << "infernix_output_replay: " << error.what() << '\n';
+        return 1;
+    }
 }

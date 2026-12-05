@@ -135,13 +135,14 @@ class ToolCallRules final : public text::GrammarStateConstraint {
 public:
     ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::shared_ptr<const ToolMasks> masks,
                   std::int32_t tool_call, const text::ReasoningFraming& reasoning, bool combined, bool required,
-                  bool parallel, bool quotes, std::shared_ptr<const CallShapes> shapes, std::vector<std::int32_t> eos,
-                  std::shared_ptr<text::GrammarPart> values, std::shared_ptr<text::GrammarPart> body)
+                  bool parallel, bool quotes, std::shared_ptr<const CallShapes> shapes,
+                  std::vector<std::int32_t> eos, std::shared_ptr<text::GrammarPart> values,
+                  std::shared_ptr<text::GrammarPart> body)
         : table_(std::move(table)), masks_(std::move(masks)), tool_call_(tool_call),
           reasoning_close_(reasoning.close_token),
           body_phase_(required ? Phase::Opening : combined ? Phase::Branch : Phase::Text), parallel_(parallel),
-          quotes_rule_(quotes), shapes_(std::move(shapes)), eos_(std::move(eos)), values_(std::move(values)),
-          body_(std::move(body)) {
+          quotes_rule_(quotes), shapes_(std::move(shapes)), eos_(std::move(eos)),
+          values_(std::move(values)), body_(std::move(body)) {
         if (reasoning_close_ && reasoning.separator != kReasoningCloseSeparator) {
             throw std::invalid_argument("the tool grammar's reasoning separator is not Qwen's");
         }
@@ -455,6 +456,7 @@ private:
         }
         [[nodiscard]] bool json_value() const noexcept { return cursor.json; }
         [[nodiscard]] bool continues() const noexcept { return cursor.plain; }
+        [[nodiscard]] bool quotes() const noexcept { return cursor.plain; }
         [[nodiscard]] static bool utf8() noexcept { return true; }
         [[nodiscard]] static bool opener_bytes() noexcept { return false; }
         [[nodiscard]] static bool spelled_opener() noexcept { return false; }
@@ -697,7 +699,8 @@ private:
         if (token == tool_call_ && cursor.phase != Phase::Body) {
             // The token opens a call from free text, a required or combined grammar's first token, or after a call's
             // closing lines and their `\n`; anywhere else in a call the decoder reads its bytes (a value holds its
-            // spelling), as the JSON answer's grammar does (its strings may hold them).
+            // spelling, and after a quoted call's closing lines and their `\n` it opens another quoted call), as the
+            // JSON answer's grammar does (its strings may hold them).
             if (cursor.phase == Phase::Text || cursor.phase == Phase::Opening || cursor.phase == Phase::Branch) {
                 cursor.phase = Phase::Call;
                 cursor.call  = {};
@@ -706,7 +709,7 @@ private:
                 return read_call(cursor, names, kToolCallOpen, true, feed);
             }
             if (cursor.phase != Phase::Call) { return false; }
-            if (cursor.call.after_call()) {
+            if (cursor.call.after_call() && !cursor.call.quote_closing()) {
                 if (!cursor.call.opens_next(parallel_)) { return false; }
                 names.clear();
             }

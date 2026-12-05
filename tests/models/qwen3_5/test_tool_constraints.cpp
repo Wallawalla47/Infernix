@@ -784,6 +784,250 @@ void withdrawn_declarations() {
             "a contract whose declarations were all withdrawn was not empty");
 }
 
+// Calls quoted inside a free-text value (a file or an edit that documents the call format, each `<tool_call>` the
+// model's token). A quoted call is its value's text up to its closing lines, so its other parameter lines and a second
+// quoted call right after it stay text, and an output cut right after its closing lines leaves the call cut. A snippet
+// that never opens a quoted parameter, or a quoted call without parameters, leaves the value's own lines as they
+// were, and inside a quoted parameter a line naming a parameter the outer call may still give opens it (the
+// tolerant free route's reading). Every prefix reads alike in the grammar and the decoder, ended by the model or cut,
+// and continues to the same calls as a client's prefix, which is refused where the model could end its turn (a
+// quoted call's closing lines last, as any closing lines).
+enum class Names { Open, Declared, Strict };
+
+std::shared_ptr<const frontend::ToolCallOutputContract> quoting_tools(Names names, bool parallel = true) {
+    const auto tool = [&](const char* name, const Json& properties) {
+        Json parameters{{"type", "object"}, {"properties", properties}};
+        if (names == Names::Strict) {
+            Json required = Json::array();
+            for (auto item = properties.begin(); item != properties.end(); ++item) required.push_back(item.key());
+            parameters["required"]             = required;
+            parameters["additionalProperties"] = false;
+        }
+        return Json{{"type", "function"},
+                    {"function", {{"name", name}, {"parameters", parameters}, {"strict", names == Names::Strict}}}}
+            .dump();
+    };
+    const Json text{{"type", "string"}};
+    const std::vector<std::string> definitions{
+        tool("edit", {{"old_string", text}, {"new_string", text}}),
+        tool("write_file", {{"path", text}, {"content", text}}),
+        tool("get_weather", {{"city", text}}),
+        tool("search", {{"query", text}, {"limit", {{"type", "integer"}}}})};
+    infernix::ToolChoice choice;
+    choice.parallel = parallel;
+    return frontend::select_tool_call_contract(
+        frontend::build_tool_call_output_contract(definitions, {}, false, names == Names::Declared), choice);
+}
+
+std::string tool_call(std::string_view name, const std::vector<std::pair<std::string, std::string>>& parameters) {
+    std::string text = "<tool_call>\n<function=" + std::string(name) + ">\n";
+    for (const auto& [key, value] : parameters) text += "<parameter=" + key + ">\n" + value + "\n</parameter>\n";
+    return text + "</function>\n</tool_call>";
+}
+
+struct DecodedCalls {
+    std::vector<std::pair<std::string, Json>> calls;
+    bool streamed_whole = true; // each complete call's streamed steps concatenate to its arguments
+};
+
+DecodedCalls decode_calls(const std::shared_ptr<const frontend::ToolCallOutputContract>& bound, const std::string& text,
+                          std::size_t width, infernix::FinishReason reason = infernix::FinishReason::StopToken) {
+    frontend::ToolCallOutputDecoder decoder(bound, 64);
+    std::vector<std::string> streamed;
+    const auto take = [&] {
+        for (const infernix::ToolCallDelta& delta : decoder.take_call_deltas()) {
+            if (streamed.size() <= delta.index) streamed.resize(delta.index + 1);
+            streamed[delta.index] += delta.arguments;
+        }
+    };
+    for (std::size_t at = 0; at < text.size(); at += width) {
+        (void)feed(decoder, text, at, width);
+        take();
+    }
+    const auto terminal = decoder.finish(reason);
+    take();
+    DecodedCalls result;
+    for (std::size_t index = 0; index < terminal.tool_calls.size(); ++index) {
+        const auto& call = terminal.tool_calls[index];
+        result.calls.emplace_back(call.name, Json::parse(call.arguments_json));
+        result.streamed_whole = result.streamed_whole && index < streamed.size() && streamed[index] == call.arguments_json;
+    }
+    return result;
+}
+
+// Every prefix of `text`: the grammar admits its next token, and the decoder reads it, cut there or (where the grammar
+// admits the end) ended by the model, without disagreeing with the grammar.
+void prefixes_agree(infernix::text::GrammarCompiler& compiled,
+                    const std::shared_ptr<const frontend::ToolCallOutputContract>& bound, const std::string& text,
+                    const char* message) {
+    auto matcher = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {});
+    std::vector<std::uint32_t> words(matcher->mask_words());
+    const auto allowed = [&](std::int32_t token) {
+        return (words[static_cast<std::size_t>(token) / 32] >> (token % 32) & 1U) != 0;
+    };
+    const auto ids = tokens(text);
+    std::string prefix;
+    for (std::size_t at = 0;; ++at) {
+        require(matcher->masks({}, words) == 0, message);
+        for (const auto reason : {infernix::FinishReason::OutputLimit, infernix::FinishReason::StopToken}) {
+            if (reason == infernix::FinishReason::StopToken && !allowed(kEos)) continue;
+            frontend::ToolCallOutputDecoder decoder(bound, 64);
+            (void)feed(decoder, prefix);
+            try {
+                (void)decoder.finish(reason);
+            } catch (const std::logic_error&) { require(false, message); }
+        }
+        if (at == ids.size()) break;
+        require(allowed(ids[at]), message);
+        matcher->accept(ids[at]);
+        matcher->confirm();
+        prefix += ids[at] == kToolCall ? std::string(frontend::kToolCallOpen) : std::string(1, static_cast<char>(ids[at]));
+    }
+}
+
+// `text` as a client's prefix (a continuation) cut after each of its tokens: the decoder refuses the prefix exactly
+// where it holds a complete call (an output cut there keeps one) or the grammar lets the model end its turn (closing
+// lines last), and otherwise the grammar and the decoder continue from it to `calls`. Returns the first disagreement,
+// or nothing.
+std::string continuation_failure(infernix::text::GrammarCompiler& compiled,
+                                 const std::shared_ptr<const frontend::ToolCallOutputContract>& bound,
+                                 const std::string& text, const std::vector<std::pair<std::string, Json>>& calls) {
+    const auto ids    = tokens(text);
+    std::size_t split = 0;
+    for (std::size_t count = 1; count < ids.size(); ++count) {
+        split += ids[count - 1] == kToolCall ? frontend::kToolCallOpen.size() : 1;
+        const std::string prefix = text.substr(0, split);
+        const std::string where  = " after " + std::to_string(split) + " bytes";
+        auto matcher             = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, tokens(prefix));
+        std::vector<std::uint32_t> words(matcher->mask_words());
+        if (matcher->masks({}, words) != 0) return "the grammar found a dead end" + where;
+        const bool ends = (words[kEos / 32] >> (kEos % 32) & 1U) != 0 ||
+                          !decode_calls(bound, prefix, prefix.size(), infernix::FinishReason::OutputLimit).calls.empty();
+        frontend::ToolCallOutputDecoder decoder(bound, 64);
+        bool refused = false;
+        try {
+            decoder.initialize_continuation(prefix);
+        } catch (const infernix::RequestError& error) {
+            if (error.kind() != infernix::RequestErrorKind::InvalidToolConstraint) throw;
+            refused = true;
+        }
+        if (refused != ends) {
+            return std::string(refused ? "refused a continuation the model could not end" : "continued past an end") + where;
+        }
+        if (refused) continue;
+        for (std::size_t at = count; at < ids.size(); ++at) {
+            if (matcher->masks({}, words) != 0 || (words[static_cast<std::size_t>(ids[at]) / 32] >> (ids[at] % 32) & 1U) == 0) {
+                return "the continued grammar refused byte " + std::to_string(at) + where;
+            }
+            matcher->accept(ids[at]);
+            matcher->confirm();
+        }
+        (void)feed(decoder, text, split);
+        const auto terminal = decoder.finish();
+        std::vector<std::pair<std::string, Json>> decoded;
+        for (const auto& call : terminal.tool_calls) decoded.emplace_back(call.name, Json::parse(call.arguments_json));
+        if (decoded != calls) return "the continued decoder read " + std::to_string(decoded.size()) + " calls" + where;
+    }
+    return {};
+}
+
+void quoted_calls_in_values(infernix::text::GrammarCompiler& compiled) {
+    const auto weather = [](const char* city) { return tool_call("get_weather", {{"city", city}}); };
+    const std::string search = tool_call("search", {{"query", "x"}, {"limit", "3"}});
+    const std::string opener = "<tool_call>\n<function=get_weather>";
+    const std::string in_parameter = opener + "\n<parameter=city>\nParis";
+    const std::string two = "Two calls in one turn:\n" + weather("Paris") + "\n" + weather("Rome") + "\nEach is a call.";
+    struct Case {
+        const char* what;
+        std::string text;
+        std::vector<std::pair<std::string, Json>> calls;
+    };
+    const std::vector<Case> cases{
+        // What the quoted calls change.
+        {"two quoted calls back to back stay the value's text",
+         tool_call("write_file", {{"path", "d.md"}, {"content", two}}),
+         {{"write_file", {{"path", "d.md"}, {"content", two}}}}},
+        {"a quoted call's second parameter stays the value's text",
+         tool_call("write_file", {{"path", "d.md"}, {"content", "Search:\n" + search + "\nDone."}}),
+         {{"write_file", {{"path", "d.md"}, {"content", "Search:\n" + search + "\nDone."}}}}},
+        {"a snippet past a quoted parameter's closer keeps the next quoted line as text",
+         tool_call("edit", {{"old_string", in_parameter + "\n</parameter>\n<parameter=limit>\n3"}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", in_parameter + "\n</parameter>\n<parameter=limit>\n3"}, {"new_string", "X"}}}}},
+        // What stays as it was.
+        {"an opener-only snippet, then the call's next parameter",
+         tool_call("edit", {{"old_string", opener}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", opener}, {"new_string", "X"}}}}},
+        {"a snippet ending inside a quoted parameter, then the call's next parameter",
+         tool_call("edit", {{"old_string", in_parameter}, {"new_string", "Lyon"}}),
+         {{"edit", {{"old_string", in_parameter}, {"new_string", "Lyon"}}}}},
+        {"a quoted call without parameters, then the call's next parameter",
+         tool_call("edit", {{"old_string", "<tool_call>\n<function=ping>\n</function>\n</tool_call>"}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", "<tool_call>\n<function=ping>\n</function>\n</tool_call>"}, {"new_string", "X"}}}}},
+        {"a quoted call, text, and a real call after the value's own closers",
+         tool_call("write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome") + "\nend"}}) + "\n" +
+             weather("Paris"),
+         {{"write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome") + "\nend"}}},
+          {"get_weather", {{"city", "Paris"}}}}},
+        {"an opener-only snippet, then a real call",
+         tool_call("edit", {{"old_string", opener}, {"new_string", "X"}}) + "\n" + weather("Paris"),
+         {{"edit", {{"old_string", opener}, {"new_string", "X"}}}, {"get_weather", {{"city", "Paris"}}}}},
+        {"the model ends its turn right after a quoted call's closing lines",
+         "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nSee:\n" +
+             weather("Rome"),
+         {{"write_file", {{"path", "a.md"}, {"content", "See:\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome"}}}}},
+        {"a whole quoted call in the call's first parameter, then its next parameter",
+         tool_call("edit", {{"old_string", weather("Paris")}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", weather("Paris")}, {"new_string", "X"}}}}},
+        {"a value that ends on a quoted call's closing lines",
+         tool_call("write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome")}}),
+         {{"write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome")}}}}},
+        {"closing lines without a quoted call in the call's first parameter, then its next parameter",
+         tool_call("edit", {{"old_string", "Ends with:\n</parameter>\n</function>\n</tool_call>\nmore"}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", "Ends with:\n</parameter>\n</function>\n</tool_call>\nmore"}, {"new_string", "X"}}}}},
+    };
+    // Every failure is listed (names, parallel, case, what failed) before the test fails.
+    std::vector<std::string> failures;
+    for (const Names names : {Names::Open, Names::Declared, Names::Strict}) {
+        for (const bool parallel : {true, false}) {
+            const auto bound      = quoting_tools(names, parallel);
+            const std::string tag = std::string(names == Names::Open ? "open" : names == Names::Declared ? "declared" : "strict") +
+                                    (parallel ? " parallel: " : " single: ");
+            for (const Case& item : cases) {
+                if (!parallel && item.calls.size() > 1) continue;
+                if (!accepts(compiled, *bound, item.text)) failures.push_back(tag + item.what + " (grammar refused it)");
+                for (const std::size_t width : {std::size_t{1}, std::size_t{7}, item.text.size()}) {
+                    try {
+                        const DecodedCalls decoded = decode_calls(bound, item.text, width);
+                        if (decoded.calls != item.calls || !decoded.streamed_whole) {
+                            failures.push_back(tag + item.what + " (decoded " + std::to_string(decoded.calls.size()) +
+                                               " calls" + (decoded.calls.empty() ? "" : ", first " + decoded.calls[0].second.dump()) +
+                                               ")");
+                            break;
+                        }
+                    } catch (const std::exception& error) {
+                        failures.push_back(tag + item.what + " (decoder: " + error.what() + ")");
+                        break;
+                    }
+                }
+                try {
+                    prefixes_agree(compiled, bound, item.text, "a prefix disagreed or found a dead end");
+                    const std::string continued = continuation_failure(compiled, bound, item.text, item.calls);
+                    if (!continued.empty()) failures.push_back(tag + item.what + " (continuation: " + continued + ")");
+                } catch (const std::exception& error) { failures.push_back(tag + item.what + " (" + error.what() + ")"); }
+            }
+            // An output cut right after a quoted call's closing lines leaves the call cut, not complete.
+            const std::string cut =
+                "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nSee:\n" +
+                weather("Rome");
+            if (!decode_calls(bound, cut, cut.size(), infernix::FinishReason::OutputLimit).calls.empty()) {
+                failures.push_back(tag + "an output cut right after a quoted call's closing lines published the call");
+            }
+        }
+    }
+    for (const std::string& failure : failures) std::cerr << "quoted calls in values: " << failure << '\n';
+    require(failures.empty(), "calls quoted in values were misread (listed above)");
+}
+
 void run() {
     auto compiled = compiler();
     withdrawn_declarations();
@@ -798,6 +1042,7 @@ void run() {
     unclosed_values(compiled);
     declared_parameter_lines(compiled);
     second_call_framing(compiled);
+    quoted_calls_in_values(compiled);
     values_grammar();
     infernix::ToolChoice required;
     required.mode = infernix::ToolChoiceMode::Required;

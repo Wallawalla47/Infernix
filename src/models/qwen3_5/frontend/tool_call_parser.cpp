@@ -1582,11 +1582,22 @@ public:
         flush_string();
     }
 
-    // The end of the output: closing lines still open close their call.
-    void end() { framing_.end(*this); }
+    // The end of the output: closing lines still open close their call, unless they end a call quoted in its value and
+    // the output was `interrupted` (cut by its limit, the context or a cancellation).
+    void end(bool interrupted) { framing_.end(*this, interrupted); }
 
-    // Whether a call's closing lines were read and the next byte would decide what they are.
-    [[nodiscard]] bool closing() const noexcept { return framing_.closing(); }
+    // Whether the call may be over with no more of its value (CallFraming::may_complete). A quoted call's closing lines
+    // end a strict call only once it gave its last required parameter, as the companion lets it close (before that they
+    // go on with the value, and a cut there leaves the call open). Other closing lines close their call when the output
+    // is cut there, so they may always complete it.
+    [[nodiscard]] bool may_complete() const noexcept {
+        if (!framing_.may_complete()) { return false; }
+        if (!framing_.quote_closing() || tool_ == nullptr || !tool_->strict) { return true; }
+        for (std::size_t at = tool_->parameters.size(); at-- > 0;) {
+            if (tool_->parameters[at].required) { return static_cast<std::ptrdiff_t>(at) <= previous_; }
+        }
+        return true;
+    }
 
     [[nodiscard]] Status status() const noexcept {
         if (framing_.invalid()) { return Status::Invalid; }
@@ -1612,6 +1623,9 @@ private:
     [[nodiscard]] static bool may_open() noexcept { return true; }
     [[nodiscard]] static bool may_close() noexcept { return true; }
     [[nodiscard]] static bool continues() noexcept { return true; }
+    // Whether the raw value may quote calls: free text (Contract::Parameter::plain, an undeclared parameter's too), as
+    // the companion reads it, since the reading changes what the value holds.
+    [[nodiscard]] bool quotes() const noexcept { return parameter_ == nullptr || parameter_->plain; }
     [[nodiscard]] static bool utf8() noexcept { return false; }
     [[nodiscard]] static bool opener_bytes() noexcept { return true; }
     [[nodiscard]] static bool spelled_opener() noexcept { return true; }
@@ -1943,8 +1957,9 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
     if (stream_) {
         // The call the prefix began streams with the generation's first output, prefix included,
         // so its deltas still concatenate to its arguments.
-        // Closing lines at the prefix's end complete its call unless value text follows them.
-        if (!stream_->calls().empty() || stream_->closing() ||
+        // Closing lines at the prefix's end complete its call unless value text follows them (a quoted call's closing
+        // lines and their `\n` leave it open).
+        if (!stream_->calls().empty() || stream_->may_complete() ||
             stream_->status() == ConstrainedToolStream::Status::Invalid)
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "tool continuation must contain no completed or malformed calls");
@@ -1980,11 +1995,11 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
     }
 
     if (stream_) {
-        stream_->end(); // a call whose closing lines ended the output completes now
-        const auto status      = stream_->status();
         const bool interrupted = reason == FinishReason::OutputLimit ||
                                  reason == FinishReason::ContextCapacity ||
                                  reason == FinishReason::Cancelled;
+        stream_->end(interrupted); // a call whose closing lines ended the output completes now
+        const auto status = stream_->status();
         if (status == ConstrainedToolStream::Status::Invalid ||
             (!interrupted && status != ConstrainedToolStream::Status::Complete))
             throw std::logic_error("committed tool grammar and parameter decoder disagree");

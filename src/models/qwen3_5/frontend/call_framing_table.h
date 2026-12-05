@@ -40,8 +40,9 @@ class CallFramingTable {
 public:
     // What the framing asks the reader that does not depend on the request's names: whether calls may follow one
     // another (parallel), whether the call names only its declared parameters (declared), whether the parameter being
-    // opened has a JSON value, whether the raw value being read or opened is free text (plain), and whether the call's
-    // parameter names are open (any name it has not given: a call that is neither strict nor declared).
+    // opened has a JSON value, whether the raw value being read or opened is free text (plain: it continues past the
+    // call's closing lines and may quote calls), and whether the call's parameter names are open (any name it has not
+    // given: a call that is neither strict nor declared).
     struct Key {
         CallFraming::Key framing;
         bool parallel = false;

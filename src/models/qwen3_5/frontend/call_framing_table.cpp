@@ -47,6 +47,7 @@ struct Probe {
     bool parameter(std::string&) noexcept { return chose ? decide() : assume(true); }
     bool json_value() noexcept { return chose ? decide() : key.json; }
     bool continues() noexcept { return chose ? decide() : key.plain; }
+    bool quotes() noexcept { return chose ? decide() : key.plain; }
     [[nodiscard]] static bool utf8() noexcept { return true; }
     [[nodiscard]] static bool opener_bytes() noexcept { return false; }
     [[nodiscard]] static bool spelled_opener() noexcept { return false; }
@@ -69,8 +70,10 @@ constexpr std::uint8_t kNameEndBit  = 4;
 Family family(const CallFramingTable::Key& key) noexcept {
     const CallFraming::Key& framing = key.framing;
     if (framing.phase == Phase::Value) { return framing.json ? Family::Json : Family::Value; }
-    // The call's closing lines that more text follows continue a free-text value.
+    // The call's closing lines that more text follows continue a free-text value; so does anything after a quoted
+    // parameter's closer but a parameter line's name.
     if (framing.phase == Phase::Opener && framing.closing && key.plain) { return Family::Value; }
+    if (framing.quote && framing.closing && framing.phase != Phase::ParameterName) { return Family::Value; }
     if (framing.phase == Phase::ParameterName) { return Family::Name; }
     return Family::Literal;
 }
@@ -146,13 +149,18 @@ std::size_t CallFramingTable::KeyHash::operator()(const Key& key) const noexcept
     const std::size_t flags = (framing.called ? 1U : 0U) | (framing.closing ? 2U : 0U) | (framing.deferred ? 4U : 0U) |
                               (framing.json ? 8U : 0U) | (framing.quoted ? 16U : 0U) | (framing.escaped ? 32U : 0U) |
                               (key.parallel ? 64U : 0U) | (key.declared ? 128U : 0U) | (key.json ? 256U : 0U) |
-                              (key.plain ? 512U : 0U) | (key.open ? 1024U : 0U);
+                              (key.plain ? 512U : 0U) | (key.open ? 1024U : 0U) | (framing.quote ? 2048U : 0U) |
+                              (framing.quoted_parameter ? 4096U : 0U);
     std::size_t hash = static_cast<std::size_t>(framing.phase);
     hash             = hash * 64 + framing.matched;
     hash             = hash * 16 + framing.held;
-    hash             = hash * 2048 + flags;
+    hash             = hash * 8192 + flags;
     hash             = hash * 256 + framing.utf8;
     hash             = hash * 16 + framing.spelled;
+    hash             = hash * 32 + framing.opener;
+    hash             = hash * 16 + framing.parameter_tag;
+    hash             = hash * 16 + framing.parameter_close;
+    hash             = hash * 16 + framing.tool_close;
     return hash * 1000003U ^ static_cast<std::size_t>(framing.depth);
 }
 

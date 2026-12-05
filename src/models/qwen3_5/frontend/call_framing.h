@@ -24,6 +24,12 @@ inline constexpr std::string_view kQuotedClose = "\n</parameter>\n</function>\n<
 // The next call's opening line in ordinary bytes, which the text after a raw value's quoted closing lines may not
 // begin with when the reader says so (the constrained route opens the next call there only with the model's token).
 inline constexpr std::string_view kSpelledOpener = kCallNextOpener.substr(0, 12);
+// A call quoted inside a free-text value: the model's `<tool_call>` token and a function opener open it; inside it a
+// parameter opener opens one of its parameters, an inline parameter closer closes it, and a call closer that is not
+// part of its closing lines ends it.
+inline constexpr std::string_view kQuoteOpen      = kCallFirstOpener;
+inline constexpr std::string_view kParameterClose = "</parameter>";
+inline constexpr std::string_view kToolClose      = "</tool_call>";
 
 static_assert(kCallFirstOpener.substr(std::string_view("<tool_call>").size()) == kFunctionOpen);
 static_assert(kCallNextOpener.substr(1) == kCallFirstOpener);
@@ -83,6 +89,17 @@ inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
 // `\n</parameter>\n<parameter=NAME>` opens NAME only when the reader takes it; otherwise the whole line is the
 // value's text. A JSON value is delimited lexically: a `\n` outside its strings at depth 0 ends it.
 //
+// A free-text value may quote calls (a file or an edit documenting the call format): the model's `<tool_call>` token
+// and `\n<function=` open a quoted call, which is the value's text up to its closing lines, or up to a `</tool_call>`
+// that is not part of them (a quoted call without parameters). Inside it, a `<parameter=` opens a quoted parameter and
+// an inline `</parameter>` closes it. While a quoted parameter is open, `\n</parameter>` is the quoted call's: what
+// follows it is its text (another quoted parameter line, its closing lines, anything else), except a parameter line
+// whose NAME the reader takes, which ends the value and opens NAME as the framing's own line would (a snippet that
+// ends inside a quoted parameter, then the call's next parameter). Without one (a snippet that opened no quoted
+// parameter), `\n</parameter>` ends the value as before. The quoted call's whole closing lines wait for the next byte
+// like the call's own: the end of the output written by the model closes the call there, an output cut there leaves
+// it open (it is not known to be complete), and `\n` with the model's token opens another quoted call in the value.
+//
 // What the framing does not decide, the reader does through its sink:
 //   bool next_call()                     another call may follow a completed one (parallel calls)
 //   bool name(bool function, const std::string& prefix)
@@ -99,6 +116,7 @@ inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
 //   bool parameter(std::string& name)    the next parameter is NAME; false: not one the reader takes
 //   bool json_value()                    the parameter's value is JSON rather than raw text
 //   bool continues()                     the raw value may go on after the whole call's closing lines
+//   bool quotes()                        the raw value is free text, which may quote calls
 //   bool utf8()                          raw values and parameter names are UTF-8 text (else any bytes)
 //   bool opener_bytes()                  the next call's `<tool_call>` may be ordinary bytes, not the model's token
 //   bool spelled_opener()                the text after quoted closing lines may begin with kSpelledOpener's bytes
@@ -144,12 +162,22 @@ public:
         int depth             = 0;
         std::uint8_t utf8     = kUtf8Boundary; // a raw value's or parameter name's UTF-8 state
         std::uint8_t spelled  = 0;             // kSpelledOpener's bytes begun after quoted closing lines (0: none)
+        // A call quoted inside the value (see the class comment): its opener's bytes matched so far, whether one is
+        // open and has an open parameter, and its parameter opener's, inline closer's and `</tool_call>`'s bytes.
+        std::uint8_t opener          = 0;
+        bool quote                   = false;
+        bool quoted_parameter        = false;
+        std::uint8_t parameter_tag   = 0;
+        std::uint8_t parameter_close = 0;
+        std::uint8_t tool_close      = 0;
 
         friend bool operator==(const Key&, const Key&) = default;
     };
 
     [[nodiscard]] Key key() const noexcept {
-        return {phase_, matched_, held_, called_, closing_, deferred_, json_, quoted_, escaped_, depth_, utf8_, spelled_};
+        return {phase_,   matched_, held_,  called_, closing_, deferred_,        json_,          quoted_,
+                escaped_, depth_,   utf8_,  spelled_, opener_, quote_,           quoted_parameter_, parameter_tag_,
+                parameter_close_, tool_close_};
     }
 
     // A framing in the state `key` names, before any name byte.
@@ -167,6 +195,12 @@ public:
         framing.depth_    = key.depth;
         framing.utf8_     = key.utf8;
         framing.spelled_  = key.spelled;
+        framing.opener_           = key.opener;
+        framing.quote_            = key.quote;
+        framing.quoted_parameter_ = key.quoted_parameter;
+        framing.parameter_tag_    = key.parameter_tag;
+        framing.parameter_close_  = key.parameter_close;
+        framing.tool_close_       = key.tool_close;
         return framing;
     }
 
@@ -180,6 +214,12 @@ public:
     [[nodiscard]] std::size_t matched() const noexcept { return matched_; }
     // Whether a call's closing lines were read and the next byte decides what they are.
     [[nodiscard]] bool closing() const noexcept { return closing_ && phase_ == Phase::Opener; }
+    // Whether those closing lines end a call quoted in the value: the model's token after their `\n` opens another
+    // quoted call, not the next call.
+    [[nodiscard]] bool quote_closing() const noexcept { return closing() && quote_; }
+    // Whether the call may be over with no more of its value: its closing lines were read and wait for their decision,
+    // unless they end a quoted call and their `\n` was read (only the value's text or another quoted call follows).
+    [[nodiscard]] bool may_complete() const noexcept { return closing() && !(quote_ && matched_ != 0); }
     // Between calls: no call open, none partly read, and no closing lines waiting for their decision.
     [[nodiscard]] bool between_calls() const noexcept { return phase_ == Phase::Opener && matched_ == 0 && !closing_; }
     // Whether a call's closing lines were read (its own, or the closing lines still waiting for their decision).
@@ -218,6 +258,10 @@ public:
                     } else {
                         phase_ = Phase::Invalid;
                     }
+                    return;
+                }
+                if (quote_) { // a quoted call's closing lines: the token opens another quoted call
+                    continue_quote(sink);
                     return;
                 }
                 if (!sink.may_close()) {
@@ -265,19 +309,24 @@ public:
                 depth_   = 0;
                 utf8_    = kUtf8Boundary;
                 spelled_ = 0;
-                phase_   = Phase::Value;
+                opener_  = 0;
+                end_quote();
+                phase_ = Phase::Value;
             }
             return;
         case Phase::Parameters:
             if (matched_ == 0) {
                 if (byte == '<') {
                     matched_ = 1;
+                } else if (quote_) {
+                    release_quote(byte, sink);
                 } else {
                     phase_ = Phase::Invalid;
                 }
             } else if (byte == kParameterOpen[1]) {
-                // Another parameter: the raw value ended, unless the call's parameter line waits for its name.
-                if (closing_ && sink.defers()) {
+                // Another parameter: the raw value ended, unless the call's parameter line waits for its name (always
+                // after a quoted parameter's closer: the name decides whether the line is the quoted call's).
+                if (closing_ && (quote_ || sink.defers())) {
                     deferred_ = true;
                 } else {
                     if (!sink.may_open()) {
@@ -300,19 +349,25 @@ public:
                 }
                 phase_   = Phase::CallClose;
                 matched_ = 2;
+            } else if (quote_) {
+                release_quote(byte, sink);
             } else {
                 phase_ = Phase::Invalid;
             }
             return;
         case Phase::ParameterOpen:
-            if (match(kParameterOpen, byte)) {
+            if (quote_ && byte != kParameterOpen[matched_]) {
+                release_quote(byte, sink);
+            } else if (match(kParameterOpen, byte)) {
                 phase_ = Phase::ParameterName;
                 name_.clear();
                 utf8_ = kUtf8Boundary;
             }
             return;
         case Phase::CallClose:
-            if (match(kCallClose, byte)) {
+            if (quote_ && byte != kCallClose[matched_]) {
+                release_quote(byte, sink);
+            } else if (match(kCallClose, byte)) {
                 if (closing_) {
                     phase_ = Phase::Opener; // the next byte decides
                 } else {
@@ -327,7 +382,13 @@ public:
                     return;
                 }
                 name_parameter(sink);
-            } else if (byte == '<' || byte == '\r' || byte == '\n' || !text_byte(byte, sink)) {
+            } else if (byte == '<' || byte == '\r' || byte == '\n') {
+                if (quote_) {
+                    release_quote(byte, sink); // not a quoted parameter line: the quoted call's text
+                } else {
+                    phase_ = Phase::Invalid;
+                }
+            } else if (!text_byte(byte, sink)) {
                 phase_ = Phase::Invalid;
             } else {
                 name_.push_back(byte);
@@ -338,19 +399,24 @@ public:
             if (json_) {
                 json_byte(byte, sink);
             } else {
-                raw_text_byte(byte, sink);
+                raw_text_byte(byte, token, sink);
             }
             return;
         case Phase::ValueClose:
-            if (match(json_ ? kJsonValueEnd : std::string_view("\n"), byte)) { phase_ = Phase::Parameters; }
+            if (quote_ && byte != '\n') {
+                release_quote(byte, sink);
+            } else if (match(json_ ? kJsonValueEnd : std::string_view("\n"), byte)) {
+                phase_ = Phase::Parameters;
+            }
             return;
         case Phase::Invalid: return;
         }
     }
 
-    // The end of the output: closing lines still waiting close their call.
-    template <class Sink> void end(Sink& sink) {
-        if (closing()) {
+    // The end of the output: closing lines still waiting close their call, unless they end a quoted call and the output
+    // was `interrupted` (cut by its limit, the context or a cancellation): the call may have gone on.
+    template <class Sink> void end(Sink& sink, bool interrupted) {
+        if (closing() && !(quote_ && interrupted)) {
             closing_ = false;
             sink.value_end(true);
             end_call(sink);
@@ -375,13 +441,14 @@ private:
         sink.call_end();
     }
 
-    // A parameter name's `>`. After a raw value's terminator in a call that names only its declared parameters, a
-    // name the reader takes opens that parameter; any other makes the whole line the value's text.
+    // A parameter name's `>`. After a raw value's terminator in a call that names only its declared parameters, or
+    // after a quoted parameter's closer, a name the reader takes opens that parameter; any other makes the whole line
+    // the value's text (in a quoted call, the quoted call's next parameter).
     template <class Sink> void name_parameter(Sink& sink) {
         if (deferred_) {
             deferred_ = false;
             if (!sink.takes(name_)) {
-                if (!sink.line_text(name_)) {
+                if (!quote_ && !sink.line_text(name_)) {
                     phase_ = Phase::Invalid;
                     return;
                 }
@@ -394,9 +461,14 @@ private:
                 sink.value_text(name_);
                 sink.value_text(">");
                 phase_ = Phase::Value;
+                if (quote_) {
+                    clear_quote_tags();
+                    quoted_parameter_ = true;
+                }
                 return;
             }
             closing_ = false;
+            end_quote(); // a snippet that ended inside a quoted parameter: the line is the call's own
             sink.value_end(false);
         }
         phase_ = sink.parameter(name_) ? Phase::ValueStart : Phase::Invalid;
@@ -410,8 +482,8 @@ private:
     }
 
     // A raw value's byte as the reader checks it (UTF-8, and the next call's opening line spelled at the start of the
-    // text after quoted closing lines), then read.
-    template <class Sink> void raw_text_byte(char byte, Sink& sink) {
+    // text after quoted closing lines), then read; `token`: the model's `<tool_call>` token starts at it.
+    template <class Sink> void raw_text_byte(char byte, bool token, Sink& sink) {
         if (!text_byte(byte, sink)) {
             phase_ = Phase::Invalid;
             return;
@@ -427,7 +499,99 @@ private:
                 }
             }
         }
+        if (quote_) {
+            quoted_byte(byte, sink);
+            return;
+        }
         raw_byte(byte, sink);
+        if (phase_ != Phase::Value) {
+            opener_ = 0;
+            return;
+        }
+        // A quoted call opens at the model's token and the function opener after it.
+        if (token) {
+            opener_ = 1;
+        } else if (opener_ != 0 && byte == kQuoteOpen[opener_]) {
+            if (++opener_ == kQuoteOpen.size()) {
+                opener_ = 0;
+                if (sink.quotes()) { quote_ = true; }
+            }
+        } else {
+            opener_ = 0;
+        }
+    }
+
+    // A byte of a quoted call: its value's text, except a `\n</parameter>` (held like the value's terminator), which
+    // is the quoted call's while it has an open parameter and the value's own terminator otherwise.
+    template <class Sink> void quoted_byte(char byte, Sink& sink) {
+        raw_byte(byte, sink);
+        if (phase_ != Phase::Value) {
+            if (!quoted_parameter_) { end_quote(); }
+            clear_quote_tags();
+            return;
+        }
+        if (advance(parameter_tag_, kParameterOpen, byte)) { quoted_parameter_ = true; }
+        if (advance(parameter_close_, kParameterClose, byte)) { quoted_parameter_ = false; }
+        if (advance(tool_close_, kToolClose, byte)) { end_quote(); }
+    }
+
+    // The next byte of a literal that begins with its only `<`: true once all of it has matched.
+    static bool advance(std::uint8_t& matched, std::string_view literal, char byte) noexcept {
+        if (byte == literal[matched]) {
+            if (++matched != literal.size()) { return false; }
+            matched = 0;
+            return true;
+        }
+        matched = byte == '<' ? 1 : 0;
+        return false;
+    }
+
+    void clear_quote_tags() noexcept {
+        parameter_tag_   = 0;
+        parameter_close_ = 0;
+        tool_close_      = 0;
+    }
+
+    void end_quote() noexcept {
+        quote_            = false;
+        quoted_parameter_ = false;
+        clear_quote_tags();
+    }
+
+    // What follows a quoted parameter's closer is not a parameter line or closing lines: the bytes held since the
+    // closer are the quoted call's text (its parameter closed), and `byte` goes on as the value's.
+    template <class Sink> void release_quote(char byte, Sink& sink) {
+        sink.value_text(kValueEnd);
+        bool parameter_line = false;
+        switch (phase_) {
+        case Phase::Parameters:
+            sink.value_text("\n");
+            if (matched_ != 0) { sink.value_text("<"); }
+            break;
+        case Phase::CallClose:
+            sink.value_text("\n");
+            sink.value_text(kCallClose.substr(0, matched_));
+            break;
+        case Phase::ParameterOpen:
+            sink.value_text("\n");
+            sink.value_text(kParameterOpen.substr(0, matched_));
+            break;
+        case Phase::ParameterName:
+            sink.value_text("\n");
+            sink.value_text(kParameterOpen);
+            sink.value_text(name_);
+            parameter_line = true;
+            break;
+        default: break;
+        }
+        closing_  = false;
+        deferred_ = false;
+        matched_  = 0;
+        held_     = 0;
+        phase_    = Phase::Value;
+        clear_quote_tags();
+        quoted_parameter_ = parameter_line;
+        raw_text_byte(byte, false, sink);
     }
 
     // A raw value's byte: held while it may begin the terminator.
@@ -484,13 +648,30 @@ private:
         matched_           = 0;
         held_              = 0;
         spelled_           = 0;
+        opener_            = 0;
         phase_             = Phase::Value;
+        end_quote();
         sink.value_text(kQuotedClose);
         if (newline) {
-            raw_text_byte('\n', sink);
+            raw_text_byte('\n', false, sink);
             spelled_ = 1; // the text begins with kSpelledOpener's `\n`
         }
-        raw_text_byte(byte, sink);
+        raw_text_byte(byte, false, sink);
+    }
+
+    // A quoted call's closing lines and their `\n` are the value's text, and the model's token after them (its first
+    // byte, now) opens another quoted call.
+    template <class Sink> void continue_quote(Sink& sink) {
+        closing_ = false;
+        matched_ = 0;
+        held_    = 0;
+        spelled_ = 0;
+        opener_  = 0;
+        phase_   = Phase::Value;
+        end_quote();
+        sink.value_text(kQuotedClose);
+        raw_text_byte('\n', false, sink);
+        raw_text_byte('<', true, sink);
     }
 
     Phase phase_          = Phase::Opener;
@@ -506,6 +687,13 @@ private:
     std::uint8_t utf8_     = kUtf8Boundary; // a raw value's or parameter name's UTF-8 state (utf8())
     std::uint8_t spelled_  = 0;             // kSpelledOpener's bytes matched at the start of the text after quoted
                                             // closing lines (0: no longer its start)
+    // A call quoted inside a free-text value (the class comment).
+    std::uint8_t opener_          = 0;     // kQuoteOpen's bytes matched, from the model's token on
+    bool quote_                   = false; // a quoted call is open (also on its parameter's closer and closing lines)
+    bool quoted_parameter_        = false; // it has an open parameter
+    std::uint8_t parameter_tag_   = 0;     // kParameterOpen's bytes matched in it
+    std::uint8_t parameter_close_ = 0;     // kParameterClose's bytes matched in it
+    std::uint8_t tool_close_      = 0;     // kToolClose's bytes matched in it
     std::string name_;                      // the function or parameter name being read
 };
 
