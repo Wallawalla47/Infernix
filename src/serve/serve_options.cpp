@@ -778,8 +778,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             malformed wrapper or suffix output, keeps a final call\n"
            "                             cut by the output budget and an undeclared name, and\n"
            "                             returns complete calls stranded in unclosed thinking;\n"
-           "                             off is strict all-or-nothing (Qwen4-35B-A3B: reads as\n"
-           "                             its release's qwen4_detector.py). Default off; on for\n"
+           "                             off is strict all-or-nothing. Default off; on for\n"
            "                             Qwen4-35B-A3B\n"
            "  --tool-parameter-names M   open (default) | declared: on the constrained tool\n"
            "                             route a non-strict tool that declares parameters\n"
@@ -862,8 +861,7 @@ std::string serve_usage_text(const char* argv0) {
 }
 
 void resolve_model_defaults(ServeOptions& options, std::string_view architecture) {
-    // Qwen4-35B-A3B reads its tool calls tolerantly for now (owner, 2026-12-04); --tolerant-tool-calls off reads them as
-    // its release's qwen4_detector.py does. Every other model is strict unless asked.
+    // Qwen4-35B-A3B reads its tool calls tolerantly for now (owner, 2026-12-04). Every other model is strict unless asked.
     if (!options.tolerant_tool_calls) { options.tolerant_tool_calls = architecture == "Qwen4MoeForCausalLM"; }
 }
 

@@ -198,10 +198,10 @@ becomes `<t seconds><|vision_start|>...<|vision_end|>` inside the template's own
 The artifact renders Qwen's compat chat template, which encodes conversations as the release's reference encoder
 (`encoding_qwen4.py`) does: the same text and ids for every thinking control, preserved reasoning, tools and tool
 results. Reasoning effort maps none to thinking off, minimal and low to low, medium and high to high, and xhigh and max
-to xhigh. Tool calls are Qwen3-Coder XML. By default (`--tolerant-tool-calls on`, this model's default for now) they are
-read by Infernix's normalizing and recovering parser. `--tolerant-tool-calls off` reads them exactly as the release's
-reference parser (`qwen4_detector.py`) does: a value that is not of its property's type stays text, and text after the
-first `<tool_call>` that is not a complete call is dropped ([serving](serving.md#openai-chat-completions)).
+to xhigh. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
+(`--tolerant-tool-calls on`, this model's default for now) with its normalization and recovery, and with
+`--tolerant-tool-calls off` in its strict all-or-nothing form. Where it reads output differently from the release's
+reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-chat-completions).
 
 ## Ablation sidecars
 

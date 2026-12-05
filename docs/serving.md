@@ -686,25 +686,19 @@ ordinary tokens, which stays text. An assistant prefill is the client's text, so
 spells is the opener of the call it continues.
 
 **Qwen4-35B-A3B** (`Qwen4MoeForCausalLM`) runs `--tolerant-tool-calls on` unless the option is given (for now): the
-parser described above, with every normalization and recovery it makes. With `--tolerant-tool-calls off` it reads its
-tool calls exactly as its release's reference parser, `qwen4_detector.py` (SGLang's `--tool-call-parser qwen4`), does,
-rather than with the strict form of Infernix's parser that the other models use. Then the answer text is what precedes the first
-`<tool_call>`, however it was generated (a token or ordinary text, quoted in Markdown or not), and everything from it on
-is read only for calls: text there that is not a complete call is dropped, as the reference drops it. A call is
-`<tool_call>`, a line break, `<function=NAME>`, a line break, its parameters, `</function>`, a line break and
-`</tool_call>` (each line break `\n` or `\r\n`); the name is stripped of whitespace, a call with an empty name is skipped,
-and any name is kept, declared or not. A parameter is `<parameter=KEY>`, a line break, the value, a line break and
-`</parameter>`, starting the call's body or a line, with the key as written; the value ends at the first line that
-starts with `</parameter>`, and a repeated key keeps its first position and its last value. A value is decoded by its
-property's type in the tool's schema: `type` (a list's first type that is not `null`), else the first non-null type of
-`anyOf` or `oneOf`, else `object` where it has `properties`, `array` where it has `items`, else the type every `enum`
-value has. A string property keeps the text. Otherwise the text is read as one JSON value and kept when it is of the
-property's type (an integer property also takes an integral number such as `5.0`, as `5`); any other text, such as
-`True` for a boolean or `None` for a nullable integer, is kept as a string, and a property without a type keeps any JSON
-value. The one difference from the reference: Python's JSON reader also takes `NaN` and `Infinity`, which the arguments
-cannot carry, so those stay text. Calls are published when the turn ends, constrained calls too (with tool constraints the
-grammar still shapes each call; its argument deltas are not streamed). The `tool_call_parse` diagnostics count the calls,
-and a turn whose calls region holds none reports `malformed_structure`.
+parser described above, with every normalization and recovery it makes; `off` is its strict form, as for the other
+models. Its release's reference parser, `qwen4_detector.py` (SGLang's `--tool-call-parser qwen4`), reads a well-formed
+call alike, except where the conversion above differs from its schema rules: an integer property keeps an integral
+number as written (`5.0`, where the reference gives `5`); a value that is JSON, or a boolean in any case, keeps that JSON
+type for a property of another type (the reference keeps such text as a string); `null` is the null value wherever the
+property admits it; an empty value of a non-string property is left out (the reference keeps `""`); and an enum that
+mixes types is a string property. Whitespace held before the first call is not part of the answer text, and a
+`<tool_call>` inside Markdown code is answer text (the reference starts the calls there). On malformed output the
+reference reads every call it can find and drops the region's other text; here the strict form keeps such a region as
+text and the tolerant form recovers as described above (after a complete call it drops the rest of the region as a
+suffix, a later call too, reported as `truncated_tail`), and on the unconstrained route a parameter key is stripped of
+surrounding whitespace, closing lines followed by more value text are the value's, and a value keeps its `\r\n`.
+`infernix_qwen4_exp_tool_calls_test` reads the release's golden turns on both routes.
 
 ### Tool constraints
 

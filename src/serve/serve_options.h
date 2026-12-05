@@ -171,8 +171,7 @@ struct ServeOptions {
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
     // --tolerant-tool-calls on|off: recover complete Qwen calls with malformed wrapper/suffix output and normalize their
-    // values. Unset: the model's default (resolve_model_defaults): on for Qwen4-35B-A3B for now (off reads its calls as
-    // the release's qwen4_detector.py does), off (strict) otherwise.
+    // values. Unset: the model's default (resolve_model_defaults): on for Qwen4-35B-A3B for now, off (strict) otherwise.
     std::optional<bool> tolerant_tool_calls;
     // --tool-parameter-names: Open (default) lets a constrained non-strict call name any parameter;
     // Declared limits a tool that declares parameters to those, and a value then keeps a quoted

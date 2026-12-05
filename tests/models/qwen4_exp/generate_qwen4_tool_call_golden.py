@@ -1,7 +1,7 @@
 """Golden tool-call parses for Qwen4-35B-A3B (qwen4_35b_a3b-design.md §15, row 18): the release's reference parser,
 qwen4_detector.py (SGLang's `--tool-call-parser qwen4`), over generated outputs that cover its rules, which
-tests/models/qwen4_exp/test_qwen4_tool_calls.cpp compares with the frontend's default parser for these artifacts
-(src/models/qwen3_5/frontend/qwen4_reference_calls.h). The detector is loaded from the checkpoint as it ships, with
+tests/models/qwen4_exp/test_qwen4_tool_calls.cpp compares with Infernix's parser (strict and tolerant), listing where it
+differs by design. The detector is loaded from the checkpoint as it ships, with
 SGLang's two base types stubbed (it needs nothing else of SGLang). Python's json reads NaN and Infinity, which the
 arguments' JSON cannot carry; no case uses them (the C++ parser keeps them as text).
   python -I -B generate_qwen4_tool_call_golden.py <qwen4_detector.py> <golden.json>
