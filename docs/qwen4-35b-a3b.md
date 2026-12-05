@@ -309,10 +309,16 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   options refuse it) and is not combined with `--lossless --reference`. Its quality has not been measured on this
   model yet; the arithmetic is qualified kernel by kernel against an FP64 oracle. Measured per layer (op level, not end
   to end), its decode is 0-25 % slower than the default's 16 bits and its prompt calls are 3-9 % slower than the
-  two-term route (`--a8-activations`) up to 1,024 columns and 13-18 % faster at 4,096-16,384. With it the five request-coupling paths
-  above are not selected (they are registered for 16-bit experts: no two-row drafting rounds, no preemption, resumes
-  on the prefill-chunk grid only), and an expert's arithmetic follows its column count
-  in a call (exact sums at up to 8 columns, FP32 tensor-core sums above).
+  two-term route (`--a8-activations`) up to 1,024 columns and 13-18 % faster at 4,096-16,384. The fast paths above run
+  with it too (since 2026-12-05: `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`, `dflash2-pairs`, `dflash2-rows`,
+  `free-cache-resume`, `preemption`; not `adaptive-speculation`, unmeasured with it), and an expert's arithmetic
+  follows its column count in a call (exact sums at up to 8 columns, FP32 tensor-core sums above). Against the 16-bit
+  default (Dense8, INT8 KV, DFlash2 auto, 2026-12-05, one window): prompts pp4096 26,075-26,119 tok/s and pp16384
+  24,734-24,763 against 21,822-21,876 and 20,972-20,988 (with `--a8-activations` too: 28,485-28,553 and 26,962-26,964,
+  the fastest prompts measured on this model); decode of 16 segments of 512 + 256 tokens sampled at T = 1 (seconds for
+  4,096 tokens) one lane 9.00 against 8.81 (greedy 8.00 against 7.84), two 6.38 against 6.53, four 4.76 against 4.89,
+  eight 4.02 against 4.05. Without those paths (before 2026-12-05) its two- and four-lane rounds did not draft: two
+  lanes 9.14 s, four 6.03 s.
 - `--a8-activations` (opt-in, lossy, never on the reproducible route) takes the 8-bit-class prompt routes. On both
   NVFP4 artifacts (the FP8 artifact refuses it): the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
   (above). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a

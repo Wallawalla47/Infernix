@@ -857,10 +857,11 @@ and battery.
     (every decode width 1-8 equals the solo row) and `--trim-last-layer` (every trimmed call equals the untrimmed).
     Failed, consistent with the configuration's fast paths rather than the kernels: the default halves of
     `resume_cold` and `prefix_cache` ("next-turn prefill") expect resumes off the chunk grid, which need
-    `free-cache-resume`. Every 35B row of the fast-path registry (`adaptive-speculation`, `dflash2-pairs`,
-    `dflash2-rows`, `free-cache-resume`, `preemption`, `expert-a4-residual`) names 16-bit experts, and selection needs
-    an exact configuration match, so with the option none is selected (adding rows for 4-bit experts is the owner's
-    call; the dense, GDN and head routes have no 35B fast path either way). The forward `--decode-widths` and
+    `free-cache-resume`. Every 35B row of the fast-path registry then named 16-bit experts, and selection needs an exact
+    configuration match, so with the option none was selected. Since 2026-12-05 (the owner: W4A4 as fast as possible
+    with DFlash2) the 4-bit-expert configurations register `router-mma`, `qsa-prepare-fused`, `q8-dual-int8`,
+    `dflash2-pairs`, `dflash2-rows`, `free-cache-resume` and `preemption` (measured on Dense8: prompts +9.4 % /
+    +8.4 %, DFlash2 two lanes 9.14 -> 6.38 s and four 6.03 -> 4.76 s; model-quality.md §6.7 and the guide). The forward `--decode-widths` and
     `--trim-last-layer` runs predate the move of wide calls' narrow jobs to the tensor-core kernels (same bits by the
     op test and the bench hashes; not rerun at the model level). The forward test's default check (600 random token ids: prefill's
     top token against decode's) flips a near tie (top-2 0.13-0.16 apart): max |decode - prefill| 1.55 (INT8 KV) and

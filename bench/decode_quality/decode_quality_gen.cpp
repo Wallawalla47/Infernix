@@ -6,7 +6,8 @@
 // drafter with 4 drafts and the optimized proposal head; with `plain`, no speculation (one token per
 // round, the single-column decode kernels). Fast paths run as in infernix-serve; `reproducible`
 // runs the reproducible route (EngineOptions::fast_paths off), `a8` the 8-bit activation route
-// (--a8-activations), `a16` 16-bit activations everywhere (--a16-activations), and `path=NAME` also runs that fast
+// (--a8-activations), `a16` 16-bit activations everywhere (--a16-activations), `a4` the routed experts W4A4
+// (--expert-a4-activations), and `path=NAME` also runs that fast
 // path whether or not it is qualified (qualification), `no-path=NAME` leaves a selected one out (--no-fast-path).
 // Qwen3.8-Flash-Next's DFlash2 drafter is a companion artifact:
 // `draft-model=FILE` selects it (`drafts=N`, 1-7, its draft count, also MTP's; `auto` its per-round length;
@@ -31,7 +32,7 @@
 //                                  <new_tokens> [ngram | ngram=N] [min-match=M] [ngram-tree=N] [tree=auto|N] [prompts]
 //                                  [concurrency=N] [lanes=N] [tree-paths=N]
 //                                  [mtp [auto] [min-p=P]] [dflash [auto]] [plain] [reproducible]
-//                                  [a16 | a8] [path=NAME]... [no-path=NAME]...
+//                                  [a16 | a8] [a4] [path=NAME]... [no-path=NAME]...
 //                                  [draft-model=FILE [drafts=N] [auto] [full-head]] (Qwen3.8-Flash-Next DFlash2)
 //                                  [dspine draft-model=FILE [drafts=N] [auto]] (a DSpine drafter)
 //                                  [temperature=T] [logits=fp32|bf16] (the head's logits; bf16 for comparisons)
@@ -70,7 +71,7 @@ int main(int argc, char** argv) {
         const auto new_tokens    = static_cast<std::uint32_t>(std::stoul(argv[6]));
         bool ngram = false, mtp = false, dflash = false, dspine = false, plain = false, reproducible = false, draft_auto = false,
              full_head = false, tree_auto = false, prompt_records = false, ngram_auto = false, a8 = false,
-             a16 = false;
+             a16 = false, a4 = false;
         std::uint32_t ngram_drafts = 15, ngram_min_match = 12, tree_nodes = 0, ngram_tree_nodes = 0, tree_paths = 0;
         std::vector<std::string> paths, excluded;
         std::string ngram_volume, route_trace, draft_model;
@@ -123,6 +124,8 @@ int main(int argc, char** argv) {
                 a8 = true;
             } else if (flag == "a16") {
                 a16 = true;
+            } else if (flag == "a4") {
+                a4 = true;
             } else if (flag.starts_with("ngram-volume=")) {
                 ngram_volume = flag.substr(13);
             } else if (flag.starts_with("route-trace=")) {
@@ -173,7 +176,7 @@ int main(int argc, char** argv) {
             } else {
                 std::cerr << "unknown option " << flag
                           << " (ngram, ngram=N, min-match=M, ngram-tree=N, tree=auto|N, prompts, mtp, dflash, dspine, auto, min-p=P, "
-                             "plain, reproducible, a16, a8, path=NAME, no-path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
+                             "plain, reproducible, a16, a8, a4, path=NAME, no-path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
                              "ngram-volume=FILE, route-trace=FILE, kv=NAME, logits=fp32|bf16)\n";
                 return 2;
             }
@@ -306,6 +309,8 @@ int main(int argc, char** argv) {
         options.a8_activations = a8;
         // --a16-activations: 16-bit activations where the artifact specifies 4- or 8-bit ones.
         options.expert_a16_activations = a16;
+        // --expert-a4-activations: the routed experts W4A4 at the checkpoint's static input scales.
+        options.expert_a4_activations = a4;
         for (const std::string& name : paths) {
             const std::optional<infernix::FastPath> path = infernix::parse_fast_path(name);
             if (!path) {
