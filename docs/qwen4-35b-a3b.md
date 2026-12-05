@@ -163,6 +163,8 @@ every decode and verification width computes a column alike.
   20,680-20,696. Decode and verification stay 16-bit: measured per layer, 8-bit (18.5 / 28.7 / 71.7 us at 1 / 2 / 8
   columns against 18.5 / 26.7 / 63.5) and the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's
   geometry) were never faster.
+- `--a16-activations` runs the experts on 16-bit activations in prompts as well as in decode: `expert-a4-residual` is
+  then off (`--fast-path expert-a4-residual` beside it is refused) and every other fast path stays.
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
   chunk.
