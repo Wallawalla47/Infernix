@@ -207,6 +207,14 @@ every round. Drafting never changes a request's output while it decodes alone: o
 give the plain runs' text, since
 every decode and verification width computes a column alike.
 
+On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
+exactly (the `screened-lm-head` fast path, on by default since 2026-12-05). Against the exact head (INT8 KV, DFlash2
+auto with the proposal head, 16 requests of 512 + 256 tokens, two rounds, decode phase): one lane 6.95 s against
+7.06-7.07 (-1.5 %), eight lanes 24.86-24.92 against 25.67-25.75 (-3 %), the same tokens in all four runs; sampled
+rounds keep the exact head (one, two, four and eight lanes level). The drafter on the full text head (`full-head`, in
+place of the proposal head) was mixed in the same runs: one lane greedy 1.5 % slower, two lanes sampled 2 % faster,
+four lanes 0.5 % slower, eight level; the proposal head stays.
+
 On the FP8 artifact (experts in RAM; the Run command of [Experts in RAM](#experts-in-ram), INT8 KV, its own FP8
 n-gram volume, `--draft-tokens auto` and the proposal head), 16 segments of 512 prompt + 256 new tokens of English
 text and Infernix code, sampled at temperature 1, each run a fresh process starting from the built-in expert order,
@@ -362,8 +370,8 @@ one prompt call.
 - int8 (W4A8) expert activations: `--a8-activations` gives the experts two A4 terms instead (above).
 - The FP8 artifact's block-FP8 experts run their exact 16-bit route only: neither `--a8-activations` nor
   `--expert-a4-activations` applies to them (the start refuses both).
-- The `screened-lm-head` fast path (the LM head scored from its 2-bit screen in greedy rounds) is not qualified at
-  this model's width; `--fast-path screened-lm-head` runs it for measurement only. The proposal head's screen
+- The `screened-lm-head` fast path on the bit-exact and FP8 artifacts (their BF16 heads, unmeasured);
+  `--fast-path screened-lm-head` runs it there for measurement only. The proposal head's screen
   (`--screen-heads`) serves MTP with `--lm-head-draft`.
 - LoRA adapters, tree verification and GGUF imports.
 
