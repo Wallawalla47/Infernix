@@ -47,6 +47,12 @@ constexpr std::array kShapes{
     ShapeEntry{2048, 4096, select_bf16_n2048_k4096},
     ShapeEntry{1024, 2048, select_bf16_n1024_k2048},
     ShapeEntry{2048, 512, select_bf16_n2048_k512},
+    // The bit-exact artifact's hyper-connection mixers (bf16_p12 at load, decoded per call by
+    // ops::hyper_connection_mix): down and injection rows [260, 8192], the final mixer's down [256, 8192], the up
+    // [8192, 256].
+    ShapeEntry{260, 8192, select_bf16_n260_k8192},
+    ShapeEntry{256, 8192, select_bf16_n256_k8192},
+    ShapeEntry{8192, 256, select_bf16_n8192_k256},
 };
 } // namespace
 

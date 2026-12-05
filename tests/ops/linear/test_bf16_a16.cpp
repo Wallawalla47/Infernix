@@ -555,6 +555,11 @@ constexpr std::array kNewGeometries{
     Geometry{2048, 4096, {1, 8, 9, 64, 200, 512}},
     Geometry{1024, 2048, {1, 8, 9, 64, 200, 512}},
     Geometry{2048, 512, {1, 8, 9, 64, 200, 512}},
+    // The bit-exact artifact's hyper-connection mixers (down and injection rows as one matrix, the final mixer's down,
+    // the up).
+    Geometry{260, 8192, {1, 8, 9, 64, 513, 1025}},
+    Geometry{256, 8192, {1, 8, 9, 64, 65}},
+    Geometry{8192, 256, {1, 8, 9, 64, 200, 512}},
     // Infernix's Qwen3.8-Flash-Next shapes.
     Geometry{16384, 2560, {1, 8, 32, 64, 128, 256, 512}},
     Geometry{1280, 2560, {1, 8, 64, 128, 384, 512}},
@@ -686,6 +691,22 @@ int run_general_tile_widths() {
     return run_width_invariance(203, 2568, 256, {9, 16, 40, 64, 65}, 479U);
 }
 
+// Qwen4-35B-A3B's BF16 shapes (shapes/qwen4_35b.cu) change schedule with the width past 8 columns, all of them tiles
+// not split along K: a call's columns equal the same columns of a 4,096-column call, bit for bit, on each side of
+// every seam (a prompt column's bits must not depend on its chunk).
+int run_qwen4_35b_widths() {
+    int failures = 0;
+    std::uint32_t seed = 491U;
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{9856, 2048}, {12288, 2048}, {2048, 4096}, {1024, 2048},
+                                                               {2048, 512}, {260, 8192}, {256, 8192}, {8192, 256},
+                                                               {64, 2048}}) {
+        failures += run_width_invariance(n, k, 4096, {9, 16, 32, 33, 64, 65, 128, 129, 256, 257, 512, 513, 1024, 1025,
+                                                      2048, 2049, 3000},
+                                         seed += 2U);
+    }
+    return failures;
+}
+
 // A call's columns against the same columns of a `widest`-column call of [n, k], bit for bit, at each width.
 int run_width_invariance(int n, int k, int widest_columns, std::initializer_list<int> widths, std::uint32_t seed) {
     const int kWidest = widest_columns;
@@ -749,7 +770,8 @@ INFERNIX_OP_TEST(linear_bf16_a16) {
         } else if (argc != 1) {
             throw std::invalid_argument("usage: infernix_linear_bf16_a16_test [--shape N K]");
         }
-        const int failures = (n == 0 ? run_bf16_linear() + run_general_tile_widths() : 0) + run_new_bf16(n, k);
+        const int failures =
+            (n == 0 ? run_bf16_linear() + run_general_tile_widths() + run_qwen4_35b_widths() : 0) + run_new_bf16(n, k);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

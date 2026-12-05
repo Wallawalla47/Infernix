@@ -21,8 +21,9 @@ namespace infernix::ops::detail {
 }
 
 // The problems the routes take: K of 2,048 or more and N of 1,024 or more (whole 64-value K tiles). Measured at 4,096
-// columns (RTX 5090, encode included, two limbs): [12288,2048] 1.13x, [9856,2048] 1.16x, [2048,4096] 1.19x,
-// [1024,2048] 1.09x the row-split ring; the narrower ones (K 256 / 512, N 260) were slower with their encode.
+// columns (RTX 5090, encode included, two limbs): [12288,2048] 1.13x, [9856,2048] 1.16x (a Q8 matrix of that shape;
+// Qwen4-35B-A3B Dense8 stores its QSA parent in BF16), [2048,4096] 1.19x, [1024,2048] 1.09x the row-split ring; the
+// narrower ones (K 256 / 512, N 260) were slower with their encode.
 [[nodiscard]] constexpr bool q8_dual_int8_admits(std::int32_t rows, std::int32_t k, std::int32_t padded_k) noexcept {
     return k >= 2048 && rows >= 1024 && k == padded_k && padded_k % 128 == 0;
 }

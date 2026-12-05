@@ -14,6 +14,9 @@ namespace infernix::ops::detail {
 [[nodiscard]] Bf16Launch select_bf16_n2048_k4096(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1024_k2048(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n2048_k512(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n260_k8192(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n256_k8192(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n8192_k256(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n96_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1664_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n256_k5120(std::int32_t tokens);

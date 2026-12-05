@@ -157,8 +157,9 @@ every decode and verification width computes a column alike.
   still depend on the requests beside it: see the next point).
 - Four kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
   2.5-2.7 % faster). `qsa-prepare-fused`: the QSA decode prepare in one kernel (BF16, INT8, FP8, NVFP4 and K8V4 KV;
-  plain decode 1.9 % faster). `q8-dual-int8` (Dense8): the wide Q8 dense projections of prompt calls (the GDN and QSA
-  input projections, the attention and GDN output projections, K at least 2,048 and N at least 1,024) on int8 tensor
+  plain decode 1.9 % faster). `q8-dual-int8` (Dense8): the wide Q8 dense projections of prompt calls (the GDN input
+  projection, the attention and GDN output projections and the shared expert's gate and up, K at least 2,048 and N at
+  least 1,024; Dense8 keeps the QSA input projection in BF16, which takes the BF16 route) on int8 tensor
   cores, each activation held as a 16-bit fixed point per 32 values (two int8 limbs under a power-of-two scale: exact
   for every value within 2^8 of its group's largest) and each group's exact integer sum times its weight scale added in
   FP32, instead of BF16 MMA over weights rounded to BF16. More precise than the route it replaces (RMS error against
@@ -172,8 +173,13 @@ every decode and verification width computes a column alike.
   columns against 18.5 / 26.7 / 63.5) and the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's
   geometry) were never faster. The bit-exact artifact keeps its prompt experts on 16-bit activations by default (BF16
   tensor cores with FP32 sums, as under `--a16-activations`; the owner's choice for the BF16 artifact, 2026-12-05) and
-  takes the two-term route under `--a8-activations` (below), whose prompts read faster: pp4096 12,689-12,700 tok/s and
-  pp16384 12,419-12,426 against the default's 11,728 and 11,544-11,547 (+8.3 %, +7.6 %; INT8 KV, 2026-12-05).
+  takes the two-term route under `--a8-activations` (below), whose prompts read faster: pp4096 21,285-21,291 tok/s and
+  pp16384 20,579-20,583 against the default's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %; INT8 KV, 2026-12-05,
+  arms D A A D).
+- The bit-exact artifact's BF16 projections and hyper-connection mixers run on tensor-core tiles chosen by call width
+  (since 2026-12-05; the mixers took the runtime-shape GEMM before, 1,976 us a mix at 4,096 columns against 365):
+  its prompts read pp4096 18,734-18,741 tok/s and pp16384 18,240-18,264 against 11,728 and 11,544-11,547 (+59.8 %,
+  +58.0 %; INT8 KV). Its mixers' bits changed with it, on the default and reproducible routes alike.
 - The Dense8 artifact's 8-bit vocabulary head runs on BF16 tensor cores at every width (since 2026-12-04, on every
   route: other bits than before within the same FP32 bound, a column's bits independent of the call's width), at the
   DRAM floor where the earlier kernels slowed with the columns: DFlash2 rounds 1-2 % faster.

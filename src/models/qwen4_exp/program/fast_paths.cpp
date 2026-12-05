@@ -1033,8 +1033,8 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     out.q8_dense_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     // Prefill: Qwen4-35B-A3B's experts on expert-a4-residual's two A4 terms (owner 2026-12-05: the 8-bit class route of
     // the BF16 bit-exact artifact, whose default keeps them on BF16 tensor cores; Dense8 runs it by default). On the
-    // bit-exact artifact (RTX 5090, INT8 KV, DFlash2 auto, infernix_bench, two runs each, 2026-12-05) pp4096 12,689-12,700
-    // tok/s and pp16384 12,419-12,426 against the 16-bit route's 11,728 and 11,544-11,547 (+8.3 %, +7.6 %).
+    // bit-exact artifact (RTX 5090, INT8 KV, DFlash2 auto, infernix_bench, arms D A A D, 2026-12-05) pp4096 21,285-21,291
+    // tok/s and pp16384 20,579-20,583 against the 16-bit route's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %).
     out.a4r_experts_prefill = nvfp4 && configuration.hidden == kQwen4MoeHidden && !configuration.a4_experts;
     return out;
 }

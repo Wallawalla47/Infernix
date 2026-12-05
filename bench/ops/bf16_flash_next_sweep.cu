@@ -1,6 +1,6 @@
 // Tile sweep for the Qwen3.8-Flash-Next BF16 linear problems of the bit-exact (recipe A) artifact: the
 // dense projections NVIDIA stores in BF16 (Dense8 re-stores them in Q8) and the two BF16 groups both
-// recipes share.
+// recipes share; and Qwen4-35B-A3B's bit-exact artifact's BF16 projections (labels q35*).
 //
 // Decode widths (T = 1..8, the column-invariant skinny GEMV of the runtime-shape fallback): each shape's
 // time against its DRAM floor (weight bytes at --dram-gbps), so a shape whose skinny route is far from
@@ -165,6 +165,15 @@ constexpr Shape kShapes[] = {
     {"hcup", 10240, 320, 8192},     // hyper-connection mixer up
     {"fmdown", 320, 10240, 64},     // final mixer down (the head's columns only)
     {"head", 248320, 2560, 64},     // lm_head (verification columns)
+    // Qwen4-35B-A3B's bit-exact artifact (H 2,048, rank 256; prompt chunks of 4,096 columns).
+    {"q35hcdown", 260, 8192, 4096},    // hyper-connection mixer down and injection rows
+    {"q35fmdown", 256, 8192, 4096},    // the final mixer's down
+    {"q35hcup", 8192, 256, 4096},      // hyper-connection mixer up
+    {"q35gdnin", 12288, 2048, 4096},   // GDN input projection
+    {"q35qsa", 9856, 2048, 4096},      // QSA parent (q, gate, k, v, indexer)
+    {"q35out", 2048, 4096, 4096},      // GDN and QSA output projections
+    {"q35shgu", 1024, 2048, 4096},     // shared expert gate and up
+    {"q35shdown", 2048, 512, 4096},    // shared expert down
 };
 
 const std::vector<int> kDefaultTs{9,   12,  16,  24,   32,   48,   64,   96,   100,  128, 192,
