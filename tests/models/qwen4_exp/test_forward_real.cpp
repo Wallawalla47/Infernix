@@ -35,7 +35,7 @@
 // scored (long texts: the logits of every position would not fit on disk). Several such texts are
 // scored in order with one model load. --rope-yarn-factor F, anywhere, loads the model with that text
 // YaRN factor (contexts up to the native positions times F); --expert-a4-activations, anywhere, runs
-// nvidia/Qwen3.8-Flash-Next-FP4-Local's routed experts with 4-bit activations; and
+// the routed experts of FP4-Local or Qwen4-35B-A3B with 4-bit activations; and
 // --stream-experts, anywhere, leaves the expert banks in the artifact and reads each layer's records
 // into a pinned buffer before the layer runs (artifacts whose experts exceed the pinned ceiling, such
 // as the FP8 import; not with --cpu-columns); --pack-bf16, anywhere, packs the BF16 matrices to bf16_p12 at load as
