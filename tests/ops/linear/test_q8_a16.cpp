@@ -128,7 +128,7 @@ int q8_a16_conformance() {
 // (the register-streamed and SIMT routes reduce a column identically, so a shape may mix them by
 // width), and as far as each Flash-Next shape keeps the register-streamed route beyond 8 (passes,
 // token slices and K-split warps): 64 for the hyper-connection and final-mixer downs, 48 for the
-// shared expert gate/up, 16 for its down.
+// shared expert gate/up, 16 for its down (Flash-Next's and Qwen4-35B-A3B's).
 int q8_a16_column_invariance() {
     int failures = 0;
     for (const auto& [shape, kColumns] :
@@ -139,7 +139,7 @@ int q8_a16_column_invariance() {
           std::pair{Geometry{13952, 2560, 449U}, 8},  std::pair{Geometry{2560, 2560, 457U}, 8},
           std::pair{Geometry{2560, 12800, 461U}, 8}, std::pair{Geometry{2304, 9216, 467U}, 8},
           std::pair{Geometry{260, 8192, 541U}, 64},  std::pair{Geometry{256, 8192, 547U}, 64},
-          std::pair{Geometry{8192, 256, 557U}, 8},   std::pair{Geometry{2048, 512, 563U}, 8},
+          std::pair{Geometry{8192, 256, 557U}, 8},   std::pair{Geometry{2048, 512, 563U}, 16},
           std::pair{Geometry{2048, 2048, 569U}, 8},  std::pair{Geometry{2048, 10240, 571U}, 8},
           std::pair{Geometry{2048, 4096, 577U}, 8},
           std::pair{Geometry{2560, 4096, 409U}, 8}}) {

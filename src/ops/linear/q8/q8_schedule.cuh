@@ -68,7 +68,9 @@ struct Q8A16StreamSchedule {
     static_assert(KSplit == 1 || KSplit == 2 || KSplit == 4 || KSplit == 8);
     static_assert(K % (64 * KSplit) == 0, "every K warp owns the same whole scale pairs");
     static_assert(RowsPerWarp > 0 && Warps > 0 && Warps % KSplit == 0);
-    static_assert(ColsPerPass > 0 && ColsPerPass <= 8 && MaxCols % ColsPerPass == 0 && MaxCols <= 16);
+    // A pass's accumulators (RowsPerWarp x ColsPerPass) and widened weights (RowsPerWarp x 8) stay in registers.
+    static_assert(ColsPerPass > 0 && ColsPerPass <= 16 && RowsPerWarp * ColsPerPass <= 32 &&
+                  MaxCols % ColsPerPass == 0 && MaxCols <= 16);
     static_assert(MinBlocksPerSm > 0);
     static constexpr int kK              = K;
     static constexpr int kRowsPerWarp    = RowsPerWarp;

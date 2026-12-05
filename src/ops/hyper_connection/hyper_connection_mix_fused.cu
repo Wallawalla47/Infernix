@@ -562,8 +562,8 @@ __device__ __forceinline__ float warp_sum8_transposed(const float (&v)[8], int l
 }
 
 // K1a with v4's staging (see above): one row of W_down per warp, 8 warps per CTA. Shared Rn:
-// [pass column][plane][kHidden / 2].
-template <int kHidden, class Codec, class Norm>
+// [pass column][plane][kHidden / 2]. kPrefetch (calls of more than one pass): see load_pass below.
+template <int kHidden, class Codec, class Norm, bool kPrefetch>
 __global__ __launch_bounds__(kDownThreads, 1) void hc_down_partials_v4_kernel(
     const bf16* residual, const Norm* __restrict__ norm_weight, typename Codec::Params down, int rows,
     int columns, float eps, float* __restrict__ partial, float* __restrict__ inv_out) {
@@ -611,21 +611,30 @@ __global__ __launch_bounds__(kDownThreads, 1) void hc_down_partials_v4_kernel(
     }
     pdl::wait_for_dependencies();
 
-#pragma unroll 1
-    for (int c0 = 0; c0 < columns; c0 += kPassColumns) {
+    // A pass's residual slice (its columns from c0) into registers, at the top of its pass; with kPrefetch the first
+    // pass's here and a later pass's before the previous pass's dot products, so they are in flight during them (9-16
+    // columns, RTX 5090, 2026-12-05, Q8 at H 2,048 rank 256, 40-call graphs: -0.3 to -0.5 us a call, 1.5-2.6 %).
+    uint4 values[kPassColumns][kSlices];
+    const auto load_pass = [&](int c0, uint4 (&dst)[kPassColumns][kSlices]) {
         const int pass = min(kPassColumns, columns - c0);
-        // 2. K1a's loads and per-thread sums of squares (its elements in index order), its warp
-        // butterflies and its warps' sums in warp order.
-        uint4 values[kPassColumns][kSlices];
 #pragma unroll
         for (int c = 0; c < kPassColumns; ++c) {
             const bf16* r = residual + static_cast<std::int64_t>(c0 + c) * width + static_cast<std::int64_t>(s) * kHidden;
 #pragma unroll
             for (int h = 0; h < kSlices; ++h) {
                 const int i = static_cast<int>(threadIdx.x) * 8 + kDownThreads * 8 * h;
-                if (c < pass && i < kHidden) { values[c][h] = load_ldg<uint4>(r + i); }
+                if (c < pass && i < kHidden) { dst[c][h] = load_ldg<uint4>(r + i); }
             }
         }
+    };
+    if constexpr (kPrefetch) { load_pass(0, values); }
+
+#pragma unroll 1
+    for (int c0 = 0; c0 < columns; c0 += kPassColumns) {
+        const int pass = min(kPassColumns, columns - c0);
+        if constexpr (!kPrefetch) { load_pass(c0, values); }
+        // 2. K1a's per-thread sums of squares (its elements in index order), its warp butterflies and its warps' sums
+        // in warp order.
         float sums[kPassColumns];
 #pragma unroll
         for (int c = 0; c < kPassColumns; ++c) {
@@ -685,6 +694,10 @@ __global__ __launch_bounds__(kDownThreads, 1) void hc_down_partials_v4_kernel(
             inv_out[static_cast<std::int64_t>(s) * columns + c0 + static_cast<int>(threadIdx.x)] = inv[threadIdx.x];
         }
         __syncthreads();
+        // The next pass's residual loads (Rn above holds this pass's slice).
+        if constexpr (kPrefetch) {
+            if (c0 + kPassColumns < columns) { load_pass(c0 + kPassColumns, values); }
+        }
         // 3. Each row's dot products: the lane-chunk order, then a warp butterfly per (row, column).
         float acc[RowsPerWarp][kPassColumns];
 #pragma unroll
@@ -1003,24 +1016,33 @@ P12Codec::Params p12_params(const Weight& w) {
 template <int kHidden, class Codec, class Norm>
 void launch_down_v4(const Tensor& residual, const Tensor& norm_weight, typename Codec::Params down, int down_rows,
                     int streams, float eps, float* partial, float* inv, std::size_t rn_bytes, cudaStream_t stream) {
-    static const bool configured = [] {
-        const cudaError_t error = cudaFuncSetAttribute(hc_down_partials_v4_kernel<kHidden, Codec, Norm>,
-                                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                       static_cast<int>(kDownSharedBytesOf<kHidden>));
-        if (error != cudaSuccess) {
-            throw std::runtime_error(std::string("hyper_connection_mix: shared memory: ") + cudaGetErrorString(error));
-        }
-        return true;
-    }();
-    (void)configured;
-    // One CTA per row group and stream, looping over the columns. A grid of one CTA per column at 2-8 columns
-    // (candidates §2.3 ST-03) was slower: Dense8 MTP-3 0.996x, IQ3_S DFlash2 0.983x (2026-10-28, removed).
-    check_launch(pdl::launch_consumer({dim3((down_rows + kDownRows - 1) / kDownRows, streams), dim3(kDownThreads),
-                                       rn_bytes, stream},
-                                      hc_down_partials_v4_kernel<kHidden, Codec, Norm>,
-                                      static_cast<const bf16*>(residual.data), static_cast<const Norm*>(norm_weight.data),
-                                      down, down_rows, residual.ne[1], eps, partial, inv),
-                 "down partials v4");
+    const auto run = [&]<bool kPrefetch>() {
+        constexpr auto kernel = hc_down_partials_v4_kernel<kHidden, Codec, Norm, kPrefetch>;
+        static const bool configured = [] {
+            const cudaError_t error = cudaFuncSetAttribute(hc_down_partials_v4_kernel<kHidden, Codec, Norm, kPrefetch>,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                           static_cast<int>(kDownSharedBytesOf<kHidden>));
+            if (error != cudaSuccess) {
+                throw std::runtime_error(std::string("hyper_connection_mix: shared memory: ") + cudaGetErrorString(error));
+            }
+            return true;
+        }();
+        (void)configured;
+        // One CTA per row group and stream, looping over the columns. A grid of one CTA per column at 2-8 columns
+        // (candidates §2.3 ST-03) was slower: Dense8 MTP-3 0.996x, IQ3_S DFlash2 0.983x (2026-10-28, removed); so was a
+        // grid of two column groups at 9-16 (Qwen4-35B-A3B Q8, +0.3-0.6 us a call, 2026-12-05).
+        check_launch(pdl::launch_consumer({dim3((down_rows + kDownRows - 1) / kDownRows, streams), dim3(kDownThreads),
+                                           rn_bytes, stream},
+                                          kernel, static_cast<const bf16*>(residual.data),
+                                          static_cast<const Norm*>(norm_weight.data), down, down_rows, residual.ne[1], eps,
+                                          partial, inv),
+                     "down partials v4");
+    };
+    if (residual.ne[1] > kPassColumns) {
+        run.template operator()<true>();
+    } else {
+        run.template operator()<false>();
+    }
 }
 
 template <int kHidden, class Codec, class Norm>
