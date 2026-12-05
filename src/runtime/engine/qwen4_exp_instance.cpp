@@ -379,7 +379,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         throw std::invalid_argument(
             "--a8-activations: no 8-bit activation route applies to this artifact (it covers a GGUF import's dense "
             "projections and GGUF or NVFP4 W4A16 experts in decode and prefill, and MXFP8 dense projections and "
-            "Qwen4-35B-A3B's Q8 dense projections and 16-bit-activation experts in prefill)");
+            "Qwen4-35B-A3B's Q8 dense projections, 16-bit-activation experts and block-FP8 experts' wide jobs in "
+            "prefill)");
     }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
@@ -1114,13 +1115,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
         // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the BF16 prompt route by default and under
-        // --reproducible, the two-term A4 route under --a8-activations or its --fast-path; elsewhere --a8-activations'
-        // 8-bit tiles; W4A4 under --expert-a4-activations, MoeConfig::a4_prompts): prompt-computed state differs
-        // between them.
+        // --reproducible, the two-term A4 route under --a8-activations or its --fast-path; its FP8 import's block-FP8
+        // experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the exact limbs under
+        // --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under --expert-a4-activations,
+        // MoeConfig::a4_prompts): prompt-computed state differs between them.
         const auto& routes = program_options.fast_paths;
         const bool a4_prompts = instance->model->config().text.moe.a4_prompts;
         signature += a4_prompts                    ? ";prompt_experts=w4a4"
-                     : routes.a8_experts_wide      ? ";prompt_experts=a8"
+                     : routes.a8_experts_wide || routes.fp8_a8_experts_wide ? ";prompt_experts=a8"
+                     : routes.expert_fp8_pair      ? ";prompt_experts=fp8pair"
                      : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
                      : routes.expert_b16_prompt    ? ";prompt_experts=b16"
                                                    : ";prompt_experts=a16";

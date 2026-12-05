@@ -186,6 +186,7 @@ struct Offsets {
     bool has_ring;
     bool has_nmma; // the A4 residual routes' x limbs, x_emax and job_ctas for the tensor-core narrow jobs
     bool has_a4_counts; // a W4A4 call's job_ctas for the narrow kernels' per-job waits (kMaxColumns)
+    bool has_fp8_a8;    // the 8-bit wide route's MXFP8 x (x_terms_plane) at a block-FP8 bank's geometry
     std::size_t end;
 };
 
@@ -194,8 +195,9 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     if (max_jobs <= 0 || entries <= 0 || columns <= 0) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: empty call");
     }
-    // The bank kind (GGUF, block FP8 or NVFP4) is checked by moe_experts; each sizes the same A16 planes.
-    if (!shape_supported(shape, activation, wide_a16, false, false)) {
+    // The bank kind (GGUF, block FP8 or NVFP4) is checked by moe_experts; each sizes the same A16 planes, so a route
+    // that some bank kind takes at the geometry passes.
+    if (!shape_supported(shape, activation, wide_a16, false, false) && !shape_supported(shape, activation, wide_a16, false, true)) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: unsupported expert geometry");
     }
     const auto x_row = static_cast<std::size_t>(a16_x_row_bytes(shape));
@@ -247,6 +249,10 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         o.x_emax  = take(t * sizeof(std::int32_t));
         o.h_emax  = take(e * sizeof(std::int32_t));
         o.job_ctas = take(j * sizeof(std::uint32_t));
+        // The MXFP8 wide routes at a block-FP8 bank's geometry also encode every token's x as MXFP8 terms (the
+        // workspace does not know the bank kind: an NVFP4 W4A16 bank there leaves the plane unused under kA8).
+        o.has_fp8_a8 = fp8_a8_route(wide_a16) && fp8_shape(shape);
+        if (o.has_fp8_a8) { o.x_terms_plane = take(t * static_cast<std::size_t>(fp8_a8_x_row_bytes(shape.hidden))); }
     } else {
         // W4A4 at a4_shape (shape_supported): an h block row and an A4(x) row per entry at the bank's geometry.
         o.h_blocks = take(e * static_cast<std::size_t>(shape.h_blocks()) * sizeof(canon::A4Block));
@@ -649,6 +655,7 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
         w.x_emax  = reinterpret_cast<std::int32_t*>(p + o.x_emax);
         w.h_emax  = reinterpret_cast<std::int32_t*>(p + o.h_emax);
         w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas);
+        if (o.has_fp8_a8) { w.x_terms_plane = reinterpret_cast<std::uint8_t*>(p + o.x_terms_plane); }
     } else {
         w.h_blocks = reinterpret_cast<canon::A4Block*>(p + o.h_blocks);
         w.x_plane  = reinterpret_cast<std::uint8_t*>(p + o.x_plane);

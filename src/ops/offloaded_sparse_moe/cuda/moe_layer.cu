@@ -3314,6 +3314,8 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
         launch_encode_x_ggml_a8(x, layout, stream);
     } else if (ggml_bank(source)) {
         launch_encode_x_ggml(x, source.shape, static_cast<int>(max_jobs), layout, stream);
+        // A block-FP8 bank's 8-bit wide call: its wide jobs read x as MXFP8 terms, its narrow jobs the limbs above.
+        if (fp8_a8_wide_call(source, columns)) { launch_encode_x_fp8_a8(x, source, layout, stream); }
     } else if (nvfp4_a8 || nvfp4_a8_wide) {
         launch_encode_x_nvfp4_a8(x, source, layout, stream);
     } else if (a16_rows_call(source, columns, layout)) {
@@ -3421,7 +3423,9 @@ bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns) {
     const bool ggml = ggml_bank(own);
     // Every job of a call of at most 128 columns on the 8-bit kernels, a narrower call's too.
     if (nvfp4_a8_call(own, columns) || (ggml && a8_call(own, columns) && !a8_wide_call(own, columns))) { return false; }
-    if (own.ggml.gate_up_format == QType::FP8_E4M3FN_B128) { return false; } // exact int8 tiles and narrow kernels
+    // A block-FP8 bank: exact limb tiles and narrow kernels, or under an MXFP8 wide route (--a8-activations,
+    // expert-fp8-pair) MXFP8 tiles for its wide jobs beside the exact narrow ones.
+    if (own.ggml.gate_up_format == QType::FP8_E4M3FN_B128) { return moe::wide::fp8_a8_route(own.wide_a16); }
     if (ggml) {
         return own.ggml.a8 || (own.wide_a16 == moe::WideA16::kGgmlBf16 && columns >= moe::wide::kGgmlStageDecodeMinColumns);
     }
@@ -3438,7 +3442,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     require(moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
             "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route and block-FP8 banks on the "
-            "exact and lossless routes)");
+            "exact, lossless and MXFP8 wide routes)");
     // A shared job (design §8.6) adds one entry per column after the k*T routed ones: the shared expert of an NVFP4
     // bank in the bank's record layout and arithmetic (W4A16, or W4A4 with its own input scales in scales[E]).
     const bool shared_job = source.shared_record != nullptr;
@@ -3471,12 +3475,15 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                                 source.wide_a16 != moe::WideA16::kLossless),
             "the 8-bit activation route (--a8-activations) takes GGUF banks off the lossless route");
     // The 8-bit wide route (WideA16::kA8) keeps a wide call on 8-bit activations: its narrow jobs take the bank's
-    // 8-bit narrow kernels (and its CPU-served misses the CPU route's 8-bit functions), so it needs them.
+    // 8-bit narrow kernels (and its CPU-served misses the CPU route's 8-bit functions), so it needs them. A block-FP8
+    // bank has none: its narrow jobs and CPU-served misses stay exact (fp8_expert_a8.cuh).
     require(source.wide_a16 != moe::WideA16::kA8 ||
                 (source.activation == moe::ExpertActivation::kA16 &&
-                 (ggml ? source.ggml.a8 : source.narrow_a16 == moe::NarrowA16::kA8)),
+                 (fp8 || (ggml ? source.ggml.a8 : source.narrow_a16 == moe::NarrowA16::kA8))),
             "experts: the 8-bit wide route (WideA16::kA8) needs the bank's 8-bit narrow route (MoeGgmlBank::a8 or "
             "NarrowA16::kA8)");
+    require(source.wide_a16 != moe::WideA16::kFp8Pair || (fp8 && source.activation == moe::ExpertActivation::kA16),
+            "experts: the two-term MXFP8 wide route (WideA16::kFp8Pair, expert-fp8-pair) takes block-FP8 banks");
     require(source.host_csf == nullptr ||
                 (!ggml && source.host_table == nullptr && source.host_records != nullptr && source.staging_slots > 0 &&
                  source.fetch.request == nullptr && moe::registered_shape(source.shape)),

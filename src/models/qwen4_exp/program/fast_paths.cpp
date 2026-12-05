@@ -684,6 +684,23 @@ constexpr std::array kQualified{
     Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::Q8DualInt8, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B FP8's block-FP8 prompt experts on two MXFP8 terms per activation (expert-fp8-pair; fast_path_applies
+    // admits block-FP8 banks only, so the bit-exact NVFP4 artifact sharing these entries never takes it). Op level
+    // (infernix_offloaded_moe_fp8_test with a 300x channel and a zero group, RTX 5090, 2026-12-05): RMS error
+    // 1.1e-6..4.8e-5 of the BF16-rounded FP64 oracle and 5.0e-5..1.3e-4 against the exact limb route; the expert pass
+    // at 4,096 tokens 6.37 -> 3.09 ms (2.06x), at 16,384 20.63 -> 9.25 ms (2.23x). End to end (infernix_bench, INT8 KV,
+    // own FP8 n-gram volume, -r 3, fresh process and expert state, arms X P P X): pp4096 4,806-4,808 -> 4,873-4,877
+    // tok/s (+1.4 %), pp16384 11,110-11,125 -> 16,367-16,390 (+47.3 %). Perplexity quick set (INT8 KV) 4.7109 against
+    // the exact route's 4.7094, KL 1.14e-2, top-1 96.1 % (two precise routes differ by ~1.8e-2 on these windows).
+    // Registered by the owner's fast-path rule; every KV format (the expert tiles do not read the KV).
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertFp8Pair, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen4-35B-A3B's kernel fast-path sweep (the owner's decision 7 and fast-path rule, 2026-12-04/05; Dense8, INT8 KV,
     // RTX 5090, arms D X X D). router-mma (the prefill router [257, 2048] on BF16 tensor cores: products exact in FP32,
     // another summation order), infernix_bench with production drafting, 3 repetitions after a warm-up: pp4096
@@ -782,6 +799,7 @@ std::string describe(const FastPathConfiguration& configuration) {
                        kv_name(configuration.kv) + " KV";
     // The registry's configurations are Flash-Next's geometry; another is named.
     if (configuration.hidden != kFlashNextHidden) { text += ", hidden " + std::to_string(configuration.hidden); }
+    if (configuration.fp8_experts) { text += ", block-FP8 experts"; }
     return text;
 }
 
@@ -792,7 +810,8 @@ FastPathConfiguration fast_path_configuration(const Config& config, const Engine
     return {.dense      = dense_kernels(config.text.dense_format),
             .a4_experts = !config.text.moe.a16_experts,
             .kv         = options.kv_cache == KvCacheStorage::Bf16Packed ? KvCacheStorage::BFloat16 : options.kv_cache,
-            .hidden     = config.text.hidden_size};
+            .hidden     = config.text.hidden_size,
+            .fp8_experts = config.text.expert_format == QType::FP8_E4M3FN_B128};
 }
 
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
@@ -874,6 +893,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // pp32K/64K prefill, removed 2026-10-28).
     case FastPath::F16AccumulatePrefill:
         return configuration.dense == DenseKernels::Fp8Row || configuration.dense == DenseKernels::Mxfp8;
+    // Block-FP8 experts' prompt jobs on two MXFP8 terms (ops::offloaded_moe::WideA16::kFp8Pair): the geometry
+    // fp8_expert_a8.cuh's tiles are built for, Qwen4-35B-A3B FP8's 2,048 / 512. Flash-Next's official FP8 import
+    // (2,560 / 512) has no such tiles.
+    case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
     // Qwen3.5's dense causal attention only (Flash-Next attends through QSA).
     case FastPath::Bf16PromptSplit: return false;
     // Every Flash-Next artifact's BF16 router (512 experts plus the shared expert's score).
@@ -908,7 +931,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
 
 bool fast_path_qualified(FastPath path, const FastPathConfiguration& configuration) {
     return std::any_of(kQualified.begin(), kQualified.end(), [&](const Qualification& entry) {
-        return entry.path == path && entry.configuration == configuration;
+        return entry.path == path && entry.configuration.same_kernels(configuration);
     });
 }
 
@@ -933,9 +956,9 @@ bool FastPathSelection::request_invariant() const noexcept {
         if (path == FastPath::GdnConvFused) { return verifying_lanes; }
         // q8-sliced-k picks its reduction order by the round's column count, so a decode column's bits
         // depend on the other requests of its round.
-        // expert-a4-residual (either term count, and its narrow form) routes an expert, and fp8-a8-pair
-        // (either scale grain) a dense problem, by its column count in the call, which batched rounds share
-        // between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
+        // expert-a4-residual (either term count, and its narrow form) and expert-fp8-pair route an expert, and
+        // fp8-a8-pair (either scale grain) a dense problem, by its column count in the call, which batched rounds
+        // and grouped prompts share between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
         // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries.
@@ -945,7 +968,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs || path == FastPath::DFlash2Rows ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
-               path == FastPath::ExpertA4ResidualDecode ||
+               path == FastPath::ExpertA4ResidualDecode || path == FastPath::ExpertFp8Pair ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
                path == FastPath::RouterMma || path == FastPath::ScreenedLmHead || path == FastPath::PrefillGroups;
@@ -971,6 +994,7 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
                                   : selected(FastPath::ExpertA4Residual) ? 2
                                                                           : 0,
             .expert_a4_narrow   = selected(FastPath::ExpertA4ResidualDecode),
+            .expert_fp8_pair    = selected(FastPath::ExpertFp8Pair),
             .gdn_arithmetic    = selected(FastPath::GdnF16Accumulate) ? ops::GdnChunkArithmetic::Fp16Accumulate
                                                                        : ops::GdnChunkArithmetic::Compensated,
             .router_mma        = selected(FastPath::RouterMma)};
@@ -1043,6 +1067,15 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // DFlash2 auto, infernix_bench, arms D A A D, 2026-12-05) pp4096 21,285-21,291 tok/s and pp16384 20,579-20,583
     // against the 16-bit route's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %).
     out.a4r_experts_prefill = nvfp4 && configuration.hidden == kQwen4MoeHidden && !configuration.a4_experts;
+    // Prefill: Qwen4-35B-A3B FP8's experts' wide prompt jobs on one MXFP8 term per activation (the 8-bit class), in
+    // place of expert-fp8-pair's two. infernix_bench (RTX 5090, INT8 KV, the artifact's FP8 n-gram volume, a fresh
+    // process and expert state per run, 3 repetitions after a warm-up, 2026-12-05), --a8-activations (on this artifact
+    // only this route: the hyper-connection Q8 repack is GGUF-only) against the exact limbs: pp4096 4,810 / 4,819 ->
+    // 4,932 / 4,932 tok/s (+2.4-2.6 %), pp16384 11,123 / 11,116 -> 19,386 / 19,377 (+74.2-74.4 %); against two terms
+    // (expert-fp8-pair, same session: 4,873 / 4,872 and 16,404 / 16,402) +1.2 % and +18.2 %. Perplexity quick set
+    // (4,096-token windows, INT8 KV): KL 1.82e-2 from the exact route, top-1 agreement 0.950 (two terms 1.14e-2,
+    // 0.961; the bit-exact NVFP4 artifact's --a8-activations 1.25e-2, 0.959).
+    out.fp8_experts_wide = expert_format == QType::FP8_E4M3FN_B128 && configuration.hidden == kQwen4MoeHidden;
     return out;
 }
 
@@ -1068,6 +1101,7 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     if (q8_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::Q8Int8; }
     // Two terms where no expert-a4-residual path gave any (expert-a4-residual3's three stay).
     if (a4r_experts_prefill && fast.expert_a4_terms == 0) { fast.expert_a4_terms = 2; }
+    fast.fp8_a8_experts_wide = fp8_experts_wide;
 }
 
 std::string A8Routes::describe() const {
@@ -1088,6 +1122,10 @@ std::string A8Routes::describe() const {
     if (experts_prefill) { add(prefill, "the routed experts (calls of more than 128 columns)"); }
     if (q8_dense_prefill) { add(prefill, "the wide Q8 dense projections (int8 codes per 32 values, int8 tensor cores)"); }
     if (a4r_experts_prefill) { add(prefill, "the routed experts (two A4 terms per activation, expert-a4-residual's route)"); }
+    if (fp8_experts_wide) {
+        add(prefill, "the routed experts' prompt jobs of more than 8 columns (one MXFP8 term per activation on FP8 "
+                     "tensor cores, in place of expert-fp8-pair's two; narrower jobs exact)");
+    }
     return "decode and verification: " + (decode.empty() ? std::string("none") : decode) +
            "; prefill: " + (prefill.empty() ? std::string("none") : prefill);
 }

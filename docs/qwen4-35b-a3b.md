@@ -272,7 +272,7 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   FP32, instead of BF16 MMA over weights rounded to BF16. More precise than the route it replaces (RMS error against
   FP64 sums 0.58-0.92x) and prompts 2.4-3.6 % faster (two windows, INT8 KV, 2026-12-05); every prompt call of those projections takes it whatever its
   width, so a prompt's bits do not depend on where its calls start. Prompt experts run 16-bit activations by default on both NVFP4 artifacts (the owner's decisions, 2026-12-05: the
-  bit-exact artifact first, then Dense8; the FP8 artifact's block-FP8 experts run their exact route in prompts too):
+  bit-exact artifact first, then Dense8; the FP8 artifact's block-FP8 experts take `expert-fp8-pair`, below):
   every expert of a prompt call on BF16 tensor cores with FP32 sums, one
   arithmetic at every width, so a prompt token's bits depend on neither the chunk width nor the other tokens routed to
   its experts; decode and verification keep the exact 16-bit sums. The 8-bit-class two-term route, `expert-a4-residual`
@@ -283,6 +283,20 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's geometry) were never faster. On the bit-exact
   artifact the two-term route reads pp4096 21,285-21,291 tok/s and pp16384 20,579-20,583 against the default's
   18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %; INT8 KV, 2026-12-05, arms D A A D).
+- `expert-fp8-pair` (the FP8 artifact): in a prompt call, an expert with more than 8 of the call's columns runs on
+  FP8 tensor cores (block-scaled E4M3 x E4M3 MMA, FP32 sums per 128-value weight scale tile), each activation (x, and
+  h between the projections) as two MXFP8 terms per 32 values: E4M3 codes under a power-of-two scale, the second
+  holding what the first left, which holds nearly every BF16 input exactly. Experts with at most 8 of the call's
+  columns and the ones the CPU serves keep the exact limb route, so an expert's arithmetic follows its column count (a
+  request-coupling path: `--reproducible` keeps the exact limbs). At the op level, with a 300x channel and a zero group
+  among the inputs, its RMS error is 1.1e-6 to 4.8e-5 of the FP64 oracle rounded to BF16 (at least 35 times below the
+  BF16 output's own rounding) and 5.0e-5 to 1.3e-4 of the exact route's output, and the experts' pass is 2.06x faster
+  at 4,096 tokens and 2.23x at 16,384. Prompts read pp4096 4,873-4,877 tok/s and pp16384 16,367-16,390 against the
+  exact limbs' 4,806-4,808 and 11,110-11,125 (+1.4 %, +47.3 %; INT8 KV, the artifact's FP8 n-gram volume, 2026-12-05,
+  arms X P P X). On the perplexity quick set (INT8 KV) it scores 4.7109 against the exact route's 4.7094, KL 1.14e-2
+  and the same top token at 96.1 % of positions; two precise routes differ by a KL of about 1.8e-2 on these
+  4,096-token windows (the bit-exact NVFP4 artifact's default against its lossless route: 0.0184). Decode and
+  verification keep the exact route.
 - The bit-exact artifact's BF16 projections and hyper-connection mixers run on tensor-core tiles chosen by call width
   (since 2026-12-05; the mixers took the runtime-shape GEMM before, 1,976 us a mix at 4,096 columns against 365):
   its prompts read pp4096 18,734-18,741 tok/s and pp16384 18,240-18,264 against 11,728 and 11,544-11,547 (+59.8 %,
@@ -328,8 +342,14 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   W4A4 prompt state changes the generated text and with it the drafts' acceptance, at the default's time per step
   (one lane sampled 8.26 s against 8.02-8.05 s, with 220 plain steps against 65: 4.72 against 4.79 ms a step; greedy
   7.13-7.14 against 7.06-7.07 s; two lanes 10.87-10.88 against 11.23-11.24 s).
-- `--a8-activations` (opt-in, lossy, never on the reproducible route) takes the 8-bit-class prompt routes. On both
-  NVFP4 artifacts (the FP8 artifact refuses it): the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
+- `--a8-activations` (opt-in, lossy, never on the reproducible route) takes the 8-bit-class prompt routes. On the FP8
+  artifact: the experts of `expert-fp8-pair` (above) on one MXFP8 term per activation instead of two, the experts with
+  at most 8 of a call's columns and the CPU-served ones still exact. Its prompts read pp4096 4,932 tok/s and pp16384
+  19,377-19,386 against the exact limbs' 4,810-4,819 and 11,116-11,123 (+2.5 %, +74 %) and two terms' 4,872-4,873
+  and 16,402-16,404 (+1.2 %, +18 %; INT8 KV, a fresh process and expert state a run, 2026-12-05). Perplexity quick set
+  (INT8 KV): 4.7053 against the exact route's 4.7094, KL 0.0182 from it and top-1 agreement 95.0 % (two terms 0.0114
+  and 96.1 %; the bit-exact artifact's `--a8-activations` 0.0125 and 95.9 % from its default). On both NVFP4
+  artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
   (above). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a
   power-of-two scale per 32 values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op
   level). On Dense8 its prompts read pp4096 27,672-27,683 tok/s and pp16384 26,121-26,137 against the default's 21,840-21,846 and 20,971-20,987 (+26.7 %, +24.6 %; the same arms). The bit-exact artifact's BF16 dense projections keep their route. On both NVFP4 artifacts, an expert-a4-residual
@@ -368,8 +388,10 @@ one prompt call.
 ## Not supported yet
 
 - int8 (W4A8) expert activations: `--a8-activations` gives the experts two A4 terms instead (above).
-- The FP8 artifact's block-FP8 experts run their exact 16-bit route only: neither `--a8-activations` nor
-  `--expert-a4-activations` applies to them (the start refuses both).
+- 4-bit activations for the FP8 artifact's block-FP8 experts: `--expert-a4-activations` does not apply to them (the
+  start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
+  E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
+  8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
 - The `screened-lm-head` fast path on the bit-exact and FP8 artifacts (their BF16 heads, unmeasured);
   `--fast-path screened-lm-head` runs it there for measurement only. The proposal head's screen
   (`--screen-heads`) serves MTP with `--lm-head-draft`.

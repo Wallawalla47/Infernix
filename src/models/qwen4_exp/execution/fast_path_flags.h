@@ -34,6 +34,11 @@ struct ForwardFastPaths {
     // GPU and in the CPU expert engine, take two NVFP4 terms per x and h row with exact sums
     // (ops::offloaded_moe::NarrowA16::kA4Residual); false keeps them exact. No effect on W4A4 experts.
     bool expert_a4_narrow = false;
+    // expert-fp8-pair: block-FP8 experts' prompt calls (eager chunks) run their jobs of more than eight columns on
+    // MXFP8 tensor-core tiles with two terms per activation (ops::offloaded_moe::WideA16::kFp8Pair), unless
+    // fp8_a8_experts_wide takes them; their narrow jobs and CPU-served misses stay exact. Decode and verification keep
+    // the exact route.
+    bool expert_fp8_pair = false;
     // gdn-f16-accumulate: the chunked GDN calls' arithmetic.
     ops::GdnChunkArithmetic gdn_arithmetic = ops::GdnChunkArithmetic::Compensated;
     // router-mma: prefill calls of at least kRouterMmaMinColumns take the tensor-core router.
@@ -47,6 +52,10 @@ struct ForwardFastPaths {
     // stay on 8-bit activations (ops::offloaded_moe::WideA16::kA8), in place of expert-a4-residual's A4 terms,
     // ggml-bf16-prefill's BF16 tiles or the exact route.
     bool a8_experts_wide = false;
+    // --a8-activations' route of block-FP8 banks (Qwen4-35B-A3B FP8): in prompt calls, the jobs of more than eight
+    // columns on MXFP8 tensor-core tiles with one term per activation (ops::offloaded_moe::WideA16::kA8), in place
+    // of expert-fp8-pair's two; the narrow jobs and CPU-served misses stay exact.
+    bool fp8_a8_experts_wide = false;
 };
 
 // router-mma's narrowest call: prefill chunks and walk calls, never decode or verification rounds.

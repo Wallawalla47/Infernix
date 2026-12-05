@@ -199,7 +199,11 @@ enum class ExpertActivation : std::uint8_t { kA4, kA16 };
 // stored (BF16), each weight exactly c * S in BF16, one FP32 chain per output over K's 16-element blocks in order, then
 // y = bf16(acc * 2^10 * alpha). A column's bits depend on neither the call's width, its other columns nor placement,
 // but are not the narrow kernels' (decode and verification keep kExact); its workspace is smaller than kExact's.
-enum class WideA16 : std::uint8_t { kExact, kA4Residual, kA4Residual3, kGgmlBf16, kLossless, kA8, kBf16 };
+// kA8 and kFp8Pair on a block-FP8 bank at Qwen4-35B-A3B's geometry (wide::fp8_shape; cuda/fp8_expert_a8.cuh): a call
+// of more than kMaxColumns columns runs its jobs of more than kMaxColumns columns on block-scaled FP8 tensor-core tiles
+// with each x and h value as MXFP8 terms (one under kA8, --a8-activations; two under kFp8Pair, the expert-fp8-pair
+// fast path), its narrower jobs and CPU-served misses exact; the workspace is kExact's plus the x term plane.
+enum class WideA16 : std::uint8_t { kExact, kA4Residual, kA4Residual3, kGgmlBf16, kLossless, kA8, kBf16, kFp8Pair };
 
 // The narrow route of 16-bit-activation experts (calls of at most kMaxColumns columns per expert:
 // decode and verification) and of the CPU engine: kExact, the exact limb arithmetic of §16.2.1;

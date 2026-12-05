@@ -547,8 +547,8 @@ void test_library() {
             check(!supports_option(fp8_model, "--expert-a4-activations") &&
                       !supports_option(fp8_model, "--a16-activations"),
                   "the FP8 35B's experts have no 4-bit activation route and already run 16-bit");
-            check(!supports_option(fp8_model, "--a8-activations"),
-                  "the FP8 35B has no 8-bit activation route (block-FP8 experts, BF16 dense projections)");
+            check(supports_option(fp8_model, "--a8-activations"),
+                  "the FP8 35B offers --a8-activations (its experts' wide jobs on MXFP8 tiles)");
         }
     }
 

@@ -12,13 +12,20 @@
 // bit-equal in every configuration. Calls of 40 and 300 columns run the tensor-core tiles for jobs
 // of more than 8 columns.
 //
-// `--bench [tokens] [35b]` times one layer's expert call of a prefill chunk (512 experts, top-10, every
-// record resident; with 35b, Qwen4-35B-A3B's geometry with 256 experts, top-8) instead.
+// `--bench [tokens] [35b] [a8|pair]` times one layer's expert call of a prefill chunk (512 experts, top-10, every
+// record resident; with 35b, Qwen4-35B-A3B's geometry with 256 experts, top-8; with a8 or pair, on the one- or
+// two-term MXFP8 wide route) instead.
+//
+// The MXFP8 wide routes (WideA16::kA8, --a8-activations: one term; WideA16::kFp8Pair, expert-fp8-pair: two) run calls
+// of 40 and 300 columns at both geometries, x with a hot channel (300x) and an all-zero 32-value group in every other
+// column: jobs of at most 8 columns (GPU or CPU-served) bit-equal to the exact expert, wider jobs against an FP64
+// oracle over the MXFP8 activations.
 
 #include "ops/op_family.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/fp8_block/fp8_exact.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 #include "ops/miss_service_count.h"
 #include "ops/op_tester.h"
 
@@ -135,6 +142,69 @@ std::vector<std::uint16_t> expert(const Geometry& g, const std::uint8_t* record,
     return y;
 }
 
+// ---- the MXFP8 wide routes (WideA16::kA8, kFp8Pair): MXFP8 activations, FP32 sums.
+
+double e4m3_signed(std::uint8_t c) {
+    const double v = static_cast<double>(canon::e4m3_value(c & 0x7FU));
+    return (c & 0x80U) != 0 ? -v : v;
+}
+
+// `terms` MXFP8 terms of n values (canon::mxfp8_group per 32, each term on what the previous left, in binary32),
+// decoded exactly: the activation values the route multiplies.
+std::vector<double> mxfp8_values(const std::uint16_t* v, int n, int terms) {
+    std::vector<double> out(static_cast<std::size_t>(n), 0.0);
+    for (int g = 0; g < n / 32; ++g) {
+        float rest[32];
+        for (int j = 0; j < 32; ++j) { rest[j] = canon::bf16_to_f32(v[32 * g + j]); }
+        for (int t = 0; t < terms; ++t) {
+            const canon::Mxfp8Group q = canon::mxfp8_group(rest);
+            const double scale        = std::ldexp(1.0, q.exponent == 0 ? -127 : static_cast<int>(q.exponent) - 127);
+            for (int j = 0; j < 32; ++j) {
+                const double value = e4m3_signed(q.code[j]) * scale;
+                out[static_cast<std::size_t>(32 * g + j)] += value;
+                rest[j] = static_cast<float>(static_cast<double>(rest[j]) - value); // exact
+            }
+        }
+    }
+    return out;
+}
+
+// One row in FP64 over MXFP8 activations: sum and absolute sum (the FP32 summation bound's scale).
+void row_a8(const std::uint8_t* codes, const std::uint16_t* tiles, const std::vector<double>& x, int k, double& sum,
+            double& magnitude) {
+    sum = magnitude = 0.0;
+    for (int j = 0; j < k; ++j) {
+        const double p = e4m3_signed(codes[j]) * static_cast<double>(canon::bf16_to_f32(tiles[j / T])) *
+                         x[static_cast<std::size_t>(j)];
+        sum += p;
+        magnitude += std::fabs(p);
+    }
+}
+
+// The 8-bit route's expert on the host in FP64 with its BF16 and MXFP8 boundaries: each output's FP64 value and
+// absolute sum (h from the oracle's own BF16 gate/up).
+void expert_a8(const Geometry& g, const std::uint8_t* record, const std::uint16_t* xv, int terms, double* y,
+               double* magnitude) {
+    const int H = g.H, I = g.I, kGateTiles = g.kGateTiles;
+    const std::size_t kGate = g.kGate;
+    const auto* s           = reinterpret_cast<const std::uint16_t*>(record + 3 * kGate);
+    const auto x            = mxfp8_values(xv, H, terms);
+    std::vector<std::uint16_t> h(static_cast<std::size_t>(I));
+    for (int i = 0; i < I; ++i) {
+        const std::uint16_t* tiles = s + (i / T) * (H / T);
+        double yg = 0, yu = 0, m = 0;
+        row_a8(record + static_cast<std::size_t>(i) * H, tiles, x, H, yg, m);
+        row_a8(record + kGate + static_cast<std::size_t>(i) * H, tiles + kGateTiles, x, H, yu, m);
+        h[static_cast<std::size_t>(i)] =
+            canon::swiglu_bf16(canon::f32_to_bf16_rn(static_cast<float>(yg)), canon::f32_to_bf16_rn(static_cast<float>(yu)));
+    }
+    const auto hx = mxfp8_values(h.data(), I, terms);
+    for (int r = 0; r < H; ++r) {
+        row_a8(record + 2 * kGate + static_cast<std::size_t>(r) * I, s + 2 * kGateTiles + (r / T) * (I / T), hx, I, y[r],
+               magnitude[r]);
+    }
+}
+
 // ---- the independent check of the scalar reference: a bignum sum of decoded values.
 
 // value * 2^(32 i) per limb; every added term < 2^56.
@@ -225,7 +295,10 @@ void check_reference(const Geometry& g, std::mt19937& rng) {
     check(bad == 0, what);
 }
 
-void run(const Geometry& g, int columns, std::mt19937& rng) {
+// `route` kA8 or kFp8Pair: an MXFP8 wide route: jobs of at most kMaxColumns columns, GPU or CPU-served, stay
+// bit-equal to the exact expert; wider jobs are checked against expert_a8 in FP64.
+void run(const Geometry& g, int columns, std::mt19937& rng, moe::WideA16 route = moe::WideA16::kExact) {
+    const bool a8 = route != moe::WideA16::kExact;
     const int H = g.H, I = g.I;
     const std::uint64_t kRecord = g.kRecord;
     constexpr int experts = 24, top_k = 4;
@@ -274,6 +347,15 @@ void run(const Geometry& g, int columns, std::mt19937& rng) {
 
     std::vector<std::uint16_t> x(static_cast<std::size_t>(H) * columns);
     for (auto& v : x) { v = canon::f32_to_bf16_rn(n(rng)); }
+    if (a8) {
+        // Real activations' shapes the MXFP8 groups meet: a hot channel 300x the others (its group's scale) and, in
+        // every other column, an all-zero group (a zero scale).
+        for (int t = 0; t < columns; ++t) {
+            std::uint16_t* col = &x[static_cast<std::size_t>(t) * H];
+            col[5]             = canon::f32_to_bf16_rn(300.0F * canon::bf16_to_f32(col[5]));
+            if (t % 2 == 0) { std::fill(col + 64, col + 96, std::uint16_t{0}); }
+        }
+    }
     auto* d_x = device_copy(x);
     std::vector<std::int32_t> ids(static_cast<std::size_t>(top_k) * columns);
     cuda_check(cudaMemcpy(ids.data(), d_ids, ids.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost), "cudaMemcpy");
@@ -292,13 +374,38 @@ void run(const Geometry& g, int columns, std::mt19937& rng) {
         for (unsigned w = 0; w < std::max(1U, std::thread::hardware_concurrency()); ++w) { threads.emplace_back(work); }
         for (auto& th : threads) { th.join(); }
     }
+    // The MXFP8 route's wide entries (an expert of more than kMaxColumns columns in a wide call) and their oracle.
+    const int terms = moe::wide::fp8_a8_terms(route);
+    std::vector<int> counts(experts, 0);
+    for (const std::int32_t e : ids) { ++counts[static_cast<std::size_t>(e)]; }
+    const auto wide_entry = [&](std::size_t i) {
+        return a8 && columns > moe::kMaxColumns && counts[static_cast<std::size_t>(ids[i])] > moe::kMaxColumns;
+    };
+    std::vector<double> a8_y, a8_magnitude;
+    if (a8) {
+        a8_y.assign(expected.size(), 0.0);
+        a8_magnitude.assign(expected.size(), 0.0);
+        std::atomic<int> next{0};
+        const auto work = [&] {
+            for (int i = next++; i < columns * top_k; i = next++) {
+                if (!wide_entry(static_cast<std::size_t>(i))) { continue; }
+                const int t = i / top_k;
+                expert_a8(g, host + ids[static_cast<std::size_t>(i)] * stride, &x[static_cast<std::size_t>(t) * H], terms,
+                          &a8_y[static_cast<std::size_t>(i) * H], &a8_magnitude[static_cast<std::size_t>(i) * H]);
+            }
+        };
+        std::vector<std::thread> threads;
+        for (unsigned w = 0; w < std::max(1U, std::thread::hardware_concurrency()); ++w) { threads.emplace_back(work); }
+        for (auto& th : threads) { th.join(); }
+    }
 
     const int max_jobs = std::min(experts, top_k * columns);
     std::uint8_t* d_staging = nullptr;
     cuda_check(cudaMalloc(&d_staging, pitch * 64), "cudaMalloc");
     void* d_workspace = nullptr;
+    const moe::WideA16 wide_a16 = route;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(g.shape, max_jobs, top_k * columns, columns,
-                                                                                  moe::ExpertActivation::kA16)),
+                                                                                  moe::ExpertActivation::kA16, wide_a16)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
     auto* d_scales = device_copy(scales);
@@ -349,6 +456,7 @@ void run(const Geometry& g, int columns, std::mt19937& rng) {
         source.activation   = moe::ExpertActivation::kA16;
         source.shape        = g.shape;
         source.frame_stride = pitch;
+        source.wide_a16     = wide_a16;
         source.ggml         = {.gate_up_format = QType::FP8_E4M3FN_B128,
                                .down_format    = QType::FP8_E4M3FN_B128,
                                .gate_row_bytes = static_cast<std::uint32_t>(H),
@@ -381,12 +489,45 @@ void run(const Geometry& g, int columns, std::mt19937& rng) {
         }
         std::vector<std::uint16_t> actual(expected.size());
         cuda_check(cudaMemcpy(actual.data(), d_out, actual.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "cudaMemcpy");
-        std::size_t bad = 0;
-        for (std::size_t i = 0; i < actual.size(); ++i) { bad += actual[i] != expected[i]; }
-        char what[192];
-        std::snprintf(what, sizeof what, "%s fp8 experts at %d columns, %s: %zu of %zu outputs differ", g.name, columns,
-                      config.name, bad, actual.size());
+        // Narrow entries (every entry off the 8-bit route) bit-equal to the exact expert. Wide entries on the 8-bit
+        // route: each output within 2 BF16 ulps of the FP64 oracle plus 2^-14 of its absolute sum (the FP32 sums'
+        // order), except outputs of entries whose h took a different code from a one-ulp gate/up difference (at most
+        // 1 % of them); their RMS error against the oracle rounded to BF16 (the route's output boundary, y =
+        // bf16_rn(total), through binary32) at most 1e-3 of the oracle's RMS. (Against the unrounded oracle the RMS is
+        // the BF16 rounding's own, about 1.7e-3, whatever the sums.)
+        std::size_t bad = 0, wide = 0, beyond = 0;
+        double err2 = 0.0, ref2 = 0.0, exact_err2 = 0.0;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const std::size_t entry = i / static_cast<std::size_t>(H);
+            if (!wide_entry(entry)) {
+                bad += actual[i] != expected[i];
+                continue;
+            }
+            ++wide;
+            const double ref = a8_y[i], got = static_cast<double>(canon::bf16_to_f32(actual[i]));
+            const double ulp = std::ldexp(1.0, std::max(std::ilogb(std::fabs(ref) + 1e-300), -126) - 7);
+            beyond += std::fabs(got - ref) > 2.0 * ulp + std::ldexp(a8_magnitude[i], -14);
+            const double rounded = static_cast<double>(canon::bf16_to_f32(canon::f32_to_bf16_rn(static_cast<float>(ref))));
+            err2 += (got - rounded) * (got - rounded);
+            ref2 += ref * ref;
+            const double exact = static_cast<double>(canon::bf16_to_f32(expected[i]));
+            exact_err2 += (got - exact) * (got - exact);
+        }
+        char what[256];
+        std::snprintf(what, sizeof what, "%s fp8 experts at %d columns, %s: %zu of %zu narrow outputs differ", g.name,
+                      columns, config.name, bad, actual.size() - wide);
         check(bad == 0, what);
+        if (a8) {
+            const double rms = ref2 > 0 ? std::sqrt(err2 / ref2) : 0.0;
+            std::snprintf(what, sizeof what,
+                          "%s fp8 mxfp8 (%d terms) at %d columns, %s: %zu wide outputs, %zu beyond the bound, RMS error %.2e of "
+                          "the BF16-rounded oracle's, %.2e of the exact route's output",
+                          g.name, terms, columns, config.name, wide, beyond, rms,
+                          ref2 > 0 ? std::sqrt(exact_err2 / ref2) : 0.0);
+            std::printf("%s\n", what);
+            check(columns <= moe::kMaxColumns || wide > 0, "the MXFP8 route's call has wide entries");
+            check(beyond * 100 <= wide && rms <= 1e-3, what);
+        }
     }
     cudaFree(d_out);
     cudaFree(d_scales);
@@ -410,7 +551,7 @@ void run(const Geometry& g, int columns, std::mt19937& rng) {
 // --bench: one prefill chunk of a real geometry (Flash-Next: 512 experts, top-10, 4,096 tokens: about 80
 // columns per expert; Qwen4-35B-A3B: 256 experts, top-8) with every record resident (16 random records
 // repeated), timed over repeated moe_experts calls.
-void bench(const Geometry& g, int experts, int top_k, int columns, std::mt19937& rng) {
+void bench(const Geometry& g, int experts, int top_k, int columns, std::mt19937& rng, moe::WideA16 route) {
     const int H = g.H, I = g.I;
     const std::uint64_t kRecord = g.kRecord;
     constexpr int distinct = 16, reps = 5;
@@ -446,8 +587,9 @@ void bench(const Geometry& g, int experts, int top_k, int columns, std::mt19937&
     for (auto& v : x) { v = canon::f32_to_bf16_rn(n(rng)); }
     auto* d_x = device_copy(x);
     void* d_workspace = nullptr;
+    const moe::WideA16 wide_a16 = route;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(g.shape, experts, top_k * columns, columns,
-                                                                                  moe::ExpertActivation::kA16)),
+                                                                                  moe::ExpertActivation::kA16, wide_a16)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
     auto* d_scales = device_copy(scales);
@@ -460,6 +602,7 @@ void bench(const Geometry& g, int experts, int top_k, int columns, std::mt19937&
     source.activation   = moe::ExpertActivation::kA16;
     source.shape        = g.shape;
     source.frame_stride = stride;
+    source.wide_a16     = wide_a16;
     source.ggml         = {.gate_up_format = QType::FP8_E4M3FN_B128, .down_format = QType::FP8_E4M3FN_B128,
                            .gate_row_bytes = static_cast<std::uint32_t>(H), .down_row_bytes = static_cast<std::uint32_t>(I),
                            .record_bytes = (kRecord + 15) / 16 * 16};
@@ -477,7 +620,9 @@ void bench(const Geometry& g, int experts, int top_k, int columns, std::mt19937&
     cuda_check(cudaEventElapsedTime(&ms, start, stop), "event");
     ms /= reps;
     const double macs = static_cast<double>(top_k) * columns * 3.0 * I * H;
-    std::printf("%s fp8 experts x %d tokens: %8.3f ms per layer call, %6.1f effective TOPS\n", g.name, columns, ms,
+    std::printf("%s fp8 experts%s x %d tokens: %8.3f ms per layer call, %6.1f effective TOPS\n", g.name,
+                route == moe::WideA16::kA8 ? " (mxfp8, 1 term)" : route == moe::WideA16::kFp8Pair ? " (mxfp8, 2 terms)" : "",
+                columns, ms,
                 2.0 * macs / (ms * 1e-3) / 1e12);
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
@@ -496,8 +641,15 @@ INFERNIX_OP_TEST(offloaded_moe_fp8) {
     const Geometry qwen4_35b  = geometry(moe::kQwen4_35BShape, "Qwen4-35B-A3B");
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         try {
-            const bool q35 = argc > 3 && std::strcmp(argv[3], "35b") == 0;
-            bench(q35 ? qwen4_35b : flash_next, q35 ? 256 : 512, q35 ? 8 : 10, argc > 2 ? std::atoi(argv[2]) : 4096, rng);
+            bool q35 = false;
+            moe::WideA16 route = moe::WideA16::kExact;
+            for (int i = 3; i < argc; ++i) {
+                q35 = q35 || std::strcmp(argv[i], "35b") == 0;
+                if (std::strcmp(argv[i], "a8") == 0) { route = moe::WideA16::kA8; }
+                if (std::strcmp(argv[i], "pair") == 0) { route = moe::WideA16::kFp8Pair; }
+            }
+            bench(q35 ? qwen4_35b : flash_next, q35 ? 256 : 512, q35 ? 8 : 10, argc > 2 ? std::atoi(argv[2]) : 4096, rng,
+                  route);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "bench: %s\n", e.what());
             return 1;
@@ -507,6 +659,9 @@ INFERNIX_OP_TEST(offloaded_moe_fp8) {
     for (const Geometry* g : {&flash_next, &qwen4_35b}) {
         check_reference(*g, rng);
         for (const int columns : {1, 3, 9, 40, 300}) { run(*g, columns, rng); }
+        for (const moe::WideA16 route : {moe::WideA16::kA8, moe::WideA16::kFp8Pair}) {
+            for (const int columns : {40, 300}) { run(*g, columns, rng, route); }
+        }
     }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d fp8 expert checks failed\n", g_failures);

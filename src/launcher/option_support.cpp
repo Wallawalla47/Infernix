@@ -151,10 +151,6 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (flag == "--expert-a4-activations") {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
-    // Qwen4-35B-A3B's 8-bit routes are its NVFP4 artifacts' (Dense8's wide Q8 dense projections, the bit-exact
-    // artifact's prompt experts on two A4 terms); the FP8 artifact's block-FP8 experts and BF16 dense projections have
-    // none (models::qwen4_exp::a8_activation_routes), so its start would refuse the option.
-    if (flag == "--a8-activations" && model.family == "qwen4-35b-a3b") { return qwen4_35b_nvfp4(model); }
     if (flag == "--a16-activations") { return takes_a16(model); }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:

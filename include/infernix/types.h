@@ -303,9 +303,16 @@ enum class FastPath : std::uint8_t {
     // Every prefill call of an admitted problem takes it whatever its width (a token's bits do not depend on the
     // call); decode and verification keep the exact route.
     Q8DualInt8,
+    // Qwen4-35B-A3B FP8 (block-FP8 routed experts): in prompt calls an expert's job of more than eight columns runs on
+    // FP8 tensor cores (block-scaled E4M3 x E4M3 MMA, FP32 sums per 128-value weight scale tile) with each activation
+    // (x, and h between the projections) as two MXFP8 terms per 32 values (E4M3 codes under a power-of-two scale, the
+    // second encoding what the first left), instead of the exact integer limb tiles. Narrow jobs and CPU-served misses
+    // stay exact, so a column's bits depend on its expert's column count in the call, which grouped prompts share;
+    // decode and verification keep the exact route.
+    ExpertFp8Pair,
 };
 
-inline constexpr std::array<FastPath, 44> kFastPaths{
+inline constexpr std::array<FastPath, 45> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -317,7 +324,7 @@ inline constexpr std::array<FastPath, 44> kFastPaths{
     FastPath::BatchedA8ResidualDecode, FastPath::BatchedA8SubsetDecode,
     FastPath::SingleColumnDecode,
     FastPath::ExpertA4Residual,    FastPath::ExpertA4Residual3,
-    FastPath::ExpertA4ResidualDecode,
+    FastPath::ExpertA4ResidualDecode, FastPath::ExpertFp8Pair,
     FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
     FastPath::AdaptiveMtp,         FastPath::AdaptiveDFlash,
     FastPath::DFlash2Pairs,        FastPath::DFlash2Rows,
@@ -377,6 +384,7 @@ inline constexpr std::array<FastPath, 44> kFastPaths{
     case FastPath::PromptPv16: return "prompt-pv16";
     case FastPath::PromptInt8Scores: return "prompt-int8-scores";
     case FastPath::Q8DualInt8: return "q8-dual-int8";
+    case FastPath::ExpertFp8Pair: return "expert-fp8-pair";
     }
     return "unknown";
 }

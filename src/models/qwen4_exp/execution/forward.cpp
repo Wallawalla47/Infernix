@@ -292,7 +292,10 @@ ops::offloaded_moe::ExpertActivation Forward::expert_call_activation(const MoePa
 
 ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) const {
     // --a8-activations' wide route (GGUF and NVFP4 W4A16 banks, beside their 8-bit narrow route) takes a call of
-    // more than 128 columns first. The A4 residual routes exist for NVFP4 W4A16 banks only; their layouts carry no
+    // more than 128 columns first. A block-FP8 bank's prompt calls (eager chunks) run their wide jobs on MXFP8 tiles,
+    // their narrow ones exact: one term under --a8-activations, else two under expert-fp8-pair; decode and
+    // verification calls keep the exact 16-bit route (the owner's rule, 2026-12-05: --a8-activations changes prompts
+    // only). The A4 residual routes exist for NVFP4 W4A16 banks only; their layouts carry no
     // x limbs, which the GGUF and block-FP8 wide routes read, so another bank keeps the exact layout whatever the
     // flag. ggml-bf16-prefill takes a GGUF bank's wide jobs in prefill calls onto the BF16 stage-decode tiles.
     const QType format   = p.bank->planes.gate_up_format;
@@ -306,7 +309,10 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     // banks takes it (ForwardFastPaths::expert_b16_prompt), whose calls have no CPU or fetch channel.
     const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && nvfp4_a16 &&
                             ops::offloaded_moe::b16_shape(p.bank->shape());
-    return fast_.a8_experts_wide && (ggml_bank || nvfp4_a16) ? ops::offloaded_moe::WideA16::kA8
+    const bool fp8_prompt = format == QType::FP8_E4M3FN_B128 && eager_chunk_;
+    return (fast_.a8_experts_wide && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
+               ? ops::offloaded_moe::WideA16::kA8
+           : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
            : fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL
                ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
                                              : ops::offloaded_moe::WideA16::kA4Residual)

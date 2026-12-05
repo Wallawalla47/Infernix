@@ -658,6 +658,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::PromptPv16:
     case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
     case FastPath::Q8DualInt8: return false;       // Qwen4-35B-A3B's Q8 dense projections only
+    case FastPath::ExpertFp8Pair: return false;    // Qwen4-35B-A3B FP8's block-FP8 experts only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive
     // (adaptive-speculation selected), see ExecutionSchedule::adaptive_mtp. A fixed --draft-tokens N
     // drafts N.

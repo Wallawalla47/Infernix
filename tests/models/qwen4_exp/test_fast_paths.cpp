@@ -763,6 +763,44 @@ int main() {
             bx.apply(three);
             failures += check(three.expert_a4_terms == 3, "--a8-activations keeps expert-a4-residual3's three terms");
         }
+        // expert-fp8-pair: Qwen4-35B-A3B FP8's block-FP8 prompt experts on two MXFP8 terms, by default. The bit-exact
+        // NVFP4 35B shares its registry entries (the same dense and KV kernels) but not its banks, and Flash-Next's FP8
+        // import (2,560 wide) has no such tiles. --a8-activations takes one term instead; --reproducible keeps the
+        // exact limbs (a coupling path).
+        {
+            q::Config q35_fp8         = fp8_import;
+            q35_fp8.text.hidden_size  = 2048;
+            q::Config bitexact        = model(QType::BF16, true, QType::NVFP4_MUL, 0);
+            bitexact.text.hidden_size = 2048;
+            const q::FastPathSelection fp8_paths = q::select_fast_paths(q35_fp8, false, int8);
+            failures += check(fp8_paths.configuration.fp8_experts && fp8_paths.selected(FastPath::ExpertFp8Pair) &&
+                                  fp8_paths.forward().expert_fp8_pair && !fp8_paths.request_invariant(),
+                              "expert-fp8-pair runs by default on the FP8 35B and couples requests");
+            failures += check(!q::select_fast_paths(bitexact, false, int8).selected(FastPath::ExpertFp8Pair) &&
+                                  !q::select_fast_paths(fp8_import, false, int8).selected(FastPath::ExpertFp8Pair),
+                              "expert-fp8-pair: neither the bit-exact NVFP4 35B nor Flash-Next's FP8 import");
+            infernix::EngineOptions asked = int8;
+            asked.fast_path_candidates    = {FastPath::ExpertFp8Pair};
+            failures += check(refusal(bitexact, asked).find("does not apply") != std::string::npos &&
+                                  refusal(fp8_import, asked).find("does not apply") != std::string::npos &&
+                                  refusal(q35_fp8, asked).empty(),
+                              "--fast-path expert-fp8-pair is refused off the FP8 35B");
+            infernix::EngineOptions off = int8;
+            off.fast_path_exclusions    = {FastPath::ExpertFp8Pair};
+            failures += check(!q::select_fast_paths(q35_fp8, false, off).selected(FastPath::ExpertFp8Pair) &&
+                                  refusal(bitexact, off).find("not selected") != std::string::npos,
+                              "--no-fast-path expert-fp8-pair: off on the FP8 35B, refused where it is not selected");
+            infernix::EngineOptions reproducible = int8;
+            reproducible.fast_paths              = false;
+            failures += check(!q::select_fast_paths(q35_fp8, false, reproducible).selected(FastPath::ExpertFp8Pair),
+                              "--reproducible keeps the FP8 35B's prompt experts exact");
+            // --a8-activations: the one-term flag beside the pair's (the Forward takes one term first).
+            const q::A8Routes fp8_a8 = q::a8_activation_routes(q35_fp8, fp8_paths);
+            auto flags               = fp8_paths.forward();
+            fp8_a8.apply(flags);
+            failures += check(fp8_a8.fp8_experts_wide && flags.fp8_a8_experts_wide && flags.expert_fp8_pair,
+                              "--a8-activations on the FP8 35B sets its one-term route");
+        }
         // q8-dual-int8: Qwen4-35B-A3B's Q8 dense only, a prefill route, coupling nothing (every prefill call of an
         // admitted problem takes it whatever its width).
         {

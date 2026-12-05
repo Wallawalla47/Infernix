@@ -157,23 +157,47 @@ request decoded at 171.9-173.4 tok/s against 116.1-118.8 plain, and 294.9-405.9 
 Against an FP64 reference of the model (the checkpoint's own weights, CPU), on 48 tokens: the last position's logits
 KL 1.45e-5, the same top token. The router meets near-ties on such text (its 8th and 9th experts within 0.04
 logits), where the reference and Infernix can pick different experts; with Infernix's routes given to the reference,
-the logits' KL was 4.75e-8. Perplexity has not been measured on this artifact yet.
+the logits' KL was 4.75e-8.
+
+Perplexity on Infernix's perplexity corpus (quick set: one stream per domain, 261,161 scored tokens, 4,096-token
+windows at a 2,048-token stride), INT8 KV, the FP8 n-gram table, against this artifact with exact prompt experts
+(`--no-fast-path expert-fp8-pair`) as the reference (2026-12-05):
+
+| Artifact and route | Perplexity | KL divergence from the reference | Same top token |
+|---|---:|---:|---:|
+| this artifact, exact prompt experts (the reference) | 4.7094 | | |
+| **this artifact, default (`expert-fp8-pair` in prompts)** | **4.7109** | 0.0114 | 96.1 % |
+| this artifact, `--a8-activations` | 4.7053 | 0.0182 | 95.0 % |
+| [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix), default | 4.7198 | | |
+
+Tiny differences grow along 4,096-token windows: two precise routes differ by a KL of about 0.018 on these texts (the
+NVFP4 artifact's default against its own lossless route: 0.0184), so a KL of this size is not by itself a sign of a
+less precise route.
 
 ## Routes and precision
 
-- **Default:** the routed experts run Qwen's FP8 weights on 16-bit activations with exact sums; every other
-  projection runs its BF16 weights. Requests decoding together draft together, and are preempted and replayed under
-  KV pressure; these request-coupling paths are fast paths, so a request's output can depend on the requests beside
-  it.
+- **Default:** the routed experts run Qwen's FP8 weights on 16-bit activations; every other projection runs its BF16
+  weights. In prompts, an expert's calls of more than 8 tokens take `expert-fp8-pair`: each activation as two MXFP8
+  terms (an E4M3 code under a power-of-two scale per 32 values, the second holding what the first left) on FP8
+  tensor cores, with FP32 sums; those expert calls run 2.1-2.2x faster, so a 16,384-token prompt prefills 47 % faster
+  (16.4k against 11.1k tok/s with exact sums; a 4,096-token prompt 1.4 %, INT8 KV, 2026-12-05). Decode,
+  draft verification, narrower calls and the experts served from RAM by the CPU keep exact sums. Requests decoding
+  together draft together, and are preempted and replayed under KV pressure; these request-coupling paths are fast
+  paths, so a request's output can depend on the requests beside it.
 - **`--reproducible`:** deterministic and request-invariant: a request's output never depends on other requests
-  (several requests at once decode without drafting there).
+  (exact expert sums in prompts too; several requests at once decode without drafting there).
+- **`--a8-activations`** (opt-in, 8-bit): one MXFP8 term per activation in those prompt calls in place of two. Against
+  the exact prompt route a 16,384-token prompt prefilled 74 % faster (19.4k against 11.1k tok/s; 18 % faster than
+  the default's two terms) and a 4,096-token prompt 2.5 % faster (1.2 %), with the KL in [Quality](#quality). Decode
+  stays 16-bit.
 - **`--lossless`:** every operation correctly rounded (text, `--kv-dtype bf16`, no drafter; much slower): the
   output depends only on the request, the artifact and the n-gram table.
 - **Ablation:** `--ablate FILE` and `--dynamic-ablation on` (a sidecar's cut applied only to the requests its gate
   sends to it) run on this artifact as on the NVFP4 ones; no sidecar has been fitted for this model yet
   ([Ablation sidecars](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md#ablation-sidecars)).
-- Not supported yet: 4-bit (`--expert-a4-activations`) and 8-bit (`--a8-activations`) expert activations, LoRA
-  adapters, tree verification.
+- Not supported: 4-bit expert activations (`--expert-a4-activations`): the FP4 tensor-core rate needs both operands in
+  FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. Not supported yet: LoRA adapters, tree
+  verification.
 
 ## What is stored
 

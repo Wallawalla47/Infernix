@@ -33,8 +33,17 @@ struct FastPathConfiguration {
     bool a4_experts      = false;
     KvCacheStorage kv    = KvCacheStorage::Int8Group64;
     std::uint32_t hidden = kFlashNextHidden; // the model geometry, by its hidden width
+    // Block-FP8 routed experts (the official FP8 imports), for applicability only: the registry's entries name no
+    // expert format and match on the four fields above (same_kernels). A path that changes an expert format's
+    // kernels gates on the format in fast_path_applies (expert-fp8-pair: block-FP8 banks; the expert-a4-residual
+    // routes act on NVFP4 banks only where they run).
+    bool fp8_experts     = false;
 
     bool operator==(const FastPathConfiguration&) const = default;
+    // The registry's key: every field but fp8_experts.
+    [[nodiscard]] bool same_kernels(const FastPathConfiguration& other) const noexcept {
+        return dense == other.dense && a4_experts == other.a4_experts && kv == other.kv && hidden == other.hidden;
+    }
 };
 
 // For example "Q8 dense, 4-bit expert activations, int8 KV".
@@ -113,10 +122,14 @@ struct A8Routes {
     // 8-bit class; ops::offloaded_moe::WideA16::kA4Residual), where no expert-a4-residual path already gives them
     // terms: both artifacts' defaults run them on 16-bit activations (BF16 tensor cores).
     bool a4r_experts_prefill = false;
+    // Prompt calls: Qwen4-35B-A3B FP8's block-FP8 experts, their jobs of more than eight columns on MXFP8 tensor-core
+    // tiles, one E4M3 code per activation under a power of two per 32 (ops::offloaded_moe::WideA16::kA8; their narrow
+    // jobs and CPU-served misses stay exact), in place of expert-fp8-pair's two terms or the exact limb tiles.
+    bool fp8_experts_wide = false;
 
     [[nodiscard]] bool any() const noexcept {
         return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
-               q8_dense_prefill || a4r_experts_prefill;
+               q8_dense_prefill || a4r_experts_prefill || fp8_experts_wide;
     }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;

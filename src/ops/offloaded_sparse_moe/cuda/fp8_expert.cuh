@@ -515,9 +515,13 @@ __global__ void __launch_bounds__(fp8t::kThreads, 3)
     }
 }
 
+#include "ops/offloaded_sparse_moe/cuda/fp8_expert_a8.cuh"
+
 // One pass of a block-FP8 bank's experts (the call's x was encoded by launch_encode_x_ggml).
 // `entries` is the call's entry count when the call is wide (planned by launch_plan_ggml), else 0:
-// then the narrow kernels skip the jobs of more than kMaxColumns columns, which the tiles compute.
+// then the narrow kernels skip the jobs of more than kMaxColumns columns, which the tiles compute: the exact limb
+// tiles, or under the MXFP8 wide routes (WideA16::kA8, --a8-activations: one term; WideA16::kFp8Pair,
+// expert-fp8-pair: two) fp8_expert_a8.cuh's MXFP8 tiles.
 void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                             const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                             const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
@@ -545,6 +549,11 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
                                     flags, base, static_cast<const std::uint16_t*>(h_plane), outputs, phase, narrow_max));
         if (entries == 0) { return; }
         const unsigned tile_bound = static_cast<unsigned>(jobs + (entries + kGgmlTileColumns - 1) / kGgmlTileColumns);
+        if (moe::wide::fp8_a8_route(source.wide_a16)) {
+            launch_tiles_fp8_a8<G>(moe::wide::fp8_a8_terms(source.wide_a16), dispatch, top_k, job_records, base, jobs,
+                                   layout, outputs, tile_bound, stream);
+            return;
+        }
         gate_up_tile_fp8<G><<<dim3(G::kIntermediate / 16, tile_bound, 2), fp8t::kThreads, 0, stream>>>(
             layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, base,
             jobs, h_plane);
