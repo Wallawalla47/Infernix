@@ -34,10 +34,17 @@ namespace infernix::models::qwen4_exp::detail {
 namespace pc = runtime::prefix_cache;
 
 void ProgramImpl::init_ablation(std::uint64_t& allocated) {
+    if (options_.ablation_gate == nullptr) { return; }
+    // A causal scoring Program under the option scores every window on the stock model: its lane bytes stay 0, so
+    // every prompt call runs the plain injects (Forward::cut_call_for), and no request is gated.
+    if (options_.causal_scoring) {
+        allocate(gate_lanes_, plan_.gate_lanes, allocated);
+        gate_lanes_.fill(0);
+        gate_lanes_host_.assign(options_.max_concurrency, 0);
+        return;
+    }
     gate_ = options_.ablation_gate;
-    if (gate_ == nullptr) { return; }
-    if (c_.lossless || options_.causal_scoring || options_.gate_open_token < 0 || options_.gate_user_token < 0 ||
-        options_.gate_end_token < 0) {
+    if (c_.lossless || options_.gate_open_token < 0 || options_.gate_user_token < 0 || options_.gate_end_token < 0) {
         throw std::logic_error("Qwen4Exp: --dynamic-ablation needs a generation Program off the lossless route and the "
                                "chat template's message tokens");
     }

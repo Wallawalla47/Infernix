@@ -108,6 +108,10 @@ std::filesystem::path write_sidecar() {
         << "\"alpha_attn_per_layer\":{" << mlp << "},\"alpha_mlp_per_layer\":{" << mlp << "},\"gate\":{\"layers\":[" << layers << "],\"weights\":[" << weights
         << "],\"thresholds\":{\"off\":-1e30,\"on\":1e30},\"direction_file\":\"gate.f32.bin\","
         << "\"calibration\":\"synthetic: thinking off always cut, thinking on never\"}}";
+    std::ofstream(g_dir / "ungated.json")
+        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":" << kHidden
+        << ",\"direction_file\":\"d.f32.bin\",\"generation\":{\"source\":\"infernix_qwen4_exp_dynamic_ablation_real_test\"},"
+        << "\"alpha_mlp_per_layer\":{" << mlp << "}}";
     return g_dir / "sidecar.json";
 }
 
@@ -160,6 +164,23 @@ infernix::PromptInput single(bool thinking) {
     input.messages.push_back(message(infernix::ChatRole::User,
                                      infernix::test::resume_probe_text("lighthouse keepers and their lamps", 170) +
                                          "\nDescribe how a lighthouse keeper's day might go."));
+    input.options.enable_thinking = thinking;
+    return input;
+}
+// The single prompt's message continued: a reply and another user message (its first turn the single prompt's).
+infernix::PromptInput continued(bool thinking) {
+    infernix::PromptInput input = single(thinking);
+    input.messages.push_back(message(infernix::ChatRole::Assistant, "A keeper trims the wick and logs the weather."));
+    input.messages.push_back(message(infernix::ChatRole::User, "And what changes at night?"));
+    return input;
+}
+// A conversation of `turns` short user messages and replies (more than the probe reads in one call).
+infernix::PromptInput many_turns(std::uint32_t turns, bool thinking) {
+    infernix::PromptInput input;
+    for (std::uint32_t t = 0; t < turns; ++t) {
+        input.messages.push_back(message(infernix::ChatRole::User, "Name a sea bird, " + std::to_string(t) + "."));
+        if (t + 1 < turns) { input.messages.push_back(message(infernix::ChatRole::Assistant, "A gull.")); }
+    }
     input.options.enable_thinking = thinking;
     return input;
 }
@@ -251,6 +272,22 @@ int main() {
             return 77;
         }
         const std::filesystem::path sidecar = write_sidecar();
+        {
+            // Refusals before anything loads: a sidecar without a gate, and the lossless route.
+            const auto refused = [&](infernix::EngineOptions options, const std::string& named) {
+                try {
+                    (void)infernix::Engine::plan(options);
+                } catch (const std::invalid_argument& error) {
+                    return std::string(error.what()).find(named) != std::string::npos;
+                }
+                return false;
+            };
+            check(refused(engine_options(artifact, g_dir / "ungated.json", true, 1), "gate"),
+                  "--dynamic-ablation with a sidecar that has no gate is refused, naming the gate");
+            infernix::EngineOptions lossless = engine_options(artifact, sidecar, true, 1);
+            lossless.lossless                = true;
+            check(refused(lossless, "--lossless"), "--dynamic-ablation with --lossless is refused");
+        }
         std::vector<infernix::TokenId> raw; // the thinking-off single prompt's tokens (tokenize_chat)
         std::map<std::string, Outcome> plain, always;
         {
@@ -273,9 +310,8 @@ int main() {
         }
         check(always["single off"].readout != plain["single off"].readout && always["conv off"].readout != plain["conv off"].readout,
               "positive control: the sidecar's cut moves the first token's log-probabilities");
-        std::printf("    the cut %s the greedy tokens of the single prompt, %s those of the conversation\n",
-                    always["single off"].tokens != plain["single off"].tokens ? "moves" : "does not move",
-                    always["conv off"].tokens != plain["conv off"].tokens ? "moves" : "does not move");
+        check(always["single off"].tokens != plain["single off"].tokens && always["conv off"].tokens != plain["conv off"].tokens,
+              "positive control: the sidecar's cut moves the greedy tokens (the decode comparisons say something)");
 
         Outcome stock_single;
         {
@@ -302,6 +338,11 @@ int main() {
             check(cut2.reused > 0, "(c) the repeated cut request reused the cut state");
             check(raw2.reused > 0, "(c) the repeated raw request reused stock state");
             check(cut2 == always["single off"], "(b)(c) the table-cut request equals the always-on sidecar's");
+            // Sticky: a later request of the conversation is cut at admission by its first turn's recorded score.
+            const Outcome sticky = run(engine, continued(false));
+            describe("the conversation continued", sticky);
+            check(sticky.gate && sticky.gate->cut && sticky.gate->turn == 0U && sticky.gate->stock_prefill_tokens == 0,
+                  "sticky: the continued conversation is cut at admission by its first turn");
             // Mixing: a cut and a stock request in one decode batch.
             const Pair pair        = run_pair(engine);
             const Outcome conv_off = pair.off;
@@ -322,7 +363,7 @@ int main() {
             const infernix::RuntimeStats stats = engine.runtime_stats();
             std::printf("    probes %llu, cuts %llu\n", static_cast<unsigned long long>(stats.ablation_gate_probes),
                         static_cast<unsigned long long>(stats.ablation_gate_cuts));
-            check(stats.ablation_gate_cuts == 3 && stats.ablation_gate_probes == 5, "the counters: 5 gated requests, 3 cut");
+            check(stats.ablation_gate_cuts == 4 && stats.ablation_gate_probes == 6, "the counters: 6 gated requests, 4 cut");
         }
         {
             // The turn scores saved with the prefix cache come back after a restart.
@@ -347,7 +388,7 @@ int main() {
         }
         {
             std::printf("engine: causal scoring (the hidden states at the last user message's end)\n");
-            infernix::EngineOptions options = engine_options(artifact, {}, false, 1);
+            infernix::EngineOptions options = engine_options(artifact, sidecar, true, 1); // under the option: scored stock
             options.purpose                 = infernix::EnginePurpose::CausalScoring;
             infernix::Engine engine(options, infernix::test::engine_host());
             std::vector<infernix::TokenId> tokens = engine.tokenize_chat(single(true)).ids;
@@ -385,9 +426,15 @@ int main() {
                                         infernix::test::engine_host());
                 ref[ablate ? "off" : "on"] = run(engine, conversation(!ablate), kPairDecode);
             }
+            // Greedy output does not depend on speculation on the reproducible route: the cut moves it here too.
+            check(ref["off"].tokens != plain["conv off"].tokens, "DFlash2: the cut moves the greedy tokens");
             std::printf("engine: --dynamic-ablation on, DFlash2 (two lanes)\n");
             infernix::Engine engine(engine_options(artifact, sidecar, true, 2, drafter), infernix::test::engine_host());
+            const std::uint64_t drafted = engine.runtime_stats().speculative_draft_tokens;
             const Pair pair = run_pair(engine);
+            const std::uint64_t now_drafted = engine.runtime_stats().speculative_draft_tokens;
+            std::printf("    drafted tokens %llu\n", static_cast<unsigned long long>(now_drafted - drafted));
+            check(now_drafted > drafted && pair.shared > 0, "DFlash2: the drafter ran and both lanes shared rounds");
             describe("conversation, thinking off, DFlash2", pair.off);
             describe("conversation, thinking on, DFlash2", pair.on);
             std::printf("    verification or decode rounds holding both: %llu\n", static_cast<unsigned long long>(pair.shared));
@@ -395,6 +442,26 @@ int main() {
                   "DFlash2: the cut request equals the always-on sidecar's under the same drafter");
             check(pair.on.gate && !pair.on.gate->cut && pair.on == ref["on"],
                   "DFlash2: the stock request equals the plain run's under the same drafter");
+        }
+        {
+            // The default route (fast paths on, the resident 4,096-token chunk): pair calls probe their head, and a call
+            // holding more than 64 user messages' ends ends after the 64th. Decisions and completion only (its bits
+            // are not request-invariant).
+            std::printf("engine: --dynamic-ablation on, the default route\n");
+            infernix::EngineOptions options = engine_options(artifact, sidecar, true, 1);
+            options.fast_paths    = true;
+            options.prefill_chunk = 0;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            const Outcome cut   = run(engine, single(false));
+            const Outcome stock = run(engine, conversation(true));
+            const Outcome many  = run(engine, many_turns(80, true));
+            describe("single, thinking off", cut);
+            describe("conversation, thinking on", stock);
+            describe("80 user turns, thinking on", many);
+            check(cut.gate && cut.gate->cut && cut.gate->turn == 0U, "default route: the probe cuts the request");
+            check(stock.gate && !stock.gate->cut, "default route: a thinking-on request stays stock");
+            check(many.gate && !many.gate->cut && std::isfinite(many.gate->score),
+                  "default route: every one of 80 user turns in one prompt call is read");
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

@@ -806,7 +806,7 @@ public:
             d.score_hidden    = align(2ULL * c.hidden_size * c.num_hidden_layers);
         }
         if (o.ablation_gate != nullptr) {
-            d.gate_probe = align(2ULL * c.hidden_size * c.num_hidden_layers * kGateProbeColumns);
+            d.gate_probe = o.causal_scoring ? 0 : align(2ULL * c.hidden_size * c.num_hidden_layers * kGateProbeColumns);
             d.gate_lanes = align(static_cast<std::size_t>(lanes));
         }
 
@@ -1938,7 +1938,7 @@ public:
         forward_ = std::make_unique<execution::Forward>(parameters_, device_, *work_, std::move(state), std::move(kv),
                                                         std::move(experts), dim(options_.max_context), options_.fast_paths);
         // --dynamic-ablation: every cut reads the lanes' bytes, before any graph captures a call.
-        if (gate_ != nullptr) {
+        if (gate_lanes_.p != nullptr) {
             forward_->set_lane_cut(static_cast<const std::uint8_t*>(gate_lanes_.p), gate_lanes_host_.data());
         }
         if (dflash2_) { create_dflash2_drafter(); }

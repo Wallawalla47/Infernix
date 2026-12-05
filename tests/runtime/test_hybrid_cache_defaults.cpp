@@ -283,12 +283,13 @@ int main() {
                                   frontend.grammar_cache_bytes + frontend.media_cache_bytes + frontend.media_live_bytes,
                               "with vision the plan also counts the media caches");
         }
-        // The prefill chunk defaults per model: 16,384 for Qwen3.8-Flash-Next, whose ladder keeps
-        // the 4,096-token chunk's spacing (max(4096, 2 * 4096) and max(1024, 4096)), and 1,024
-        // for Qwen3.5 (ladder max(4096, 2 * 1024), gap max(1024, 1024)).
+        // The prefill chunk defaults per model: a Qwen4Exp artifact's is decided at its start by its experts'
+        // residency (16,384 offloaded, 4,096 resident; construct_qwen4_exp), so normalization leaves it 0, and its
+        // ladder keeps the 4,096-token chunk's spacing (max(4096, 2 * 4096) and max(1024, 4096)); 1,024 for Qwen3.5
+        // (ladder max(4096, 2 * 1024), gap max(1024, 1024)).
         const EngineOptions qwen4_options =
             normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
-        failures += check(qwen4_options.prefill_chunk == 16384U && qwen4.hybrid.tap_ladder_tokens == 8192U &&
+        failures += check(qwen4_options.prefill_chunk == 0U && qwen4.hybrid.tap_ladder_tokens == 8192U &&
                               qwen4.hybrid.tap_min_gap_tokens == 4096U,
                           "Qwen3.8-Flash-Next prefill chunk or ladder defaults are wrong");
         failures += check(normalize_engine_options(options).prefill_chunk == 1024U &&

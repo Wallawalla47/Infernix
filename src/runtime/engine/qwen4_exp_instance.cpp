@@ -424,8 +424,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;
     // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): Qwen4-35B-A3B's generation Program gates its requests
-    // with the sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded). A causal
-    // scoring Engine scores every window on the stock model.
+    // with the sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal
+    // scoring Program scores every window on the stock model (its lane bytes stay 0).
     if (options.dynamic_ablation) {
         if (plan.config().text.architecture_name != "Qwen4MoeForCausalLM") {
             throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only, not " +
@@ -440,7 +440,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             throw std::invalid_argument("--dynamic-ablation on needs a sidecar with a gate (" + ablate->path.string() +
                                         " has none; tools/ablate's gate command adds one, docs/ablate.md)");
         }
-        if (options.purpose == EnginePurpose::Generation) { program_options.ablation_gate = &*ablate->sidecar.gate; }
+        program_options.ablation_gate = &*ablate->sidecar.gate;
     }
     if (resident_experts) {
         // The resident expert mode: the experts are read in place, so no offload service runs.
@@ -937,6 +937,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (program_options.ablation_gate != nullptr) {
         const auto& gate               = *instance->model->ablate()->sidecar.gate;
         program_options.ablation_gate  = &gate;
+        if (options.purpose != EnginePurpose::Generation) {
+            report(options, DiagnosticLevel::Info, "--dynamic-ablation on: causal scoring scores every window on the stock model");
+        }
+    }
+    if (program_options.ablation_gate != nullptr && options.purpose == EnginePurpose::Generation) {
+        const auto& gate = *program_options.ablation_gate;
         char line[320];
         std::snprintf(line, sizeof(line),
                       "--dynamic-ablation on: each request runs on the stock model unless its gate score (%zu layer(s), "
