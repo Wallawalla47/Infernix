@@ -202,6 +202,12 @@ infernix_add_test(infernix_qwen4_exp_call_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_call_plan.cpp"
   LIBRARIES infernix_model_runtime)
 
+# --dynamic-ablation's host pieces (host only): the gate score against an FP64 oracle, the decision table, its saved
+# bytes, the cut's prefix-cache tag and Qwen4-35B-A3B's user turn ends.
+infernix_add_test(infernix_qwen4_exp_dynamic_ablation_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_ablation.cpp"
+  LIBRARIES infernix_model_runtime)
+
 # What a pause leaves in the prefix cache, as pause_replay_tokens prices it (host only).
 infernix_add_test(infernix_qwen4_exp_prefix_pause_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_pause.cpp"
@@ -283,6 +289,16 @@ infernix_add_test(infernix_qwen4_exp_ablate_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ablate_real.cpp"
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_qwen4_exp_ablate_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
+# --dynamic-ablation on Qwen4-35B-A3B (docs/ablate.md#dynamic-ablation), reproducible route, a synthetic gate split by
+# form: stock requests keep the plain run's bits, cut ones (probed or decided by the table) the always-on sidecar's,
+# beside each other in one decode batch; raw (stock) and templated (cut) requests of the same tokens never share
+# cached state; the reported score equals the FP64 sum over the scoring Engine's hidden states at the user turn's end.
+infernix_add_test(infernix_qwen4_exp_dynamic_ablation_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_ablation_real.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_qwen4_exp_dynamic_ablation_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+  LABELS "gpu;real" TIMEOUT 3600)
 
 # Startup capture (candidates §23 NU-04; tests turn it off through testing::set_startup_capture): the graph set captured at startup against
 # capture at first use, plain, MTP and DFlash2 (INFERNIX_QWEN4_DFLASH2): reproducible-route ids equal, and no graph

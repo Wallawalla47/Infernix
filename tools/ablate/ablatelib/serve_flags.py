@@ -73,6 +73,12 @@ RULES: dict[str, Rule] = {
     # Qwen3.5 dense and Inkling 2: the adapted model is the one production serves, so the direction and every trial are
     # measured on its activations (--ablate cuts each lane's write with the adapter's term in it).
     "--lora": Rule(CARRY, "the adapter is part of the model production serves"),
+    # Unlike --lora (carried), a loop adapter cannot be carried: infernix-serve refuses --ablate together with
+    # --loop-adapter (docs/looped-qwen.md), so no trial engine would start. The other three only tune the adapter.
+    "--loop-adapter": Rule(REFUSE, "infernix-serve refuses --ablate together with --loop-adapter"),
+    "--loop-passes": Rule(REFUSE, "a setting of --loop-adapter, which infernix-serve refuses with --ablate"),
+    "--loop-cd-omega": Rule(REFUSE, "a setting of --loop-adapter, which infernix-serve refuses with --ablate"),
+    "--loop-default-passes": Rule(REFUSE, "a setting of --loop-adapter, which infernix-serve refuses with --ablate"),
     "--claude-code-prompt": Rule(DROP, _TRAFFIC),
     "--ngram-volume": Rule(CARRY, "the model's n-gram embedding volume"),
     "--ngram-residency": Rule(CARRY, _MEMORY),

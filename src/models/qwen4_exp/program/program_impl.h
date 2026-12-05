@@ -19,6 +19,7 @@
 #include "core/tensor.h"
 #include "core/vram_budget.h"
 #include "core/weight_view.h"
+#include "models/ablate/gate.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "models/qwen3_5/program/ngram_tree.h"
@@ -100,6 +101,43 @@ struct ConstraintPlan {
     std::uint64_t serial = 0; // unique per planned request: a lane's uploaded sets name their plan
 };
 
+// --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp): one user message's end in a prompt (the
+// <|im_end|> closing a <|im_start|>user message), with the decision table's key of the prompt through it.
+struct GateTurn {
+    std::uint32_t position = 0;
+    std::uint64_t key      = 0;
+};
+
+// A request's gate (--dynamic-ablation), as planned from the decision table and then carried by its lane and a pause.
+// `turns`: the ends of the prompt's user messages, ascending (none for a prompt the gate never reads: raw tokens, no
+// user message, the Engine's next-turn history pass, which runs stock). A request is cut when the highest of its turns'
+// scores reaches its form's threshold. The table holds, per turn, the highest score of the turns through it: the turns
+// before `first` are known (their highest is `max`); those from `first` on are probed in order by the stock prefill.
+struct AblationGate {
+    enum class State : std::uint8_t { Off, Undecided, Stock, Cut };
+    State state = State::Off; // Off: not gated (the option is off, or the gate does not read this prompt)
+    std::vector<GateTurn> turns;
+    std::size_t first = 0;
+    double max        = -std::numeric_limits<double>::infinity();
+    bool thinking     = true;              // the form whose threshold applies (thinking off, or any other effort)
+    std::optional<std::uint32_t> trigger;  // the first turn at the threshold (none: an entry before it is gone)
+    // The positions the stock pass computed past the reused prefix before the probe cut it, and those the cut pass
+    // computed (AblationGateDecision::stock_prefill_tokens, cut_prefill_tokens).
+    std::uint32_t stock_tokens = 0, cut_tokens = 0;
+    // The cut pass's positions below this one were computed again below the frontier the Engine was told of
+    // (PrefillProgress::recut_prompt_tokens); 0 outside a cut pass that followed a stock one.
+    std::uint32_t recut_below = 0;
+    // The prompt keyed for the cut (its blocks and snapshots apart from the stock model's): set once the request is cut.
+    std::shared_ptr<const qwen3_5::PreparedPromptData> cut_prompt;
+
+    [[nodiscard]] bool cut() const noexcept { return state == State::Cut; }
+    [[nodiscard]] bool undecided() const noexcept { return state == State::Undecided && first < turns.size(); }
+    // The next user message's end the stock pass still probes (a source past it would skip its column).
+    [[nodiscard]] std::optional<std::uint32_t> limit() const noexcept {
+        return undecided() ? std::optional<std::uint32_t>(turns[first].position) : std::nullopt;
+    }
+};
+
 struct BasePlanImpl {
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
@@ -110,6 +148,7 @@ struct BasePlanImpl {
     bool reuse              = false; // the prefix cache may resume and publish this request
     std::shared_ptr<const VisionAdmission> vision;
     std::shared_ptr<const PreparedPrompt> prompt; // the request's prompt, moved in by plan_request
+    AblationGate ablation; // --dynamic-ablation: the gate as the decision table left it at planning
 };
 
 // The copy-on-write source of a resume (design §19.3.1, rule MR6): the snapshot's tail page (the
@@ -397,11 +436,16 @@ struct DeviceLayout {
     // and its targets, log-probabilities and distributions, and the last prompt token's hidden states
     // (BF16 [H, layers], ScoreOptions::prompt_hidden_states) (ProgramImpl::causal_score).
     std::size_t score_residuals = 0, score_logits = 0, score_logits16 = 0, score_io = 0, score_hidden = 0;
+    // --dynamic-ablation: the gate probe's hidden states (BF16 [H, layers, kGateProbeColumns]) and the lanes' cut bytes.
+    std::size_t gate_probe = 0, gate_lanes = 0;
     ProgramDevicePlan bytes;
 };
 
 // Causal scoring's logits tile: 64 columns of FP32 logits (64 MB at 248,320 rows).
 inline constexpr std::int32_t kScoreTileColumns = 64;
+// --dynamic-ablation: the user messages' ends one prompt call probes at most (a call holding more reads the first
+// kGateProbeColumns and warns: each needs the call's columns in a prompt of at least ~6 tokens a message).
+inline constexpr std::int32_t kGateProbeColumns = 64;
 // The tile's I32/FP32 words: targets and their log-probabilities, then top ids and log-probabilities
 // and candidate ids and log-probabilities of up to kMaximumScoreTopTokens per column.
 inline constexpr std::size_t kScoreIoWords =
@@ -505,6 +549,7 @@ struct ResumeStateImpl {
     std::uint64_t cpu_served_at_admission = 0;
     NgramVolume::Counters ngram;
     GateTraffic gate;
+    AblationGate ablation; // --dynamic-ablation: the request's gate (its decision survives the pause)
 };
 
 // A pair call's head (ProgramImpl::pair_step): its columns and the promotions its own call starts. Outside the class
@@ -599,6 +644,10 @@ public:
         // routed to each (layer, expert); [layers][experts], allocated on first use.
         std::vector<std::uint32_t> prompt_uses;
         std::uint32_t prompt_counted = 0;
+        // --dynamic-ablation (dynamic_ablation.cpp): the request's gate, and the plan it was bound with (the cut pass
+        // selects its source as a binding would).
+        AblationGate ablation;
+        std::shared_ptr<const BasePlanImpl> ablation_base;
     };
 
     // Everything the Program allocates on the device besides the expert frames; validates the
@@ -755,6 +804,10 @@ public:
             d.score_logits16  = o.bf16_logits ? align(2ULL * c.vocab_size * kScoreTileColumns) : 0;
             d.score_io        = align(4ULL * kScoreIoWords);
             d.score_hidden    = align(2ULL * c.hidden_size * c.num_hidden_layers);
+        }
+        if (o.ablation_gate != nullptr) {
+            d.gate_probe = o.causal_scoring ? 0 : align(2ULL * c.hidden_size * c.num_hidden_layers * kGateProbeColumns);
+            d.gate_lanes = align(static_cast<std::size_t>(lanes));
         }
 
         // The workspace arena (the forward pass, sampling, draft acceptance and the drafter) covers
@@ -947,7 +1000,7 @@ public:
                (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
                (o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) + constraint_bytes(lanes, W) +
                grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_logits16 +
-               d.score_io + d.score_hidden;
+               d.score_io + d.score_hidden + d.gate_probe + d.gate_lanes;
         // A resident residency holds only its tables (no route log or landing frames).
         b.residency            = o.resident_experts ? 4ULL * c.num_hidden_layers * c.moe.experts
                                                     : ExpertResidency::table_bytes(expert_layout(c), d.columns);
@@ -1283,6 +1336,7 @@ public:
             allocate(score_hidden_, plan_.score_hidden, allocated);
             score_host_ = PinnedHostBuffer(plan_.score_io);
         }
+        init_ablation(allocated);
         constraint_host_.assign(static_cast<std::size_t>(lanes * max_width_), -1);
         publish_pinned_word(gate_ready(), 0); // pinned memory starts undefined; 0 is never a round's word
         publish_pinned_word(commit_gate_ready(), 0);
@@ -1883,6 +1937,10 @@ public:
         }
         forward_ = std::make_unique<execution::Forward>(parameters_, device_, *work_, std::move(state), std::move(kv),
                                                         std::move(experts), dim(options_.max_context), options_.fast_paths);
+        // --dynamic-ablation: every cut reads the lanes' bytes, before any graph captures a call.
+        if (gate_lanes_.p != nullptr) {
+            forward_->set_lane_cut(static_cast<const std::uint8_t*>(gate_lanes_.p), gate_lanes_host_.data());
+        }
         if (dflash2_) { create_dflash2_drafter(); }
         if (free_after_frames) {
             // What startup takes from the device after the frames' sizing, before the graphs (the sizing planned for
@@ -1950,6 +2008,7 @@ public:
         base->positions = positions;
         base->pages     = (positions + kPagedKVPageSize - 1) / kPagedKVPageSize;
         base->prompt = std::make_shared<const PreparedPrompt>(std::move(prompt));
+        ablation_plan(*base, qwen3_5::PreparedPromptAccess::view(*base->prompt), options);
         return RequestBasePlan(std::move(base));
     }
 
@@ -1990,7 +2049,10 @@ public:
             out.cached_block_tokens = selection->cached_tokens;
             if (selection->snapshot) {
                 // Items inside the reused prefix are not encoded again (design §19.3.2).
-                if (impl->vision && selection->frontier > 0) { impl->vision = plan_vision(data, selection->frontier); }
+                // An undecided --dynamic-ablation request keeps every item: a cut pass may start below its source.
+                if (impl->vision && selection->frontier > 0 && !base.ablation.undecided()) {
+                    impl->vision = plan_vision(data, selection->frontier);
+                }
                 out.reused_tokens = selection->frontier;
                 out.reuse_path    = reuse_path_for(prefix_->index().snapshot(*selection->snapshot).kind);
             }
@@ -2009,7 +2071,7 @@ public:
         const BasePlanImpl& b  = *base.impl_;
         ResumeStateImpl* resume = paused ? paused->impl_.get() : nullptr;
         const std::uint32_t maximum_frontier = resume ? resume->target : UINT32_MAX;
-        const auto& prompt     = qwen3_5::PreparedPromptAccess::view(*b.prompt);
+        const auto& prompt     = keyed_prompt(b, resume); // a cut request's keys are the cut's
         const bool over_ledger = resume && resume->generated && prefix_ && b.reuse;
         const auto& data       = over_ledger ? ledger_of(prompt, *resume) : prompt;
         std::vector<SourceCandidate> out;
@@ -2092,7 +2154,11 @@ public:
         kv_busy();
         refit_chunk_for_binding(q.vision ? q.vision->window.lease_bytes : 0U);
         const BasePlanImpl& b = *base.impl_;
-        const auto& data      = qwen3_5::PreparedPromptAccess::view(*b.prompt);
+        ResumeStateImpl* paused = resume != nullptr ? resume->impl_.get() : nullptr;
+        const auto& data      = keyed_prompt(b, paused); // a cut request's keys are the cut's
+        const bool cut        = paused != nullptr && paused->ablation.state != AblationGate::State::Off
+                                    ? paused->ablation.cut()
+                                    : b.ablation.cut();
         std::optional<PrefixSelection> selection;
         BindingStage stage = BindingStage::Taking;
         const BindingFailureGuard guard(*this, index, selection, stage);
@@ -2143,7 +2209,7 @@ public:
             lane.prefix.reuse  = q.summary.publish_continuation;
             lane.prefix.hashes = data.block_hashes;
             lane.prefix.extras = data.block_extras;
-            lane.prefix.trailing_extra = prefix_trailing_extra(data);
+            lane.prefix.trailing_extra = ablation_trailing_extra(data, cut);
             lane.prefix.hints  = data.tap_hints.hints;
             lane.prefix.exclusions = prefix_exclusions(data);
             // Make room before reserving: an elastic pool grows only for what eviction cannot free, so
@@ -2180,6 +2246,12 @@ public:
             lane.reservation    = std::move(*reservation);
             lane.prefix.reused  = selection->frontier;
             lane.calls          = selection->plan.ends;
+            // A cut request takes no snapshot inside its prompt's first block (keyed by its tokens alone).
+            if (cut) {
+                std::erase_if(lane.prefix.taps, [](const runtime::prefix_cache::PlannedTap& tap) {
+                    return tap.position < runtime::prefix_cache::kBlockTokens;
+                });
+            }
         } else {
             if (pool_->available_pages() < q.pages) { (void)grow_kv(q.pages); }
             auto reservation = pool_->reserve(q.pages);
@@ -2268,6 +2340,7 @@ public:
             restore_request(lane, *resume->impl_);
             lane.counted_tokens = resume->impl_->counted;
         }
+        ablation_bind(lane, index, b, paused);
         transaction_lane_ = index;
         replaying_        = false;
         ++revision_;
@@ -2303,6 +2376,7 @@ public:
         r.cpu_served_at_admission = lane.cpu_served_at_admission;
         r.ngram                   = lane.ngram;
         r.gate                    = lane.gate;
+        r.ablation                = lane.ablation;
         r.follow                  = lane.prefix.follow;
         r.lineage_echo            = lane.prefix.lineage_echo;
     }
@@ -2331,6 +2405,7 @@ public:
         lane.cpu_served_at_admission = r.cpu_served_at_admission;
         lane.ngram                   = r.ngram;
         lane.gate                    = r.gate;
+        lane.ablation                = r.ablation;
         // Its resume point is an endpoint by kind only: the lineage is what the first binding found.
         lane.prefix.follow           = r.follow;
         lane.prefix.lineage_echo     = r.lineage_echo;
@@ -2351,7 +2426,7 @@ public:
         Lane& lane = lanes_[index];
         kv_busy();
         refit_chunk_for_binding(0U);
-        const auto& prompt = qwen3_5::PreparedPromptAccess::view(*b.prompt);
+        const auto& prompt = keyed_prompt(b, &r); // a cut request's keys are the cut's
         const qwen3_5::PreparedPromptData& ledger = ledger_of(prompt, r);
         const std::uint32_t pages = binding_pages(b, r.target + 1U);
         std::optional<PrefixSelection> selection;
@@ -2401,7 +2476,7 @@ public:
             lane.prefix.reuse          = b.reuse;
             lane.prefix.hashes         = ledger.block_hashes;
             lane.prefix.extras         = prompt.block_extras;
-            lane.prefix.trailing_extra = prefix_trailing_extra(prompt);
+            lane.prefix.trailing_extra = ablation_trailing_extra(prompt, r.ablation.cut());
             lane.prefix.hints.clear();
             lane.prefix.exclusions = prefix_exclusions(prompt);
             const bool room_possible = binding_room_possible(index, selection->need);
@@ -2481,6 +2556,7 @@ public:
         lane.constraint_round.clear();
         lane.epoch = ++next_epoch_;
         restore_request(lane, r);
+        ablation_bind(lane, index, b, &r);
         CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(gate_stats_.p) + kGateStatsBytes * index, 0, kGateStatsBytes,
                                    device_.stream));
         lane.extent      = b.positions;
@@ -2805,6 +2881,7 @@ public:
                 ", state " + std::to_string(lane.state_tokens) + ", prompt end " + std::to_string(lane.prefill_end) + ")");
         }
         fit_calls_to_cache();
+        ablation_fit_call(lane);
         if (const std::size_t end = walk_span_end(lane, index); end > lane.next_call) {
             walk_begin(lane, index, end);
             return walk_step(lane, index, start);
@@ -2838,6 +2915,8 @@ public:
             stage_sequence(index, begin, width, lane.history, !rows_behind);
         }
         const auto chunk = stage_mtp_chunk(lane, index, begin, width);
+        // --dynamic-ablation: the call reads the gate at the user messages' ends it holds (ablation_arm).
+        const bool probing = ablation_probe(lane, begin, width) != 0;
         // A resumed lane's first call waits per layer for its restore; any call waits per layer for
         // a copy-out of this lane's state still in flight (design §19.3.1).
         next_waits_ = prefix_waits(lane);
@@ -2861,6 +2940,14 @@ public:
         lane.state_tokens += static_cast<std::uint32_t>(width);
         if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
         prefix_after_prefill_call(lane, index, last);
+        // The probe decides before anything is sampled: a cut request prefills its prompt again with the cut.
+        if (probing && ablation_decide(lane, index)) {
+            // The stock call's routes reach the residency as any prompt call's (the stream is synchronized).
+            trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
+                        static_cast<std::uint32_t>(begin));
+            apply_prompt_routes(lane, width, promotions);
+            return ablation_restarted(lane, index, start);
+        }
         // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
         if (last && lane.vision) { vision_release(lane); }
         if (!last) {
@@ -2953,6 +3040,7 @@ public:
         PrefillProgress out;
         out.summary                 = prefill_summary(lane);
         out.processed_prompt_tokens = tokens;
+        out.recut_prompt_tokens     = ablation_recut(lane, begin, width);
         out.complete                = last;
         out.capacity_released       = !last && leases_returnable();
         // A tap lands a copy time after the unit that took it: the unit that sees it published says so, the
@@ -3477,6 +3565,7 @@ public:
             }
             out.timings           = timings(lanes_[index]);
             out.speculative       = lanes_[index].speculative;
+            out.ablation_gate     = ablation_decision(lanes_[index]);
             out.constrained_draws = std::move(lanes_[index].constraint_trace);
             if (residency_) {
                 const auto& s = residency_->stats();
@@ -3534,6 +3623,7 @@ public:
             const auto index = lane_of(sequence);
             out.timings      = timings(lanes_[index]);
             out.speculative  = lanes_[index].speculative;
+            out.ablation_gate = ablation_decision(lanes_[index]);
             // A consistent abort (no unit in flight) leaves an endpoint a resend resumes from; inside
             // a layer walk the layers are at different positions, so it leaves none. A published lane
             // has already published its endpoint.
@@ -3719,7 +3809,7 @@ private:
     std::uint64_t pinned_buffer_bytes() const noexcept {
         std::uint64_t bytes = 0;
         for (const PinnedHostBuffer* buffer :
-             {&score_host_, &nonfinite_flags_, &unpackable_flags_, &grammar_host_, &io_host_, &host_sampled_, &host_configs_,
+             {&score_host_, &gate_probe_host_, &nonfinite_flags_, &unpackable_flags_, &grammar_host_, &io_host_, &host_sampled_, &host_configs_,
               &pair_host_, &penalty_host_, &constraint_pinned_, &tree_host_, &device_error_, &walk_host_, &mtp_host_,
               &dflash_host_, &spec_host_, &gate_host_, &commit_gate_host_, &flush_host_}) {
             bytes += buffer->size();
@@ -5038,6 +5128,9 @@ private:
         lane.prompt.reset();
         lane.constraint_round.clear();
         lane.constraint_trace.clear();
+        lane.ablation = {};
+        lane.ablation_base.reset();
+        try { set_lane_cut(index, false); } catch (...) {}
         lane.phase        = Phase::Free;
         lane.state_tokens = 0;
         lane.prefill_end  = 0;
@@ -6194,6 +6287,7 @@ private:
         fb.stream        = streamed;
         fb.stream_whole  = streamed && tier_losses() == tier_losses_at_span_;
         fb.split         = streamed && split_call_;
+        if (batch == 1 && !decode_round && verify == nullptr) { ablation_arm(fb); } // --dynamic-ablation's probe
         // Decode and verification rounds export their final residuals for the MTP catch-up.
         const std::int32_t cols = batch * width;
         if (mtp_ && chunk == nullptr) { fb.residual_out = Tensor(mtp_residuals_.p, DType::BF16, {width_, cols}); }
@@ -7951,9 +8045,80 @@ private:
         }
         fb.hidden_out    = Tensor(score_hidden_.p, DType::BF16,
                                   {static_cast<std::int32_t>(c_.hidden_size), static_cast<std::int32_t>(c_.num_hidden_layers)});
-        fb.hidden_column = static_cast<std::int32_t>(score_hidden_position_ - begin);
-        fb.hidden_rows   = &score_hidden_rows_;
+        score_hidden_column_ = static_cast<std::int32_t>(score_hidden_position_ - begin);
+        fb.hidden_columns    = {&score_hidden_column_, 1};
+        fb.hidden_rows       = &score_hidden_rows_;
     }
+    std::int32_t score_hidden_column_ = 0; // set_hidden_capture's call column
+
+    // ---- --dynamic-ablation (dynamic_ablation.cpp; docs/ablate.md#dynamic-ablation) ----
+    // The gate (null without the option), the decision table, the lanes' cut bytes (device, and the host copy the
+    // Forward reads for eager calls) and the probe's hidden states (device rows, their pinned copy and row counts).
+    const artifact::AblateSidecar::Gate* gate_ = nullptr;
+    ablate::GateTable gate_table_;
+    DeviceBuffer gate_lanes_, gate_probe_;
+    std::vector<std::uint8_t> gate_lanes_host_;
+    PinnedHostBuffer gate_probe_host_{1};
+    std::vector<std::uint8_t> gate_probe_rows_;
+    std::vector<std::int32_t> gate_probe_columns_; // the armed call's probe columns (ablation_probe)
+    std::uint64_t gate_split_calls_ = 0; // prompt calls ablation_fit_call ended early
+    void init_ablation(std::uint64_t& allocated);
+    // The ends of the prompt's user messages with their table keys (none for a prompt without one).
+    [[nodiscard]] std::vector<GateTurn> gate_turns(const qwen3_5::PreparedPromptData& prompt) const;
+    // At planning: the request's gate from the table (`options`: its form, and whether the gate reads it at all).
+    void ablation_plan(BasePlanImpl& base, const qwen3_5::PreparedPromptData& prompt,
+                       const runtime::ResolvedExecutionOptions& options);
+    // The prompt keyed for the cut: its block extras tagged (ablate::cut_extras), its block hashes over them.
+    [[nodiscard]] std::shared_ptr<const qwen3_5::PreparedPromptData> cut_prompt(const qwen3_5::PreparedPromptData& prompt) const;
+    // The prompt a binding of `base` (with `resume`, a paused request's decision) selects and publishes under: the cut
+    // one for a cut request, else the stock one.
+    [[nodiscard]] const qwen3_5::PreparedPromptData& keyed_prompt(const BasePlanImpl& base, ResumeStateImpl* resume);
+    // The key generated blocks after `prompt` carry (prefix_trailing_extra), tagged for a cut request.
+    [[nodiscard]] static std::uint64_t ablation_trailing_extra(const qwen3_5::PreparedPromptData& prompt, bool cut);
+    // At binding: the lane takes the request's gate (a paused request's own) and its cut byte.
+    void ablation_bind(Lane& lane, std::uint32_t index, const BasePlanImpl& base, const ResumeStateImpl* resume);
+    void set_lane_cut(std::uint32_t index, bool cut);
+    // Whether a source at `frontier` may serve a request with gate `g` (an undecided one's next user message's end
+    // must be computed; a cut one takes no snapshot inside its prompt's first block, whose key is its tokens alone).
+    [[nodiscard]] static bool ablation_source_allowed(const AblationGate& g, std::uint32_t frontier) noexcept;
+    // Whether the lane's pending user messages' ends lie in positions [begin, end).
+    [[nodiscard]] static bool ablation_pending_in(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept;
+    // Arms the probe of the lane's pending user messages' ends in the call over positions [begin, begin + width)
+    // (gate_probe_columns_); returns how many. ablation_arm then sets them on the call's batch.
+    std::size_t ablation_probe(const Lane& lane, std::int32_t begin, std::int32_t width);
+    // Before a prompt unit: a planned call holding more than kGateProbeColumns unread user messages' ends ends after
+    // the kGateProbeColumns-th (only then does the option change a prompt's call plan).
+    void ablation_fit_call(Lane& lane);
+    void ablation_arm(execution::ForwardBatch& batch);
+    // After the armed call: synchronizes the stream, reads each probed turn's score into the table and decides the
+    // lane (Cut once a score reaches the threshold, Stock once its last turn is read). Returns whether it was cut.
+    bool ablation_decide(Lane& lane, std::uint32_t index);
+    // A request its probe cut, in place: its stock pass's pins and pages go (its blocks and snapshots stay the cache's:
+    // the stock model's state), its keys become the cut's, its state the deepest cut state the prefix cache holds for
+    // the prompt (or a root start) with its lane's byte on, and it prefills its prompt again from there. Returns the
+    // prompt positions the Engine was told of that the cut pass starts below (PrefillProgress::rewound_prompt_tokens).
+    std::uint32_t ablation_restart(Lane& lane, std::uint32_t index);
+    // The progress of the prompt unit whose probe cut the request: no position the Engine counts, those it was told of
+    // that the cut pass starts below taken back (ablation_restart), and the time the unit took.
+    PrefillProgress ablation_restarted(Lane& lane, std::uint32_t index, Clock::time_point start) {
+        PrefillProgress out;
+        out.summary               = prefill_summary(lane);
+        out.rewound_prompt_tokens = ablation_restart(lane, index);
+        out.capacity_released     = leases_returnable();
+        out.snapshot_published    = prefix_publications_observed();
+        out.timing.submit_host_ns = elapsed_ns(start);
+        lane.prefill_ns += out.timing.submit_host_ns;
+        return out;
+    }
+    // A prompt unit over [begin, begin + width) of a cut pass: its positions below the prompt frontier the request was
+    // admitted at (PrefillProgress::recut_prompt_tokens), counting its positions into cut_tokens.
+    std::uint32_t ablation_recut(Lane& lane, std::int32_t begin, std::int32_t width);
+    [[nodiscard]] std::optional<AblationGateDecision> ablation_decision(const Lane& lane) const;
+    // The table as the prefix cache file keeps it (empty without the option), and back.
+    [[nodiscard]] std::vector<std::byte> ablation_scores() const;
+    void take_ablation_scores(std::span<const std::byte> bytes) noexcept;
+    // The last user message's end of a templated prompt (ScoreOptions::hidden_states_at_last_user_end), or none.
+    [[nodiscard]] std::optional<std::uint32_t> last_user_end(const qwen3_5::PreparedPromptData& prompt) const;
 
 public:
     ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options);

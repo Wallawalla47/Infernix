@@ -229,6 +229,9 @@ public:
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
+    // Rendered by the chat template (Engine::prepare), not raw tokens (prepare_tokens): --dynamic-ablation's gate
+    // reads it (ResolvedExecutionOptions::templated_thinking).
+    bool templated = false;
     Value value;
 };
 
@@ -680,8 +683,9 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
             throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
         }
         const PromptPreparationStats preparation = prepared.preparation_stats();
-        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(info, preparation, sampling_mode,
-                                                                     std::move(prepared)));
+        auto impl       = std::make_unique<PreparedPrompt::Impl>(info, preparation, sampling_mode, std::move(prepared));
+        impl->templated = true;
+        return PreparedPrompt(std::move(impl));
     });
 }
 
@@ -760,6 +764,12 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     if (options.prompt_hidden_states && impl_->options.lossless) {
         throw std::invalid_argument("score_tokens prompt_hidden_states is not offered on the lossless route");
     }
+    // The last user message's end is found by Qwen4-35B-A3B's Program (its gate's turn ends); the Program refuses
+    // another Qwen4Exp artifact's prompt, and the other families have no such readout.
+    if (options.hidden_states_at_last_user_end &&
+        !std::holds_alternative<std::unique_ptr<Impl::Qwen4ExpScoringCore>>(impl_->core)) {
+        throw std::invalid_argument("score_tokens hidden states at the last user message's end are Qwen4-35B-A3B's only");
+    }
     const bool hidden_states          = options.prompt_hidden_states;
     const bool argmax_only = options.argmax_only;
     bool argmax_by_top_k   = false;
@@ -834,6 +844,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
 
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
+    if (prompt.impl_->templated) {
+        resolved_options.execution.templated_thinking = prompt.impl_->summary.starts_in_reasoning;
+    }
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
     const auto in_domain = [&](TokenId id) {
         return id >= 0 && static_cast<std::uint64_t>(id) < impl_->model_metadata.vocab_size;

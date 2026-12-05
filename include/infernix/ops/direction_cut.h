@@ -5,6 +5,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace infernix::ops {
 
 // One lane's cut (--ablate, docs/ablate.md): a unit direction and its strength at one layer. Inactive (no direction,
@@ -12,6 +14,13 @@ namespace infernix::ops {
 struct DirectionCut {
     const float* direction = nullptr; // FP32 [H] on the device, unit length
     float alpha            = 0.0F;
+    // --dynamic-ablation's lane switch (null: every column is cut). With it, column t belongs to sequence t / width of
+    // the call, whose state slot is slots[t / width] (I32, device), and is cut only when lane_on[slot] (U8, one byte a
+    // lane, device) is non-zero; a column whose byte is 0 gets the plain inject's bits. Both are read after the kernel's
+    // programmatic wait, so a CUDA Graph replays them as the stream last wrote them.
+    const std::uint8_t* lane_on = nullptr;
+    const std::int32_t* slots   = nullptr;
+    std::int32_t width          = 1;
 
     [[nodiscard]] bool active() const noexcept { return direction != nullptr && alpha != 0.0F; }
 };
@@ -31,7 +40,10 @@ struct DirectionCut {
  *
  * Supported domain:
  *   H a multiple of 8, at most 4096; S in [1, 4]; K in [1, 16]; alpha finite in (0, 4]; no column mask. An inactive
- *   cut runs hyper_connection_inject / moe_combine_inject unchanged.
+ *   cut runs hyper_connection_inject / moe_combine_inject unchanged. With a lane switch (DirectionCut::lane_on):
+ *   width >= 1 and slots holding a valid lane index for every sequence t / width of the call; a column whose lane's
+ *   byte is 0 is injected uncut: residual = bf16(residual + inject * y), the plain inject's arithmetic and bits (the
+ *   combine's y formed as moe_combine_inject's), and a column whose byte is non-zero gets the cut above.
  *
  * Numeric:
  *   c and the cut value are FP32; the cut value is not rounded before the inject, so each residual element keeps the

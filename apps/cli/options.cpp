@@ -430,7 +430,7 @@ std::string usage_text(const char* argv0) {
            "  --ablate FILE            apply an ablation sidecar at runtime: its sidecar.json,\n"
            "                           the direction file beside it; every model; refused\n"
            "                           with --lossless (docs/ablate.md)\n"
-           "  --dynamic-ablation on|off  on (Inkling 2, a sidecar with a gate): the prompt runs\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; gated): the prompt runs\n"
            "                           on the stock model unless the gate, read at the end of one\n"
            "                           of its user messages, sends it to the cut; off (default):\n"
            "                           --ablate cuts every request (docs/ablate.md)\n"

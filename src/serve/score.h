@@ -32,8 +32,10 @@ struct ScoreRequest {
     std::string continuation;
     // The top_k most probable next tokens per scored position, in [0,kMaximumScoreTopTokens].
     std::uint32_t top_k = 0;
-    // Every layer's hidden state at the prompt's last token (ScoreOptions::prompt_hidden_states).
+    // Every layer's hidden state at the prompt's last token (ScoreOptions::prompt_hidden_states), or with
+    // "hidden_states_position": "last_user_end" at its last user message's end (hidden_states_at_last_user_end).
     bool hidden_states = false;
+    bool hidden_states_at_last_user_end = false;
 };
 
 struct ScoredAlternative {

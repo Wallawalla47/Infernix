@@ -29,7 +29,7 @@ The fit (the recipe of the published Inkling 2 Mini gate; docs/ablate-fitting.md
   it (relative), so at most rank - 1 calibration prompts of that form fall below.
 
 Where the gate cannot apply, a default (export, auto, choose) leaves it out and says why (progress.json's "gate"); the
-gate command (strict) refuses instead: a model other than Inkling 2 (--dynamic-ablation is Inkling 2's), no default
+gate command (strict) refuses instead: a model other than Inkling 2 and Qwen4-35B-A3B (--dynamic-ablation's), no default
 layers for the model's depth and none given, a layer that does not separate the recordings, fewer calibration prompts
 than the rank.
 """
@@ -46,7 +46,7 @@ import numpy as np
 from . import datasets as DS
 from . import gatedata as GD
 from . import sidecar as SC
-from .engine import is_inkling
+from .engine import supports_gate
 from .run import replace_file, write_json
 
 GATE_FILE = "gate.f32.bin"
@@ -56,8 +56,10 @@ UNIT_TOLERANCE = 1e-5    # the engine's check (artifact/ablate_sidecar.cpp)
 MARGIN = 1e-6            # relative: a threshold's distance below the rank-th score
 DEFAULT_RANK = 4
 # Default layers by the model's depth: Inkling 2 Mini (24 layers) 9-21, chosen by a sweep fixed before it was computed
-# (2026-11-30, docs/ablate-fitting.md#the-gate). Another depth needs --gate-layers.
-DEFAULT_LAYERS = {24: (9, 21)}
+# (2026-11-30, docs/ablate-fitting.md#the-gate). Qwen4-35B-A3B (40 layers) 15-35: Inkling's span by proportion
+# (9/24 and 21/24 of the depth, 15/40 and 35/40), NOT yet measured on the 35B. The layers are /v1/score hidden-state
+# rows (the gate reads exactly those rows). Another depth needs --gate-layers.
+DEFAULT_LAYERS = {24: (9, 21), 40: (15, 35)}
 
 
 class Skip(Exception):
@@ -216,8 +218,8 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
     does not apply, {"state": "skipped", "reason"} (strict: SystemExit instead). `before_engine` is called before the
     scoring engine starts (a command's check that the card is free); `progress(message)` as prompts are recorded."""
     try:
-        if not is_inkling(run.production.artifact):
-            raise Skip("--dynamic-ablation is implemented for Inkling 2 only")
+        if not supports_gate(run.production.artifact):
+            raise Skip("--dynamic-ablation is implemented for Inkling 2 and Qwen4-35B-A3B only")
         if rank < 1:
             raise Skip(f"--rank {rank}: give at least 1")
         layers = list(layers) if layers else default_layers(run)

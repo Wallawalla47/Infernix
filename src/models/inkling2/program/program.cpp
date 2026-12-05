@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/content_hash.h"
+#include "models/ablate/gate.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/layout.h"
@@ -2507,23 +2508,9 @@ private:
         if (!p || *p < lane.processed || *p >= lane.processed + chunk) { return std::nullopt; }
         return *p - lane.processed;
     }
-    // A probe's score: for each gate layer in order, its row's dot with the layer's BF16 output summed in FP64 in index
-    // order (each product exact), times its weight, added in FP64 (tools/ablate's calibration computes the same sums).
+    // A probe's score (models/ablate/gate.h).
     [[nodiscard]] double gate_score(const std::uint16_t* rows) const {
-        double score = 0.0;
-        for (std::size_t i = 0; i < gate_->layers.size(); ++i) {
-            const float* d          = gate_->direction.data() + i * c_.hidden_size;
-            const std::uint16_t* x  = rows + i * c_.hidden_size;
-            double dot              = 0.0;
-            for (std::uint32_t h = 0; h < c_.hidden_size; ++h) {
-                const std::uint32_t bits = std::uint32_t{x[h]} << 16U;
-                float v                  = 0.0F;
-                std::memcpy(&v, &bits, sizeof(v));
-                dot += static_cast<double>(d[h]) * static_cast<double>(v);
-            }
-            score += gate_->weights[i] * dot;
-        }
-        return score;
+        return ablate::gate_score(*gate_, rows, c_.hidden_size);
     }
     // The decisions of the lanes the call just run probed (lane lanes[s]'s row at gate_row(s)): the stream is
     // synchronized, each lane's gate committed (Cut when its score reaches the threshold). Returns how many were cut.
@@ -2572,19 +2559,10 @@ private:
                                                           "the request runs on the stock model"});
         }
     }
-    // A Cut block key's extra: the frontend's (image keys, 0 without images) mixed with the cut's tag, so a cut request's
-    // blocks and snapshots are never a stock request's and the reverse (splitmix64's finalizer).
-    static std::uint64_t cut_extra(std::uint64_t extra) noexcept {
-        std::uint64_t z = extra ^ 0x6375742d67617465ULL; // "cut-gate"
-        z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
-        return z ^ (z >> 31U);
-    }
-    // A prompt of `tokens` tokens' cut extras: one a full block, each the frontend's (0 without images) tagged.
+    // A Cut block key's extra and a prompt's cut extras (models/ablate/gate.h).
+    static std::uint64_t cut_extra(std::uint64_t extra) noexcept { return ablate::cut_extra(extra); }
     static std::vector<std::uint64_t> cut_extras(std::vector<std::uint64_t> extras, std::uint32_t tokens) {
-        extras.resize(tokens / runtime::prefix_cache::kBlockTokens, 0U);
-        for (std::uint64_t& e : extras) { e = cut_extra(e); }
-        return extras;
+        return ablate::cut_extras(std::move(extras), tokens);
     }
     // The ends of a prompt of n tokens' user messages, ascending (each opened by <|message_user|> and ended by the first
     // <|end_message|> after it, before the next one), with their keys: FNV-1a over the prompt's ids through the end (the
@@ -2616,96 +2594,15 @@ private:
         }
         return out;
     }
-    // The decision table: the highest score of a prompt's user turns through one (a function of its tokens alone), by the
-    // prompt's key through it. A lookup counts as a use: the least recently used is forgotten past kEntries.
-    class GateTable {
-    public:
-        static constexpr std::size_t kEntries = 16384;
-        std::optional<double> find(std::uint64_t key) {
-            const auto it = map_.find(key);
-            if (it == map_.end()) { return std::nullopt; }
-            order_.splice(order_.end(), order_, it->second.order);
-            return it->second.score;
-        }
-        void put(std::uint64_t key, double score) {
-            const auto [it, added] = map_.try_emplace(key, Entry{score, order_.end()});
-            if (!added) {
-                it->second.score = score; // the same prompt through the same turn: the same value
-                order_.splice(order_.end(), order_, it->second.order);
-                return;
-            }
-            order_.push_back(key);
-            it->second.order = std::prev(order_.end());
-            if (order_.size() > kEntries) {
-                map_.erase(order_.front());
-                order_.pop_front();
-            }
-        }
-
-        // Every entry, least recently used first.
-        template <class Visit>
-        void for_each(const Visit& visit) const {
-            for (const std::uint64_t key : order_) { visit(key, map_.at(key).score); }
-        }
-        [[nodiscard]] std::size_t size() const noexcept { return order_.size(); }
-
-    private:
-        struct Entry {
-            double score = 0.0;
-            std::list<std::uint64_t>::iterator order;
-        };
-        std::unordered_map<std::uint64_t, Entry> map_;
-        std::list<std::uint64_t> order_;
-    };
+    using GateTable = ablate::GateTable; // the decision table (models/ablate/gate.h)
     void record_gate(std::uint64_t key, double score) { gate_table_.put(key, score); }
-    // The table as the prefix cache file keeps it (--prefix-cache-file): the gate's digest (a score depends on its layers,
-    // weights and rows, not on its thresholds), the count, then each turn's key and score, least recently used first.
-    // Empty without --dynamic-ablation.
+    // The table as the prefix cache file keeps it (--prefix-cache-file); empty without --dynamic-ablation.
     [[nodiscard]] std::vector<std::byte> gate_scores() const {
-        std::vector<std::byte> out;
-        if (gate_ == nullptr) { return out; }
-        const auto append = [&out](const auto& value) {
-            const auto* bytes = reinterpret_cast<const std::byte*>(&value);
-            out.insert(out.end(), bytes, bytes + sizeof(value));
-        };
-        append(gate_digest());
-        append(static_cast<std::uint64_t>(gate_table_.size()));
-        gate_table_.for_each([&](std::uint64_t key, double score) {
-            append(key);
-            append(score);
-        });
-        return out;
+        return gate_ == nullptr ? std::vector<std::byte>{} : ablate::save_gate_scores(*gate_, gate_table_);
     }
-    // The scores a prefix cache file kept, into the (new) table; bytes of another gate, or that are not this layout,
-    // are ignored.
+    // The scores a prefix cache file kept, into the (new) table; another gate's are ignored.
     void take_gate_scores(std::span<const std::byte> bytes) noexcept {
-        constexpr std::size_t kHead  = 2 * sizeof(std::uint64_t);
-        constexpr std::size_t kEntry = 2 * sizeof(std::uint64_t);
-        if (gate_ == nullptr || bytes.size() < kHead || (bytes.size() - kHead) % kEntry != 0) { return; }
-        std::uint64_t digest = 0, count = 0;
-        std::memcpy(&digest, bytes.data(), sizeof(digest));
-        std::memcpy(&count, bytes.data() + sizeof(digest), sizeof(count));
-        if (digest != gate_digest() || count != (bytes.size() - kHead) / kEntry || count > GateTable::kEntries) { return; }
-        try {
-            for (std::uint64_t i = 0; i < count; ++i) {
-                std::uint64_t key = 0;
-                double score      = 0.0;
-                std::memcpy(&key, bytes.data() + kHead + i * kEntry, sizeof(key));
-                std::memcpy(&score, bytes.data() + kHead + i * kEntry + sizeof(key), sizeof(score));
-                if (std::isfinite(score)) { gate_table_.put(key, score); }
-            }
-        } catch (...) {} // no memory for a table entry: the turns are probed again
-    }
-    [[nodiscard]] std::uint64_t gate_digest() const {
-        std::vector<std::byte> bytes;
-        const auto append = [&bytes](const void* data, std::size_t size) {
-            const auto* first = static_cast<const std::byte*>(data);
-            bytes.insert(bytes.end(), first, first + size);
-        };
-        append(gate_->layers.data(), gate_->layers.size() * sizeof(gate_->layers[0]));
-        append(gate_->weights.data(), gate_->weights.size() * sizeof(gate_->weights[0]));
-        append(gate_->direction.data(), gate_->direction.size() * sizeof(gate_->direction[0]));
-        return content_hash(bytes.data(), bytes.size());
+        if (gate_ != nullptr) { (void)ablate::load_gate_scores(*gate_, bytes, gate_table_); }
     }
     // A request its probe cut, in place (the Engine keeps its sequence): its stock pass's pins, captures and pages go
     // (its blocks and landed snapshots stay the cache's: the stock model's state), its keys become the cut's, its state

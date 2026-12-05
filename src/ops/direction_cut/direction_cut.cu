@@ -119,10 +119,37 @@ __device__ __forceinline__ void cut_and_inject(const float* y, const float* d, f
     }
 }
 
+// residual[s*H + h, t] = bf16(residual + inject[s, t] * y): an uncut column (--dynamic-ablation's lane switch off),
+// the plain inject kernels' arithmetic (one FMA a stream, as they compile it) and so their bits.
+__device__ __forceinline__ void plain_inject(const float* y, const float* inject, int streams, bf16* residual_column,
+                                             int hidden, int h0) {
+    Bf16x8 r[kMaxStreams];
+#pragma unroll
+    for (int s = 0; s < kMaxStreams; ++s) {
+        if (s < streams) { r[s] = load_bf16x8(residual_column + static_cast<std::size_t>(s) * hidden + h0); }
+    }
+#pragma unroll
+    for (int s = 0; s < kMaxStreams; ++s) {
+        if (s < streams) {
+            float out[kVector];
+#pragma unroll
+            for (int i = 0; i < kVector; ++i) { out[i] = __fmaf_rn(inject[s], y[i], r[s].v[i]); }
+            *reinterpret_cast<uint4*>(residual_column + static_cast<std::size_t>(s) * hidden + h0) =
+                pack_bf16x8(out);
+        }
+    }
+}
+
+// Whether column t is cut (DirectionCut::lane_on; null: every column). The same value in every thread of the CTA.
+__device__ __forceinline__ bool column_cut(const std::uint8_t* lane_on, const std::int32_t* slots, int width, int t) {
+    return lane_on == nullptr || lane_on[slots[t / width]] != 0;
+}
+
 // Producer-written inputs carry no __restrict__: a non-coherent load could be issued above the PDL wait.
 __global__ void __launch_bounds__(kMaxThreads)
     cut_inject_kernel(const bf16* y, const float* direction, float alpha, const float* inject, int hidden,
-                      int streams, int columns, bf16* residual) {
+                      int streams, int columns, bf16* residual, const std::uint8_t* lane_on, const std::int32_t* slots,
+                      int width) {
     __shared__ float scratch[kMaxWarps];
     pdl::enter();
     const int h0    = static_cast<int>(threadIdx.x) * kVector;
@@ -133,16 +160,20 @@ __global__ void __launch_bounds__(kMaxThreads)
         const float4 a = dv[0], b = dv[1];
         d[0] = a.x, d[1] = a.y, d[2] = a.z, d[3] = a.w, d[4] = b.x, d[5] = b.y, d[6] = b.z, d[7] = b.w;
     }
-    const std::size_t width = static_cast<std::size_t>(streams) * hidden;
+    const std::size_t row = static_cast<std::size_t>(streams) * hidden; // a column of the residual
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
         Bf16x8 yv{};
         if (owns) { yv = load_bf16x8(y + static_cast<std::size_t>(t) * hidden + h0); }
         float a[kMaxStreams];
 #pragma unroll
         for (int s = 0; s < kMaxStreams; ++s) { a[s] = s < streams ? inject[static_cast<std::size_t>(t) * streams + s] : 0.0F; }
+        if (!column_cut(lane_on, slots, width, t)) {
+            if (owns) { plain_inject(yv.v, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0); }
+            continue;
+        }
         const float c = column_dot(yv.v, d, owns, scratch);
         if (owns) {
-            cut_and_inject(yv.v, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * width, hidden, h0);
+            cut_and_inject(yv.v, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0);
         }
     }
 }
@@ -150,7 +181,8 @@ __global__ void __launch_bounds__(kMaxThreads)
 __global__ void __launch_bounds__(kMaxThreads)
     combine_cut_inject_kernel(const bf16* outputs, const float* weights, const float* shared_gate, const bf16* shared,
                               const float* direction, float alpha, const float* inject, int hidden, int top_k,
-                              int streams, int columns, bf16* residual) {
+                              int streams, int columns, bf16* residual, const std::uint8_t* lane_on,
+                              const std::int32_t* slots, int width) {
     __shared__ float scratch[kMaxWarps];
     pdl::enter();
     const int h0    = static_cast<int>(threadIdx.x) * kVector;
@@ -161,7 +193,7 @@ __global__ void __launch_bounds__(kMaxThreads)
         const float4 a = dv[0], b = dv[1];
         d[0] = a.x, d[1] = a.y, d[2] = a.z, d[3] = a.w, d[4] = b.x, d[5] = b.y, d[6] = b.z, d[7] = b.w;
     }
-    const std::size_t width = static_cast<std::size_t>(streams) * hidden;
+    const std::size_t row = static_cast<std::size_t>(streams) * hidden; // a column of the residual
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
         // y = bf16(sum_k w_k o_k + gate * shared), k in rank order (combine_kernel's FMA chain, so its bits).
         float y[kVector] = {};
@@ -200,9 +232,13 @@ __global__ void __launch_bounds__(kMaxThreads)
         float a[kMaxStreams];
 #pragma unroll
         for (int s = 0; s < kMaxStreams; ++s) { a[s] = s < streams ? inject[static_cast<std::size_t>(t) * streams + s] : 0.0F; }
+        if (!column_cut(lane_on, slots, width, t)) {
+            if (owns) { plain_inject(y, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0); }
+            continue;
+        }
         const float c = column_dot(y, d, owns, scratch);
         if (owns) {
-            cut_and_inject(y, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * width, hidden, h0);
+            cut_and_inject(y, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0);
         }
     }
 }
@@ -249,6 +285,8 @@ void require_cut(const DirectionCut& cut, const Tensor& inject, const Tensor& re
     require(cut.direction != nullptr && reinterpret_cast<std::uintptr_t>(cut.direction) % 16 == 0,
             "the direction must be a 16-byte aligned device vector");
     require(cut.alpha > 0.0F && cut.alpha <= 4.0F, "alpha must be in (0, 4]");
+    require(cut.lane_on == nullptr || (cut.slots != nullptr && cut.width >= 1),
+            "a lane switch needs the call's slots and a sequence width of at least 1");
     require(contiguous_2d(inject, DType::FP32) && contiguous_2d(residual, DType::BF16) && aligned16(residual),
             "inject requires contiguous tensors and a 16-byte aligned residual");
     const int streams = inject.ne[0];
@@ -272,7 +310,8 @@ void hyper_connection_cut_inject(const Tensor& y, const DirectionCut& cut, const
     check_launch(pdl::launch_consumer({dim3(1, grid_rows(columns)), dim3(threads_for(hidden)), 0, stream},
                                       cut_inject_kernel, static_cast<const bf16*>(y.data), cut.direction, cut.alpha,
                                       static_cast<const float*>(inject.data), hidden, static_cast<int>(inject.ne[0]),
-                                      columns, static_cast<bf16*>(residual.data)),
+                                      columns, static_cast<bf16*>(residual.data), cut.lane_on, cut.slots,
+                                      cut.width),
                  "cut inject");
 }
 
@@ -299,7 +338,8 @@ void moe_combine_cut_inject(const Tensor& outputs, const MoeRouting& routing, co
                                       static_cast<const float*>(routing.shared_gate.data),
                                       static_cast<const bf16*>(shared.data), cut.direction, cut.alpha,
                                       static_cast<const float*>(inject.data), hidden, top_k,
-                                      static_cast<int>(inject.ne[0]), columns, static_cast<bf16*>(residual.data)),
+                                      static_cast<int>(inject.ne[0]), columns, static_cast<bf16*>(residual.data),
+                                      cut.lane_on, cut.slots, cut.width),
                  "combine cut inject");
 }
 

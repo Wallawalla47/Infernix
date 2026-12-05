@@ -68,7 +68,8 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
 // walk span by span instead of both re-streaming every expert per call.
 std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     const std::size_t first = lane.next_call;
-    if (!expert_stream_ || residency_->frames() == 0 || walk_.active) { return first; }
+    // --dynamic-ablation: a lane still probing its gate runs its prompt chunk-major (a walk reads no hidden state).
+    if (!expert_stream_ || residency_->frames() == 0 || walk_.active || lane.ablation.undecided()) { return first; }
     std::size_t end     = first;
     std::uint32_t from  = lane.state_tokens;
     std::uint32_t total = 0;
@@ -550,7 +551,7 @@ void ProgramImpl::walk_plan_taps(LayerWalk& walk, Lane& lane) {
         const std::uint32_t B = lane.calls[walk.first_call + c];
         bool boundary = false, forward = false;
         if (!prefix_take_taps(lane, B, walk.first_call + c + 1, boundary, forward) ||
-            !prefix_tap_far_enough(deepest, B, forward)) {
+            !prefix_tap_far_enough(deepest, B, forward) || (lane.ablation.cut() && B < kBlock)) {
             continue;
         }
         const bool tail   = B % kBlock != 0;
@@ -751,6 +752,15 @@ bool ProgramImpl::pair_ready(const Lane& lane) const {
     const std::uint32_t p = lane.calls[lane.next_call], n = lane.calls[lane.next_call + 1];
     if (n != lane.prefill_end || p <= lane.state_tokens) { return false; }
     const std::uint32_t head = p - lane.state_tokens, tail = n - p, columns = head + tail;
+    // --dynamic-ablation: the gate probe reads the head's columns only (and at most kGateProbeColumns of them).
+    if (ablation_pending_in(lane, p, n)) { return false; }
+    if (lane.ablation.undecided()) {
+        std::size_t pending = 0;
+        for (std::size_t t = lane.ablation.first; t < lane.ablation.turns.size(); ++t) {
+            pending += lane.ablation.turns[t].position < p ? 1U : 0U;
+        }
+        if (pending > static_cast<std::size_t>(kGateProbeColumns)) { return false; }
+    }
     // A one-token tail stays its own call (a sibling coalesces at a divergence there, walk_span_end), and a
     // one-token head too (its own call is a decode-form call, not a prefill chunk); a head wide enough to stream
     // walks with its tail; the DFlash2 ring takes the whole call's window.
@@ -811,6 +821,8 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
 
         execution::ForwardBatch head = io_batch(static_cast<std::byte*>(io_device_.p), 1, w0, 1);
         execution::ForwardBatch tail = io_batch(static_cast<std::byte*>(pair_io_.p), 1, w1, 1);
+        // --dynamic-ablation: the head holds the pair's user messages' ends (pair_ready), which its mixers read.
+        if (ablation_probe(lane, begin, w0) != 0) { ablation_arm(head); }
         // The head waits per layer for the lane's restore and any copy-out in flight; the tail for the tap's
         // copy of that layer, enqueued by then (as a walk's later chunk does).
         head.layer_waits = prefix_waits(lane);
@@ -870,6 +882,12 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
     walk_ = LayerWalk{};
     prefix_after_prefill_call(lane, index, true);
     ++pair_calls_;
+    // The probe decides before anything is sampled (advance_prefill's rule).
+    if (ablation_decide(lane, index)) {
+        // The pair's routes reach the residency as its two calls' (the stream is synchronized).
+        apply_prompt_routes(lane, T, promotions, pair_head);
+        return ablation_restarted(lane, index, start);
+    }
     return prefill_progress(lane, index, begin, T, static_cast<std::uint32_t>(T), true, promotions, start, pair_head);
 }
 

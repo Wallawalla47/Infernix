@@ -100,7 +100,8 @@ std::int32_t ProgramImpl::group_max_columns() const {
 
 std::optional<ProgramImpl::GroupUnit> ProgramImpl::group_unit(const Lane& lane) const {
     if (lane.phase != Phase::Prefill || lane.vision || lane.replay || lane.next_call >= lane.calls.size() ||
-        lane.calls[lane.next_call] <= lane.state_tokens || lane.calls.back() != lane.prefill_end) {
+        lane.calls[lane.next_call] <= lane.state_tokens || lane.calls.back() != lane.prefill_end ||
+        ablation_pending_in(lane, lane.state_tokens, lane.prefill_end)) { // --dynamic-ablation: a probing unit runs alone
         return std::nullopt;
     }
     const std::size_t remaining = lane.calls.size() - lane.next_call;
@@ -126,6 +127,8 @@ bool ProgramImpl::prefill_joins(std::span<const SequenceHandle> units, SequenceH
         if (!index || std::find(seen.begin(), seen.end(), *index) != seen.end()) { return false; }
         const auto unit = group_unit(lanes_[*index]);
         if (!unit) { return false; }
+        // --dynamic-ablation: one joint call injects every lane's columns with one cut state.
+        if (!seen.empty() && lanes_[*index].ablation.cut() != lanes_[seen.front()].ablation.cut()) { return false; }
         seen.push_back(*index);
         columns += unit->head + unit->tail;
         rows += unit->tail > 0 ? 2 : 1;
@@ -378,6 +381,10 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         PrefillProgress p;
         p.summary                 = prefill_summary(lane);
         p.complete                = true;
+        {
+            const std::int32_t width = group[i].unit.head + group[i].unit.tail;
+            p.recut_prompt_tokens    = ablation_recut(lane, static_cast<std::int32_t>(lane.state_tokens) - width, width);
+        }
         p.snapshot_published      = published;
         p.processed_prompt_tokens = lane.state_tokens > lane.counted_tokens ? lane.state_tokens - lane.counted_tokens : 0U;
         lane.counted_tokens       = std::max(lane.counted_tokens, lane.state_tokens);

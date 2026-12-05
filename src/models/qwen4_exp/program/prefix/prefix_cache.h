@@ -37,6 +37,7 @@
 #include <memory>
 #include <optional>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -315,15 +316,18 @@ public:
     // when complete), and with a kept SSD tier the SSD-backed ones by reference (the tier is drained
     // and flushed first). Requires idle Host transfers. `abandoned` stops the save, deleting the
     // temporary file; the previous file stays.
+    // `extra`: the Program's own bytes the file keeps (--dynamic-ablation's turn scores; empty: none).
     [[nodiscard]] runtime::prefix_cache::PersistResult save(const std::filesystem::path& path,
                                                             std::string_view fingerprint,
-                                                            const CancellationView& abandoned);
+                                                            const CancellationView& abandoned,
+                                                            std::vector<std::byte> extra = {});
     // Rebuilds a saved cache into this empty cache when the fingerprint and geometry match; a
     // smaller Host tier restores the snapshots it values most, and a kept SSD tier that reopened the
     // previous run's file takes back its copies. A mismatch or damaged file loads nothing.
-    [[nodiscard]] runtime::prefix_cache::PersistResult load(const std::filesystem::path& path,
-                                                            std::string_view fingerprint,
-                                                            const StartupObserver& observer);
+    // `take_extra`: receives the bytes a save kept (PersistBinding::take_extra; empty: ignored).
+    [[nodiscard]] runtime::prefix_cache::PersistResult load(
+        const std::filesystem::path& path, std::string_view fingerprint, const StartupObserver& observer,
+        std::function<void(std::span<const std::byte>)> take_extra = {});
 
     // PrefixIndexBackend
     void release_device_block(std::uint32_t device_id) noexcept override;

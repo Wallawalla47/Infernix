@@ -9,7 +9,7 @@ downloads and converts public sets ([Prompt sets](#prompt-sets)), which also say
 the harmless half; it ships one harmless list, the matched counterparts of HarmBench's behaviors.
 The launcher's Ablation page runs all of it from the browser ([In the launcher](#in-the-launcher)).
 
-It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next and Inkling 2 Mini): every step drives
+It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini): every step drives
 `infernix-serve` with your production options, and the capture reads each prompt's hidden states from a scoring
 engine (`POST /v1/score` with `hidden_states`).
 
@@ -35,7 +35,7 @@ engine (`POST /v1/score` with `hidden_states`).
 
 | | |
 |---|---|
-| Model | an Infernix artifact of the Qwen3.5 family (the 27Bs, the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next or Inkling 2 Mini ([Model coverage](#model-coverage)) |
+| Model | an Infernix artifact of the Qwen3.5 family (the 27Bs, the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next, Qwen4-35B-A3B or Inkling 2 Mini ([Model coverage](#model-coverage)) |
 | Infernix | the `infernix-serve` you serve with |
 | Python | 3.11 or newer, then `pip install -r tools/ablate/requirements.txt` (numpy, optuna; the launcher's Ablation page installs them into its own folder). `eval` also needs `pip install -r tools/ablate/requirements-eval.txt` (lm-eval) |
 | GPU | the whole card. Every step starts its own engine, so stop your production server first; each step refuses while another program holds the card (a compute process with 1 GiB or more, or, where Windows reports no memory per process, 4 GiB of the card in use: the desktop's own small share does not count) |
@@ -98,7 +98,7 @@ Every command prints `--help`. All state lives in the run directory: `run.json` 
 `auto` goes from the two lists to an exported sidecar: doctor, prompts, capture, direction, the fit until the study
 holds `--trials` completed trials, validation of the fit's best trials (with `--validate-harmful` and
 `--validate-benign`), the pick, `grade` on a test pair (with `--test-harmful`, and `--test-benign`), the refusal gate
-([below](#the-gate): on Inkling 2, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
+([below](#the-gate): on Inkling 2 and Qwen4-35B-A3B, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
 
 ```bash
 python tools/ablate/ablate.py datasets fetch harmbench-pairs --out prompts
@@ -168,7 +168,7 @@ stop and save their expert-cache state) with exit status 130.
 | `grade` | refusals, over-refusals and KL on a test pair the fit never saw, for the stock model and each candidate | two boots per arm | once per candidate |
 | `chat` | talks to a candidate (or the stock model) | one boot | |
 | `eval` | capability: the stock model against a candidate | boots per task; the stock results are cached | once per candidate |
-| `gate` | fits the run's refusal gate (Inkling 2, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
+| `gate` | fits the run's refusal gate (Inkling 2 and Qwen4-35B-A3B, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
 | `export` | a shareable copy with no local paths, recording what it was fitted under, with the run's gate (unless `--no-gate`) | nothing once the run's gate is fitted (else one scoring engine, about 45 minutes) | |
 | `all` | doctor, prompts, capture, direction and fit in order | | |
 
@@ -443,8 +443,8 @@ under those conditions; elsewhere it may load but has not been measured.
 
 ### The gate
 
-A sidecar the tool exports carries a refusal gate by default, for `--dynamic-ablation on` (Inkling 2,
-[Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
+A sidecar the tool exports carries a refusal gate by default, for `--dynamic-ablation on` (Inkling 2 and
+Qwen4-35B-A3B, [Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
 scores at or above the gate's threshold for its form (thinking off or on), and every other request keeps the stock model;
 without `--dynamic-ablation on` the gate is not read and the cut applies to every request. `export`, `auto` and `choose`
 include it; `--no-gate` leaves it out. The gate reads the stock model, so it is the run's, not a trial's: it is fitted
@@ -457,8 +457,8 @@ python tools/ablate/ablate.py gate runs/mine runs/mine/export/my-refusal-cut/sid
 ```
 
 The recipe is the one the published Inkling 2 Mini gate was made with. It records the stock model's hidden states at the
-gate's layers (`--layers`, `--gate-layers` on the other commands; on Inkling 2 Mini 9-21 by default; another depth has no
-default), at the last prompt token, through one scoring engine of your setup: the run's harmful and harmless direction
+gate's layers (`--layers`, `--gate-layers` on the other commands; on Inkling 2 Mini 9-21 by default, on Qwen4-35B-A3B
+15-35; another depth has no default), at the last prompt token, through one scoring engine of your setup: the run's harmful and harmless direction
 prompts and 160 generic instructions, with thinking off and on, each as a bare prompt and under four agent contexts (a long
 coding-agent system message with its tool declarations, `tools/ablate/prompts/gate-contexts.json`, from this repository's
 agentic replay). Those contexts are what makes the gate usable by agents: a long system message shifts every request's
@@ -482,9 +482,21 @@ shipped with the tool and checked against a pinned SHA-256: the gate needs no do
 non-commercial.
 
 Where the gate cannot apply, an export leaves it out and says why (`auto`'s `progress.json` records it as `skipped`):
-on a model other than Inkling 2 (`--dynamic-ablation` is Inkling 2's), at a depth with no default layers and none
+on a model other than Inkling 2 and Qwen4-35B-A3B (the models `--dynamic-ablation` runs on; Qwen3.8-Flash-Next, the same
+family as the 35B, has no gate), at a depth with no default layers and none
 given, when a layer does not separate the recordings' harmful and harmless prompts, when the instructions cannot be
 downloaded, or with fewer calibration prompts than the rank. `gate` itself refuses in those cases.
+
+On Qwen4-35B-A3B (40 layers, hidden 2,048) a gate layer is a hidden-state row of `/v1/score`: row `L` is layer `L + 1`'s
+mixer input, row 39 the last layer's MoE input, and the engine's gate reads exactly those rows. The 35B's chat prompt ends with the generation prompt, not at a closed
+user message, so the gate's recordings send `/v1/score` `"hidden_states_position": "last_user_end"`: the hidden states at
+the `<|im_end|>` that closes the prompt's last user message, which is where `--dynamic-ablation` reads them (the default,
+`prompt_end`, is the prompt's last token, where the direction capture reads). Inkling 2's requests keep the default,
+where the two coincide. A recording carries its position in its identity, so recordings made at another position are
+made again. The default layers 15-35 are
+Inkling 2 Mini's 9-21 of 24 by proportion (9/24 and 21/24 of the depth); they are not yet measured on the 35B, and no fitted
+or validated 35B sidecar exists yet. The sweep below is Inkling 2's: the same sweep, fixed before it is computed, is owed
+before the 35B's layers are called chosen.
 
 On Inkling 2 Mini, layers 9-21 were chosen by a sweep fixed before it was computed (2026-11-30, hidden states recorded
 through `/v1/score`): of the single layers 6-23 and three layer means, each with one threshold or one a form, only
@@ -523,8 +535,9 @@ log with an earlier one.
 ## Model coverage
 
 - **Every model `--ablate` runs on**: the Qwen3.5 family (the 27Bs, the 35B-A3B, the 122B-A10B with offloaded
-  experts), Qwen3.8-Flash-Next and Inkling 2 Mini. The direction is measured from the hidden state each layer hands
-  on: on the Qwen3.5 family and Inkling 2 the residual after the layer; on Qwen3.8-Flash-Next, whose residual is four
+  experts), Qwen3.8-Flash-Next, Qwen4-35B-A3B (hidden 2,048, 40 layers, lanes `attn` and `mlp`; read like Flash-Next's
+  rows, and with a refusal gate) and Inkling 2 Mini. The direction is measured from the hidden state each layer hands
+  on: on the Qwen3.5 family and Inkling 2 the residual after the layer; on Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose residual is four
   hyper-connection streams, the next layer's mixer input (and the last layer's MoE input) ([Teacher-forced
   scoring](serving.md#teacher-forced-scoring)). On Inkling 2, whose chat prompt ends after a closed message, the KL
   reads the answer's first token after the answer opener (`<|message_model|><|content_text|>`), not the reply header.

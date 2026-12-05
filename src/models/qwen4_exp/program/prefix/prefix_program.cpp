@@ -185,7 +185,9 @@ runtime::prefix_cache::PersistResult ProgramImpl::attach_prefix_cache_file(const
                                                              const StartupObserver& observer) {
     if (!prefix_) { return {.message = "the prefix cache is not enabled"}; }
     if (path.empty()) { throw std::invalid_argument("prefix cache file path is empty"); }
-    runtime::prefix_cache::PersistResult loaded = prefix_->load(path, fingerprint, observer);
+    // --dynamic-ablation's turn scores come back with the cache: the conversations it holds need no probe.
+    runtime::prefix_cache::PersistResult loaded = prefix_->load(
+        path, fingerprint, observer, [this](std::span<const std::byte> bytes) { take_ablation_scores(bytes); });
     prefix_file_                  = path;
     prefix_fingerprint_           = std::move(fingerprint);
     prefix_saved_writes_          = prefix_->counters().host_write_bytes;
@@ -203,7 +205,8 @@ std::optional<runtime::prefix_cache::PersistResult> ProgramImpl::save_prefix_cac
     // Withdrawn entries a transfer pinned until now never reach the file (hybrid-prefix-cache-spec §7.8).
     if (!prefix_withdrawal_.empty()) { (void)prefix_->index().withdraw(prefix_withdrawal_); }
     const std::uint64_t written = prefix_->counters().host_write_bytes;
-    runtime::prefix_cache::PersistResult saved = prefix_->save(prefix_file_, prefix_fingerprint_, abandoned);
+    runtime::prefix_cache::PersistResult saved =
+        prefix_->save(prefix_file_, prefix_fingerprint_, abandoned, ablation_scores());
     if (saved.ok) {
         prefix_saved_writes_ = written;
         ++prefix_saves_;
@@ -231,7 +234,8 @@ void ProgramImpl::save_prefix_cache_for_shutdown() noexcept {
             ~Ended() { control.end(saved); }
         } ended{control};
         prefix_shutdown_save_ =
-            prefix_->save(prefix_file_, prefix_fingerprint_, CancellationView([&control] { return control.abandoned(); }));
+            prefix_->save(prefix_file_, prefix_fingerprint_, CancellationView([&control] { return control.abandoned(); }),
+                          ablation_scores());
         ended.saved = prefix_shutdown_save_->ok;
     } catch (const std::exception& error) {
         prefix_shutdown_save_ = runtime::prefix_cache::PersistResult{.message = error.what()};
@@ -349,8 +353,14 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
         // Without free cache resume a request resumes only from prefill-computed state on the
         // prefill-chunk grid (resume_grid): a tap, never an endpoint (its state is decode's).
         const bool grid = !options_.free_cache_resume;
+        // --dynamic-ablation: an undecided request computes its next user message's end; a cut one binds no
+        // snapshot inside its prompt's first block (ablation_source_allowed).
+        const AblationGate& gate = resume != nullptr && resume->ablation.state != AblationGate::State::Off
+                                       ? resume->ablation
+                                       : base.ablation;
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
             return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans) ||
+                   !ablation_source_allowed(gate, c.frontier) ||
                    (grid && (c.frontier % resume_grid() != 0 ||
                              index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
         });
@@ -466,7 +476,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
     prefix_->poll();
     if (prefetch_landing()) { return std::nullopt; }
     prefetch_ticket_.reset();
-    const auto& prompt = qwen3_5::PreparedPromptAccess::view(*base.impl_->prompt);
+    const auto& prompt = keyed_prompt(*base.impl_, nullptr);
     const auto n       = static_cast<std::uint32_t>(prompt.token_ids.size());
     if (n <= 1 || prompt.block_hashes.size() != n / kBlock) { return 0U; }
     // The source the admission would choose now, as in prefix_select.
@@ -544,9 +554,9 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         if (holds.size() == pc::kMaxQueueHolds) { break; }
         const RequestBasePlan* base = queue[entry];
         if (base == nullptr || base->impl_ == nullptr || !base->impl_->reuse || !base->impl_->prompt) { continue; }
-        const auto& prompt = qwen3_5::PreparedPromptAccess::view(*base->impl_->prompt);
-        if (prompt.token_ids.size() <= 1 || prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) { continue; }
         ResumeStateImpl* resume = resumes[entry] ? resumes[entry]->impl_.get() : nullptr;
+        const auto& prompt = keyed_prompt(*base->impl_, resume);
+        if (prompt.token_ids.size() <= 1 || prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) { continue; }
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
         if (resume && resume->generated) {
             const qwen3_5::PreparedPromptData& ledger = ledger_of(prompt, *resume);
@@ -975,7 +985,8 @@ qwen3_5::PreparedPromptData ProgramImpl::ledger_prompt(const qwen3_5::PreparedPr
         }
     }
     // Chained over the output blocks as prefix_publish chains them (source_policy.h).
-    pc::extend_history_keys(out.token_ids, out.block_hashes, out.block_extras, prefix_trailing_extra(prompt));
+    pc::extend_history_keys(out.token_ids, out.block_hashes, out.block_extras,
+                            ablation_trailing_extra(prompt, r.ablation.cut()));
     out.tap_hints.hints.clear();
     return out;
 }
@@ -1041,6 +1052,8 @@ bool ProgramImpl::prefix_capture(Lane& lane, std::uint32_t index, pc::SnapshotKi
     const std::uint32_t F = lane.state_tokens;
     const std::uint32_t k = F / kBlock;
     if (F == 0 || lane.prefix.path.size() < k) { return true; }
+    // A cut request's state inside its prompt's first block would be keyed by its tokens alone (a stock request's).
+    if (lane.ablation.cut() && F < kBlock) { return true; }
     prefix::PrefixCache::Capture c =
         prefix_capture_at(lane, F, kind, hand_over_tail, lane.mtp_live && lane.mtp_cells == F);
     // A paused request's frontier is its own resume point: its Host image is admitted over any retained

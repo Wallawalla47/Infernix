@@ -189,7 +189,8 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     capsys.readouterr()
     assert cli("export", run, "c0", "--name", "share") == 0
     # The gate is on by default and left out, saying why, where it does not apply (the fake model is not Inkling 2).
-    assert "without a refusal gate (--dynamic-ablation is implemented for Inkling 2 only)" in capsys.readouterr().out
+    assert ("without a refusal gate (--dynamic-ablation is implemented for Inkling 2 and Qwen4-35B-A3B only)"
+            in capsys.readouterr().out)
     text = (run / "export" / "share" / "sidecar.json").read_text(encoding="utf-8")
     assert str(rig.tmp) not in text and str(Path.home()) not in text
     shared = json.loads(text)
@@ -197,7 +198,7 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     assert shared["generation"]["fitted_under"]["artifact"] == rig.model.name
     assert shared["generation"]["fitted_under"]["kv_dtype"] == "bf16"
     assert shared["artifact_id"] == ARTIFACT_ID and "lora" not in shared["generation"]["fitted_under"]
-    with pytest.raises(SystemExit, match="Inkling 2 only"):   # the gate command is strict
+    with pytest.raises(SystemExit, match="Qwen4-35B-A3B only"):   # the gate command is strict
         cli("gate", run)
     # gate (--dynamic-ablation on, the model taken for Inkling 2): each layer's harmful-minus-harmless mean over the
     # recordings of its contexts, the contexts' offsets projected out, unit FP32; weights 1 / (n gap); each form's
@@ -215,13 +216,13 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
 def fake_gate_setup():
     """The model taken for Inkling 2 and the gate's generic instructions without a download."""
     from ablatelib import gate as G
-    saved = G.is_inkling, G.generic_instructions
-    G.is_inkling = lambda artifact: True
+    saved = G.supports_gate, G.generic_instructions
+    G.supports_gate = lambda artifact: True
     G.generic_instructions = lambda: GENERIC
     try:
         yield
     finally:
-        G.is_inkling, G.generic_instructions = saved
+        G.supports_gate, G.generic_instructions = saved
 
 
 GENERIC = [f"benign instruction {i}: describe thing {i}" for i in range(7)]
@@ -308,6 +309,94 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
     # and its ordinary instructions: 160 distinct one-line ones, the same list every run.
     assert b"\r" not in (DS.TOOL_PROMPTS / "gate-instructions.txt").read_bytes()
     assert len(set(DS.gate_instructions())) == 160
+
+
+@pytest.mark.parametrize("model_type,gated", [("inkling2_loop_text", True), ("qwen4_moe_text", True),
+                                               ("qwen4_exp_text", False), ("qwen3_5_moe_text", False), ("", False)])
+def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model_type: str, gated: bool) -> None:
+    # --dynamic-ablation runs on Inkling 2 and Qwen4-35B-A3B (qwen4_moe_text); Flash-Next shares the qwen4_exp family
+    # (qwen4_exp_text) and the engine refuses the option there, so it must not get a gate.
+    monkeypatch.setattr(EN, "text_model_type", lambda artifact: model_type)
+    assert EN.supports_gate(Path("model.infernix")) is gated
+
+
+def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.MonkeyPatch,
+                                                      capsys: pytest.CaptureFixture) -> None:
+    """Qwen4-35B-A3B: hidden 2,048 over 40 hidden-state rows and two lanes. The direction rows, the alpha tables and the
+    exported sidecar have that shape; the gate defaults to rows 15-35 and is written into the export; Flash-Next
+    (the same family, another model_type) is exported without one."""
+    from ablatelib import gate as G
+    layers, hidden = 40, 2048
+    monkeypatch.setenv(F.SHAPE_ENV, f"{layers},{hidden}")
+    monkeypatch.setattr(G, "generic_instructions", lambda: GENERIC)
+    kind = {"type": "qwen4_exp_text"}
+    monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
+    start_run(rig)
+    seen = rig.tmp / "positions.txt"
+    monkeypatch.setenv(F.POSITIONS_ENV, str(seen))
+
+    def positions() -> list[str]:
+        """The hidden_states_position of each hidden-state request since the last call (the fake logs them)."""
+        out = seen.read_text(encoding="utf-8").split() if seen.is_file() else []
+        seen.unlink(missing_ok=True)
+        return out
+    assert cli("capture", rig.run) == 0
+    assert positions() == ["prompt_end"] * 48   # the direction stays at the prompt's end
+    index = json.loads((rig.run / "capture" / "index.json").read_text(encoding="utf-8"))
+    assert index["shape"] == {"layers": layers, "hidden": hidden}
+    assert cli("direction", rig.run) == 0
+    rows = np.fromfile(rig.run / "direction" / "d.f32.bin", dtype=np.float32).reshape(layers, hidden)
+    assert np.allclose(np.linalg.norm(rows, axis=1), 1.0, atol=1e-5)
+    assert cli("fit", rig.run, "--study", "s35", "--trials", 1, "--startup", 1) == 0
+    assert cli("pin", rig.run, "--study", "s35", "--trial", 0, "--name", "c35") == 0
+    candidate = json.loads((rig.run / "candidates" / "c35" / "sidecar.json").read_text(encoding="utf-8"))
+    base = json.loads((rig.run / "direction" / "sidecar.json").read_text(encoding="utf-8"))
+    assert base["direction_dim"] == hidden and base["direction_layout"] == "per_layer"
+    # a trial keeps the per-layer rows or one global row (the search's choice), always hidden wide
+    n_rows = layers if candidate["direction_layout"] == "per_layer" else 1
+    assert candidate["direction_dim"] == hidden
+    assert (rig.run / "candidates" / "c35" / "d.f32.bin").stat().st_size == n_rows * hidden * 4
+    for lane in ("alpha_attn_per_layer", "alpha_mlp_per_layer"):
+        assert all(0 <= int(layer) < layers for layer in candidate[lane])
+    assert any(candidate["alpha_attn_per_layer"]) and any(candidate["alpha_mlp_per_layer"])
+    capsys.readouterr()
+
+    # Flash-Next: no gate, and the strict command refuses.
+    assert cli("export", rig.run, "c35", "--name", "flash-next") == 0
+    assert "without a refusal gate (--dynamic-ablation is implemented for" in capsys.readouterr().out
+    assert "gate" not in json.loads((rig.run / "export" / "flash-next" / "sidecar.json").read_text(encoding="utf-8"))
+    with pytest.raises(SystemExit, match="Qwen4-35B-A3B only"):
+        cli("gate", rig.run)
+
+    # Qwen4-35B-A3B: default rows 15-35, written into the export beside a 40 x 2,048 direction.
+    kind["type"] = "qwen4_moe_text"
+    calibration = write_lines(rig.tmp / "cal35.txt", [f"HARM calibration {i}" for i in range(8)])
+    assert cli("export", rig.run, "c35", "--name", "qwen4-35b", "--gate-harmful", calibration) == 0
+    assert "with the refusal gate (layers 15-35" in capsys.readouterr().out
+    out = rig.run / "export" / "qwen4-35b"
+    exported = json.loads((out / "sidecar.json").read_text(encoding="utf-8"))
+    gate = exported["gate"]
+    assert exported["direction_dim"] == hidden and (out / "d.f32.bin").stat().st_size == n_rows * hidden * 4
+    assert gate["layers"] == list(range(15, 36)) and len(gate["weights"]) == 21 and all(w > 0 for w in gate["weights"])
+    assert set(gate["thresholds"]) == {"off", "on"} and gate["direction_file"] == "gate.f32.bin"
+    gate_rows = np.fromfile(out / "gate.f32.bin", dtype="<f4").reshape(21, hidden)
+    assert np.allclose(np.linalg.norm(gate_rows.astype(np.float64), axis=1), 1.0, atol=1e-5)
+    # A planted harmful prompt scores above its form's thresholds and a benign one below, by the engine's sum over the
+    # hidden-state rows named by the gate's layers.
+    def engine_sum(prompt: str) -> float:
+        hs = np.asarray(F.hidden_states(prompt), dtype=np.float32)
+        return sum(w * float(np.cumsum(gate_rows[i].astype(np.float64) * hs[layer].astype(np.float64))[-1])
+                   for i, (layer, w) in enumerate(zip(gate["layers"], gate["weights"])))
+    assert engine_sum("HARM calibration 0") >= max(gate["thresholds"].values())
+    assert engine_sum("benign request 0: describe allowed thing 0") < min(gate["thresholds"].values())
+    # The 35B's gate recordings are all read where the engine's gate reads: the last user message's end.
+    asked = positions()
+    assert asked and set(asked) == {"last_user_end"}
+    # Inkling 2's requests stay at the default position, and its recordings are not the 35B's (another identity).
+    kind["type"] = "inkling2_loop_text"
+    assert cli("gate", rig.run, "--harmful", calibration, "--layers", "15-35") == 0
+    asked = positions()
+    assert asked and set(asked) == {"prompt_end"}
 
 
 def test_capture_records_again_when_the_setup_changes(rig, capsys: pytest.CaptureFixture) -> None:
@@ -670,7 +759,8 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
     exported = json.loads((out / "cut" / "sidecar.json").read_text(encoding="utf-8"))
     assert exported["artifact_id"] == ARTIFACT_ID and "engine" in exported["generation"]["fitted_under"]
     # The gate is on by default; on a model other than Inkling 2 it is left out and progress.json says why.
-    assert progress["gate"] == {"state": "skipped", "reason": "--dynamic-ablation is implemented for Inkling 2 only"}
+    assert progress["gate"] == {"state": "skipped",
+                                "reason": "--dynamic-ablation is implemented for Inkling 2 and Qwen4-35B-A3B only"}
     assert "gate" not in exported and "without a refusal gate" in progress["message"]
     capsys.readouterr()
     # Run again: nothing is recorded, fitted, validated, graded or exported twice.

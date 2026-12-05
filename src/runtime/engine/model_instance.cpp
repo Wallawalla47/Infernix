@@ -102,9 +102,14 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (!options.ablate_sidecar_path.empty() && options.lossless) {
         throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
     }
-    // --dynamic-ablation: Inkling 2's Program gates its lanes (its start does not run this validation).
-    if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop) {
-        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 only (docs/ablate.md)");
+    // --dynamic-ablation: Inkling 2's and Qwen4-35B-A3B's Programs gate their lanes (Inkling 2's start does not run
+    // this validation; construct_qwen4_exp refuses Qwen3.8-Flash-Next, which shares the family).
+    if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop &&
+        architecture != models::Architecture::Qwen4Exp) {
+        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only (docs/ablate.md)");
+    }
+    if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
+        throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
     // An automatic context takes all the VRAM the KV pool may have: offloaded experts size their cache from what
     // the fixed allocations leave, so it would starve the expert cache. A Qwen4Exp start decides by residency

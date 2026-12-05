@@ -203,13 +203,21 @@ read by Infernix's normalizing and recovering parser. `--tolerant-tool-calls off
 reference parser (`qwen4_detector.py`) does: a value that is not of its property's type stays text, and text after the
 first `<tool_call>` that is not a complete call is dropped ([serving](serving.md#openai-chat-completions)).
 
+## Ablation sidecars
+
+`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (`direction_dim` 2,048)
+inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
+sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
+fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)); no sidecar has been fitted or published for
+it yet.
+
 ## Not supported yet
 
 - 4-bit (`--expert-a4-activations`) and 8-bit (`--a8-activations`) expert activations.
 - The `screened-lm-head` fast path (the LM head scored from its 2-bit screen in greedy rounds) is not qualified at
   this model's width; `--fast-path screened-lm-head` runs it for measurement only. The proposal head's screen
   (`--screen-heads`) serves MTP with `--lm-head-draft`.
-- LoRA adapters, `--dynamic-ablation`, tree verification and GGUF imports.
+- LoRA adapters, tree verification and GGUF imports.
 
 ## Performance
 
