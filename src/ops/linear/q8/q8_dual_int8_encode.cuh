@@ -1,14 +1,21 @@
 #pragma once
 
 // The activations of a q8-dual-int8 GEMM (q8_dual_int8.cuh): x [K, T] BF16, token t's K values contiguous, encoded per
-// token and 32-value group g with E_g = the smallest exponent such that max |x| < 2^E_g (kept in [-100, 127], so the
-// GEMM's 2^(E_g - 15) is a normal float; an all-zero group takes E_g = 0):
+// token and 32-value group g with E_g = the smallest exponent such that max |x| < 2^E_g, kept at or above -94 (an
+// all-zero group takes E_g = 0; a group whose largest value is below 2^-95 takes the 2^-94 grid):
 //   Limbs 2: v = rint(x * 2^(15 - E_g)) clamped to [-32768, 32767], hi = v >> 8 (s8), lo = v & 255 (u8);
 //   Limbs 1: v = rint(x * 2^(7 - E_g)) clamped to [-128, 127], hi = v (s8).
 // K values past k (to padded_k) encode as zero. A token holding a non-finite value has every code zero and bad = 1 (the
-// GEMM writes NaN in its outputs). Layout (q8_dual_int8_planes_bytes): hi [T][padded_k], lo [T][padded_k] (Limbs 2),
-// token scales [padded_k / 32][exp_stride] FP32 (group-major: 2^(E_g - 15) for Limbs 2, 2^(E_g - 7) for Limbs 1), bad
-// [exp_stride], exp_stride = T rounded up to 16.
+// GEMM writes NaN in its outputs).
+//
+// Each group's scale reaches the GEMM per form. Limbs 2: 2^(E_g - 15) as FP32. Limbs 1: as the integer MMAs'
+// accumulator input (q8_dual_int8.cuh), the float bits of B = 1.5 * 2^(23 + E_g - 7 - kQ8DualInt8Shift): those bits plus
+// an integer |n| < 2^22 are the float B + n * 2^(E_g - 7 - kQ8DualInt8Shift) exactly, so an MMA started from them hands
+// back its 8-bit sum already scaled; the shift keeps B and every nonzero scaled sum normal over E_g in [-94, 128], and the
+// GEMM multiplies its sums by 2^kQ8DualInt8Shift at the end. Layout (q8_dual_int8_planes_bytes), exp_stride = T rounded
+// up to 16: hi [T][padded_k]; Limbs 2: lo [T][padded_k], scales [padded_k / 32][exp_stride] FP32; Limbs 1: B bits
+// [padded_k / 32][exp_stride / 2][4] int32, each token pair's (2p, 2p + 1, 2p, 2p + 1), the m16n8 accumulator's column
+// order, so a lane loads its accumulator input in one 16-byte read; bad [exp_stride].
 
 #include "ops/linear/q8/q8_dual_int8.cuh"
 
@@ -20,23 +27,24 @@
 namespace infernix::ops::detail {
 
 struct Q8DualInt8Planes {
-    std::int8_t* hi        = nullptr;
-    std::uint8_t* lo       = nullptr;
-    float* token_scales    = nullptr;
-    std::uint8_t* bad      = nullptr;
+    std::int8_t* hi         = nullptr;
+    std::uint8_t* lo        = nullptr;
+    float* token_scales     = nullptr; // Limbs == 2
+    std::int32_t* hi_bias   = nullptr; // Limbs == 1
+    std::uint8_t* bad       = nullptr;
     std::int32_t exp_stride = 0;
 
-    [[nodiscard]] Q8DualInt8X view() const { return {hi, lo, token_scales, bad, exp_stride}; }
+    [[nodiscard]] Q8DualInt8X view() const { return {hi, lo, token_scales, hi_bias, bad, exp_stride}; }
 };
 
 [[nodiscard]] inline std::int32_t q8_dual_int8_exp_stride(std::int32_t tokens) { return (tokens + 15) / 16 * 16; }
 
 [[nodiscard]] inline std::size_t q8_dual_int8_planes_bytes(std::int32_t padded_k, std::int32_t tokens, int limbs) {
     const auto round = [](std::size_t b) { return (b + 255) / 256 * 256; };
-    const std::size_t plane = static_cast<std::size_t>(tokens) * padded_k;
-    const std::size_t stride = static_cast<std::size_t>(q8_dual_int8_exp_stride(tokens));
-    return round(plane) * static_cast<std::size_t>(limbs) + round(static_cast<std::size_t>(padded_k / 32) * stride * 4) +
-           round(stride);
+    const std::size_t plane  = static_cast<std::size_t>(tokens) * padded_k;
+    const std::size_t groups = static_cast<std::size_t>(padded_k / 32) * q8_dual_int8_exp_stride(tokens);
+    const std::size_t biases = limbs == 2 ? round(groups * 4) : round(groups * 8);
+    return round(plane) * static_cast<std::size_t>(limbs) + biases + round(static_cast<std::size_t>(q8_dual_int8_exp_stride(tokens)));
 }
 
 [[nodiscard]] inline Q8DualInt8Planes carve_q8_dual_int8_planes(void* base, std::int32_t padded_k, std::int32_t tokens,
@@ -46,14 +54,20 @@ struct Q8DualInt8Planes {
     const std::size_t plane = static_cast<std::size_t>(tokens) * padded_k;
     Q8DualInt8Planes out;
     out.exp_stride = q8_dual_int8_exp_stride(tokens);
+    const std::size_t groups = static_cast<std::size_t>(padded_k / 32) * out.exp_stride;
     out.hi = reinterpret_cast<std::int8_t*>(p);
     p += round(plane);
     if (limbs == 2) {
         out.lo = p;
         p += round(plane);
     }
-    out.token_scales = reinterpret_cast<float*>(p);
-    p += round(static_cast<std::size_t>(padded_k / 32) * out.exp_stride * 4);
+    if (limbs == 2) {
+        out.token_scales = reinterpret_cast<float*>(p);
+        p += round(groups * 4);
+    } else {
+        out.hi_bias = reinterpret_cast<std::int32_t*>(p);
+        p += round(groups * 8);
+    }
     out.bad = p;
     return out;
 }
@@ -96,7 +110,7 @@ __global__ void __launch_bounds__(256) q8_dual_int8_encode_kernel(const __nv_bfl
         all_finite = all_finite && finite;
         if (!active) { continue; }
         int E = 0;
-        if (finite && amax > 0.0f) { E = max(-100, ((__float_as_int(amax) >> 23) & 0xFF) - 126); }
+        if (finite && amax > 0.0f) { E = max(-94, ((__float_as_int(amax) >> 23) & 0xFF) - 126); }
         constexpr int kTop = Limbs == 2 ? 15 : 7;
         std::uint32_t hw = 0, lw = 0;
 #pragma unroll
@@ -117,9 +131,17 @@ __global__ void __launch_bounds__(256) q8_dual_int8_encode_kernel(const __nv_bfl
         *reinterpret_cast<std::uint32_t*>(planes.hi + at) = hw;
         if constexpr (Limbs == 2) { *reinterpret_cast<std::uint32_t*>(planes.lo + at) = lw; }
         if ((lane % 8) == 0) {
-            // 2^(E - top) from its exponent bits: E in [-100, 127] keeps it a normal float.
-            planes.token_scales[static_cast<std::size_t>(g) * planes.exp_stride + t] =
-                __int_as_float((min(127, E) - kTop + 127) << 23);
+            if constexpr (Limbs == 2) {
+                // 2^(E - 15) from its exponent bits (E in [-94, 128]: a normal float).
+                planes.token_scales[static_cast<std::size_t>(g) * planes.exp_stride + t] = __int_as_float((E - 15 + 127) << 23);
+            } else {
+                // B's bits: biased exponent 127 + 23 + E - 7 - shift (E in [-94, 128]: 32..254), mantissa 0.5, at the
+                // token's places in its pair's quad (2p, 2p + 1, 2p, 2p + 1).
+                const std::int32_t bias = ((143 - kQ8DualInt8Shift + E) << 23) | 0x400000;
+                const std::size_t pair = static_cast<std::size_t>(g) * planes.exp_stride * 2 + (t >> 1) * 4 + (t & 1);
+                planes.hi_bias[pair]     = bias;
+                planes.hi_bias[pair + 2] = bias;
+            }
         }
     }
     const int any_bad = __syncthreads_or(all_finite ? 0 : 1);
