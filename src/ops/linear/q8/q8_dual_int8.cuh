@@ -143,16 +143,17 @@ struct Q8DualInt8Ring {
     // tokens [token_begin, token_begin + tokens) (tokens past the call's are not loaded: a token feeds only its own
     // column, which the epilogue does not store). StripeRows > 0: the weight is 4 stripes of StripeRows rows and tile
     // row r is stripe r / (BM / 4)'s row row0 / 4 + r % (BM / 4) (a hyper-connection W_up's 4 streams of BM / 4 features).
+    // `step0`: the ring position of the first stage (a persistent CTA's earlier tiles' stages; 0 for one tile).
     template <int StripeRows = 0>
     __device__ static __forceinline__ void produce(const Q8LinearOperands& w, const Q8DualInt8X& x, int row0,
-                                                   int token_begin, int tokens, int k_tiles) {
+                                                   int token_begin, int tokens, int k_tiles, int step0 = 0) {
         const int p     = static_cast<int>(threadIdx.x) - kConsumerThreads;
         const int kg    = w.padded_k / 32;
         const int rows  = w.rows;
         const int k     = w.padded_k; // the planes' row length: the encode pads K to padded_k with zeros
         for (int kt = 0; kt < k_tiles; ++kt) {
-            const int stage = kt % Stages;
-            cta_mbarrier_wait(empty() + stage, 1U ^ ((kt / Stages) & 1U));
+            const int step = step0 + kt, stage = step % Stages;
+            cta_mbarrier_wait(empty() + stage, 1U ^ ((step / Stages) & 1U));
             unsigned char* ws = weights(stage);
             unsigned char* sc = scales(stage);
             const int k0 = kt * 64;
@@ -215,15 +216,16 @@ struct Q8DualInt8Ring {
     // accumulator, prefetching the next group's fragments, turn-taking consumer warpgroups, two CTAs of 64 rows an SM,
     // an I2F replaced by an integer add and FP32 subtraction (839.5 -> 1,040 us; 8-bit 735 -> 782 us) and each octet's
     // epilogue interleaved after the next octet's MMAs were slower.
-    __device__ static __forceinline__ void consume(float (&acc)[Tile::MT][Tile::NT][4], int k_tiles) {
+    // `step0`: the ring position of the first stage (a persistent CTA's earlier tiles' stages; 0 for one tile).
+    __device__ static __forceinline__ void consume(float (&acc)[Tile::MT][Tile::NT][4], int k_tiles, int step0 = 0) {
         constexpr int MT = Tile::MT, NT = Tile::NT;
         const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
         const int wm = warp / Tile::WARPS_N, wn = warp % Tile::WARPS_N;
         const int gid = lane >> 2, lid = lane & 3;
         const int groups = k_tiles * 2;
         for (int gi = 0; gi < groups; ++gi) {
-            const int kt = gi >> 1, g = gi & 1, stage = kt % Stages;
-            if (g == 0) { cta_mbarrier_wait(full() + stage, (kt / Stages) & 1U); }
+            const int kt = gi >> 1, g = gi & 1, step = step0 + kt, stage = step % Stages;
+            if (g == 0) { cta_mbarrier_wait(full() + stage, (step / Stages) & 1U); }
             const unsigned char* ws = weights(stage);
             const unsigned char* xh = hi(stage);
             const unsigned char* xl = lo(stage);

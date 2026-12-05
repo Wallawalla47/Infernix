@@ -35,7 +35,8 @@
 //
 // The prefill route (Qwen4-35B-A3B's geometry past 96 columns; its widths 97, 129 and 193 are also in the sweep above)
 // against the oracle at 97 to 16,384 columns under its own criteria (kPrefill16, kPrefill8 below), for Dense8's form
-// (Q8 down with the injection rows; the default operand and --a8-activations' LinearRoutes::Q8Int8), a BF16 form and
+// (Q8 down with the injection rows; the default operand and --a8-activations' LinearRoutes::Q8Int8), BF16 and bf16_p12 forms
+// with the injection rows under down, and
 // the bit-exact artifact's (bf16_p12 down, injection rows of their own and up), with and without injects; one
 // arithmetic at every width (a wide call's first 97 and last 129 columns alone give its bits); repeated calls under
 // a side stream's traffic give the same bits; hyper_connection_inject_mix (the residual gets hyper_connection_inject's
@@ -727,7 +728,7 @@ void compare_prefill(const Result& got, const std::vector<int>& columns, const R
 
 // A prefill problem: Dense8's mixers (Q8 down with the injection rows, Q8 up), a BF16 one, or the bit-exact
 // artifact's (bf16_p12 down of the rank rows, bf16_p12 injection rows of their own, bf16_p12 up).
-enum class PrefillForm { Q8, Bf16, PackedSplit };
+enum class PrefillForm { Q8, Bf16, Packed, PackedSplit };
 
 struct PrefillProblem {
     Problem p;
@@ -742,6 +743,10 @@ PrefillProblem make_prefill(PrefillForm form, bool inject, cudaStream_t stream) 
     q.split = form == PrefillForm::PackedSplit;
     q.p     = make_problem(inject && !q.split, form == PrefillForm::Q8 ? Codec::Q8 : Codec::Bf16);
     q.all_down = q.p.down_values;
+    if (form == PrefillForm::Packed) { // one bf16_p12 down holding the injection rows
+        q.down = pack_matrix(q.p.down_w, stream), q.up = pack_matrix(q.p.up_w, stream);
+        q.p.down_w = q.down->weight, q.p.up_w = q.up->weight;
+    }
     if (q.split) {
         auto rows = t::linear::make_bf16_weight(kS, kW, 523U);
         randomize_bf16(rows, 623U);
@@ -816,7 +821,10 @@ std::size_t prefill_capacity(const PrefillProblem& q, bool inject, int max_token
 // FP32 norm weight; one arithmetic at every width (a call's first 97 and last 129 columns alone give the wide call's
 // bits); repeated calls under a side stream's traffic give the same bits; the workspace capacity covers each call.
 void prefill_oracle(PrefillForm form, bool inject, cudaStream_t stream) {
-    const char* name = form == PrefillForm::Q8 ? "q8" : form == PrefillForm::Bf16 ? "bf16" : "bf16_p12 split";
+    const char* name = form == PrefillForm::Q8     ? "q8"
+                       : form == PrefillForm::Bf16 ? "bf16"
+                       : form == PrefillForm::Packed ? "bf16_p12"
+                                                     : "bf16_p12 split";
     PrefillProblem q = make_prefill(form, inject, stream);
     std::vector<infernix::ops::LinearRoutes> route_sets{infernix::ops::LinearRoutes::Exact};
     if (form == PrefillForm::Q8) { route_sets.push_back(infernix::ops::LinearRoutes::Q8Int8); }
@@ -983,6 +991,7 @@ INFERNIX_OP_TEST(hyper_connection) {
             prefill_oracle(PrefillForm::PackedSplit, inject, stream);
         }
         prefill_oracle(PrefillForm::Bf16, true, stream);
+        prefill_oracle(PrefillForm::Packed, true, stream);
         inject_mix_oracle(stream);
         kH = 2560, kRank = 320, kW = kS * kH; // the remaining checks: Flash-Next's geometry
         up_collapse_bit_identity(Codec::Q8, stream);
