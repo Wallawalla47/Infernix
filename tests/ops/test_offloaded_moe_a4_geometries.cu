@@ -8,7 +8,9 @@
 // 24, 65, 160, 1,024, 4,096 and 16,384 columns (wide jobs on the grouped mxf4nvf4 GEMM, from 4,096 columns on the
 // 64-token warp tiles). Narrow jobs take the tensor-core narrow kernels (at 2048/512 in calls of any width, at
 // Flash-Next's in calls of at most 8 columns, the one-column kernels beside wide jobs); a bank whose experts' gate and
-// up scales differ in places takes the one-column kernels at every width.
+// up scales differ in places takes the one-column kernels at every width. A 35B bank whose routed experts share one gate and
+// one down input scale (the checkpoint's layout; MoeExpertSource::a4_layer_input, the shared expert keeping its own) takes
+// the per-column A4(x) encode, under the same criteria.
 //
 // Oracle: each expert's records decoded independently (doubled E2M1 code times the scaled E4M3 block scale, the
 // rg16 unit layout read byte by byte), x and h quantized by the canonical A4 rule (canon::quantize_a4_block, ModelOpt's
@@ -260,6 +262,7 @@ struct Bank {
     std::vector<fixtures::Expert> experts; // the routed experts, then the shared one
     std::vector<Decoded> decoded;
     bool split = false;                    // some experts' gate and up input scales differ
+    bool layer = false;                    // every routed expert shares one gate and one down input scale (a4_layer_input)
     std::uint8_t* d_bank          = nullptr; // every routed record at the bank's stride (frames and the resident bank)
     std::int32_t* d_frames        = nullptr; // every routed expert in frame e
     std::int32_t* d_no_frames     = nullptr;
@@ -270,14 +273,27 @@ struct Bank {
     std::uint64_t stride          = 0;
 };
 
-Bank make_bank(std::mt19937& rng, const moe::ExpertShape& shape, bool split) {
+Bank make_bank(std::mt19937& rng, const moe::ExpertShape& shape, bool split, bool layer = false) {
     Bank b;
     b.split  = split;
+    b.layer  = layer;
     b.stride = (shape.record_bytes() + 4095) / 4096 * 4096;
     for (int e = 0; e <= kExperts; ++e) {
         // In the split bank experts 3, 11 and the shared one take distinct gate and up input scales.
         const bool own_up = split && (e == 3 || e == 11 || e == kExperts);
         b.experts.push_back(fixtures::random_expert(rng, own_up, shape));
+    }
+    if (layer) { // the first expert's input scales for every routed one (the shared expert keeps its own), alphas rescaled
+        const moe::ExpertScales first = b.experts.front().scales;
+        for (int e = 1; e < kExperts; ++e) {
+            moe::ExpertScales& s = b.experts[static_cast<std::size_t>(e)].scales;
+            s.alpha_gate *= first.input_gate / s.input_gate;
+            s.alpha_up *= first.input_up / s.input_up;
+            s.alpha_down *= first.input_down / s.input_down;
+            s.input_gate = first.input_gate;
+            s.input_up   = first.input_up;
+            s.input_down = first.input_down;
+        }
     }
     for (const auto& e : b.experts) { b.decoded.push_back(decode_expert(e, shape)); }
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&b.host), b.stride * kExperts, cudaHostAllocMapped), "cudaHostAlloc");
@@ -312,7 +328,8 @@ template <class G>
 void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry) {
     constexpr moe::ExpertShape kShape = moe::kShapeOf<G>;
     constexpr int H = G::kHidden;
-    const std::string where = geometry + (bank.split ? " split-scale bank" : "") + " T " + std::to_string(columns);
+    const std::string where = geometry + (bank.split ? " split-scale bank" : "") + (bank.layer ? " layer-scale bank" : "") +
+                              " T " + std::to_string(columns);
     std::printf("== %s\n", where.c_str());
     const bool nonfinite = columns == 3 || columns == 160;
     const auto logits    = routing_logits(rng, columns);
@@ -396,6 +413,7 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         source.activation      = moe::ExpertActivation::kA4;
         source.shape           = kShape;
         source.a4_shared_input = !bank.split;
+        source.a4_layer_input  = bank.layer;
         source.shared_expert   = kExperts;
         source.shared_record   = bank.d_shared_record;
         Tensor tx(d_x, DType::BF16, {H, columns});
@@ -540,6 +558,7 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         source.activation      = moe::ExpertActivation::kA4;
         source.shape           = kShape;
         source.a4_shared_input = true;
+        source.a4_layer_input  = bank.layer;
         source.shared_expert   = kExperts;
         source.shared_record   = bank.d_shared_record;
         Tensor tx(d_x, DType::BF16, {H, columns});
@@ -572,7 +591,7 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
 
 template <class G>
 void run_geometry(const char* name, std::uint32_t seed, std::initializer_list<int> widths,
-                  std::initializer_list<int> split_widths) {
+                  std::initializer_list<int> split_widths, std::initializer_list<int> layer_widths = {}) {
     std::mt19937 rng(seed);
     constexpr moe::ExpertShape kShape = moe::kShapeOf<G>;
     Bank bank = make_bank(rng, kShape, false);
@@ -581,6 +600,11 @@ void run_geometry(const char* name, std::uint32_t seed, std::initializer_list<in
     Bank split = make_bank(rng, kShape, true);
     for (const int columns : split_widths) { run<G>(split, columns, rng, name); }
     free_bank(split);
+    if (layer_widths.size() != 0) {
+        Bank layer = make_bank(rng, kShape, false, true);
+        for (const int columns : layer_widths) { run<G>(layer, columns, rng, name); }
+        free_bank(layer);
+    }
 }
 
 } // namespace
@@ -595,7 +619,7 @@ INFERNIX_OP_TEST(offloaded_moe_a4_geometries) {
         // Flash-Next: the oracle against the qualified kernels (narrow, one-column and both warp-tile schedules).
         run_geometry<moe::FlashNextExperts>("Flash-Next", 20261205, {1, 5, 8, 24, 160, 4096}, {3, 24});
         run_geometry<moe::Qwen4_35BExperts>("35B", 20261206, {1, 2, 3, 4, 5, 6, 7, 8, 24, 65, 160, 1024, 4096, 16384},
-                                            {1, 3, 8, 24, 160, 1024});
+                                            {1, 3, 8, 24, 160, 1024}, {2, 8, 24, 160, 1024, 4096, 16384});
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

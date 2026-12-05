@@ -455,6 +455,11 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
             (a4_bank || c.moe.a4_prompts) && !a4_scales(banks[i]).empty() &&
             std::ranges::all_of(a4_scales(banks[i]), same_input) &&
             (shared_banks.empty() || std::ranges::all_of(a4_scales(shared_banks[i]), same_input));
+        out.moe.a4_layer_input =
+            out.moe.a4_shared_input && banks[i].shape() == ops::offloaded_moe::kQwen4_35BShape &&
+            std::ranges::all_of(a4_scales(banks[i]), [&](const ops::offloaded_moe::ExpertScales& s) {
+                return s.input_gate == a4_scales(banks[i]).front().input_gate;
+            });
         if (c.lossless) {
             out.moe.lossless_scales = reinterpret_cast<const ops::offloaded_moe::ExpertScales*>(
                 static_cast<const std::byte*>(lossless_scales_.p) + per_layer * i);

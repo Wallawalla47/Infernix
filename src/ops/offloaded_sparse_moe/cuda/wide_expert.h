@@ -296,7 +296,8 @@ struct ExpertsWorkspace {
                                   // a block-FP8 bank's MXFP8 wide call: [columns][fp8_a8_x_row_bytes(hidden)] MXFP8 x
     float* x_row_scale;           // [columns]
     std::int32_t* x_slot_entries; // [entries]: the entry of each dispatch value (column * top_k + slot, then
-                                  // shared_first + column): the x terms' rows a column writes
+                                  // shared_first + column): the x terms' rows a column writes; a Qwen4-35B-A3B W4A4
+                                  // call's per-column A4(x) rows (MoeExpertSource::a4_layer_input) likewise
     std::uint8_t* h_terms_plane;  // [entries][h_terms_row_bytes(shape, h terms)]
     float* h_row_scale;           // [entries]
     // kLossless: lossless_experts_bytes(shape, max_jobs, entries) (moe_layer.cu's lossless_expert.cuh)
@@ -310,6 +311,8 @@ struct ExpertsWorkspace {
     std::uint32_t* ring_done;
     std::uint32_t* ring_ready;
     std::uint32_t* ring_counters;
+    // Set by moe_experts (not carved): the wide route's prepare encoded every entry's A4(x) row (Call::x_all_entries).
+    bool x_entries_encoded = false;
 };
 
 // The 8-bit activation route of NVFP4 W4A16 banks (NarrowA16::kA8; ops/offloaded_sparse_moe/nvfp4_a8.h): its calls
@@ -393,6 +396,9 @@ struct Call {
     const void* descriptors                   = nullptr;
     std::int32_t passes                       = 0;
     std::int32_t mean_job_columns             = 0; // routed entries / routed jobs (kWarpTile64MinColumns' rule)
+    // W4A4: prepare wrote every dispatched entry's A4(x) row (narrow entries' too: MoeExpertSource::a4_layer_input), so
+    // the FP4 narrow kernels need no encode of their own in this call.
+    bool x_all_entries                        = false;
     bool a16                                  = false;
     // W4A16 (wide_expert_a16.cuh)
     const std::uint8_t* x_limbs = nullptr; // [T][kA16XRowBytes]

@@ -876,12 +876,20 @@ and battery.
     output hashes equalled the int64 kernels' at every width on the bench's records.
   - **Wide route.** The grouped `mxf4nvf4.block_scale` m16n8k64 pipeline (L13) at G = 2048/512: 8 gate/up and 16 down
     128-row blocks, 16 and 4 K tiles; 64-token warp tiles from 512 columns an expert. The A4(h) row reuses the entry's
-    h block row (896 bytes), the A4(x) row is 1,152 bytes.
+    h block row (896 bytes), the A4(x) row is 1,152 bytes. The checkpoint has one gate (= up) input scale for all routed
+    experts of a layer (and one down scale), so a column's A4(x) is the same in its eight routed entries: such a layer
+    (`MoeExpertSource::a4_layer_input`, set at load from the scales; the shared expert keeps its own scale) quantizes
+    A4(x) once per column and stores it in every dispatched entry's row, narrow ones included, so the FP4 narrow
+    kernels skip their encode (the per-entry encode quantized each block once per wide entry: 113 us a layer at
+    pp4096, nsys; the same bytes). The gate/up epilogue encodes A4(h) on the conversion instructions (the canonical
+    E4M3 and E2M1 encoders' codes for every non-NaN binary32, NaN mapped to theirs) and skips the 16-column MMA tiles
+    past a tile's valid columns; Flash-Next's instances keep their code.
   - **Bits.** Wide, and narrow on a shared-scale bank, in FP32 tensor-core order (one arithmetic at every width);
     a split-scale bank's narrow exact (see Invariance); qualified against the FP64 oracle.
   - **Qualification (2026-12-05, RTX 5090).** `infernix_offloaded_moe_a4_geometries_test`: 32 experts top 8 plus the
     shared expert as the call's last job, resident / frames / 64 staging slots, 1-8, 24, 65, 160, 1,024, 4,096 and
-    16,384 columns, a bank with split gate/up scales, +Inf and NaN inputs; Flash-Next's geometry as the oracle's
+    16,384 columns, a bank with split gate/up scales, a bank with one gate and one down input scale for every routed
+    expert (the per-column A4(x) encode; 2 to 16,384 columns), +Inf and NaN inputs; Flash-Next's geometry as the oracle's
     control. Every narrow entry equals the canonical arithmetic bit for bit; every wide output lies inside the FP32
     bound of the exact down sums over its own A4(h); wide A4(h) equal the canonical A4(h) (relative L2 0 at 2048/512,
     one entry 0.0045 at Flash-Next's 4,096); end to end against the FP64 chain the wide entries' mean relative L2 is
@@ -897,6 +905,29 @@ and battery.
     the exact limbs' 782-791 / 1,092 / 2,338-2,347 / 8,322-8,324 at 512 / 1,024 / 4,096 / 16,384. So W4A4 is not
     faster at decode and is faster only on wide prompt calls; the rule (A4 only if trained in 4-bit) keeps it an
     opt-in either way. No end-to-end measurement.
+  - **Prompt-call speed work (2026-12-05, RTX 5090, CUDA 13.4, timed slots).** Diagnosis (nsys pp4096 per layer:
+    gate/up GEMM 320 us, down 172 us, A4(x) encode 113 us; ncu of the gate/up kernel): the K loop ran its LSU pipe at
+    64 % and the tensor pipe at 33 % (a warp per K tile: 16 MMAs beside ~44 LDS, 27 LOP3, 21 PRMT for the rg16 B
+    decode), the instructions outside the K loop (the epilogue's canonical SwiGLU and A4(h), tile setup, the producer)
+    were half the kernel's executed instructions, and the WarpTile64 instance at 16,384 columns ran 21 % occupancy
+    (145 registers). Landed: the per-column A4(x) encode, the
+    conversion-instruction encoders and the idle-tile skips above; the narrower calls' GEMM takes `ScheduleA4Skip`.
+    Op bench (`--geometry 35b --staging-slots 0 --placement frames --layer-input-scales --distinct 256`: every expert its
+    own record, best of three interleaved runs; the bits equal at every width): 376 / 411 / 437 / 664 / 2,140 us at 128
+    / 512 / 1,024 / 4,096 / 16,384 columns before, 319 / 362 / 384 / 566 / 1,746 after (-15 %, -12 %, -12 %, -15 %,
+    -18 %); the per-column encode is -11 to -15 % alone, the encoders -0.5 to -4 % (the most at 16,384; +1 % at
+    1,024), the skip -1 % at 4,096. The two-term route on the same records: 353 / 414 / 427 / 775 / 2,619 (W4A4 now
+    takes 10 %, 13 %, 10 %, 27 % and 33 % less time). The GEMM schedules tried (`ScheduleA4Skip`'s comment) were
+    within ±2 % or slower. No single pipe
+    limits the K loop (its top stalls are the LDS queue, fixed-latency dependencies and stage waits); why the tensor
+    pipe stays near a third busy is not established. A trivial epilogue (a probe, not shipped)
+    would save only 7 % at 4,096 and 13 % at 16,384. End to end (`infernix_bench`, Dense8, INT8 KV, `--spec dflash2
+    --draft-tokens auto --lm-head-draft -p 4096,16384 -r 3 --warmup 1`, B N N B): `--expert-a4-activations`
+    25,830 -> 26,615 tok/s at pp4096 (+3.0 %) and 24,573 -> 25,207 at pp16384 (+2.6 %); with `--a8-activations` too
+    28,344 -> 29,179 (+2.9 %) and 26,797 -> 27,506 (+2.6 %), against `--a8-activations` alone (two-term FP4 experts)
+    27,338 and 25,847 in the same window. `--prefill-chunk 8192` / `16384` with the option: pp16384 25,333 / 25,766
+    (+0.5 % / +2.2 % against the default 4,096 chunk), pp4096 26,273 / 25,758 (-1.3 % / -3.2 %); the old kernels gain
+    the same at pp16384 (+0.9 % / +2.5 %).
   - **Real tests with the option (Dense8, INT8 KV, 2026-12-05).** Passed: `resume_width` (reproducible route), `prefill_width`
     (1,024 / 3,072 / 6,144-token chunks give equal readouts), the
     reproducible half of `resume_cold` (resumed equals cold), `preemption`, the forward test's `--decode-widths`

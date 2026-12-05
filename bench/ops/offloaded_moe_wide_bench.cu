@@ -34,6 +34,7 @@
 //                                   [--columns-per-expert C] [--split-scales] [--geometry flash-next|122b|35b]
 //                                   [--bank nvfp4|ggml] [--formats iq3_s,iq4_nl] [--ggml-wide exact|bf16|a8]
 //                                   [--staging-slots 64] [--graph] [--dump <prefix>] [--realistic-scales] [--csf]
+//                                   [--layer-input-scales] [--distinct N]
 //
 // --realistic-scales gives each row's block scales codes near a centre of its own (as NVIDIA's exports have them);
 // --csf also compresses the host bank's records (csf_record.h, MoeExpertSource::host_csf: staged records are
@@ -44,7 +45,10 @@
 // (moe_experts_prepare, which the engine runs on a side stream beside the router) done before the timed interval.
 // --columns-per-expert C routes uniformly instead (every used expert gets exactly C columns while
 // 10 T / C <= 512); --split-scales gives every expert distinct gate and up input scales, which keeps
-// experts of more than eight columns off the wide route (W4A4 only).
+// experts of more than eight columns off the wide route (W4A4 only). --layer-input-scales gives every expert the first one's
+// input scales (Qwen4-35B-A3B's checkpoint: one gate/up and one down value a layer; at --geometry 35b the call then
+// quantizes A4(x) once per column, MoeExpertSource::a4_layer_input). --distinct N draws N distinct records (default 16,
+// repeated over the experts, so most weight reads hit L2); the expert count (256 at 35b) reads every record from DRAM.
 
 #include "infernix/ops/offloaded_sparse_moe.h"
 
@@ -76,7 +80,7 @@ namespace csf = infernix::ops::offloaded_moe::csf;
 
 namespace {
 
-constexpr int kDistinct      = 16; // distinct random records, repeated over the experts
+int g_distinct = 16; // distinct random records, repeated over the experts (--distinct N; the layer's expert count: no repeats)
 constexpr int kStagingSlots  = 64;
 
 struct Options {
@@ -93,6 +97,7 @@ struct Options {
     int fill_workspace    = -1;     // --fill-workspace <byte>: the workspace set to that byte before each width's calls
     int columns_per_expert = 0;     // > 0: uniform routing, every used expert has exactly this many columns
     bool split_scales      = false; // distinct gate and up input scales: no expert takes the wide route
+    bool layer_input       = false; // one gate/up and one down input scale for every expert (Qwen4-35B-A3B's checkpoint)
     std::string geometry   = "flash-next"; // --geometry: flash-next, 122b or 35b
     bool ggml              = false; // --bank ggml: GGUF records
     QType ggml_gate_up     = QType::GGML_IQ3_S;
@@ -198,6 +203,11 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--columns-per-expert") {
             options.columns_per_expert = std::stoi(value());
             if (options.columns_per_expert < 1) { throw std::invalid_argument("--columns-per-expert must be positive"); }
+        } else if (arg == "--distinct") {
+            g_distinct = std::stoi(value());
+            if (g_distinct < 1) { throw std::invalid_argument("--distinct must be positive"); }
+        } else if (arg == "--layer-input-scales") {
+            options.layer_input = true;
         } else if (arg == "--split-scales") {
             options.split_scales = true;
         } else if (arg == "--geometry") {
@@ -269,10 +279,10 @@ Options parse_options(int argc, char** argv) {
 // random GGUF blocks with finite binary16 scales of the imports' range.
 std::vector<std::uint8_t> random_records(std::mt19937& rng, bool realistic) {
     const std::size_t stride = g_geometry.record_stride();
-    std::vector<std::uint8_t> records(static_cast<std::size_t>(kDistinct) * stride, 0);
+    std::vector<std::uint8_t> records(static_cast<std::size_t>(g_distinct) * stride, 0);
     std::uniform_int_distribution<int> byte(0, 255), scale(40, 80);
     for (auto& b : records) { b = static_cast<std::uint8_t>(byte(rng)); }
-    for (int r = 0; r < kDistinct; ++r) {
+    for (int r = 0; r < g_distinct; ++r) {
         std::uint8_t* record = records.data() + static_cast<std::size_t>(r) * stride;
         if (g_geometry.ggml) {
             const auto fix = [&](std::uint8_t* rows, int count, int k, QType q) {
@@ -362,7 +372,7 @@ struct Fixture {
     bool a16 = false;
     bool ggml_a8 = false;
 
-    Fixture(std::uint32_t seed, bool a16, bool split_scales, bool ggml_a8, bool realistic, bool csf)
+    Fixture(std::uint32_t seed, bool a16, bool split_scales, bool ggml_a8, bool realistic, bool csf, bool layer_input)
         : a16(a16), ggml_a8(ggml_a8) {
         std::mt19937 rng(seed);
         const auto records = random_records(rng, realistic);
@@ -372,7 +382,7 @@ struct Fixture {
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&host), bank, cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_device), host, 0));
         for (int e = 0; e < g_geometry.experts; ++e) {
-            const std::uint8_t* source = records.data() + static_cast<std::size_t>(e % kDistinct) * stride;
+            const std::uint8_t* source = records.data() + static_cast<std::size_t>(e % g_distinct) * stride;
             std::memcpy(host + static_cast<std::size_t>(e) * stride, source, stride);
         }
         bench::upload(frames_memory.p, host, bank); // the frames keep the expanded records
@@ -385,15 +395,15 @@ struct Fixture {
             std::size_t bytes = 0;
             for (int e = 0; e < g_geometry.experts; ++e) {
                 std::uint8_t* record = host + static_cast<std::size_t>(e) * stride;
-                if (e < kDistinct) {
+                if (e < g_distinct) {
                     bytes += csf::compress_record(g_geometry.shape, record, record, csf_tables + words * e);
                 } else {
-                    std::memcpy(record, host + static_cast<std::size_t>(e % kDistinct) * stride, stride);
-                    std::memcpy(csf_tables + words * e, csf_tables + words * (e % kDistinct), words * sizeof(std::uint32_t));
+                    std::memcpy(record, host + static_cast<std::size_t>(e % g_distinct) * stride, stride);
+                    std::memcpy(csf_tables + words * e, csf_tables + words * (e % g_distinct), words * sizeof(std::uint32_t));
                 }
             }
             std::printf("CSF host bank: %.4f of the expanded bytes\n",
-                        static_cast<double>(bytes) / static_cast<double>(kDistinct * g_geometry.record_bytes()));
+                        static_cast<double>(bytes) / static_cast<double>(g_distinct * g_geometry.record_bytes()));
         }
         std::vector<std::int32_t> table(g_geometry.experts), none(g_geometry.experts, -1);
         for (int e = 0; e < g_geometry.experts; ++e) { table[static_cast<std::size_t>(e)] = e; }
@@ -407,6 +417,10 @@ struct Fixture {
             e.input_gate = e.input_up = std::exp2(lg(rng));
             if (split_scales) { e.input_up = 1.5F * e.input_gate; }
             e.input_down              = std::exp2(lg(rng));
+            if (layer_input) { // the first expert's input scales for every expert (the same random stream)
+                e.input_gate = e.input_up = s[0].input_gate;
+                e.input_down              = s[0].input_down;
+            }
             e.alpha_gate = e.alpha_up = std::exp2(lg(rng)) * e.input_gate;
             e.alpha_down              = std::exp2(lg(rng)) * e.input_down;
             if (a16) { // W4A16: no input scales, the multipliers alone
@@ -502,6 +516,7 @@ void run_point(Fixture& fixture, int tokens, const Options& options, bench::L2Fl
         // W4A4 experts sharing their input scales (the default here, as in NVIDIA's exports) take the tensor-core
         // narrow kernels in calls of at most eight columns (--split-scales: the one-column kernels).
         source.a4_shared_input = !options.a16 && !options.split_scales;
+        source.a4_layer_input  = source.a4_shared_input && options.layer_input && options.geometry == "35b";
         source.narrow_a16           = options.narrow_a16;
         Tensor tx(x.p, DType::BF16, {g_geometry.shape.hidden, tokens});
         Tensor out(outputs.p, DType::BF16, {g_geometry.shape.hidden, entries});
@@ -612,7 +627,7 @@ int main(int argc, char** argv) {
                                                                                     : "exact",
                     wide_name(options.wide_a16), options.staging_slots);
         Fixture fixture(options.seed, options.a16, options.split_scales, options.ggml_a8, options.realistic_scales,
-                        options.csf);
+                        options.csf, options.layer_input);
         std::unique_ptr<bench::L2FlushBuffer> flush;
         if (options.cold) { flush = std::make_unique<bench::L2FlushBuffer>(256ULL << 20); }
         for (const int tokens : options.tokens) { run_point(fixture, tokens, options, flush.get(), context.stream); }

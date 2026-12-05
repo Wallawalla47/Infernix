@@ -19,6 +19,7 @@
 
 #include "core/device.h"
 #include "core/tma_descriptor_staging.cuh"
+#include "ops/common/four_over_six.cuh"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -184,6 +185,18 @@ struct ScheduleWideTall : ScheduleScaleTable {
     static constexpr int kMmaRows         = kWarpRows / 8;               // 8: four row groups
     static constexpr std::uint32_t kStageBytes =
         kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4 + kRowGroups * kUnitRunBytes;
+};
+
+// Schedule with the 16-column MMA tiles past a tile's valid columns skipped (bit-neutral: their accumulators stay zero and are
+// never stored): Qwen4-35B-A3B's W4A4 calls below kWarpTile64MinColumns columns an expert (2026-12-05, op bench 4,096
+// columns -1 %, narrower calls level; at 16,384 the WarpTile64 Schedule stays, 1 % faster than this one's WarpTile64).
+// Rejected there against Schedule, each at the same bits (op bench, 4,096 / 16,384 columns): the producer's scale table on
+// 64-column tiles (-2 to +2 %), 128-column tiles over 128 rows with the table (8 warps of 64 x 32, one CTA an SM: +17-18 % at
+// 4,096; two CTAs spilled: +45 %; 16 warps of 32 x 32: +0.5-2 % at 4,096, -2 to +1 % at 16,384), the same without the table
+// (8 warps +4 % / -1 %, 16 warps +0.5 % / +1 %), 128 x 32 warp tiles (two CTAs an SM spilled; one: +40 % / +48 %), and the B
+// scales by one 16-byte broadcast load a unit (level with this one).
+struct ScheduleA4Skip : Schedule {
+    static constexpr bool kSkipIdleColumns = true;
 };
 
 // ScheduleScaleTable with Terms A4 terms an element (ScheduleResidual's stages: every term's activation tile beside one weight tile;
@@ -640,6 +653,11 @@ template <class G = FlashNextExperts>
 struct GateUpEpilogue {
     const ExpertScales* scales;
     std::uint8_t* h_plane;
+    // Qwen4-35B-A3B's instances: the A4(h) encoders on the conversion instructions, and no epilogue for a 16-column MMA tile
+    // past the tile's valid columns (its outputs are never stored). The same bytes; Flash-Next's instances keep their
+    // qualified and timed code.
+    static constexpr bool kConversionEncoders =
+        G::kHidden == Qwen4_35BExperts::kHidden && G::kIntermediate == Qwen4_35BExperts::kIntermediate;
 
     template <int T>
     __device__ __forceinline__ void operator()(float (&acc)[T][Schedule::kMmaRows][4], const TileContext& ctx) const {
@@ -649,6 +667,7 @@ struct GateUpEpilogue {
         const int position    = plane_block(block);
 #pragma unroll
         for (int m = 0; m < T; ++m) {
+            if (kConversionEncoders && ctx.warp_m * 16 * T + m * 16 >= ctx.columns) { continue; } // warp-uniform
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int column = ctx.warp_m * 16 * T + m * 16 + ctx.group + 8 * half;
@@ -667,16 +686,44 @@ struct GateUpEpilogue {
                     const float other = __shfl_xor_sync(0xFFFFFFFFU, amax, offset);
                     amax              = other > amax ? other : amax;
                 }
-                const std::uint8_t scale = canon::a4_scale_word(amax, sc.input_down);
-                unsigned code[S::kMmaRows] = {};
-                if (canon::e4m3_scaled(scale) != 0) {
+                std::uint8_t scale;
+                unsigned low, high;
+                if constexpr (kConversionEncoders) {
+                    // canon::a4_scale_word and a4_code with their E4M3 and E2M1 encoders on the conversion instructions
+                    // (canon::e4m3_hw, e2m1_pair: the same codes for every non-NaN binary32, tests/ops/test_w4a4_sparse_moe.cu),
+                    // a NaN taking the canonical encoders' codes (E4M3 0x7F; E2M1 7 with its sign).
+                    const float q = canon::div_rn(amax, canon::mul_rn(6.0F, sc.input_down));
+                    scale         = q != q ? std::uint8_t{0x7F} : canon::e4m3_hw(q < 448.0F ? q : 448.0F);
+                    low = high = 0;
+                    if (canon::e4m3_scaled(scale) != 0) {
+                        const float d = canon::mul_rn(canon::e4m3_value(scale), sc.input_down);
+                        unsigned c[S::kMmaRows];
 #pragma unroll
-                    for (int r = 0; r < S::kMmaRows; ++r) {
-                        code[r] = canon::a4_code(canon::bf16_to_f32(h[r]), scale, sc.input_down);
+                        for (int r = 0; r < S::kMmaRows; ++r) { c[r] = 0; }
+#pragma unroll
+                        for (int r = 0; r < S::kMmaRows; r += 2) {
+                            const float v0 = canon::div_rn(canon::bf16_to_f32(h[r]), d);
+                            const float v1 = canon::div_rn(canon::bf16_to_f32(h[r + 1]), d);
+                            unsigned pair  = canon::e2m1_pair(v0, v1);
+                            if (v0 != v0) { pair = (pair & 0xF0U) | 7U | ((canon::f32_bits(v0) >> 28) & 8U); }
+                            if (v1 != v1) { pair = (pair & 0x0FU) | ((7U | ((canon::f32_bits(v1) >> 28) & 8U)) << 4); }
+                            c[r] = pair;
+                        }
+                        low  = c[0] << (8 * ctx.tig);
+                        high = c[2] << (8 * ctx.tig);
                     }
+                } else {
+                    scale = canon::a4_scale_word(amax, sc.input_down);
+                    unsigned code[S::kMmaRows] = {};
+                    if (canon::e4m3_scaled(scale) != 0) {
+#pragma unroll
+                        for (int r = 0; r < S::kMmaRows; ++r) {
+                            code[r] = canon::a4_code(canon::bf16_to_f32(h[r]), scale, sc.input_down);
+                        }
+                    }
+                    low  = (code[0] | (code[1] << 4)) << (8 * ctx.tig);
+                    high = (code[2] | (code[3] << 4)) << (8 * ctx.tig);
                 }
-                unsigned low  = (code[0] | (code[1] << 4)) << (8 * ctx.tig);
-                unsigned high = (code[2] | (code[3] << 4)) << (8 * ctx.tig);
 #pragma unroll
                 for (int offset = 1; offset <= 2; offset <<= 1) {
                     low |= __shfl_xor_sync(0xFFFFFFFFU, low, offset);
