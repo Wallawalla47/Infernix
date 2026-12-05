@@ -768,6 +768,15 @@ and battery.
     the exact limbs' 782-791 / 1,092 / 2,338-2,347 / 8,322-8,324 at 512 / 1,024 / 4,096 / 16,384. So W4A4 is not
     faster at decode and is faster only on wide prompt calls; the rule (A4 only if trained in 4-bit) keeps it an
     opt-in either way. No end-to-end measurement.
+  - **Real tests with the option (Dense8, INT8 KV, 2026-12-05).** Passed: `resume_width` (reproducible route), the
+    reproducible half of `resume_cold` (resumed equals cold), `preemption`, the forward test's `--decode-widths`
+    (every decode width 1-8 equals the solo row) and `--trim-last-layer` (every trimmed call equals the untrimmed).
+    Failed, each traced to the configuration's fast paths and not to the kernels: the default halves of `resume_cold`
+    and `prefix_cache` ("next-turn prefill") expect resumes off the chunk grid, which need `free-cache-resume`; the
+    35B's request-coupling paths are registered for 16-bit experts only, so with the option none is selected (adding
+    rows for 4-bit experts is the owner's call). The forward test's default check (600 random token ids: prefill's
+    top token against decode's) flips a near tie (top-2 0.13-0.16 apart): max |decode - prefill| 1.55 (INT8 KV) and
+    1.64 (BF16) against the 16-bit default's 1.49 and 0.70, whose top token happened to agree.
   - **The checkpoint's input scales** (read from both artifacts' `expert_input_scales`, 40 layers x 256 experts):
     gate equals up for all 10,240 experts (so every bank takes the tensor-core narrow kernels and the wide route),
     and every layer holds one gate/up value and one down value for all its experts: ModelOpt's calibration amax,
