@@ -69,11 +69,13 @@ infernix::PromptInput story() {
     return input;
 }
 
+// Greedy, and past the model's end-of-turn tokens: every run generates exactly `tokens`, wherever the story ends.
 infernix::RequestOptions greedy(std::uint32_t tokens) {
     infernix::RequestOptions request;
     request.execution.requested_output_tokens = tokens;
     request.execution.sampling.temperature    = 0.0F;
     request.execution.allow_prefix_reuse      = false;
+    request.stop.include_model_defaults       = false;
     return request;
 }
 
@@ -127,7 +129,9 @@ int main() {
         options.diagnostic_observer.callback = [&](const infernix::Diagnostic& d) { diagnostics.add(d.message); };
         infernix::Engine engine(options, infernix::test::engine_host());
 
-        constexpr std::uint32_t kTokens = 700;
+        // Long enough to outlast the regrowth below (~4 s) on the fastest Qwen4Exp artifact: Qwen4-35B-A3B FP8 decodes
+        // 700 tokens in about 3.9 s.
+        constexpr std::uint32_t kTokens = 1500;
         const auto baseline = engine.generate(engine.prepare(story()), greedy(kTokens)).generated_token_ids;
         check(baseline.size() == kTokens, "baseline generated " + std::to_string(baseline.size()) + " tokens");
 
