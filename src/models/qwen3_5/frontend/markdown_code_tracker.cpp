@@ -383,6 +383,27 @@ bool MarkdownCodeTracker::in_code() const noexcept {
     return next.leaf_in_code();
 }
 
+bool MarkdownCodeTracker::quotes_token() const noexcept {
+    MarkdownCodeTracker next = *this;
+    (void)next.structure('<');
+    return !next.after_fence_run() && next.leaf_in_code();
+}
+
+void MarkdownCodeTracker::enter_call() noexcept {
+    if (!after_fence_run()) { return; }
+    // The run is no fence and no code span (its backticks were counted as a span's run), or it closed the
+    // open fence; the call takes the rest of its line.
+    fence_     = '\0';
+    fence_run_ = 0;
+    line_      = Line::Text;
+    ticks_     = 0;
+    span_      = 0;
+}
+
+bool MarkdownCodeTracker::after_fence_run() const noexcept {
+    return fence_ == '\0' ? line_ == Line::Run && run_ >= 3 : line_ == Line::Closer && run_ >= fence_run_;
+}
+
 bool MarkdownCodeTracker::leaf_in_code() const noexcept {
     if (fence_ != '\0') { return true; } // a marker after a closing run makes it no closer
     switch (line_) {
