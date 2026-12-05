@@ -47,14 +47,16 @@ struct Criteria {
 // Engineering limits for the represented public inputs, not universal forward-error
 // bounds. The chunked profiles are GdnChunkArithmetic::Compensated: the packet keeps the
 // represented BF16 Q/K (normalized: each token's inverse norms applied in FP32 after the
-// products), the prediction and the control-matrix products carry their FP32 operands as TF32
-// pairs and the state update the scaled Delta as a BF16 pair, the readout takes S rounded to
+// products), the prediction takes S as a BF16 pair, the control-matrix products run in FP32 FMAs
+// and the state update takes the scaled Delta as a BF16 pair, the readout takes S rounded to
 // BF16, and the master state stays FP32; the output has a final BF16 conversion. These
 // profile-wide regression limits retain margin around the qualified error envelope and apply
 // uniformly across head counts, sequence lengths and gate values (candidates NQ-10, 2026-11-09, over
 // every case here: output relative L2 at most 2.45e-3 normalized and 2.46e-3 raw, state 6.0e-5 and
-// 3.4e-6, also within those maxima for weak decay at 32,769 and 131,073 tokens; the uncompensated
-// TF32/BF16 route measured 4.44e-3 / 3.24e-3 and 3.56e-3 / 2.35e-3). The unchanged recurrent profile
+// 3.4e-6 with TF32 pairs in the prediction and control products, also within those maxima for weak
+// decay at 32,769 and 131,073 tokens; 2026-12-05, this arithmetic: output unchanged, state 6.0e-5 and
+// 3.9e-6; the uncompensated TF32/BF16 route measured 4.44e-3 / 3.24e-3 and 3.56e-3 / 2.35e-3, NInfer's
+// single-term arithmetic 3.40e-3 / 3.67e-3 and 2.66e-3 / 2.63e-3). The unchanged recurrent profile
 // retains its limits.
 //
 // chunked-fp16acc is GdnChunkArithmetic::Fp16Accumulate (normalized Q/K only). Every operand it

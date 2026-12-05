@@ -2008,6 +2008,21 @@ reproducible hashes have not been run for it (owed). `gdn-f16-accumulate` re-tim
 owner's decision, 2026-11-09): FP4-Local's long prompts keep the compensated arithmetic (state 6.0e-5 against
 `gdn-f16-accumulate`'s 9.8e-4).
 
+**Chunked GDN on NInfer's warp-local structure (2026-12-05, a speed change that moves the default and
+reproducible bits of every Qwen3.5-family, Qwen4 and Flash-Next artifact's chunked GDN calls).** The recurrence
+takes NInfer's structure (a producer warp and a four-stage packet ring, consumer warps owning eight value columns
+of every key in registers, movmatrix-transposed operands), prepare forms each Q/K head's Gram matrices once and
+runs inside the recurrence kernel's spare CTAs, and the Compensated arithmetic changes: S in the prediction as a
+BF16 pair (was a TF32 pair), the control-matrix products in FP32 FMAs (were TF32 pairs), the update's BF16 pair and
+the readout's BF16 S unchanged (the owner's decision: the BF16 pair's +16 % worst raw-state error for 13 % of
+the Op). Against the Op's FP64 oracle over its test: worst output 2.45e-3 / raw 2.46e-3 (unchanged), worst state
+6.0e-5 / raw 3.9e-6 (was 6.0e-5 / 3.4e-6). `gdn-f16-accumulate` keeps its bits. Not taken: NInfer's single-term
+arithmetic (single BF16 S and Delta, single TF32 control products; state 2.66e-3, raw output 3.67e-3, both beyond
+the Op's limits). Op (RTX 5090, `gated_delta_net_bench --force-chunked`, cold L2, two rounds): 16/32 heads
+51.8 → 33.3 us at 512 tokens, 346.8 → 203.4 at 4,096, 1,408 → 795 at 16,384; 16/48 heads 78.4 → 45.7,
+563.7 → 309.9, 2,245 → 1,211. Qwen4-35B-A3B Dense8 prefill (INT8 KV, DFlash2, B N N B x3): pp4096
+21,948 / 21,962 → 22,442 / 22,450 tok/s (+2.2 %), pp16384 21,123 / 21,183 → 21,611 / 21,614 (+2.2 %).
+
 **Qwen4-35B-A3B's q8 vocabulary head on tensor cores (2026-12-04, a speed change).** A `q8_g32_fp16` head with K =
 2,048 and at least 32,768 rows (Qwen4-35B-A3B Dense8's [248320, 2048]) takes each 32-element group's dot product of
 the codes and the BF16 x on the BF16 tensor cores (32 exact products summed in FP32) times the group's scale, instead

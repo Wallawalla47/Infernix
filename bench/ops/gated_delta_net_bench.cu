@@ -209,7 +209,7 @@ void print_help(const char* program) {
         "  --chunked-only     forced chunked with pre-normalized BF16 inputs\n"
         "  --force-chunked    forced chunked with fused Q/K normalization\n"
         "  --recurrent-only   prefill recurrence with fused Q/K normalization\n"
-        "  --breakdown        also time prepare and recurrence/output separately\n"
+        "  --breakdown        also time prepare and recurrence/output separately (unfused)\n"
         "\n"
         "Workload:\n"
         "  --tokens N         exact token extent (running/chunked default: 1024)\n"
@@ -594,10 +594,11 @@ std::vector<BenchRow> run_prefill(const Options& options, std::int32_t tokens,
         chunked_detail::launch_recurrence(args, qk, control,
                                           {stream, execution.multiprocessor_count}, options.arithmetic);
     };
+    auto* ready = chunked ? static_cast<int*>(layout.ready.bind(backing).data) : nullptr;
     auto pipeline = [&](cudaStream_t stream) {
         if (force_chunked) {
-            prepare(stream);
-            recurrence(stream);
+            chunked_detail::launch_chunked(args, qk, control, ready, normalize,
+                                           {stream, execution.multiprocessor_count}, options.arithmetic);
         } else if (force_recurrent)
             gated_delta_net_detail::launch_recurrent_inout(
                 q, k, v, g, beta, gated_delta_net_scale(), normalize, si, so, out, stream);
