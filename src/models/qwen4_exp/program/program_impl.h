@@ -2941,7 +2941,13 @@ public:
         if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
         prefix_after_prefill_call(lane, index, last);
         // The probe decides before anything is sampled: a cut request prefills its prompt again with the cut.
-        if (probing && ablation_decide(lane, index)) { return ablation_restarted(lane, index, start); }
+        if (probing && ablation_decide(lane, index)) {
+            // The stock call's routes reach the residency as any prompt call's (the stream is synchronized).
+            trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
+                        static_cast<std::uint32_t>(begin));
+            apply_prompt_routes(lane, width, promotions);
+            return ablation_restarted(lane, index, start);
+        }
         // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
         if (last && lane.vision) { vision_release(lane); }
         if (!last) {

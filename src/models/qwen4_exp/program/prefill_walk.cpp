@@ -883,7 +883,11 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
     prefix_after_prefill_call(lane, index, true);
     ++pair_calls_;
     // The probe decides before anything is sampled (advance_prefill's rule).
-    if (ablation_decide(lane, index)) { return ablation_restarted(lane, index, start); }
+    if (ablation_decide(lane, index)) {
+        // The pair's routes reach the residency as its two calls' (the stream is synchronized).
+        apply_prompt_routes(lane, T, promotions, pair_head);
+        return ablation_restarted(lane, index, start);
+    }
     return prefill_progress(lane, index, begin, T, static_cast<std::uint32_t>(T), true, promotions, start, pair_head);
 }
 
