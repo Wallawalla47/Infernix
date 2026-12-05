@@ -740,10 +740,12 @@ and battery.
   expert geometry (`a4_shape`: 2560/640 and 2048/512), not copied; resident banks only (the CPU engine that serves an
   offloaded bank's misses computes W4A4 at 2560/640 alone, so an offloaded 35B start with the option is refused), and
   the design reference's A4 inputs (`--lossless --reference`) stay Flash-Next's.
-  - **Narrow route.** Calls of at most 8 columns: the tensor-core narrow kernels (s8 MMA on doubled codes, L9; x
-    encoded once a column from 2 columns, L10), 16 gate/up and 32 down CTAs a job. A wider call's narrow jobs, and a
-    bank whose experts' gate and up scales differ, take the one-column kernels (36,864-byte gate/up slices, two CTAs an
-    SM). Both sum exactly in int64: the canonical arithmetic's bits.
+  - **Narrow route.** Jobs of at most 8 columns, in calls of any width: the tensor-core narrow kernels (s8 MMA on
+    doubled codes, L9; x encoded once a column from 2 columns, L10), 16 gate/up and 32 down CTAs a job. (Flash-Next
+    keeps a wider call's narrow jobs on the one-column kernels, its measured choice; at 2048/512 they made a
+    512-column call 769 us against 429 us here, the same output hashes.) A bank whose experts' gate and up scales
+    differ takes the one-column kernels (36,864-byte gate/up slices, two CTAs an SM). Both sum exactly in int64: the
+    canonical arithmetic's bits.
   - **Wide route.** The grouped `mxf4nvf4.block_scale` m16n8k64 pipeline (L13) at G = 2048/512: 8 gate/up and 16 down
     128-row blocks, 16 and 4 K tiles; 64-token warp tiles from 512 columns an expert. The A4(h) row reuses the entry's
     h block row (896 bytes), the A4(x) row is 1,152 bytes.
@@ -755,6 +757,17 @@ and battery.
     bound of the exact down sums over its own A4(h); wide A4(h) equal the canonical A4(h) (relative L2 0 at 2048/512,
     one entry 0.0045 at Flash-Next's 4,096); end to end against the FP64 chain the wide entries' mean relative L2 is
     1.60-1.67e-3, equal to the canonical arithmetic's, worst 2.3e-3; every placement and rerun bit-identical.
+  - **Speed, op level (indicative: untimed slot, no quiet lock; RTX 5090, 2026-12-05).**
+    `infernix_offloaded_moe_wide_bench --geometry 35b`, medians of two interleaved runs each. Decode (`--tokens 1,2,4,8
+    --cold --staging-slots 0 --placement frames --graph`): W4A4 22.5 / 30.8 / 43.0 / 65.6 us against the 16-bit
+    default's 18.5 / 24.6 / 43.0 / 63.5 (22 % and 25 % slower at 1 and 2 columns, level at 4, 3 % slower at 8; the
+    A4 encode of x and h is on the critical path, the weight bytes are the same). Prompt calls (`--staging-slots 0
+    --placement frames`): W4A4 390-392 / 415 / 429 / 448-457 / 673-677 / 2,153 us at 128 / 256 / 512 / 1,024 / 4,096 /
+    16,384 columns against the default two-term FP4 route's 357-359 / 383-384 / 417-418 / 423-431 / 779-785 /
+    2,619-2,620 (9 %, 8 %, 3 % and 4-6 % slower up to 1,024 columns; 13-14 % and 18 % faster at 4,096 and 16,384) and
+    the exact limbs' 782-791 / 1,092 / 2,338-2,347 / 8,322-8,324 at 512 / 1,024 / 4,096 / 16,384. So W4A4 is not
+    faster at decode and is faster only on wide prompt calls; the rule (A4 only if trained in 4-bit) keeps it an
+    opt-in either way. No end-to-end measurement.
   - **The checkpoint's input scales** (read from both artifacts' `expert_input_scales`, 40 layers x 256 experts):
     gate equals up for all 10,240 experts (so every bank takes the tensor-core narrow kernels and the wide route),
     and every layer holds one gate/up value and one down value for all its experts: ModelOpt's calibration amax,
