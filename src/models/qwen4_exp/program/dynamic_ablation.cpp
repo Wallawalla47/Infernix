@@ -253,9 +253,11 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
     plan->ablation            = lane.ablation;
     lane.ablation_base        = plan;
     const qwen3_5::PreparedPromptData& keyed = *lane.ablation.cut_prompt;
+    // The Engine was told of the positions before the probing call (its progress is this unit's, which reports none);
+    // the stock pass computed through the probing call.
     const std::uint32_t told   = lane.counted_tokens;
     const std::uint32_t reused = lane.begin.reused_prompt_tokens;
-    lane.ablation.stock_tokens = told - std::min(told, reused);
+    lane.ablation.stock_tokens = lane.state_tokens - std::min(lane.state_tokens, reused);
     set_lane_cut(index, true);
     // The cut pass starts as a binding would: its MTP cells, ring and state come from its source.
     lane.state_tokens    = 0;
