@@ -108,9 +108,8 @@ void check_selection_formats(const models::qwen4_exp::execution::Parameters& par
     }
 }
 
-// The frontend a start makes (Qwen4ExpInstance), whose chat template Engine::plan compiles too. Qwen4-35B-A3B
-// (Qwen4MoeForCausalLM) reads the tool calls of output that is not tolerant as its release's qwen4_detector.py does.
-models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, const models::qwen4_exp::Config& config) {
+// The frontend a start makes (Qwen4ExpInstance), whose chat template Engine::plan compiles too.
+models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) {
     return {.chat_template_path       = options.chat_template_path,
             .architecture             = models::Architecture::Qwen4Exp,
             .vision_enabled           = options.enable_vision,
@@ -119,8 +118,7 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
             .media_live_bytes         = options.media_live_bytes,
             .media_preprocess_threads = options.media_preprocess_threads,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
-            .thinking_budget_message  = options.thinking_budget_message,
-            .qwen4_reference_tool_calls = config.text.architecture_name == "Qwen4MoeForCausalLM"};
+            .thinking_budget_message  = options.thinking_budget_message};
 }
 
 // Engine::plan: the device plan and the VRAM check a start makes before it reads the weights
@@ -274,7 +272,7 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
     // hc_q8; the loader left them unpacked for it).
     : model(std::move(source)),
       parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack),
-      frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options, model->config()))),
+      frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options))),
       capacity(options.max_context) {}
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;
@@ -843,7 +841,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             plan_refuse(*planned, std::move(shortfall));
         }
         // Then its frontend compiles the chat template (Qwen4ExpInstance), which may refuse --chat-template.
-        (void)models::qwen3_5::make_frontend(plan.resources(), frontend_options(options, plan.config()));
+        (void)models::qwen3_5::make_frontend(plan.resources(), frontend_options(options));
         return {};
     }
     if (resident_experts) {

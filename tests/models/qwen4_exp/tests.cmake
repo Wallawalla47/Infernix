@@ -14,11 +14,12 @@ infernix_add_test(infernix_qwen4_exp_chat_golden_real_test
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_qwen4_exp_chat_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
-# Qwen4-35B-A3B's default tool-call reading against its release's qwen4_detector.py (generate_qwen4_tool_call_golden.py),
-# fed whole and in pieces; --tolerant-tool-calls reads with Infernix's own parser. CPU only.
+# Infernix's tool-call parser (strict and tolerant) against Qwen4-35B-A3B's release parser, qwen4_detector.py
+# (generate_qwen4_tool_call_golden.py), fed whole and in pieces, on the unconstrained and constrained routes, with its
+# differences listed. CPU only.
 infernix_add_test(infernix_qwen4_exp_tool_calls_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_tool_calls.cpp"
-  LIBRARIES infernix_engine infernix_core infernix::json
+  LIBRARIES infernix_engine infernix_core infernix_grammar infernix::json
   NEEDS_SOURCE_DIR)
 
 infernix_add_test(infernix_qwen4_exp_expert_cache_test

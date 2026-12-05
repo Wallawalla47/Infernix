@@ -77,10 +77,6 @@ struct ToolCallOutputContract {
     // parameters names only those, each once and in any order, and a raw value keeps a
     // `\n</parameter>\n<parameter=NAME>` whose NAME the call cannot take as its text (declared_names()).
     bool declared_parameter_names = false;
-    // The release's reference parser reads the calls (FrontendOptions::qwen4_reference_tool_calls: Qwen4-35B-A3B's
-    // qwen4_detector.py, qwen4_reference_calls.h) unless the request's output is tolerant (OutputOptions::
-    // tolerant_tool_calls; infernix-serve's --tolerant-tool-calls, on for this model unless given).
-    bool reference_qwen4 = false;
 
     // Whether a call of `tool` names only its declared parameters (declared_parameter_names).
     [[nodiscard]] bool declared_names(const Tool& tool) const noexcept {
@@ -94,8 +90,7 @@ struct ToolCallOutputContract {
 build_tool_call_output_contract(std::span<const std::string> tool_jsons,
                                 std::span<const std::string> deferred_tool_jsons = {},
                                 bool open_names = false, bool declared_parameter_names = false,
-                                std::span<const std::string> withdrawn_tool_names = {},
-                                bool reference_qwen4 = false);
+                                std::span<const std::string> withdrawn_tool_names = {});
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,

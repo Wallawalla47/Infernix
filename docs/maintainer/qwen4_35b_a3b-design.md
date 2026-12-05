@@ -50,7 +50,7 @@ G: SGLang).
 | D12 | Numerics: Flash-Next's §16.5 precision boundaries (BF16 residual streams, FP32 router and head logits, one rounding a norm); the fast-path registry gets a geometry key so no Flash-Next row applies to the 35B | measured on Flash-Next (router: BF16 − FP32 = +0.008 ± 0.008 nats, code +0.022) | – |
 | D13 | Quality: KLD against a BF16 reference (llama.cpp's BF16 GGUF logits, cross-checked against Transformers), side by side with llama.cpp's own quants on the same corpus | R2's bar is llama.cpp | – |
 | D15 | Ablation: static `--ablate` on Flash-Next's fused cut-inject kernels; `--dynamic-ablation on` ported from Inkling 2 (per-request gate at user-turn ends, sticky conversations, per-lane cut flag in the decode graphs); `tools/ablate` support and a fitted sidecar with a gate (§15A) | owner request (R12); the engine pieces exist on Flash-Next (static cut) and Inkling 2 (gate) | – |
-| D14 | Frontend: a native implementation of the official segment encoder (`encoding_qwen4.py`: control tokens only from the template, never from data), tiktoken vocabulary with `ignore_merges`, `qwen4_detector.py` tool-call parity | the Jinja file is a compatibility copy whose ids can differ (README-tokenizer) | rendering the compatibility Jinja template by default |
+| D14 | Frontend: a native implementation of the official segment encoder (`encoding_qwen4.py`: control tokens only from the template, never from data), tiktoken vocabulary with `ignore_merges`, tool calls read by Infernix's parser and checked against `qwen4_detector.py` | the Jinja file is a compatibility copy whose ids can differ (README-tokenizer) | rendering the compatibility Jinja template by default |
 
 ---
 
@@ -1146,8 +1146,8 @@ Follows `docs/maintainer/op-development.md`:
   prefix-reuse boundaries come from its segments.
 - **Option mapping.** `--reasoning-effort` maps none → off, low → low, medium/high → high, max → xhigh, and
   `--no-thinking` → off. Thinking budgets and the reasoning loop work as today.
-- **Tools.** Qwen3-Coder XML tool calls, ported with the `qwen4_detector.py` test cases. `tool_choice`, strict and
-  tolerant modes work as today.
+- **Tools.** Qwen3-Coder XML tool calls, read by Infernix's parser as for the other Qwen models and checked against
+  the `qwen4_detector.py` golden turns. `tool_choice`, strict and tolerant modes work as today.
 - **Sampling presets** from `generation_config.json` and the card: thinking T 1.0 / p 0.95 / k 20; non-thinking
   T 0.7 / p 0.8 / k 20 / presence 1.5. Generation eos [248,046, 248,044].
 - **Constrained decoding.** XGrammar over the 248,320-token vocabulary, unchanged otherwise.
@@ -1325,7 +1325,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
 | 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | build (owner, 2026-12-04; §15A): engine port, `tools/ablate` support, a fitted sidecar with a gate | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
-| 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | build. Written 2026-12-04 (owner: for this model only, the strict parser is the release's reference; `--tolerant-tool-calls on|off`, on for this model by default for now): with `off`, `Qwen4MoeForCausalLM` reads calls as the release's `qwen4_detector.py` (`frontend/qwen4_reference_calls.h`; text after the first `<tool_call>` that is not a call is dropped, values typed by the reference's schema rules; calls publish at the turn's end, no constrained argument deltas); `on` (the default here) is Infernix's normalizing and recovering parser. Not yet built | `infernix_qwen4_exp_tool_calls_test` against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |
+| 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | reuse (owner, 2026-12-05): Infernix's parser, as for the other Qwen models; `--tolerant-tool-calls on|off` means what it means there, on for this model by default for now. A port of the release's `qwen4_detector.py` read the calls with `off` from 2026-12-04 (never in a release) and is removed: the release's reading is a parity check, its differences listed (serving.md) | `infernix_qwen4_exp_tool_calls_test`: Infernix's parser (strict, tolerant, constrained) against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |
 | 19 | Thinking controls (effort, budgets, preserve, restore, reasoning loop, early-close guidance) | reuse: the compat template renders as the segment encoder does, text and ids, in 15 cases (`infernix_qwen4_exp_chat_golden_real_test`, passing 2026-12-04). It found one defect, fixed: `reasoning_effort: none` raised in Qwen4's template (its efforts are xhigh/high/low/off); the frontend now probes whether a template accepts 'none' and otherwise renders thinking off alone | frontend goldens; `reasoning_loop` test |
 | 20 | APIs (chat, responses, messages, decide, score, models, metrics, slots, monitor, SSE details) | reuse | serving schema tests on the 35B |
 | 21 | Causal scoring (`--causal-scoring`, `infernix-perplexity`, `infernix-certify`) | reuse | `score_real` |

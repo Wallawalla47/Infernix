@@ -664,8 +664,7 @@ public:
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
           vision_enabled(options.vision_enabled), max_context(options.max_context), loop_cd(options.loop_cd),
-          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes),
-          qwen4_reference_tool_calls(options.qwen4_reference_tool_calls) {
+          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
@@ -783,7 +782,6 @@ public:
     bool loop_cd                    = false;
     std::uint32_t loop_max_passes     = 0;
     std::uint32_t loop_default_passes = 0;
-    bool qwen4_reference_tool_calls   = false; // FrontendOptions::qwen4_reference_tool_calls
     std::size_t grammar_cache_bytes = 0;
 
     // The loop depth a prompt runs (FrontendOptions::loop_max_passes; 0 without a loop adapter) and its block keys'
@@ -963,8 +961,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     const auto tool_call_output =
         fi::build_tool_call_output_contract(options.tool_jsons, options.deferred_tool_jsons, options.open_tool_names,
-                                            options.declared_parameter_names, options.withdrawn_tool_names,
-                                            impl_->qwen4_reference_tool_calls);
+                                            options.declared_parameter_names, options.withdrawn_tool_names);
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
     std::optional<std::size_t> engine_tool_marker_index;
     if (cache_hints.allow_engine_automatic_shared_prefixes && !options.tool_jsons.empty()) {
