@@ -1300,6 +1300,36 @@ Follows `docs/maintainer/op-development.md`:
   - the cut request's second prefill (from the deepest cut state)
   - decode with the cut-inject kernels on every cut lane (stock columns skip the cut)
 
+### 15A.3 Status (2026-12-05)
+
+- **Built** (engine `models/qwen4_exp/program/dynamic_ablation.cpp`, shared gate code `models/ablate/gate`):
+  - The probe reads the turn ends inside the prompt calls that hold them (`ForwardBatch::hidden_columns`), so a stock
+    request runs the calls it runs without the option. Exceptions: a call holding more than 64 unread turn ends ends
+    after the 64th; an undecided request joins no prefill group or layer walk, and runs a pair call apart only when a
+    turn end lies in its tail.
+  - The lane switch (`ops::DirectionCut::lane_on`, by the call's slots) is read only by graph-captured rounds and by
+    eager calls that mix cut and stock lanes. An eager call of one kind runs the plain injects or the cuts.
+  - Cut keys: `ablate::cut_extras` on the prompt's blocks and the trailing extra, a pause's ledger included. A cut
+    request takes no snapshot below 64 tokens, and an undecided one no source past its next unread turn end.
+  - The restart is in place: it releases the stock pass's pins and pages and binds the deepest cut source a lane may
+    take without an SSD read, or else a root start. If the pool cannot hold the whole prompt, reserve_units grows it
+    (the Engine then reclaims or pauses as for any growth).
+  - Turn scores go into the prefix cache file's family bytes. `/v1/score` takes
+    `hidden_states_position: last_user_end` for fitting. `/v1/score` itself is not gated on the 35B.
+  - `tools/ablate` fits the gate for `qwen4_moe_text`: default rows 15-35, not measured.
+  - Refused on Flash-Next (its template puts tool results in user messages), with `--lossless`, without `--ablate` and
+    without a gate.
+- **Tests**: `infernix_qwen4_exp_dynamic_ablation_test` (host) and `infernix_direction_cut_test`'s lane switch at
+  2,048 (stock columns equal the plain injects' bits, cut columns the cuts'). `infernix_qwen4_exp_dynamic_ablation_real_test`
+  covers stock and cut requests against the no-sidecar and always-on runs on the reproducible route, beside each
+  other, under DFlash2, after a restart with saved scores, with raw and templated requests of the same tokens sharing
+  no cached state, and checks the reported score against the scoring Engine's hidden states.
+- **Open**:
+  - The costs above are not measured.
+  - No fitted sidecar.
+  - Sticky conversations are exercised by the table's semantics only (the synthetic gate fires on every turn of its
+    form).
+
 ## 16. Feature parity with Qwen3.8-27B (R1)
 
 Status: **reuse** (works once the forward does), **build** (new work here), **N/A** (with the reason), **owner**
@@ -1323,7 +1353,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 13 | `--lm-head-draft` | build (Q4 proposal head at K 2,048) | proposal-head test; acceptance unchanged in output |
 | 14 | Decode screen (screened full head), `--screen-heads` | build. Written 2026-12-04, not yet compiled or run: the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (no configuration at 2,048 is qualified, so it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Speed against the unscreened heads to be measured | `screened_head` op test at both widths; drafting A/B |
 | 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
-| 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | build (owner, 2026-12-04; §15A): engine port, `tools/ablate` support, a fitted sidecar with a gate | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
+| 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | built 2026-12-05 (§15A.3): engine port and `tools/ablate` support; a fitted sidecar with a gate is owed (owner) | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
 | 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | build. Written 2026-12-04 (owner: for this model only, the strict parser is the release's reference; `--tolerant-tool-calls on|off`, on for this model by default for now): with `off`, `Qwen4MoeForCausalLM` reads calls as the release's `qwen4_detector.py` (`frontend/qwen4_reference_calls.h`; text after the first `<tool_call>` that is not a call is dropped, values typed by the reference's schema rules; calls publish at the turn's end, no constrained argument deltas); `on` (the default here) is Infernix's normalizing and recovering parser. Not yet built | `infernix_qwen4_exp_tool_calls_test` against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |
 | 19 | Thinking controls (effort, budgets, preserve, restore, reasoning loop, early-close guidance) | reuse: the compat template renders as the segment encoder does, text and ids, in 15 cases (`infernix_qwen4_exp_chat_golden_real_test`, passing 2026-12-04). It found one defect, fixed: `reasoning_effort: none` raised in Qwen4's template (its efforts are xhigh/high/low/off); the frontend now probes whether a template accepts 'none' and otherwise renders thinking off alone | frontend goldens; `reasoning_loop` test |
