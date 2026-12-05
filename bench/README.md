@@ -518,7 +518,8 @@ cmake --build build -j --target infernix_ggml_linear_bench infernix_offloaded_mo
 
 `infernix_offloaded_moe_wide_bench` covers the routed experts' 8-bit wide route (`WideA16::kA8`) on both bank
 kinds: `--activation a8` gives NVFP4 W4A16 banks `NarrowA16::kA8` with `WideA16::kA8` (against `--activation a16`,
-the exact W4A16 wide route, or `a16x2`, expert-a4-residual), and `--bank ggml --formats GU,DOWN --ggml-wide
+the exact W4A16 wide route, `a16x2`, expert-a4-residual, or `a16b`, the BF16 prompt route `WideA16::kBf16` that
+takes every job of the call, at `--geometry 35b` only), and `--bank ggml --formats GU,DOWN --ggml-wide
 exact|bf16|a8` GGUF records at Flash-Next's geometry (`bf16` takes the BF16 stage-decode tiles from 4,096 columns,
 `kGgmlStageDecodeMinColumns`, the exact tiles below it). `--staging-slots 0` (frames only) runs one pass over every
 job with no staging, the shape of a decode call's resident pass; with `--cold` and decode widths it times the narrow
@@ -535,6 +536,7 @@ experts workspace to that byte before each width's calls.
 ```bash
 ./build/bench/infernix_offloaded_moe_wide_bench --activation a16 --tokens 512,2048,4096 --placement frames
 ./build/bench/infernix_offloaded_moe_wide_bench --activation a8 --tokens 512,2048,4096 --placement frames
+./build/bench/infernix_offloaded_moe_wide_bench --activation a16b --geometry 35b --tokens 9,256,4096,16384 --placement frames --staging-slots 0
 ./build/bench/infernix_offloaded_moe_wide_bench --activation a8 --geometry 122b --tokens 512,2048,4096 --placement frames
 ./build/bench/infernix_offloaded_moe_wide_bench --bank ggml --formats iq3_s,iq4_nl --ggml-wide exact --tokens 512,2048,4096 --placement frames
 ./build/bench/infernix_offloaded_moe_wide_bench --bank ggml --formats iq3_s,iq4_nl --ggml-wide a8 --tokens 512,2048,4096 --placement frames
