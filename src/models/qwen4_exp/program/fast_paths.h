@@ -109,7 +109,7 @@ struct A8Routes {
     bool q8_dense_prefill   = false;
     // Prefill calls: Qwen4-35B-A3B's NVFP4 W4A16 experts on expert-a4-residual's two A4 terms per activation (the
     // 8-bit class; ops::offloaded_moe::WideA16::kA4Residual), where no expert-a4-residual path already gives them
-    // terms: the BF16 bit-exact artifact's default runs them on 16-bit activations (BF16 tensor cores).
+    // terms: both artifacts' defaults run them on 16-bit activations (BF16 tensor cores).
     bool a4r_experts_prefill = false;
 
     [[nodiscard]] bool any() const noexcept {

@@ -511,10 +511,10 @@ void test_library() {
                   "the 35B offers its bundled drafters");
             check(supports_option(q35_model, "--expert-a4-activations"),
                   "the 35B offers its checkpoint's W4A4 experts as an opt-in");
-            check(supports_option(q35_model, "--a16-activations"),
-                  "the 35B takes --a16-activations (16-bit prompt experts in place of the two-term default)");
+            check(!supports_option(q35_model, "--a16-activations"),
+                  "the 35B does not offer --a16-activations (its experts already run 16-bit by default)");
             check(supports_option(q35_model, "--a8-activations"),
-                  "the Dense8 35B offers --a8-activations (its wide Q8 dense projections in prefill)");
+                  "the Dense8 35B offers --a8-activations (its two-term prompt experts and one-limb Q8 dense)");
             ScannedModel bitexact = q35_model;
             bitexact.name      = "Qwen4-35B-A3B-NVFP4-Infernix";
             bitexact.file_name = "q35-bitexact.infernix";
