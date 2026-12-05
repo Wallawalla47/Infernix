@@ -779,9 +779,19 @@ A raw value holds the delimiter `\n</parameter>` only inside the whole call's cl
 (`\n</parameter>\n</function>\n</tool_call>`) that more value text follows, as in a file that documents
 the call format: the call ends where the output then ends or a newline and the next call's token
 begin (the token is not admitted straight after the closing lines), so a streamed call's last
-fragment arrives with that next token or with the end of the turn. A value
-cannot hold `\n</parameter>` followed by a parameter opener; a string with a length bound or a pattern
-cannot hold the closing lines either. Unsatisfiable required values are rejected.
+fragment arrives with that next token or with the end of the turn. Such a free-text value (any value
+of a non-strict tool, or a strict string without a pattern, length bound or members) may also quote
+whole calls, as an edit or a file that documents the call format does: the model's `<tool_call>` token
+followed by `\n<function=` opens a quoted call, which is the value's text up to its closing lines, so
+none of its parameter lines or `\n</parameter>` closers ends the value. After a quoted call's closing
+lines, a newline and the `<tool_call>` token open another quoted call (not the next call), other text
+continues the value, and the end of the output closes the call, unless the output was cut (token limit,
+context or cancellation), which leaves the call cut. After a quoted parameter's closer, a line opening
+a parameter that the outer call declares and has not given yet ends the value and opens that
+parameter, as a snippet that stops inside a quoted parameter needs; any other parameter line there is
+the quoted call's text. Otherwise a value cannot hold `\n</parameter>` followed by a parameter opener;
+a string with a length bound or a pattern cannot hold the closing lines either. Unsatisfiable required
+values are rejected.
 Integer arguments use signed 64-bit values; number arguments use finite binary64-compatible
 representations. Unsupported schemas fail with HTTP 400 before generation.
 
@@ -804,8 +814,9 @@ are then incomplete JSON) and closes with the terminal status; it stays out of t
 and of stored history. Each protocol renders the steps in its own events (below). Free tool output
 (`tool_constraints:"auto"` without a constraint that applies) still publishes its calls whole in the
 terminal event sequence, since a malformed region there reverts to text.
-Assistant continuation may finish a partial call; a prefix containing a completed call is rejected.
-The call such a prefix began streams from its start, prefix included.
+Assistant continuation may finish a partial call; a prefix containing a completed call, or ending with
+closing lines on which the output could end the call, is rejected (a quoted call's closing lines and
+their newline leave it open). The call such a prefix began streams from its start, prefix included.
 
 Messages enter the selected template in their input order. The maintained Qwen templates keep
 system/developer messages at their original positions. Where the selected template cannot render an

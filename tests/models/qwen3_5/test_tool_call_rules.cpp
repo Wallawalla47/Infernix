@@ -180,7 +180,10 @@ std::string describe(const CallFraming::Key& key, Flags flags) {
     out << "phase " << static_cast<int>(key.phase) << " matched " << key.matched << " held " << key.held << " called "
         << key.called << " closing " << key.closing << " deferred " << key.deferred << " json " << key.json
         << " quoted " << key.quoted << " escaped " << key.escaped << " depth " << key.depth << " utf8 "
-        << static_cast<int>(key.utf8) << " spelled " << static_cast<int>(key.spelled) << " (parallel "
+        << static_cast<int>(key.utf8) << " spelled " << static_cast<int>(key.spelled) << " opener "
+        << static_cast<int>(key.opener) << " quote " << key.quote << " quoted parameter " << key.quoted_parameter
+        << " parameter tag " << static_cast<int>(key.parameter_tag) << " parameter close "
+        << static_cast<int>(key.parameter_close) << " tool close " << static_cast<int>(key.tool_close) << " (parallel "
         << flags.parallel << ", declared " << flags.declared << ", json " << flags.json << ", plain " << flags.plain
         << ", open " << flags.open << ")";
     return out.str();
@@ -203,6 +206,7 @@ struct Explorer {
     bool parameter(std::string&) noexcept { return true; }
     [[nodiscard]] bool json_value() const noexcept { return flags.json; }
     [[nodiscard]] bool continues() const noexcept { return flags.plain; }
+    [[nodiscard]] bool quotes() const noexcept { return flags.plain; }
     [[nodiscard]] static bool utf8() noexcept { return true; }
     [[nodiscard]] static bool opener_bytes() noexcept { return false; }
     [[nodiscard]] static bool spelled_opener() noexcept { return false; }
@@ -246,6 +250,7 @@ struct Brancher {
     bool parameter(std::string&) { return choice(); }
     bool json_value() { return chose ? answer() : flags.json; }
     bool continues() { return chose ? answer() : flags.plain; }
+    bool quotes() { return chose ? answer() : flags.plain; }
     [[nodiscard]] static bool utf8() noexcept { return true; }
     [[nodiscard]] static bool opener_bytes() noexcept { return false; }
     [[nodiscard]] static bool spelled_opener() noexcept { return false; }
@@ -530,6 +535,11 @@ std::vector<Walk> walks() {
          "plan, no call here</think>\n\n<tool_call>\n<function=note>\n<parameter=k>\nv\n</parameter>\n</function>\n"
          "</tool_call>"},
         {"reasoning, then the JSON answer", open, true, true, "plan</think>\n\n{\"k\": 1}"},
+        {"calls quoted in a value: two back to back, then a snippet and the call's next parameter", open, false, false,
+         "<tool_call>\n<function=note>\n<parameter=a>\nDoc:\n<tool_call>\n<function=call>\n<parameter=x>\nhi\n"
+         "</parameter>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n"
+         "</function>\n</tool_call>\nend\n<tool_call>\n<function=call>\n<parameter=x>\nsnip\n</parameter>\n"
+         "<parameter=b>\nB\n</parameter>\n</function>\n</tool_call>"},
     };
 }
 
@@ -542,7 +552,8 @@ void check_walks(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& 
     for (std::size_t at = 0; at < runs.size(); ++at) {
         const std::size_t refusals = runs[at].get();
         // Every walk but the JSON answer reads a call, where the framing refuses most tokens.
-        require(at + 1 == runs.size() || refusals > 0, vocabulary.name + ": " + all[at].what + " refused nothing");
+        const bool calls = all[at].text.find(frontend::kToolCallOpen) != std::string::npos;
+        require(!calls || refusals > 0, vocabulary.name + ": " + all[at].what + " refused nothing");
     }
     std::cout << vocabulary.name << ": companion masks checked on " << all.size() << " walks\n";
 }
