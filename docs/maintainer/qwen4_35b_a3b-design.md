@@ -1164,8 +1164,8 @@ Follows `docs/maintainer/op-development.md`:
   - **Lending.** Flash-Next borrows the encode window from its expert cache: the handoff (the encoded columns that
     live until the prompt's last prefill call) and the layer-major pass with the offloaded tower's staging.
   - **Resident mode has no cache.** It has nothing to lend (`frames() == 0`).
-  - **Admission fails today.** `plan_vision_window` refuses a zero frame pitch, so a resident engine with `--vision`
-    would refuse every image or video. This is a defect of the resident mode as it stands (2026-12-04).
+  - **Admission failed before the window below.** `plan_vision_window` refuses a zero frame pitch, so a resident
+    engine with `--vision` refused every image or video until the resident encode window (built 2026-12-04).
 - **The resident encode window.**
   - **Owner.** The Program allocates one arena at startup, and `plan_device` counts it. KV sizing and
     `--max-context auto` therefore leave room for it, and `Engine::plan` reports it.

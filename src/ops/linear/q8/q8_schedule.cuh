@@ -157,7 +157,7 @@ template <int BlockTokens, int KWarps, int Stages, int MinBlocksPerSm, Q8ScaleAc
 struct Q8A16SlicedKMmaSchedule {
     static_assert(KWarps == 2 || KWarps == 4 || KWarps == 8 || KWarps == 16);
     static_assert(BlockTokens >= 8 && BlockTokens % 8 == 0);
-    static_assert(Stages == 1 || Stages == 2);
+    static_assert(Stages >= 1 && Stages <= 3); // three: two blocks in flight ahead (q8_a16_sliced_k_mma)
     static_assert(MinBlocksPerSm > 0);
     static_assert(TokenCapacity > 0 && TokenCapacity <= BlockTokens);
     static_assert(StaticK == 0 || (StaticK > 0 && StaticK % (KWarps * 64) == 0));

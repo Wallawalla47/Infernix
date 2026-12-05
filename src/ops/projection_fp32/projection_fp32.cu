@@ -2,6 +2,7 @@
 #include "ops/projection_fp32/projection_fp32_route.h"
 #include "ops/projection_fp32/projection_fp32_mma.h"
 #include "ops/projection_fp32/projection_fp32_p12.h"
+#include "ops/projection_fp32/projection_fp32_q8_mma.h"
 #include "ops/common/bytes.cuh"
 #include "ops/common/memory.cuh"
 #include "core/device.h"
@@ -597,7 +598,19 @@ void detail::projection_fp32_route(const Tensor& x, const Weight& weight, Tensor
             "out must be FP32 [N, T]");
     const dim3 grid((rows + kRowsPerCta - 1) / kRowsPerCta, (columns + kColumns - 1) / kColumns);
     const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
-    if (!q4 && columns <= kTallMaxColumns && tall_route(rows, columns, kTallMinColumnsQ8, route)) {
+    // A K 2,048 q8 vocabulary head (Qwen4-35B-A3B's [248320, 2048]) runs on BF16 tensor cores at every width
+    // (projection_fp32_q8_mma.cu: each group's exact products summed in FP32, then its scale; other bits than the SIMT
+    // kernels', column-invariant, within the same FP32 bound). Its call stays at the DRAM floor at every width (RTX
+    // 5090, 2026-12-04: 324.7 / 325.6 / 327.5 us at 1 / 8 / 16 columns against the narrow and tall kernels' 303.6 /
+    // 490.2 / 1,115.3); Qwen4-35B-A3B Dense8, INT8 KV, 16 x (512 + 256), two runs each: plain decode 15.30-15.31 ->
+    // 15.30 s, DFlash2 one request 9.44-9.45 -> 9.34-9.38, four requests 4.971 -> 4.865-4.877. (Its first form, which
+    // read each lane's MMA bytes directly, 32-byte pieces of eight rows a load, was 4-14 % slower in those runs.)
+    if (!q4 && route == detail::ProjectionRoute::Automatic && rows >= kTallMinRows &&
+        detail::projection_q8_mma_supported(rows, k, padded_k, columns)) {
+        detail::projection_q8_mma(static_cast<const bf16*>(x.data), k, padded_k, columns, rows,
+                                  static_cast<const std::int8_t*>(weight.qdata),
+                                  static_cast<const __half*>(weight.scales), static_cast<float*>(out.data), stream);
+    } else if (!q4 && columns <= kTallMaxColumns && tall_route(rows, columns, kTallMinColumnsQ8, route)) {
         launch_tall(x, k, columns, rows,
                     TallQ8{static_cast<const std::int8_t*>(weight.qdata), static_cast<const __half*>(weight.scales),
                            padded_k},

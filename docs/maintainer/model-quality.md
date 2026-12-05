@@ -2005,3 +2005,15 @@ reproducible hashes have not been run for it (owed). `gdn-f16-accumulate` re-tim
 (2026-11-09, ABBA x3, INT8 KV): pp2048 and pp16384 level, pp32768 +1.19 to +1.42 %. Not registered there (the
 owner's decision, 2026-11-09): FP4-Local's long prompts keep the compensated arithmetic (state 6.0e-5 against
 `gdn-f16-accumulate`'s 9.8e-4).
+
+**Qwen4-35B-A3B's q8 vocabulary head on tensor cores (2026-12-04, a speed change).** A `q8_g32_fp16` head with K =
+2,048 and at least 32,768 rows (Qwen4-35B-A3B Dense8's [248320, 2048]) takes each 32-element group's dot product of
+the codes and the BF16 x on the BF16 tensor cores (32 exact products summed in FP32) times the group's scale, instead
+of FP32 FMAs of dequantized weights (`projection_fp32_q8_mma.cu`). Its bits change on every route of that artifact,
+deterministic and column-invariant at every width. `infernix_projection_fp32_test` (FP64 oracle, the head's shape and
+a 40,007-row case, 1-17 columns): worst error 1.3e-4 of the FP32 bound (the SIMT kernels' 1.0e-4 to 1.4e-4), column 0
+equal to the one-column call at 3, 8, 9, 16 and 17. Speed: the call 324.7 / 325.6 / 327.5 us at 1 / 8 / 16 columns
+against 303.6 / 490.2 / 1,115.3 (RTX 5090); Dense8, INT8 KV, 16 x (512 + 256): plain decode level, DFlash2 0.9 %
+(one request) and 2.0 % (four) faster, with the same rounds and accepted drafts. The model-level prefill and decode arms
+against the stored references and the golden reproducible hashes have not been run for it (owed with the postponed
+quality runs).

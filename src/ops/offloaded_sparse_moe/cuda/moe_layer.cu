@@ -190,7 +190,12 @@ std::atomic<std::uint64_t> g_forked_calls[moe::kMaxColumns + 1] = {}, g_lost_for
 // them, each record resolved directly (a frame-resident expert's, else the bank's own record, read in
 // place): a call whose every record is already readable on the device (resident experts: the bank in
 // device memory, no staging, CPU, fetch or prefetch) needs no stage kernel at all.
-enum class PassPhase : int { All = 0, Resident = 1, Staged = 2, InPlace = 3 };
+// InPlaceFrameless is InPlace for a source without a frame pool (frame_base null: Qwen4Exp's resident experts), whose
+// routed records are all the bank's, so a record's address needs no load of the frame table first: one dependent L2
+// read off the start of a one-column call's chain. Same bits. Qwen4-35B-A3B Dense8, INT8 KV, RTX 5090, 16 x (512 +
+// 256), two runs each (2026-12-04): plain decode 15.30-15.31 -> 15.20-15.24 s, DFlash2 one request 9.44-9.45 ->
+// 9.39-9.40, four requests 4.971 -> 4.979-4.992 (that width's run-to-run round counts move it by as much).
+enum class PassPhase : int { All = 0, Resident = 1, Staged = 2, InPlace = 3, InPlaceFrameless = 4 };
 
 // A job's record when no copy serves it: the layer's shared expert (MoeExpertSource::shared_record) or
 // a frame-resident expert; null otherwise.
@@ -204,6 +209,9 @@ __device__ __forceinline__ const std::uint8_t* pass_record(PassPhase phase, cons
                                                            int expert, const std::uint8_t* const* job_records,
                                                            int job) {
     if (phase == PassPhase::All) { return job_records[job]; }
+    if (phase == PassPhase::InPlaceFrameless) {
+        return expert == source.shared_expert ? source.shared_record : host_record(source, expert);
+    }
     const std::uint8_t* resident = resident_record(source, expert);
     if (phase == PassPhase::InPlace) { return resident != nullptr ? resident : host_record(source, expert); }
     if ((resident != nullptr) != (phase == PassPhase::Resident)) { return nullptr; }
@@ -3605,6 +3613,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     const bool in_place = !ggml && source.ggml.gate_up_format == QType::NVFP4_MUL && route_columns <= moe::kMaxColumns &&
                           !use_wide && !cpu && fetch == nullptr && source.staging_slots == 0 &&
                           source.host_table == nullptr && source.prefetched == nullptr && source.host_records != nullptr;
+    const PassPhase in_place_phase = source.frame_base == nullptr ? PassPhase::InPlaceFrameless : PassPhase::InPlace;
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
         if (!in_place) {
@@ -3614,7 +3623,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         }
         launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base, jobs,
                     layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream,
-                    in_place ? PassPhase::InPlace : PassPhase::All);
+                    in_place ? in_place_phase : PassPhase::All);
         if (wide) { moe::wide::run_pass(*wide, base / pass_jobs, stream); }
     }
     if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }

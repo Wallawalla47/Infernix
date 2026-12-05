@@ -35,7 +35,11 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
  * `q4_g64_fp16` weight (a proposal head): out[n, t] = sum_k w_hat[n, k] * FP32(x[k, t]), with
  * w_hat[n, k] = fl32(code[n, k] * scale[n, k / G]) for the group size G (32 or 64), which is
  * exact. The summation order again depends only on K. K is a multiple of 8 and at most 3072; the
- * weight's padded K is a multiple of G.
+ * weight's padded K is a multiple of G. A `q8_g32_fp16` vocabulary head with K = 2048 and at least 32,768 rows
+ * (Qwen4-35B-A3B's) instead takes each 32-element group's dot product of the codes and FP32(x) on the BF16 tensor cores
+ * (32 exact products summed in FP32), times the group's scale, the groups of each 256-element K slice in order and the
+ * eight slices' sums in order: other bits, the same FP32 bound, and a column's bits still do not depend on the call's
+ * width.
  *
  * Or one `bf16_p12` weight [N, K] (a BF16 head packed at load, include/infernix/ops/bf16_p12.h; N a multiple of 16,
  * K of 128 and at least 512): each weight decodes to its BF16 bits, the products are exact in FP32 and the
