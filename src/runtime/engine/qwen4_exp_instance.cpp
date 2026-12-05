@@ -902,6 +902,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
 
     // The fast paths selected before the load.
     program_options.fast_paths        = fast.forward();
+    // The 16-bit experts' prompt class on BF16 tensor cores where every expert stays resident (the route computes every
+    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on every route but the lossless one (its own Forward).
+    program_options.fast_paths.expert_b16_prompt = resident_experts && !options.lossless;
     program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume);
     program_options.preemption        = fast.selected(FastPath::Preemption);
     program_options.prefill_groups    = fast.selected(FastPath::PrefillGroups);
@@ -1051,11 +1054,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
-        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the two-term A4 fast path by default, 16-bit under
-        // --a16-activations; --a8-activations' 8-bit tiles): prompt-computed state differs between them.
+        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the two-term A4 fast path by default, the BF16 prompt
+        // route under --a16-activations and --reproducible; --a8-activations' 8-bit tiles): prompt-computed state
+        // differs between them.
         const auto& routes = program_options.fast_paths;
         signature += routes.a8_experts_wide        ? ";prompt_experts=a8"
                      : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
+                     : routes.expert_b16_prompt    ? ";prompt_experts=b16"
                                                    : ";prompt_experts=a16";
         // The grid this Program's resumes sit on: 1 with free cache resume, else the prefill chunk it fitted to its
         // expert cache at this launch (EngineOptions::prefill_chunk is only the request). A file saved under another

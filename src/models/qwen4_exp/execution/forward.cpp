@@ -292,10 +292,19 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     const QType format   = p.bank->planes.gate_up_format;
     const bool ggml_bank = format != QType::NVFP4_MUL && format != QType::FP8_E4M3FN_B128;
     const bool nvfp4_a16 = p.bank->activation == ops::offloaded_moe::ExpertActivation::kA16 && format == QType::NVFP4_MUL;
+    // The prompt class's 16-bit arithmetic (qwen4_35b_a3b-design.md §9.4): a prefill call (an eager chunk; a one-token
+    // call is a decode-form call and takes the decode class) of an NVFP4 W4A16 bank at a geometry the BF16 prompt route
+    // is built for runs every job on it, whatever the job's column count, unless a fast path above takes the call.
+    // Decode and verification calls keep the exact route (the narrow kernels and, for jobs of more than eight
+    // columns, the limb route: the same bits). The route computes every expert on the GPU: only a Program of resident
+    // banks takes it (ForwardFastPaths::expert_b16_prompt), whose calls have no CPU or fetch channel.
+    const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && !limb_prompt_ && nvfp4_a16 &&
+                            ops::offloaded_moe::b16_shape(p.bank->shape());
     return fast_.a8_experts_wide && (ggml_bank || nvfp4_a16) ? ops::offloaded_moe::WideA16::kA8
            : fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL
                ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
                                              : ops::offloaded_moe::WideA16::kA4Residual)
+           : b16_prompt ? ops::offloaded_moe::WideA16::kBf16
            : ggml_bank && ops::has_route(dense_routes(), ops::LinearRoutes::GgmlBf16Wide)
                ? ops::offloaded_moe::WideA16::kGgmlBf16
                : ops::offloaded_moe::WideA16::kExact;

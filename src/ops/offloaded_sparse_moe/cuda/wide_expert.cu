@@ -29,11 +29,12 @@ void check_launch(const char* what) {
     }
 }
 
-// One CTA: the call's wide work tiles, (job, first column) for each 64-column slice of every wide
-// job in job order, and for each pass of pass_jobs jobs the index of its first tile.
+// One CTA: the call's wide work tiles, (job, first column) for each `tile_columns`-column slice of every wide job (with
+// `every_job`, the BF16 prompt route's: every job) in job order, and for each pass of pass_jobs jobs the index of its
+// first tile.
 __global__ void __launch_bounds__(kPlanThreads)
     plan_kernel(MoeDispatch dispatch, const ExpertScales* __restrict__ scales, int max_jobs, int pass_jobs, int passes,
-                std::int32_t* __restrict__ tiles, std::int32_t* __restrict__ pass_tiles) {
+                int tile_columns, bool every_job, std::int32_t* __restrict__ tiles, std::int32_t* __restrict__ pass_tiles) {
     __shared__ int scan[kPlanThreads];
     __shared__ int base;
     const int tid  = static_cast<int>(threadIdx.x);
@@ -46,7 +47,9 @@ __global__ void __launch_bounds__(kPlanThreads)
         if (job < jobs) {
             const int expert  = dispatch.jobs[job];
             const int columns = dispatch.offsets[expert + 1] - dispatch.offsets[expert];
-            if (wide_route(route_count(dispatch, expert), scales[expert])) { n = (columns + kTileColumns - 1) / kTileColumns; }
+            if (every_job || wide_route(route_count(dispatch, expert), scales[expert])) {
+                n = (columns + tile_columns - 1) / tile_columns;
+            }
         }
         scan[tid] = n;
         __syncthreads();
@@ -59,7 +62,7 @@ __global__ void __launch_bounds__(kPlanThreads)
         const int first = base + scan[tid] - n;
         for (int i = 0; i < n; ++i) {
             tiles[2 * (first + i)]     = job;
-            tiles[2 * (first + i) + 1] = i * kTileColumns;
+            tiles[2 * (first + i) + 1] = i * tile_columns;
         }
         if (job % pass_jobs == 0 && job / pass_jobs < passes) { pass_tiles[job / pass_jobs] = first; }
         __syncthreads();
@@ -153,6 +156,10 @@ std::int32_t max_tiles(std::int32_t max_jobs, std::int32_t entries) {
     return max_jobs + (entries + kTileColumns - 1) / kTileColumns;
 }
 
+std::int32_t b16_max_tiles(std::int32_t max_jobs, std::int32_t entries) {
+    return max_jobs + (entries + kB16NarrowTileColumns - 1) / kB16NarrowTileColumns;
+}
+
 ResidualTerms residual_terms(WideA16 route) {
     if (route == WideA16::kA4Residual) { return {2, 2}; }
     if (route == WideA16::kA4Residual3) { return {3, 3}; }
@@ -198,11 +205,17 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     o.job_records = take(j * sizeof(void*));
     o.cpu_flags   = take(j * sizeof(std::int32_t));
     o.cpu_call    = take(kCpuCallBytes);
-    o.tiles       = take(static_cast<std::size_t>(max_tiles(max_jobs, entries)) * 2 * sizeof(std::int32_t));
+    const bool b16 = wide_a16 == WideA16::kBf16;
+    o.tiles = take(static_cast<std::size_t>(b16 ? b16_max_tiles(max_jobs, entries) : max_tiles(max_jobs, entries)) * 2 *
+                   sizeof(std::int32_t));
     o.pass_tiles  = take((j + 2) * sizeof(std::int32_t));
     const ResidualTerms terms = activation == ExpertActivation::kA16 ? residual_terms(wide_a16) : ResidualTerms{};
     if (wide_a16 == WideA16::kLossless) {
         o.lossless = take(lossless_experts_bytes(shape, max_jobs, entries));
+    } else if (b16) {
+        // The BF16 prompt route reads x as given; its only plane is every entry's BF16 h. Smaller than kExact's
+        // layout (x limbs, limb-sized h rows, exponents) at every call, so a capacity sized for kExact covers it.
+        o.h_rows = take(e * static_cast<std::size_t>(shape.intermediate) * sizeof(std::uint16_t));
     } else if (terms.x != 0) {
         // The narrow route still needs its h rows (BF16 h of every entry) and exponents, and a ring
         // call (ring_call) its x exponents.
@@ -607,6 +620,8 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     w.pass_tiles  = reinterpret_cast<std::int32_t*>(p + o.pass_tiles);
     if (wide_a16 == WideA16::kLossless) {
         w.lossless = reinterpret_cast<std::uint8_t*>(p + o.lossless);
+    } else if (wide_a16 == WideA16::kBf16) {
+        w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
     } else if (activation == ExpertActivation::kA16 && residual_terms(wide_a16).x != 0) {
         w.h_rows      = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
         w.x_emax      = o.has_ring || o.has_nmma ? reinterpret_cast<std::int32_t*>(p + o.x_emax) : nullptr;
@@ -667,8 +682,24 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     // The routed experts' mean (the rule's measurements were routed-only): a shared job's entries and job left out.
     const int shared_job  = dispatch.shared_first != 0x7FFFFFFF ? 1 : 0;
     call.mean_job_columns = (shared_job != 0 ? dispatch.shared_first : entries) / std::max(1, max_jobs - shared_job);
-    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, max_jobs, pass_jobs, call.passes,
-                                                workspace.tiles, workspace.pass_tiles);
+    if (source.wide_a16 == WideA16::kBf16) {
+        // The BF16 prompt route: every job's tiles (whatever its column count), x read as given, BF16 h per entry.
+        if (source.activation != ExpertActivation::kA16 || !b16_shape(source.shape)) {
+            throw std::invalid_argument("offloaded_sparse_moe wide: the BF16 prompt route takes NVFP4 W4A16 banks at "
+                                        "its geometries");
+        }
+        call.b16          = true;
+        call.x_bf16       = static_cast<const std::uint16_t*>(x.data);
+        call.h_rows       = workspace.h_rows;
+        call.top_k        = top_k;
+        call.tile_columns = b16_tile_columns(static_cast<int>(x.ne[1]));
+        plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, max_jobs, pass_jobs, call.passes,
+                                                    call.tile_columns, true, workspace.tiles, workspace.pass_tiles);
+        check_launch("plan");
+        return call;
+    }
+    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, max_jobs, pass_jobs, call.passes, kTileColumns,
+                                                false, workspace.tiles, workspace.pass_tiles);
     check_launch("plan");
     if (source.activation == ExpertActivation::kA16 && source.wide_a16 == WideA16::kA8) {
         // W4A16 on 8-bit activations: every token's codes are already in the x region (moe_experts encodes them
@@ -751,6 +782,10 @@ bool wide_t64(const Call& call) { return call.mean_job_columns >= kWarpTile64Min
 
 void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (pass < 0 || pass >= call.passes) { throw std::out_of_range("offloaded_sparse_moe wide: pass out of range"); }
+    if (call.b16) {
+        run_pass_b16(call, pass, stream);
+        return;
+    }
     if (call.a8) {
         with_expert_geometry(call.shape, [&]<class G>() {
             // A call with shared-expert jobs maps entries through entry_column; a routed-only call keeps the token row.

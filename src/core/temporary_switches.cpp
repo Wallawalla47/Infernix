@@ -70,6 +70,9 @@ constexpr Registration kSwitches[] = {
     // TEMPORARY (2026-12-04): =N (2..16), dflash2-rows' rounds take up to N columns instead of 8 (program_impl.h,
     // rows_max_columns): rounds past the narrow decode routes, measured and profiled. Draft-only.
     {"INFERNIX_TMP_ROWS_MAX_COLUMNS", Scope::Qwen4Exp, Kind::Value},
+    // TEMPORARY (2026-12-05): =1, Qwen4-35B-A3B's 16-bit prompt experts keep the exact limb route instead of the BF16
+    // prompt route (models/qwen4_exp/execution/forward.cpp, expert_wide_a16): the A/B arm. Changes prompt bits.
+    {"INFERNIX_TMP_LIMB_PROMPT", Scope::Qwen4Exp, Kind::Flag},
     // Qwen3.5 automatic KV capacity: =<percent> 1..20; idle-wide-prefill may take up to that share of the
     // automatic capacity's pages for its wider prefill buffers and workspace (runtime/engine/model_instance.cpp).
     // Unset: it takes pages only while every lane's full context still fits, so a pool below

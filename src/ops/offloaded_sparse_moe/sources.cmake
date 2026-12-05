@@ -25,6 +25,8 @@ target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/moe_layer.cu
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/csf_expand.cu")
 # The wide route: experts with more than eight columns on block-scaled tensor cores.
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/wide_expert.cu")
+# The 16-bit experts' BF16 prompt route (WideA16::kBf16): every job of a prompt call on BF16 tensor cores.
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/wide_expert_b16.cu")
 # The canonical W4A16 dense projection of an nvfp4_rg16_v1 matrix (Qwen3.5-122B-A10B's head).
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/rg16_linear.cu")
 # The host side of CPU-served misses: mapped channel buffers and the service thread.
