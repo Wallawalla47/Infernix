@@ -706,6 +706,25 @@ int main() {
                                       prompt_a4.selected(FastPath::Q8DualInt8),
                                   "Qwen4-35B-A3B's W4A4 prompt calls keep the 16-bit configuration and its paths");
             }
+            // The option's prompts take --a8-activations' 8-bit dense route on Dense8's Q8 projections (one int8 code
+            // per value, ahead of q8-dual-int8's two), and nothing else; the bit-exact artifact (BF16 dense) and the
+            // 16-bit default take none.
+            const q::FastPathSelection selected = q::select_fast_paths(q35_prompt_a4, true, int8);
+            const q::A8Routes dense             = q::a4_prompt_dense_routes(q35_prompt_a4, selected.configuration);
+            infernix::models::qwen4_exp::execution::ForwardFastPaths flags = selected.forward();
+            dense.apply(flags);
+            q::Config bitexact_prompt_a4         = qwen4_35b_exact;
+            bitexact_prompt_a4.text.moe.a4_prompts = true;
+            failures += check(dense.q8_dense_prefill && !dense.a4r_experts_prefill && !dense.nvfp4_experts &&
+                                  !dense.mxfp8_dense &&
+                                  infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8) &&
+                                  !flags.a8_experts &&
+                                  !q::a4_prompt_dense_routes(bitexact_prompt_a4,
+                                                             q::select_fast_paths(bitexact_prompt_a4, true, int8).configuration)
+                                       .any() &&
+                                  !q::a4_prompt_dense_routes(qwen4_35b, q::select_fast_paths(qwen4_35b, true, int8).configuration)
+                                       .any(),
+                              "--expert-a4-activations takes the 8-bit dense prompt route on Dense8 alone");
         }
         {
             // The screen kernels are built at 2,560 and 2,048: a screened-lm-head candidate applies at those widths only.

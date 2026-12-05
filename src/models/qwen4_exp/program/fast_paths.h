@@ -145,5 +145,9 @@ struct A8Routes {
                                             std::size_t ggml_projections, bool expert_a4_narrow) noexcept;
 // The same for a model's configuration (its stored formats) beside its selected fast paths.
 [[nodiscard]] A8Routes a8_activation_routes(const Config& config, const FastPathSelection& fast);
+// The 8-bit dense prompt routes --expert-a4-activations takes on its own (without --a8-activations) where its prompt
+// calls run W4A4 (MoeConfig::a4_prompts: Qwen4-35B-A3B): Dense8's wide Q8 dense projections (q8_dense_prefill), so the
+// 4-bit option's prompts are never more precise, nor slower, than the 8-bit option's. None elsewhere.
+[[nodiscard]] A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept;
 
 } // namespace infernix::models::qwen4_exp

@@ -334,10 +334,16 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   (the default; the offload options refuse it), is not combined with `--lossless --reference`, and has no effect under
   `--lossless`. Its quality has not been measured on this model yet; the arithmetic is qualified kernel by kernel
   against an FP64 oracle. Every expert of a prompt call takes one arithmetic at every width (the block-scaled FP4
-  tensor cores' FP32 sums), and the option runs the default's fast paths. Against the 16-bit default (Dense8, INT8 KV,
-  DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 tok/s and pp16384 24,795-24,821 against
-  21,822-21,876 and 20,972-20,988 (+20 %, +18 %); with `--a8-activations` too 28,604-28,609 and 27,007-27,027, the
-  fastest prompts measured on this model. Decode runs the default's kernels: eight lanes, which barely draft, read the
+  tensor cores' FP32 sums), and the option runs the default's fast paths. On Dense8 its prompt calls also run the wide
+  Q8 dense projections on `--a8-activations`' 8-bit route (one int8 code per value, since 2026-12-05), so the 4-bit
+  option is never more precise or slower in prompts than the 8-bit one; `--reproducible` keeps them exact, and the
+  bit-exact artifact's BF16 dense projections have no 8-bit route. With it (Dense8, INT8 KV, DFlash2 auto, RTX 5090,
+  2026-12-05, one build, two runs an arm): prompts pp4096 29,130-29,185 tok/s and pp16384 27,522-27,528, the same as
+  with `--a8-activations` added (29,139-29,151 and 27,512-27,547). Before that change, on an earlier build (before the
+  hyper-connection prefill change that made Dense8 prompts about 2 % faster), against the 16-bit
+  default (Dense8, INT8 KV, DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 tok/s and pp16384
+  24,795-24,821 against 21,822-21,876 and 20,972-20,988 (+20 %, +18 %); with `--a8-activations` too 28,604-28,609 and
+  27,007-27,027. Decode runs the default's kernels: eight lanes, which barely draft, read the
   same (decode phase of 16 x (512 + 256) tokens: 25.64-25.82 s against 25.67-25.90 s), and with one or two lanes the
   W4A4 prompt state changes the generated text and with it the drafts' acceptance, at the default's time per step
   (one lane sampled 8.26 s against 8.02-8.05 s, with 220 plain steps against 65: 4.72 against 4.79 ms a step; greedy

@@ -1013,6 +1013,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                         : std::string()) +
                    "; every other call keeps its route");
     }
+    // --expert-a4-activations on Qwen4-35B-A3B (W4A4 prompt calls): its prompts' dense projections take --a8-activations'
+    // 8-bit route too, so the 4-bit option is never more precise or slower than the 8-bit one in prompts (owner,
+    // 2026-12-05). The default route only, as --a8-activations is: --reproducible keeps the dense projections exact.
+    if (!options.a8_activations && options.fast_paths) {
+        if (const auto dense = models::qwen4_exp::a4_prompt_dense_routes(instance->model->config(), fast.configuration);
+            dense.any()) {
+            dense.apply(program_options.fast_paths);
+            report(options, DiagnosticLevel::Info,
+                   "--expert-a4-activations (approximate): prompt calls run the routed experts W4A4 and the wide Q8 "
+                   "dense projections on 8-bit activations (int8 codes per 32 values, as --a8-activations); decode "
+                   "and verification stay 16-bit");
+        }
+    }
     // Every default route forks the shared expert at the layer's input (after the routed experts' early encoding,
     // where the call has one), and the routes with NVFP4 W4A16 experts (FP4-Local, Huihui, recipe C) also put the side
     // streams at the least priority. Same bits; BF16 KV, the same rounds and tokens in every arm, every rep or pair
