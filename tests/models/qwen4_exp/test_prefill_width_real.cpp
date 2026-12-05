@@ -10,7 +10,8 @@
 // chunk's readouts must equal the first chunk's bit for bit. A chunk the Engine cut at startup (its warning) fails
 // the run: the cases would not compare the planned grids.
 // Skips (77) without INFERNIX_QWEN4_ARTIFACT. INFERNIX_QWEN4_KV selects the KV format (default int8),
-// INFERNIX_QWEN4_EXPERT_A4 (set) runs the routed experts W4A4 (--expert-a4-activations), INFERNIX_QWEN4_FAST_PATH=<name>
+// INFERNIX_QWEN4_EXPERT_A4 (set) runs the routed experts W4A4 (--expert-a4-activations), INFERNIX_QWEN4_A8 (set)
+// --a8-activations, INFERNIX_QWEN4_FAST_PATH=<name>
 // adds that fast path as a candidate; arguments are the chunks, the widest a multiple of the others (default 1024 3072
 // 6144).
 //
@@ -61,6 +62,7 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram, 
     options.prefill_chunk        = chunk;
     options.fast_paths           = false; // the reproducible route
     options.expert_a4_activations = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
+    options.a8_activations        = std::getenv("INFERNIX_QWEN4_A8") != nullptr; // LOSSY routes held to the same equality
     // INFERNIX_QWEN4_FAST_PATH=<name>: that path as a candidate beside the route (a path that claims a prompt's bits
     // do not depend on its calls' widths, such as q8-dual-int8, is held to the same equality).
     if (const char* path = std::getenv("INFERNIX_QWEN4_FAST_PATH"); path != nullptr && *path != '\0') {

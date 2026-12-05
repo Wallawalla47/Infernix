@@ -425,6 +425,10 @@ ops::LinearRoutes Forward::dense_routes() const noexcept {
     return eager_chunk_ ? fast_.dense_routes | fast_.prefill_routes : fast_.dense_routes;
 }
 
+ops::LinearRoutes Forward::hc_routes() const noexcept {
+    return eager_chunk_ && fast_.a8_hc_prefill ? ops::LinearRoutes::Q8Int8 : ops::LinearRoutes::Exact;
+}
+
 std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, std::int32_t max_context,
                                      KvCacheStorage storage, ops::offloaded_moe::WideA16 wide_a16) {
     const std::size_t t = static_cast<std::size_t>(columns);
@@ -1245,8 +1249,7 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
 }
 
 template <class A>
-Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into,
-                         const Tensor* normalized) {
+Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into) {
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
     Tensor x = into != nullptr ? *into : a.alloc(DType::BF16, {H, T});
@@ -1256,37 +1259,38 @@ Tensor Forward::mix_impl(A& a, const HyperConnectionParameters& p, const Tensor&
             // Injection rows of their own (HyperConnectionParameters::inject): down holds the rank rows only.
             ops::hyper_connection_mix_split(residual, p.norm, p.down.weight, p.inject->weight, p.up.weight,
                                             p.down.policy, p.inject->policy, S, rank, config_.rms_norm_eps, x, *injects,
-                                            a, device_.stream, normalized);
+                                            a, device_.stream, hc_routes());
         } else {
             ops::hyper_connection_mix(residual, p.norm, p.down.weight, p.up.weight, p.down.policy, S, rank,
                                       config_.rms_norm_eps, x, p.inject ? nullptr : injects, a, device_.stream,
-                                      normalized);
+                                      hc_routes());
         }
     } else if (p.inject) {
         (void)inject;
         plan_scratch(a, ops::hyper_connection_mix_split_workspace_capacity_bytes(
                             p.down.weight, p.inject->weight, p.up.weight, p.down.policy, p.inject->policy, S, rank, T,
-                            normalized != nullptr));
+                            hc_routes()));
     } else {
         (void)inject;
         plan_scratch(a, ops::hyper_connection_mix_workspace_capacity_bytes(p.down.weight, p.up.weight, p.down.policy, S,
-                                                                           rank, T, normalized != nullptr));
+                                                                           rank, T, hc_routes()));
     }
     return x;
 }
 
-bool Forward::mix_takes_normalized(const HyperConnectionParameters& p, std::int32_t T) const {
+bool Forward::mix_takes_inject(const HyperConnectionParameters& p, std::int32_t T) const {
     // A mix asked for its injects runs the split route where its injection rows are their own (mix_impl).
     if (p.inject && p.inject->policy != p.down.policy) { return false; }
-    return ops::hyper_connection_mix_takes_normalized(p.down.weight, p.inject ? &p.inject->weight : nullptr, p.up.weight,
-                                                      p.down.policy, dim(config_.hc.streams), dim(config_.hc.rank), T);
+    return ops::hyper_connection_mix_takes_inject(p.down.weight, p.inject && p.combine ? &p.inject->weight : nullptr,
+                                                  p.up.weight, p.down.policy, dim(config_.hc.streams),
+                                                  dim(config_.hc.rank), T);
 }
 
 template <class A>
 Tensor Forward::inject_mix_impl(A& a, const Tensor& y, std::uint32_t layer, const HyperConnectionParameters& p,
                                 Tensor& inject, Tensor& residual, const ForwardBatch* batch, Tensor* into) {
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
-    bool fused           = mix_takes_normalized(p, T);
+    bool fused           = mix_takes_inject(p, T);
     if constexpr (kRuns<A>) { fused = fused && !ablate_cut(layer, AblateParameters::Lane::Attn, batch).active(); }
     if (!fused) {
         if constexpr (kRuns<A>) {
@@ -1296,15 +1300,19 @@ Tensor Forward::inject_mix_impl(A& a, const Tensor& y, std::uint32_t layer, cons
         }
         return mix_impl(a, p, residual, &inject, into);
     }
-    Tensor x   = into != nullptr ? *into : a.alloc(DType::BF16, {H, T});
-    auto scope = a.scope();
-    Tensor normalized = a.alloc(DType::BF16, {residual.ne[0], T});
+    Tensor x = into != nullptr ? *into : a.alloc(DType::BF16, {H, T});
     if constexpr (kRuns<A>) {
-        ops::hyper_connection_inject_norm(y, inject, residual, p.norm, config_.rms_norm_eps, normalized, device_.stream);
+        // mix_impl's choice of injection rows and outputs, the pending inject applied first.
+        Tensor* injects     = p.combine ? &inject : nullptr;
+        const Weight* rows  = p.inject && injects != nullptr ? &p.inject->weight : nullptr;
+        Tensor* out_injects = p.inject && injects == nullptr ? nullptr : injects;
+        ops::hyper_connection_inject_mix(y, inject, residual, p.norm, p.down.weight, rows, p.up.weight, p.down.policy,
+                                         dim(config_.hc.streams), dim(config_.hc.rank), config_.rms_norm_eps, x,
+                                         out_injects, a, device_.stream, hc_routes());
     } else {
         (void)y, (void)layer, (void)batch;
+        (void)mix_impl(a, p, residual, &inject, &x);
     }
-    (void)mix_impl(a, p, residual, &inject, &x, &normalized);
     return x;
 }
 

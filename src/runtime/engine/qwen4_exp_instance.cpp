@@ -1022,8 +1022,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             dense.apply(program_options.fast_paths);
             report(options, DiagnosticLevel::Info,
                    "--expert-a4-activations (approximate): prompt calls run the routed experts W4A4 and the wide Q8 "
-                   "dense projections on 8-bit activations (int8 codes per 32 values, as --a8-activations); decode "
-                   "and verification stay 16-bit");
+                   "dense projections and hyper-connection mixers on 8-bit activations (int8 codes per 32 values, as "
+                   "--a8-activations); decode and verification stay 16-bit");
         }
     }
     // Every default route forks the shared expert at the layer's input (after the routed experts' early encoding,

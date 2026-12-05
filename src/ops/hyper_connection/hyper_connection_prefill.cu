@@ -5,6 +5,8 @@
 #include "ops/linear/bf16/bf16_a16_tma_mma.cuh"
 #include "ops/linear/bf16/bf16_mma_common.cuh"
 #include "ops/linear/bf16_p12/bf16_p12_dispatch.h"
+#include "ops/linear/q8/q8_dual_int8_encode.cuh"
+#include "ops/linear/q8/q8_dual_int8_linear.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -28,15 +31,29 @@ constexpr int kWidth   = kStreams * kHidden;
 
 std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// ---- Weight decode ------------------------------------------------------------------------------------------------
+__device__ __forceinline__ float hc_sigmoid(float x) { return 1.0F / (1.0F + expf(-x)); }
 
-// A Q8_G32_FP16 RowSplit matrix [n, k] (codes [n, padded_k], then FP16 scales [n, padded_k / 32]) as BF16 [n, k]: each
-// value bf16(code * scale), the expression the Q8 MMA tiles dequantize with (q8_a16_mma.cuh), so the same operand bits.
+// ---- Weights --------------------------------------------------------------------------------------------------------
+
+bool q8_rowsplit(const Weight& w) {
+    return w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit && w.qdata != nullptr &&
+           w.scales != nullptr && w.padded_shape[1] % 128 == 0 && w.padded_shape[1] >= w.k;
+}
+
+bool bf16_contiguous(const Weight& w) {
+    return w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous && w.qdata != nullptr &&
+           reinterpret_cast<std::uintptr_t>(w.qdata) % 16 == 0;
+}
+
+bool decodable(const Weight& w) { return q8_rowsplit(w) || bf16_contiguous(w) || w.qtype == QType::BF16_P12; }
+
+// A Q8_G32_FP16 RowSplit matrix's first `rows` rows (codes [n, padded_k], then FP16 scales [n, padded_k / 32]) as BF16
+// [rows, k]: each value bf16(code * scale), the expression the Q8 MMA tiles dequantize with.
 __global__ void hc_q8_decode_kernel(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-                                    int n, int k, int padded_k, bf16* __restrict__ out) {
+                                    int rows, int k, int padded_k, bf16* __restrict__ out) {
     const int chunks = k / 8;
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= static_cast<long long>(n) * chunks) { return; }
+    if (i >= static_cast<long long>(rows) * chunks) { return; }
     const int row = static_cast<int>(i / chunks), col = static_cast<int>(i % chunks) * 8;
     const float scale = __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
         scales + (static_cast<std::size_t>(row) * (padded_k / 32) + col / 32) * 2)));
@@ -55,61 +72,262 @@ __global__ void hc_q8_decode_kernel(const std::uint8_t* __restrict__ codes, cons
     *reinterpret_cast<uint4*>(out + static_cast<std::size_t>(row) * k + col) = decoded.raw;
 }
 
-bool q8_rowsplit(const Weight& w) {
-    return w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit && w.qdata != nullptr &&
-           w.scales != nullptr && w.padded_shape[1] % 128 == 0 && w.padded_shape[1] >= w.k;
-}
+std::size_t matrix_bytes(int rows, int k) { return static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) * 2; }
 
-bool bf16_contiguous(const Weight& w) {
-    return w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous && w.qdata != nullptr &&
-           reinterpret_cast<std::uintptr_t>(w.qdata) % 16 == 0;
-}
+// The rows a decode of `w`'s first `rows` rows writes: a bf16_p12 matrix unpacks whole.
+int decoded_rows(const Weight& w, int rows) { return w.qtype == QType::BF16_P12 ? w.n : rows; }
 
-bool decodable(const Weight& w) { return q8_rowsplit(w) || bf16_contiguous(w) || w.qtype == QType::BF16_P12; }
-
-std::size_t matrix_bytes(const Weight& w) {
-    return static_cast<std::size_t>(w.n) * static_cast<std::size_t>(w.k) * 2;
-}
-
-// `w` as BF16 [n, k] at `dst`.
-void decode_into(const Weight& w, void* dst, cudaStream_t stream) {
-    if (bf16_contiguous(w)) {
-        CUDA_CHECK(cudaMemcpyAsync(dst, w.qdata, matrix_bytes(w), cudaMemcpyDeviceToDevice, stream));
-    } else if (w.qtype == QType::BF16_P12) {
+// `w`'s first `rows` rows as BF16 [rows, k] at `dst` (a bf16_p12 matrix all of its rows, decoded_rows).
+void decode_into(const Weight& w, int rows, void* dst, cudaStream_t stream) {
+    if (w.qtype == QType::BF16_P12) {
         bf16_p12_unpack(w, dst, stream);
     } else {
-        const long long chunks = static_cast<long long>(w.n) * (w.k / 8);
+        const long long chunks = static_cast<long long>(rows) * (w.k / 8);
         hc_q8_decode_kernel<<<static_cast<unsigned>((chunks + 255) / 256), 256, 0, stream>>>(
-            static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), w.n, w.k,
+            static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), rows, w.k,
             w.padded_shape[1], static_cast<bf16*>(dst));
         CUDA_CHECK(cudaGetLastError());
     }
 }
 
-// The workspace decode takes: none for a BF16 Contiguous matrix read in place.
-std::size_t decoded_bytes(const Weight& w, const Weight* below) {
-    if (below != nullptr) { return align256(matrix_bytes(w) + matrix_bytes(*below)); }
-    return bf16_contiguous(w) ? 0 : align256(matrix_bytes(w));
+// `w`'s first `rows` rows as a BF16 [rows, k] matrix: in place for a BF16 Contiguous matrix, else decoded.
+const bf16* decode(const Weight& w, int rows, WorkspaceArena& workspace, cudaStream_t stream) {
+    if (bf16_contiguous(w)) { return static_cast<const bf16*>(w.qdata); }
+    const DeviceSpan span = workspace.alloc_bytes(matrix_bytes(decoded_rows(w, rows), w.k));
+    decode_into(w, rows, span.data, stream);
+    return static_cast<const bf16*>(span.data);
 }
 
-// `w` as a BF16 [n, k] matrix, followed by `below`'s rows when given (one [n + below.n, k] matrix).
-const bf16* decode(const Weight& w, const Weight* below, WorkspaceArena& workspace, cudaStream_t stream) {
-    if (below == nullptr && bf16_contiguous(w)) { return static_cast<const bf16*>(w.qdata); }
-    const DeviceSpan span =
-        workspace.alloc_bytes(matrix_bytes(w) + (below != nullptr ? matrix_bytes(*below) : std::size_t{0}));
-    decode_into(w, span.data, stream);
-    if (below != nullptr) { decode_into(*below, static_cast<std::byte*>(span.data) + matrix_bytes(w), stream); }
-    return static_cast<const bf16*>(span.data);
+std::size_t decoded_bytes(const Weight& w, int rows) {
+    return bf16_contiguous(w) ? 0 : align256(matrix_bytes(decoded_rows(w, rows), w.k));
+}
+
+// ---- The norm -------------------------------------------------------------------------------------------------------
+
+// The injection rows' values as the norm reads them: Q8 codes and FP16 scales (code * scale, exact in FP32) or BF16.
+struct HcInjectRows {
+    const std::uint8_t* codes  = nullptr; // [4][padded_k]
+    const std::uint8_t* scales = nullptr; // [4][padded_k / 32] FP16
+    int padded_k               = 0;
+    const bf16* values         = nullptr; // [4][W]
+};
+
+struct HcNormOperands {
+    bf16* residual;          // [T][W], updated in place under a pending inject
+    const bf16* y;           // [T][H]: the pending inject's block output, or null
+    const float* pending;    // [T][S]: its coefficients (may be `inject`)
+    const void* weight;      // [W] BF16 or FP32
+    float eps;
+    HcInjectRows rows;       // when `inject`
+    float* inject;           // [T][S] or null
+    float* inverses;         // [T][S]
+    bf16* normalized;        // [T][W]: the BF16 operand
+    Q8DualInt8Planes planes; // the int8 operand
+};
+
+constexpr int kNormThreads = 256; // thread x: features [8x, 8x + 8) of every stream
+static_assert(kNormThreads * 8 == kHidden);
+
+// Element i of eight packed BF16 values as FP32 (a BF16 is its FP32's top half).
+__device__ __forceinline__ float bf16_at(const uint4& v, int i) {
+    const unsigned word = i < 2 ? v.x : i < 4 ? v.y : i < 6 ? v.z : v.w;
+    return __uint_as_float((i & 1) != 0 ? word & 0xFFFF0000U : word << 16);
+}
+
+__device__ __forceinline__ void load8(const bf16* w, float (&out)[8]) {
+    const uint4 v = *reinterpret_cast<const uint4*>(w);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { out[i] = bf16_at(v, i); }
+}
+
+__device__ __forceinline__ void load8(const float* w, float (&out)[8]) {
+    const float4 a = reinterpret_cast<const float4*>(w)[0], b = reinterpret_cast<const float4*>(w)[1];
+    out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w, out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
+}
+
+__device__ __forceinline__ unsigned pack2(float a, float b) {
+    const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const unsigned*>(&p);
+}
+
+// One CTA a column: the pending inject, each stream's sum of squares (per thread in feature order, a warp butterfly,
+// then the warps in order), r = rsqrt(sum / H + eps), f = (R r)(1 + w) in FP32, the injection rows' dots over f (per
+// thread in stream then feature order, reduced likewise; inject = 2 sigmoid(z / 4)) and the operand from f.
+// InjectKind: 0 none, 1 Q8 rows, 2 BF16 rows. Limbs: 0 BF16 Rn, else the q8-dual-int8 codec's.
+template <class Norm, bool Pending, int InjectKind, int Limbs>
+__global__ __launch_bounds__(kNormThreads) void hc_prefill_norm_kernel(HcNormOperands o) {
+    __shared__ float partial[kStreams][kNormThreads / 32];
+    __shared__ float dots[kStreams][kNormThreads / 32];
+    const int t = static_cast<int>(blockIdx.x), x = static_cast<int>(threadIdx.x), lane = x & 31, warp = x >> 5;
+    const int d0 = 8 * x;
+    bf16* column = o.residual + static_cast<std::size_t>(t) * kWidth;
+    uint4 r[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) { r[s] = *reinterpret_cast<const uint4*>(column + s * kHidden + d0); }
+    if constexpr (Pending) {
+        // hyper_connection_inject's expression: bf16(R + a y).
+        const uint4 yw = *reinterpret_cast<const uint4*>(o.y + static_cast<std::size_t>(t) * kHidden + d0);
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const float a = o.pending[static_cast<std::size_t>(t) * kStreams + s];
+            float v[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { v[i] = bf16_at(r[s], i) + a * bf16_at(yw, i); }
+            r[s] = make_uint4(pack2(v[0], v[1]), pack2(v[2], v[3]), pack2(v[4], v[5]), pack2(v[6], v[7]));
+            *reinterpret_cast<uint4*>(column + s * kHidden + d0) = r[s];
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float sum = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = bf16_at(r[s], i);
+            sum += v * v;
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) { sum += __shfl_xor_sync(0xFFFFFFFFU, sum, offset); }
+        if (lane == 0) { partial[s][warp] = sum; }
+    }
+    __syncthreads();
+    float inv[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float total = 0.0F;
+#pragma unroll
+        for (int w = 0; w < kNormThreads / 32; ++w) { total += partial[s][w]; }
+        inv[s] = rsqrtf(total / static_cast<float>(kHidden) + o.eps);
+    }
+    if (x < kStreams) { o.inverses[static_cast<std::size_t>(t) * kStreams + x] = inv[x]; }
+    const Norm* weight = static_cast<const Norm*>(o.weight);
+    float f[kStreams][8];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float w[8];
+        load8(weight + s * kHidden + d0, w);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { f[s][i] = bf16_at(r[s], i) * inv[s] * (1.0F + w[i]); }
+    }
+    if constexpr (InjectKind != 0) {
+        float dot[kStreams] = {};
+#pragma unroll
+        for (int j = 0; j < kStreams; ++j) {
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                float w[8];
+                if constexpr (InjectKind == 1) {
+                    const std::size_t k  = static_cast<std::size_t>(s) * kHidden + d0;
+                    const uint2 packed   = *reinterpret_cast<const uint2*>(o.rows.codes +
+                                                                         static_cast<std::size_t>(j) * o.rows.padded_k + k);
+                    const float scale    = __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
+                        o.rows.scales + (static_cast<std::size_t>(j) * (o.rows.padded_k / 32) + k / 32) * 2)));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const unsigned word = i < 4 ? packed.x : packed.y;
+                        w[i] = static_cast<float>(static_cast<std::int8_t>((word >> (8 * (i & 3))) & 0xFFU)) * scale;
+                    }
+                } else {
+                    load8(o.rows.values + static_cast<std::size_t>(j) * kWidth + s * kHidden + d0, w);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { dot[j] = fmaf(f[s][i], w[i], dot[j]); }
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) { dot[j] += __shfl_xor_sync(0xFFFFFFFFU, dot[j], offset); }
+            if (lane == 0) { dots[j][warp] = dot[j]; }
+        }
+        __syncthreads();
+        if (x < kStreams) {
+            float z = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kNormThreads / 32; ++w) { z += dots[x][w]; }
+            // The gates' expression (hyper_connection.cu gates_kernel) on the FP32 sum. The pending coefficients this
+            // may overwrite were read before the first barrier.
+            o.inject[static_cast<std::size_t>(t) * kStreams + x] = 2.0F * hc_sigmoid(z / static_cast<float>(kStreams));
+        }
+    }
+    if constexpr (Limbs == 0) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            *reinterpret_cast<uint4*>(o.normalized + static_cast<std::size_t>(t) * kWidth + s * kHidden + d0) =
+                make_uint4(pack2(f[s][0], f[s][1]), pack2(f[s][2], f[s][3]), pack2(f[s][4], f[s][5]),
+                           pack2(f[s][6], f[s][7]));
+        }
+    } else {
+        // q8_dual_int8_encode_kernel's one-limb codec on f: a 32-value group is four threads' eight values.
+        bool all_finite = true;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            float amax  = 0.0F;
+            bool finite = true;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                amax   = fmaxf(amax, fabsf(f[s][i]));
+                finite = finite && isfinite(f[s][i]);
+            }
+#pragma unroll
+            for (int offset = 1; offset < 4; offset <<= 1) {
+                amax              = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, offset));
+                const int other   = __shfl_xor_sync(0xFFFFFFFFU, finite ? 1 : 0, offset);
+                finite            = finite && other != 0;
+            }
+            all_finite = all_finite && finite;
+            int E      = 0;
+            if (finite && amax > 0.0F) { E = max(-94, ((__float_as_int(amax) >> 23) & 0xFF) - 126); }
+            std::uint32_t hw[2] = {0, 0};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int q = finite ? max(-128, min(127, __float2int_rn(ldexpf(f[s][i], 7 - E)))) : 0;
+                hw[i >> 2] |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q)) << (8 * (i & 3));
+            }
+            const std::size_t at = static_cast<std::size_t>(t) * kWidth + s * kHidden + d0;
+            *reinterpret_cast<uint2*>(o.planes.hi + at) = make_uint2(hw[0], hw[1]);
+            if ((x & 3) == 0) {
+                const int g = (s * kHidden + d0) / 32;
+                const std::int32_t bias = ((143 - kQ8DualInt8Shift + E) << 23) | 0x400000;
+                const std::size_t pair  = static_cast<std::size_t>(g) * o.planes.exp_stride * 2 + (t >> 1) * 4 + (t & 1);
+                o.planes.hi_bias[pair]     = bias;
+                o.planes.hi_bias[pair + 2] = bias;
+            }
+        }
+        const int any_bad = __syncthreads_or(all_finite ? 0 : 1);
+        if (x == 0) { o.planes.bad[t] = static_cast<std::uint8_t>(any_bad); }
+    }
+}
+
+template <class Norm, bool Pending, int InjectKind>
+void launch_norm_limbs(const HcNormOperands& o, int limbs, int T, cudaStream_t stream) {
+    if (limbs == 0) {
+        hc_prefill_norm_kernel<Norm, Pending, InjectKind, 0><<<T, kNormThreads, 0, stream>>>(o);
+    } else {
+        hc_prefill_norm_kernel<Norm, Pending, InjectKind, 1><<<T, kNormThreads, 0, stream>>>(o);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Norm>
+void launch_norm(const HcNormOperands& o, int inject_kind, int limbs, int T, cudaStream_t stream) {
+    const bool pending = o.y != nullptr;
+    const auto by_inject = [&]<bool Pending>() {
+        if (inject_kind == 0) {
+            launch_norm_limbs<Norm, Pending, 0>(o, limbs, T, stream);
+        } else if (inject_kind == 1) {
+            launch_norm_limbs<Norm, Pending, 1>(o, limbs, T, stream);
+        } else {
+            launch_norm_limbs<Norm, Pending, 2>(o, limbs, T, stream);
+        }
+    };
+    pending ? by_inject.template operator()<true>() : by_inject.template operator()<false>();
 }
 
 // ---- TMA tensor-core GEMM ------------------------------------------------------------------------------------------
 
 // out[r, t] = sum_k W[r, k] x[t, k] over BlockRows x BlockTokens tiles: one producer warp issues the TMA copies of both
 // operands per K stage (128-byte swizzle), the consumer warps run bf16_mma_compute_stage (m16n8k16, ascending k16 steps,
-// one FP32 accumulator an output; the composed route's tiles' order), and the epilogue takes the accumulators. A plain
-// weight map reads rows [row_begin, row_begin + BlockRows) (rows past the matrix zero-filled); a striped one reads the
-// 4 streams' BlockRows / 4 rows from feature row_begin / 4, so tile row s * (BlockRows / 4) + j is W row
-// s * H + row_begin / 4 + j. The raster is row-fast: a token tile's row tiles run together and share its activations.
+// one FP32 accumulator an output), and the epilogue takes the accumulators. A plain weight map reads rows
+// [row_begin, row_begin + BlockRows); a striped one reads the 4 streams' BlockRows / 4 rows from feature row_begin / 4,
+// so tile row s * (BlockRows / 4) + j is W row s * H + row_begin / 4 + j. The raster is row-fast: a token tile's row
+// tiles run together and share its activations. A persistent grid takes tiles blockIdx.x + i gridDim.x.
 template <class S, bool Striped, bool FullTokens, class Epilogue, bool InPlace>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void hc_tma_mma_kernel(
 #ifdef _WIN32
@@ -145,36 +363,36 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void hc_tma_mma_ke
             acquire_staged_tensor_map<InPlace>(&descriptors.weight);
             acquire_staged_tensor_map<InPlace>(&descriptors.activation);
 #endif
-            // One stage ring over every tile this CTA takes (a persistent grid takes tiles blockIdx.x + i gridDim.x).
             int step = 0;
             for (int tile = static_cast<int>(blockIdx.x); tile < tiles; tile += static_cast<int>(gridDim.x)) {
-            const int row_begin = (tile % tiles_r) * BR, token_begin = (tile / tiles_r) * BT;
-            for (int kt = 0; kt < tiles_k; ++kt, ++step) {
-                const int stage = step % St;
-                cta_mbarrier_wait(empty + stage, 1U ^ ((step / St) & 1U));
-                cta_mbarrier_arrive_expect_tx(full + stage, (BR + BT) * BK * 2);
-                if constexpr (Striped) {
-                    asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                                 "[%0], [%1, {%2, %3, %4, %5}], [%6];"
-                                 :
-                                 : "r"(smem_addr(a + stage * BR * BK)), "l"(&descriptors.weight), "r"(0),
-                                   "r"(kt * (BK / 64)), "r"(row_begin / kStreams), "r"(0), "r"(smem_addr(full + stage))
-                                 : "memory");
-                } else {
+                const int row_begin = (tile % tiles_r) * BR, token_begin = (tile / tiles_r) * BT;
+                for (int kt = 0; kt < tiles_k; ++kt, ++step) {
+                    const int stage = step % St;
+                    cta_mbarrier_wait(empty + stage, 1U ^ ((step / St) & 1U));
+                    cta_mbarrier_arrive_expect_tx(full + stage, (BR + BT) * BK * 2);
+                    if constexpr (Striped) {
+                        asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+                                     "[%0], [%1, {%2, %3, %4, %5}], [%6];"
+                                     :
+                                     : "r"(smem_addr(a + stage * BR * BK)), "l"(&descriptors.weight), "r"(0),
+                                       "r"(kt * (BK / 64)), "r"(row_begin / kStreams), "r"(0),
+                                       "r"(smem_addr(full + stage))
+                                     : "memory");
+                    } else {
+                        asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+                                     "[%0], [%1, {%2, %3, %4}], [%5];"
+                                     :
+                                     : "r"(smem_addr(a + stage * BR * BK)), "l"(&descriptors.weight), "r"(0),
+                                       "r"(kt * (BK / 64)), "r"(row_begin), "r"(smem_addr(full + stage))
+                                     : "memory");
+                    }
                     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                                  "[%0], [%1, {%2, %3, %4}], [%5];"
                                  :
-                                 : "r"(smem_addr(a + stage * BR * BK)), "l"(&descriptors.weight), "r"(0),
-                                   "r"(kt * (BK / 64)), "r"(row_begin), "r"(smem_addr(full + stage))
+                                 : "r"(smem_addr(b + stage * BT * BK)), "l"(&descriptors.activation), "r"(0),
+                                   "r"(kt * (BK / 64)), "r"(token_begin), "r"(smem_addr(full + stage))
                                  : "memory");
                 }
-                asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                             "[%0], [%1, {%2, %3, %4}], [%5];"
-                             :
-                             : "r"(smem_addr(b + stage * BT * BK)), "l"(&descriptors.activation), "r"(0),
-                               "r"(kt * (BK / 64)), "r"(token_begin), "r"(smem_addr(full + stage))
-                             : "memory");
-            }
             }
         }
         return;
@@ -247,7 +465,7 @@ int sm_count() {
 // registers then runs beside the next tile's copies); else one CTA a tile.
 template <class S, bool Striped, class Epilogue>
 void launch_tma(const Bf16TmaDescriptors& descriptors, const Epilogue& epilogue, int rows, int k, int tokens,
-                cudaStream_t stream, bool persistent = false) {
+                cudaStream_t stream, bool persistent) {
     const int tiles  = (rows + S::kBlockRows - 1) / S::kBlockRows * ((tokens + S::kBlockTokens - 1) / S::kBlockTokens);
     const int blocks = persistent ? std::min(tiles, sm_count() * S::kMinBlocksPerSm) : tiles;
     const auto run = [&]<bool InPlace>(std::bool_constant<InPlace>, const auto& parameter) {
@@ -271,32 +489,26 @@ void launch_tma(const Bf16TmaDescriptors& descriptors, const Epilogue& epilogue,
 #endif
 }
 
-// ---- Down: z = W_down Rn with the gates in the store ----------------------------------------------------------------
+// ---- Down: m = bf16(SiLU(z / 4)) from the FP32 sums ------------------------------------------------------------------
 
-// The gates' own expressions (hyper_connection.cu gates_kernel) on z rounded to BF16 as the composed route stores it.
-__device__ __forceinline__ float hc_sigmoid(float x) { return 1.0F / (1.0F + expf(-x)); }
+__device__ __forceinline__ float hc_gate(float z) {
+    const float v = z / static_cast<float>(kStreams);
+    return v * hc_sigmoid(v);
+}
 
+// The BF16 GEMM's epilogue (the rank rows only).
 struct HcGatesEpilogue {
-    bf16* mix;     // [rank, T]
-    float* inject; // [S, T], or null (down without injection rows)
-    int rank;
+    bf16* mix; // [T][rank]
 
     template <bool FullTokens>
-    __device__ __forceinline__ void store(int row, int token, float value, int rows, int tokens) const {
-        if (row >= rows || (!FullTokens && token >= tokens)) { return; }
-        const float scale = 1.0F / static_cast<float>(kStreams);
-        const float v     = __bfloat162float(__float2bfloat16_rn(value)) * scale;
-        if (row < rank) {
-            mix[static_cast<std::size_t>(token) * rank + row] = __float2bfloat16_rn(v * hc_sigmoid(v));
-        } else {
-            inject[static_cast<std::size_t>(token) * kStreams + (row - rank)] = 2.0F * hc_sigmoid(v);
-        }
+    __device__ __forceinline__ void store(int row, int token, float value, int tokens) const {
+        if (!FullTokens && token >= tokens) { return; }
+        mix[static_cast<std::size_t>(token) * kRank + row] = __float2bfloat16_rn(hc_gate(value));
     }
 
     template <class S, bool FullTokens>
     __device__ __forceinline__ void finish(unsigned char*, const float (&accum)[S::kMmaRows][S::kMmaTokens][4],
-                                           int row_begin, int token_begin, int rows, int tokens, int warp,
-                                           int lane) const {
+                                           int row_begin, int token_begin, int, int tokens, int warp, int lane) const {
         const int wm = warp / S::kWarpsTokens, wn = warp % S::kWarpsTokens;
 #pragma unroll
         for (int mi = 0; mi < S::kMmaRows; ++mi) {
@@ -304,24 +516,41 @@ struct HcGatesEpilogue {
 #pragma unroll
             for (int ni = 0; ni < S::kMmaTokens; ++ni) {
                 const int token = token_begin + wn * S::kWarpTokens + ni * 8 + 2 * (lane & 3);
-                store<FullTokens>(row, token, accum[mi][ni][0], rows, tokens);
-                store<FullTokens>(row, token + 1, accum[mi][ni][1], rows, tokens);
-                store<FullTokens>(row + 8, token, accum[mi][ni][2], rows, tokens);
-                store<FullTokens>(row + 8, token + 1, accum[mi][ni][3], rows, tokens);
+                store<FullTokens>(row, token, accum[mi][ni][0], tokens);
+                store<FullTokens>(row, token + 1, accum[mi][ni][1], tokens);
+                store<FullTokens>(row + 8, token, accum[mi][ni][2], tokens);
+                store<FullTokens>(row + 8, token + 1, accum[mi][ni][3], tokens);
             }
         }
     }
 };
 
+template <class S>
+void launch_down_bf16(const bf16* down, const bf16* normalized, int T, bf16* mix, cudaStream_t stream) {
+    const Bf16TmaDescriptors descriptors{plain_map(down, kRank, kWidth, S::kBlockRows, S::kBlockK),
+                                         plain_map(normalized, T, kWidth, S::kBlockTokens, S::kBlockK)};
+    launch_tma<S, false>(descriptors, HcGatesEpilogue{mix}, kRank, kWidth, T, stream, false);
+}
+
 // ---- Up: u = W_up m with the collapse in the epilogue ----------------------------------------------------------------
+
+// sigmoid(u) as the collapse takes it: __expf and an approximate reciprocal (a few ulp of FP32; the accurate expf and
+// division cost the up GEMM about 60 us at 4,096 columns, its epilogue sharing issue slots with the MMAs).
+__device__ __forceinline__ float hc_collapse_sigmoid(float u) { return __fdividef(1.0F, 1.0F + __expf(-u)); }
 
 // The collapse from the accumulators in place: a 64-row tile is the 4 streams of 16 features and each warp holds all 64
 // rows (S::kWarpRows 64), so accumulator block mi is stream mi and a thread holds the 4 streams' u of each (feature,
-// token) it owns. It loads those Rn values and forms x with collapse_kernel's expressions, without shared memory or a
-// barrier (so a persistent CTA's next tile streams in meanwhile).
-struct HcCollapseRegisterEpilogue {
-    const bf16* normalized; // [S * H, T]
-    bf16* x;                // [H, T]
+// token) it owns. x = bf16(mean_s sigmoid(u_s) n_s) without shared memory or a barrier (so a persistent CTA's next tile
+// streams in meanwhile), n_s the normalized value: the BF16 operand Rn the down GEMM read (`normalized`), or with
+// `normalized` null f = (R r)(1 + w) recomputed from the residual, the inverse RMS and the norm weight (the norm kernel's
+// FP32 values; the int8 operands keep no BF16 Rn).
+template <class Norm>
+struct HcCollapseEpilogue {
+    const bf16* normalized; // [T][W], or null
+    const bf16* residual;   // [T][W]
+    const float* inverses;  // [T][S]
+    const Norm* weight;     // [W]
+    bf16* x;                // [T][H]
 
     template <class S, bool FullTokens>
     __device__ __forceinline__ void finish(unsigned char*, const float (&accum)[S::kMmaRows][S::kMmaTokens][4],
@@ -331,7 +560,8 @@ struct HcCollapseRegisterEpilogue {
                       "a warp holds the 4 streams of 16 features");
         const int wn = warp % S::kWarpsTokens, gid = lane >> 2, lid = lane & 3;
         const int d0 = row_begin / kStreams;
-        bf16 rn[S::kMmaTokens][4][kStreams];
+        const bf16* values = normalized != nullptr ? normalized : residual;
+        bf16 rv[S::kMmaTokens][4][kStreams];
 #pragma unroll
         for (int ni = 0; ni < S::kMmaTokens; ++ni) {
 #pragma unroll
@@ -340,48 +570,231 @@ struct HcCollapseRegisterEpilogue {
                 const int d = d0 + gid + 8 * (e >> 1);
 #pragma unroll
                 for (int s = 0; s < kStreams; ++s) {
-                    rn[ni][e][s] = (FullTokens || t < tokens)
-                                       ? normalized[static_cast<std::size_t>(t) * kWidth +
-                                                    static_cast<std::size_t>(s) * kHidden + d]
+                    rv[ni][e][s] = (FullTokens || t < tokens)
+                                       ? values[static_cast<std::size_t>(t) * kWidth + static_cast<std::size_t>(s) * kHidden + d]
                                        : __float2bfloat16_rn(0.0F);
                 }
+            }
+        }
+        if (normalized != nullptr) {
+#pragma unroll
+            for (int ni = 0; ni < S::kMmaTokens; ++ni) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int t = token_begin + wn * S::kWarpTokens + ni * 8 + 2 * lid + (e & 1);
+                    const int d = d0 + gid + 8 * (e >> 1);
+                    if (!FullTokens && t >= tokens) { continue; }
+                    float sum = 0.0F;
+#pragma unroll
+                    for (int s = 0; s < kStreams; ++s) {
+                        sum += hc_collapse_sigmoid(accum[s][ni][e]) * __bfloat162float(rv[ni][e][s]);
+                    }
+                    x[static_cast<std::size_t>(t) * kHidden + d] = __float2bfloat16_rn(sum / static_cast<float>(kStreams));
+                }
+            }
+            return;
+        }
+        float gain[2][kStreams];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                gain[h][s] = 1.0F + static_cast<float>(weight[s * kHidden + d0 + gid + 8 * h]);
             }
         }
 #pragma unroll
         for (int ni = 0; ni < S::kMmaTokens; ++ni) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int t = token_begin + wn * S::kWarpTokens + ni * 8 + 2 * lid + (e & 1);
-                const int d = d0 + gid + 8 * (e >> 1);
+            for (int p = 0; p < 2; ++p) {
+                const int t = token_begin + wn * S::kWarpTokens + ni * 8 + 2 * lid + p;
                 if (!FullTokens && t >= tokens) { continue; }
-                float sum = 0.0F;
+                const float4 r = *reinterpret_cast<const float4*>(inverses + static_cast<std::size_t>(t) * kStreams);
+                const float rs[kStreams] = {r.x, r.y, r.z, r.w};
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) {
-                    const float u = __bfloat162float(__float2bfloat16_rn(accum[s][ni][e]));
-                    sum += hc_sigmoid(u) * __bfloat162float(rn[ni][e][s]);
+                for (int h = 0; h < 2; ++h) {
+                    const int e = p + 2 * h;
+                    const int d = d0 + gid + 8 * h;
+                    float sum = 0.0F;
+#pragma unroll
+                    for (int s = 0; s < kStreams; ++s) {
+                        const float f = __bfloat162float(rv[ni][e][s]) * rs[s] * gain[h][s];
+                        sum += hc_collapse_sigmoid(accum[s][ni][e]) * f;
+                    }
+                    x[static_cast<std::size_t>(t) * kHidden + d] = __float2bfloat16_rn(sum / static_cast<float>(kStreams));
                 }
-                x[static_cast<std::size_t>(t) * kHidden + d] = __float2bfloat16_rn(sum / static_cast<float>(kStreams));
             }
         }
     }
 };
 
-template <class S>
-void launch_down(const bf16* down, int rows, const Tensor& normalized, const HcGatesEpilogue& epilogue,
-                 cudaStream_t stream) {
-    const int T = normalized.ne[1];
-    const Bf16TmaDescriptors descriptors{
-        plain_map(down, rows, kWidth, S::kBlockRows, S::kBlockK),
-        plain_map(static_cast<const bf16*>(normalized.data), T, kWidth, S::kBlockTokens, S::kBlockK)};
-    launch_tma<S, false>(descriptors, epilogue, rows, kWidth, T, stream);
+template <class S, class Epilogue>
+void launch_up(const bf16* up, const bf16* mix, int T, const Epilogue& epilogue, cudaStream_t stream) {
+    const Bf16TmaDescriptors descriptors{striped_map(up, kHidden, kRank, S::kBlockRows, S::kBlockK),
+                                         plain_map(mix, T, kRank, S::kBlockTokens, S::kBlockK)};
+    launch_tma<S, true>(descriptors, epilogue, kWidth, kRank, T, stream, true);
 }
 
-template <class S, class Epilogue>
-void launch_up(const bf16* up, const Tensor& m, const Epilogue& epilogue, cudaStream_t stream, bool persistent = false) {
-    const int T = m.ne[1];
-    const Bf16TmaDescriptors descriptors{striped_map(up, kHidden, kRank, S::kBlockRows, S::kBlockK),
-                                         plain_map(static_cast<const bf16*>(m.data), T, kRank, S::kBlockTokens, S::kBlockK)};
-    launch_tma<S, true>(descriptors, epilogue, kWidth, kRank, T, stream, persistent);
+// ---- --a8-activations: m as one int8 code per 32 values, u on int8 tensor cores -------------------------------------
+
+// The int8 down GEMM's tile epilogue under --a8-activations: m = SiLU(z / 4) in FP32, encoded for the int8 up GEMM with
+// q8_dual_int8_encode's one-limb codec per token and 32 rank rows (a warp holds a group's 32 rows: kWarpRows a multiple
+// of 32): codes [T][rank], biases [rank / 32][exp_stride / 2][4], bad [T] (cleared before the GEMM).
+struct HcMixCodes {
+    Q8DualInt8Planes planes;
+};
+
+struct HcEncodeMixEpilogue {
+    template <class S, bool Full>
+    __device__ __forceinline__ void finish_tile(const HcMixCodes& out, unsigned char*,
+                                                const float (&acc)[S::kMmaRows][S::kMmaTokens][4], int row_begin,
+                                                int token_begin, int, int tokens) const {
+        static_assert(S::kWarpRows % 32 == 0, "a warp holds whole 32-row groups");
+        const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+        const int wm = warp / S::kWarpGridTokens, wn = warp % S::kWarpGridTokens, gid = lane >> 2, lid = lane & 3;
+#pragma unroll
+        for (int j = 0; j < S::kMmaRows / 2; ++j) {
+            const int row0  = row_begin + wm * S::kWarpRows + j * 32;
+            const int group = row0 / 32;
+#pragma unroll
+            for (int ni = 0; ni < S::kMmaTokens; ++ni) {
+#pragma unroll
+                for (int parity = 0; parity < 2; ++parity) {
+                    const int t = token_begin + wn * S::kWarpTokens + ni * 8 + 2 * lid + parity;
+                    float m[4];
+                    float amax  = 0.0F;
+                    bool finite = true;
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        m[v]   = hc_gate(acc[2 * j + (v >> 1)][ni][parity + 2 * (v & 1)]);
+                        amax   = fmaxf(amax, fabsf(m[v]));
+                        finite = finite && isfinite(m[v]);
+                    }
+#pragma unroll
+                    for (int offset = 4; offset < 32; offset <<= 1) {
+                        amax            = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, offset));
+                        const int other = __shfl_xor_sync(0xFFFFFFFFU, finite ? 1 : 0, offset);
+                        finite          = finite && other != 0;
+                    }
+                    if (!Full && t >= tokens) { continue; }
+                    int E = 0;
+                    if (finite && amax > 0.0F) { E = max(-94, ((__float_as_int(amax) >> 23) & 0xFF) - 126); }
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const int row = row0 + (v >> 1) * 16 + gid + 8 * (v & 1);
+                        int q         = finite ? max(-128, min(127, __float2int_rn(ldexpf(m[v], 7 - E)))) : 0;
+                        out.planes.hi[static_cast<std::size_t>(t) * kRank + row] = static_cast<std::int8_t>(q);
+                    }
+                    if (gid == 0) {
+                        const std::int32_t bias = ((143 - kQ8DualInt8Shift + E) << 23) | 0x400000;
+                        const std::size_t pair =
+                            static_cast<std::size_t>(group) * out.planes.exp_stride * 2 + (t >> 1) * 4 + (t & 1);
+                        out.planes.hi_bias[pair]     = bias;
+                        out.planes.hi_bias[pair + 2] = bias;
+                        if (!finite) { out.planes.bad[t] = 1; }
+                    }
+                }
+            }
+        }
+    }
+};
+
+// The int8 up GEMM's schedule names for HcCollapseEpilogue: a 64-row tile of the 4 streams' 16 features, one warp row.
+template <class Tile>
+struct HcUpInt8Schedule {
+    static constexpr int kBlockRows   = Tile::BM;
+    static constexpr int kBlockTokens = Tile::BN;
+    static constexpr int kWarpRows    = Tile::WM;
+    static constexpr int kWarpTokens  = Tile::WN;
+    static constexpr int kWarpsTokens = Tile::WARPS_N;
+    static constexpr int kMmaRows     = Tile::MT;
+    static constexpr int kMmaTokens   = Tile::NT;
+};
+
+// u = W_up m on int8 tensor cores (W_up's Q8 codes and FP16 scales as stored, m's one-limb codes), the tile's rows the
+// 4 streams of 16 features (the ring's striped rows), then the collapse in registers from the FP32 u.
+using HcUpInt8Tile = GemmCfg<64, 128, 64, 64, 16, 2, 1, false, true, false>;
+using HcUpInt8Ring = Q8DualInt8Ring<HcUpInt8Tile, kQ8DualInt8Stages, kQ8DualInt8ProducerWarps, 1>;
+
+template <bool Full, class Norm>
+__global__ __launch_bounds__(HcUpInt8Ring::kThreads, 1) void hc_up_int8_kernel(Q8LinearOperands up, Q8DualInt8X m,
+                                                                                HcCollapseEpilogue<Norm> collapse, int T) {
+    using Ring = HcUpInt8Ring;
+    using Tile = HcUpInt8Tile;
+    Ring::init();
+    // Persistent: CTA b takes tiles b, b + gridDim.x, ... (row-fast), its ring position running on across them, so a
+    // tile's collapse runs beside the next tile's copies.
+    constexpr int kRowTiles = kWidth / Tile::BM;
+    const int tiles   = kRowTiles * ((T + Tile::BN - 1) / Tile::BN);
+    const int k_tiles = up.padded_k / Tile::BK;
+    if (Ring::producer()) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" : : "n"(kQ8DualInt8ProducerRegs) : "memory");
+        int step = 0;
+        for (int tile = static_cast<int>(blockIdx.x); tile < tiles; tile += static_cast<int>(gridDim.x), step += k_tiles) {
+            const int row0 = (tile % kRowTiles) * Tile::BM, col0 = (tile / kRowTiles) * Tile::BN;
+            Ring::template produce<kHidden>(up, m, row0, col0, Full ? Tile::BN : min(Tile::BN, T - col0), k_tiles, step);
+        }
+        return;
+    }
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" : : "n"(kQ8DualInt8ConsumerRegs) : "memory");
+    constexpr float kUnshift = static_cast<float>(1 << kQ8DualInt8Shift);
+    const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+    const float nan = __int_as_float(0x7FC00000);
+    int step = 0;
+    for (int tile = static_cast<int>(blockIdx.x); tile < tiles; tile += static_cast<int>(gridDim.x), step += k_tiles) {
+        const int row0 = (tile % kRowTiles) * Tile::BM, col0 = (tile / kRowTiles) * Tile::BN;
+        float acc[Tile::MT][Tile::NT][4] = {};
+        Ring::consume(acc, k_tiles, step);
+#pragma unroll
+        for (int ni = 0; ni < Tile::NT; ++ni) {
+            const int t     = col0 + (warp % Tile::WARPS_N) * Tile::WN + ni * 8 + 2 * (lane & 3);
+            const bool bad0 = (Full || t < T) && m.bad[t] != 0, bad1 = (Full || t + 1 < T) && m.bad[t + 1] != 0;
+#pragma unroll
+            for (int mi = 0; mi < Tile::MT; ++mi) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    acc[mi][ni][e] = ((e & 1) ? bad1 : bad0) ? nan : acc[mi][ni][e] * kUnshift;
+                }
+            }
+        }
+        collapse.template finish<HcUpInt8Schedule<Tile>, Full>(nullptr, acc, row0, col0, kWidth, T, warp, lane);
+    }
+}
+
+template <class Norm>
+void launch_up_int8(const Weight& up, const Q8DualInt8Planes& m, int T, const HcCollapseEpilogue<Norm>& collapse,
+                    cudaStream_t stream) {
+    const Q8LinearOperands operands{nullptr, static_cast<const std::uint8_t*>(up.qdata),
+                                    static_cast<const std::uint8_t*>(up.scales), kWidth, kRank, T, up.padded_shape[1]};
+    const int tiles = kWidth / HcUpInt8Tile::BM * div_up(T, HcUpInt8Tile::BN);
+    const dim3 grid(static_cast<unsigned>(std::min(tiles, sm_count())));
+    const auto launch = [&]<bool Full>() {
+        constexpr auto kernel = hc_up_int8_kernel<Full, Norm>;
+        kernel<<<grid, HcUpInt8Ring::kThreads, reserve_dynamic_shared<kernel, HcUpInt8Ring::kSharedBytes>(), stream>>>(
+            operands, m.view(), collapse, T);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    T % HcUpInt8Tile::BN == 0 ? launch.template operator()<true>() : launch.template operator()<false>();
+}
+
+// The injection rows' operands: the combined matrix's rows [rank, rank + 4) or a matrix of their own (a bf16_p12 one
+// decoded to BF16 first; a combined bf16_p12 matrix's rows read from its decoded copy, `decoded`).
+int inject_kind(const Weight& w) { return q8_rowsplit(w) ? 1 : 2; }
+
+HcInjectRows inject_operands(const Weight& w, int first_row, const bf16* decoded, WorkspaceArena& workspace,
+                             cudaStream_t stream) {
+    HcInjectRows rows;
+    if (q8_rowsplit(w)) {
+        rows.padded_k = w.padded_shape[1];
+        rows.codes    = static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::size_t>(first_row) * rows.padded_k;
+        rows.scales   = static_cast<const std::uint8_t*>(w.scales) +
+                      static_cast<std::size_t>(first_row) * (rows.padded_k / 32) * 2;
+    } else if (bf16_contiguous(w)) {
+        rows.values = static_cast<const bf16*>(w.qdata) + static_cast<std::size_t>(first_row) * kWidth;
+    } else {
+        rows.values = (decoded != nullptr ? decoded : decode(w, w.n, workspace, stream)) +
+                      static_cast<std::size_t>(first_row) * kWidth;
+    }
+    return rows;
 }
 
 } // namespace
@@ -400,42 +813,118 @@ bool hc_prefill_supported(const Weight& down, const Weight* inject_rows, const W
            up.n == kWidth && up.k == kRank;
 }
 
-std::size_t hc_prefill_workspace_bytes(const Weight& down, const Weight* inject_rows, const Weight& up,
-                                       std::int32_t streams, std::int32_t rank, std::int32_t columns,
-                                       bool normalized) noexcept {
-    const auto T = static_cast<std::size_t>(columns);
-    return decoded_bytes(down, inject_rows) + decoded_bytes(up, nullptr) +
-           (normalized ? align256(static_cast<std::size_t>(streams) * kHidden * T * 2) : 0) +
-           align256(static_cast<std::size_t>(rank) * T * 2);
+HcActivations hc_prefill_activations(const Weight& down, const Weight& up, LinearRoutes routes) noexcept {
+    if (!q8_rowsplit(down) || down.padded_shape[1] != kWidth || !q8_rowsplit(up) || up.padded_shape[1] != kRank) {
+        return HcActivations::Bf16;
+    }
+    return has_route(routes, LinearRoutes::Q8Int8) ? HcActivations::Int8 : HcActivations::Bf16;
 }
 
-void hc_prefill(const Tensor& normalized, const Weight& down, const Weight* inject_rows, const Weight& up,
-                std::int32_t streams, std::int32_t rank, Tensor& x, Tensor* inject, WorkspaceArena& workspace,
-                cudaStream_t stream) {
-    const std::int32_t T    = normalized.ne[1];
-    const std::int32_t rows = down.n + (inject_rows != nullptr ? inject_rows->n : 0);
-    if (!hc_prefill_supported(down, inject_rows, up, x.ne[0], streams, rank, T, LinearPolicy::A16Only) ||
-        normalized.ne[0] != kWidth || x.ne[1] != T || rows != rank + (inject != nullptr ? kStreams : 0)) {
+std::size_t hc_prefill_workspace_bytes(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                       std::int32_t columns, LinearRoutes routes) noexcept {
+    const auto T                  = static_cast<std::size_t>(columns);
+    const HcActivations operand   = hc_prefill_activations(down, up, routes);
+    std::size_t bytes             = align256(T * kStreams * 4);
+    // m: BF16 for the BF16 up GEMM (W_up decoded), or one-limb codes for the int8 one (--a8-activations).
+    bytes += operand == HcActivations::Int8 ? align256(q8_dual_int8_planes_bytes(kRank, columns, 1))
+                                            : decoded_bytes(up, kWidth) + align256(T * kRank * 2);
+    if (inject_rows != nullptr && !q8_rowsplit(*inject_rows) && !bf16_contiguous(*inject_rows)) {
+        bytes += align256(matrix_bytes(kStreams, kWidth));
+    }
+    if (operand == HcActivations::Bf16) {
+        bytes += decoded_bytes(down, kRank) + align256(T * kWidth * 2);
+    } else {
+        bytes += align256(q8_dual_int8_planes_bytes(kWidth, columns, 1));
+    }
+    return bytes;
+}
+
+void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Tensor* y, const Tensor* pending,
+                const Weight& down, const Weight* inject_rows, const Weight& up, Tensor& x, Tensor* inject,
+                LinearRoutes routes, WorkspaceArena& workspace, cudaStream_t stream) {
+    const std::int32_t T = residual.ne[1];
+    const bool fp32_norm = norm_weight.dtype == DType::FP32;
+    if (!hc_prefill_supported(down, inject_rows, up, x.ne[0], kStreams, kRank, T, LinearPolicy::A16Only) ||
+        residual.ne[0] != kWidth || x.ne[1] != T || norm_weight.ne[0] != kWidth ||
+        (inject != nullptr) != (inject_rows != nullptr || down.n == kRank + kStreams) ||
+        (y != nullptr) != (pending != nullptr) ||
+        reinterpret_cast<std::uintptr_t>(norm_weight.data) % 16 != 0) {
         throw std::invalid_argument("hyper_connection: prefill route shapes disagree");
     }
-    const bf16* down_bf16 = decode(down, inject_rows, workspace, stream);
-    const bf16* up_bf16   = decode(up, nullptr, workspace, stream);
-    Tensor m              = workspace.alloc(DType::BF16, {rank, T});
-    const HcGatesEpilogue gates{static_cast<bf16*>(m.data), inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
-                                rank};
-    // Tiles by width (bench/ops/hyper_connection_bench.cu, RTX 5090, 2026-12-05; every tile gives the same bits). Down:
-    // 64 x 64 (3 stages, 2 CTAs an SM) to 2,048 columns, then 64 x 128 (2 stages). Up: the in-register collapse on
-    // persistent CTAs, 64 x 64 (3 CTAs an SM) to 2,048 columns, then 64 x 128 (2 CTAs an SM).
-    if (T <= 2048) {
-        launch_down<Bf16A16TmaMmaSchedule<64, 64, 64, 32, 32, 3, 2>>(down_bf16, rows, normalized, gates, stream);
-    } else {
-        launch_down<Bf16A16TmaMmaSchedule<64, 128, 64, 32, 32, 2, 1>>(down_bf16, rows, normalized, gates, stream);
+    if (y != nullptr && (y->ne[0] != kHidden || y->ne[1] != T || pending->ne[0] != kStreams || pending->ne[1] != T)) {
+        throw std::invalid_argument("hyper_connection: the prefill route's pending inject disagrees with the call");
     }
-    const HcCollapseRegisterEpilogue collapse{static_cast<const bf16*>(normalized.data), static_cast<bf16*>(x.data)};
-    if (T <= 2048) {
-        launch_up<Bf16A16TmaMmaSchedule<64, 64, 64, 64, 16, 2, 3>>(up_bf16, m, collapse, stream, true);
+    const HcActivations operand = hc_prefill_activations(down, up, routes);
+    const int limbs = operand == HcActivations::Bf16 ? 0 : 1;
+    const bf16* up_bf16 = limbs == 1 ? nullptr : decode(up, kWidth, workspace, stream);
+    HcNormOperands o{};
+    o.residual = static_cast<bf16*>(residual.data);
+    o.y        = y != nullptr ? static_cast<const bf16*>(y->data) : nullptr;
+    o.pending  = pending != nullptr ? static_cast<const float*>(pending->data) : nullptr;
+    o.weight   = norm_weight.data;
+    o.eps      = eps;
+    const bf16* down_bf16 = limbs == 0 ? decode(down, kRank, workspace, stream) : nullptr;
+    int kind              = 0;
+    if (inject != nullptr) {
+        const Weight& rows = inject_rows != nullptr ? *inject_rows : down;
+        kind               = inject_kind(rows);
+        o.rows             = inject_operands(rows, inject_rows != nullptr ? 0 : kRank,
+                                             inject_rows != nullptr ? nullptr : down_bf16, workspace, stream);
+        o.inject           = static_cast<float*>(inject->data);
+    }
+    o.inverses = static_cast<float*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * kStreams * 4).data);
+    if (limbs == 0) {
+        o.normalized = static_cast<bf16*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * kWidth * 2).data);
     } else {
-        launch_up<Bf16A16TmaMmaSchedule<64, 128, 64, 64, 32, 2, 2>>(up_bf16, m, collapse, stream, true);
+        const DeviceSpan span = workspace.alloc_bytes(q8_dual_int8_planes_bytes(kWidth, T, limbs));
+        o.planes              = carve_q8_dual_int8_planes(span.data, kWidth, T, limbs);
+    }
+    auto* mix = limbs == 1 ? nullptr : static_cast<bf16*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * kRank * 2).data);
+    fp32_norm ? launch_norm<float>(o, kind, limbs, T, stream) : launch_norm<bf16>(o, kind, limbs, T, stream);
+    // Tiles by width (bench/ops/hyper_connection_bench.cu, RTX 5090, 2026-12-05; every tile gives the same bits): the
+    // BF16 down GEMM 64 x 64 (3 stages, 2 CTAs an SM) to 2,048 columns, then 64 x 128 (measured against 128 x 64,
+    // 128 x 128 and 64 x 96); the int8 one 128 x 64 (64 x 128 alike); the up GEMMs below.
+    if (limbs == 0) {
+        if (T <= 2048) {
+            launch_down_bf16<Bf16A16TmaMmaSchedule<64, 64, 64, 32, 32, 3, 2>>(down_bf16, o.normalized, T, mix, stream);
+        } else {
+            launch_down_bf16<Bf16A16TmaMmaSchedule<64, 128, 64, 32, 32, 2, 1>>(down_bf16, o.normalized, T, mix, stream);
+        }
+    }
+    if (limbs == 1) {
+        // --a8-activations: m as one-limb codes for the int8 up GEMM.
+        const DeviceSpan span = workspace.alloc_bytes(q8_dual_int8_planes_bytes(kRank, T, 1));
+        const Q8DualInt8Planes codes = carve_q8_dual_int8_planes(span.data, kRank, T, 1);
+        CUDA_CHECK(cudaMemsetAsync(codes.bad, 0, static_cast<std::size_t>(codes.exp_stride), stream));
+        const Q8LinearOperands operands{nullptr, static_cast<const std::uint8_t*>(down.qdata),
+                                        static_cast<const std::uint8_t*>(down.scales), kRank, kWidth, T,
+                                        down.padded_shape[1]};
+        launch_q8_dual_int8_tiles<GemmCfg<128, 64, 64, 64, 16, 2, 1, false, true, false>, 1>(
+            operands, o.planes.view(), HcMixCodes{codes}, HcEncodeMixEpilogue{}, 0, T, stream);
+        if (fp32_norm) {
+            launch_up_int8(up, codes, T, HcCollapseEpilogue<float>{nullptr, o.residual, o.inverses,
+                                                                   static_cast<const float*>(norm_weight.data),
+                                                                   static_cast<bf16*>(x.data)}, stream);
+        } else {
+            launch_up_int8(up, codes, T, HcCollapseEpilogue<bf16>{nullptr, o.residual, o.inverses,
+                                                                  static_cast<const bf16*>(norm_weight.data),
+                                                                  static_cast<bf16*>(x.data)}, stream);
+        }
+        return;
+    }
+    const auto up_collapse = [&](const auto& collapse) {
+        if (T <= 2048) {
+            launch_up<Bf16A16TmaMmaSchedule<64, 64, 64, 64, 16, 2, 3>>(up_bf16, mix, T, collapse, stream);
+        } else {
+            launch_up<Bf16A16TmaMmaSchedule<64, 128, 64, 64, 32, 2, 2>>(up_bf16, mix, T, collapse, stream);
+        }
+    };
+    if (fp32_norm) {
+        up_collapse(HcCollapseEpilogue<float>{o.normalized, o.residual, o.inverses,
+                                              static_cast<const float*>(norm_weight.data), static_cast<bf16*>(x.data)});
+    } else {
+        up_collapse(HcCollapseEpilogue<bf16>{o.normalized, o.residual, o.inverses,
+                                             static_cast<const bf16*>(norm_weight.data), static_cast<bf16*>(x.data)});
     }
 }
 

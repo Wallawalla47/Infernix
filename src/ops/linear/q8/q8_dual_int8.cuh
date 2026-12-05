@@ -117,6 +117,15 @@ struct Q8DualInt8Ring {
     }
     __device__ static __forceinline__ std::uint64_t* empty() { return full() + Stages; }
     __device__ static __forceinline__ bool producer() { return threadIdx.x >= kConsumerThreads; }
+    template <int StripeRows>
+    __device__ static __forceinline__ int weight_row(int row0, int r) {
+        if constexpr (StripeRows == 0) {
+            return row0 + r;
+        } else {
+            constexpr int kFeatures = Tile::BM / 4;
+            return (r / kFeatures) * StripeRows + row0 / 4 + r % kFeatures;
+        }
+    }
 
     __device__ static __forceinline__ void init() {
         if (threadIdx.x == 0) {
@@ -132,22 +141,25 @@ struct Q8DualInt8Ring {
 
     // A producer thread's copies of `k_tiles` stages: the tile's rows [row0, row0 + BM) (rows past `rows` zero) and
     // tokens [token_begin, token_begin + tokens) (tokens past the call's are not loaded: a token feeds only its own
-    // column, which the epilogue does not store).
+    // column, which the epilogue does not store). StripeRows > 0: the weight is 4 stripes of StripeRows rows and tile
+    // row r is stripe r / (BM / 4)'s row row0 / 4 + r % (BM / 4) (a hyper-connection W_up's 4 streams of BM / 4 features).
+    // `step0`: the ring position of the first stage (a persistent CTA's earlier tiles' stages; 0 for one tile).
+    template <int StripeRows = 0>
     __device__ static __forceinline__ void produce(const Q8LinearOperands& w, const Q8DualInt8X& x, int row0,
-                                                   int token_begin, int tokens, int k_tiles) {
+                                                   int token_begin, int tokens, int k_tiles, int step0 = 0) {
         const int p     = static_cast<int>(threadIdx.x) - kConsumerThreads;
         const int kg    = w.padded_k / 32;
         const int rows  = w.rows;
         const int k     = w.padded_k; // the planes' row length: the encode pads K to padded_k with zeros
         for (int kt = 0; kt < k_tiles; ++kt) {
-            const int stage = kt % Stages;
-            cta_mbarrier_wait(empty() + stage, 1U ^ ((kt / Stages) & 1U));
+            const int step = step0 + kt, stage = step % Stages;
+            cta_mbarrier_wait(empty() + stage, 1U ^ ((step / Stages) & 1U));
             unsigned char* ws = weights(stage);
             unsigned char* sc = scales(stage);
             const int k0 = kt * 64;
 #pragma unroll 1
             for (int c = p; c < Tile::BM * 4; c += kProducerThreads) {
-                const int r = c >> 2, chunk = c & 3, grow = row0 + r;
+                const int r = c >> 2, chunk = c & 3, grow = weight_row<StripeRows>(row0, r);
                 const bool valid = grow < rows;
                 cp_async_zfill<16, Cache::cg>(ws + q8_dual_swz(r, chunk),
                                       w.codes + static_cast<std::int64_t>(valid ? grow : 0) * k + k0 + chunk * 16,
@@ -162,7 +174,7 @@ struct Q8DualInt8Ring {
             }
 #pragma unroll 1
             for (int r = p; r < Tile::BM; r += kProducerThreads) {
-                const int grow = row0 + r;
+                const int grow = weight_row<StripeRows>(row0, r);
                 const bool valid = grow < rows;
                 cp_async_zfill<4>(sc + r * 4,
                                   reinterpret_cast<const unsigned char*>(w.scales) +
@@ -204,15 +216,16 @@ struct Q8DualInt8Ring {
     // accumulator, prefetching the next group's fragments, turn-taking consumer warpgroups, two CTAs of 64 rows an SM,
     // an I2F replaced by an integer add and FP32 subtraction (839.5 -> 1,040 us; 8-bit 735 -> 782 us) and each octet's
     // epilogue interleaved after the next octet's MMAs were slower.
-    __device__ static __forceinline__ void consume(float (&acc)[Tile::MT][Tile::NT][4], int k_tiles) {
+    // `step0`: the ring position of the first stage (a persistent CTA's earlier tiles' stages; 0 for one tile).
+    __device__ static __forceinline__ void consume(float (&acc)[Tile::MT][Tile::NT][4], int k_tiles, int step0 = 0) {
         constexpr int MT = Tile::MT, NT = Tile::NT;
         const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
         const int wm = warp / Tile::WARPS_N, wn = warp % Tile::WARPS_N;
         const int gid = lane >> 2, lid = lane & 3;
         const int groups = k_tiles * 2;
         for (int gi = 0; gi < groups; ++gi) {
-            const int kt = gi >> 1, g = gi & 1, stage = kt % Stages;
-            if (g == 0) { cta_mbarrier_wait(full() + stage, (kt / Stages) & 1U); }
+            const int kt = gi >> 1, g = gi & 1, step = step0 + kt, stage = step % Stages;
+            if (g == 0) { cta_mbarrier_wait(full() + stage, (step / Stages) & 1U); }
             const unsigned char* ws = weights(stage);
             const unsigned char* xh = hi(stage);
             const unsigned char* xl = lo(stage);

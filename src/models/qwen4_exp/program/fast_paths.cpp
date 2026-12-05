@@ -1076,6 +1076,13 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // (4,096-token windows, INT8 KV): KL 1.82e-2 from the exact route, top-1 agreement 0.950 (two terms 1.14e-2,
     // 0.961; the bit-exact NVFP4 artifact's --a8-activations 1.25e-2, 0.959).
     out.fp8_experts_wide = expert_format == QType::FP8_E4M3FN_B128 && configuration.hidden == kQwen4MoeHidden;
+    // Prefill: Dense8's Q8 hyper-connection mixers on one int8 code per 32 values (the down GEMM's operand and m on int8
+    // tensor cores, the up GEMM too). With the mixers' NInfer-structure prefill route (hyper_connection_prefill.cu),
+    // Dense8 --a8-activations against the build before both (infernix_bench, INT8 KV, DFlash2 auto, B N N B, RTX 5090,
+    // 2026-12-05): pp4096 28,125 / 28,067 -> 28,669 / 28,678 tok/s (+2.0 %), pp16384 26,564 / 26,562 -> 27,065 /
+    // 27,068 (+1.9 %); the mix alone (op bench, 4,096 / 16,384 columns) 263.3 / 1,098.0 us against the 16-bit
+    // route's 278.6 / 1,195.2.
+    out.hc_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     return out;
 }
 
@@ -1088,10 +1095,11 @@ A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguratio
     A8Routes out;
     // Qwen4-35B-A3B's W4A4 prompt calls (MoeConfig::a4_prompts): Dense8's wide Q8 dense projections of prompt calls on
     // --a8-activations' one int8 code per value (owner, 2026-12-05: the 4-bit option's prompts are never more precise
-    // than the 8-bit option's), so the option takes the fastest prompt route on its own. The bit-exact artifact's BF16
-    // dense projections have no 8-bit route.
+    // than the 8-bit option's), so the option takes the fastest prompt route on its own: the hyper-connection mixers'
+    // 8-bit prefill route too. The bit-exact artifact's BF16 dense projections and mixers have no 8-bit route.
     out.q8_dense_prefill =
         config.text.moe.a4_prompts && configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
+    out.hc_prefill = out.q8_dense_prefill;
     return out;
 }
 
@@ -1113,6 +1121,7 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     // Two terms where no expert-a4-residual path gave any (expert-a4-residual3's three stay).
     if (a4r_experts_prefill && fast.expert_a4_terms == 0) { fast.expert_a4_terms = 2; }
     fast.fp8_a8_experts_wide = fp8_experts_wide;
+    fast.a8_hc_prefill       = hc_prefill;
 }
 
 std::string A8Routes::describe() const {
@@ -1137,6 +1146,7 @@ std::string A8Routes::describe() const {
         add(prefill, "the routed experts' prompt jobs of more than 8 columns (one MXFP8 term per activation on FP8 "
                      "tensor cores, in place of expert-fp8-pair's two; narrower jobs exact)");
     }
+    if (hc_prefill) { add(prefill, "the hyper-connection mixers (int8 codes per 32 values, int8 tensor cores)"); }
     return "decode and verification: " + (decode.empty() ? std::string("none") : decode) +
            "; prefill: " + (prefill.empty() ? std::string("none") : prefill);
 }

@@ -126,10 +126,14 @@ struct A8Routes {
     // tiles, one E4M3 code per activation under a power of two per 32 (ops::offloaded_moe::WideA16::kA8; their narrow
     // jobs and CPU-served misses stay exact), in place of expert-fp8-pair's two terms or the exact limb tiles.
     bool fp8_experts_wide = false;
+    // Prefill calls: Qwen4-35B-A3B's Q8 hyper-connection mixers (Dense8), the down GEMM's operand one int8 code per 32
+    // normalized values on int8 tensor cores (ops::hyper_connection_mix under ops::LinearRoutes::Q8Int8), ahead of the
+    // default route's BF16 operand.
+    bool hc_prefill = false;
 
     [[nodiscard]] bool any() const noexcept {
         return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
-               q8_dense_prefill || a4r_experts_prefill || fp8_experts_wide;
+               q8_dense_prefill || a4r_experts_prefill || fp8_experts_wide || hc_prefill;
     }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;
@@ -146,8 +150,9 @@ struct A8Routes {
 // The same for a model's configuration (its stored formats) beside its selected fast paths.
 [[nodiscard]] A8Routes a8_activation_routes(const Config& config, const FastPathSelection& fast);
 // The 8-bit dense prompt routes --expert-a4-activations takes on its own (without --a8-activations) where its prompt
-// calls run W4A4 (MoeConfig::a4_prompts: Qwen4-35B-A3B): Dense8's wide Q8 dense projections (q8_dense_prefill), so the
-// 4-bit option's prompts are never more precise, nor slower, than the 8-bit option's. None elsewhere.
+// calls run W4A4 (MoeConfig::a4_prompts: Qwen4-35B-A3B): Dense8's wide Q8 dense projections (q8_dense_prefill) and Q8
+// hyper-connection mixers (hc_prefill), so the 4-bit option's prompts are never more precise, nor slower, than the
+// 8-bit option's. None elsewhere.
 [[nodiscard]] A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept;
 
 } // namespace infernix::models::qwen4_exp
