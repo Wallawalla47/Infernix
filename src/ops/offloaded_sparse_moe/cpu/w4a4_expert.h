@@ -134,6 +134,9 @@ inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
     return shape == kFlashNextShape || shape == kQwen4_35BShape;
 }
 [[nodiscard]] constexpr bool a4_shape(const ExpertShape& shape) { return nmma_shape(shape); }
+// Whether block-FP8 banks (fp8_expert_b128_v1) have their routes at `shape` (the GPU's narrow kernels, int8 tiles and
+// lossless route, and the CPU route): Flash-Next's and Qwen4-35B-A3B's geometries, those with_nmma_geometry dispatches.
+[[nodiscard]] constexpr bool fp8_shape(const ExpertShape& shape) { return nmma_shape(shape); }
 
 // Whether the 16-bit experts' BF16 prompt route (WideA16::kBf16, cuda/wide_expert_b16.cu) is built for `shape`:
 // Qwen4-35B-A3B's geometry.
@@ -148,7 +151,8 @@ decltype(auto) with_expert_geometry(const ExpertShape& shape, F&& f) {
     return f.template operator()<FlashNextExperts>();
 }
 
-// with_expert_geometry for the tensor-core narrow kernels' and the W4A4 routes' geometries (nmma_shape, a4_shape).
+// with_expert_geometry for the tensor-core narrow kernels' and the W4A4 routes' geometries (nmma_shape, a4_shape), and
+// block-FP8 banks' (fp8_shape).
 template <class F>
 decltype(auto) with_nmma_geometry(const ExpertShape& shape, F&& f) {
     if (shape == kQwen4_35BShape) { return f.template operator()<Qwen4_35BExperts>(); }

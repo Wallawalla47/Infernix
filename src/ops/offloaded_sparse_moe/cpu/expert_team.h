@@ -81,7 +81,7 @@ public:
         // activation kA16).
         bool nvfp4_a8 = false;
         // Every job's expert geometry: Flash-Next's for every bank, or another registered one
-        // (w4a4_expert.h) for NVFP4 A16 banks.
+        // (w4a4_expert.h) for NVFP4 A16 banks and an fp8_shape one for block-FP8 banks (ggml).
         ExpertShape shape = kFlashNextShape;
         // Optional: the logical CPUs (a mask, bit i: CPU i) worker i may run on; 0 or a missing entry
         // leaves it unpinned (worker 0 is the caller, not pinned here).
@@ -148,7 +148,7 @@ private:
     std::vector<CpuW4A8Slice> x8_, h8_;
     std::vector<std::atomic<int>> h8_units_;
     NarrowA16 narrow_a16_ = NarrowA16::kExact;
-    std::vector<CpuLimbSlice> xg_, hg_; // ggml jobs: [job][col][kGgmlXSlices], [job][col][kGgmlHSlices]
+    std::vector<CpuLimbSlice> xg_, hg_; // ggml jobs: [job][col][H / 32], [job][col][I / 32] (the team's shape)
     std::vector<CpuA8Slice> xa_, ha_;   // ggml jobs on the 8-bit route: the same shapes
     ExpertActivation activation_;
     bool ggml_ = false;

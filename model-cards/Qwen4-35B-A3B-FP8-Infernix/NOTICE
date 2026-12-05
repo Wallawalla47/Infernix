@@ -1,0 +1,27 @@
+Qwen4-35B-A3B-FP8-Infernix
+A conversion of Qwen/Qwen4-35B-A3B-FP8 and RadixArk/Qwen4-35B-A3B-Dflash2 for Infernix, by Wallawalla47.
+
+Qwen4-35B-A3B and its FP8 quantization are by the Qwen team, Alibaba Cloud
+(https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8, revision 4d35041fcd017a5608bd83bb65388757919d029c), published under
+the Apache License, Version 2.0 (see LICENSE). RadixArk's DFlash2 drafter
+(https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2, revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) is
+distributed here under the Apache License, Version 2.0, as RadixArk's other DFlash2 drafters are published.
+
+------------------------------------------------------------------------------
+Changes made in this conversion (Apache License 2.0, Section 4(b)):
+
+  - Qwen's text model, MTP drafter and vision tower, and RadixArk's DFlash2 drafter, were converted into one
+    Infernix v3 artifact in two files, Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix and
+    Qwen4-35B-A3B-FP8-Infernix-00002-of-00002.infernix, with the qwen4_35b_a3b_fp8 recipe of Infernix's
+    tools.convert.
+  - The routed experts keep Qwen's E4M3FN codes and 128 x 128 tile scales unchanged (each F32 scale, all of which are
+    BF16 values, stored as its BF16 word), regrouped into one record per expert. Every BF16 and FP32 tensor of the
+    text model and vision tower keeps its values.
+  - The MTP drafter's projections are stored in 8 bits (q8_g32_fp16) and its routed experts in 4 bits (q4_g64_fp16).
+    The DFlash2 drafter's MLP is stored in NVFP4 and its other projections in 8 bits.
+  - Added a proposal head (the output head's rows of the 131,072 most frequent tokens, by Infernix's token ranking,
+    in 4 bits, q4_g64_fp16) and 2-bit copies (q2_g64_fp16) of the output head and the proposal head.
+  - Qwen4-35B-A3B-FP8-Infernix.ngram holds the checkpoint's PLE n-gram table: Qwen's FP8 codes and its per-tensor
+    BF16 scale unchanged, in 4 KiB blocks.
+  - Tokenizer, chat template, generation and processor configs: stored as artifact resources.
+  - README.md, config.json (metadata only) and the conversion report added.

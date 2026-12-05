@@ -59,9 +59,11 @@ CpuExpertTeam::CpuExpertTeam(Options options)
     : workers_(options.workers), isa_(options.isa), max_jobs_(options.max_jobs),
       spin_iterations_(options.spin_iterations), prefetch_bytes_(options.prefetch_bytes),
       shape_(options.shape), activation_(options.activation), ggml_(options.ggml) {
+    // Another geometry than Flash-Next's: NVFP4 A16 banks, and block-FP8 banks at fp8_shape (the jobs' formats are
+    // checked per call: a GGUF pair needs Flash-Next's, ggml_cpu_supported).
     if (!registered_shape(shape_) ||
-        (shape_ != kFlashNextShape && (activation_ != ExpertActivation::kA16 || ggml_))) {
-        throw std::invalid_argument("CpuExpertTeam: this expert geometry is registered for NVFP4 A16 banks only");
+        (shape_ != kFlashNextShape && (activation_ != ExpertActivation::kA16 || (ggml_ && !fp8_shape(shape_))))) {
+        throw std::invalid_argument("CpuExpertTeam: this expert geometry is registered for NVFP4 A16 and block-FP8 banks only");
     }
     if (workers_ < 1 || workers_ > shape_.h_blocks()) {
         throw std::invalid_argument("CpuExpertTeam: workers must be in [1, I / 16]");
@@ -87,11 +89,12 @@ CpuExpertTeam::CpuExpertTeam(Options options)
         x_left_     = std::vector<std::atomic<int>>(static_cast<std::size_t>(max_jobs_));
         units_left_ = std::vector<std::atomic<int>>(static_cast<std::size_t>(max_jobs_));
         h_ready_    = std::vector<std::atomic<int>>(static_cast<std::size_t>(max_jobs_));
-        xg_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * kGgmlXSlices);
-        hg_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * kGgmlHSlices);
+        const std::size_t columns = static_cast<std::size_t>(max_jobs_) * kMaxColumns;
+        xg_.resize(columns * static_cast<std::size_t>(shape_.hidden / 32));
+        hg_.resize(columns * static_cast<std::size_t>(shape_.intermediate / 32));
         if (options.ggml_a8) {
-            xa_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * kGgmlXSlices);
-            ha_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * kGgmlHSlices);
+            xa_.resize(columns * static_cast<std::size_t>(shape_.hidden / 32));
+            ha_.resize(columns * static_cast<std::size_t>(shape_.intermediate / 32));
         }
     }
     if (options.nvfp4_a8) {
@@ -384,63 +387,68 @@ void CpuExpertTeam::flow(int w, int x_per_job, int units_per_job, int down_per_j
 }
 
 namespace {
-constexpr int kGgmlUnitSize = 16, kGgmlUnits = kIntermediate / kGgmlUnitSize, kGgmlRowsPerItem = 64,
-              kGgmlRowItems = kHidden / kGgmlRowsPerItem;
+constexpr int kGgmlUnitSize = 16, kGgmlRowsPerItem = 64;
 } // namespace
 
-// A round of GGUF records (ggml_expert.h): x encoded per column, the gate/up 16-intermediate
-// units with SwiGLU (h in BF16), h encoded per column (its exponent spans all 640), then the down
+// A round of GGUF or block-FP8 records (ggml_expert.h) of the team's geometry: x encoded per column, the gate/up
+// 16-intermediate units with SwiGLU (h in BF16), h encoded per column (its exponent spans all I), then the down
 // rows in groups of 64. Every output is an exact sum rounded once, so the item split changes no bit.
 void CpuExpertTeam::work_ggml(int w) {
     const auto column = [](int job, int col) { return static_cast<std::size_t>(job) * kMaxColumns + col; };
+    const int hidden = shape_.hidden, intermediate = shape_.intermediate;
+    const int x_slices = hidden / 32, h_slices = intermediate / 32;
+    const int units = intermediate / kGgmlUnitSize, row_items = hidden / kGgmlRowsPerItem;
     flow(
-        w, kMaxColumns, kGgmlUnits, kGgmlRowItems,
+        w, kMaxColumns, units, row_items,
         [&](int i) {
             const int j = i / kMaxColumns, c = i % kMaxColumns;
             const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
-            if (c < job.ncols) { x_exp_[column(j, c)] = ggml_encode_column(job.x[c], kHidden, &xg_[column(j, c) * kGgmlXSlices]); }
+            if (c < job.ncols) { x_exp_[column(j, c)] = ggml_encode_column(job.x[c], hidden, &xg_[column(j, c) * x_slices]); }
         },
         [&](int i) {
-            const int j = i / kGgmlUnits, u = i % kGgmlUnits;
+            const int j = i / units, u = i % units;
             const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
             const CpuLimbSlice* xs[kMaxColumns];
             std::uint16_t* hv[kMaxColumns];
             for (int c = 0; c < job.ncols; ++c) {
-                xs[c] = &xg_[column(j, c) * kGgmlXSlices];
-                hv[c] = &hv_[column(j, c) * kIntermediate];
+                xs[c] = &xg_[column(j, c) * x_slices];
+                hv[c] = &hv_[column(j, c) * intermediate];
             }
-            ggml_gate_up(isa_, job.record, job.ggml, xs, &x_exp_[column(j, 0)], job.ncols, kGgmlUnitSize * u,
+            ggml_gate_up(isa_, shape_, job.record, job.ggml, xs, &x_exp_[column(j, 0)], job.ncols, kGgmlUnitSize * u,
                          kGgmlUnitSize * u + kGgmlUnitSize, hv);
         },
         [&](int j) {
             for (int c = 0; c < jobs_[static_cast<std::size_t>(j)].ncols; ++c) {
                 h_exp_[column(j, c)] =
-                    ggml_encode_column(&hv_[column(j, c) * kIntermediate], kIntermediate, &hg_[column(j, c) * kGgmlHSlices]);
+                    ggml_encode_column(&hv_[column(j, c) * intermediate], intermediate, &hg_[column(j, c) * h_slices]);
             }
         },
         [&](int i) {
-            const int j = i / kGgmlRowItems, r = (i % kGgmlRowItems) * kGgmlRowsPerItem;
+            const int j = i / row_items, r = (i % row_items) * kGgmlRowsPerItem;
             const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
             const CpuLimbSlice* hs[kMaxColumns];
-            for (int c = 0; c < job.ncols; ++c) { hs[c] = &hg_[column(j, c) * kGgmlHSlices]; }
-            ggml_down(isa_, job.record, job.ggml, hs, &h_exp_[column(j, 0)], job.ncols, r, r + kGgmlRowsPerItem, job.y);
+            for (int c = 0; c < job.ncols; ++c) { hs[c] = &hg_[column(j, c) * h_slices]; }
+            ggml_down(isa_, shape_, job.record, job.ggml, hs, &h_exp_[column(j, 0)], job.ncols, r, r + kGgmlRowsPerItem,
+                      job.y);
         });
 }
 
-// A round of GGUF records on the 8-bit activation route (ggml_expert.h's a8 functions): work_ggml's items with
-// x and h quantized per 32-element slice instead of encoded. Each output's FP32 order is fixed by its row
-// (ggml_a8.h), so the item split changes no bit, and the bits are the GPU kernels'.
+// A round of GGUF records on the 8-bit activation route (ggml_expert.h's a8 functions; Flash-Next's geometry, which
+// ggml_cpu_supported requires of GGUF pairs): work_ggml's items with x and h quantized per 32-element slice instead
+// of encoded. Each output's FP32 order is fixed by its row (ggml_a8.h), so the item split changes no bit, and the
+// bits are the GPU kernels'.
 void CpuExpertTeam::work_ggml_a8(int w) {
+    constexpr int kUnits = kIntermediate / kGgmlUnitSize, kRowItems = kHidden / kGgmlRowsPerItem;
     const auto column = [](int job, int col) { return static_cast<std::size_t>(job) * kMaxColumns + col; };
     flow(
-        w, kMaxColumns, kGgmlUnits, kGgmlRowItems,
+        w, kMaxColumns, kUnits, kRowItems,
         [&](int i) {
             const int j = i / kMaxColumns, c = i % kMaxColumns;
             const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
             if (c < job.ncols) { ggml_a8_encode_column(job.x[c], kHidden, &xa_[column(j, c) * kGgmlXSlices]); }
         },
         [&](int i) {
-            const int j = i / kGgmlUnits, u = i % kGgmlUnits;
+            const int j = i / kUnits, u = i % kUnits;
             const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
             const CpuA8Slice* xs[kMaxColumns];
             std::uint16_t* hv[kMaxColumns];
@@ -456,7 +464,7 @@ void CpuExpertTeam::work_ggml_a8(int w) {
             }
         },
         [&](int i) {
-            const int j = i / kGgmlRowItems, r = (i % kGgmlRowItems) * kGgmlRowsPerItem;
+            const int j = i / kRowItems, r = (i % kRowItems) * kGgmlRowsPerItem;
             const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
             const CpuA8Slice* hs[kMaxColumns];
             for (int c = 0; c < job.ncols; ++c) { hs[c] = &ha_[column(j, c) * kGgmlHSlices]; }
@@ -575,7 +583,7 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
         // with nvfp4_a8 (x8_ is allocated only then).
         if (job.ncols < 1 || job.ncols > kMaxColumns || !job.record || job.ggml.valid() != ggml || job.a8 != a8 ||
             (ggml && job.csf != nullptr) ||
-            (ggml && (!ggml_ || !ggml_cpu_supported(job.ggml))) ||
+            (ggml && (!ggml_ || !ggml_cpu_supported(job.ggml, shape_))) ||
             (a8 && (ggml ? xa_.empty() || job.ggml.gate_up == QType::FP8_E4M3FN_B128 : x8_.empty()))) {
             throw std::invalid_argument("CpuExpertTeam: invalid job");
         }
@@ -589,7 +597,7 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
     if (ggml) { // each job's countdowns, published by the epoch below
         for (std::size_t j = 0; j < jobs.size(); ++j) {
             x_left_[j].store(kMaxColumns, std::memory_order_relaxed);
-            units_left_[j].store(kGgmlUnits, std::memory_order_relaxed);
+            units_left_[j].store(shape_.intermediate / kGgmlUnitSize, std::memory_order_relaxed); // work_ggml's units
             h_ready_[j].store(0, std::memory_order_relaxed);
         }
     } else { // the real columns, published by the epoch below (capacity reserved: no allocation here)

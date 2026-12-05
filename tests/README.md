@@ -543,7 +543,11 @@ python3.11 -I tools/reproducible_digest.py --serve build/apps/infernix-serve --m
 shape guard (a table serves only its exact geometry), the conversion to the warm start's state, the built-in table
 (empty until generated, else 48 x 256 permutations), and that a usable saved state wins over the order while a
 missing, foreign or damaged file falls back to it and `--expert-state off` starts empty.
-`tests/test_expert_cache_calibrated_order.py` covers its generator (`tools/expert_cache_replay/calibrated_order.py`).
+`infernix_qwen4_exp_expert_cache_test` checks the Qwen4Exp orders the same way by geometry: Qwen3.8-Flash-Next's
+(NInfer's table) and Qwen4-35B-A3B's (generated, 40 x 256 permutations), and that a near geometry has none.
+`tests/test_expert_cache_calibrated_order.py` covers their generator (`tools/expert_cache_replay/calibrated_order.py`:
+it leaves out the columns a layer routed no expert for and infernix-serve's warm-up requests at the head of a
+collected trace) and the committed 35B table.
 
 `infernix_qwen3_5_tokenizer_golden_real_test` compares the tokenizer's ids (`src/text/tokenizer.cpp`, Qwen
 pipeline) with Hugging Face `tokenizers` on about 2,600 adversarial strings (the shared corpus

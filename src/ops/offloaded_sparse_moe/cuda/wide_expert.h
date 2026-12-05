@@ -148,12 +148,17 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
 // Whether a call of this bank's arithmetic exists at `shape`: every bank at Flash-Next's geometry but on the BF16
 // prompt route; another registered geometry for NVFP4 W4A16 banks on the exact, A4 residual, lossless and 8-bit wide
 // routes, and Qwen4-35B-A3B's (a4_shape) for NVFP4 W4A4 banks off the lossless route (the design reference's A4 inputs
-// are qualified at Flash-Next's geometry only); the BF16 prompt route for NVFP4 W4A16 banks at its own geometries
-// (b16_shape).
+// are qualified at Flash-Next's geometry only); Qwen4-35B-A3B's (fp8_shape) for block-FP8 banks (`fp8`) on the exact
+// and lossless routes; the BF16 prompt route for NVFP4 W4A16 banks at its own geometries (b16_shape). `ggml` is a GGUF
+// bank, at Flash-Next's geometry only.
 [[nodiscard]] inline bool shape_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
-                                          bool ggml) {
-    if (wide_a16 == WideA16::kBf16) { return b16_shape(shape) && activation == ExpertActivation::kA16 && !ggml; }
+                                          bool ggml, bool fp8) {
+    if (wide_a16 == WideA16::kBf16) { return b16_shape(shape) && activation == ExpertActivation::kA16 && !ggml && !fp8; }
     if (shape == kFlashNextShape) { return true; }
+    if (fp8) {
+        return fp8_shape(shape) && activation == ExpertActivation::kA16 &&
+               (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kLossless);
+    }
     if (!registered_shape(shape) || ggml) { return false; }
     if (activation == ExpertActivation::kA4) { return a4_shape(shape) && wide_a16 != WideA16::kLossless; }
     return wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3 ||

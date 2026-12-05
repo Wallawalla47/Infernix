@@ -1,6 +1,14 @@
 """Independent FP64 reference forward of Qwen3.8-Flash-Next (Qwen4Exp) on an NVIDIA checkpoint.
 
     python -m tools.flash_next.reference --model PATH --tokens 248045,9707,11 --out ref.npz [--reference-points] [--a16-experts]
+        [--force-routes routes.bin]
+
+The .npz holds the tokens, logits, every block's residual stream and routed experts, and each position's top k + 8
+experts by router logit with those logits (router_top_ids / router_top_logits), so a comparison can tell a
+near-tie at the k-th expert from a divergence. ``--force-routes`` takes another implementation's routed experts
+(infernix_qwen4_exp_forward_real_test --routes) in place of this evaluation's own top-k, each weighted by this
+evaluation's probabilities: where a near-tie broke the other way, the rest of that implementation's arithmetic is
+still compared with binary64.
 
 This is the model-level oracle for Infernix's Qwen4Exp implementation (AGENTS.md "Verification"). It
 is written from the upstream ``qwen4_exp`` definitions (transformers ``modular_qwen4_exp.py`` and
@@ -194,8 +202,12 @@ class Experts:
 
 class Reference:
     def __init__(self, root: Path, *, bf16_boundaries: bool = True, reference_points: bool = False,
-                 a16_experts: bool = False):
+                 a16_experts: bool = False, forced_routes: np.ndarray | None = None):
         self.w = Weights(root)
+        # [layers, T, k] expert ids that replace this evaluation's own top-k (--force-routes), each weighted by this
+        # evaluation's own probabilities: another implementation's routing decisions at near-ties, so the rest of
+        # its arithmetic can be compared where a tie broke the other way.
+        self.forced_routes = forced_routes
         self.c = self.w.config
         self.eps = float(self.c["rms_norm_eps"])
         self.hc = int(self.c["hc_count"])
@@ -342,6 +354,12 @@ class Reference:
         probs = torch.softmax(logits, dim=-1)
         order = torch.sort(probs, dim=-1, descending=True, stable=True).indices
         idx = order[:, : c["num_experts_per_tok"]]
+        # The ranking's head beyond the routed set (top k + 8), so a comparison can tell a near-tie at the k-th
+        # expert, which any other arithmetic may route differently, from a divergence.
+        near = order[:, : c["num_experts_per_tok"] + 8]
+        self.last_router = (near.numpy(), torch.gather(logits, -1, near).numpy())
+        if self.forced_routes is not None:
+            idx = torch.from_numpy(self.forced_routes[layer].astype(np.int64))
         top = torch.gather(probs, -1, idx)
         top = top / top.sum(-1, keepdim=True)
         T = x.shape[0]
@@ -416,7 +434,8 @@ class Reference:
         x = torch.stack([w.store.read_flat(name, i * self.H, (i + 1) * self.H) for i in ids]).to(F64)
         R = x.repeat(1, self.hc)
         count = c["num_hidden_layers"] if layers is None else layers
-        record = {"layer_residual_rms": [], "layer_residuals": [], "routed": [], "ngram_rows": None}
+        record = {"layer_residual_rms": [], "layer_residuals": [], "routed": [], "router_top_ids": [],
+                  "router_top_logits": [], "ngram_rows": None}
         start = time.time()
         for layer in range(count):
             if layer + 1 in self.ple_layers:
@@ -434,6 +453,8 @@ class Reference:
             R = self.inject(R, y, inj)
             record["layer_residual_rms"].append(float(R.pow(2).mean().sqrt()))
             record["routed"].append(idx.numpy())
+            record["router_top_ids"].append(self.last_router[0])
+            record["router_top_logits"].append(self.last_router[1])
             record["layer_residuals"].append(R.to(torch.float32).numpy())
             log(f"layer {layer:2d} {self.layer_types[layer]:6s} rms {record['layer_residual_rms'][-1]:.5f} "
                 f"({time.time() - start:.0f}s)")
@@ -461,13 +482,22 @@ def main() -> int:
                         help="also round at the composed kernels' BF16 points (module docstring)")
     parser.add_argument("--a16-experts", action="store_true", help="16-bit expert activations for every bank")
     parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--force-routes", type=Path,
+                        help="I32 [layers, T, k] routed expert ids (infernix_qwen4_exp_forward_real_test --routes) "
+                             "that replace this evaluation's own top-k, each weighted by its own probabilities")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)
     ids = [int(v) for v in args.tokens.split(",") if v]
+    forced = None
+    if args.force_routes:
+        config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
+        text = config.get("text_config", config)
+        forced = np.fromfile(args.force_routes, np.int32).reshape(
+            int(text["num_hidden_layers"]), len(ids), int(text["num_experts_per_tok"]))
     ref = Reference(args.model, bf16_boundaries=not args.no_bf16_boundaries, reference_points=args.reference_points,
-                    a16_experts=args.a16_experts)
+                    a16_experts=args.a16_experts, forced_routes=forced)
     record = ref.forward(ids, layers=args.layers)
     arrays = {"tokens": np.array(ids, dtype=np.int64), "final_residual": record["final_residual"]}
     if "logits" in record:
@@ -477,6 +507,9 @@ def main() -> int:
     if record["ngram_rows"] is not None:
         arrays["ngram_rows"] = record["ngram_rows"]
     arrays["routed"] = np.stack(record["routed"])
+    # [layers, T, top k + 2]: each position's highest-ranked experts and their FP64 router logits
+    arrays["router_top_ids"] = np.stack(record["router_top_ids"])
+    arrays["router_top_logits"] = np.stack(record["router_top_logits"])
     arrays["layer_residuals"] = np.stack(record["layer_residuals"])
     np.savez(args.out, **arrays)
     Path(str(args.out) + ".json").write_text(

@@ -41,8 +41,9 @@ struct CpuLimbSlice {
 inline constexpr int kGgmlXSlices = kHidden / 32;       // 80
 inline constexpr int kGgmlHSlices = kIntermediate / 32; // 20
 
-// Whether this CPU route computes a format pair (the GPU's launch_pass_ggml pairs).
-[[nodiscard]] bool ggml_cpu_supported(const GgmlExpertFormat& format) noexcept;
+// Whether this CPU route computes a format pair (the GPU's launch_pass_ggml pairs) at the bank's geometry: a GGUF
+// pair at Flash-Next's, a block-FP8 bank at fp8_shape.
+[[nodiscard]] bool ggml_cpu_supported(const GgmlExpertFormat& format, const ExpertShape& shape) noexcept;
 
 // Encodes BF16 v[0..n) (n a multiple of 32) under its column exponent, which it returns
 // (canon::kA16NonFinite for a non-finite column: its X are zero and its outputs NaN). AVX2 when the CPU
@@ -54,18 +55,21 @@ int ggml_encode_column(const std::uint16_t* v, int n, CpuLimbSlice* out);
 void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row_bytes, int slices, int row_begin,
                    int row_end, const CpuLimbSlice* const* columns, int ncols, ggml::I128* r);
 
-// Phase A for intermediates [i_begin, i_end): gate and up rows, SwiGLU; writes h[col][i] in BF16.
-void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format,
+// Phase A for intermediates [i_begin, i_end): gate and up rows, SwiGLU; writes h[col][i] in BF16. `shape` is the
+// bank's geometry: Flash-Next's for a GGUF bank, fp8_shape for a block-FP8 bank (fp8_expert.h).
+void ggml_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
                   const CpuLimbSlice* const* x, const int* x_emax, int ncols, int i_begin, int i_end,
                   std::uint16_t* const* h);
 
 // Phase B for down rows [row_begin, row_end): writes y[col][row] in BF16.
-void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, const CpuLimbSlice* const* h,
-               const int* h_emax, int ncols, int row_begin, int row_end, std::uint16_t* const* y);
+void ggml_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
+               const CpuLimbSlice* const* h, const int* h_emax, int ncols, int row_begin, int row_end,
+               std::uint16_t* const* y);
 
-// Whole expert on one thread: y[col][0..kHidden) from BF16 x[col][0..kHidden), ncols <= kMaxColumns.
-void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, int ncols,
-                         const std::uint16_t* const* x, std::uint16_t* const* y);
+// Whole expert on one thread: y[col][0..shape.hidden) from BF16 x[col][0..shape.hidden), ncols <=
+// kMaxColumns, at a geometry ggml_cpu_supported accepts for the format.
+void ggml_expert_forward(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
+                         int ncols, const std::uint16_t* const* x, std::uint16_t* const* y);
 
 // ------------------------------------------------------------------- the 8-bit activation route
 //

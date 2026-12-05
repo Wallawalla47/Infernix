@@ -335,14 +335,47 @@ final mixer (no norm) → head logits FP32 → sampler; MTP or DFlash2 drafts fr
 | **RadixArk Dense8** (`qwen4_35b_a3b_nvfp4_dense8`) | recipe B's classes in `q8_g32_fp16`: GDN q/k/v/z/output, QSA output, shared experts, HC mixers, PLE projections, final mixer, head. The router, shared-expert gate, GDN a/b, embedding and the QSA q/gate/k/v/indexer parent (one group with the selection-sensitive indexer) stay BF16 (`bf16_p12` at load) | 3.24 GB (3.13 with the BF16 group as `bf16_p12`) | ~21.4 GB (+0.43 GB with MTP experts) | **primary implementation** (owner, O2); KLD reported. Candidate variant: the QSA group in Q8 (−0.19 GB a token), adopted only if KLD and top-k selection agreement stay within bounds |
 | **GGUF bit-exact** (ggml-org Q4_K_M / Q6_K / Q8_0; Unsloth UD) | Flash-Next's GGUF importer (`tools/convert --gguf`), Qwen4 tensor names (llama.cpp merges down + inject; `eh_proj`); engram tables separate | 2.52 GB (Q4_K_M-like) | ~17-20 GB | P3: llama.cpp quality by construction |
 | RadixArk DFlash2 companion | 5 layers Q8 (0.42 GB), selector codebooks Q8, fc [2048, 10240] Q8, `target_config` written by the converter. **Bundled** into both RadixArk artifacts, so `--spec auto` can choose it (§12.1) | – | 0.42 GB (bound only when it drafts) | P2 |
-| Amalgam (P3 experiment) | RadixArk Dense8 with the experts of a few sensitive layers taken from Qwen's FP8 release (FP8 block-128, the official W8A8 experts). Layers chosen by measured KLD gain per VRAM: each layer +352 MB VRAM and ~0.36 % more decode bytes. Needs FP8 block-128 expert kernels at 2048/512 (refused today at non-Flash shapes, B2) and the Qwen FP8 checkpoint (60.2 GB, not yet approved). Built only if the exact-artifact KLD column (§14.5) shows quality left to buy | +0.4 % a layer | +0.35 GB a layer | P3, measured |
+| Amalgam (P3 experiment) | RadixArk Dense8 with the experts of a few sensitive layers taken from Qwen's FP8 release (FP8 block-128, the official W8A8 experts). Layers chosen by measured KLD gain per VRAM: each layer +352 MB VRAM and ~0.36 % more decode bytes. Needs FP8 block-128 expert kernels at 2048/512 (on main with the FP8 artifact below, GPU and CPU, offloaded banks) and the Qwen FP8 checkpoint (downloaded 2026-12-05 for that artifact). Built only if the exact-artifact KLD column (§14.5) shows quality left to buy | +0.4 % a layer | +0.35 GB a layer | P3, measured |
 | Local Inference Lab NVFP4 | MXFP8 dense, NVFP4 experts, post-training | – | 23.4 GiB | later candidate |
 | Proposal head | Q4 [131,072, 2048] + INT32 token table (`--proposal`) | – | 0.15 GB | P2 |
 | Vision | BF16 tower as RadixArk stores it (resident, loaded only with `--vision`; compute-bound once per image, so the checkpoint's precision is kept) | – | 0.83 GiB (measured in the converted artifact) | P2 |
 
-Later, outside Phase A: Qwen FP8 and BF16 artifacts on the offloaded Program (they need FP8-b128 and BF16 expert
-kernels at 2048/512 in the CPU and GPU offload engines). The NVIDIA NVFP4 artifact would follow if NVIDIA publishes
-one.
+Outside Phase A:
+
+- **Qwen FP8 (`qwen4_35b_a3b_fp8`, owner 2026-12-05).** Qwen/Qwen4-35B-A3B-FP8 bit-exact: routed experts
+  `fp8_e4m3fn_b128` word for word (the checkpoint's F32 tile scales, every one a BF16 value, stored as BF16), every BF16
+  tensor kept, MTP drafter re-quantized (Q4 experts, Q8 projections), RadixArk's DFlash2 drafter with its NVFP4 MLP,
+  vision, proposal head and screens; its own n-gram volume holds Qwen's FP8 table (RadixArk's differs from it, so
+  `--ngram-reuse` refuses that one). 40.1 GB; its 30 GiB of experts do not fit beside the model, so it runs on the
+  offloaded Program as Flash-Next's FP8 artifact does (RAM layouts, SSD tier, CPU-served misses, vision offload,
+  `--ngram-residency`). The FP8 expert kernels (GPU narrow, wide and lossless; the CPU engine's block-FP8 route and
+  team) take the expert geometry as a parameter (`ExpertShape`: Flash-Next's 2560/640 or this model's 2048/512),
+  qualified against their exact oracles at both. `verify_artifact` matched every expert, tensor and n-gram row.
+  Measured on the artifact (2026-12-05, RTX 5090):
+  - **Against an FP64 reference over 48 tokens** (`tools.flash_next.reference`, BF16 boundaries): the last
+    position's logits have KL 1.45e-5 and the same top-1.
+  - **Block residuals:** they stay within 0.3-0.6 % while the routes match. A routing near-tie then swaps one expert
+    (every first departure takes the reference's 9th-11th expert, a median 0.007 logits below its 8th), and the
+    error grows to a median of about 16 % by block 30. The ≤ ~1 % residual criterion fixed before the comparison is
+    therefore not met as stated.
+  - **With the reference forced onto Infernix's routes** (`--force-routes`): the medians run 0.46 % at block 0,
+    1.11 % at block 20 and 1.22 % at block 39; logits KL is 4.75e-8. That is as far apart as the two FP64 references
+    that round at different BF16 points are from each other (0.48 → 1.27 %).
+  - **Greedy outputs:** identical between the two RAM layouts, with and without the SSD tier and vision offload, with
+    the n-gram table in RAM or read from its volume (each table), and drafted (MTP, DFlash2, the proposal head)
+    against plain. `--reproducible` gives the same ids from a warm or an empty cache.
+  - **Expert order:** the built-in calibrated order (`calibrated_order_35b.inc`) is ranked from route traces of the
+    collection task set (infernix-serve's warm-up requests left out). On a first request after a fresh start it
+    decoded 46-48 % faster than an empty cache plain and 67-97 % faster with DFlash2 (two held-out prompts, greedy,
+    512 tokens; VRAM hits 95.8-97.5 % against 89.4-91.5 %; [guide](../qwen4-35b-a3b.md#experts-in-ram)).
+  - **Drafting:** DFlash2 against MTP, both at `--draft-tokens auto` with the proposal head (16 x 512 + 256 tokens,
+    temperature 1, fresh processes from the built-in order): 1.106-1.118 at one lane, 1.059-1.068 at two,
+    1.003-1.006 at four and 1.015-1.019 at eight, so `resolve_auto_speculative_backend`'s DFlash2 holds on offloaded
+    experts. Rounds of three or more rows decode plain, as on Flash-Next (`dflash2-rows` needs resident experts);
+    drafted rows of three or four were not measured on this model. One lane: DFlash2 `auto` 249.7-251.7 tok/s, 7 drafts
+    a round 213.2-213.5, plain greedy 164.2-164.6.
+- BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
+  artifact would follow if NVIDIA publishes one.
 
 ### 6.2 Converter work (`tools/convert/qwen4_exp.py`)
 

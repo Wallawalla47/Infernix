@@ -4211,11 +4211,11 @@ public:
             }
             if (load.state) {
                 source = SeedSource::Saved;
-            } else if (options_.expert_seed && has_calibrated_order()) {
+            } else if (options_.expert_seed && calibrated_order() != nullptr) {
                 if (report && !options_.expert_state.empty()) {
                     diagnostic("expert cache: no saved state used: " + load.message, DiagnosticLevel::Debug);
                 }
-                load.state = calibrated_expert_order();
+                load.state = *calibrated_order();
                 source     = SeedSource::Calibrated;
             }
         }
@@ -4247,12 +4247,15 @@ public:
     }
 
 private:
-    // The calibrated order (program/calibrated_order.h) ranks Qwen3.8-Flash-Next's experts: it
-    // applies to every model of that shape (NInfer's guard), whatever the artifact's formats.
-    [[nodiscard]] bool has_calibrated_order() const noexcept {
-        return c_.hidden_size == 2560 && c_.num_hidden_layers == kCalibratedLayers &&
-               c_.moe.experts == kCalibratedExperts && c_.moe.top_k == 10 &&
-               c_.moe.intermediate == 640 && c_.moe.shared_intermediate == 640;
+    // The built-in calibrated order of this model's geometry (program/calibrated_order.h: Qwen3.8-Flash-Next's, or
+    // Qwen4-35B-A3B's), whatever the artifact's formats; null for a geometry without one.
+    [[nodiscard]] const expert_cache::SavedState* calibrated_order() const {
+        return calibrated_expert_order({.hidden              = static_cast<std::uint32_t>(c_.hidden_size),
+                                        .layers              = static_cast<std::uint32_t>(c_.num_hidden_layers),
+                                        .experts             = static_cast<std::uint32_t>(c_.moe.experts),
+                                        .top_k               = static_cast<std::uint32_t>(c_.moe.top_k),
+                                        .intermediate        = static_cast<std::uint32_t>(c_.moe.intermediate),
+                                        .shared_intermediate = static_cast<std::uint32_t>(c_.moe.shared_intermediate)});
     }
 
     // Calibrates the fused multiplicity planner's cost parameters from the startup link rate (with its link factor,
@@ -4351,8 +4354,8 @@ private:
         }
         // Then the calibrated order (unless --expert-state off): it ranks every key, so the keys a saved session
         // never used follow its ranking rather than the file's.
-        if (options_.expert_seed && has_calibrated_order()) {
-            for (const std::uint32_t key : calibrated_expert_order().ranked) {
+        if (const auto* calibrated = options_.expert_seed ? calibrated_order() : nullptr; calibrated != nullptr) {
+            for (const std::uint32_t key : calibrated->ranked) {
                 if (key < keys && listed[key] == 0) {
                     order.push_back(key);
                     listed[key] = 1;

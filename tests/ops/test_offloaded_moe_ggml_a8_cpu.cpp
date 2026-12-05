@@ -552,7 +552,7 @@ void columns() {
                         if (route == 0) {
                             moe::ggml_a8_expert_forward(isa, record.data(), f, ncols, xp, yp);
                         } else {
-                            moe::ggml_expert_forward(isa, record.data(), f, ncols, xp, yp);
+                            moe::ggml_expert_forward(isa, moe::kFlashNextShape, record.data(), f, ncols, xp, yp);
                         }
                     };
                     call();

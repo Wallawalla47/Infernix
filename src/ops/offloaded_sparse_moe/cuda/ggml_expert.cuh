@@ -25,7 +25,9 @@ static_assert(kGgmlXSlices * ggml::fast::kSliceWords * 4 == moe::wide::kA16XRowB
               "a ggml call's x limbs fill the A16 x limb row exactly");
 static_assert(kGgmlColumns == kGgmlWarps, "a down CTA encodes one column per warp");
 
-// One CTA per column; a last CTA clears the jobs' gate/up CTA counts (the tensor-core route's).
+// One CTA per column; a last CTA clears the jobs' gate/up CTA counts (the tensor-core route's). G is the bank's
+// geometry (GGUF banks: Flash-Next's; block-FP8 banks: moe::fp8_shape), its x limb rows A16Planes<G>::kXRowBytes apart.
+template <class G>
 __global__ void __launch_bounds__(kThreads)
     ggml_encode_x_kernel(const bf16* __restrict__ x, int columns, std::uint8_t* __restrict__ x_limbs,
                          std::int32_t* __restrict__ x_emax, std::uint32_t* __restrict__ job_ctas, int max_jobs) {
@@ -36,9 +38,9 @@ __global__ void __launch_bounds__(kThreads)
         for (int j = static_cast<int>(threadIdx.x); j < max_jobs; j += kThreads) { job_ctas[j] = 0U; }
         return;
     }
-    const auto* v = reinterpret_cast<const std::uint16_t*>(x) + static_cast<std::size_t>(t) * moe::kHidden;
+    const auto* v = reinterpret_cast<const std::uint16_t*>(x) + static_cast<std::size_t>(t) * G::kHidden;
     unsigned key = 0;
-    for (int j = threadIdx.x; j < moe::kHidden; j += blockDim.x) { key = max(key, static_cast<unsigned>(v[j] & 0x7FFFU)); }
+    for (int j = threadIdx.x; j < G::kHidden; j += blockDim.x) { key = max(key, static_cast<unsigned>(v[j] & 0x7FFFU)); }
     key = __reduce_max_sync(0xFFFFFFFFU, key);
     if (threadIdx.x % 32 == 0) { warp_key[threadIdx.x / 32] = key; }
     __syncthreads();
@@ -50,9 +52,9 @@ __global__ void __launch_bounds__(kThreads)
     }
     __syncthreads();
     const int e = column_emax;
-    auto* column = reinterpret_cast<std::int32_t*>(x_limbs + static_cast<std::size_t>(t) * moe::wide::kA16XRowBytes);
+    auto* column = reinterpret_cast<std::int32_t*>(x_limbs + static_cast<std::size_t>(t) * moe::wide::A16Planes<G>::kXRowBytes);
     const auto value = [&](int j) { return e == canon::kA16NonFinite ? 0 : canon::a16_value(v[j], e); };
-    for (int g = threadIdx.x; g < moe::kHidden / 4; g += blockDim.x) {
+    for (int g = threadIdx.x; g < G::kHidden / 4; g += blockDim.x) {
         (void)ggml::fast::store_group(column, g, value(4 * g), value(4 * g + 1), value(4 * g + 2), value(4 * g + 3));
     }
 }
@@ -558,11 +560,14 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
 }
 
 // The pass's wide entries' h rows rewritten in place from BF16 to limbs: one warp per entry, which
-// holds the whole row in registers (five 4-element groups per lane) before it writes.
+// holds the whole row in registers (I / 128 4-element groups per lane: five at Flash-Next's geometry) before it
+// writes. G is the bank's geometry, its h rows A16Planes<G>::kHRowElements apart.
+template <class G>
 __global__ void __launch_bounds__(kThreads)
     encode_h_ggml(MoeDispatch dispatch, const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ first_tile,
                   int job_base, int jobs, std::uint16_t* __restrict__ h_plane, std::int32_t* __restrict__ h_emax) {
-    constexpr int kGroups = moe::kIntermediate / 4 / 32; // per lane
+    constexpr int kGroups = G::kIntermediate / 4 / 32; // per lane
+    static_assert(G::kIntermediate % 128 == 0, "a warp holds whole 4-element groups of the h row");
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int warp = static_cast<int>(blockIdx.x) * kWarps + static_cast<int>(threadIdx.x) / 32;
     const int t0 = first_tile[job_base], tasks = (first_tile[job_base + jobs] - t0) * kGgmlTileColumns;
@@ -572,7 +577,7 @@ __global__ void __launch_bounds__(kThreads)
         const int expert = dispatch.jobs[job];
         const int entry  = dispatch.offsets[expert] + column;
         if (entry >= dispatch.offsets[expert + 1]) { continue; } // warp-uniform
-        std::uint16_t* h = h_plane + static_cast<std::size_t>(entry) * moe::wide::kA16HRowElements;
+        std::uint16_t* h = h_plane + static_cast<std::size_t>(entry) * moe::wide::A16Planes<G>::kHRowElements;
         std::uint16_t v[kGroups][4];
         unsigned key = 0;
 #pragma unroll
@@ -675,11 +680,15 @@ void launch_plan_ggml(const MoeDispatch& dispatch, int max_jobs, const moe::wide
 }
 
 // Encodes the call's x for the gate/up kernels and clears its jobs' gate/up CTA counts (once per moe_experts
-// call, before its passes).
-void launch_encode_x_ggml(const Tensor& x, int max_jobs, const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
+// call, before its passes). `shape` is the bank's geometry (moe_experts checked it: Flash-Next's for a GGUF bank,
+// moe::fp8_shape for a block-FP8 bank).
+void launch_encode_x_ggml(const Tensor& x, const moe::ExpertShape& shape, int max_jobs,
+                          const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
     const int columns = static_cast<int>(x.ne[1]);
-    ggml_encode_x_kernel<<<static_cast<unsigned>(columns + 1), kThreads, 0, stream>>>(
-        static_cast<const bf16*>(x.data), columns, layout.x_limbs, layout.x_emax, layout.job_ctas, max_jobs);
+    moe::with_nmma_geometry(shape, [&]<class G>() {
+        ggml_encode_x_kernel<G><<<static_cast<unsigned>(columns + 1), kThreads, 0, stream>>>(
+            static_cast<const bf16*>(x.data), columns, layout.x_limbs, layout.x_emax, layout.job_ctas, max_jobs);
+    });
     check_launch("ggml encode x");
 }
 
@@ -1022,8 +1031,8 @@ void launch_expert_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const M
         layout.x_limbs, layout.x_emax, dispatch, source, top_k, job_records, layout.tiles, layout.pass_tiles, base, jobs,
         h_plane);
     check_launch("ggml gate/up tiles");
-    encode_h_ggml<<<ggml_encode_h_ctas(), kThreads, 0, stream>>>(dispatch, layout.tiles, layout.pass_tiles, base,
-                                                                         jobs, h_plane, layout.h_emax);
+    encode_h_ggml<moe::FlashNextExperts><<<ggml_encode_h_ctas(), kThreads, 0, stream>>>(
+        dispatch, layout.tiles, layout.pass_tiles, base, jobs, h_plane, layout.h_emax);
     check_launch("ggml encode h");
     down_resident_ggml<D><<<dim3(moe::kHidden / ggml::tile::kTileRows, jobs), kGgmlTileThreads, kDownShared, stream>>>(
         dispatch, source, static_cast<int>(moe::kHidden), job_records, layout.tiles, layout.pass_tiles, base, h_plane,

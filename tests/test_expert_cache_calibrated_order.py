@@ -62,6 +62,37 @@ def test_a_prefill_after_decoding_starts_the_next_request_on_its_lane(tmp_path):
     assert counts[1][0].tolist() == [8, 8, 0, 0, 1, 1]
 
 
+def test_columns_a_layer_routed_no_expert_for_are_not_counted(tmp_path):
+    # A prefill chunk's last layer routes only the column whose output is read: the others carry -1.
+    prompt = _round(ht.PREFILL, 4, [0, 1], position=0)
+    prompt.routes[LAYERS - 1, :3, :] = -1
+    counts, _, columns = co.request_counts(_trace(tmp_path, 't.bin', [prompt, _round(ht.DECODE, 1, [2, 3])]), 64)
+    assert columns == 5
+    assert counts[0][0].tolist() == [4, 4, 1, 1, 0, 0] and counts[0][LAYERS - 1].tolist() == [1, 1, 1, 1, 0, 0]
+    damaged = _round(ht.DECODE, 1, [2, 3])
+    damaged.routes[0, 0, 0] = EXPERTS
+    with pytest.raises(ValueError, match='outside'):
+        co.request_counts(_trace(tmp_path, 'bad.bin', [prompt, damaged]), 64)
+
+
+def test_the_servers_warm_up_requests_before_the_listed_ones_are_not_counted(tmp_path):
+    # infernix-serve's warm-up (one request, then one a lane: two at one lane) routes 4, 5; the two requests
+    # collect_traces sent route 0, 1 and 2, 3. Its requests.jsonl beside the trace lists those two.
+    warm = _request(4, [4, 5], 3, [4, 5]) + _request(4, [4, 5], 31, [4, 5])
+    path = _trace(tmp_path, 'plain.bin', warm + _request(4, [0, 1], 6, [0, 1]) + _request(4, [2, 3], 2, [2, 3]))
+    (tmp_path / 'plain.requests.jsonl').write_text('{"index": 0}\n{"index": 1}\n', encoding='utf-8')
+    order, score, _, counted, _ = co.calibrated_order({'plain': [path], 'mtp': [], 'dflash': []},
+                                                      dict(zip(co.ARMS, co.DEFAULT_WEIGHTS)))
+    assert counted['plain'].requests == 2 and counted['plain'].warmup == 2 and counted['plain'].rounds == 10
+    np.testing.assert_allclose(score[0], [0.25, 0.25, 0.25, 0.25, 0, 0])
+    assert 'requests (0 without a counted round, 2 warm-up not counted)' in co.format_table(
+        order, (LAYERS, EXPERTS, TOP_K), counted, {'plain': 1.0}, 64, generated='test')
+    # A list that does not match the requests after the warm-up is refused.
+    (tmp_path / 'plain.requests.jsonl').write_text('{"index": 0}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='requests.jsonl lists 1'):
+        co.calibrated_order({'plain': [path], 'mtp': [], 'dflash': []}, dict(zip(co.ARMS, co.DEFAULT_WEIGHTS)))
+
+
 def test_arms_mix_by_weight_renormalized_over_the_arms_given(tmp_path):
     plain = _trace(tmp_path, 'plain.bin', _request(4, [0, 1], 4, [0, 1]))
     mtp = _trace(tmp_path, 'mtp.bin', _request(4, [2, 3], 4, [2, 3]))
@@ -107,6 +138,16 @@ def test_the_committed_122b_table_is_empty_or_valid():
     if table is not None:
         shape, order = table
         assert shape == (48, 256, 8) and order.shape == (48, 256)
+
+
+def test_the_committed_35b_table_is_valid_and_names_its_reader():
+    # read_table refuses a row that is not a permutation of the layer's experts.
+    table = co.REPOSITORY / 'src' / 'models' / 'qwen4_exp' / 'program' / 'calibrated_order_35b.inc'
+    shape, order = co.read_table(table)
+    assert shape == (40, 256, 8) and order.shape == (40, 256)
+    assert '// models/qwen4_exp/program/calibrated_order.h (do not edit' in table.read_text(encoding='utf-8')
+    assert co.reader_of(table) == 'models/qwen4_exp/program/calibrated_order.h'
+    assert co.reader_of(co.TABLE_122B) == 'models/qwen3_5/program/calibrated_order.h'
 
 
 def test_a_table_whose_row_repeats_an_expert_is_refused(tmp_path):

@@ -1195,7 +1195,7 @@ export type AblationPhase =
   | "gate"
   | "export";
 
-/** The refusal gate the exported sidecar carries (for the server's `--dynamic-ablation on`, Inkling 2 only): included
+/** The refusal gate the exported sidecar carries (for the server's `--dynamic-ablation on`, Inkling 2 and Qwen4-35B-A3B): included
  * with its layers, thresholds and prompt lists; `off` is the run's `--no-gate`; `skipped` is a model it does not apply to. */
 export type AblationGate =
   | {

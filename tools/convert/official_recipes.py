@@ -883,6 +883,41 @@ def qwen4_35b_a3b_nvfp4_dense8(model, recipe, sources):
     _flash_next_dense8(model, recipe)
 
 
+def qwen4_35b_a3b_fp8(model, recipe, sources):
+    """Qwen/Qwen4-35B-A3B-FP8 (docs/maintainer/qwen4_35b_a3b-design.md §6.1), Qwen's official FP8 checkpoint bit-exact,
+    run with the routed experts offloaded (RAM, SSD and a VRAM expert cache, as the Flash-Next FP8 artifact: 32 GB of
+    FP8 experts do not fit beside the model on a 32 GB card).
+
+    - The routed experts keep their E4M3FN codes and 128 x 128 tile scales (``fp8_e4m3fn_b128`` in
+      ``fp8_expert_b128_v1``, run W8A16 with exact arithmetic). The checkpoint stores the scales as F32 whose every
+      value is a BF16 value; the import takes each as its BF16 word, the same value, and refuses any that is not.
+    - Every BF16 tensor (GDN, QSA, indexer, shared expert, router, hyper-connections, PLE projections, final mixer,
+      ``lm_head``, embedding, vision tower, norms) keeps its dtype; the FP8 n-gram table keeps its words in its volume.
+    - Only the drafters are re-quantized, as in the RadixArk 35B artifacts: the MTP drafter's block-FP8 experts as
+      ``q4_g64_fp16`` with MSE-chosen group scales and its projections ``q8_g32_fp16`` (``_flash_next_drafter``), and a
+      bundled DFlash2 drafter (``--components ...,dflash2 --source dflash2=PATH``, RadixArk's Qwen4-35B-A3B-Dflash2)
+      with each layer's MLP NVFP4 at 16-bit activations and its other projections Q8 (``_dflash_drafters``,
+      ``_dflash2_nvfp4_mlp``). A drafter changes acceptance, never output."""
+
+    from .qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
+
+    if model.config.get("architectures") != ["Qwen4MoeForCausalLM"]:
+        raise ValueError("this official recipe requires Qwen4-35B-A3B (Qwen4MoeForCausalLM)")
+    banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
+    if not banks or not all(isinstance(model.parameters[name].source, Fp8ExpertBankSource) for name in banks):
+        raise ValueError("the Qwen4-35B-A3B FP8 recipe imports Qwen's block-FP8 experts (Qwen/Qwen4-35B-A3B-FP8)")
+    if model.config["ngram_table"]["format"] != "fp8_e4m3fn":
+        raise ValueError("the Qwen4-35B-A3B FP8 recipe binds the checkpoint's FP8 n-gram table")
+    for name in banks:
+        recipe.assign(name, format="fp8_e4m3fn_b128", layout="fp8_expert_b128_v1", method=import_fp8_expert_bank,
+                      activation_policy="A16Only")
+        recipe.group(name, shape=model.parameters[name].shape)
+    _flash_next_drafter(model, recipe)
+    if "dflash2" in model.components:
+        _dflash_drafters(model, recipe)
+        _dflash2_nvfp4_mlp(model, recipe)
+
+
 # FP4-Local's weight-only NVFP4 vision matrices: each layer's MLP and the merger.
 _FP4_LOCAL_VISION_NVFP4 = ("/mlp/fc1", "/mlp/fc2", "/merger/fc1", "/merger/fc2")
 
@@ -1084,6 +1119,7 @@ RECIPES = {
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
     "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
     "qwen4_35b_a3b_nvfp4_dense8": qwen4_35b_a3b_nvfp4_dense8,
+    "qwen4_35b_a3b_fp8": qwen4_35b_a3b_fp8,
     "qwen3_8_27b_dspine_q8": qwen3_8_27b_dspine_q8,
     "qwen3_8_27b_dspine_nvfp4_mlp": qwen3_8_27b_dspine_nvfp4_mlp,
     "qwen3_8_27b_dspine_nvfp4": qwen3_8_27b_dspine_nvfp4,

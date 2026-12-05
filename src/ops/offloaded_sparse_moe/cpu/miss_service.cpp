@@ -92,14 +92,14 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
     }
     for (const auto& layer : layers_) {
         // Without a bank (the SSD tier) every request is tiered: it carries its records' addresses.
-        // A GGUF bank's records are its own size (ggml_expert.h) and carry no per-expert scalars.
-        const std::uint64_t record = layer.ggml.valid()
-                                         ? 2ULL * kIntermediate * layer.ggml.gate_row_bytes +
-                                               static_cast<std::uint64_t>(kHidden) * layer.ggml.down_row_bytes
-                                         : shape.record_bytes();
+        // A GGUF or block-FP8 bank's records are their own size (ggml_expert.h) and carry no per-expert scalars; a
+        // GGUF pair needs Flash-Next's geometry, a block-FP8 bank fp8_shape (ggml_cpu_supported).
+        const std::uint64_t record =
+            layer.ggml.valid() ? 2ULL * static_cast<std::uint64_t>(shape.intermediate) * layer.ggml.gate_row_bytes +
+                                     static_cast<std::uint64_t>(shape.hidden) * layer.ggml.down_row_bytes
+                               : shape.record_bytes();
         if ((layer.records == nullptr && options_.records == nullptr) ||
-            (layer.ggml.valid() && shape != kFlashNextShape) ||
-            (layer.ggml.valid() ? !ggml_cpu_supported(layer.ggml) || options_.activation != ExpertActivation::kA16
+            (layer.ggml.valid() ? !ggml_cpu_supported(layer.ggml, shape) || options_.activation != ExpertActivation::kA16
                                 : layer.scales == nullptr) ||
             layer.record_stride < record || (layer.csf != nullptr && (layer.ggml.valid() || layer.records == nullptr))) {
             throw std::invalid_argument("CPU miss service layer is incomplete");
@@ -232,6 +232,7 @@ MoeCpuChannel CpuMissService::channel(int layer) const {
     out.assist_ramp_from  = options_.assist_ramp_from;
     out.narrow_a16      = options_.narrow_a16;
     out.ggml_a8         = options_.ggml_a8 ? 1 : 0;
+    out.shape           = options_.shape;
     return out;
 }
 

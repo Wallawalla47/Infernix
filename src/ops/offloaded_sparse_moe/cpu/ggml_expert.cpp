@@ -729,7 +729,7 @@ inline float a8_butterfly(float (&p)[P]) {
 
 // The 8-bit route's pairs: the exact route's GGUF pairs (block-FP8 banks keep their own route).
 bool a8_supported(const GgmlExpertFormat& format) {
-    return format.gate_up != QType::FP8_E4M3FN_B128 && ggml_cpu_supported(format);
+    return format.gate_up != QType::FP8_E4M3FN_B128 && ggml_cpu_supported(format, kFlashNextShape);
 }
 
 // ---------------------------------------------------------------------------------- a8, scalar
@@ -1243,16 +1243,17 @@ void a8_down_format(CpuIsa isa, const std::uint8_t* down, int row_bytes, const C
 
 } // namespace
 
-bool ggml_cpu_supported(const GgmlExpertFormat& format) noexcept {
+bool ggml_cpu_supported(const GgmlExpertFormat& format, const ExpertShape& shape) noexcept {
     if (format.gate_up == QType::FP8_E4M3FN_B128) { // fp8_expert.cpp
-        return format.down == QType::FP8_E4M3FN_B128 && format.gate_row_bytes == kHidden &&
-               format.down_row_bytes == kIntermediate;
+        return format.down == QType::FP8_E4M3FN_B128 && fp8_shape(shape) &&
+               format.gate_row_bytes == static_cast<std::uint32_t>(shape.hidden) &&
+               format.down_row_bytes == static_cast<std::uint32_t>(shape.intermediate);
     }
     const bool gate_up = format.gate_up == QType::GGML_IQ2_XXS || format.gate_up == QType::GGML_IQ2_XS ||
                          format.gate_up == QType::GGML_IQ2_S || format.gate_up == QType::GGML_IQ3_XXS ||
                          format.gate_up == QType::GGML_IQ3_S || format.gate_up == QType::GGML_IQ4_XS;
     const bool down    = is_ggml_expert_down(format.down);
-    return gate_up && down &&
+    return gate_up && down && shape == kFlashNextShape &&
            format.gate_row_bytes == kHidden / ggml_block_elems(format.gate_up) * ggml_block_bytes(format.gate_up) &&
            format.down_row_bytes == kIntermediate / ggml_block_elems(format.down) * ggml_block_bytes(format.down);
 }
@@ -1303,13 +1304,14 @@ void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row
 #undef INFERNIX_GGML_FORMAT
 }
 
-void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format,
+void ggml_gate_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
                   const CpuLimbSlice* const* x, const int* x_emax, int ncols, int i_begin, int i_end,
                   std::uint16_t* const* h) {
     if (format.gate_up == QType::FP8_E4M3FN_B128) {
-        fp8_gate_up(isa, record, x, x_emax, ncols, i_begin, i_end, h);
+        fp8_gate_up(isa, shape, record, x, x_emax, ncols, i_begin, i_end, h);
         return;
     }
+    if (shape != kFlashNextShape) { throw std::invalid_argument("offloaded_moe ggml: GGUF experts at Flash-Next's geometry only"); }
     constexpr int kUnit = 16;
     ggml::I128 g[kUnit * kMaxColumns], u[kUnit * kMaxColumns];
     const int row_bytes = static_cast<int>(format.gate_row_bytes);
@@ -1336,12 +1338,14 @@ void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat
     }
 }
 
-void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, const CpuLimbSlice* const* h,
-               const int* h_emax, int ncols, int row_begin, int row_end, std::uint16_t* const* y) {
+void ggml_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
+               const CpuLimbSlice* const* h, const int* h_emax, int ncols, int row_begin, int row_end,
+               std::uint16_t* const* y) {
     if (format.down == QType::FP8_E4M3FN_B128) {
-        fp8_down(isa, record, h, h_emax, ncols, row_begin, row_end, y);
+        fp8_down(isa, shape, record, h, h_emax, ncols, row_begin, row_end, y);
         return;
     }
+    if (shape != kFlashNextShape) { throw std::invalid_argument("offloaded_moe ggml: GGUF experts at Flash-Next's geometry only"); }
     constexpr int kRows = 32;
     ggml::I128 r[kRows * kMaxColumns];
     const std::uint8_t* down = record + 2 * static_cast<std::size_t>(kIntermediate) * format.gate_row_bytes;
@@ -1356,9 +1360,11 @@ void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& f
     }
 }
 
-void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, int ncols,
-                         const std::uint16_t* const* x, std::uint16_t* const* y) {
-    require(ncols >= 1 && ncols <= kMaxColumns && ggml_cpu_supported(format), "unsupported expert or width");
+void ggml_expert_forward(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const GgmlExpertFormat& format,
+                         int ncols, const std::uint16_t* const* x, std::uint16_t* const* y) {
+    require(ncols >= 1 && ncols <= kMaxColumns && ggml_cpu_supported(format, shape), "unsupported expert or width");
+    // Every geometry of a CPU-served GGUF or FP8 bank fits Flash-Next's buffers.
+    static_assert(kQwen4_35BShape.hidden <= kHidden && kQwen4_35BShape.intermediate <= kIntermediate);
     static thread_local CpuLimbSlice xs[kMaxColumns][kGgmlXSlices], hs[kMaxColumns][kGgmlHSlices];
     static thread_local std::uint16_t hv[kMaxColumns][kIntermediate];
     int x_emax[kMaxColumns], h_emax[kMaxColumns];
@@ -1366,16 +1372,16 @@ void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExper
     const CpuLimbSlice* hp[kMaxColumns];
     std::uint16_t* hvp[kMaxColumns];
     for (int c = 0; c < ncols; ++c) {
-        x_emax[c] = ggml_encode_column(x[c], kHidden, xs[c]);
+        x_emax[c] = ggml_encode_column(x[c], shape.hidden, xs[c]);
         xp[c]     = xs[c];
         hvp[c]    = hv[c];
     }
-    ggml_gate_up(isa, record, format, xp, x_emax, ncols, 0, kIntermediate, hvp);
+    ggml_gate_up(isa, shape, record, format, xp, x_emax, ncols, 0, shape.intermediate, hvp);
     for (int c = 0; c < ncols; ++c) {
-        h_emax[c] = ggml_encode_column(hv[c], kIntermediate, hs[c]);
+        h_emax[c] = ggml_encode_column(hv[c], shape.intermediate, hs[c]);
         hp[c]     = hs[c];
     }
-    ggml_down(isa, record, format, hp, h_emax, ncols, 0, kHidden, y);
+    ggml_down(isa, shape, record, format, hp, h_emax, ncols, 0, shape.hidden, y);
 }
 
 void ggml_a8_encode_column(const std::uint16_t* v, int n, CpuA8Slice* out) {

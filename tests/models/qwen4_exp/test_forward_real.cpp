@@ -66,6 +66,7 @@
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/screened_head.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "runtime/expert_offload/expert_bank.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -499,10 +500,13 @@ bool check_cpu_columns(const q4::execution::Parameters& parameters, DeviceContex
     std::vector<moe::CpuMissService::Layer> layers;
     for (const auto& layer : parameters.layers) {
         record_stride = layer.moe.bank->planes.record_stride;
+        // As the Program's: a block-FP8 bank's records are read by the ggml route its format names.
         layers.push_back(
             {.records       = reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.records),
              .record_stride = record_stride,
-             .scales        = layer.moe.bank->scales.data()});
+             .csf           = layer.moe.bank->planes.records != nullptr ? layer.moe.bank->csf.host : nullptr,
+             .scales        = layer.moe.bank->scales.data(),
+             .ggml          = infernix::runtime::expert_offload::ggml_format(*layer.moe.bank)});
     }
     constexpr std::int32_t kStagingSlots = 64;
     DeviceBuffer staging(static_cast<std::size_t>(kStagingSlots) * record_stride);
@@ -522,7 +526,8 @@ bool check_cpu_columns(const q4::execution::Parameters& parameters, DeviceContex
                                              .wide_from    = moe::kMaxCpuColumns + 1,
                                              .wide_jobs    = moe::kMaxCpuJobs,
                                              .cpus         = {},
-                                             .activation   = parameters.layers.front().moe.bank->activation});
+                                             .activation   = parameters.layers.front().moe.bank->activation,
+                                             .shape        = parameters.layers.front().moe.bank->shape()});
         auto sources           = harness.experts_view;
         sources.staging_base   = static_cast<std::uint8_t*>(staging.p);
         sources.staging_slots  = kStagingSlots;

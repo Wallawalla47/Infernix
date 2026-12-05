@@ -1,5 +1,6 @@
-// The calibrated expert order of Qwen3.8-Flash-Next (48 layers x 512 routed experts): each layer's
-// experts from the highest cache priority to the lowest. A cold start without a saved expert state
+// The calibrated expert orders (calibrated_order.h). Qwen4-35B-A3B's is generated (calibrated_order_35b.inc).
+// Qwen3.8-Flash-Next's (48 layers x 512 routed experts): each layer's experts from the highest cache priority to
+// the lowest. A cold start without a saved expert state
 // seeds the VRAM frames and the SSD tier's RAM from it (design §19.3.5 S4b; measured 2026-10-16: first
 // request decode +9 % on code, +15 % on a math problem, +56 % with the SSD tier, against an empty cache).
 //
@@ -13,6 +14,8 @@
 #include "runtime/expert_offload/expert_state.h"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 
 namespace infernix::models::qwen4_exp {
 namespace {
@@ -1652,14 +1655,40 @@ constexpr std::array<std::array<std::uint16_t, 512>, 48> kCalibratedOrder{{
     }}
 }};
 
+static_assert(kCalibratedOrder.size() == kFlashNextOrderShape.layers &&
+              kCalibratedOrder[0].size() == kFlashNextOrderShape.experts);
+
+// Qwen4-35B-A3B's order (kTableLayers x kTableExperts ids for top-kTableTopK routing), generated from route traces.
+namespace qwen4_35b {
+#include "models/qwen4_exp/program/calibrated_order_35b.inc"
+} // namespace qwen4_35b
+
+static_assert(qwen4_35b::kTableLayers == kQwen4_35BOrderShape.layers &&
+                  qwen4_35b::kTableExperts == kQwen4_35BOrderShape.experts &&
+                  qwen4_35b::kTableTopK == kQwen4_35BOrderShape.top_k,
+              "calibrated_order_35b.inc was generated for another geometry than kQwen4_35BOrderShape");
+
 } // namespace
 
-runtime::expert_offload::expert_cache::SavedState calibrated_expert_order() {
+const runtime::expert_offload::expert_cache::SavedState* calibrated_expert_order(const ExpertOrderShape& model) {
     // Counts are the experts' ranks reversed (a weak prior that real use soon outweighs); the ranked
     // list interleaves the layers by rank (every layer's first expert, then every layer's second).
-    return runtime::expert_offload::expert_cache::calibrated_order_state(
-        kCalibratedLayers, kCalibratedExperts,
-        [](std::uint32_t layer, std::uint32_t rank) -> std::uint32_t { return kCalibratedOrder[layer][rank]; });
+    using runtime::expert_offload::expert_cache::calibrated_order_state;
+    if (model == kFlashNextOrderShape) {
+        static const auto order = calibrated_order_state(
+            kFlashNextOrderShape.layers, kFlashNextOrderShape.experts,
+            [](std::uint32_t layer, std::uint32_t rank) -> std::uint32_t { return kCalibratedOrder[layer][rank]; });
+        return &order;
+    }
+    if (model == kQwen4_35BOrderShape) {
+        static const auto order = calibrated_order_state(
+            kQwen4_35BOrderShape.layers, kQwen4_35BOrderShape.experts,
+            [](std::uint32_t layer, std::uint32_t rank) -> std::uint32_t {
+                return qwen4_35b::kTable[static_cast<std::size_t>(layer) * kQwen4_35BOrderShape.experts + rank];
+            });
+        return &order;
+    }
+    return nullptr;
 }
 
 } // namespace infernix::models::qwen4_exp

@@ -211,6 +211,9 @@ struct MoeCpuChannel {
     // Whether the service computes 8-bit activation requests (CpuMissService::Options::ggml_a8); moe_experts
     // requires it to equal the source's MoeGgmlBank::a8 for a GGUF bank.
     std::int32_t ggml_a8 = 0;
+    // The expert geometry the service's jobs compute (CpuMissService::Options::shape); moe_experts requires it to
+    // equal the source's shape, since a service of another geometry would read the records as other matrices.
+    offloaded_moe::ExpertShape shape = offloaded_moe::kFlashNextShape;
 };
 
 /// Device memory a call warms into L2 while it waits for its CPU-served misses (design §19.3.3

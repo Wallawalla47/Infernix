@@ -248,6 +248,30 @@ void test_resolve(const std::filesystem::path& path) {
         write_header(path, rows, 256, 0x55, 0, 7, 0);
         check(refused(), "a format tag past BF16 P12 is refused");
     }
+    // Qwen4-35B-A3B's heads of 128: BF16 P12 rows of 208 bytes, 19 a block (a 144-byte tail), replacing its
+    // FP8 table of 128-byte rows (the official FP8 checkpoint's own volume).
+    {
+        q4::PleConfig ple;
+        ple.embed_dim             = 2048;
+        ple.ngram.ngram_size      = 3;
+        ple.ngram.heads_per_ngram = 8; // 16 heads of 128
+        ple.table.format          = q4::NgramRowFormat::Fp8E4m3;
+        ple.table.rows            = rows;
+        ple.table.row_bytes       = 128;
+        ple.table.volume_id.fill(0xAA);
+        write_header(path, rows, 208, 0x55, 0, 6, 0);
+        const q4::NgramTableConfig p12 = q4::resolve_ngram_volume(path, ple);
+        check(p12.format == q4::NgramRowFormat::Bf16P12 && p12.row_bytes == 208 && p12.rows_per_block == 19 &&
+                  p12.blocks == (rows + 18) / 19 && p12.file_bytes == 4096 + p12.blocks * 4096 && !p12.fp8_scale &&
+                  p12.volume_id[0] == 0x55,
+              "a BF16 P12 volume of 208-byte rows replaces a 128-wide FP8 table");
+        write_header(path, rows, 256, 0x55, 0, 6, 0);
+        bool refused = false;
+        try {
+            (void)q4::resolve_ngram_volume(path, ple);
+        } catch (const std::runtime_error&) { refused = true; }
+        check(refused, "a BF16 P12 volume of 160-wide rows is refused for 128-wide heads");
+    }
 }
 
 // A corrupt header recording rows of 0 bytes, for a head width (150) no block format divides, where

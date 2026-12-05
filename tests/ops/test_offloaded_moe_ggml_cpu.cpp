@@ -77,17 +77,18 @@ std::vector<std::int32_t> encode(const std::uint16_t* v, int n, int& emax) {
     return x;
 }
 
-// Block-FP8 records (fp8_expert_b128_v1): codes without NaN, then BF16 tile scales 2^-14..2^-7.
-constexpr std::size_t kFp8Gate  = static_cast<std::size_t>(moe::kIntermediate) * moe::kHidden;
-constexpr int kFp8GateTiles     = (moe::kIntermediate / 128) * (moe::kHidden / 128);
+// Block-FP8 records (fp8_expert_b128_v1) of a geometry: codes without NaN, then BF16 tile scales
+// 2^-14..2^-7.
+std::size_t fp8_gate(const moe::ExpertShape& g) { return static_cast<std::size_t>(g.intermediate) * g.hidden; }
+int fp8_gate_tiles(const moe::ExpertShape& g) { return (g.intermediate / 128) * (g.hidden / 128); }
 
-void random_fp8_record(std::mt19937& rng, std::uint8_t* r) {
-    for (std::size_t i = 0; i < 3 * kFp8Gate; ++i) {
+void random_fp8_record(const moe::ExpertShape& g, std::mt19937& rng, std::uint8_t* r) {
+    for (std::size_t i = 0; i < 3 * fp8_gate(g); ++i) {
         auto c = static_cast<std::uint8_t>(rng());
         r[i]   = (c & 0x7F) == 0x7F ? static_cast<std::uint8_t>(c ^ 1) : c;
     }
-    auto* s = reinterpret_cast<std::uint16_t*>(r + 3 * kFp8Gate);
-    for (int t = 0; t < 3 * kFp8GateTiles; ++t) {
+    auto* s = reinterpret_cast<std::uint16_t*>(r + 3 * fp8_gate(g));
+    for (int t = 0; t < 3 * fp8_gate_tiles(g); ++t) {
         s[t] = static_cast<std::uint16_t>(((127 - 14 + static_cast<int>(rng() % 8)) << 7) | (rng() & 0x7F));
     }
 }
@@ -97,25 +98,28 @@ std::uint16_t fp8_row(const std::uint8_t* codes, const std::uint16_t* tiles, con
     return infernix::fp8b128::output_bf16(infernix::fp8b128::row_dot(codes, tiles, x, k, e), e, emax);
 }
 
-std::vector<std::uint16_t> oracle(const std::uint8_t* record, const moe::GgmlExpertFormat& f, const std::uint16_t* xv) {
-    const int H = moe::kHidden, I = moe::kIntermediate;
+std::vector<std::uint16_t> oracle(const moe::ExpertShape& g, const std::uint8_t* record, const moe::GgmlExpertFormat& f,
+                                  const std::uint16_t* xv) {
+    const int H = g.hidden, I = g.intermediate;
     int ex = 0;
     if (f.gate_up == QType::FP8_E4M3FN_B128) { // fp8_exact.h's scalar reference
+        const std::size_t gate = fp8_gate(g);
+        const int gate_tiles   = fp8_gate_tiles(g);
         const auto x = encode(xv, H, ex);
-        const auto* s = reinterpret_cast<const std::uint16_t*>(record + 3 * kFp8Gate);
+        const auto* s = reinterpret_cast<const std::uint16_t*>(record + 3 * gate);
         std::vector<std::uint16_t> h(static_cast<std::size_t>(I));
         for (int i = 0; i < I; ++i) {
             const std::uint16_t* tiles = s + (i / 128) * (H / 128);
             h[static_cast<std::size_t>(i)] = canon::swiglu_bf16(
                 fp8_row(record + static_cast<std::size_t>(i) * H, tiles, x.data(), H, ex),
-                fp8_row(record + kFp8Gate + static_cast<std::size_t>(i) * H, tiles + kFp8GateTiles, x.data(), H, ex));
+                fp8_row(record + gate + static_cast<std::size_t>(i) * H, tiles + gate_tiles, x.data(), H, ex));
         }
         int eh = 0;
         const auto hx = encode(h.data(), I, eh);
         std::vector<std::uint16_t> y(static_cast<std::size_t>(H));
         for (int r = 0; r < H; ++r) {
-            y[static_cast<std::size_t>(r)] = fp8_row(record + 2 * kFp8Gate + static_cast<std::size_t>(r) * I,
-                                                     s + 2 * kFp8GateTiles + (r / 128) * (I / 128), hx.data(), I, eh);
+            y[static_cast<std::size_t>(r)] = fp8_row(record + 2 * gate + static_cast<std::size_t>(r) * I,
+                                                     s + 2 * gate_tiles + (r / 128) * (I / 128), hx.data(), I, eh);
         }
         return y;
     }
@@ -142,21 +146,28 @@ std::uint16_t bf16(float f) {
     return static_cast<std::uint16_t>((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
 }
 
-void run(QType gu, QType down, std::mt19937& rng) {
-    const int H = moe::kHidden, I = moe::kIntermediate;
+moe::GgmlExpertFormat format_of(QType gu, QType down, const moe::ExpertShape& g) {
     const bool fp8 = gu == QType::FP8_E4M3FN_B128;
-    const moe::GgmlExpertFormat f{.gate_up = gu, .down = down,
-                                  .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(H) : row_bytes(gu, H),
-                                  .down_row_bytes = fp8 ? static_cast<std::uint32_t>(I) : row_bytes(down, I)};
-    if (!moe::ggml_cpu_supported(f)) {
-        std::fprintf(stderr, "FAIL: pair (%d, %d) is not supported\n", static_cast<int>(gu), static_cast<int>(down));
+    return {.gate_up = gu, .down = down,
+            .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(g.hidden) : row_bytes(gu, g.hidden),
+            .down_row_bytes = fp8 ? static_cast<std::uint32_t>(g.intermediate) : row_bytes(down, g.intermediate)};
+}
+
+// Every pair at Flash-Next's geometry; block-FP8 also at Qwen4-35B-A3B's (2048/512), the other geometry
+// whose FP8 banks the CPU serves.
+void run(QType gu, QType down, std::mt19937& rng, const moe::ExpertShape& g = moe::kFlashNextShape) {
+    const int H = g.hidden, I = g.intermediate;
+    const bool fp8 = gu == QType::FP8_E4M3FN_B128;
+    const moe::GgmlExpertFormat f = format_of(gu, down, g);
+    if (!moe::ggml_cpu_supported(f, g)) {
+        std::fprintf(stderr, "FAIL: pair (%d, %d) at %dx%d is not supported\n", static_cast<int>(gu), static_cast<int>(down), H, I);
         ++g_failures;
         return;
     }
     std::vector<std::uint8_t> record(2ULL * I * f.gate_row_bytes + static_cast<std::size_t>(H) * f.down_row_bytes +
-                                     (fp8 ? 3ULL * kFp8GateTiles * 2 : 0));
+                                     (fp8 ? 3ULL * fp8_gate_tiles(g) * 2 : 0));
     if (fp8) {
-        random_fp8_record(rng, record.data());
+        random_fp8_record(g, rng, record.data());
     } else {
         random_rows(gu, 2 * I, H, rng, record.data());
         random_rows(down, H, I, rng, record.data() + 2ULL * I * f.gate_row_bytes);
@@ -174,7 +185,7 @@ void run(QType gu, QType down, std::mt19937& rng) {
     }
     x[static_cast<std::size_t>(7) * H + 123] = 0x7F80; // +inf: column 7's outputs are NaN
     std::vector<std::vector<std::uint16_t>> expected;
-    for (int c = 0; c < moe::kMaxColumns; ++c) { expected.push_back(oracle(record.data(), f, x.data() + static_cast<std::size_t>(c) * H)); }
+    for (int c = 0; c < moe::kMaxColumns; ++c) { expected.push_back(oracle(g, record.data(), f, x.data() + static_cast<std::size_t>(c) * H)); }
     const moe::CpuIsa isas[] = {moe::CpuIsa::kScalar, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni};
     for (const auto isa : isas) {
         if (!moe::cpu_isa_supported(isa) || (!g_only_isa.empty() && g_only_isa != moe::cpu_isa_name(isa))) { continue; }
@@ -190,7 +201,7 @@ void run(QType gu, QType down, std::mt19937& rng) {
                 xp[c] = x.data() + static_cast<std::size_t>(first + c) * H;
                 yp[c] = y.data() + static_cast<std::size_t>(c) * H;
             }
-            moe::ggml_expert_forward(isa, record.data(), f, ncols, xp, yp);
+            moe::ggml_expert_forward(isa, g, record.data(), f, ncols, xp, yp);
             std::size_t bad = 0;
             for (int c = 0; c < ncols; ++c) {
                 for (int r = 0; r < H; ++r) {
@@ -198,8 +209,8 @@ void run(QType gu, QType down, std::mt19937& rng) {
                 }
             }
             if (bad != 0) {
-                std::fprintf(stderr, "FAIL: pair (%d, %d), %s, %d columns: %zu of %d outputs differ\n", static_cast<int>(gu),
-                             static_cast<int>(down), moe::cpu_isa_name(isa), ncols, bad, H * ncols);
+                std::fprintf(stderr, "FAIL: pair (%d, %d) at %dx%d, %s, %d columns: %zu of %d outputs differ\n", static_cast<int>(gu),
+                             static_cast<int>(down), H, I, moe::cpu_isa_name(isa), ncols, bad, H * ncols);
                 ++g_failures;
             }
         }
@@ -213,10 +224,39 @@ void run(QType gu, QType down, std::mt19937& rng) {
     std::uint16_t* yp[1] = {y.data()};
     const auto t0 = std::chrono::steady_clock::now();
     constexpr int kRepeats = 20;
-    for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(best, record.data(), f, 1, xp, yp); }
+    for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(best, g, record.data(), f, 1, xp, yp); }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kRepeats;
-    std::printf("pair (%d, %d): %.0f us per expert on one %s thread (%.2f GB/s)\n", static_cast<int>(gu),
-                static_cast<int>(down), us, moe::cpu_isa_name(best), static_cast<double>(record.size()) / us / 1e3);
+    std::printf("pair (%d, %d) at %dx%d: %.0f us per expert on one %s thread (%.2f GB/s)\n", static_cast<int>(gu),
+                static_cast<int>(down), H, I, us, moe::cpu_isa_name(best), static_cast<double>(record.size()) / us / 1e3);
+}
+
+// The geometries a format's CPU route refuses: GGUF banks serve Flash-Next's geometry only, block-FP8
+// banks Flash-Next's and Qwen4-35B-A3B's, with row bytes of that geometry; the worker team and the miss
+// service take a GGUF/FP8 bank at the same geometries.
+void check_refusals() {
+    const auto expect = [](bool got, bool want, const char* what) {
+        if (got != want) {
+            std::fprintf(stderr, "FAIL: %s %s\n", what, want ? "is refused" : "is accepted");
+            ++g_failures;
+        }
+    };
+    const QType fp8 = QType::FP8_E4M3FN_B128;
+    expect(moe::ggml_cpu_supported(format_of(QType::GGML_IQ2_S, QType::GGML_IQ4_NL, moe::kQwen4_35BShape), moe::kQwen4_35BShape),
+           false, "a GGUF pair at Qwen4-35B-A3B's geometry");
+    expect(moe::ggml_cpu_supported(format_of(fp8, fp8, moe::kQwen3_5_122BShape), moe::kQwen3_5_122BShape), false,
+           "block-FP8 at Qwen3.5-122B's geometry");
+    expect(moe::ggml_cpu_supported(format_of(fp8, fp8, moe::kFlashNextShape), moe::kQwen4_35BShape), false,
+           "block-FP8 at Qwen4-35B-A3B's geometry with Flash-Next's row bytes");
+    expect(moe::ggml_cpu_supported(format_of(fp8, fp8, moe::kQwen4_35BShape), moe::kQwen4_35BShape), true,
+           "block-FP8 at Qwen4-35B-A3B's geometry");
+    const auto team_accepts = [](const moe::ExpertShape& g) {
+        try {
+            moe::CpuExpertTeam team({.workers = 2, .max_jobs = 2, .activation = moe::ExpertActivation::kA16, .ggml = true, .shape = g});
+            return true;
+        } catch (const std::exception&) { return false; }
+    };
+    expect(team_accepts(moe::kQwen4_35BShape), true, "a GGUF/FP8 worker team at Qwen4-35B-A3B's geometry");
+    expect(team_accepts(moe::kQwen3_5_122BShape), false, "a GGUF/FP8 worker team at Qwen3.5-122B's geometry");
 }
 
 // The worker team's GGUF route (CpuExpertTeam::work_ggml, no barriers between the phases) against
@@ -245,7 +285,7 @@ void check_team_ggml(std::mt19937& rng) {
             xp[c] = x.data() + static_cast<std::size_t>(c) * H;
             yp[c] = want.data() + at(j, c);
         }
-        moe::ggml_expert_forward(moe::best_cpu_isa(), bank.data() + j * record, f, j + 1, xp, yp);
+        moe::ggml_expert_forward(moe::best_cpu_isa(), moe::kFlashNextShape, bank.data() + j * record, f, j + 1, xp, yp);
     }
     for (const int workers : {1, 3, 16})
     for (const int spin : {1 << 16, 0}) { // 0: idle workers park at once
@@ -359,17 +399,15 @@ void rates(bool fp8) {
     const int H = moe::kHidden, I = moe::kIntermediate;
     const QType gu = fp8 ? QType::FP8_E4M3FN_B128 : QType::GGML_IQ3_S;
     const QType down = fp8 ? QType::FP8_E4M3FN_B128 : QType::GGML_IQ4_NL;
-    const moe::GgmlExpertFormat f{.gate_up = gu, .down = down,
-                                  .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(H) : row_bytes(gu, H),
-                                  .down_row_bytes = fp8 ? static_cast<std::uint32_t>(I) : row_bytes(down, I)};
+    const moe::GgmlExpertFormat f = format_of(gu, down, moe::kFlashNextShape);
     const std::size_t record = 2ULL * I * f.gate_row_bytes + static_cast<std::size_t>(H) * f.down_row_bytes +
-                               (fp8 ? 3ULL * kFp8GateTiles * 2 : 0);
+                               (fp8 ? 3ULL * fp8_gate_tiles(moe::kFlashNextShape) * 2 : 0);
     constexpr int kRecords = 256, kMaxJobs = 16, kRounds = 32;
     std::vector<std::uint8_t> bank(record * kRecords);
     std::mt19937 rng(7);
     for (int e = 0; e < kRecords; ++e) {
         if (fp8) {
-            random_fp8_record(rng, bank.data() + e * record);
+            random_fp8_record(moe::kFlashNextShape, rng, bank.data() + e * record);
             continue;
         }
         random_rows(gu, 2 * I, H, rng, bank.data() + e * record);
@@ -430,10 +468,10 @@ void columns() {
                     xp[c] = x.data() + static_cast<std::size_t>(c) * H;
                     yp[c] = y.data() + static_cast<std::size_t>(c) * H;
                 }
-                moe::ggml_expert_forward(isa, record.data(), f, ncols, xp, yp);
+                moe::ggml_expert_forward(isa, moe::kFlashNextShape, record.data(), f, ncols, xp, yp);
                 constexpr int kRepeats = 30;
                 const auto t0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(isa, record.data(), f, ncols, xp, yp); }
+                for (int i = 0; i < kRepeats; ++i) { moe::ggml_expert_forward(isa, moe::kFlashNextShape, record.data(), f, ncols, xp, yp); }
                 const double us =
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kRepeats;
                 std::printf("columns pair (%d, %d) %-12s ncols %d: %8.1f us per call, %7.1f us per column\n",
@@ -480,6 +518,8 @@ INFERNIX_OP_TEST(offloaded_moe_ggml_cpu) {
             {QType::GGML_IQ3_S, QType::GGML_Q5_0}, {QType::GGML_IQ4_XS, QType::GGML_Q5_0}};
         for (const auto& [gu, down] : pairs) { run(gu, down, rng); }
         run(QType::FP8_E4M3FN_B128, QType::FP8_E4M3FN_B128, rng); // block-FP8 banks (cpu/fp8_expert.h)
+        run(QType::FP8_E4M3FN_B128, QType::FP8_E4M3FN_B128, rng, moe::kQwen4_35BShape);
+        check_refusals();
         check_team_ggml(rng);
         check_encode();
     } catch (const std::exception& error) {

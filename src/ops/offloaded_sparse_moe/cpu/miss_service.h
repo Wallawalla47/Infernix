@@ -67,7 +67,7 @@ public:
         // such a request is answered with EINVAL in the status word.
         bool nvfp4_a8 = false;
         // Every layer's expert geometry; it must equal the calls' MoeExpertSource::shape (another
-        // registered one than Flash-Next's for NVFP4 A16 banks only).
+        // registered one than Flash-Next's for NVFP4 A16 banks, and fp8_shape for block-FP8 banks).
         ExpertShape shape = kFlashNextShape;
         // Tiered requests (design §19.3.7): a job without a record pointer is read through `records`
         // (demanded before the other jobs run, computed after them); without a provider, or when a

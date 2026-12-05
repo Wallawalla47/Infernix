@@ -10,20 +10,27 @@ from pathlib import Path
 import pytest
 import torch
 
-from tools.convert.methods import grouped_absmax, nvfp4_mse
+from tools.convert.methods import cast_direct, grouped_absmax, grouped_mse, nvfp4_mse
 from tools.convert.model import Parameter
 from tools.convert.official_recipes import (
     Q8,
     qwen3_8_flash_next_nvfp4,
     qwen3_8_flash_next_nvfp4_dense8,
+    qwen4_35b_a3b_fp8,
     qwen4_35b_a3b_nvfp4,
     qwen4_35b_a3b_nvfp4_dense8,
 )
-from tools.convert.qwen4_exp import QWEN4_COMPAT_RESOURCES, qwen4_resource_overrides, text_config
+from tools.convert.qwen4_exp import (
+    QWEN4_COMPAT_RESOURCES,
+    Fp8ExpertBankSource,
+    import_fp8_expert_bank,
+    qwen4_resource_overrides,
+    text_config,
+)
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
 
-from .test_flash_next_recipes import _model
+from .test_flash_next_recipes import BANK, DENSE8, DRAFTER_EXPERTS, DRAFTER_KEPT, DRAFTER_Q8, KEPT, _model
 
 
 def _qwen4_model(ngram_format: str = "fp8_e4m3fn"):
@@ -78,6 +85,64 @@ def test_radix_recipes_bind_only_the_checkpoints_fp8_table(qwen4_recipe) -> None
     model = _qwen4_model("bf16")
     with pytest.raises(ValueError, match="FP8 n-gram table"):
         qwen4_recipe(model, Recipe(model), {})
+
+
+def _qwen4_fp8_model(ngram_format: str = "fp8_e4m3fn"):
+    model = _qwen4_model(ngram_format)
+    del model.parameters[BANK]
+    bank = Fp8ExpertBankSource((2, 128, 128), BANK, None, "experts.")
+    model.add(Parameter(BANK, (2, 128, 128), bank, inputs=("input",)))
+    return model
+
+
+def test_fp8_recipe_keeps_the_block_fp8_banks_and_every_bf16_tensor() -> None:
+    """Qwen/Qwen4-35B-A3B-FP8 bit-exact: the experts as fp8_e4m3fn_b128 records, every main tensor as stored (BF16);
+    only the drafters are re-quantized, the MTP experts q4_g64_fp16 with MSE scales (the RadixArk 35B artifacts'
+    drafter) and its projections Q8."""
+    model  = _qwen4_fp8_model()
+    recipe = Recipe(model)
+    qwen4_35b_a3b_fp8(model, recipe, {})
+    bank = recipe.selections[BANK]
+    assert [(s.format, s.layout, s.method) for s in bank] == [
+        ("fp8_e4m3fn_b128", "fp8_expert_b128_v1", import_fp8_expert_bank)]
+    for name in (*DENSE8, *KEPT, *DRAFTER_KEPT):
+        assert [(s.format, s.method) for s in recipe.selections[name]] == [("bf16", cast_direct)], name
+    for name in DRAFTER_Q8:
+        assert [(s.format, s.method) for s in recipe.selections[name]] == [(Q8, grouped_absmax)], name
+    for name in DRAFTER_EXPERTS:
+        assert [(s.format, s.method) for s in recipe.selections[name]] == [("q4_g64_fp16", grouped_mse)], name
+    assert "expert_a4_activations" not in model.config  # exact A16: the banks have no activation scales
+
+
+def test_fp8_recipe_refuses_other_banks_tables_and_models() -> None:
+    model = _qwen4_model()  # NVFP4 bank
+    with pytest.raises(ValueError, match="block-FP8"):
+        qwen4_35b_a3b_fp8(model, Recipe(model), {})
+    model = _qwen4_fp8_model("bf16")
+    with pytest.raises(ValueError, match="FP8 n-gram table"):
+        qwen4_35b_a3b_fp8(model, Recipe(model), {})
+    model = _qwen4_fp8_model()
+    model.config["architectures"] = ["Qwen4ExpForCausalLM"]  # Flash-Next takes qwen3_8_flash_next_fp8
+    with pytest.raises(ValueError, match="Qwen4MoeForCausalLM"):
+        qwen4_35b_a3b_fp8(model, Recipe(model), {})
+
+
+def test_fp8_recipe_stores_the_bundled_dflash2_mlp_as_nvfp4() -> None:
+    model = _qwen4_fp8_model()
+    model.components["dflash2"] = {"config": {"num_hidden_layers": 1}}
+    for name in ("attention/key", "attention/value", "attention/context_key", "attention/context_value",
+                 "attention/output", "mlp/gate", "mlp/up", "mlp/down"):
+        name   = "dflash2/layers/0/" + name
+        source = array_source(torch.ones((128, 64), dtype=torch.bfloat16), name)
+        model.add(Parameter(name, (128, 64), source, source_factory=lambda store, fmt, _source=source: _source,
+                            inputs=("input",)))
+    recipe = Recipe(model)
+    qwen4_35b_a3b_fp8(model, recipe, {})
+    for role in ("gate", "up", "down"):
+        selection = recipe.selections[f"dflash2/layers/0/mlp/{role}"][0]
+        assert (selection.format, selection.method) == ("nvfp4", nvfp4_mse)
+    output = recipe.selections["dflash2/layers/0/attention/output"][0]
+    assert (output.format, output.method) == (Q8, grouped_absmax)
 
 
 def _write_compat(root: Path) -> None:

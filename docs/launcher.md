@@ -397,7 +397,7 @@ steps:
    600) and the sidecar's name, then **Start the run**. The fitter reads the configuration first and
    refuses one it cannot fit, with its reason, before anything changes. The **Include the refusal gate**
    switch (on by default) has the exported sidecar carry a refusal gate for the server's
-   `--dynamic-ablation on` (Inkling 2 only; the tool leaves it out on other models); off passes
+   `--dynamic-ablation on` (Inkling 2 and Qwen4-35B-A3B; the tool leaves it out on other models); off passes
    `--no-gate`. The progress shows a Gate step between the test and the export (about 45 minutes:
    it records the stock model on 480 prompts in five contexts and both thinking forms).
 
