@@ -319,12 +319,13 @@ inline void launch_pass(const bf16* x, int columns, const MoeDispatch& dispatch,
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the A4 FP4 narrow kernels' shared memory"); }
     const int call_columns = std::min(columns, moe::kMaxColumns);
     if (part != PassPart::Down) {
-        if (encoded) {
+        if (encoded && !layout.x_entries_encoded) { // else the wide route's prepare wrote every entry's row
             CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                         {dim3(jobs, call_columns), dim3(G35::kHidden / 16), 0, stream}, encode_kernel, args));
             check_launch("A4 FP4 narrow x encode");
         }
-        CUDA_CHECK(pdl::launch_with(encoded ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
+        CUDA_CHECK(pdl::launch_with(encoded && !layout.x_entries_encoded ? pdl::Dependency::Programmatic
+                                                                         : pdl::Dependency::Serialized,
                                     {dim3(kGateUpCtas, jobs), dim3(kThreads),
                                      static_cast<std::size_t>(GateUpLayout::bytes(call_columns)), stream},
                                     gate_up_kernel, args, call_columns));

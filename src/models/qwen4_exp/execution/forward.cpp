@@ -2380,6 +2380,7 @@ ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_
     source.wait_ns = experts_.wait_ns;
     source.plan_cost_params = experts_.mult_cost_params;
     source.a4_shared_input = p.a4_shared_input;
+    source.a4_layer_input  = p.a4_layer_input;
     // The layer's frame pool: its pitch is the layer's own record stride.
     const std::uint64_t pitch = experts_.frame_pitches.empty() ? 0 : experts_.frame_pitches.at(layer);
     const auto& planes = p.bank->planes;

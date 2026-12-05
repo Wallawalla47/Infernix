@@ -77,6 +77,8 @@ struct MoeParameters {
     // The bank's W4A4 scalars (a W4A4 bank's, or its prompt calls') have equal gate and up input scales for every
     // expert (MoeExpertSource::a4_shared_input).
     bool a4_shared_input = false;
+    // With it, every routed expert's gate input scale is one value (MoeExpertSource::a4_layer_input).
+    bool a4_layer_input = false;
     // The lossless route's (TextConfig::lossless): each NVFP4 matrix's weight multiplier in alpha_* (an
     // A4 bank's alpha also folds in its input scale); [E], null without the route. The design reference
     // (TextConfig::design_reference) adds a W4A4 bank's input scales in input_*. [E + 1] with shared_bank.

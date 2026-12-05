@@ -3487,7 +3487,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                 (source.landing_slots == 0 || (source.landing != nullptr && source.landed != nullptr)),
             "experts landing is incomplete");
     require(source.prefetched == nullptr || source.prefetch_base != nullptr, "experts prefetch table without its base");
-    const auto layout  = moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], x.ne[1],
+    auto layout        = moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], x.ne[1],
                                                             source.activation, source.wide_a16);
     auto** job_records = layout.job_records;
     std::int32_t* cpu_flags = nullptr;
@@ -3659,6 +3659,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         // The tensor-core narrow kernels' prepare (prepare_x) encoded every token's x limbs already.
         wide = moe::wide::prepare(x, dispatch, source, top_k, max_jobs, pass_jobs, layout, outputs, stream,
                                   a16_nmma_call(source, static_cast<int>(x.ne[1]), layout));
+        layout.x_entries_encoded = wide->x_all_entries; // the narrow passes then skip their x encode
     }
     MoeExpertSource unlanded = source; // landing is for forked calls only
     unlanded.landing         = nullptr;

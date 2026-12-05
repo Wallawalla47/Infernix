@@ -290,6 +290,8 @@ struct ExpertsWorkspace {
     std::uint32_t* ring_done;
     std::uint32_t* ring_ready;
     std::uint32_t* ring_counters;
+    // Set by moe_experts (not carved): the wide route's prepare encoded every entry's A4(x) row (Call::x_all_entries).
+    bool x_entries_encoded = false;
 };
 
 // The 8-bit activation route of NVFP4 W4A16 banks (NarrowA16::kA8; ops/offloaded_sparse_moe/nvfp4_a8.h): its calls
@@ -373,6 +375,9 @@ struct Call {
     const void* descriptors                   = nullptr;
     std::int32_t passes                       = 0;
     std::int32_t mean_job_columns             = 0; // routed entries / routed jobs (kWarpTile64MinColumns' rule)
+    // W4A4: prepare wrote every dispatched entry's A4(x) row (narrow entries' too: MoeExpertSource::a4_layer_input), so
+    // the FP4 narrow kernels need no encode of their own in this call.
+    bool x_all_entries                        = false;
     bool a16                                  = false;
     // W4A16 (wide_expert_a16.cuh)
     const std::uint8_t* x_limbs = nullptr; // [T][kA16XRowBytes]
