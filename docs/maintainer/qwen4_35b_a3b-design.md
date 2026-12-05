@@ -1323,12 +1323,16 @@ Follows `docs/maintainer/op-development.md`:
   2,048 (stock columns equal the plain injects' bits, cut columns the cuts'). `infernix_qwen4_exp_dynamic_ablation_real_test`
   covers stock and cut requests against the no-sidecar and always-on runs on the reproducible route, beside each
   other, under DFlash2, after a restart with saved scores, with raw and templated requests of the same tokens sharing
-  no cached state, and checks the reported score against the scoring Engine's hidden states.
+  no cached state, and a continued conversation cut at admission by its first turn (sticky). It checks the reported
+  score against the scoring Engine's hidden states (scored stock under the option), the refusals without a gate and
+  with `--lossless`, and on the default route the pair-call probe and an 80-turn prompt (one call split after its
+  64th turn end). All pass (Dense8, INT8 KV, RTX 5090, 2026-12-05). `ablate_real`, `prefix_cache_real`,
+  `resume_cold_real`, `prefill_group_real` and `preemption_real` pass too.
 - **Open**:
   - The costs above are not measured.
   - No fitted sidecar.
-  - Sticky conversations are exercised by the table's semantics only (the synthetic gate fires on every turn of its
-    form).
+  - Not exercised: a media prompt through a cut restart, a pause or Replay of a cut request, the restart's KV-shortage
+    fallback, and forced (control) tokens on a cut lane.
 
 ## 16. Feature parity with Qwen3.8-27B (R1)
 
