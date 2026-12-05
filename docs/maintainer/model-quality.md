@@ -2018,3 +2018,23 @@ against 303.6 / 490.2 / 1,115.3 (RTX 5090); Dense8, INT8 KV, 16 x (512 + 256): p
 (one request) and 2.0 % (four) faster, with the same rounds and accepted drafts. The model-level prefill and decode arms
 against the stored references and the golden reproducible hashes have not been run for it (owed with the postponed
 quality runs).
+
+**Qwen4-35B-A3B BF16 prompt experts (2026-12-05).** The reproducible route's prompt class (and `--a16-activations`'
+prompts) runs the routed and shared experts of every prefill call on BF16 tensor cores (`WideA16::kBf16`,
+`ops/offloaded_sparse_moe/cuda/wide_expert_b16.cu`; qwen4_35b_a3b-design.md §9.4) in place of the exact integer
+limbs: x and h as stored, each weight exactly c · S in BF16, one FP32 chain per output over K's 16-element blocks in
+order, y = bf16(acc · 2^10 · α). Every job of a prompt call takes it, whatever its column count, so the route stays
+deterministic and request-invariant; a prompt token's bits now differ from the limb route's (FP32 sums instead of the
+exact sum rounded once) and from the same position computed by decode, which the prefix cache already keeps apart
+(only prefill-computed state on the chunk grid without free cache resume). Decode, verification and `--lossless` are
+unchanged. Oracle (`infernix_offloaded_moe_b16_test`, 32 experts of skewed popularity, top 8, the shared expert as the
+call's last job, 9 to 16,384 columns, 224 sampled entries a call against FP64 sums over independently decoded
+weights): h within 0.23-0.39 of 2^-6 max |h|; every output within 0.999 of half a BF16 ulp + (K/16 + 5) 2^-23
+Σ|w h| over the route's own h; RMS error against the FP64 chain 0.955-1.000x the exact route's (the CPU engine's bits);
+the same bits on a rerun, with every record staged, and for a column in sub-calls of 1, 5 and 24 columns (4,096 and
+16,384); an Inf column's outputs the canonical NaN, the others unchanged. Op bench (RTX 5090, one layer's routed
+experts in frames, 256 experts top 8, indicative): 4,096 columns 2,334-2,346 → 1,454-1,462 µs, 16,384 8,289-8,299 →
+5,120-5,123 µs, 256 486-487 → 374 µs, 9 77-88 → 67 µs; end to end (`infernix_bench`, Dense8, INT8 KV, DFlash2
+auto, `--a16-activations`, two runs each, untimed GPU) pp4096 15,935-15,949 → 18,841-18,853 tok/s, pp16384
+15,749-15,763 → 18,364-18,367; `--reproducible` (no drafter) pp4096 18,951 tok/s, the BF16 route's rate. The model-level arms (prefill and decode against the lossless
+reference, the golden reproducible hashes) are owed.

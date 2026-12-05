@@ -178,7 +178,8 @@ __device__ __forceinline__ const std::uint8_t* host_record(const MoeExpertSource
 // expert can have more than eight columns); moe_experts and moe_experts_cpu_wait decide it
 // identically.
 bool forked(const MoeExpertSource& source, std::int32_t max_jobs, std::int32_t columns) {
-    return source.fork_stream != nullptr && source.staging_slots > 0 &&
+    // The BF16 prompt route runs its own serial passes (moe_experts).
+    return source.fork_stream != nullptr && source.staging_slots > 0 && source.wide_a16 != moe::WideA16::kBf16 &&
            max_jobs <= std::min(source.staging_slots, 512) && moe::route_width(source, columns) <= moe::kMaxColumns;
 }
 
@@ -3297,7 +3298,8 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
 
 bool moe_experts_prepares(const Tensor& x, const MoeExpertSource& source, std::int32_t max_jobs, void* workspace,
                           const Tensor& outputs) {
-    if (source.wide_a16 == moe::WideA16::kLossless) { return false; }
+    // The lossless route encodes inside its passes; the BF16 prompt route reads x as given.
+    if (source.wide_a16 == moe::WideA16::kLossless || source.wide_a16 == moe::WideA16::kBf16) { return false; }
     return prepares_x(x, source, moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], x.ne[1],
                                                                      source.activation, source.wide_a16));
 }
@@ -3306,7 +3308,8 @@ void moe_experts_prepare(const Tensor& x, const MoeExpertSource& source, std::in
                          const Tensor& outputs, cudaStream_t stream) {
     require(contiguous(x, DType::BF16) && contiguous(outputs, DType::BF16) && max_jobs > 0,
             "experts prepare needs BF16 x and outputs and jobs");
-    if (source.wide_a16 == moe::WideA16::kLossless) { return; } // the lossless route encodes inside its passes
+    // The lossless route encodes inside its passes; the BF16 prompt route reads x as given.
+    if (source.wide_a16 == moe::WideA16::kLossless || source.wide_a16 == moe::WideA16::kBf16) { return; }
     const auto layout = moe::wide::carve_experts_workspace(workspace, source.shape, max_jobs, outputs.ne[1], x.ne[1],
                                                            source.activation, source.wide_a16);
     prepare_x(x, source, max_jobs, layout, stream);
@@ -3382,6 +3385,7 @@ bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns) {
     MoeExpertSource own = source;
     own.route_columns   = 0; // the predicates below read `columns` itself
     if (columns <= moe::kMaxColumns || own.wide_a16 == moe::WideA16::kLossless) { return false; } // no wide job
+    if (own.wide_a16 == moe::WideA16::kBf16) { return false; } // one arithmetic for every job at every width
     const bool ggml = ggml_bank(own);
     // Every job of a call of at most 128 columns on the 8-bit kernels, a narrower call's too.
     if (nvfp4_a8_call(own, columns) || (ggml && a8_call(own, columns) && !a8_wide_call(own, columns))) { return false; }
@@ -3481,6 +3485,30 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     if (source.wide_a16 == moe::WideA16::kLossless) {
         require(!cpu && source.landing_slots == 0, "the lossless route computes every expert on the GPU, in serial passes");
         lossless_experts(x, dispatch, source, top_k, max_jobs, layout, fetch, outputs, stream);
+        return;
+    }
+    if (source.wide_a16 == moe::WideA16::kBf16) {
+        // The BF16 prompt route (wide_expert_b16.cu): every job on BF16 tensor cores, whatever its column count, in
+        // serial passes over records read from frames or staged (no staging overlap, fork or landing: the same bits).
+        // A CPU-served or fetched miss would take another arithmetic.
+        require(!cpu && fetch == nullptr, "experts: the BF16 prompt route computes every expert on the GPU from frames "
+                                          "or staging (no CPU or fetch channel)");
+        const int b16_pass_jobs =
+            source.staging_slots > 0
+                ? std::min(source.one_pass ? static_cast<int>(max_jobs) : source.staging_slots, kMaxPassJobs)
+                : static_cast<int>(max_jobs);
+        const moe::wide::Call call =
+            moe::wide::prepare(x, dispatch, source, top_k, max_jobs, b16_pass_jobs, layout, outputs, stream);
+        MoeExpertSource unlanded = source;
+        unlanded.landing         = nullptr;
+        unlanded.landing_slots   = 0;
+        for (int base = 0; base < max_jobs; base += b16_pass_jobs) {
+            const int jobs = std::min(b16_pass_jobs, static_cast<int>(max_jobs) - base);
+            CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
+                                            stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
+                                            StageBytes{}));
+            moe::wide::run_pass(call, base / b16_pass_jobs, stream);
+        }
         return;
     }
     // An NVFP4 W4A16 bank's call on the 8-bit route (NarrowA16::kA8): every job on the 8-bit kernels, so neither

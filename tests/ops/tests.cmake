@@ -124,6 +124,13 @@ infernix_add_family_op_test(infernix_offloaded_moe_a4_residual_geometries_test F
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_a4_residual_geometries.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_offloaded_moe_a4_residual_geometries_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The 16-bit experts' BF16 prompt route (WideA16::kBf16) at the Qwen4-35B-A3B geometry, 9 to 16,384 columns: h and
+# outputs against the FP64 expert oracle, RMS against the exact route's, repeat and staging determinism, a column's bits
+# in sub-calls of 1-24 columns, and a non-finite column.
+infernix_add_family_op_test(infernix_offloaded_moe_b16_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_b16.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_offloaded_moe_b16_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 # CSF host records (csf_record.h): compression to a well-formed table and expansion back to the record's bytes on the
 # host (also in place), on the GPU chunk by chunk (mapped host or device sources) and in place in device memory, both
 # geometries, realistic / outlier / raw / constant / mixed scales.

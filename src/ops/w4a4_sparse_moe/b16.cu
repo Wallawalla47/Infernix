@@ -23,6 +23,7 @@
 #include "core/device.h"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/offloaded_sparse_moe/cuda/nvfp4_bf16_weights.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.cuh"
 #include "ops/w4a4_sparse_moe/expert_math.cuh"
 #include "ops/w4a4_sparse_moe/prompt_route.h"
@@ -76,18 +77,9 @@ using WideShape = Shape<64, 16, 4, 1>;
 // Few columns: 16 columns x 128 rows, two CTAs an SM, 6 stages in flight a CTA (a narrow call waits on fills, not MMAs).
 using NarrowShape = Shape<16, 8, 6, 2>;
 
-__device__ __forceinline__ unsigned mul_bf16x2(unsigned a, unsigned b) {
-    unsigned d;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
-    return d;
-}
-
-// The exact BF16 weights c * S * 2^-10 of the codes of a pair of elements: `codes` holds an E2M1 code in the low 4 bits of
-// each 16-bit half. Bits 0-2 of a code land on bits 6-8 of its half (as a BF16 exponent/mantissa field: c * 2^-126),
-// bit 3 (the sign) on bit 15; the 2^-126 and 2^-10 are in `scale`'s factor (S * 2^116).
-__device__ __forceinline__ unsigned pair_weights(unsigned codes, unsigned scale) {
-    return mul_bf16x2((codes * 0x1040U) & 0x81C081C0U, scale);
-}
+// The exact BF16 weights c * S * 2^-10 of a pair of codes (nvfp4_bf16_weights.cuh, shared with offloaded_sparse_moe's
+// 16-bit prompt experts).
+using ::infernix::ops::offloaded_moe::bf16w::pair_weights;
 
 struct B16Call {
     const std::int32_t* entries;
@@ -134,8 +126,7 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(con
         cta_mbarrier_fence_init();
     }
     for (int w = static_cast<int>(threadIdx.x); w < 256; w += S::kThreads) {
-        const unsigned bits  = canon::f32_bits(static_cast<float>(canon::e4m3_scaled(static_cast<unsigned>(w))) * 0x1p107F) >> 16;
-        shared.scaled[w] = bits | (bits << 16);
+        shared.scaled[w] = ::infernix::ops::offloaded_moe::bf16w::scale_splat(static_cast<unsigned>(w));
     }
     __syncthreads();
 

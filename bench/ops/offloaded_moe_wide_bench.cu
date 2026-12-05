@@ -18,7 +18,8 @@
 //            (the cold-layer case, bound by the staging copy).
 // The FLOP figure counts the wide entries' gate/up and down products only. --activation a16 gives
 // the experts W4A16 arithmetic (no input scales, design §16.2.1); a16x2 and a16x3 run their wide calls
-// on the two- and three-term A4 fast paths (design §19.3.23), at either geometry; a8 runs them on
+// on the two- and three-term A4 fast paths (design §19.3.23), at either geometry; a16b runs every job of the call on
+// the BF16 prompt route (WideA16::kBf16, the 35B geometry only; frames or staging, no overlap); a8 runs them on
 // --a8-activations (NarrowA16::kA8 with WideA16::kA8: calls of at most 128 columns on the 8-bit narrow
 // kernels, wider calls' wide experts on the 8-bit grouped GEMM); --narrow a4r (with a W4A16 activation,
 // Flash-Next geometry only) runs the experts of at most eight columns on expert-a4-residual-decode's
@@ -28,7 +29,7 @@
 // Decode shapes: --tokens 1,2,4,8 --cold (one call is a layer's routed experts of one decode or MTP round).
 //
 //   infernix_offloaded_moe_wide_bench [--tokens 64,256,1024,4096] [--placement frames|staged|both]
-//                                   [--activation a4|a16|a16x2|a16x3|a8] [--narrow exact|a4r] [--cold] [--warmup 3]
+//                                   [--activation a4|a16|a16b|a16x2|a16x3|a8] [--narrow exact|a4r] [--cold] [--warmup 3]
 //                                   [--repeat 10] [--seed N]
 //                                   [--columns-per-expert C] [--split-scales] [--geometry flash-next|122b|35b]
 //                                   [--bank nvfp4|ggml] [--formats iq3_s,iq4_nl] [--ggml-wide exact|bf16|a8]
@@ -172,13 +173,14 @@ Options parse_options(int argc, char** argv) {
             options.repeat = std::stoi(value());
         } else if (arg == "--activation") {
             const std::string v = value();
-            if (v != "a4" && v != "a16" && v != "a16x2" && v != "a16x3" && v != "a8") {
-                throw std::invalid_argument("--activation takes a4, a16, a16x2, a16x3 or a8");
+            if (v != "a4" && v != "a16" && v != "a16b" && v != "a16x2" && v != "a16x3" && v != "a8") {
+                throw std::invalid_argument("--activation takes a4, a16, a16b, a16x2, a16x3 or a8");
             }
             options.a16      = v != "a4";
             options.wide_a16 = v == "a16x2"   ? moe::WideA16::kA4Residual
                                : v == "a16x3" ? moe::WideA16::kA4Residual3
                                : v == "a8"    ? moe::WideA16::kA8
+                               : v == "a16b"  ? moe::WideA16::kBf16
                                               : moe::WideA16::kExact;
             if (v == "a8") { options.narrow_a16 = moe::NarrowA16::kA8; }
         } else if (arg == "--narrow") {
@@ -583,6 +585,7 @@ const char* wide_name(moe::WideA16 wide) {
     case moe::WideA16::kGgmlBf16: return "ggml-bf16";
     case moe::WideA16::kA8: return "a8";
     case moe::WideA16::kLossless: return "lossless";
+    case moe::WideA16::kBf16: return "bf16";
     default: return "exact";
     }
 }

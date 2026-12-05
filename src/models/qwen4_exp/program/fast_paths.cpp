@@ -837,10 +837,15 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // nowhere: it decoded slower than the default route (FP4-Local -10.8 % in the 2026-10-25 pass, Dense8 -9..-10 %).
     // Qwen4-35B-A3B's experts run 16-bit activations too (RadixArk's static input scales unused by default), whatever
     // its dense format; its prompt calls take the wide two-term route at its registered geometry (2048 / 512). The
-    // narrow (decode) form is Flash-Next's geometry only.
+    // narrow (decode) form is Flash-Next's geometry only. --a16-activations there means 16-bit expert activations in
+    // both classes (qwen4_35b_a3b-design.md §9.4, plan row 8a), so the two-term prompt route does not apply under it.
+    // (Flash-Next's --a16-activations only runs W4A4 banks as 16-bit banks, where expert-a4-residual stays registered:
+    // qwen3_8-flash-next-design.md §16.2.1.)
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
-        if (!configuration.a4_experts && configuration.hidden == kQwen4MoeHidden) { return true; }
+        if (!configuration.a4_experts && configuration.hidden == kQwen4MoeHidden) {
+            return !options.expert_a16_activations;
+        }
         [[fallthrough]];
     case FastPath::ExpertA4ResidualDecode:
         return !configuration.a4_experts && configuration.hidden == kFlashNextHidden &&
@@ -960,6 +965,12 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
                                              (options.speculative.backend != SpeculativeBackend::None ||
                                               options.speculative.ngram_draft_tokens != 0)};
     for (const FastPath path : options.fast_path_candidates) {
+        if ((path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3) &&
+            out.configuration.hidden == kQwen4MoeHidden && options.expert_a16_activations) {
+            throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
+                                        ": --a16-activations runs Qwen4-35B-A3B's experts on 16-bit activations in "
+                                        "prompt and decode calls alike (no A4 terms)");
+        }
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
                                         " does not apply to " + describe(out.configuration));

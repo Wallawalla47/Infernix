@@ -307,7 +307,9 @@ struct MoeExpertSource {
     // (`--a8-activations` at prefill widths, LOSSY, opt-in; needs MoeGgmlBank::a8 for a GGUF bank or
     // NarrowA16::kA8 for an NVFP4 W4A16 bank): a call of more than 128 columns stays on the 8-bit activations,
     // its experts of at most kMaxColumns columns on the 8-bit narrow kernels (CPU-served misses on the CPU
-    // route's 8-bit functions) and its wider experts on int8 tensor-core tiles (offloaded_moe::WideA16).
+    // route's 8-bit functions) and its wider experts on int8 tensor-core tiles (offloaded_moe::WideA16). kBf16 (a prompt
+    // call of an NVFP4 W4A16 bank at offloaded_moe::b16_shape's geometry, no CPU or fetch channel): every job of the
+    // call, whatever its column count, on the BF16 prompt route (offloaded_moe::WideA16).
     offloaded_moe::WideA16 wide_a16 = offloaded_moe::WideA16::kExact;
     // W4A16 experts' narrow route (experts of at most kMaxColumns columns in the call): exact (default)
     // or expert-a4-residual-decode's two-term A4 with exact sums (offloaded_moe::NarrowA16; NVFP4 banks
@@ -425,7 +427,8 @@ struct MoeExpertSource {
 /// ggml-bf16-prefill's BF16 tiles from 512 columns, the 8-bit tiles), or a call of more than 128 columns leaving the
 /// 8-bit routes. A call over such a call's trailing columns then takes its routes (MoeDispatch::route_offsets,
 /// MoeExpertSource::route_columns) to give its entries the same bits. The exact wide routes (W4A16's limbs, the GGUF
-/// and block-FP8 integer tiles) give the narrow kernels' bits.
+/// and block-FP8 integer tiles) give the narrow kernels' bits; the BF16 prompt route (WideA16::kBf16) gives every job
+/// one arithmetic at every width.
 [[nodiscard]] bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns);
 
 /// x: BF16 [H, T]. outputs: BF16 [H, k*T], column t*k + slot receives expert ids[slot, t]'s
