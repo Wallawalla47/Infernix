@@ -12,6 +12,8 @@
 //   (c) Stock and cut prefix-cache states never mix: the same tokens alternately raw (stock) and templated (cut) on
 //       one Engine keep their references' bits, each reusing only its own kind's state.
 //   Mixing: a cut and a stock request decoding in one batch (two lanes) each keep their reference.
+//   Restart: with --prefix-cache-file the turn scores come back with the cache, so a request a probe cut before the
+//       restart is cut at admission after it (no stock pass) and keeps the always-on sidecar's bits.
 //   The score: a request's reported gate score equals the FP64 sum over the BF16 hidden states the scoring Engine
 //   returns at its last user message's end (ScoreOptions::hidden_states_at_last_user_end), with the gate's rows and
 //   weights.
@@ -304,6 +306,27 @@ int main() {
             std::printf("    probes %llu, cuts %llu\n", static_cast<unsigned long long>(stats.ablation_gate_probes),
                         static_cast<unsigned long long>(stats.ablation_gate_cuts));
             check(stats.ablation_gate_cuts == 3 && stats.ablation_gate_probes == 5, "the counters: 5 gated requests, 3 cut");
+        }
+        {
+            // The turn scores saved with the prefix cache come back after a restart.
+            const std::filesystem::path file = g_dir / "prefix.cache";
+            Outcome before, after;
+            for (int start = 0; start < 2; ++start) {
+                std::printf("engine: --dynamic-ablation on with --prefix-cache-file (start %d)\n", start + 1);
+                infernix::EngineOptions options = engine_options(artifact, sidecar, true, 1);
+                options.context_cache.hybrid.persistent_file     = file;
+                options.context_cache.hybrid.persistent_identity = "dynamic-ablation";
+                infernix::Engine engine(options, infernix::test::engine_host());
+                (start == 0 ? before : after) = run(engine, single(false));
+                engine.stop();
+            }
+            describe("before the restart", before);
+            describe("after the restart", after);
+            check(before.gate && before.gate->cut && before.gate->stock_prefill_tokens > 0,
+                  "restart: the first start's probe cut the request");
+            check(after.gate && after.gate->cut && after.gate->stock_prefill_tokens == 0,
+                  "restart: the saved turn score cut the request at admission after the restart");
+            check(after.tokens == always["single off"].tokens, "restart: the request keeps the always-on sidecar's bits");
         }
         {
             std::printf("engine: causal scoring (the hidden states at the last user message's end)\n");
