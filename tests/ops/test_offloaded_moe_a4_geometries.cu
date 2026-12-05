@@ -4,10 +4,11 @@
 // below agrees with its qualified kernels. Through the layer route (moe_route at BF16 logits, moe_dispatch with the
 // shared expert as the call's last job, moe_experts) over 32 routed experts of skewed popularity (top 8) plus the
 // shared one, in the Qwen4Exp Program's resident mode (every record read in place from a device bank, no frame, no
-// staging slot), from frames and staged through 64 device slots: decode and verification calls of 1 to 8 columns (every
-// job on the tensor-core narrow kernels, or with a bank whose experts' gate and up scales differ in places on the
-// one-column kernels), and 24, 65, 160, 1,024, 4,096 and 16,384 columns (wide jobs on the grouped mxf4nvf4 GEMM beside
-// narrow jobs on the one-column kernels; from 4,096 columns the 64-token warp tiles).
+// staging slot), from frames and staged through 64 device slots: decode and verification calls of 1 to 8 columns, and
+// 24, 65, 160, 1,024, 4,096 and 16,384 columns (wide jobs on the grouped mxf4nvf4 GEMM, from 4,096 columns on the
+// 64-token warp tiles). Narrow jobs take the tensor-core narrow kernels (at 2048/512 in calls of any width, at
+// Flash-Next's in calls of at most 8 columns, the one-column kernels beside wide jobs); a bank whose experts' gate and
+// up scales differ in places takes the one-column kernels at every width.
 //
 // Oracle: each expert's records decoded independently (doubled E2M1 code times the scaled E4M3 block scale, the
 // rg16 unit layout read byte by byte), x and h quantized by the canonical A4 rule (canon::quantize_a4_block, ModelOpt's

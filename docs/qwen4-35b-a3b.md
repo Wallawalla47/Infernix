@@ -188,8 +188,9 @@ every decode and verification width computes a column alike.
   options refuse it) and is not combined with `--lossless --reference`. Its quality has not been measured on this
   model yet; the arithmetic is qualified kernel by kernel against an FP64 oracle. Measured per layer (op level, not end
   to end), its decode is 0-25 % slower than the default's 16 bits and its prompt calls are 3-9 % slower than the
-  default two-term route up to 1,024 columns and 13-18 % faster at 4,096-16,384. With it the request-coupling paths
-  above are not selected (they are registered for 16-bit experts), and an expert's arithmetic follows its column count
+  default two-term route up to 1,024 columns and 13-18 % faster at 4,096-16,384. With it the five request-coupling paths
+  above are not selected (they are registered for 16-bit experts: no two-row drafting rounds, no preemption, resumes
+  on the prefill-chunk grid only), and an expert's arithmetic follows its column count
   in a call (exact sums at up to 8 columns, FP32 tensor-core sums above).
 - `--a8-activations` finds no 8-bit route on this model.
 

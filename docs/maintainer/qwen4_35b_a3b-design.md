@@ -772,10 +772,14 @@ and battery.
     (1,024 / 3,072 / 6,144-token chunks give equal readouts), the
     reproducible half of `resume_cold` (resumed equals cold), `preemption`, the forward test's `--decode-widths`
     (every decode width 1-8 equals the solo row) and `--trim-last-layer` (every trimmed call equals the untrimmed).
-    Failed, each traced to the configuration's fast paths and not to the kernels: the default halves of `resume_cold`
-    and `prefix_cache` ("next-turn prefill") expect resumes off the chunk grid, which need `free-cache-resume`; the
-    35B's request-coupling paths are registered for 16-bit experts only, so with the option none is selected (adding
-    rows for 4-bit experts is the owner's call). The forward test's default check (600 random token ids: prefill's
+    Failed, consistent with the configuration's fast paths rather than the kernels: the default halves of
+    `resume_cold` and `prefix_cache` ("next-turn prefill") expect resumes off the chunk grid, which need
+    `free-cache-resume`. Every 35B row of the fast-path registry (`adaptive-speculation`, `dflash2-pairs`,
+    `dflash2-rows`, `free-cache-resume`, `preemption`, `expert-a4-residual`) names 16-bit experts, and selection needs
+    an exact configuration match, so with the option none is selected (adding rows for 4-bit experts is the owner's
+    call; the dense, GDN and head routes have no 35B fast path either way). The forward `--decode-widths` and
+    `--trim-last-layer` runs predate the move of wide calls' narrow jobs to the tensor-core kernels (same bits by the
+    op test and the bench hashes; not rerun at the model level). The forward test's default check (600 random token ids: prefill's
     top token against decode's) flips a near tie (top-2 0.13-0.16 apart): max |decode - prefill| 1.55 (INT8 KV) and
     1.64 (BF16) against the 16-bit default's 1.49 and 0.70, whose top token happened to agree.
   - **The checkpoint's input scales** (read from both artifacts' `expert_input_scales`, 40 layers x 256 experts):

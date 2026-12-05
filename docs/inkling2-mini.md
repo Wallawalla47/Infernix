@@ -133,7 +133,7 @@ once the model has loaded; `--plan` reports them without loading.
 | `--kv-capacity N` below `--max-context` | refused: the pool holds at least one request's whole context |
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |
 | `--rope-yarn-factor` other than 1 | refused at startup: the model has no RoPE and reaches its full context natively |
-| `--expert-a4-activations` | refused at startup (it belongs to one Qwen3.8-Flash-Next artifact) |
+| `--expert-a4-activations` | refused at startup (it belongs to Qwen3.8-Flash-Next's FP4-Local artifact and Qwen4-35B-A3B) |
 | `--cache-tool-hold-secs` | refused unless `0`: not built for this model |
 | `--device-snapshot-slots`, `--cache-host-state` other than `fp32`, `--host-context-mib 0` | refused: snapshots live in the Host tier, exactly. Use `--no-prefix-reuse` to turn the cache off |
 

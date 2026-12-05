@@ -2106,7 +2106,8 @@ void launch_expert_pass_a4r(const bf16* x, const MoeDispatch& dispatch, const Mo
 
 // One pass of the narrow kernels in the source's arithmetic, for a call of `columns` columns. W4A4
 // jobs of a bank whose experts share their gate and up input scales take the tensor-core narrow kernels in calls of
-// at most kMaxColumns (narrow_a4_mma.cuh; design §19.3.53 for the row pairs they replaced), else the one-column
+// at most kMaxColumns, and at Qwen4-35B-A3B's geometry in every call (narrow_a4_mma.cuh; design §19.3.53 for the row
+// pairs they replaced), else the one-column
 // kernels (one pass per column over the
 // staged weights); W4A16 jobs at Flash-Next's geometry the row-pair kernels in calls of at most kA16RowsMaxColumns
 // columns (narrow_rows_a16.cuh), the tensor-core narrow kernels in calls of at most kMaxColumns (narrow_a16_mma.cuh);
