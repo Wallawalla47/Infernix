@@ -145,9 +145,6 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || model.family == "qwen4-35b-a3b");
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    // Qwen4-35B-A3B has no 8-bit activation route yet (its experts' W4A8 kernels are qualified at Flash-Next's width
-    // only), so the Engine refuses the option there.
-    if (flag == "--a8-activations" && model.family == "qwen4-35b-a3b") { return false; }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).

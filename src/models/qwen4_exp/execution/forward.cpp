@@ -95,7 +95,7 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, A& work, c
         (void)out, (void)s, (void)routes;
         plan_scratch(work, p.is_ggml() ? ops::ggml_linear_workspace_bytes(x.ne[0], x.ne[1])
                                        : ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k,
-                                                                              p.policy, x.ne[1], x.ne[1]));
+                                                                              p.policy, x.ne[1], x.ne[1], routes));
     }
 }
 
@@ -1453,8 +1453,12 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
             // under A16Only, while Qwen4-35B-A3B's [12288,2048] parent (Qwen3.6-35B's routes) runs another reduction at
             // one column (DecodeR8Direct) than at 2-96 (split-K MMA), so a row decoded beside others changed its bits;
             // its column-invariant schedule is that split-K reduction at every width (its one-column instance at T=1).
+            // A prefill call under q8-dual-int8 / a8-activations keeps A16Only at every width: the route then serves
+            // all of a prompt's calls, so a token's bits do not depend on where its call starts.
+            const bool dual = eager_chunk_ && (ops::has_route(dense_routes(), ops::LinearRoutes::Q8DualInt8) ||
+                                               ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8));
             const ops::LinearPolicy policy =
-                T <= kInvariantCallColumns &&
+                !dual && T <= kInvariantCallColumns &&
                         ops::gdn_input_proj_column_invariant_route(p.projection.weight.qtype, p.projection.weight.n,
                                                                    p.projection.weight.k) &&
                         p.projection.weight.k != 2560
@@ -1465,7 +1469,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
             } else {
                 plan_scratch(a, ops::gdn_input_proj_workspace_capacity_bytes(p.projection.weight.qtype,
                                                                              p.projection.weight.n, p.projection.weight.k,
-                                                                             policy, T, T));
+                                                                             policy, T, T, dense_routes()));
             }
         } else {
             Tensor projected = a.alloc(DType::BF16, {C + VW, T});

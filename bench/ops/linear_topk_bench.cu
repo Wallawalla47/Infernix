@@ -153,10 +153,10 @@ int main(int argc, char** argv) {
                 std::printf(
                     "usage: %s [--profile all|q8-full|fp8-full|nvfp4-full|q4-optimized|q8-screened|fp8-screened|"
                     "nvfp4-screened] "
-                    "[--hidden 5120|2560] "
+                    "[--hidden 5120|2560|2048] "
                     "[--columns U,...] [--warmup N] [--repeat N]\n"
-                    "  --hidden: the head width, Qwen3.8-27B's 5120 (default) or Qwen3.8-Flash-Next's 2560\n"
-                    "            (q8-full and q4-optimized).\n",
+                    "  --hidden: the head width, Qwen3.8-27B's 5120 (default), Qwen3.8-Flash-Next's 2560 or\n"
+                    "            Qwen4-35B-A3B's 2048 (q8-full and q4-optimized).\n",
                     argv[0]);
                 return 0;
             }
@@ -185,7 +185,9 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("unknown option: " + flag);
         }
         if (warmup < 0 || repeat < 1) throw std::invalid_argument("invalid timing counts");
-        if (hidden != 5120 && hidden != 2560) throw std::invalid_argument("--hidden must be 5120 or 2560");
+        if (hidden != 5120 && hidden != 2560 && hidden != 2048) {
+            throw std::invalid_argument("--hidden must be 5120, 2560 or 2048");
+        }
         std::vector<Profile> profiles;
         if (profile == "all")
             profiles = hidden == 5120 ? std::vector{Profile::Q8, Profile::Fp8, Profile::Nvfp4, Profile::Q4,

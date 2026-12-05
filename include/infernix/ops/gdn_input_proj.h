@@ -110,13 +110,17 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
  * F16Accumulate first where both are set; include/infernix/ops/linear.h) at the same widths, so qkv and
  * z still hold the bits of linear's rows under the same flags; every other parent ignores
  * Fp8A8PairBlock32, and LinearRoutes::Q8SlicedK acts as in the routes overload below.
+ * The Q8 [12288,2048] parent (Qwen4-35B-A3B) takes LinearRoutes::Q8DualInt8 and Q8Int8 as linear does
+ * (any policy but A16ColumnInvariant): its activations encoded in the workspace, whose bytes the query
+ * reports under those `routes`.
  * The convenience overload selects A16Only and requires no
  * transient workspace.
  */
 [[nodiscard]] std::size_t
 gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
                                         std::int32_t input_rows, LinearPolicy policy,
-                                        std::int32_t min_tokens, std::int32_t max_tokens);
+                                        std::int32_t min_tokens, std::int32_t max_tokens,
+                                        LinearRoutes routes = LinearRoutes::Exact);
 
 void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
                     LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream,

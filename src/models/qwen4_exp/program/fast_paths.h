@@ -104,9 +104,17 @@ struct A8Routes {
     bool ggml_dense_prefill = false;
     bool mxfp8_dense        = false;
     bool experts_prefill    = false;
+    // Prefill calls: Qwen4-35B-A3B's wide Q8 dense projections with one int8 code per value
+    // (ops::LinearRoutes::Q8Int8, ahead of q8-dual-int8's two).
+    bool q8_dense_prefill   = false;
+    // Prefill calls: Qwen4-35B-A3B's NVFP4 W4A16 experts on expert-a4-residual's two A4 terms per activation (the
+    // 8-bit class; ops::offloaded_moe::WideA16::kA4Residual), where no expert-a4-residual path already gives them
+    // terms: the BF16 bit-exact artifact's default runs them on 16-bit activations (BF16 tensor cores).
+    bool a4r_experts_prefill = false;
 
     [[nodiscard]] bool any() const noexcept {
-        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill;
+        return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
+               q8_dense_prefill || a4r_experts_prefill;
     }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;
@@ -116,7 +124,8 @@ struct A8Routes {
 
 // The routes of a configuration whose routed experts' gate/up plane is `expert_format`, with `ggml_projections`
 // GGUF dense projections; `expert_a4_narrow`: expert-a4-residual-decode is selected (its two A4 terms keep the
-// W4A16 experts' narrow calls).
+// W4A16 experts' narrow calls). (--a16-activations, which keeps Qwen4-35B-A3B's experts on 16-bit activations in both
+// call classes, refuses --a8-activations.)
 [[nodiscard]] A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType expert_format,
                                             std::size_t ggml_projections, bool expert_a4_narrow) noexcept;
 // The same for a model's configuration (its stored formats) beside its selected fast paths.

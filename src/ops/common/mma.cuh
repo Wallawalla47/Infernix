@@ -111,6 +111,15 @@ __device__ __forceinline__ void mma_s8s8_k32_zero(int& d0, int& d1, int& d2, int
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
 
+// D = A B with signed A bytes and unsigned B bytes (no accumulator input): the low limb of the q8-dual-int8 GEMM.
+__device__ __forceinline__ void mma_s8u8_k32_zero(int& d0, int& d1, int& d2, int& d3, unsigned a0, unsigned a1,
+                                                  unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+}
+
 __device__ __forceinline__ void mma_u8s8_k32(int& c0, int& c1, int& c2, int& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "

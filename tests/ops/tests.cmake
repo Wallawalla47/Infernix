@@ -158,6 +158,13 @@ infernix_add_family_op_test(infernix_fp8_row_f32_test FAMILY projection
 infernix_add_family_op_test(infernix_rg16_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rg16_linear.cu"
   LIBRARIES infernix_ops)
+# The q8-dual-int8 GEMM (Q8G32 weights x two int8 limbs a value, and the one-limb 8-bit form) at Qwen4-35B-A3B's dense
+# prefill shapes: outputs against FP64 sums over independently decoded weights, accuracy against the current Q8 route,
+# token invariance across sub-calls, non-finite tokens; --bench times it against the row-split ring.
+infernix_add_family_op_test(infernix_q8_dual_int8_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_dual_int8.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_dual_int8_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 # GGUF block projections against an independent exact oracle (every ggml format, K, width).
 infernix_add_family_op_test(infernix_ggml_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear.cpp"

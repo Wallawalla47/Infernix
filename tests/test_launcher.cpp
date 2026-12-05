@@ -513,7 +513,14 @@ void test_library() {
                   "the 35B offers its checkpoint's W4A4 experts as an opt-in");
             check(supports_option(q35_model, "--a16-activations"),
                   "the 35B takes --a16-activations (16-bit prompt experts in place of the two-term default)");
-            check(!supports_option(q35_model, "--a8-activations"), "the 35B's W4A8 expert route is not built");
+            check(supports_option(q35_model, "--a8-activations"),
+                  "the Dense8 35B offers --a8-activations (its wide Q8 dense projections in prefill)");
+            ScannedModel bitexact = q35_model;
+            bitexact.name      = "Qwen4-35B-A3B-NVFP4-Infernix";
+            bitexact.file_name = "q35-bitexact.infernix";
+            bitexact.recipe.reset();
+            check(supports_option(bitexact, "--a8-activations"),
+                  "the bit-exact 35B offers --a8-activations (its prompt experts on two A4 terms)");
             check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
                   "the 35B takes the Qwen4Exp options");
         }

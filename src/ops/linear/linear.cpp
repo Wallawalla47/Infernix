@@ -14,6 +14,7 @@
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_dispatch.h"
+#include "ops/linear/q8/q8_dual_int8_ops.h"
 #include "ops/linear/qsa_group.h"
 
 #include <cstdint>
@@ -101,6 +102,13 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q6_dispatch(x, w, out, policy, stream);
         return;
     case QType::Q8_G32_FP16:
+        // q8-dual-int8 / a8-activations: an admitted problem's activations encoded in the workspace, any width.
+        if (const int limbs = detail::q8_dual_int8_limbs(routes);
+            limbs != 0 && workspace != nullptr && !column_invariant(policy) &&
+            detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1])) {
+            detail::q8_dual_int8_linear(x, w, out, limbs, *workspace, stream);
+            return;
+        }
         detail::q8_dispatch(x, w, out, policy, routes, stream);
         return;
     case QType::BF16:
@@ -165,7 +173,7 @@ std::size_t linear_fp8_a8_pair_block32_workspace_bytes(std::int32_t input_rows, 
 
 std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
                                             std::int32_t input_rows, LinearPolicy policy,
-                                            std::int32_t min_tokens, std::int32_t max_tokens) {
+                                            std::int32_t min_tokens, std::int32_t max_tokens, LinearRoutes routes) {
     validate_linear_policy(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("linear workspace: invalid token interval");
@@ -195,7 +203,11 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::Q8_G32_FP16:
         (void)detail::select_q8_launch(output_rows, input_rows, min_tokens, policy, LinearRoutes::Exact);
         (void)detail::select_q8_launch(output_rows, input_rows, max_tokens, policy, LinearRoutes::Exact);
-        return 0;
+        // The encoded activations of q8-dual-int8 / a8-activations (the padded K of a Q8 matrix is K rounded up to
+        // 128; the admitted problems have none).
+        return column_invariant(policy) ? 0
+                                        : detail::q8_dual_int8_workspace_bytes(output_rows, input_rows, input_rows,
+                                                                               max_tokens, routes);
     case QType::BF16:
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);

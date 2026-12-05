@@ -11,6 +11,7 @@
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_plan.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_kernels.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_plan.h"
+#include "ops/linear/q8/q8_dual_int8_ops.h"
 #include "ops/linear/q8/q8_shapes.h"
 #include "ops/linear/fp8/fp8_geometry.h"
 #include "ops/linear/fp8/fp8_format.h"
@@ -449,6 +450,12 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     require_matrix(z, kZRows, cols, "z");
     require_single_parent_nonoverlap(x, qkv, z);
     require_q8_rowsplit(weight, kRows, "query/key/value/z weight");
+    // q8-dual-int8 / a8-activations (Qwen4-35B-A3B's prefill calls): the activations encoded in the workspace.
+    if (const int limbs = detail::q8_dual_int8_limbs(routes);
+        limbs != 0 && workspace != nullptr && !column_invariant(policy) && lora == nullptr) {
+        detail::q8_dual_int8_gdn_input(x, weight, qkv, z, limbs, *workspace, stream);
+        return;
+    }
     detail::q8_gdn_input_dispatch(x, weight, qkv, z, stream, column_invariant(policy));
 }
 
@@ -893,7 +900,7 @@ bool gdn_input_proj_column_invariant_route(QType parent_qtype, std::int32_t pare
 std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
                                                     std::int32_t input_rows, LinearPolicy policy,
                                                     std::int32_t min_tokens,
-                                                    std::int32_t max_tokens) {
+                                                    std::int32_t max_tokens, LinearRoutes routes) {
     validate_policy(policy, parent_qtype);
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
@@ -926,7 +933,10 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
             {input_rows, 8192, 4096, parent_rows, input_rows, min_tokens}, column_invariant(policy));
         (void)detail::q8_gdn_input_resolve_plan(
             {input_rows, 8192, 4096, parent_rows, input_rows, max_tokens}, column_invariant(policy));
-        return 0;
+        // q8-dual-int8 / a8-activations: the encoded activations.
+        return column_invariant(policy)
+                   ? 0
+                   : detail::q8_dual_int8_workspace_bytes(parent_rows, input_rows, input_rows, max_tokens, routes);
     }
     throw std::invalid_argument("gdn_input_proj workspace: unsupported parent profile");
 }

@@ -94,6 +94,16 @@ enum class LinearRoutes : std::uint16_t {
     /// reproducible route; it takes precedence over GgmlBf16Wide where both are set, and is independent of
     /// GgmlA8 (which decides the calls of 1-31 columns).
     GgmlA8Wide = 512,
+    /// q8-dual-int8: Q8 projections of an admitted problem (ops/linear/q8/q8_dual_int8_ops.h: K >= 2,048 and
+    /// N >= 1,024) on int8 tensor cores with each activation encoded per 32 values of K as a 16-bit fixed point under
+    /// a power-of-two scale (two int8 limbs: exact for values within 2^8 of the group's largest), each group's exact
+    /// integer sum times its weight scale into an FP32 chain; a column's bits do not depend on the call. The caller
+    /// sets it on prefill calls only; it needs the workspace linear_workspace_capacity_bytes reports under it.
+    Q8DualInt8 = 1024,
+    /// a8-activations on Q8 projections (the same problems): one int8 limb per value (8-bit codes per 32 values
+    /// under a power-of-two scale). LOSSY and opt-in, never on the reproducible route; it takes precedence over
+    /// Q8DualInt8 where both are set.
+    Q8Int8 = 2048,
 };
 
 [[nodiscard]] constexpr LinearRoutes operator|(LinearRoutes a, LinearRoutes b) noexcept {
@@ -105,7 +115,7 @@ enum class LinearRoutes : std::uint16_t {
 }
 
 [[nodiscard]] constexpr bool valid_linear_routes(LinearRoutes routes) noexcept {
-    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{1023}) == 0;
+    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{4095}) == 0;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {
@@ -145,14 +155,16 @@ enum class LinearRoutes : std::uint16_t {
 
 /**
  * Returns the caller-owned transient capacity required by Linear for every T in the inclusive
- * `[min_tokens,max_tokens]` interval. Invalid registered profiles, policies, or intervals throw;
- * a legal route that requires no transient storage returns zero.
+ * `[min_tokens,max_tokens]` interval under `routes` (the encoded activations of Q8DualInt8 / Q8Int8).
+ * Invalid registered profiles, policies, or intervals throw; a legal route that requires no transient
+ * storage returns zero.
  */
 [[nodiscard]] std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
                                                           std::int32_t input_rows,
                                                           LinearPolicy policy,
                                                           std::int32_t min_tokens,
-                                                          std::int32_t max_tokens);
+                                                          std::int32_t max_tokens,
+                                                          LinearRoutes routes = LinearRoutes::Exact);
 
 /**
  * Whether the problem registers a dedicated column-invariant route. Without one,

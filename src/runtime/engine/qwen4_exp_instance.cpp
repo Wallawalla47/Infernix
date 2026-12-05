@@ -377,8 +377,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (options.a8_activations && !a8.any()) {
         throw std::invalid_argument(
             "--a8-activations: no 8-bit activation route applies to this artifact (it covers a GGUF import's dense "
-            "projections and GGUF or NVFP4 W4A16 experts in decode and prefill, and MXFP8 dense projections in "
-            "prefill)");
+            "projections and GGUF or NVFP4 W4A16 experts in decode and prefill, and MXFP8 dense projections and "
+            "Qwen4-35B-A3B's Q8 dense projections and 16-bit-activation experts in prefill)");
     }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
@@ -1120,6 +1120,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                      : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
                      : routes.expert_b16_prompt    ? ";prompt_experts=b16"
                                                    : ";prompt_experts=a16";
+        // The Q8 dense projections' prompt arithmetic (Qwen4-35B-A3B Dense8): q8-dual-int8's two int8 limbs or
+        // --a8-activations' one change prompt-computed state against the exact route.
+        signature += ops::has_route(routes.prefill_routes, ops::LinearRoutes::Q8Int8)       ? ";prompt_dense=q8i8"
+                     : ops::has_route(routes.prefill_routes, ops::LinearRoutes::Q8DualInt8) ? ";prompt_dense=q8dual"
+                                                                                             : ";prompt_dense=exact";
         // The grid this Program's resumes sit on: 1 with free cache resume, else the prefill chunk it fitted to its
         // expert cache at this launch (EngineOptions::prefill_chunk is only the request). A file saved under another
         // grid holds taps whose state came from calls of another width, which this launch's cold prefill would not
