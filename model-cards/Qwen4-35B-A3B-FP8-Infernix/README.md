@@ -33,7 +33,9 @@ tags:
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) from commit
 > [`f07ff163c`](https://github.com/Wallawalla47/Infernix/commit/f07ff163c) (2026-12-05) or later, which added its FP8
-> Qwen4-35B-A3B support. Older builds refuse the artifact at startup.
+> Qwen4-35B-A3B support. Older builds refuse the artifact at startup. The faster prompt route (`expert-fp8-pair`)
+> and `--a8-activations` came with [`82581da76`](https://github.com/Wallawalla47/Infernix/commit/82581da76)
+> (2026-12-05); builds between the two run every prompt on exact expert sums.
 
 Qwen's official FP8 checkpoint of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
 [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), packed for
