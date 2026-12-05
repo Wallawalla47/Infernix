@@ -460,10 +460,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         program_options.resident_vision_window_bytes = resident_vision_window(plan, options.max_context);
     }
     // The speculative rounds of several rows size the verification buffers (verify_rows, verify_columns), so the
-    // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and, with
-    // resident experts, DFlash2's rounds of up to four rows (dflash2-rows).
+    // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and DFlash2's
+    // rounds of several rows (dflash2-rows: up to four rows with resident experts, seven with offloaded ones).
     program_options.pair_speculation = fast.selected(FastPath::AdaptiveSpeculation) || fast.selected(FastPath::DFlash2Pairs);
-    program_options.row_speculation  = resident_experts && fast.selected(FastPath::DFlash2Rows);
+    program_options.row_speculation  = fast.selected(FastPath::DFlash2Rows);
     program_options.causal_scoring  = options.purpose == EnginePurpose::CausalScoring;
     program_options.prefill_chunk   = options.prefill_chunk;
     // The lossless route reads its experts through serial staging passes: no prefill stream, layer

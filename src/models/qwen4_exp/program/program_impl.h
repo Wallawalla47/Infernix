@@ -1094,20 +1094,20 @@ public:
     static bool pair_rounds(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         return d.max_width > 1 && o.pair_speculation && lanes >= 2 && (d.mtp || d.dflash2);
     }
-    // dflash2-rows (row_speculation, DFlash2 on resident experts): rounds of two to rows_max_rows() rows within
-    // rows_max_columns() columns, in place of pair rounds.
+    // dflash2-rows (row_speculation, DFlash2): rounds of two to rows_max_rows() rows within rows_columns() columns, in
+    // place of pair rounds.
     static bool row_rounds(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
-        return d.max_width > 1 && o.row_speculation && o.resident_experts && d.dflash2 && lanes >= 2;
+        return d.max_width > 1 && o.row_speculation && d.dflash2 && lanes >= 2;
     }
     static std::int32_t verify_rows(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         if (d.max_width <= 1) { return 0; }
-        if (row_rounds(o, d, lanes)) { return std::min(lanes, rows_max_rows()); }
+        if (row_rounds(o, d, lanes)) { return std::min(lanes, rows_max_rows(o.resident_experts)); }
         return pair_rounds(o, d, lanes) ? 2 : 1;
     }
     static std::int32_t verify_columns(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         if (d.max_width <= 1) { return 0; }
         const std::int32_t drafts = d.mtp ? d.mtp_k : d.dflash_k;
-        const std::int32_t rounds = row_rounds(o, d, lanes)    ? rows_max_columns()
+        const std::int32_t rounds = row_rounds(o, d, lanes)    ? rows_columns(verify_rows(o, d, lanes))
                                     : pair_rounds(o, d, lanes) ? 2 * (1 + std::min(kPairMaxDrafts, drafts))
                                                                : 0;
         return std::max(d.max_width, rounds);
@@ -3148,9 +3148,9 @@ public:
         // - otherwise two or more rows decode plain (one draft each measured slower at four rows).
         // A plain round's W = 1 catch-up keeps each drafter current.
         // DFlash2 rounds of three or four rows at one shared length lost on offloaded experts (4 rows 0.78x, removed
-        // 2026-10-28). With resident experts, dflash2-rows takes rounds of two to four rows (rows_ceiling, rows_width):
-        // a round of at most kRowsMaxColumns columns, its drafts per row chosen after the proposal, and a plain round
-        // without a proposal where the rows' recent rounds expect drafting not to pay (rows_propose).
+        // 2026-10-28). dflash2-rows takes rounds of two to rows_max_rows() rows (rows_ceiling, rows_width): a round of
+        // at most rows_columns() columns, its drafts per row chosen after the proposal, and a plain round without a
+        // proposal where the rows' recent rounds expect drafting not to pay (rows_propose).
         const bool rows_round = row_speculation_ && batch >= 2 && batch <= plan_.verify_rows;
         const bool pair_round = !rows_round && options_.pair_speculation && batch == 2 && (mtp_ || dflash2_);
         const std::int32_t pair_k = rows_round   ? (rows_propose(batch) ? rows_ceiling(batch) : 0)
@@ -8854,12 +8854,21 @@ private:
         if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }
-    // dflash2-rows (row_speculation_; DFlash2 on resident experts): rounds of two to rows_max_rows() rows, one proposal
-    // for every row and one verify call of at most rows_max_columns() columns. Qwen4-35B-A3B's rounds of n rows at W
-    // columns a row cost (Dense8, INT8 KV, sampled, ms a round from the rounds per wall second, 2026-12-04): 2 x 1 4.7,
-    // 2 x 2 6.4, 2 x 3 7.3, 3 x 1 6.0, 3 x 2 8.1, 4 x 1 6.2, 4 x 2 9.0, 8 x 1 8.9, but 3 x 3 11.7, 2 x 5 11.5,
-    // 4 x 3 13.6 and 8 x 2 17.4: past 8 columns a call leaves the narrow decode routes, so a round never takes more.
+    // dflash2-rows (row_speculation_; DFlash2): rounds of two to rows_max_rows() rows, one proposal for every row and
+    // one verify call of at most rows_columns() columns. Qwen4-35B-A3B's rounds of n rows at W columns a row cost (resident
+    // Dense8, INT8 KV, sampled, ms a round from the rounds per wall second, 2026-12-04): 2 x 1 4.7, 2 x 2 6.4, 2 x 3 7.3,
+    // 3 x 1 6.0, 3 x 2 8.1, 4 x 1 6.2, 4 x 2 9.0, 8 x 1 8.9, but 3 x 3 11.7, 2 x 5 11.5, 4 x 3 13.6 and 8 x 2 17.4: past
+    // 8 columns a call leaves the narrow decode routes, so a round of resident experts never takes more.
     static constexpr std::int32_t kRowsMaxColumns = 8;
+    // Offloaded experts (the FP8 artifact, own FP8 n-gram volume, INT8 KV, 16 segments of 512 + 256 tokens, sampled at
+    // temperature 1, wall seconds, A B B A, RTX 5090, 2026-12-05): against pair rounds and plain rounds of three or more
+    // rows, rounds of up to 8 columns took two lanes 4.3 %, three 17.5 % and four 15.8 % less time (greedy four lanes
+    // 19 %). One cap of 16 columns for every row count took six lanes 7.5 % less, but four lanes 1.3 % more than 8
+    // columns and eight 0.6 % more than plain rounds of eight rows. So up to four rows keep 8 columns and more rows take
+    // one draft a row: against rounds of up to four rows, five lanes 10.76-10.83 -> 10.14-10.15 s, six 10.19-10.21 ->
+    // 10.03-10.04; seven rows drafting against plain 10.14-10.16 -> 10.03-10.11; rounds of eight rows decode plain
+    // (eight lanes with rounds of up to six rows 9.79-9.80 s against 9.77-9.79 without dflash2-rows).
+    static constexpr std::int32_t kRowsOffloadedMaxRows = 7;
     // The rows state's bounds: rounds of up to 16 columns, so up to 8 rows of one draft each.
     static constexpr std::int32_t kRowsColumnLimit = 16;
     static constexpr std::int32_t kRowsRowLimit    = kRowsColumnLimit / 2;
@@ -8876,8 +8885,13 @@ private:
         }();
         return columns;
     }
-    // One draft a row at most beyond this many rows.
-    static std::int32_t rows_max_rows() noexcept { return rows_max_columns() / 2; }
+    // The most rows a rows round takes: resident experts rows_max_columns() / 2 (one draft a row at most beyond),
+    // offloaded experts kRowsOffloadedMaxRows.
+    static std::int32_t rows_max_rows(bool resident_experts) noexcept {
+        return resident_experts ? rows_max_columns() / 2 : std::max(rows_max_columns() / 2, kRowsOffloadedMaxRows);
+    }
+    // A round of `rows` rows' column cap: rows_max_columns(), and past rows_max_columns() / 2 rows one draft a row.
+    static std::int32_t rows_columns(std::int32_t rows) noexcept { return std::max(rows_max_columns(), 2 * rows); }
     // A row count whose rounds expect drafting not to pay (their long-run expected speed-up below kRowsGainFloor) drafts
     // every kRowsProbe-th round to re-measure. The speed-up's average is slow: a weight of 0.1 let a short run of
     // low-confidence rounds gate rounds of four rows, and with only a probe in 16 updating it, half of them stayed plain
@@ -8911,9 +8925,9 @@ private:
     std::int32_t rows_last_ = 0, rows_last_width_ = 0;
     bool rows_last_drafted_ = false;
 
-    // The most drafts a row of a round of `rows` rows verifies: rows_max_columns() / rows columns a row.
+    // The most drafts a row of a round of `rows` rows verifies: rows_columns(rows) / rows columns a row.
     [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept {
-        return std::max(0, std::min(neural_k(), rows_max_columns() / rows - 1));
+        return std::max(0, std::min(neural_k(), rows_columns(rows) / rows - 1));
     }
     // A round of `rows` rows at `width` columns a row, in plain rounds of as many rows: its measured cycles once both
     // widths have kTimeSamples, else the prior (and past the prior's widths a column a row of 0.45).
@@ -8988,10 +9002,10 @@ private:
         for (std::int32_t k = least; k <= most; ++k) {
             double sum = 0.0;
             for (std::int32_t b = 0; b < rows; ++b) { sum += tokens[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)]; }
-            // The proposal is spent: K = 0 still pays it on top of a plain round (kResidentDFlashProposalCost of one), as
+            // The proposal is spent: K = 0 still pays it on top of a plain round (dflash_proposal_cost() of one), as
             // every drafted width's measured cycle does. Priced as a plain round alone, K = 0 took a quarter of the
             // rounds of four rows that one draft a row would have sped up (sampled, 5.78 s against 5.47, 2026-12-04).
-            const double score = sum / (k == 0 ? 1.0 + kResidentDFlashProposalCost : rows_cost(rows, 1 + k));
+            const double score = sum / (k == 0 ? 1.0 + dflash_proposal_cost() : rows_cost(rows, 1 + k));
             if (k >= 1) { best_drafting = std::max(best_drafting, sum / rows_cost(rows, 1 + k)); }
             if (score > best_score) {
                 best_score = score;
@@ -9015,7 +9029,7 @@ private:
     void report_rows(std::int32_t rows) {
         RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
         std::string widths, cycles;
-        for (std::int32_t w = 1; w <= rows_max_columns() / rows; ++w) {
+        for (std::int32_t w = 1; w <= rows_columns(rows) / rows; ++w) {
             const auto at = static_cast<std::size_t>(w);
             if (c.widths[at] != 0) { widths += " W" + std::to_string(w) + ":" + std::to_string(c.widths[at]); }
             if (c.samples[at] != 0) {

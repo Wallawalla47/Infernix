@@ -629,8 +629,9 @@ int main() {
             dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
             mtp.speculative.backend         = infernix::SpeculativeBackend::Mtp;
             for (const q::Config* config : {&qwen4_35b, &qwen4_35b_exact}) {
-                // Both keep the 16-bit prompt class (owner, 12-05); Dense8 takes q8-dual-int8 (its Q8 dense) and
-                // screened-lm-head (its Q8 head's screen), the bit-exact artifact has no Q8 projections.
+                // Both keep the 16-bit prompt class (owner, 12-05) and take screened-lm-head (Dense8's Q8 head's screen,
+                // the bit-exact artifact's BF16 head's); Dense8 also takes q8-dual-int8 (its Q8 dense), the bit-exact
+                // artifact has no Q8 projections.
                 const bool dense8 = config == &qwen4_35b;
                 const std::size_t dual = dense8 ? 1 : 0;
                 const q::FastPathSelection with_dflash2 = q::select_fast_paths(*config, true, dflash2);
@@ -649,10 +650,13 @@ int main() {
                                       !with_dflash2.selected(FastPath::Q8SlicedK) &&
                                       !with_dflash2.selected(FastPath::GdnF16Accumulate) &&
                                       with_dflash2.selected(FastPath::Q8DualInt8) == dense8 &&
-                                      with_dflash2.selected(FastPath::ScreenedLmHead) == dense8 &&
-                                      with_mtp.paths.size() == 5 + 2 * dual && with_dflash2.paths.size() == 6 + 2 * dual,
+                                      with_dflash2.selected(FastPath::ScreenedLmHead) &&
+                                      with_mtp.paths.size() == 6 + dual && with_dflash2.paths.size() == 7 + dual,
                                   "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and the "
-                                  "kernel paths q8-dual-int8 and screened-lm-head (Dense8), router-mma and qsa-prepare-fused");
+                                  "kernel paths screened-lm-head, q8-dual-int8 (Dense8), router-mma and qsa-prepare-fused");
+                // Without the bound screen (an artifact converted without --screen-heads) the head stays exact.
+                failures += check(!q::select_fast_paths(*config, false, dflash2).selected(FastPath::ScreenedLmHead),
+                                  "Qwen4-35B-A3B's screened-lm-head needs the head's screen");
                 failures += check(with_dflash2.forward().expert_a4_terms == 0 && !with_dflash2.forward().expert_a4_narrow,
                                   "Qwen4-35B-A3B's prompt experts stay 16-bit on both artifacts, decode too");
                 // --a16-activations: 16-bit expert activations in both classes (design §9.4, row 8a). The two-term
@@ -682,7 +686,7 @@ int main() {
                 failures += check(reproducible.paths.empty() && reproducible.forward().expert_a4_terms == 0,
                                   "--reproducible with --a16-activations selects no path (exact A16 everywhere)");
             }
-            // dflash2-rows is Qwen4-35B-A3B's (resident experts): Flash-Next's configurations keep two-row rounds.
+            // dflash2-rows is registered at Qwen4-35B-A3B's 2,048 only: Flash-Next's configurations keep two-row rounds.
             infernix::EngineOptions flash_dflash2 = served;
             flash_dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
             const q::Config flash_dense8          = model(QType::Q8_G32_FP16, false, QType::NVFP4_MUL, 0);
@@ -799,6 +803,9 @@ int main() {
             failures += check(fp8_paths.configuration.fp8_experts && fp8_paths.selected(FastPath::ExpertFp8Pair) &&
                                   fp8_paths.forward().expert_fp8_pair && !fp8_paths.request_invariant(),
                               "expert-fp8-pair runs by default on the FP8 35B and couples requests");
+            failures += check(q::select_fast_paths(q35_fp8, true, int8).selected(FastPath::ScreenedLmHead) &&
+                                  !fp8_paths.selected(FastPath::ScreenedLmHead),
+                              "the FP8 35B's BF16 head takes screened-lm-head where the loader bound its screen");
             failures += check(!q::select_fast_paths(bitexact, false, int8).selected(FastPath::ExpertFp8Pair) &&
                                   !q::select_fast_paths(fp8_import, false, int8).selected(FastPath::ExpertFp8Pair),
                               "expert-fp8-pair: neither the bit-exact NVFP4 35B nor Flash-Next's FP8 import");
@@ -859,12 +866,16 @@ int main() {
         failures += check(!q::select_fast_paths(fp4_local, false, int8).selected(FastPath::ScreenedLmHead) &&
                               q::select_fast_paths(fp4_local, true, int8).selected(FastPath::ScreenedLmHead),
                           "screened-lm-head needs its bound screen");
-        // Qwen4-35B-A3B: Dense8's Q8 head through its screen (measured 2026-12-05); the bit-exact artifact's BF16 head
-        // was not measured.
+        // Qwen4-35B-A3B: Dense8's Q8 head and the bit-exact artifact's BF16 head through their screens (both measured
+        // 2026-12-05), on INT8 KV and the narrower formats; BF16 KV keeps the exact head.
+        infernix::EngineOptions bf16_kv = int8;
+        bf16_kv.kv_cache                = KvCacheStorage::BFloat16;
         failures += check(q::select_fast_paths(qwen4_35b, true, int8).selected(FastPath::ScreenedLmHead) &&
                               !q::select_fast_paths(qwen4_35b, false, int8).selected(FastPath::ScreenedLmHead) &&
-                              !q::select_fast_paths(qwen4_35b_exact, true, int8).selected(FastPath::ScreenedLmHead),
-                          "Qwen4-35B-A3B Dense8 screens its head where the artifact carries the screen");
+                              q::select_fast_paths(qwen4_35b_exact, true, int8).selected(FastPath::ScreenedLmHead) &&
+                              !q::select_fast_paths(qwen4_35b_exact, false, int8).selected(FastPath::ScreenedLmHead) &&
+                              !q::select_fast_paths(qwen4_35b_exact, true, bf16_kv).selected(FastPath::ScreenedLmHead),
+                          "Qwen4-35B-A3B (Dense8 and bit-exact) screens its head where the artifact carries the screen");
         // --no-fast-path (leave-one-out arms): the named path leaves the selection and every other stays; a path the
         // configuration does not select, or one also asked for as a candidate, is refused.
         {

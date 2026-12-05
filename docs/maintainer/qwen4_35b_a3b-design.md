@@ -371,9 +371,11 @@ Outside Phase A:
   - **Drafting:** DFlash2 against MTP, both at `--draft-tokens auto` with the proposal head (16 x 512 + 256 tokens,
     temperature 1, fresh processes from the built-in order): 1.106-1.118 at one lane, 1.059-1.068 at two,
     1.003-1.006 at four and 1.015-1.019 at eight, so `resolve_auto_speculative_backend`'s DFlash2 holds on offloaded
-    experts. Rounds of three or more rows decode plain, as on Flash-Next (`dflash2-rows` needs resident experts);
-    drafted rows of three or four were not measured on this model. One lane: DFlash2 `auto` 249.7-251.7 tok/s, 7 drafts
-    a round 213.2-213.5, plain greedy 164.2-164.6.
+    experts. One lane: DFlash2 `auto` 249.7-251.7 tok/s, 7 drafts a round 213.2-213.5, plain greedy 164.2-164.6.
+    Rounds of three or more rows then decoded plain. Since 2026-12-05 `dflash2-rows` runs on the offloaded experts too
+    (rounds of up to four rows within 8 columns, five to seven rows at one draft a row; eight plain): two to seven lanes
+    0.8-17.5 % sooner, eight level ([guide](../qwen4-35b-a3b.md#drafting); per-lane figures in model-quality 6.7's
+    `dflash2-rows` row).
 - BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
   artifact would follow if NVIDIA publishes one.
 
@@ -1200,8 +1202,9 @@ and battery.
     Read by columns a round (rounds = row-rounds / lanes), the cost is a step, not acceptance: 2 columns 4.7 ms, 3 6.0,
     4 6.2-6.4, 6 7.3-8.1, 8 8.9-9.0, then 9 11.7, 10 11.5, 12 13.6, 16 17.4 ms; first-draft acceptance was 66 % in
     every arm. Past 8 columns the calls leave the narrow decode routes (Q8 SIMT, the experts' narrow and fork
-    routes, the fused hyper-connection mix). So `dflash2-rows` (its own fast path, registered at 2,048, taken only
-    with resident experts) forms rounds of two to four rows within 8 columns, chooses each round's drafts per row
+    routes, the fused hyper-connection mix). So `dflash2-rows` (its own fast path, registered at 2,048) forms rounds of
+    two to four rows within 8 columns (with offloaded experts, since 2026-12-05, also five to seven rows at one draft a
+    row: §6.1's FP8 artifact), chooses each round's drafts per row
     from the rows' calibrated probabilities against the measured cycle of rounds of that many rows at that width
     (priors from this table until measured), and leaves a row count plain without a proposal while its rounds expect,
     in the long run, less than 0.95 of a plain round's tokens per time (a slow average, weight 0.02; probing every 8th

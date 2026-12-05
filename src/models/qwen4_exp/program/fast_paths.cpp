@@ -537,8 +537,8 @@ constexpr std::array kQualified{
     // 16 x (512 + 256), two rounds in reversed order; decode-phase seconds summed over requests): one lane greedy
     // 7.058 / 7.071 -> 6.950 / 6.950 (-1.5 %, -1.7 %), eight lanes greedy 25.67 / 25.75 -> 24.92 / 24.86 (-2.9 %,
     // -3.5 %), the greedy ids identical in all four; sampled rounds take the exact head (one, two, four and eight lanes
-    // level). The bit-exact artifact's BF16 head was not measured. The formats below INT8's precision by the owner's
-    // rule of 2026-11-01 (the head's kernels do not read the KV cache).
+    // level). The formats below INT8's precision by the owner's rule of 2026-11-01 (the head's kernels do not read the
+    // KV cache).
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
@@ -546,6 +546,21 @@ constexpr std::array kQualified{
                   {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B's bit-exact NVFP4 and FP8 artifacts (BF16 dense, the BF16 head and its 2-bit screen at 2,048):
+    // screened-lm-head measured faster against the exact head (RTX 5090, 2026-12-05, INT8 KV, decode_quality_gen
+    // 16 x (512 + 256) greedy, wall seconds, A B B A): the FP8 artifact (experts in RAM, its FP8 n-gram volume) plain one
+    // lane 25.45-25.52 -> 24.19-24.23 (-4.9 %), DFlash2 auto one lane 13.98-14.02 -> 13.53-13.59 (-3.2 %), plain eight
+    // lanes 9.75-9.82 -> 9.59-9.66 (-1.6 %), dflash2-rows four lanes 9.73-9.74 -> 9.36-9.43 (-3.1 % to -3.8 %); the
+    // bit-exact artifact (the BF16 P12 n-gram volume) plain one lane 19.72 -> 18.22-18.23 (-7.6 %). The greedy ids equal
+    // the exact head's on every segment of every run. The formats below INT8's precision by the owner's rule of
+    // 2026-11-01.
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ScreenedLmHead, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
@@ -645,7 +660,10 @@ constexpr std::array kQualified{
     // against the full block: four lanes 5.63 -> 5.41 sampled and 5.52 -> 5.32 greedy, three 6.50 -> 6.18, two
     // 7.16-7.19 -> 7.08. Rounds wider than 8 columns lost (a route step: 8.9 ms a round at 8 columns, 11.7 at 9), so
     // the path caps a round at 8. Greedy output equalled plain decode on all 16 measured segments at two to four
-    // lanes. Registered by the owner's rule for request-coupling paths (2026-12-04).
+    // lanes. Registered by the owner's rule for request-coupling paths (2026-12-04). With offloaded experts (the FP8
+    // artifact, BF16 dense; 2026-12-05) the path takes rounds of up to seven rows, one draft a row past four
+    // (program_impl.h, kRowsOffloadedMaxRows: there two lanes took 4.3 %, three 17.5 %, four 15.8 %, five 6 %, six
+    // 1.6 % and seven 0.8 % less time, eight level).
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
@@ -824,8 +842,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The same two-row rounds with the DFlash2 drafter: its own entry, since a configuration's
     // qualification names no drafter and adaptive-speculation's MTP verdicts do not cover it.
     case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
-    // Rounds of two to four rows with DFlash2 (Qwen4-35B-A3B's resident experts: the Program takes it only there,
-    // ProgramOptions::row_speculation): several lanes.
+    // Rounds of several rows with DFlash2 (ProgramOptions::row_speculation; up to four rows with resident experts, seven
+    // with offloaded ones): several lanes.
     case FastPath::DFlash2Rows:
         return options.speculative.backend == SpeculativeBackend::DFlash2 && options.max_concurrency > 1;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;

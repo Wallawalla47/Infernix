@@ -215,10 +215,20 @@ rounds keep the exact head (one, two, four and eight lanes level). The drafter o
 place of the proposal head) was mixed in the same runs: one lane greedy 1.5 % slower, two lanes sampled 2 % faster,
 four lanes 0.5 % slower, eight level; the proposal head stays.
 
+The bit-exact and FP8 artifacts screen their BF16 heads the same way, by default since 2026-12-05 wherever the
+artifact carries the head screens (`--screen-heads`) and the KV cache is INT8 or narrower (the formats the path is
+registered on; with BF16 KV the head stays exact). Against the exact head, greedy, 16 requests of 512 + 256 tokens,
+INT8 KV, wall seconds, two runs an arm: the bit-exact artifact plain at one lane 18.22-18.23 s against 19.72
+(-7.6 %); the FP8 artifact plain at one lane 24.19-24.23 against 25.45-25.52 (-4.9 %), DFlash2 at one lane
+13.53-13.59 against 13.98-14.02 (-3.2 %), plain at eight lanes 9.59-9.66 against 9.75-9.82 (-1.6 %), and
+`dflash2-rows` at four lanes 9.36-9.43 against 9.73-9.74 (-3.4 %). Every run gave the exact head's tokens on all 16
+requests. The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
+
 On the FP8 artifact (experts in RAM; the Run command of [Experts in RAM](#experts-in-ram), INT8 KV, its own FP8
 n-gram volume, `--draft-tokens auto` and the proposal head), 16 segments of 512 prompt + 256 new tokens of English
 text and Infernix code, sampled at temperature 1, each run a fresh process starting from the built-in expert order,
-two runs an arm (wall-clock throughput, 2026-12-05):
+two runs an arm (wall-clock throughput, 2026-12-05). The drafters, measured before `dflash2-rows` reached this
+artifact (rounds of three or more requests then decoded plain):
 
 | Lanes | DFlash2 (`--spec auto`) | MTP | DFlash2, 7 drafts a round | Plain (greedy) |
 |---:|---|---|---|---|
@@ -228,12 +238,30 @@ two runs an arm (wall-clock throughput, 2026-12-05):
 | 8 | 420.1-421.0 | 413.3-414.0 | | |
 
 DFlash2 was faster than MTP in every pair of runs: 10.6-11.8 % at one lane, 5.9-6.8 % at two, 0.3-0.6 % at four and
-1.5-1.9 % at eight, so `--spec auto` takes it here too. As on Qwen3.8-Flash-Next, rounds of three or more requests
-decode plain on offloaded experts (four and eight lanes drafted only in their last rounds); there MTP's expert pool
-leaves the expert cache 100 fewer frames (8,327 against 8,427 at four lanes, 8,227 against 8,317 at eight) and
-0.2 points fewer VRAM hits (96.4 % against 96.6 %, 93.7 % against 93.9 %). Every
-verified draft also routes its own experts, so drafting gains less than with resident experts (1.52 times plain at
-one lane, where plain decoding is greedy and the drafted arms sampled).
+1.5-1.9 % at eight, so `--spec auto` takes it here too. MTP's expert pool leaves the expert cache 100 fewer frames
+(8,327 against 8,427 at four lanes, 8,227 against 8,317 at eight) and 0.2 points fewer VRAM hits (96.4 % against
+96.6 %, 93.7 % against 93.9 %). Every verified draft also routes its own experts, so drafting gains less than with
+resident experts (1.52 times plain at one lane, where plain decoding is greedy and the drafted arms sampled).
+
+With `dflash2-rows` on this artifact (since 2026-12-05: rounds of up to seven requests, see
+[Routes and precision](#routes-and-precision)) the default decodes, on the same workload (measured 23:20-23:47):
+
+| Lanes | DFlash2 (`--spec auto`) | Against | Time |
+|---:|---:|---|---:|
+| 1 | 254.7-255.4 tok/s | (one request: no rows rounds) | |
+| 2 | 338.9-343.7 | two-row rounds of `dflash2-pairs` | -4.3 % |
+| 3 | 373.9-374.3 | plain rounds of three | -17.5 % |
+| 4 | 406.6-410.0 | plain rounds of four | -15.8 % |
+| 5 | 403.4-403.8 | rows rounds of at most four (plain rounds of five) | -6.0 % |
+| 6 | 407.8-408.4 | rows rounds of at most four | -1.6 % |
+| 7 | 405.0-408.5 | plain rounds of seven | -0.3 % to -1.3 % |
+| 8 | 417.8-418.5 | without `dflash2-rows` (418.3-419.2) | level |
+
+Each comparison ran A B B A on one build. The two-, three- and four-lane comparisons ran earlier that evening
+(21:34-22:18, the same rounds of up to four rows on the engine before the latest merge; greedy four lanes -19 %); the
+eight-lane runs held rounds of up to six rows (seven rows' drafting, measured at seven lanes in the same window, is
+not in them). The one-lane figures differ from the table above with the engine as well (the prompt routes merged
+since, which the wall clock includes), not with `dflash2-rows`.
 
 ## Routes and precision
 
@@ -244,10 +272,13 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
 - A fifth, `dflash2-rows`, drafts rounds of two to four requests with DFlash2: one proposal for all of them and one
   verify call of at most 8 columns (a ninth column costs about four times another: the calls leave the narrow decode
   routes), the drafts per request chosen each round from their calibrated probabilities against the rounds'
-  measured cost, and a plain round where drafting would not pay. Rounds of five or more requests decode plain. The
-  FP8 artifact (experts in RAM) has no `dflash2-rows`: as on Qwen3.8-Flash-Next, its rounds of three or more requests
-  decode plain (shared-length DFlash2 rounds of three or four rows lost on Flash-Next's offloaded experts, 0.78 times
-  at four; not measured on this model). A
+  measured cost, and a plain round where drafting would not pay. With resident experts rounds of five or more
+  requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
+  the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
+  than plain rounds of five to seven (not profiled), while a single 16-column cap for every row count (more drafts a
+  request at four or fewer) lost 1.3 % at four lanes. Rounds of eight requests decode plain there (a 16-column eight-row round
+  measured 0.6 % slower than plain). The measured gains on that artifact are in [Drafting](#drafting); Qwen3.8-Flash-Next
+  does not take the path (shared-length DFlash2 rounds of three or four rows lost there, 0.78 times at four). A
   round's proposal computes only the drafts its rows can verify (three a row in rounds of two, one in rounds of three
   or four): the drafter is causal within its block, so in exact arithmetic they are the full block's first drafts (at
   two lanes the drafts accepted were identical; at three and four the rounds' widths, which follow measured costs,
@@ -411,9 +442,6 @@ one prompt call.
   start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
   E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
   8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
-- The `screened-lm-head` fast path on the bit-exact and FP8 artifacts (their BF16 heads, unmeasured);
-  `--fast-path screened-lm-head` runs it there for measurement only. The proposal head's screen
-  (`--screen-heads`) serves MTP with `--lm-head-draft`.
 - LoRA adapters, tree verification and GGUF imports.
 
 ## Performance
