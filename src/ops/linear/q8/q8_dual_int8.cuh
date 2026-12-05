@@ -117,6 +117,15 @@ struct Q8DualInt8Ring {
     }
     __device__ static __forceinline__ std::uint64_t* empty() { return full() + Stages; }
     __device__ static __forceinline__ bool producer() { return threadIdx.x >= kConsumerThreads; }
+    template <int StripeRows>
+    __device__ static __forceinline__ int weight_row(int row0, int r) {
+        if constexpr (StripeRows == 0) {
+            return row0 + r;
+        } else {
+            constexpr int kFeatures = Tile::BM / 4;
+            return (r / kFeatures) * StripeRows + row0 / 4 + r % kFeatures;
+        }
+    }
 
     __device__ static __forceinline__ void init() {
         if (threadIdx.x == 0) {
@@ -132,7 +141,9 @@ struct Q8DualInt8Ring {
 
     // A producer thread's copies of `k_tiles` stages: the tile's rows [row0, row0 + BM) (rows past `rows` zero) and
     // tokens [token_begin, token_begin + tokens) (tokens past the call's are not loaded: a token feeds only its own
-    // column, which the epilogue does not store).
+    // column, which the epilogue does not store). StripeRows > 0: the weight is 4 stripes of StripeRows rows and tile
+    // row r is stripe r / (BM / 4)'s row row0 / 4 + r % (BM / 4) (a hyper-connection W_up's 4 streams of BM / 4 features).
+    template <int StripeRows = 0>
     __device__ static __forceinline__ void produce(const Q8LinearOperands& w, const Q8DualInt8X& x, int row0,
                                                    int token_begin, int tokens, int k_tiles) {
         const int p     = static_cast<int>(threadIdx.x) - kConsumerThreads;
@@ -147,7 +158,7 @@ struct Q8DualInt8Ring {
             const int k0 = kt * 64;
 #pragma unroll 1
             for (int c = p; c < Tile::BM * 4; c += kProducerThreads) {
-                const int r = c >> 2, chunk = c & 3, grow = row0 + r;
+                const int r = c >> 2, chunk = c & 3, grow = weight_row<StripeRows>(row0, r);
                 const bool valid = grow < rows;
                 cp_async_zfill<16, Cache::cg>(ws + q8_dual_swz(r, chunk),
                                       w.codes + static_cast<std::int64_t>(valid ? grow : 0) * k + k0 + chunk * 16,
@@ -162,7 +173,7 @@ struct Q8DualInt8Ring {
             }
 #pragma unroll 1
             for (int r = p; r < Tile::BM; r += kProducerThreads) {
-                const int grow = row0 + r;
+                const int grow = weight_row<StripeRows>(row0, r);
                 const bool valid = grow < rows;
                 cp_async_zfill<4>(sc + r * 4,
                                   reinterpret_cast<const unsigned char*>(w.scales) +

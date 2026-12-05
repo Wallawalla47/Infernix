@@ -605,14 +605,14 @@ private:
                                      const CallShape& shape);
     template <class A> Tensor ple_embedding_impl(A& a, const PleParameters& p, const ForwardBatch* batch,
                                                  const CallShape& shape, std::int32_t columns);
-    // `normalized`: the residual's norm for the mix's prefill route (mix_takes_normalized), formed by the caller.
+    // A mix takes hc_routes (--a8-activations' Q8Int8 reaches its prefill route in prefill calls).
     template <class A> Tensor mix_impl(A& a, const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject,
-                                       Tensor* into = nullptr, const Tensor* normalized = nullptr);
-    // Whether `p`'s mix of T columns reads a caller's normalized residual (ops::hyper_connection_mix_takes_normalized).
-    [[nodiscard]] bool mix_takes_normalized(const HyperConnectionParameters& p, std::int32_t T) const;
+                                       Tensor* into = nullptr);
+    // Whether `p`'s mix of T columns takes the attention half's inject itself (ops::hyper_connection_mix_takes_inject).
+    [[nodiscard]] bool mix_takes_inject(const HyperConnectionParameters& p, std::int32_t T) const;
     // The attention half's inject (inject_lane) of the mixer output y, then the MLP half's mix of `p` (into `into` when
-    // given). Where that mix takes a normalized residual and no --ablate cut acts on the lane, one Op injects and forms
-    // the norm (ops::hyper_connection_inject_norm): the same bits, one pass over the residual fewer.
+    // given). Where that mix takes the inject and no --ablate cut acts on the lane, one Op does both
+    // (ops::hyper_connection_inject_mix): the residual is read once.
     template <class A> Tensor inject_mix_impl(A& a, const Tensor& y, std::uint32_t layer, const HyperConnectionParameters& p,
                                               Tensor& inject, Tensor& residual, const ForwardBatch* batch, Tensor* into);
     template <class A> Tensor mix_mixer_input_impl(A& a, const BlockParameters& block, Tensor& residual, Tensor& inject,
@@ -710,6 +710,8 @@ private:
     // (prefill chunks, forced tokens), so decode and verification rounds keep their routes whatever their
     // column count.
     [[nodiscard]] ops::LinearRoutes dense_routes() const noexcept;
+    // The routes a hyper-connection mix takes: --a8-activations' Q8Int8 in prefill calls (ForwardFastPaths::a8_hc_prefill).
+    [[nodiscard]] ops::LinearRoutes hc_routes() const noexcept;
 
     const Parameters& parameters_;
     const TextConfig& config_;

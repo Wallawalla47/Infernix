@@ -113,10 +113,14 @@ struct A8Routes {
     // 8-bit class; ops::offloaded_moe::WideA16::kA4Residual), where no expert-a4-residual path already gives them
     // terms: both artifacts' defaults run them on 16-bit activations (BF16 tensor cores).
     bool a4r_experts_prefill = false;
+    // Prefill calls: Qwen4-35B-A3B's Q8 hyper-connection mixers (Dense8), the down GEMM's operand one int8 code per 32
+    // normalized values on int8 tensor cores (ops::hyper_connection_mix under ops::LinearRoutes::Q8Int8), ahead of the
+    // default route's two limbs.
+    bool hc_prefill = false;
 
     [[nodiscard]] bool any() const noexcept {
         return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
-               q8_dense_prefill || a4r_experts_prefill;
+               q8_dense_prefill || a4r_experts_prefill || hc_prefill;
     }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;

@@ -1043,6 +1043,8 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // DFlash2 auto, infernix_bench, arms D A A D, 2026-12-05) pp4096 21,285-21,291 tok/s and pp16384 20,579-20,583
     // against the 16-bit route's 18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %).
     out.a4r_experts_prefill = nvfp4 && configuration.hidden == kQwen4MoeHidden && !configuration.a4_experts;
+    // Prefill: Dense8's Q8 hyper-connection mixers on one int8 code per 32 values (MEASUREMENT PENDING).
+    out.hc_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     return out;
 }
 
@@ -1068,6 +1070,7 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     if (q8_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::Q8Int8; }
     // Two terms where no expert-a4-residual path gave any (expert-a4-residual3's three stay).
     if (a4r_experts_prefill && fast.expert_a4_terms == 0) { fast.expert_a4_terms = 2; }
+    fast.a8_hc_prefill = hc_prefill;
 }
 
 std::string A8Routes::describe() const {
@@ -1088,6 +1091,7 @@ std::string A8Routes::describe() const {
     if (experts_prefill) { add(prefill, "the routed experts (calls of more than 128 columns)"); }
     if (q8_dense_prefill) { add(prefill, "the wide Q8 dense projections (int8 codes per 32 values, int8 tensor cores)"); }
     if (a4r_experts_prefill) { add(prefill, "the routed experts (two A4 terms per activation, expert-a4-residual's route)"); }
+    if (hc_prefill) { add(prefill, "the hyper-connection mixers (int8 codes per 32 values, int8 tensor cores)"); }
     return "decode and verification: " + (decode.empty() ? std::string("none") : decode) +
            "; prefill: " + (prefill.empty() ? std::string("none") : prefill);
 }

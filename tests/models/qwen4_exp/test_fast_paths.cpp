@@ -757,6 +757,10 @@ int main() {
             failures += check(d8_flags.expert_a4_terms == 2 &&
                                   infernix::ops::has_route(d8_flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8),
                               "--a8-activations on Dense8: two A4 terms and the one-limb Q8 int8 dense route");
+            failures += check(q35.hc_prefill && !bx.hc_prefill && !flash.hc_prefill && d8_flags.a8_hc_prefill &&
+                                  !bx_flags.a8_hc_prefill &&
+                                  q35.describe().find("the hyper-connection mixers") != std::string::npos,
+                              "--a8-activations' hyper-connection prefill route: Dense8's Q8 mixers only");
             auto three = q::FastPathSelection{.configuration = bitexact_paths.configuration,
                                               .paths         = {FastPath::ExpertA4Residual3}}
                              .forward();

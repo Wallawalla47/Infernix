@@ -49,33 +49,45 @@ namespace infernix::ops {
 /// storage of hyper_connection_mix_workspace_capacity_bytes; it must not overlap any operand.
 ///
 /// Qwen4-35B-A3B's geometry (S = 4, H = 2048, rank 256) past 96 columns, with Q8_G32_FP16 RowSplit, BF16 or bf16_p12
-/// matrices, takes the prefill route: the matrices decoded to BF16 in the workspace, then one tensor-core GEMM for z
-/// with the gates in its store and one for u with the collapse in its epilogue (the composed route's bits).
-/// `normalized`, where hyper_connection_mix_takes_normalized says the call reads it, is the caller's norm of the
-/// residual (hyper_connection_inject_norm's output: the bits the mix's own norm would form), and the mix skips its own.
+/// matrices, takes the prefill route (three kernels, every intermediate private in FP32 but the GEMMs' operands): one
+/// norm kernel forms the normalized values f in FP32, the injects from the injection rows' FP32 dots over f, and the
+/// down GEMM's operand; the down GEMM over the rank rows (BF16 tensor cores on Rn = bf16(f), the Q8 matrices decoded to
+/// bf16(code * scale); a Q8 W_down on int8 tensor cores with f as the q8-dual-int8 codec's two int8 limbs a value, or
+/// one with LinearRoutes::Q8Int8 in `routes`: --a8-activations, LOSSY) with m = bf16(SiLU(z / S)) in its store; the up
+/// GEMM (BF16, W_up decoded likewise) with the collapse from the FP32 u and f in its epilogue. A column's bits do not
+/// depend on the call's width or its other columns past 96 columns. Other calls ignore `routes`.
 void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                           const Weight& up, LinearPolicy policy, std::int32_t streams,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,
-                          WorkspaceArena& workspace, cudaStream_t stream, const Tensor* normalized = nullptr);
+                          WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 
-/// Whether hyper_connection_mix (inject_rows null) or hyper_connection_mix_split (its injection rows, under one policy)
-/// reads a caller's normalized residual for a call of `columns` columns: the prefill route.
-[[nodiscard]] bool hyper_connection_mix_takes_normalized(const Weight& down, const Weight* inject_rows, const Weight& up,
-                                                         LinearPolicy policy, std::int32_t streams, std::int32_t rank,
-                                                         std::int32_t columns) noexcept;
+/// Whether hyper_connection_inject_mix serves a call of `columns` columns of hyper_connection_mix (inject_rows null)
+/// or hyper_connection_mix_split (its injection rows, under one policy) in one pass: the prefill route.
+[[nodiscard]] bool hyper_connection_mix_takes_inject(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                                     LinearPolicy policy, std::int32_t streams, std::int32_t rank,
+                                                     std::int32_t columns) noexcept;
+
+/// hyper_connection_inject (residual += pending * y: y BF16 [H, T], pending FP32 [S, T]), then hyper_connection_mix
+/// (inject_rows null) or hyper_connection_mix_split of the updated residual, where hyper_connection_mix_takes_inject
+/// says the prefill route serves the call: its norm kernel applies the inject, so the residual is read once. `inject`
+/// (the mix's injects, or null without injection rows) may be `pending` itself. Workspace: the mix's capacity query.
+void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending, Tensor& residual, const Tensor& norm_weight,
+                                 const Weight& down, const Weight* inject_rows, const Weight& up, LinearPolicy policy,
+                                 std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject,
+                                 WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 
 /// hyper_connection_mix where the injection rows are their own projection: down [rank, S*H] and inject_rows
 /// [S, S*H] in different formats or parents (a GGUF import whose down is Q8_0 and whose inject rows are plain
 /// values, stored as the GGUF holds them). It runs the composed route: z's two parts by their own linears (each
 /// with its policy), the gates over both, then W_up and the collapse as hyper_connection_mix does. `inject`: FP32
 /// [S, T]. `workspace`: hyper_connection_mix_split_workspace_capacity_bytes.
-/// On the prefill route (hyper_connection_mix's) the injection rows are decoded under down's, so one GEMM forms all of
-/// z. `normalized`: as hyper_connection_mix's.
+/// On the prefill route (hyper_connection_mix's) the norm kernel takes the injection rows' dots. `routes`: as
+/// hyper_connection_mix's.
 void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                                 const Weight& inject_rows, const Weight& up, LinearPolicy policy,
                                 LinearPolicy inject_policy, std::int32_t streams, std::int32_t rank, float eps,
                                 Tensor& x, Tensor& inject, WorkspaceArena& workspace, cudaStream_t stream,
-                                const Tensor* normalized = nullptr);
+                                LinearRoutes routes = LinearRoutes::Exact);
 
 /// `--a8-activations` (LOSSY, opt-in): hyper_connection_mix (the same x and inject bits) that also writes x's 8-bit
 /// columns for a GGUF projection of x on ggml_linear's 8-bit narrow route (ops/ggml/ggml_a8.h's codec: the words
@@ -104,34 +116,22 @@ void hyper_connection_repack_q8(Weight& w, void* scratch, cudaStream_t stream);
 /// bf16_p12.h): its fused route reads them through their codec (the BF16 weights' bits); wider calls decode them into
 /// the workspace for the BF16 steps (the same bits again).
 [[nodiscard]] bool hyper_connection_bf16_p12_supported(std::int32_t n, std::int32_t k) noexcept;
-/// The workspace hyper_connection_mix needs for every T in [1, max_tokens] (`normalized`: the calls that read a caller's
-/// normalized residual are given one).
+/// The workspace hyper_connection_mix (and hyper_connection_inject_mix without injection rows of their own) needs for
+/// every T in [1, max_tokens] under `routes`.
 [[nodiscard]] std::size_t hyper_connection_mix_workspace_capacity_bytes(
     const Weight& down, const Weight& up, LinearPolicy policy, std::int32_t streams,
-    std::int32_t rank, std::int32_t max_tokens, bool normalized = false);
+    std::int32_t rank, std::int32_t max_tokens, LinearRoutes routes = LinearRoutes::Exact);
 
-/// The workspace hyper_connection_mix_split needs for every T in [1, max_tokens], and hyper_connection_mix over
-/// down alone (a call without injects).
+/// The workspace hyper_connection_mix_split (and hyper_connection_inject_mix with these injection rows) needs for every
+/// T in [1, max_tokens], and hyper_connection_mix over down alone (a call without injects).
 [[nodiscard]] std::size_t hyper_connection_mix_split_workspace_capacity_bytes(
     const Weight& down, const Weight& inject_rows, const Weight& up, LinearPolicy policy, LinearPolicy inject_policy,
-    std::int32_t streams, std::int32_t rank, std::int32_t max_tokens, bool normalized = false);
+    std::int32_t streams, std::int32_t rank, std::int32_t max_tokens, LinearRoutes routes = LinearRoutes::Exact);
 
 /// residual[s*H+d,t] = bf16(residual[s*H+d,t] + inject[s,t] * y[d,t]). y: BF16 [H, T];
 /// inject: FP32 [S, T]; residual: BF16 [S*H, T], updated in place.
 void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& residual,
                              cudaStream_t stream);
-
-/// The mix's own norm of the residual into `normalized` (contiguous BF16 [S*H, T]) for hyper_connection_mix's
-/// `normalized`: the bits the mix would form itself. norm_weight: BF16 or FP32 [S*H]; H a multiple of 8 up to 4096.
-void hyper_connection_normalize(const Tensor& residual, const Tensor& norm_weight, std::int32_t streams, float eps,
-                                Tensor& normalized, cudaStream_t stream);
-
-/// hyper_connection_inject, then the next mixer's norm of the updated residual (hyper_connection_mix's grouped RMSNorm
-/// with that mixer's norm_weight and eps) in the same pass: residual gets hyper_connection_inject's bits and normalized
-/// (contiguous BF16 [S*H, T]) the bits the mixer's own norm would form from it, for hyper_connection_mix's
-/// `normalized`. One CTA per column; H a multiple of 8 up to 4096, at most 4 streams.
-void hyper_connection_inject_norm(const Tensor& y, const Tensor& inject, Tensor& residual, const Tensor& norm_weight,
-                                  float eps, Tensor& normalized, cudaStream_t stream);
 
 /// residual[s*H+d,t] = x[d,t] for every stream: the first block's input from the embedding.
 void hyper_connection_expand(const Tensor& x, std::int32_t streams, Tensor& residual,

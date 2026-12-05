@@ -47,6 +47,9 @@ struct ForwardFastPaths {
     // stay on 8-bit activations (ops::offloaded_moe::WideA16::kA8), in place of expert-a4-residual's A4 terms,
     // ggml-bf16-prefill's BF16 tiles or the exact route.
     bool a8_experts_wide = false;
+    // --a8-activations' hyper-connection prefill route (A8Routes::hc_prefill): Qwen4-35B-A3B's Q8 mixers' down GEMM in
+    // prefill calls takes one int8 code per 32 activation values (ops::LinearRoutes::Q8Int8 to hyper_connection_mix).
+    bool a8_hc_prefill = false;
 };
 
 // router-mma's narrowest call: prefill chunks and walk calls, never decode or verification rounds.
