@@ -304,13 +304,13 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("--expert-a4-activations needs an artifact whose routed experts offer 4-bit "
                                 "activations as an option (nvidia/Qwen3.8-Flash-Next-FP4-Local)");
         }
-        // The W4A4 expert routes are built for Qwen3.8-Flash-Next's experts (hidden 2,560, intermediate 640) only:
-        // Qwen4-35B-A3B's 2,048 x 512 banks run 16-bit activations until theirs are (qwen4_35b_a3b-design.md §9.4).
-        if (options.expert_a4_activations && (out.text.hidden_size != 2560 || out.text.moe.intermediate != 640)) {
-            throw ArtifactError("--expert-a4-activations: the W4A4 expert routes are built for Qwen3.8-Flash-Next's "
-                                "2,560 x 640 experts only, not this artifact's " +
-                                std::to_string(out.text.hidden_size) + " x " +
-                                std::to_string(out.text.moe.intermediate) + " (its experts run 16-bit activations)");
+        // The W4A4 expert routes exist at both of the family's expert geometries (Qwen3.8-Flash-Next's 2,560 x 640 and
+        // Qwen4-35B-A3B's 2,048 x 512, qwen4_35b_a3b-design.md §9.4; the expert bank refuses any other). The design
+        // reference's A4 inputs (--lossless --reference) are qualified at Flash-Next's only.
+        const bool flash_next_experts = out.text.hidden_size == 2560 && out.text.moe.intermediate == 640;
+        if (options.expert_a4_activations && options.reference && !flash_next_experts) {
+            throw ArtifactError("--reference with --expert-a4-activations: the design reference's A4 expert inputs are "
+                                "built for Qwen3.8-Flash-Next's 2,560 x 640 experts only");
         }
         out.text.lossless         = options.lossless;
         out.text.design_reference = options.lossless && options.reference;

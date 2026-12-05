@@ -289,7 +289,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         refuse(options.fast_paths, "--lossless has no fast paths");
         refuse(!options.fast_path_candidates.empty(), "--lossless runs no fast path (no --fast-path)");
     }
-    refuse(options.expert_a4_activations, "--expert-a4-activations belongs to Qwen3.8-Flash-Next's FP4-Local artifact");
+    refuse(options.expert_a4_activations,
+           "--expert-a4-activations belongs to Qwen3.8-Flash-Next's FP4-Local artifact and Qwen4-35B-A3B");
     // As every model (validate_engine_options, which this family's start does not run): the lossless route computes
     // the model's own forward correctly rounded, and a cut is not part of it.
     refuse(!options.ablate_sidecar_path.empty() && options.lossless, "--ablate does not combine with --lossless (docs/ablate.md)");

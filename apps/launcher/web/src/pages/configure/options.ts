@@ -881,7 +881,7 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--expert-a4-activations",
       label: "4-bit expert activations (approximate)",
-      help: "NVIDIA FP4-Local only: W4A4 experts; faster, changes the output.",
+      help: "NVIDIA FP4-Local and Qwen4-35B-A3B: W4A4 experts at the checkpoint's calibrated activation scales; lossier than the 16-bit default, changes the output.",
     },
     {
       kind: "switch",

@@ -509,9 +509,10 @@ void test_library() {
             check(std::find(specs.begin(), specs.end(), "dflash2") != specs.end() &&
                       std::find(specs.begin(), specs.end(), "mtp") != specs.end(),
                   "the 35B offers its bundled drafters");
-            check(!supports_option(q35_model, "--expert-a4-activations") &&
-                      !supports_option(q35_model, "--a16-activations") && !supports_option(q35_model, "--a8-activations"),
-                  "the 35B's experts already run 16-bit, and its W4A4 and W4A8 routes are not built");
+            check(supports_option(q35_model, "--expert-a4-activations"),
+                  "the 35B offers its checkpoint's W4A4 experts as an opt-in");
+            check(!supports_option(q35_model, "--a16-activations") && !supports_option(q35_model, "--a8-activations"),
+                  "the 35B's experts already run 16-bit, and its W4A8 route is not built");
             check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
                   "the 35B takes the Qwen4Exp options");
         }

@@ -1,9 +1,10 @@
-// Qwen3.8-Flash-Next's routed-expert arithmetic as parse_config resolves it (design §6.1.2): W4A4 for
+// The Qwen4Exp family's routed-expert arithmetic as parse_config resolves it (Flash-Next design §6.1.2): W4A4 for
 // banks that carry activation scales, W4A16 for banks without; banks whose 4-bit activations are
-// optional (NVIDIA FP4-Local's `expert_a4_activations: optional`) run W4A16 unless
-// --expert-a4-activations asks for W4A4. Every other artifact refuses the option. W4A4 banks run W4A16
-// when --a16-activations (or --a8-activations, through the same load option) asks for it; it leaves the other
-// banks unchanged. Host only, on a synthetic directory.
+// optional (NVIDIA FP4-Local's and Qwen4-35B-A3B's `expert_a4_activations: optional`) run W4A16 unless
+// --expert-a4-activations asks for W4A4, at any expert geometry (the bank refuses an unregistered one). Every other
+// artifact refuses the option, and so does the design reference (--reference) off Flash-Next's 2,560 x 640 experts.
+// W4A4 banks run W4A16 when --a16-activations (or --a8-activations, through the same load option) asks for it; it
+// leaves the other banks unchanged. Host only, on a synthetic directory (hidden 64, intermediate 32).
 
 #include "artifact/schema.h"
 #include "models/qwen4_exp/config.h"
@@ -59,6 +60,7 @@ struct Case {
     int expected;                     // 1: W4A16, 0: W4A4, -1: refused
     const char* refusal = "";          // a fragment of the refusal
     bool expert_a16 = false;           // LoadOptions::expert_a16_activations
+    bool reference  = false;           // LoadOptions::reference (with lossless)
 };
 
 } // namespace
@@ -76,6 +78,7 @@ int main() {
         {"W4A4 bank, 16-bit activations", std::nullopt, true, false, 1, "", true},
         {"weight-only bank, 16-bit activations", std::nullopt, false, false, 1, "", true},
         {"optional bank, 16-bit activations", "optional", true, false, 1, "", true},
+        {"optional bank, option, design reference", "optional", true, true, -1, "design reference", false, true},
     };
     int failures = 0;
     for (const Case& c : cases) {
@@ -87,6 +90,8 @@ int main() {
         models::LoadOptions options;
         options.expert_a4_activations  = c.expert_a4;
         options.expert_a16_activations = c.expert_a16;
+        options.lossless               = c.reference;
+        options.reference              = c.reference;
         try {
             const models::qwen4_exp::Config parsed = parse_config(directory, options);
             const int got       = parsed.text.moe.a16_experts ? 1 : 0;

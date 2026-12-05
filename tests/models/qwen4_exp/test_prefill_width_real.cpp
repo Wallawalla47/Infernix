@@ -9,8 +9,9 @@
 // log-probabilities of 256 next tokens (the prompt's own next token and 255 others) and the top token; every
 // chunk's readouts must equal the first chunk's bit for bit. A chunk the Engine cut at startup (its warning) fails
 // the run: the cases would not compare the planned grids.
-// Skips (77) without INFERNIX_QWEN4_ARTIFACT. INFERNIX_QWEN4_KV selects the KV format (default int8); arguments are
-// the chunks, the widest a multiple of the others (default 1024 3072 6144).
+// Skips (77) without INFERNIX_QWEN4_ARTIFACT. INFERNIX_QWEN4_KV selects the KV format (default int8),
+// INFERNIX_QWEN4_EXPERT_A4 (set) runs the routed experts W4A4 (--expert-a4-activations); arguments are the chunks, the
+// widest a multiple of the others (default 1024 3072 6144).
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] infernix_qwen4_exp_prefill_width_real_test
 
@@ -58,6 +59,7 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram, 
     options.max_pending_requests = 1;
     options.prefill_chunk        = chunk;
     options.fast_paths           = false; // the reproducible route
+    options.expert_a4_activations = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     options.diagnostic_observer.callback = [&cuts, &mutex](const infernix::Diagnostic& d) {
         if (d.level == infernix::DiagnosticLevel::Warning && d.message.find("prefill chunk") != std::string::npos) {
             const std::lock_guard<std::mutex> lock(mutex);

@@ -1,7 +1,7 @@
 // Prefill-shape benchmark of offloaded_sparse_moe's routed experts (moe_experts) for the
 // Qwen3.8-Flash-Next layer (512 experts, top-10, H = 2560, I = 640) or, with --geometry 122b, the
 // Qwen3.5-122B-A10B layer (256 experts, top-8, H = 3072, I = 1024; W4A16 only), with --geometry 35b the
-// Qwen4-35B-A3B layer (256 experts, top-8, H = 2048, I = 512; W4A16 only), `nvfp4_expert_rg16_v1`
+// Qwen4-35B-A3B layer (256 experts, top-8, H = 2048, I = 512; W4A16, and W4A4 with --activation a4), `nvfp4_expert_rg16_v1`
 // records, or with --bank ggml GGUF records (Flash-Next's geometry; gate/up and down formats from --formats).
 //
 // Each point routes T columns with a fixed skewed expert popularity (a Zipf-like law, so a few
@@ -253,9 +253,8 @@ Options parse_options(int argc, char** argv) {
     if ((options.csf || options.realistic_scales) && options.ggml) {
         throw std::invalid_argument("--csf and --realistic-scales take NVFP4 banks");
     }
-    if (options.geometry != "flash-next" && !options.a16) {
-        throw std::invalid_argument("--geometry " + options.geometry +
-                                    " registers W4A16 experts only: add --activation a16, a16x2, a16x3 or a8");
+    if (options.geometry == "122b" && !options.a16) {
+        throw std::invalid_argument("--geometry 122b registers W4A16 experts only: add --activation a16, a16x2, a16x3 or a8");
     }
     if (options.narrow_a16 == moe::NarrowA16::kA4Residual && (!options.a16 || options.geometry == "122b")) {
         throw std::invalid_argument("--narrow a4r takes Flash-Next's or the 35B's W4A16 experts: add --activation a16");

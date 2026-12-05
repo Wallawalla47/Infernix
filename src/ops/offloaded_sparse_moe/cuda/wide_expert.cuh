@@ -686,7 +686,9 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
 // four lanes of a group hold the 16 intermediates of one h block for a column (lane tig: block
 // elements tig, 4 + tig, 8 + tig, 12 + tig), so the block maximum and the code bytes are formed
 // with two shuffles each, and lane tig owns code bytes tig and 4 + tig of the plane layout.
-// Every epilogue takes a warp's T 16-column MMA tiles (T = 2: Schedule's; 4: WarpTile64's).
+// Every epilogue takes a warp's T 16-column MMA tiles (T = 2: Schedule's; 4: WarpTile64's). G is the bank's
+// geometry (a4_shape): the h row stride and code bytes of W4A4Planes<G>.
+template <class G = FlashNextExperts>
 struct GateUpEpilogue {
     const ExpertScales* scales;
     std::uint8_t* h_plane;
@@ -733,16 +735,17 @@ struct GateUpEpilogue {
                     high |= __shfl_xor_sync(0xFFFFFFFFU, high, offset);
                 }
                 if (ctx.tig == 0 && column < ctx.columns) {
-                    std::uint8_t* row = h_plane + static_cast<std::size_t>(ctx.first + column) * kHRowStride;
+                    std::uint8_t* row = h_plane + static_cast<std::size_t>(ctx.first + column) * W4A4Planes<G>::kHRowStride;
                     *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(low, high);
-                    row[kHCodeBytes + position] = scale;
+                    row[A4Planes<G>::kHCodeBytes + position] = scale;
                 }
             }
         }
     }
 };
 
-// y = bf16_rn(acc * alpha_down) into the entry's output column.
+// y = bf16_rn(acc * alpha_down) into the entry's output column (G::kHidden rows).
+template <class G = FlashNextExperts>
 struct DownEpilogue {
     const ExpertScales* scales;
     const std::int32_t* entries;
@@ -758,7 +761,7 @@ struct DownEpilogue {
             for (int half = 0; half < 2; ++half) {
                 const int column = ctx.warp_m * 16 * T + m * 16 + ctx.group + 8 * half;
                 if (column >= ctx.columns) { continue; }
-                std::uint16_t* out = outputs + static_cast<std::size_t>(entries[ctx.first + column]) * kHidden +
+                std::uint16_t* out = outputs + static_cast<std::size_t>(entries[ctx.first + column]) * G::kHidden +
                                      ctx.row_block * S::kBlockRows;
 #pragma unroll
                 for (int r = 0; r < S::kMmaRows; ++r) {

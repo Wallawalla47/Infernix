@@ -348,6 +348,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(false, true)); }
+    // W4A4 experts at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU engine
+    // that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
+    if (!resident_experts && !plan.config().text.moe.a16_experts && plan.config().text.hidden_size != 2560) {
+        throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's experts W4A4 on resident banks only: "
+                                    "drop the offload option (--expert-csf, --expert-stripe, --expert-ram-mib, "
+                                    "--expert-tail-skip) or free the VRAM their 18 GB need");
+    }
     // The default prefill chunk (EngineOptions::prefill_chunk 0, by residency). Offloaded experts stream each call's
     // experts over the link, so wide calls pay (16,384; normalize_engine_options records the measurement). Resident
     // experts read theirs in place: on Qwen4-35B-A3B (Dense8, INT8 KV, RTX 5090, 2026-12-04, infernix_bench, two runs
