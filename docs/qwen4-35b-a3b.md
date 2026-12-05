@@ -301,6 +301,13 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   (since 2026-12-05; the mixers took the runtime-shape GEMM before, 1,976 us a mix at 4,096 columns against 365):
   its prompts read pp4096 18,734-18,741 tok/s and pp16384 18,240-18,264 against 11,728 and 11,544-11,547 (+59.8 %,
   +58.0 %; INT8 KV). Its mixers' bits changed with it, on the default and reproducible routes alike.
+- Both artifacts' hyper-connection mixers take NInfer's prefill structure in prompt calls of more than 96 columns
+  (since 2026-12-05, on every route): one kernel forms the norm, the injects and the attention lane's pending inject,
+  and the intermediates stay FP32 between the two GEMMs, which is more precise than before (RMS error 0.68x against
+  FP64 at the op level). The prompt bits change on the default and reproducible routes; a token's bits still do not
+  depend on the call's width, and decode, verification and calls of up to 96 columns keep their routes. Prompts
+  (INT8 KV, DFlash2 auto, RTX 5090, before → after, two runs an arm): Dense8 pp4096 22,037-22,043 → 22,074-22,204 tok/s (+0.5 %) and pp16384 21,122-21,179 → 21,310-21,319 (+0.8 %); the bit-exact artifact pp4096
+  20,531-20,560 → 20,758-20,771 tok/s (+1.1 %) and pp16384 19,835-19,884 → 20,058-20,061 (+1.0 %).
 - The Dense8 artifact's 8-bit vocabulary head runs on BF16 tensor cores at every width (since 2026-12-04, on every
   route: other bits than before within the same FP32 bound, a column's bits independent of the call's width), at the
   DRAM floor where the earlier kernels slowed with the columns: DFlash2 rounds 1-2 % faster.
@@ -335,9 +342,10 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   `--lossless`. Its quality has not been measured on this model yet; the arithmetic is qualified kernel by kernel
   against an FP64 oracle. Every expert of a prompt call takes one arithmetic at every width (the block-scaled FP4
   tensor cores' FP32 sums), and the option runs the default's fast paths. On Dense8 its prompt calls also run the wide
-  Q8 dense projections on `--a8-activations`' 8-bit route (one int8 code per value, since 2026-12-05), so the 4-bit
-  option is never more precise or slower in prompts than the 8-bit one; `--reproducible` keeps them exact, and the
-  bit-exact artifact's BF16 dense projections have no 8-bit route. With it (Dense8, INT8 KV, DFlash2 auto, RTX 5090,
+  Q8 dense projections and the hyper-connection mixers on `--a8-activations`' 8-bit routes (one int8 code per value,
+  since 2026-12-05), so the 4-bit option is never more precise or slower in prompts than the 8-bit one; `--reproducible`
+  keeps them exact, and the bit-exact artifact's BF16 dense projections and mixers have no 8-bit route. With the mixers too (the build before them against the one with them, the same conditions, O N N O, 2026-12-05): pp4096 29,759-29,980 → 30,650-30,731 tok/s (+2.7 %) and pp16384 28,163-28,202 → 28,791-28,834 (+2.2 %), the same as with `--a8-activations` added (30,591-30,683 and 28,741-28,828). With
+  the dense projections only (Dense8, INT8 KV, DFlash2 auto, RTX 5090,
   2026-12-05, one build, two runs an arm): prompts pp4096 29,130-29,185 tok/s and pp16384 27,522-27,528, the same as
   with `--a8-activations` added (29,139-29,151 and 27,512-27,547). Before that change, on an earlier build (before the
   hyper-connection prefill change that made Dense8 prompts about 2 % faster), against the 16-bit
@@ -358,7 +366,12 @@ one lane, where plain decoding is greedy and the drafted arms sampled).
   artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
   (above). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a
   power-of-two scale per 32 values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op
-  level). On Dense8 its prompts read pp4096 27,672-27,683 tok/s and pp16384 26,121-26,137 against the default's 21,840-21,846 and 20,971-20,987 (+26.7 %, +24.6 %; the same arms). The bit-exact artifact's BF16 dense projections keep their route. On both NVFP4 artifacts, an expert-a4-residual
+  level), and its hyper-connection mixers' prompt calls with one int8 code per 32 values on int8 tensor cores (RMS
+  error 2.3x the 16-bit mixers' at the op level; with the mixers' prefill structure above, pp4096 28,067-28,125 →
+  28,669-28,678 tok/s and pp16384 26,562-26,564 → 27,065-27,068, +2.0 % and +1.9 %, 2026-12-05). On Dense8 its prompts
+  read pp4096 27,672-27,683 tok/s and pp16384 26,121-26,137 against the default's 21,840-21,846 and 20,971-20,987
+  (+26.7 %, +24.6 %; the same arms, before the mixers' 8-bit route). The bit-exact artifact's BF16 dense projections
+  and mixers keep their routes. On both NVFP4 artifacts, an expert-a4-residual
   path already selected keeps its terms; the experts' int8 W4A8 kernels are not faster at this geometry, and decode and
   verification keep their arithmetic.
 

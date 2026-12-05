@@ -594,19 +594,41 @@ bounds.
 - **Oracle.** An FP64 mixer reference with the BF16 rounding points of Flash-Next §16.5.
 - **Bench.** `infernix_hyper_connection_bench` at 2048/256, T = 1-8 and the prefill widths. The target is ≤ 4 µs of
   non-bandwidth time a mixer at T = 1. Above that, §8's predictions drop by up to 0.13 ms a token.
-- **Prefill route (past 96 columns, `hyper_connection_prefill.cu`).** Both artifacts' mixers (Q8, BF16, bf16_p12; the
-  bit-exact artifact's separate injection rows decoded under down's) are decoded once a call to BF16 workspace copies
-  (a Q8 value as bf16(code × scale), what its Q8 MMA tiles dequantize). z = W_down Rn is one BF16 TMA GEMM with the
-  gates in its store (no z in memory, no gates launch); u = W_up m one more on persistent CTAs, whose tile rows are the
-  4 streams of 16 features (one striped 4-D TMA box), so each thread collapses its (feature, token)'s streams in
-  registers. Both keep one FP32 accumulator an output over ascending k16 steps, so the composed route's bits on Dense8
-  and on the bit-exact artifact's x; the bit-exact artifact's injects change (the merged GEMM's sums in place of the
-  [4, 8,192] FMA chain; within the op test's oracle bound). The MLP mix takes its Rn from the attention lane's inject
-  (`hyper_connection_inject_norm`: the inject and norm_kernel's per-thread order and reduction in one pass; a cut lane
-  keeps the separate inject and norm). The same fusion into the MoE combine + inject measured 246-348 µs against the
-  separate 180 + 56 µs and was dropped. Per 4,096-token chunk on Dense8 (nsys, 2026-12-05): down 128 → 101 µs, up +
-  collapse 121 → 111 µs, decode 2 × 3.4 µs, attention inject + MLP norm 97 + 56 → 133 µs; infernix_bench (INT8 KV,
-  DFlash2 auto, B N N B): Dense8 pp4096 +2.2 %, pp16384 +2.1 %; bit-exact +4.2 %, +4.1 %.
+- **Prefill route (past 96 columns, `hyper_connection_prefill.cu`; NInfer's structure since 2026-12-05).** Three
+  launches a mix:
+  - *Norm.* One CTA a column (eight features of every stream a thread) applies the attention lane's pending inject
+    for the MLP mix (`hyper_connection_inject_mix`: the inject's bits, the residual read once; a cut lane keeps the
+    separate inject), forms each stream's inverse RMS, f = (R r)(1 + w) in FP32, the injects from FP32 dots of the
+    injection rows' exact values over f (Q8 code × scale, BF16, bf16_p12 decoded; the down GEMM no longer runs a fifth
+    64-row tile for the 4 injection rows, 20 % of its MMAs), and the down GEMM's operand: BF16 Rn, or under
+    `--a8-activations` (Dense8's Q8 mixers, `A8Routes::hc_prefill`) q8-dual-int8's one int8 code per 32 values of f.
+  - *Down.* z = W_down Rn over the 256 rank rows on BF16 TMA tiles (W_down decoded once a call: Q8 as bf16(code ×
+    scale), bf16_p12 unpacked, BF16 in place), m = bf16(SiLU(z / 4)) from the FP32 sum (z no longer rounded to BF16).
+    `--a8-activations`: the Q8 codes on int8 tensor cores (the q8-dual-int8 ring), m encoded in the epilogue as one
+    int8 code per 32 rank values.
+  - *Up + collapse.* u = W_up m on persistent CTAs whose 64-row tiles are the 4 streams of 16 features (striped
+    rows), the collapse in registers from the FP32 u (no BF16 rounding) with a fast sigmoid (`__expf`, `__fdividef`;
+    the accurate one cost about 60 µs a mix at 4,096 columns in an epilogue that shares issue slots with the MMAs):
+    x = bf16(mean_s sigmoid(u_s) Rn_s). `--a8-activations`: int8 tensor cores, persistent, f recomputed from R, r and w.
+  Every column's bits are independent of the call's width and other columns (op test: a wide call's first 97 and last
+  129 columns alone give its bits). Against the FP64 oracle (`infernix_hyper_connection_test`, 97 to 16,384 columns):
+  RMS error 1.84-1.85e-3 of RMS x on every 16-bit form against the composed route's 2.69e-3 (0.68x); `--a8` 4.3e-3
+  (1.6x the composed route's); injects within 1e-5 relative. Bits changed on the default and reproducible routes of
+  both artifacts (model-quality.md §6.8). Op bench (RTX 5090, 48 layers' weights, median a mix; before → after):
+  Dense8 attention mix 297.5 → 278.6 µs at 4,096 columns, 1,272.5 → 1,195.2 at 16,384; the MLP mix (inject + norm,
+  then the mix) about 366 → 340.2 at 4,096 and about 1,617 → 1,425.0 at 16,384 (before: `inject_norm` 147.9 / 596.7
+  plus the mix less its norm, an estimate); bf16_p12 299.4 → 272.9 and 1,269.1 → 1,185.7; split bf16_p12 301.0 →
+  274.8 and 1,274.8 → 1,190.6; `--a8` 263.3 / 1,098.0 (MLP 307.9 / 1,270.3). At 4,096 columns: norm 93 µs (its
+  bytes, 128 MB, are ~70 µs of DRAM), down 84 µs (17.2 GFLOP: the BF16 FP32-accumulate peak's 82), up + collapse
+  94 µs. 97-256 columns unchanged within 0.4 µs.
+  - *Rejected:* q8-dual-int8's two int8 limbs as Dense8's down operand. Their RMS error equals the BF16 operand's
+    (m's BF16 rounding dominates) and the down GEMM took 115-117 µs on its best tiles (411 on the linear's 128 × 128
+    plus tail plan) against BF16's 84 at 4,096 columns: two k32 integer MMAs and a per-group FP32 epilogue a 32-value
+    group cost more than one BF16 k16 pair at this 256-row shape. NInfer's per-token FP8 activations (its
+    `AllowA8` default) stay out of the 16-bit routes. An earlier recompute-f collapse on the BF16 route (no Rn read)
+    cost 160 µs against the Rn-read 94 µs.
+  - *End to end* (`infernix_bench -p 4096,16384 -r 3 --warmup 1 --spec dflash2 --draft-tokens auto --lm-head-draft
+    --kv-dtype int8`, B N N B after a discarded run, 2026-12-05): Dense8 pp4096 22,037 / 22,043 → 22,074 / 22,204 tok/s (+0.5 %), pp16384 21,179 / 21,122 → 21,310 / 21,319 (+0.8 %; a run on the route's first commit read +0.8 % at both widths); the bit-exact artifact 20,531 / 20,560 → 20,771 / 20,758 (+1.1 %) and 19,835 / 19,884 → 20,058 / 20,061 (+1.0 %); Dense8 `--a8-activations` (the int8 mixers too) 28,125 / 28,067 → 28,669 / 28,678 (+2.0 %) and 26,564 / 26,562 → 27,065 / 27,068 (+1.9 %). The route it replaced (the mixers decoded to BF16 copies, the gates in down's store, the inject and norm in one pass; 2026-12-05) had given Dense8 +2.2 % and the bit-exact artifact +4.2 % at pp4096 over the composed route.
 
 ### 9.2 QSA, 16Q/2KV, d256, group 8 (D6)
 
@@ -851,8 +873,9 @@ and battery.
     (NVIDIA's specification). The same 16-bit decode on Flash-Next's W4A4 banks and Inkling 2 measured 17-34 % slower
     at their drafters' verify widths (2026-12-05), so they keep their 4-bit decode until faster 16-bit decode kernels
     exist. Since 2026-12-05 the option's prompt calls also take `--a8-activations`' 8-bit dense route on Dense8
-    (`a4_prompt_dense_routes`: the wide Q8 dense projections on one int8 code per value; not under `--reproducible`),
-    so the 4-bit option is never more precise or slower in prompts than the 8-bit one. With it (Dense8, INT8 KV,
+    (`a4_prompt_dense_routes`: the wide Q8 dense projections on one int8 code per value, and since the mixers' 8-bit
+    prefill route also the Q8 hyper-connection mixers (`hc_prefill`); not under `--reproducible`), so the 4-bit option
+    is never more precise or slower in prompts than the 8-bit one. With the mixers (the merged build against 23a8527e3; Dense8, INT8 KV, DFlash2 auto, O N N O): pp4096 29,759-29,980 → 30,650-30,731 tok/s (+2.7 %), pp16384 28,163-28,202 → 28,791-28,834 (+2.2 %); with `--a8-activations` added 30,591-30,683 and 28,741-28,828 (level). With it (Dense8, INT8 KV,
     DFlash2 auto, RTX 5090, 2026-12-05, one build, P/PA/PA/P after a discarded warm-up): pp4096 29,130-29,185 and
     pp16384 27,522-27,528 tok/s, the same as with `--a8-activations` added (29,139-29,151 and 27,512-27,547), so the
     remaining gap to it is closed; the reproducible route's prompt bits stay equal across call widths

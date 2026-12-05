@@ -2057,3 +2057,14 @@ experts in frames, 256 experts top 8, indicative): 4,096 columns 2,334-2,346 →
 auto, `--a16-activations`, two runs each, untimed GPU) pp4096 15,935-15,949 → 18,841-18,853 tok/s, pp16384
 15,749-15,763 → 18,364-18,367; `--reproducible` (no drafter) pp4096 18,951 tok/s, the BF16 route's rate. The model-level arms (prefill and decode against the lossless
 reference, the golden reproducible hashes) are owed.
+
+**Qwen4-35B-A3B hyper-connection prefill route (2026-12-05, a speed and precision change of both 35B artifacts'
+default and reproducible bits).** Past 96 columns the mixers keep their private intermediates in FP32 (f, z, u; the
+injects as FP32 dots of the injection rows' exact values over f) where the composed route rounded Rn, z, m and u to
+BF16; the GEMM operands Rn and m stay BF16 (qwen4_35b_a3b-design.md §9.1, prefill route). Deterministic, and a
+column's bits do not depend on the call's width or other columns past 96 columns; calls of up to 96 columns, decode,
+verification and `--lossless` are unchanged. `infernix_hyper_connection_test` (FP64 oracle, Dense8's Q8 form, BF16,
+bf16_p12 and the bit-exact artifact's split bf16_p12 form, 97 to 16,384 columns): RMS error 1.84-1.85e-3 of RMS x
+against the composed route's 2.69e-3, worst output 0.21-0.31 of the composed route's bound, injects within 1e-5
+relative. Speed: infernix_bench (INT8 KV, DFlash2 auto, B N N B, 2026-12-05) Dense8 pp4096 +0.5 %, pp16384 +0.8 %; the bit-exact artifact +1.1 %, +1.0 %. The model-level arms (prefill against the lossless reference, the golden reproducible hashes)
+have not been run for it.
