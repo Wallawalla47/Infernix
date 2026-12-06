@@ -18,6 +18,8 @@
 // A row folds its units in ascending order from the lane's first unit it can see; the units a CTA adds for its other
 // rows change nothing in it, and every value it reads is its own (an MMA's output element reads only its row and
 // column), so a column's bits depend only on its position and lane, never on the call's width or its other columns.
+// They are the prompt route's own, not the decode route's: decode (attention.cu) folds the bias as a sequential fma
+// chain, so a position's prompt and decode rows differ in general.
 
 #include "infernix/ops/inkling2_attention.h"
 

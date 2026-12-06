@@ -1644,11 +1644,13 @@ resumes are exact at any prefill-computed frontier, chunks can be any width (the
 each call is at most the chunk (`advance_prefill`), so a prompt just past a chunk multiple pays one more call. Where an Op cannot be made invariant, the Qwen rule
 applies instead: a canonical chunk grid and grid-only publication on the reproducible route.
 
-Built (2026-11-21): the first prefill route keeps the decode route's arithmetic at every width instead of a second
-set of kernels. Every decode Op is already column-invariant (attention's units and splits depend only on a row's
-position and lane; the experts' exact core is per entry; the skinny projections fold each column alone), so a wide
-call gives each column the bits of single-column calls: prefill, decode and verify agree bit for bit, a prefix resumes
-exactly at any position, and the chunk width may follow scheduling. A wide call differs only in how state is reached:
+Built (2026-11-21), historical: the prompt route below replaced it the same day, and prefill no longer shares decode's
+bits (the prompt route's bias is an MMA, decode's a sequential fma chain; what still holds is that each route is
+column-invariant, so a prefix resumes exactly and the chunk width may follow scheduling). The first prefill route kept
+the decode route's arithmetic at every width instead of a second set of kernels. Every decode Op is already
+column-invariant (attention's units and splits depend only on a row's position and lane; the experts' exact core is per
+entry; the skinny projections fold each column alone), so a wide call gave each column the bits of single-column calls:
+prefill, decode and verify then agreed bit for bit. A wide call differs only in how state is reached:
 the conv rings' three history rows are snapshotted before a call with a lane of more than 29 columns and each ring
 keeps its lane's last 32 positions; a lane appending more than a page runs every sliding visit over a staging ring
 sized to the chunk (the window before it copied in by position, the last 1,088 positions copied back); attention runs

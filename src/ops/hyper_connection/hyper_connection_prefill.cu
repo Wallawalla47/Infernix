@@ -40,6 +40,8 @@ bool q8_rowsplit(const Weight& w) {
            w.scales != nullptr && w.padded_shape[1] % 128 == 0 && w.padded_shape[1] >= w.k;
 }
 
+// A Contiguous matrix's rows are dense (weight_geometry: its padded columns are its k), so its row pitch is k * 2 bytes,
+// the pitch the in-place reads and the TMA descriptors below assume.
 bool bf16_contiguous(const Weight& w) {
     return w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous && w.qdata != nullptr &&
            reinterpret_cast<std::uintptr_t>(w.qdata) % 16 == 0;
@@ -758,6 +760,7 @@ struct HcUpInt8Schedule {
 // 4 streams of 16 features (the ring's striped rows), then the collapse in registers from the FP32 u.
 using HcUpInt8Tile = GemmCfg<64, 128, 64, 64, 16, 2, 1, false, true, false>;
 using HcUpInt8Ring = Q8DualInt8Ring<HcUpInt8Tile, kQ8DualInt8Stages, kQ8DualInt8ProducerWarps, 1>;
+static_assert(kQ8DualInt8RegistersFit<HcUpInt8Ring>);
 
 template <bool Full, class Norm>
 __global__ __launch_bounds__(HcUpInt8Ring::kThreads, 1) void hc_up_int8_kernel(Q8LinearOperands up, Q8DualInt8X m,

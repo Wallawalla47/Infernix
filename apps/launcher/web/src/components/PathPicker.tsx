@@ -151,11 +151,14 @@ export function PathPicker({
   const shown = entries.filter((entry) => entry.kind !== "file" || (files && offersFile(files, entry.name)));
   const hiddenFiles = entries.length - shown.length;
   const fileName = shownName.trim();
+  // The box takes a name in the listed folder, never a path (the folder is picked above).
+  const notAName = /[\\/]/.test(fileName) || fileName === "." || fileName === "..";
   const listed = !(current.length === 0 || listing.isLoading || listing.isError || Boolean(data?.error));
   // A folder that could not be listed (missing, unreadable) is not offered; a file must be in it unless it is new.
   const ready = files
     ? listed &&
       fileName.length > 0 &&
+      !notAName &&
       (Boolean(files.newFile) || entries.some((entry) => entry.kind === "file" && entry.name === fileName))
     : listed;
   const choose = (chosen: string) => {
@@ -328,7 +331,11 @@ export function PathPicker({
 
         <DialogFooter className="items-center sm:justify-between">
           <div className={cn("min-w-0 truncate font-mono text-xs text-muted-foreground", current.length === 0 && "invisible")}>
-            {fileMode && fileName.length > 0 && current.length > 0 ? joinPath(current, fileName) : current}
+            {fileMode && notAName
+              ? "A file name, not a path: pick its folder above"
+              : fileMode && fileName.length > 0 && current.length > 0
+                ? joinPath(current, fileName)
+                : current}
           </div>
           <div className="flex shrink-0 gap-2">
             <Button variant="ghost" onClick={() => onOpenChange(false)}>
