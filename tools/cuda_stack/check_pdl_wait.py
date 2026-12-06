@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -64,8 +65,10 @@ NO_DESTINATION = {"LDGSTS", "UTMALDG", "UBLKCP", "UTMASTG", "UTMAPF", "ST", "STG
 INSTRUCTION = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s+(.*?)\s*;")
 REGISTER = re.compile(r"(?<![\w.])(U?R)(\d+)\b")
 CONSTANT = re.compile(r"c\[0x0\]\[(0x[0-9a-f]+)\]")
-RELOCATION_SECTION = re.compile(r"^\.section\s+\.rela\.text\.(\S+)\s+RELA\s*$")
-RELOCATION = re.compile(r"^\s*(0x[0-9a-f]+)\s+(\S+)\s+(R_CUDA_\S+)\s+(0x[0-9a-f]+)\s*$")
+SHT_RELA = 4
+# The CUDA relocation types the trace acts on, by ELF type number (as `cuobjdump -elf` names them).
+RELOCATION_KINDS = {55: "R_CUDA_ABS32_32", 56: "R_CUDA_ABS32_LO_32", 57: "R_CUDA_ABS32_HI_32",
+                    75: "R_CUDA_ABS55_16_34"}
 BRACKET = re.compile(r"\[([^\[\]]*)\]")
 
 
@@ -117,18 +120,34 @@ class Instruction:
         return registers, constants
 
 
-def parse_relocations(lines) -> dict[str, dict[int, tuple[str, str, int]]]:
-    """Read relocations within a single CUDA image, keyed by raw function name and instruction address."""
+def image_relocations(path: str) -> dict[str, dict[int, tuple[str, str, int]]]:
+    """Read the code relocations of a single CUDA image (an ELF64 cubin), keyed by raw function name and instruction
+    address. Read from the file directly: `cuobjdump -elf` takes some 40 s to print a large image's every section."""
+    data = Path(path).read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise SystemExit(f"{path} is not a little-endian ELF64 CUDA image")
+    header_offset, = struct.unpack_from("<Q", data, 0x28)
+    header_size, count, names = struct.unpack_from("<HHH", data, 0x3A)
+    # Each: name, type, flags, address, offset, size, link, info, alignment, entry size.
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, header_offset + i * header_size) for i in range(count)]
+
+    def string(table: int, offset: int) -> str:
+        start = sections[table][4] + offset
+        return data[start:data.index(b"\0", start)].decode()
+
     relocations: dict[str, dict[int, tuple[str, str, int]]] = {}
-    section = None
-    for line in lines:
-        if line.startswith(".section "):
-            match = RELOCATION_SECTION.match(line)
-            section = relocations.setdefault(match[1], {}) if match else None
-        elif section is not None and (match := RELOCATION.match(line)):
-            address, symbol, kind, addend = match.groups()
-            offset = int(address, 16)
-            section[offset] = (symbol, kind, int(addend, 16)) if offset not in section else ("", "", -1)
+    for name, kind, _, _, offset, size, link, _, _, entry in sections:
+        section_name = string(names, name)
+        if kind != SHT_RELA or not section_name.startswith(".rela.text.") or not entry:
+            continue
+        section = relocations.setdefault(section_name[len(".rela.text."):], {})
+        _, _, _, _, symbols, _, strings, _, _, symbol_size = sections[link]
+        for k in range(size // entry):
+            address, info, addend = struct.unpack_from("<QQq", data, offset + k * entry)
+            symbol_name, = struct.unpack_from("<I", data, symbols + (info >> 32) * symbol_size)
+            relocation = (string(strings, symbol_name), RELOCATION_KINDS.get(info & 0xFFFFFFFF,
+                          f"R_CUDA_{info & 0xFFFFFFFF}"), addend)
+            section[address] = relocation if address not in section else ("", "", -1)
     return relocations
 
 
@@ -281,8 +300,10 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
         instructions, addresses, function, relocations, functions)
     written = {index: instructions[index].written() for index in reachable}
 
-    def definitions(at: int, register: str) -> set[int]:
-        """The reachable instructions whose write of `register` may be the one in effect at `at`."""
+    @lru_cache(maxsize=None)
+    def definitions(at: int, register: str) -> frozenset[int]:
+        """The reachable instructions whose write of `register` may be the one in effect at `at` (a predicated write
+        may leave the one before it in effect, so the walk continues past it)."""
         found: set[int] = set()
         pending = [at]
         seen: set[int] = set()
@@ -297,7 +318,7 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
                     if not instructions[writer].predicated:
                         continue
                 pending.append(writer)
-        return found
+        return frozenset(found)
 
     def constant_word(writer: int, register: str) -> int | None:
         """The constant-bank offset of the 32-bit word that constant load `writer` puts in `register`."""
@@ -333,22 +354,17 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
         index, an immediate, a 32-bit scalar parameter, a register undefined on that path) is an index, not an
         origin; a load whose address has no origin at all is reported as `?`."""
         found: set[str] = set()
-        # Each item: where to look back from, the register, and the instruction that reads it.
-        pending = [(at, register, at) for register in registers if register not in ("RZ", "URZ")]
-        seen: set[tuple[int, str, int]] = set()
+        # Each item: an instruction and a register it reads.
+        pending = [(at, register) for register in registers if register not in ("RZ", "URZ")]
+        seen: set[tuple[int, str]] = set()
         while pending:
             item = pending.pop()
             if item in seen:
                 continue
             seen.add(item)
-            index, register, reader = item
-            for writer in predecessors[index]:
+            reader, register = item
+            for writer in definitions(reader, register):
                 ins = instructions[writer]
-                if register not in written[writer]:
-                    pending.append((writer, register, reader))
-                    continue
-                if ins.predicated:
-                    pending.append((writer, register, reader))  # the previous definition may still be in effect
                 if ins.base in LOADS:
                     if depth < 3:
                         address = tuple(sorted(ins.address_registers()))
@@ -385,7 +401,7 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
                     found.add("?absolute")
                     continue
                 found.update(f"p+{offset - PARAMETER_BASE:#x}" for offset in constants if offset >= PARAMETER_BASE)
-                pending.extend((writer, source, writer) for source in sources)
+                pending.extend((writer, source) for source in sources)
         return frozenset(found)
 
     found: set[str] = {"?control"} if unresolved else set()
@@ -395,7 +411,8 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
             found |= origins(index, tuple(sorted(ins.address_registers()))) or {"?"}
     # Break the recursive cached closure's cycle before processing the next kernel.
     origins.cache_clear()
-    del origins
+    definitions.cache_clear()
+    del origins, definitions
     return found
 
 
@@ -492,7 +509,7 @@ def object_loads(job: tuple[str, str]) -> dict[str, list[str]]:
             if images:
                 resolved = {}
                 for image in images:
-                    relocations = dump_listing(cuobjdump, "-elf", str(image), parse_relocations)
+                    relocations = image_relocations(str(image))
                     entries = None
                     if waiting_helpers:
                         entries = dump_listing(cuobjdump, "-symbols", str(image), parse_entries)
@@ -510,6 +527,8 @@ def object_loads(job: tuple[str, str]) -> dict[str, list[str]]:
 def kernel_loads(objects: list[Path], cuobjdump: str, jobs: int) -> dict[str, list[str]]:
     """Kernel name -> its pre-wait load origins over every object (a header kernel may be compiled in several)."""
     merged: dict[str, set[str]] = {}
+    # Largest first, so the few objects that take a minute do not start last and leave the other workers idle.
+    objects = sorted(objects, key=lambda path: path.stat().st_size, reverse=True)
     with ProcessPoolExecutor(max_workers=jobs) as pool:
         for kernels in pool.map(object_loads, [(cuobjdump, str(path)) for path in objects]):
             for name, found in kernels.items():

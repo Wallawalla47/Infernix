@@ -4,6 +4,7 @@ listed, an origin missing from the allow-list fails, the written allow-list read
 in which no kernel waits fail rather than pass having checked nothing."""
 
 import json
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -24,7 +25,52 @@ def listing(functions: dict[str, list[str]]) -> list[str]:
     return lines
 
 
+def cubin(sections: dict[str, list[tuple[int, str, int, int]]]) -> bytes:
+    """A minimal ELF64 CUDA image: a symbol table and one RELA section per name, each entry (address, symbol,
+    relocation type number, addend)."""
+    symbols = sorted({symbol for entries in sections.values() for _, symbol, _, _ in entries})
+    strtab = b"\0" + b"".join(s.encode() + b"\0" for s in symbols)
+    symtab = bytes(24) + b"".join(struct.pack("<IBBHQQ", strtab.index(s.encode() + b"\0"), 0x12, 0, 0, 0, 0)
+                                  for s in symbols)
+    names = [".shstrtab", ".strtab", ".symtab", *sections]
+    shstrtab = b"\0" + b"".join(n.encode() + b"\0" for n in names)
+    bodies = [shstrtab, strtab, symtab] + [
+        b"".join(struct.pack("<QQq", address, (symbols.index(symbol) + 1) << 32 | kind, addend)
+                 for address, symbol, kind, addend in entries) for entries in sections.values()]
+    data, offsets = bytearray(64), []
+    for body in bodies:
+        offsets.append(len(data))
+        data += body
+    header_offset = len(data)
+    headers = [bytes(64)]
+    for index, (name, body) in enumerate(zip(names, bodies)):
+        kind, link, entry = {0: (3, 0, 0), 1: (3, 0, 0), 2: (2, 2, 24)}.get(index, (4, 3, 24))
+        headers.append(struct.pack("<IIQQQQIIQQ", shstrtab.index(name.encode() + b"\0"), kind, 0, 0, offsets[index],
+                                   len(body), link, 0, 8, entry))
+    data += b"".join(headers)
+    data[:4] = b"\x7fELF"
+    data[4:6] = b"\x02\x01"
+    struct.pack_into("<Q", data, 0x28, header_offset)
+    struct.pack_into("<HHH", data, 0x3A, 64, len(headers), 1)
+    return bytes(data)
+
+
 def main() -> int:
+    # An image's code relocations are read from its RELA sections; two at one address cannot be told apart, and a
+    # relocation type the check does not name is kept as its number (never one of the names it acts on).
+    with tempfile.TemporaryDirectory() as scratch:
+        image = Path(scratch) / "ops.sm_120a.cubin"
+        image.write_bytes(cubin({
+            ".rela.text.kernel": [(0x10, "_ZN8infernix3ops5tableE", 56, 0), (0x20, "_ZN8infernix3ops5tableE", 57, 0),
+                                  (0x30, "helper", 75, 0), (0x40, "arena", 55, -8), (0x50, "x", 99, 0),
+                                  (0x60, "x", 56, 0), (0x60, "x", 57, 0)],
+            ".rela.debug_frame": [(0x0, "kernel", 1, 0)],
+        }))
+        assert tool.image_relocations(str(image)) == {"kernel": {
+            0x10: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_LO_32", 0),
+            0x20: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_HI_32", 0), 0x30: ("helper", "R_CUDA_ABS55_16_34", 0),
+            0x40: ("arena", "R_CUDA_ABS32_32", -8), 0x50: ("x", "R_CUDA_99", 0), 0x60: ("", "", -1)}}
+
     kernels = tool.parse_listing(listing({
         # The hoist 0e1c221d fixed: a parameter's non-coherent load above the wait (parameters start at 0x380).
         "hoisted": ["LDC.64 R4, c[0x0][0x398]", "LDG.E.CONSTANT R18, desc[UR40][R4.64]", "ACQBULK",
@@ -96,13 +142,8 @@ def main() -> int:
                    "CALL.ABS.NOINC 0x0", "LDG.E R5, desc[UR4][R6.64]", "ACQBULK"],
         "helper": ["LDG.E R4, desc[UR4][R10.64]", "LDC.64 R6, c[0x0][0x388]", "RET.ABS.NODEC R20 0x0"],
     })
-    relocations = tool.parse_relocations([
-        ".section .rela.text.caller RELA",
-        "0x40 helper R_CUDA_ABS55_16_34 0x0",
-        "0x10 caller R_CUDA_ABS32_HI_32 0x50",
-        "0x20 caller R_CUDA_ABS32_LO_32 0x50",
-        ".section .text.helper PROGBITS",
-    ])
+    relocations = {"caller": {0x40: ("helper", "R_CUDA_ABS55_16_34", 0), 0x10: ("caller", "R_CUDA_ABS32_HI_32", 0x50),
+                              0x20: ("caller", "R_CUDA_ABS32_LO_32", 0x50)}}
     assert tool.parse_listing(calls, relocations) == {"caller": {"p+0x0", "p+0x8"}}
     # A predicated setup may leave the return register unset on one path.
     skipped_setup = [line.replace("MOV R20, 0x0", "@!P0 MOV R20, 0x0") for line in calls]
@@ -118,12 +159,9 @@ def main() -> int:
                    "LDC.64 R2, c[0x0][0x380]", "LDG.E R5, desc[UR4][R2.64]", "EXIT"],
         "helper": ["@P0 ACQBULK", "RET.ABS.NODEC R20 0x0"],
     })
-    helper_relocations = tool.parse_relocations([
-        ".section .rela.text.caller RELA",
-        "0x0 caller R_CUDA_ABS32_LO_32 0x30",
-        "0x10 caller R_CUDA_ABS32_HI_32 0x30",
-        "0x20 helper R_CUDA_ABS55_16_34 0x0",
-    ])
+    helper_relocations = {"caller": {0x0: ("caller", "R_CUDA_ABS32_LO_32", 0x30),
+                                     0x10: ("caller", "R_CUDA_ABS32_HI_32", 0x30),
+                                     0x20: ("helper", "R_CUDA_ABS55_16_34", 0)}}
     entries = tool.parse_entries(["STT_FUNC STB_GLOBAL STO_ENTRY caller", "STT_FUNC STB_LOCAL STV_DEFAULT helper"])
     assert tool.parse_listing(helper_wait, helper_relocations, entries) == {"caller": {"p+0x0"}}
 
@@ -136,12 +174,9 @@ def main() -> int:
                   "LDG.E R9, desc[UR4][R6.64]", "ACQBULK"],
     })
     assert tool.parse_listing(absolute) == {"table": {"?absolute", "p+0x0"}}
-    absolute_relocations = tool.parse_relocations([
-        ".section .rela.text.table RELA",
-        "0x0 _ZN8infernix3ops5tableE R_CUDA_ABS32_LO_32 0x0",
-        "0x10 _ZN8infernix3ops5tableE R_CUDA_ABS32_HI_32 0x0",
-        "0x20 _ZN8infernix3ops5arenaE R_CUDA_ABS32_32 0x0",
-    ])
+    absolute_relocations = {"table": {0x0: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_LO_32", 0),
+                                      0x10: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_HI_32", 0),
+                                      0x20: ("_ZN8infernix3ops5arenaE", "R_CUDA_ABS32_32", 0)}}
     assert tool.parse_listing(absolute, absolute_relocations) == {"table": {"&infernix::ops::table", "p+0x0"}}
     # In an image whose relocations are known, an unrelocated immediate is a number.
     assert tool.parse_listing(absolute, {}) == {"table": {"?", "p+0x0"}}
