@@ -1,8 +1,8 @@
 # Looped Qwen (loop adapters)
 
-Two recurrent-depth loop adapters run at runtime with `--loop-adapter`: Looped Qwen3.8-27B (below) and
-[Looped Qwen4-35B-A3B](#looped-qwen4-35b-a3b). Both are read from their authors' own files beside the artifact; neither is
-converted into it. Looping needs the adapter: running the core layers again with no trained entry or mixers
+Three recurrent-depth loop adapters run at runtime with `--loop-adapter`: Looped Qwen3.8-27B (below),
+[Looped Qwen4-35B-A3B](#looped-qwen4-35b-a3b) and [Looped Qwen3.8-Flash-Next](#looped-qwen38-flash-next). Each is read
+from its authors' own files beside the artifact; none is converted into it. Looping needs the adapter: running the core layers again with no trained entry or mixers
 (a launch option alone) changes the model without training it to use the extra passes, and the published measurement
 of that approach on Qwen4-35B-A3B lost accuracy: three passes over layers 20-23 with the base weights answered 54 of
 156 paired GPQA Diamond questions against the single pass's 66, thinking off
@@ -263,6 +263,24 @@ requests in its round. A prompt chunk holds one request and keeps the wide produ
 columns. On the reproducible route its calls are its cold prefill's, as for the model's other width-dependent
 prefill routes: resumes lie on the prefill-chunk grid, and no request is paused for Replay.
 
+### Prompt split (`--loop-prompt-split`)
+
+An opt-in that trades the loop's prompt cost for a different model: prompt chunks run the core once (pass 0), and
+each later pass's visits receive that pass's state. An attention visit writes its keys, values and index keys from the
+same input with the same weights, and a Gated DeltaNet visit copies the convolution and recurrent states. Decode and
+verification run every pass, as without it, and read those states for the prompt's positions. The prompt's later
+passes then hold what they would compute with the adapter's bridges off: entered from the anchor, with no mixers. This
+is the Prompt-Split form of [Loop4-HC](https://huggingface.co/0xBakeer/Loop4-HC-35B-A3B), taken from quazzie's
+implementation in [PR #109](https://github.com/Wallawalla47/Infernix/pull/109). Loop4-HC reports it within 0.2 points
+of uniform `T = 3` on its own adapter's 8 suites. Its quality with sliderforthewin's adapter was not measured.
+
+The output changes, so it is never on by default. Every prompt-side computation runs once, so a server's causal
+scoring (`--causal-scoring`) with it scores as the base model does (not measured); `infernix-perplexity` does not take
+the option. A drafter's taps and the hidden-state rows read pass 0's output, which
+stands for the core's in such a call. It needs `--loop-passes` 2 or more and enters the persisted prefix cache's
+fingerprint, so a cache written with it is never read without it. The 27B and adapters with low-rank updates
+(Flash-Next) refuse it.
+
 ### Checked on the 5090
 
 RTX 5090, 2026-12-06, `Qwen4-35B-A3B-NVFP4-Infernix.infernix` (experts resident), FP8 n-gram volume.
@@ -351,10 +369,86 @@ Each is refused at startup or by the request, never run approximately:
 
 - A request depth other than the server's (`loop_passes`), `--loop-default-passes` other than `--loop-passes`, and
   LoopCD-Hidden (`--loop-cd-omega`, which the adapter does not use: its weight is 0).
-- An adapter with nonzero low-rank updates: the Looped Qwen3.8-Flash-Next adapters (sliderforthewin's and
-  alesha-pro's) update the core's and coda's projections, routers and shared experts, and are refused by name of the
-  first nonzero update.
 - `--ablate`, `--lossless` and `--reference` with `--loop-adapter`.
 - Prefill groups, prefill pair calls and the free-cache resume do not run with a loop adapter.
 - Not exercised with the adapter: Replay after a preemption (the checks above queued instead of preempting) and
   `--loop-passes` between 4 and 7 (8 ran with zeroed gates only).
+
+## Looped Qwen3.8-Flash-Next
+
+`--loop-adapter PATH` also applies the Looped Qwen3.8-Flash-Next adapter to a
+[Qwen3.8-Flash-Next](qwen3_8-flash-next.md) artifact: Jason Titus's merged release
+[sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) (MIT,
+`ckpt_final`), a continuation of alesha-pro's
+[Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), whose `ckpt_final` (the same
+layout) loads too. Each is read from its own `ckpt_final.safetensors` and `ckpt_final.json`:
+
+```
+infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.infernix ^
+  --loop-adapter C:\adapters\Looped-Qwen3.8-Flash-Next --loop-passes 2
+```
+
+`--loop-passes` defaults to the adapter's `num_passes`, 2 (at most its `max_passes`, 8; 1 is the base model).
+
+### What it computes
+
+The loop is the version-3 form of the 35B's (above) over Flash-Next's four
+2,560-wide streams: layers 16-31 are the core, the workspace entry and a cross-pass mixer before every core layer have
+rank 128, and the gates are added as stored (`s_hat` multiplied by the anchor's RMS, the deltas unmatched). It also
+carries rank-16 low-rank updates (scale `lora_alpha / r` = 2) of every projection of the core's layers on passes 1 to
+`T - 1` and of the coda's layers 32-39 when `T` is 2 or more:
+
+- Gated DeltaNet layers: `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b` and `out_proj`;
+- sparse attention layers: `q_proj` (its query and output-gate rows), `k_proj`, `v_proj` and `o_proj`;
+- every layer: the router's expert logits (`mlp.gate`) and the shared expert's `gate_proj`, `up_proj` and `down_proj`.
+
+A core update's rank values are scaled by `1 + pass_delta[p - 1] + rem_delta[T - 1 - p]` (the rows clamped as the
+entry's gates are); the coda's are not gated. Pass 0 and `T = 1` add nothing. The training-only `dflash_bridges` are
+not read.
+
+### How Infernix runs it
+
+Each update is `x A^T` (`lowrank_project`, up to four downs of one input in one launch: a GDN layer's four input
+projections, q/k/v) then `B (g * u)` added to the projection's BF16 output (`lowrank_expand_add`), as PEFT adds a LoRA
+term to its base layer's output; the router's update adds to its FP32 logits. Both are FP32 with FP64-oracle checks in
+`infernix_ops_elementwise_test loop`, and run in the loop's column slices (64 in decode and verification, wide in a
+prompt chunk), so the reproducible route stays request-invariant. A visit with updates composes what the base model
+fuses: the Q8 decode projection's convolution epilogue, the gated norm's and the attention gate's GGUF encoding, and
+the fused SwiGLU of the shared expert (its gate and up project to BF16, take their updates, then SiLU(gate) * up).
+
+The QAD artifacts store the shared expert in the routed expert bank, whose gate and up products the updates cannot
+reach; they refuse the adapter for now. `--loop-prompt-split` refuses an adapter with low-rank updates.
+
+### Checked on the 5090
+
+RTX 5090, 2026-12-06, `ckpt_final` of sliderforthewin's release. **Perplexity** on NInfer's protocol: the first
+40 KB of WikiText `00.txt` (9,234 scored tokens), 4,096-token windows at stride 2,048, INT8 KV, `--reproducible`:
+
+| Artifact | No adapter, mean NLL | `--loop-passes 1` | `--loop-passes 2` | Change at `T = 2` |
+|---|---:|---|---:|---:|
+| GSQ-RCO IQ3_S | 0.681890 | the base's total to the last digit | 0.760546 | +0.0787 nats (+11.5 %) |
+| NVIDIA NVFP4 Dense8 | 0.647153 | not run | 0.736262 | +0.0891 (+13.8 %) |
+| NVIDIA NVFP4 | 0.660406 | not run | 0.744869 | +0.0845 (+12.8 %) |
+| NVIDIA FP4-Local | 0.640639 | not run | 0.721187 | +0.0805 (+12.6 %) |
+| FP8 (69.4 of 112.6 GiB of experts in RAM, the rest read from the model files) | 0.625728 | not run | 0.703697 | +0.0780 (+12.5 %) |
+
+On IQ3_S, `T = 3` gives 0.740979 (+0.0591), alesha-pro's own `ckpt_final` at `T = 2` 0.764325, and a second
+`T = 2` run the same total to the last digit. NInfer measured the same rise on its UD-IQ2_XS artifact with the same
+protocol: 0.676089 without the adapter, 0.760857 at `T = 2` (+0.0848). Both engines agree that this adapter raises the
+NLL of reference text by about 0.08 nats at `T = 2` (its authors report gains on AIME and GPQA Diamond, which these
+checks do not measure); the agreement of two independent implementations, not an FP64 reference over the BF16
+checkpoint, is the evidence that the updates are wired as trained.
+
+| Check | Result |
+|---|---|
+| `infernix_ops_elementwise_test loop`: `lowrank_project` and `lowrank_expand_add` at the adapter's shapes (2,560 → 10,240/6,144/48 GDN, 12,288/512 attention, 6,144 and 640 → 2,560, the router's 512 FP32 rows), 1 to 515 columns, and width invariance | against the FP64 oracle |
+| `infernix_qwen4_exp_loop_adapter_test` (host, synthetic adapters): sites, gates, scale, the q reorder, and every refusal | pass |
+| served Dense8 (`--reproducible`, `--spec auto`: DFlash2, two lanes) at `T = 2` | each answer the same alone, repeated and beside another request |
+| a QAD artifact with the adapter | refused at load with the reason |
+
+**Speed**, one run each, beside an unrelated CPU build: Dense8 served with DFlash2 decoded 119-141 tok/s at
+`T = 2` against 218-231 without the adapter (different texts; 0.61 times, below the 0.71 of the visit count, 56 against
+40); the first token of a 1,500-token prompt came after 1.69 s against 0.74 s. Scoring the 9,234 tokens ran at 0.43 to
+0.50 times the base on the resident artifacts (Dense8 657 against 1,322 tok/s) and 0.74 times on FP8 (287 against
+390, bound by expert reads). The composed visits (no fused convolution, encoded producers or fused SwiGLU on adapted
+layers) cost the rest; they were not profiled.

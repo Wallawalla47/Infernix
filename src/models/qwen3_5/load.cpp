@@ -276,6 +276,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         if (!options.lora.empty()) { refused("--lora and --loop-adapter cannot be combined"); }
         if (!options.ablate.empty()) { refused("--ablate and --loop-adapter cannot be combined"); }
         if (options.lossless || options.reference) { refused("the lossless and reference routes take no loop adapter"); }
+        if (options.loop_prompt_split) { refused("--loop-prompt-split is implemented for Qwen4-35B-A3B only"); }
         LoopAdapter adapter = read_loop_adapter(options.loop_adapter, out->config.text, options.loop_passes,
                                                      options.loop_default_passes, options.loop_cd_omega);
         apply_loop(out->config.text, adapter);

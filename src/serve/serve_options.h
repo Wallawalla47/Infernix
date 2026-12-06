@@ -58,6 +58,7 @@ struct ServeOptions {
     std::uint32_t loop_passes = 0;
     float loop_cd_omega       = 0; // --loop-cd-omega X (EngineOptions::loop_cd_omega)
     std::uint32_t loop_default_passes = 0;     // --loop-default-passes N (EngineOptions::loop_default_passes)
+    bool loop_prompt_split            = false; // --loop-prompt-split (EngineOptions::loop_prompt_split)
     std::filesystem::path chat_template_path;
     // --ablate FILE: the ablation sidecar (docs/ablate.md). Empty: byte-identical standard.
     std::filesystem::path ablate_sidecar_path;

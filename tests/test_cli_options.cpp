@@ -202,8 +202,12 @@ int run_tests() {
     const auto looped = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
                                "--loop-passes", "3", "--loop-default-passes", "2", "--loop-cd-omega", "0.15"});
     failures += check(looped.loop_adapter_path == std::filesystem::path("adapters/looped") && looped.loop_passes == 3 &&
-                          looped.loop_default_passes == 2 && looped.loop_cd_omega == 0.15F,
+                          looped.loop_default_passes == 2 && looped.loop_cd_omega == 0.15F && !looped.loop_prompt_split,
                       "CLI loop adapter options did not parse");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
+                             "--loop-prompt-split"})
+                          .loop_prompt_split,
+                      "CLI --loop-prompt-split did not parse");
     failures += check(rejects([] { (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-passes", "9"}); }) &&
                           rejects([] {
                               (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-default-passes", "0"});

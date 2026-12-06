@@ -43,6 +43,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--loop-passes"},
     ServeOptionArity{"--loop-cd-omega"},
     ServeOptionArity{"--loop-default-passes"},
+    ServeOptionArity{"--loop-prompt-split", false},
     ServeOptionArity{"--claude-code-prompt"},
     ServeOptionArity{"--rope-yarn-factor"},
     ServeOptionArity{"--max-context"},
@@ -466,19 +467,24 @@ std::string serve_usage_text(const char* argv0) {
            "                             other name is 404 model_not_found)\n"
            "  --chat-template FILE       replace the artifact frontend chat template at\n"
            "                             startup; must match a template the target accepts\n"
-           "  --loop-adapter PATH        apply a recurrent-depth loop adapter at runtime (the\n"
-           "                             Looped Qwen3.8-27B adapter's directory or its\n"
+           "  --loop-adapter PATH        apply a recurrent-depth loop adapter at runtime (a\n"
+           "                             Looped Qwen adapter's directory or its\n"
            "                             ckpt_*.safetensors with ckpt_*.json beside it): the\n"
-           "                             core layers run --loop-passes times. Qwen3.5 dense\n"
-           "                             models (docs/looped-qwen.md)\n"
-           "  --loop-passes N            passes over the loop adapter's core (1-8; default 3;\n"
-           "                             1 is the base model)\n"
+           "                             core layers run --loop-passes times. Qwen3.8-27B,\n"
+           "                             Qwen4-35B-A3B and Qwen3.8-Flash-Next\n"
+           "                             (docs/looped-qwen.md)\n"
+           "  --loop-passes N            passes over the loop adapter's core (1-8; default the\n"
+           "                             adapter's own; 1 is the base model)\n"
            "  --loop-cd-omega X          LoopCD-Hidden on the loop's last pass, weight X\n"
            "                             (default 0, off; the release uses 0.15): requests\n"
            "                             that think only\n"
            "  --loop-default-passes N    passes a request runs when it names none in its\n"
            "                             loop_passes field (1 to --loop-passes; default\n"
            "                             --loop-passes, which is the deepest a request may run)\n"
+           "  --loop-prompt-split        prompt chunks run the loop's core once and give the\n"
+           "                             later passes that state; decode and verification run\n"
+           "                             every pass. Faster prompts; changes the output.\n"
+           "                             Qwen4-35B-A3B only\n"
            "  --lora PATH                apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                             adapter directory (or its adapter_model.safetensors,\n"
            "                             adapter_config.json beside it). Every attention and\n"
@@ -998,6 +1004,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (arg == "--loop-cd-omega") {
             options.loop_cd_omega = product::parse_loop_cd_omega(require_value("--loop-cd-omega"));
+            continue;
+        }
+        if (arg == "--loop-prompt-split") {
+            options.loop_prompt_split = true;
             continue;
         }
         if (arg == "--prefill-groups") {

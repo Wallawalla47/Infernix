@@ -4,6 +4,7 @@
 #include "models/qwen3_5/load/loop.h" // loop_adapter_files
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -68,7 +69,59 @@ std::int64_t update_layer(const std::string& name, const LoopConfig& loop) {
     return -1;
 }
 
+// The reference's module name of each site (LoopSite order).
+constexpr std::array<const char*, kLoopSites> kSiteModules = {
+    "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_a", "linear_attn.in_proj_b",
+    "linear_attn.out_proj",    "self_attn.q_proj",      "self_attn.k_proj",      "self_attn.v_proj",
+    "self_attn.o_proj",        "mlp.gate",              "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
+    "mlp.shared_expert.down_proj"};
+
+// An update tensor's module (its name without the layer prefix, the leaf and version 1's router `.lora_proj`) and
+// leaf (lora_a, lora_b, pass_delta, rem_delta).
+std::pair<std::string, std::string> update_module(const std::string& name) {
+    const std::size_t dot = name.rfind('.');
+    std::string leaf      = name.substr(dot + 1);
+    std::string stem      = name.substr(0, dot);
+    for (const char* prefix : {"layers.", "coda."}) {
+        if (starts_with(stem, prefix)) {
+            const std::size_t end = stem.find('.', std::string_view(prefix).size());
+            stem                  = stem.substr(end + 1);
+            break;
+        }
+    }
+    if (starts_with(stem, "core_steps.")) { stem = stem.substr(stem.find(".layer.") + 7); }
+    if (ends_with(stem, ".lora_proj")) { stem.resize(stem.size() - 10); }
+    return {stem, leaf};
+}
+
 } // namespace
+
+const LoopUpdateTensors* LoopAdapter::update(std::uint32_t layer, LoopSite site) const {
+    if (layer < config.core_begin || layer >= config.core_begin + updates.size()) { return nullptr; }
+    const auto& found = updates[layer - config.core_begin][static_cast<std::size_t>(site)];
+    return found ? &*found : nullptr;
+}
+
+std::vector<float> LoopAdapter::operand(const std::string& name) const {
+    if (is_gain(name)) { return gain(name); }
+    std::vector<float> values = read(name);
+    if (!ends_with(name, "self_attn.q_proj.lora_b")) { return values; }
+    // [N, R] rows n = head * 2d + j (query row j of the head) and head * 2d + d + j (its gate row j) into the query
+    // parent's rows head * d + j, then the gate parent's.
+    const std::size_t d = head_dim, heads = query_heads, rank = values.size() / (2 * heads * d);
+    std::vector<float> out(values.size());
+    for (std::size_t head = 0; head < heads; ++head) {
+        for (std::size_t part = 0; part < 2; ++part) {
+            for (std::size_t j = 0; j < d; ++j) {
+                const std::size_t from = (head * 2 * d + part * d + j) * rank;
+                const std::size_t to   = (part * heads * d + head * d + j) * rank;
+                std::copy_n(values.begin() + static_cast<std::ptrdiff_t>(from), rank,
+                            out.begin() + static_cast<std::ptrdiff_t>(to));
+            }
+        }
+    }
+    return out;
+}
 
 std::string LoopAdapter::mixer_name(std::uint32_t layer, const char* leaf) const {
     return config.version1 ? "cross_pass_mixers." + std::to_string(layer) + "." + leaf
@@ -243,8 +296,24 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
             refuse(out.source, "its tensor '" + name + "' is " + found->second.dtype);
         }
     }
-    // The low-rank updates: implemented when they are all zero (an adapter trained without them, such as Looped
-    // Qwen4-35B-A3B's), the run then being the entry and the mixers alone. Anything else stored is refused.
+    // The low-rank updates of the core's and the coda's projections. An update stored all zero (Looped Qwen4-35B-A3B
+    // trained without them) is left out. Anything else stored is refused.
+    out.updates.resize(loop.coda_end - loop.core_begin);
+    out.query_heads = text.attention.heads;
+    out.head_dim    = text.attention.head_dim;
+    const std::uint32_t C = text.gdn.conv_channels(), VW = text.gdn.value_width(), NV = text.gdn.value_heads;
+    const std::uint32_t QW = text.attention.query_width(), KW = text.attention.key_width();
+    const std::uint32_t E = text.moe.experts, I = text.moe.shared_intermediate;
+    // Each site's input and output widths, and the mixer kind it belongs to (Router and the shared expert: either).
+    struct SiteShape {
+        std::uint32_t inputs, outputs;
+        int kind; // 0 GDN, 1 attention, 2 either
+    };
+    const std::array<SiteShape, kLoopSites> shapes = {
+        SiteShape{H, C, 0},  SiteShape{H, VW, 0}, SiteShape{H, NV, 0},     SiteShape{H, NV, 0}, SiteShape{VW, H, 0},
+        SiteShape{H, 2 * QW, 1}, SiteShape{H, KW, 1}, SiteShape{H, KW, 1}, SiteShape{QW, H, 1}, SiteShape{H, E, 2},
+        SiteShape{H, I, 2},  SiteShape{H, I, 2},  SiteShape{I, H, 2}};
+    std::set<std::string> zero; // update modules (layer prefix included) stored all zero
     for (const auto& [name, tensor] : tensors) {
         if (expected.contains(name)) { continue; }
         if (!loop.version1 && starts_with(name, "dflash_bridges.")) { continue; } // training only
@@ -252,12 +321,80 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
         if (layer < static_cast<std::int64_t>(loop.core_begin) || layer >= static_cast<std::int64_t>(loop.coda_end)) {
             refuse(out.source, "its tensor '" + name + "' has no place in the loop");
         }
-        if (!ends_with(name, ".lora_b")) { continue; }
-        const std::vector<float> b = out.read(name);
-        if (std::any_of(b.begin(), b.end(), [](float v) { return v != 0.0F; })) {
-            refuse(out.source, "its low-rank update '" + name + "' is not zero: the per-pass low-rank updates of the "
-                               "core and coda projections are not implemented for this model yet");
+        const auto [module, leaf] = update_module(name);
+        const auto site_at        = std::find(kSiteModules.begin(), kSiteModules.end(), module);
+        if (site_at == kSiteModules.end()) {
+            refuse(out.source, "its low-rank update '" + name + "' adds to a projection this model does not have");
         }
+        const auto site       = static_cast<std::size_t>(site_at - kSiteModules.begin());
+        const auto u          = static_cast<std::uint32_t>(layer);
+        const bool core       = u < loop.core_end;
+        const SiteShape shape = shapes[site];
+        const bool gdn        = text.layer_types.at(u) == MixerKind::Gdn;
+        if ((shape.kind == 0 && !gdn) || (shape.kind == 1 && gdn)) {
+            refuse(out.source, "its low-rank update '" + name + "' adds to a mixer layer " + std::to_string(u) +
+                                   " does not have: it was trained for another base model");
+        }
+        if (tensor.dtype != "F32" && tensor.dtype != "BF16" && tensor.dtype != "F16") {
+            refuse(out.source, "its tensor '" + name + "' is " + tensor.dtype);
+        }
+        auto& slot = out.updates[u - loop.core_begin][site];
+        if (!slot) { slot = LoopUpdateTensors{.inputs = shape.inputs, .outputs = shape.outputs}; }
+        const std::string stem = name.substr(0, name.rfind('.') + 1);
+        if (leaf == "lora_a") {
+            slot->down = name;
+        } else if (leaf == "lora_b") {
+            slot->up               = name;
+            const std::vector<float> b = out.read(name);
+            if (std::all_of(b.begin(), b.end(), [](float v) { return v == 0.0F; })) { zero.insert(stem); }
+        } else if (leaf == "pass_delta" && core) {
+            slot->pass = name;
+        } else if (leaf == "rem_delta" && core) {
+            slot->remaining = name;
+        } else {
+            refuse(out.source, "its tensor '" + name + "' has no place in the loop");
+        }
+    }
+    std::uint32_t rank = 0;
+    for (std::uint32_t layer = loop.core_begin; layer < loop.coda_end; ++layer) {
+        for (std::size_t site = 0; site < kLoopSites; ++site) {
+            auto& slot = out.updates[layer - loop.core_begin][site];
+            if (!slot) { continue; }
+            const std::string where = "the low-rank update of layer " + std::to_string(layer) + "'s " + kSiteModules[site];
+            if (slot->down.empty() || slot->up.empty() || slot->pass.empty() != slot->remaining.empty()) {
+                refuse(out.source, where + " lacks its lora_a, lora_b or one of its gate tables");
+            }
+            if (zero.contains(slot->up.substr(0, slot->up.rfind('.') + 1))) {
+                slot.reset();
+                continue;
+            }
+            const auto& a = tensors.at(slot->down).shape;
+            const auto& b = tensors.at(slot->up).shape;
+            const std::uint64_t r = a.empty() ? 0 : a[0];
+            if (a.size() != 2 || b.size() != 2 || a[1] != slot->inputs || b[0] != slot->outputs || b[1] != r) {
+                refuse(out.source, where + " has another shape than this model needs: it was trained for another base "
+                                   "model");
+            }
+            for (const std::string* table : {&slot->pass, &slot->remaining}) {
+                if (!table->empty() && tensors.at(*table).shape != std::vector<std::uint64_t>{slots, r}) {
+                    refuse(out.source, where + "'s gate table " + *table + " is not [" + std::to_string(slots) + ", " +
+                                           std::to_string(r) + "]");
+                }
+            }
+            if (rank != 0 && r != rank) { refuse(out.source, "its low-rank updates have more than one rank"); }
+            rank = static_cast<std::uint32_t>(r);
+        }
+    }
+    if (rank != 0) {
+        // lowrank_project reads up to four downs a launch (a GDN layer's q/k/v, z, a and b) of 128 rank rows in all.
+        if (rank % 4 != 0 || rank > 32) {
+            refuse(out.source, "its low-rank updates' rank " + std::to_string(rank) + " is not a multiple of four up "
+                               "to 32");
+        }
+        const float alpha = c.contains("lora_alpha") && c.at("lora_alpha").is_number() ? c.at("lora_alpha").get<float>()
+                                                                                     : 32.0F;
+        out.lowrank_scale = alpha / static_cast<float>(rank);
+        loop.lowrank_rank = rank;
     }
     return out;
 }
@@ -311,6 +448,14 @@ std::vector<std::string> LoopAdapter::tensor_names() const {
             out.push_back(mixer_name(layer, leaf));
         }
     }
+    for (const auto& layer : updates) {
+        for (const auto& update : layer) {
+            if (!update) { continue; }
+            for (const std::string* name : {&update->down, &update->up, &update->pass, &update->remaining}) {
+                if (!name->empty()) { out.push_back(*name); }
+            }
+        }
+    }
     return out;
 }
 
@@ -328,14 +473,23 @@ std::uint64_t LoopAdapter::device_bytes() const {
 }
 
 std::string LoopAdapter::describe() const {
-    std::uint32_t mixers = 0;
+    std::uint32_t mixers = 0, sites = 0;
     for (const bool m : config.mixers) { mixers += m ? 1U : 0U; }
-    char line[256];
+    for (const auto& layer : updates) {
+        for (const auto& update : layer) { sites += update ? 1U : 0U; }
+    }
+    char updates_text[96] = "";
+    if (sites != 0) {
+        std::snprintf(updates_text, sizeof(updates_text), ", %u low-rank updates of rank %u (layers %u-%u)", sites,
+                      config.lowrank_rank, config.core_begin, config.coda_end - 1);
+    }
+    char line[384];
     std::snprintf(line, sizeof(line),
                   "%u passes over layers %u-%u (trained up to %u), workspace entry rank %u, %u cross-pass mixers of "
-                  "rank %u (%s layout)",
+                  "rank %u%s (%s layout)%s",
                   config.passes, config.core_begin, config.core_end - 1, config.trained_passes, config.entry_rank,
-                  mixers, config.mixer_rank, config.version1 ? "version 1" : "version 3");
+                  mixers, config.mixer_rank, updates_text, config.version1 ? "version 1" : "version 3",
+                  config.prompt_split ? ", prompt split (prompts run one pass)" : "");
     return line;
 }
 

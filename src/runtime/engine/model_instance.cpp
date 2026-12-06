@@ -80,6 +80,9 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.loop_cd_omega != 0.0F && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-cd-omega needs a loop adapter (--loop-adapter)");
     }
+    if (options.loop_prompt_split && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-prompt-split needs a loop adapter (--loop-adapter)");
+    }
     if (!options.lora_path.empty()) {
         if (architecture == models::Architecture::Qwen4Exp) {
             throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
@@ -318,7 +321,7 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     if (!options.loop_adapter_path.empty()) {
         const models::qwen3_5::LoopAdapterFiles files = models::qwen3_5::loop_adapter_files(options.loop_adapter_path);
         out += ";loop=" + stamp(files.weights) + "|" + stamp(files.config) + "|" + std::to_string(options.loop_passes) +
-               "|cd=" + std::to_string(options.loop_cd_omega);
+               "|cd=" + std::to_string(options.loop_cd_omega) + (options.loop_prompt_split ? "|split" : "");
     }
     // An ablation sidecar changes the residual writes of every layer it cuts: the sidecar and its direction file name
     // it the same way.

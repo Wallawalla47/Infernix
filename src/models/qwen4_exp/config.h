@@ -187,6 +187,12 @@ struct LoopConfig {
     std::uint32_t trained_passes = 0;
     std::uint32_t max_passes     = 0;
     std::uint32_t passes         = 1; // --loop-passes
+    // --loop-prompt-split: a prompt call runs the core once (pass 0) and gives each later pass's visits that pass's state
+    // (attention K/V, Gated DeltaNet states); decode and verification calls run every pass.
+    bool prompt_split = false;
+    // The rank of the core's and coda's low-rank updates of the layers' projections (Flash-Next's adapters); 0 when the
+    // adapter has none (or stores them all zero, as Looped Qwen4-35B-A3B's).
+    std::uint32_t lowrank_rank = 0;
     std::vector<LoopVisit> visits;
 
     [[nodiscard]] bool looping() const noexcept { return passes > 1; }

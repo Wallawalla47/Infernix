@@ -689,7 +689,7 @@ int main() {
     {
         const ServeOptions none = parse({"infernix-serve", "model.ninfer"});
         failures += check(none.loop_adapter_path.empty() && none.loop_passes == 0 && none.loop_default_passes == 0 &&
-                              none.loop_cd_omega == 0.0F,
+                              none.loop_cd_omega == 0.0F && !none.loop_prompt_split,
                           "the loop adapter's options must default to off");
         const ServeOptions looped =
             parse({"infernix-serve", "model.ninfer", "--loop-adapter", "adapters/looped", "--loop-passes", "4",
@@ -698,6 +698,10 @@ int main() {
                               looped.loop_passes == 4 && looped.loop_default_passes == 2 &&
                               looped.loop_cd_omega == 0.15F,
                           "the loop adapter's options did not parse");
+        failures += check(parse({"infernix-serve", "model.ninfer", "--loop-adapter", "adapters/looped",
+                                 "--loop-prompt-split"})
+                              .loop_prompt_split,
+                          "--loop-prompt-split did not parse");
         const auto refused = [&](const std::string& option, const std::string& value) {
             try {
                 (void)parse({"infernix-serve", "model.ninfer", option, value});
