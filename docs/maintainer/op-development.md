@@ -314,9 +314,12 @@ the transitive chain check of candidates XB-05) against the new upstream set.
 `infernix_pdl_wait_check` keeps that audit: `tools/cuda_stack/check_pdl_wait.py` reads the SASS of every CUDA
 object of `infernix_ops`, `infernix_core` and `infernix_nvfp4_non_rdc`, follows each waiting kernel's control-flow
 paths until they execute `ACQBULK`, and lists global loads on those paths with the parameter each address traces
-to (`p+0x18`, `*p+0x8` for an address read from memory, `?` untraced). A load may have both a known and
-an untraced origin. When an object contains a reachable absolute device call, the checker uses the CUDA
-image's relocation entries to resolve its target and verify its return address. A relative call inside
+to (`p+0x18`, `*p+0x8` for an address read from memory, `&infernix::ops::table` for a `__device__` variable,
+`?` untraced: a pointer reloaded from shared or local memory, or read through more than three loads). Only
+pointers are origins; thread indices, immediates and 32-bit scalar parameters only index an address. A load may
+have both a known and an untraced origin. When an object contains a reachable absolute device call or a
+`__device__` variable's address, the checker uses the CUDA image's relocation entries to resolve its target
+(and a call's return address). A relative call inside
 the same section uses the encoded target and return address. The checker traces reads in the callee and
 continues in the caller after a verified return. An unresolved control transfer is reported as
 `?control` and always fails. Other origins fail when
@@ -325,8 +328,9 @@ A new origin that is an immutable operand (weights, scales, descriptors, host-wr
 review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <build-dir>/pdl_wait_objects_Release.txt`;
 one that a producer writes is a race, fixed by reading it after the wait and dropping its `__restrict__`
 (`0e1c221d`, `0a2e3de5`). The check sees one kernel at a time: whether an allowed origin's writer is safely
-upstream still needs the chain review above, and an untraced load (`?`, 266 kernels when it was added) is
-allowed as a whole.
+upstream still needs the chain review above, and an untraced load (`?`, in 576 of the 1,688 kernels
+with loads before their wait at 2026-12-06, 273 of them VQ grouped attention kernels, which build addresses
+from values in shared memory) is allowed as a whole.
 
 Placing a read after the wait in the source does not keep it there: ptxas moved a non-coherent load
 (`const __restrict__`, `LDG.E.CONSTANT`) of the Flash-Next conv snapshot kernel's slot index above

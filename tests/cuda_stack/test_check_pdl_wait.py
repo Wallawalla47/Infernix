@@ -62,10 +62,21 @@ def main() -> int:
         # A merge must trace both definitions: the later lexical definition is bypassed on one path.
         "merge": ["@P0 BRA 0x30", "LDC.64 R2, c[0x0][0x380]", "BRA 0x40",
                   "LDC.64 R2, c[0x0][0x388]", "LDG.E R3, desc[UR4][R2.64]", "ACQBULK"],
-        # A known address on one branch cannot mask an unresolved address on another.
-        "partial_merge": ["@P0 BRA 0x30", "LDC.64 R2, c[0x0][0x380]", "BRA 0x50",
-                          "LDC R2, c[0x0][0x388]", "LDC R3, c[0x0][0x38c]",
-                          "LDG.E R4, desc[UR4][R2.64]", "ACQBULK"],
+        # A pointer parameter read as two 32-bit halves is that parameter.
+        "split_merge": ["@P0 BRA 0x30", "LDC.64 R2, c[0x0][0x380]", "BRA 0x50",
+                        "LDC R2, c[0x0][0x388]", "LDC R3, c[0x0][0x38c]",
+                        "LDG.E R4, desc[UR4][R2.64]", "ACQBULK"],
+        # A known address on one branch cannot mask an unresolved address on another: here a pointer
+        # reloaded from shared memory.
+        "partial_merge": ["@P0 BRA 0x30", "LDC.64 R2, c[0x0][0x380]", "BRA 0x40",
+                          "LDS.64 R2, [R0]", "LDG.E R4, desc[UR4][R2.64]", "ACQBULK"],
+        # A pointer spilled to the stack and reloaded is not traced through the spill.
+        "spilled": ["LDC R1, c[0x0][0x37c]", "LDC.64 R2, c[0x0][0x380]", "STL.64 [R1+0x8], R2",
+                    "LDL.64 R4, [R1+0x8]", "LDG.E R6, desc[UR4][R4.64]", "ACQBULK"],
+        # Thread indices, immediates and 32-bit scalar parameters index an address; they are not its origin.
+        "index_only": ["S2R R0, SR_TID.X", "LDC R5, c[0x0][0x390]", "IMAD R0, R0, R5, 0x10",
+                       "LDC.64 R2, c[0x0][0x380]", "IADD3 R2, P0, R0, R2, RZ", "IADD3.X R3, RZ, R3, RZ, P0, !PT",
+                       "LDG.E R4, desc[UR4][R2.64]", "ACQBULK"],
         # A back edge must terminate and still trace the input through the loop.
         "loop": ["LDC.64 R2, c[0x0][0x380]", "LDG.E R3, desc[UR4][R2.64]", "@P0 BRA 0x10", "ACQBULK"],
         "indirect": ["BRX R2", "ACQBULK"],
@@ -73,7 +84,8 @@ def main() -> int:
     }))
     assert branches == {"skip_wait": {"p+0x0"}, "early_return": {"p+0x0"}, "both_wait": set(),
                         "predicated_wait": {"p+0x0"}, "merge": {"p+0x0", "p+0x8"},
-                        "partial_merge": {"p+0x0", "?"}, "loop": {"p+0x0"}, "indirect": {"?control"}, "bad_target": {"?control"}}, branches
+                        "split_merge": {"p+0x0", "p+0x8"}, "partial_merge": {"p+0x0", "?"}, "spilled": {"?"},
+                        "index_only": {"p+0x0"}, "loop": {"p+0x0"}, "indirect": {"?control"}, "bad_target": {"?control"}}, branches
 
     assert tool.check({"partial_merge": branches["partial_merge"]}, {"partial_merge": ["p+0x0"]})
 
@@ -114,6 +126,25 @@ def main() -> int:
     ])
     entries = tool.parse_entries(["STT_FUNC STB_GLOBAL STO_ENTRY caller", "STT_FUNC STB_LOCAL STV_DEFAULT helper"])
     assert tool.parse_listing(helper_wait, helper_relocations, entries) == {"caller": {"p+0x0"}}
+
+    # A __device__ variable's address is a relocated immediate pair (0x0 in the listing): an object's listing
+    # leaves it for object_loads to resolve; with its image's relocations it is the named symbol, and a shared
+    # variable's 32-bit address is an index.
+    absolute = listing({
+        "table": ["MOV R2, 0x0", "MOV R3, 0x0", "MOV R4, 0x0", "LDC.64 R6, c[0x0][0x380]",
+                  "IADD3 R6, P0, R4, R6, RZ", "IADD3.X R7, RZ, R7, RZ, P0, !PT", "LDG.E R8, desc[UR4][R2.64]",
+                  "LDG.E R9, desc[UR4][R6.64]", "ACQBULK"],
+    })
+    assert tool.parse_listing(absolute) == {"table": {"?absolute", "p+0x0"}}
+    absolute_relocations = tool.parse_relocations([
+        ".section .rela.text.table RELA",
+        "0x0 _ZN8infernix3ops5tableE R_CUDA_ABS32_LO_32 0x0",
+        "0x10 _ZN8infernix3ops5tableE R_CUDA_ABS32_HI_32 0x0",
+        "0x20 _ZN8infernix3ops5arenaE R_CUDA_ABS32_32 0x0",
+    ])
+    assert tool.parse_listing(absolute, absolute_relocations) == {"table": {"&infernix::ops::table", "p+0x0"}}
+    # In an image whose relocations are known, an unrelocated immediate is a number.
+    assert tool.parse_listing(absolute, {}) == {"table": {"?", "p+0x0"}}
 
     relative_call = listing({
         "caller": ["LDC.64 R10, c[0x0][0x380]", "MOV R4, 0x30", "CALL.REL.NOINC 0x70",

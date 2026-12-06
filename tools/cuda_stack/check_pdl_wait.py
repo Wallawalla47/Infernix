@@ -11,14 +11,19 @@ producer-written input then found.
 
 For every kernel with a wait in the given CUDA objects, `check` lists global loads reachable before
 an executed ACQBULK (LDG, LD, LDGSTS, UTMALDG, UBLKCP) and the kernel parameter each address traces to:
-`p+0x18` is the 64-bit parameter at byte 0x18 of the parameter block, `*p+0x8` an address read from
-memory reached from parameter 0x8, `?` an address the trace could not follow, and `?control`
-an unsupported control transfer which prevents the check from covering every path. It compares them with the
+`p+0x18` is the 64-bit parameter at byte 0x18 of the parameter block (or its two 32-bit halves),
+`*p+0x8` an address read from memory reached from parameter 0x8, `&infernix::ops::table` a __device__
+variable, `?` an address the trace could not follow (a pointer reloaded from shared or local memory, one
+read through more than three loads, an unresolved absolute address), and `?control` an unsupported
+control transfer which prevents the check from covering every path. Only a pointer can lead an address
+to a producer's output: thread and block indices, immediates and 32-bit scalar parameters index an
+address and are no origin of it. A load whose address has no origin at all is `?`. It compares them with the
 allow-list of reviewed origins per kernel; a kernel missing from it may have no load before its wait. A
 new origin fails until it is reviewed: an immutable operand is added with `update`; a producer-written
 one is a race, fixed by loading it after the wait (or dropping its `__restrict__`).
 
-Absolute device calls use CUDA image relocations. In-section relative calls use their encoded target.
+Absolute device calls and __device__ variables' addresses (an immediate 0x0 in an object's listing) use
+CUDA image relocations. In-section relative calls use their encoded target.
 Kernels are keyed by check_cuda_stack.py's stable names (nvcc's per-file ids replaced by the file's
 name). The objects' SASS listings are some 6 GB of text: each is streamed a function at a time.
 
@@ -50,6 +55,8 @@ PARAMETER_BASE = 0x380
 WAIT = "ACQBULK"
 # Global loads, by opcode (the text before the first '.'); LDGDEPBAR and LDGSTS's commit are barriers.
 LOADS = {"LDG", "LD", "LDGSTS", "UTMALDG", "UBLKCP"}
+# Reads of shared or local memory, and atomics' returned values: an address built from one is not traced.
+MEMORY_READS = {"LDS", "LDL", "LDSM", "ATOMS", "ATOM", "ATOMG", "ATOMCAS"}
 # Instructions whose first operand is not a register they write.
 NO_DESTINATION = {"LDGSTS", "UTMALDG", "UBLKCP", "UTMASTG", "UTMAPF", "ST", "STG", "STS", "STL", "RED", "REDG",
                   "REDUX", "BRA", "BRX", "CALL", "RET", "EXIT", "BAR", "BSSY", "BSYNC", "WARPSYNC", "NOP",
@@ -123,6 +130,19 @@ def parse_relocations(lines) -> dict[str, dict[int, tuple[str, str, int]]]:
             offset = int(address, 16)
             section[offset] = (symbol, kind, int(addend, 16)) if offset not in section else ("", "", -1)
     return relocations
+
+
+def symbol_label(symbol: str) -> str:
+    """A __device__ variable's qualified name (`infernix::ops::table`), without nvcc's per-file internal ids."""
+    position = symbol.rfind("_ZN") + 3
+    if position < 3:
+        return symbol
+    names = []
+    while (length := re.match(r"[1-9][0-9]*", symbol[position:])):
+        position += length.end()
+        names.append(symbol[position:position + int(length.group())])
+        position += int(length.group())
+    return "::".join(name for name in names if not name.startswith("_INTERNAL_")) or symbol
 
 
 class CallContext(NamedTuple):
@@ -250,35 +270,85 @@ def prewait_graph(instructions, addresses, function="", relocations=None, functi
         if any(not has_return_address(node, reg, expected, nodes, predecessors, node_relocations)
                for reg, expected in checks):
             unresolved = True
-    return nodes, reachable, predecessors, unresolved
+    return nodes, reachable, predecessors, unresolved, node_relocations
 
 
 def prewait_loads(instructions, addresses, function="", relocations=None, functions=None) -> set[str]:
-    """Origins of all global loads reachable on a path that has not executed a wait."""
-    instructions, reachable, predecessors, unresolved = prewait_graph(
+    """Origins of all global loads reachable on a path that has not executed a wait. With `relocations`
+    (those of the function's CUDA image, possibly none for this function) a relocated immediate is resolved to its
+    symbol; without them it is reported as `?absolute`, for object_loads to resolve."""
+    instructions, reachable, predecessors, unresolved, node_relocations = prewait_graph(
         instructions, addresses, function, relocations, functions)
     written = {index: instructions[index].written() for index in reachable}
 
+    def definitions(at: int, register: str) -> set[int]:
+        """The reachable instructions whose write of `register` may be the one in effect at `at`."""
+        found: set[int] = set()
+        pending = [at]
+        seen: set[int] = set()
+        while pending:
+            index = pending.pop()
+            if index in seen:
+                continue
+            seen.add(index)
+            for writer in predecessors[index]:
+                if register in written[writer]:
+                    found.add(writer)
+                    if not instructions[writer].predicated:
+                        continue
+                pending.append(writer)
+        return found
+
+    def constant_word(writer: int, register: str) -> int | None:
+        """The constant-bank offset of the 32-bit word that constant load `writer` puts in `register`."""
+        ins = instructions[writer]
+        offsets = CONSTANT.findall(" ".join(ins.operands[1:]))
+        first = REGISTER.fullmatch(ins.operands[0].split(".", 1)[0]) if offsets else None
+        if not first:
+            return None
+        return int(offsets[0], 16) + 4 * (int(register[len(first.group(1)):]) - int(first.group(2)))
+
+    def split_pointer(use: int, writer: int, register: str) -> str | None:
+        """A pointer parameter read 32 bits at a time: where instruction `use` reads `register` (from constant load
+        `writer`), the adjacent register of its pair may hold the other half of the same 8-byte parameter. A lone
+        32-bit word is a scalar (a size, stride or index) and is no address's origin."""
+        word = constant_word(writer, register)
+        if word is None or word < PARAMETER_BASE:
+            return None
+        kind, number = REGISTER.fullmatch(register).groups()
+        low = word - (word - PARAMETER_BASE) % 8
+        partner = f"{kind}{int(number) + 1}" if word == low else f"{kind}{int(number) - 1}"
+        partner_word = low + 4 if word == low else low
+        for other in definitions(use, partner):
+            if instructions[other].base in ("LDC", "LDCU", "ULDC") and constant_word(other, partner) == partner_word:
+                return f"p+{low - PARAMETER_BASE:#x}"
+        return None
+
     @lru_cache(maxsize=None)
     def origins(at: int, registers: tuple[str, ...], depth: int = 0) -> frozenset[str]:
-        """Trace an address backwards through all reachable definitions on pre-wait paths."""
+        """Trace an address backwards through all reachable definitions on pre-wait paths.
+
+        Only a pointer can make an address reach a producer's output: a parameter, an address read from memory, or
+        a pointer parameter split into 32-bit halves. A value with none of these in its history (a thread or block
+        index, an immediate, a 32-bit scalar parameter, a register undefined on that path) is an index, not an
+        origin; a load whose address has no origin at all is reported as `?`."""
         found: set[str] = set()
-        pending = [(at, register) for register in registers if register not in ("RZ", "URZ")]
-        seen: set[tuple[int, str]] = set()
+        # Each item: where to look back from, the register, and the instruction that reads it.
+        pending = [(at, register, at) for register in registers if register not in ("RZ", "URZ")]
+        seen: set[tuple[int, str, int]] = set()
         while pending:
-            index, register = pending.pop()
-            if (index, register) in seen:
+            item = pending.pop()
+            if item in seen:
                 continue
-            seen.add((index, register))
-            if not predecessors[index] or index == 0:
-                found.add("?")
+            seen.add(item)
+            index, register, reader = item
             for writer in predecessors[index]:
                 ins = instructions[writer]
                 if register not in written[writer]:
-                    pending.append((writer, register))
+                    pending.append((writer, register, reader))
                     continue
                 if ins.predicated:
-                    pending.append((writer, register))  # the previous definition may still be in effect
+                    pending.append((writer, register, reader))  # the previous definition may still be in effect
                 if ins.base in LOADS:
                     if depth < 3:
                         address = tuple(sorted(ins.address_registers()))
@@ -287,16 +357,35 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
                         found.add("?")
                     continue
                 if ins.base in ("LDC", "LDCU", "ULDC"):
-                    offsets = CONSTANT.findall(" ".join(ins.operands[1:])) if ins.width() == 2 else []
-                    found |= {f"p+{int(offset, 16) - PARAMETER_BASE:#x}"
-                              for offset in offsets if int(offset, 16) >= PARAMETER_BASE} or {"?"}
+                    if ins.width() == 2:
+                        found |= {f"p+{int(offset, 16) - PARAMETER_BASE:#x}"
+                                  for offset in CONSTANT.findall(" ".join(ins.operands[1:]))
+                                  if int(offset, 16) >= PARAMETER_BASE}
+                    elif (pointer := split_pointer(reader, writer, register)) is not None:
+                        found.add(pointer)
+                    continue
+                if ins.base in MEMORY_READS:
+                    found.add("?")  # a value reloaded from shared memory or the stack: perhaps a spilled pointer
                     continue
                 sources, constants = ins.pointer_sources()
-                parameters = {f"p+{offset - PARAMETER_BASE:#x}" for offset in constants if offset >= PARAMETER_BASE}
-                found.update(parameters)
-                pending.extend((writer, source) for source in sources)
-                if not sources and not parameters:
-                    found.add("?")
+                relocation = node_relocations[writer]
+                if relocation is not None:
+                    symbol, kind, _ = relocation
+                    if symbol == function or symbol in relocations or symbol in (functions or {}):
+                        continue  # a code address: a call's return address
+                    # A global's 64-bit address is written in LO/HI halves; a 32-bit absolute one is a shared
+                    # variable's (an index into shared memory, never a producer's global output).
+                    if kind in ("R_CUDA_ABS32_LO_32", "R_CUDA_ABS32_HI_32"):
+                        found.add("&" + symbol_label(symbol))
+                    elif kind != "R_CUDA_ABS32_32":
+                        found.add("?")
+                    continue
+                if relocations is None and not sources and not constants and "0x0" in ins.operands[1:]:
+                    # An object's listing shows a relocated address as an immediate 0x0 (a computed zero is RZ).
+                    found.add("?absolute")
+                    continue
+                found.update(f"p+{offset - PARAMETER_BASE:#x}" for offset in constants if offset >= PARAMETER_BASE)
+                pending.extend((writer, source, writer) for source in sources)
         return frozenset(found)
 
     found: set[str] = {"?control"} if unresolved else set()
@@ -334,7 +423,9 @@ def parse_listing(lines, relocations=None, entries=None, waiting_helpers=None) -
         if relocations and name in relocations:
             deferred.append((name, instructions, addresses))
         elif has_wait:
-            kernels.setdefault(stable_name(name), set()).update(prewait_loads(instructions, addresses))
+            # In a resolved image, a function without a relocation section has no relocated immediate.
+            kernels.setdefault(stable_name(name), set()).update(
+                prewait_loads(instructions, addresses, name, {} if relocations is not None else None))
 
     for line in lines:
         if "Function :" in line:
@@ -389,7 +480,7 @@ def object_loads(job: tuple[str, str]) -> dict[str, list[str]]:
     waiting_helpers = set()
     kernels = dump_listing(cuobjdump, "-sass", path,
                            lambda lines: parse_listing(lines, waiting_helpers=waiting_helpers))
-    if waiting_helpers or any("?control" in origins for origins in kernels.values()):
+    if waiting_helpers or any("?control" in origins or "?absolute" in origins for origins in kernels.values()):
         # Match relocations and disassembly within each image, even when a host object embeds several.
         with tempfile.TemporaryDirectory() as directory:
             executable = shutil.which(cuobjdump) or cuobjdump
@@ -411,7 +502,9 @@ def object_loads(job: tuple[str, str]) -> dict[str, list[str]]:
                         resolved.setdefault(name, set()).update(origins)
                 if kernels.keys() - waiting_helpers <= resolved.keys():
                     kernels = resolved
-    return {name: sorted(found) for name, found in kernels.items()}
+    # An immediate the images did not resolve is still an address the trace cannot name.
+    return {name: sorted({"?" if origin == "?absolute" else origin for origin in found})
+            for name, found in kernels.items()}
 
 
 def kernel_loads(objects: list[Path], cuobjdump: str, jobs: int) -> dict[str, list[str]]:
