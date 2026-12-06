@@ -175,8 +175,13 @@ void DFlashFeatureSink::begin(const Tensor& value) {
     }
 }
 
-void HiddenStateSink::capture_layer(int layer, const Tensor& value, cudaStream_t stream) {
+void HiddenStateSink::capture_layer(int visit, const Tensor& value, cudaStream_t stream) {
     if (position < window_first || position >= window_first + window_columns) { return; }
+    if (!row_of.empty() && (visit < 0 || static_cast<std::size_t>(visit) >= row_of.size())) {
+        throw std::logic_error("the hidden-state capture got a visit past the model's");
+    }
+    const int layer = row_of.empty() ? visit : row_of[static_cast<std::size_t>(visit)];
+    if (layer < 0) { return; }
     const std::int64_t column = position - window_first;
     if (rows == nullptr || out.dtype != DType::BF16 || value.dtype != DType::BF16 || value.ne[0] != out.ne[0] ||
         layer < 0 || layer >= out.ne[1] || rows->size() != static_cast<std::size_t>(out.ne[1]) ||

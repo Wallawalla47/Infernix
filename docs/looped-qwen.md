@@ -96,7 +96,8 @@ remaining passes, as the reference code indexes them (clamped to the trained row
 Each visit has its **own KV cache or Gated DeltaNet state**: at `T = 3` the 16 full-attention layers become 24 KV
 layers and the 48 linear-attention layers 72 state layers, so the same `--kv-capacity` costs 1.5 times the KV bytes.
 The prefix cache keeps every visit's state (checked: a repeated 3,520-token prompt read 3,513 from it and answered the
-same). A DFlash2 or DSpine drafter taps each stored layer's output at its last visit; the Gated DeltaNet replay
+same). A DFlash2 or DSpine drafter taps each stored layer's output at its last visit, and causal scoring's per-layer
+hidden states (`hidden_state_layers`) hold one row per stored layer from the same visit; the Gated DeltaNet replay
 registers the looped layer counts (48 + 12 (T − 1)) for T = 2..8.
 
 ### LoopCD-Hidden (`--loop-cd-omega`)
@@ -355,6 +356,5 @@ Each is refused at startup or by the request, never run approximately:
   first nonzero update.
 - `--ablate`, `--lossless` and `--reference` with `--loop-adapter`.
 - Prefill groups, prefill pair calls and the free-cache resume do not run with a loop adapter.
-- Causal scoring's per-layer hidden states (`hidden_state_layers`) report one row per visit, as on the 27B.
 - Not exercised with the adapter: Replay after a preemption (the checks above queued instead of preempting) and
   `--loop-passes` between 4 and 7 (8 ran with zeroed gates only).

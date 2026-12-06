@@ -594,10 +594,18 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
     std::vector<std::uint8_t> hidden_rows;
     std::optional<execution::HiddenStateSink> hidden_sink;
     if (options.prompt_hidden_states) {
-        hidden_rows.assign(parameters.model.config().text.num_hidden_layers, 0);
+        const auto& text = parameters.model.config().text;
+        hidden_rows.assign(text.stored_layers(), 0);
         hidden_sink.emplace(execution::HiddenStateSink{.out      = *score_layer_hidden,
                                                        .position = static_cast<std::int64_t>(first_target) - 1,
                                                        .rows     = &hidden_rows});
+        // A loop adapter's visits: a stored layer's row is its last visit's output (the last pass's for a core layer).
+        if (text.stored_layers() != text.num_hidden_layers) {
+            hidden_sink->row_of.assign(text.num_hidden_layers, -1);
+            for (std::uint32_t l = 0; l < text.stored_layers(); ++l) {
+                hidden_sink->row_of.at(text.visit_of(l)) = static_cast<std::int32_t>(l);
+            }
+        }
     }
 
     try {
@@ -800,7 +808,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                                        device.stream));
             device.synchronize();
             output.hidden_states.resize(values);
-            output.hidden_state_layers = parameters.model.config().text.num_hidden_layers;
+            output.hidden_state_layers = parameters.model.config().text.stored_layers();
             for (std::size_t i = 0; i < values; ++i) {
                 const std::uint32_t bits = std::uint32_t{raw[i]} << 16U;
                 std::memcpy(&output.hidden_states[i], &bits, sizeof(bits));

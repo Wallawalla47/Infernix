@@ -42,14 +42,17 @@ struct NullTap {
     [[nodiscard]] static constexpr bool reads_layer(int) noexcept { return false; }
 };
 
-// Causal scoring's hidden-state capture (ScoreOptions::prompt_hidden_states): every layer's output residual (the
-// residual after layer L) at one absolute prompt position, into column L of `out` (BF16 [H, layers]); rows[L] counts
-// the writes. The prefill tells it each window's first position and width (begin_window).
+// Causal scoring's hidden-state capture (ScoreOptions::prompt_hidden_states): every stored layer's output residual (the
+// residual after layer L) at one absolute prompt position, into column L of `out` (BF16 [H, stored layers]); rows[L]
+// counts the writes. With a loop adapter the forward's layers are visits: `row_of` gives each visit's stored layer, or
+// -1 for a core visit before the last pass (whose output is no stored layer's). The prefill tells it each window's
+// first position and width (begin_window).
 struct HiddenStateSink {
     static constexpr bool enabled = true;
     Tensor out;
     std::int64_t position           = -1;
     std::vector<std::uint8_t>* rows = nullptr;
+    std::vector<std::int32_t> row_of; // empty: the identity
     std::int64_t window_first       = 0;
     std::int32_t window_columns     = 0;
 
@@ -60,7 +63,7 @@ struct HiddenStateSink {
         window_first   = first;
         window_columns = columns;
     }
-    void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
+    void capture_layer(int visit, const Tensor& value, cudaStream_t stream);
 };
 
 struct PrefillChunkResult {

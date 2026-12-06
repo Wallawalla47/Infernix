@@ -520,7 +520,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                        "causal score hidden staging");
         out.score_layer_hidden =
             add_tensor(builder, DType::BF16,
-                       {dimension(config.hidden_size), dimension(config.num_hidden_layers)},
+                       {dimension(config.hidden_size), dimension(config.stored_layers())},
                        "causal score layer hidden states");
     }
     qwen3_5::complete_round_state_layout(builder, out.round);
