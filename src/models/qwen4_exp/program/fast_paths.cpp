@@ -663,11 +663,13 @@ constexpr std::array kQualified{
     // lanes. Registered by the owner's rule for request-coupling paths (2026-12-04). With offloaded experts (the FP8
     // artifact, BF16 dense; 2026-12-05) the path takes rounds of up to seven rows, one draft a row past four
     // (program_impl.h, kRowsOffloadedMaxRows: there two lanes took 4.3 %, three 17.5 %, four 15.8 %, five 6 %, six
-    // 1.6 % and seven 0.8 % less time, eight level); the 8-column cap above holds with resident experts. Its
-    // offloaded rounds of five to seven rows verify past 8 columns on other kernels of the same precision, so
-    // greedy output there is not plain decoding's (2026-12-06, 16 x (512 + 256), INT8 KV: other tokens on 16 of
-    // 16 segments at six lanes and 15 at seven, six lanes against seven on 13, plain decoding the same at six
-    // and seven lanes on all 16; coherent near-tie choices).
+    // 1.6 % and seven 0.8 % less time, eight level); the 8-column cap above holds with resident experts. Since
+    // 2026-12-06 rounds of eight rows draft too where their 16-column calls keep the fork route (the exclusive expert
+    // layout: eight lanes 6.9 % less time than plain rounds of eight). Its offloaded rounds of five to eight rows
+    // verify past 8 columns on other kernels of the same precision, so greedy output there is not plain decoding's
+    // (2026-12-06, 16 x (512 + 256), INT8 KV: other tokens on 16 of 16 segments at six lanes and 15 at seven, six
+    // lanes against seven on 13, plain decoding the same at six and seven lanes on all 16; coherent near-tie
+    // choices; eight rows not measured).
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},

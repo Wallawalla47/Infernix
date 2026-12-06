@@ -314,13 +314,16 @@ set_tests_properties(infernix_qwen4_exp_startup_capture_real_test infernix_qwen4
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # The decode and verification expert calls' fork route at every width up to eight columns, MTP and DFlash2
-# (INFERNIX_QWEN4_DFLASH2): no call offered it may lose it to the staging slots (NVFP4-QAD's shared job, design §6.1.3).
+# (INFERNIX_QWEN4_DFLASH2): no call offered it may lose it to the staging slots (NVFP4-QAD's shared job, design §6.1.3);
+# rows: Qwen4-35B-A3B FP8's dflash2-rows rounds of up to eight rows, every call of up to 16 columns.
 infernix_add_test(infernix_qwen4_exp_fork_route_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fork_route_real.cpp"
   LIBRARIES infernix_engine infernix_ops
   ARGS mtp)
 add_test(NAME infernix_qwen4_exp_fork_route_dflash2_real_test COMMAND infernix_qwen4_exp_fork_route_real_test dflash2)
+add_test(NAME infernix_qwen4_exp_fork_route_rows_real_test COMMAND infernix_qwen4_exp_fork_route_real_test rows)
 set_tests_properties(infernix_qwen4_exp_fork_route_real_test infernix_qwen4_exp_fork_route_dflash2_real_test
+  infernix_qwen4_exp_fork_route_rows_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # A long prompt's layer walk while another lane decodes, with SSD-only experts (issue #5): both

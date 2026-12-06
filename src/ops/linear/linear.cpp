@@ -160,6 +160,8 @@ bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
     if (qtype == QType::NVFP4_MUL) { return true; }
     // bf16_p12: the packed skinny GEMV, 16 columns a pass (bf16_p12_dispatch.h).
     if (qtype == QType::BF16_P12) { return true; }
+    // BF16: the skinny GEMV, 16 columns a launch, where it is the problem's one-column route (bf16_dispatch.h).
+    if (qtype == QType::BF16) { return detail::bf16_column_invariant_route(output_rows, input_rows); }
     return false;
 }
 
@@ -209,8 +211,11 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
                                         : detail::q8_dual_int8_workspace_bytes(output_rows, input_rows, input_rows,
                                                                                max_tokens, routes);
     case QType::BF16:
-        (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
-        (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
+        // The column-invariant route (checked above) takes no workspace.
+        if (!column_invariant(policy)) {
+            (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
+            (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
+        }
         return 0;
     case QType::BF16_P12:
         // No bf16_p12 route takes workspace.

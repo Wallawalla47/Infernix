@@ -41,6 +41,8 @@ constexpr std::array kShapes{
     ShapeEntry{5120, 512, select_bf16_n5120_k512},
     // Qwen4-35B-A3B's Dense8 BF16 projections: the QSA parent and the GDN control.
     ShapeEntry{9856, 2048, select_bf16_n9856_k2048},
+    // Its per-layer embedding's key and value rows.
+    ShapeEntry{10240, 2048, select_bf16_n10240_k2048},
     ShapeEntry{64, 2048, select_bf16_n64_k2048},
     // The bit-exact artifact's other BF16 projections.
     ShapeEntry{12288, 2048, select_bf16_n12288_k2048},
@@ -72,6 +74,10 @@ Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
     return select_bf16_a16_launch(n, k, t);
 }
 
+bool bf16_column_invariant_route(std::int32_t n, std::int32_t k) noexcept {
+    return n > 0 && k > 0 && select_bf16_a16_launch(n, k, 1) == select_bf16_general_launch(1);
+}
+
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                    cudaStream_t stream) {
     // FP32 output (a vocabulary head's logits): the runtime-shape fallback, the one route writing FP32.
@@ -79,6 +85,12 @@ void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPol
         if (!valid_linear_policy(policy) || column_invariant(policy))
             throw std::invalid_argument("bf16 linear: unsupported policy");
         select_bf16_general_launch(x.ne[1])(x, weight, out, stream);
+        return;
+    }
+    if (column_invariant(policy)) {
+        if (!bf16_column_invariant_route(weight.n, weight.k))
+            throw std::invalid_argument("bf16 linear: the problem has no column-invariant route");
+        bf16_column_invariant_launch()(x, weight, out, stream);
         return;
     }
     select_bf16_launch(weight.n, weight.k, x.ne[1], policy)(x, weight, out, stream);

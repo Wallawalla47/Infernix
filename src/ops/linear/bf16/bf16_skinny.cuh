@@ -1,8 +1,9 @@
 #pragma once
 
-// The skinny GEMV of decode-sized BF16 calls (T <= 8). Every instance accumulates a column in the same
-// order (lane l reads chunks l, l + 32, ... in order; a fixed warp butterfly), so the instances differ
-// only in speed: a shape selector may choose a different instance per width without changing bits.
+// The skinny GEMV of decode-sized BF16 calls (T <= 8, and the column-invariant route's launches of up to 16
+// columns). Every instance accumulates a column in the same order (lane l reads chunks l, l + 32, ... in order; a
+// fixed warp butterfly), so the instances differ only in speed: a shape selector may choose a different instance per
+// width without changing bits.
 
 #include "core/device.h"
 #include "core/tensor.h"
@@ -123,7 +124,7 @@ void launch_bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out,
     CUDA_CHECK(cudaGetLastError());
 }
 
-// The instance <Warps, RowsPerWarp, Preload> for a call of `tokens` columns (1..8). Preload > 0 must
+// The instance <Warps, RowsPerWarp, Preload> for a call of `tokens` columns (1..16). Preload > 0 must
 // cover every chunk of a row (Preload * 32 * 8 >= K).
 template <int Warps, int RowsPerWarp, int Preload>
 Bf16Launch bf16_skinny_launch(std::int32_t tokens) {
@@ -135,7 +136,15 @@ Bf16Launch bf16_skinny_launch(std::int32_t tokens) {
     case 5: return launch_bf16_skinny_gemv<5, Warps, RowsPerWarp, Preload>;
     case 6: return launch_bf16_skinny_gemv<6, Warps, RowsPerWarp, Preload>;
     case 7: return launch_bf16_skinny_gemv<7, Warps, RowsPerWarp, Preload>;
-    default: return launch_bf16_skinny_gemv<8, Warps, RowsPerWarp, Preload>;
+    case 8: return launch_bf16_skinny_gemv<8, Warps, RowsPerWarp, Preload>;
+    case 9: return launch_bf16_skinny_gemv<9, Warps, RowsPerWarp, Preload>;
+    case 10: return launch_bf16_skinny_gemv<10, Warps, RowsPerWarp, Preload>;
+    case 11: return launch_bf16_skinny_gemv<11, Warps, RowsPerWarp, Preload>;
+    case 12: return launch_bf16_skinny_gemv<12, Warps, RowsPerWarp, Preload>;
+    case 13: return launch_bf16_skinny_gemv<13, Warps, RowsPerWarp, Preload>;
+    case 14: return launch_bf16_skinny_gemv<14, Warps, RowsPerWarp, Preload>;
+    case 15: return launch_bf16_skinny_gemv<15, Warps, RowsPerWarp, Preload>;
+    default: return launch_bf16_skinny_gemv<16, Warps, RowsPerWarp, Preload>;
     }
 }
 

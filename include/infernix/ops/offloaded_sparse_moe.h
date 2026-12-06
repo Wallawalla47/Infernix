@@ -438,6 +438,12 @@ struct MoeExpertSource {
 /// one arithmetic at every width.
 [[nodiscard]] bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns);
 
+/// The widest moe_experts call of a bank of this gate/up plane format under this wide route whose every job takes the
+/// narrow kernels: 16 columns for a block-FP8 bank on its exact route (its narrow kernels give the integer tiles' bits),
+/// 8 (offloaded_moe::kMaxColumns) for every other. Only such a call takes the fork route (a fork stream and staging
+/// slots for every job), so a Program sizes its staging for its widest decode call within this width.
+[[nodiscard]] std::int32_t moe_narrow_call_columns(QType gate_up_format, offloaded_moe::WideA16 wide_a16) noexcept;
+
 /// x: BF16 [H, T]. outputs: BF16 [H, k*T], column t*k + slot receives expert ids[slot, t]'s
 /// output for column t. max_jobs bounds the job count the grid covers (min(E, k*T)).
 ///
@@ -487,10 +493,10 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                         const Tensor& inject, Tensor& residual, cudaStream_t stream);
 
 namespace testing {
-/// Process-wide counts of moe_experts calls of `columns` columns (1..8; 0 outside) offered the fork route (a fork
-/// stream and staging slots, off the lossless route), counted when enqueued or captured into a graph: those that took
-/// it, and those that lost it because their jobs did not fit the staging slots. Engine-level tests of a Program's
-/// staging rule.
+/// Process-wide counts of moe_experts calls of `columns` columns (1..16; 0 outside) offered the fork route (a fork
+/// stream and staging slots, off the lossless route, every job on the narrow kernels: at most 8 columns, a block-FP8
+/// bank's exact route 16), counted when enqueued or captured into a graph: those that took it, and those that lost it
+/// because their jobs did not fit the staging slots. Engine-level tests of a Program's staging rule.
 [[nodiscard]] std::uint64_t moe_forked_calls(std::int32_t columns) noexcept;
 [[nodiscard]] std::uint64_t moe_lost_forks(std::int32_t columns) noexcept;
 } // namespace testing

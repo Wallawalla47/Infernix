@@ -176,17 +176,23 @@ __device__ __forceinline__ const std::uint8_t* host_record(const MoeExpertSource
                                         : source.host_records + static_cast<std::uint64_t>(expert) * source.record_stride;
 }
 
-// A call takes the fork route when it has a fork stream, fits one staging pass and is narrow (no
-// expert can have more than eight columns); moe_experts and moe_experts_cpu_wait decide it
-// identically.
+// The widest call whose every job takes the narrow kernels (moe_narrow_call_columns).
+[[nodiscard]] int narrow_call_columns(const MoeExpertSource& source) {
+    return moe_narrow_call_columns(source.ggml.gate_up_format, source.wide_a16);
+}
+
+// A call takes the fork route when it has a fork stream, fits one staging pass and is narrow (every job on the
+// narrow kernels, narrow_call_columns); moe_experts and moe_experts_cpu_wait decide it identically.
 bool forked(const MoeExpertSource& source, std::int32_t max_jobs, std::int32_t columns) {
     // The BF16 prompt route runs its own serial passes (moe_experts).
     return source.fork_stream != nullptr && source.staging_slots > 0 && source.wide_a16 != moe::WideA16::kBf16 &&
-           max_jobs <= std::min(source.staging_slots, 512) && moe::route_width(source, columns) <= moe::kMaxColumns;
+           max_jobs <= std::min(source.staging_slots, 512) && moe::route_width(source, columns) <= narrow_call_columns(source);
 }
 
-// testing::moe_forked_calls and moe_lost_forks, by column count.
-std::atomic<std::uint64_t> g_forked_calls[moe::kMaxColumns + 1] = {}, g_lost_forks[moe::kMaxColumns + 1] = {};
+// testing::moe_forked_calls and moe_lost_forks, by column count (narrow calls: at most 16 columns,
+// moe_narrow_call_columns).
+constexpr int kForkCountColumns = 16;
+std::atomic<std::uint64_t> g_forked_calls[kForkCountColumns + 1] = {}, g_lost_forks[kForkCountColumns + 1] = {};
 
 // Which jobs a pass launch computes: all of them, only those resident in frames (their record is
 // resolved directly, so they need not wait for the stage kernel), or only the others. InPlace: all of
@@ -2136,11 +2142,12 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                  const moe::wide::ExpertsWorkspace& layout, int columns_out, bf16* outputs, cudaStream_t stream,
                  PassPhase phase = PassPhase::All, PassPart part = PassPart::Both) {
-    // Wide calls (more than kMaxColumns columns, moe::route_width) were planned by moe_experts.
+    // Wide calls (more than kMaxColumns columns, moe::route_width; a block-FP8 bank's fp8_wide_call) were planned by
+    // moe_experts.
     const bool wide = moe::route_width(source, columns) > moe::kMaxColumns;
     if (source.ggml.gate_up_format == QType::FP8_E4M3FN_B128) {
         launch_expert_pass_fp8(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase,
-                               wide ? columns_out : 0, part);
+                               fp8_wide_call(source, columns) ? columns_out : 0, part);
         return;
     }
     if (ggml_bank(source)) {
@@ -3558,7 +3565,8 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     // Encoded here unless the caller ran moe_experts_prepare on a stream ordered before this one.
     if (!x_prepared) { prepare_x(x, source, max_jobs, layout, stream); }
     const int route_columns = moe::route_width(source, static_cast<int>(x.ne[1]));
-    if (ggml && !a8_call(source, static_cast<int>(x.ne[1])) && route_columns > moe::kMaxColumns) {
+    if (ggml && !a8_call(source, static_cast<int>(x.ne[1])) &&
+        (fp8 ? fp8_wide_call(source, static_cast<int>(x.ne[1])) : route_columns > moe::kMaxColumns)) {
         launch_plan_ggml(dispatch, max_jobs, layout, stream);
     }
     // Passes of at most staging_slots jobs (one pass covering every job without staging, or with one_pass).
@@ -3609,7 +3617,8 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         return;
     }
     const bool fork = forked(source, max_jobs, x.ne[1]);
-    if (source.fork_stream != nullptr && source.staging_slots > 0 && x.ne[1] <= moe::kMaxColumns) {
+    if (source.fork_stream != nullptr && source.staging_slots > 0 && x.ne[1] <= kForkCountColumns &&
+        moe::route_width(source, static_cast<int>(x.ne[1])) <= narrow_call_columns(source)) {
         (fork ? g_forked_calls : g_lost_forks)[x.ne[1]].fetch_add(1, std::memory_order_relaxed);
     }
     if (fork) {
@@ -3698,12 +3707,18 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
 }
 
+std::int32_t moe_narrow_call_columns(QType gate_up_format, offloaded_moe::WideA16 wide_a16) noexcept {
+    return gate_up_format == QType::FP8_E4M3FN_B128 && !offloaded_moe::wide::fp8_a8_route(wide_a16)
+               ? kFp8NarrowCallColumns
+               : offloaded_moe::kMaxColumns;
+}
+
 namespace testing {
 std::uint64_t moe_forked_calls(std::int32_t columns) noexcept {
-    return columns >= 1 && columns <= moe::kMaxColumns ? g_forked_calls[columns].load(std::memory_order_relaxed) : 0;
+    return columns >= 1 && columns <= kForkCountColumns ? g_forked_calls[columns].load(std::memory_order_relaxed) : 0;
 }
 std::uint64_t moe_lost_forks(std::int32_t columns) noexcept {
-    return columns >= 1 && columns <= moe::kMaxColumns ? g_lost_forks[columns].load(std::memory_order_relaxed) : 0;
+    return columns >= 1 && columns <= kForkCountColumns ? g_lost_forks[columns].load(std::memory_order_relaxed) : 0;
 }
 } // namespace testing
 

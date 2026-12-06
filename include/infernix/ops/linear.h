@@ -271,8 +271,9 @@ enum class LinearRoutes : std::uint16_t {
  * registered problem, T and `routes`. A16ColumnInvariant makes each column's result independent of
  * the call's width and other columns, on every registered problem: a problem with a dedicated
  * column-invariant route (linear_column_invariant_route: FP8's text problems, Q8 [248320, 5120],
- * Q6 [248320, 5120], [248320, 2048] and [34816, 5120]) runs one A16 route for every T; any other
- * runs its exact A16 route once per column (T = 1 each).
+ * Q6 [248320, 5120], [248320, 2048] and [34816, 5120], bf16_p12, and every BF16 problem whose
+ * one-column route is the skinny GEMV, which then serves every T in launches of up to 16 columns)
+ * runs one A16 route for every T; any other runs its exact A16 route once per column (T = 1 each).
  *
  * @par Routes
  * Under LinearRoutes::Q8SlicedK, Q8 `[16384,2560]` and `[2560,6144]` (Qwen3.8-Flash-Next's GDN q/k/v/z

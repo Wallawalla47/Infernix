@@ -5,7 +5,8 @@
 namespace infernix::ops::detail {
 
 // Qwen4-35B-A3B's BF16 projections: the Dense8 artifact's QSA parent [9856, 2048] (q, gate, k, v and the indexer's
-// rows) and GDN control [64, 2048] (a's and b's rows); and the bit-exact artifact's other projections (it stores every
+// rows) and GDN control [64, 2048] (a's and b's rows); the per-layer embedding's key and value [10240, 2048]; and the
+// bit-exact artifact's other projections (it stores every
 // dense weight as RadixArk does): the GDN input [12288, 2048], the GDN and QSA output [2048, 4096], the shared
 // expert's gate|up [1024, 2048] and down [2048, 512], and the hyper-connection mixers (packed bf16_p12 at load and
 // decoded per call by ops::hyper_connection_mix past its fused route's 16 columns): down and injection rows
@@ -44,6 +45,12 @@ Bf16Launch select_bf16_n9856_k2048(std::int32_t tokens) {
     if (tokens <= 128) return launch_bf16_tma_mma<Tma128x64>;
     return launch_bf16_tma_mma<Tma128>;
 }
+
+// The per-layer embedding's key and value rows [10240, 2048] (every layer's in one call a round): the QSA parent's
+// schedules. On the runtime-shape route its calls of 9-64 columns took the chain kernel, 74.3 / 78.4 / 88.7 / 98.9 /
+// 109.2 us at T = 9 / 10 / 12 / 14 / 16 against the skinny GEMV's 29.3-35.4 (bf16_flash_next_sweep --decode-only,
+// RTX 5090, 2026-12-06).
+Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens) { return select_bf16_n9856_k2048(tokens); }
 
 Bf16Launch select_bf16_n64_k2048(std::int32_t tokens) {
     if (tokens <= 8) return select_bf16_general_launch(tokens);
