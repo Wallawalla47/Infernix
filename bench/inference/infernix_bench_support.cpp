@@ -1153,6 +1153,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
         << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
         << " dynamic_ablation=" << (env.dynamic_ablation ? "on" : "off")
+        << " prefill_groups=" << (env.prefill_groups ? "on" : "off")
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
         << " ngram_residency=" << ngram_residency_name(env.ngram_residency)
         << " expert_stripe=" << (env.expert_stripe_path.empty() ? "none" : env.expert_stripe_path)
@@ -1325,6 +1326,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
         << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
         << "    \"dynamic_ablation\": " << (env.dynamic_ablation ? "true" : "false") << ",\n"
+        << "    \"prefill_groups\": " << (env.prefill_groups ? "true" : "false") << ",\n"
         << "    \"ngram_volume\": \"" << json_escape(env.ngram_volume_path) << "\",\n"
         << "    \"ngram_residency\": \"" << ngram_residency_name(env.ngram_residency) << "\",\n"
         << "    \"expert_stripe\": \"" << json_escape(env.expert_stripe_path) << "\",\n"

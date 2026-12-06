@@ -11,7 +11,7 @@ from tools.bench import join_reports
 def report(width=8, *, generation=5, decode=100.0, stddev=0.5, prefill=None, load=13.5, h2d=28.9,
            gpu="RTX 5090", kv="int8", label="tg512", concurrency=1, backend="none", model="Flash-Next",
            switches="INFERNIX_TMP_A=unset | INFERNIX_TMP_B=unset", probe=True, max_width=16):
-    """A schema-v29 infernix_bench report, with only what the join reads."""
+    """A schema-v30 infernix_bench report, with only what the join reads."""
     machine = {"pcie_generation": generation, "pcie_max_generation": 5, "pcie_max_width": max_width,
                "h2d_gbps": h2d, "ram_read_gbps": 74.0, "ram_read_threads": 32}
     if probe:
@@ -19,7 +19,7 @@ def report(width=8, *, generation=5, decode=100.0, stddev=0.5, prefill=None, loa
     else:  # what infernix_bench writes when the probe could not measure anything
         machine["pcie_width"] = None
     return {
-        "schema_version": 29, "artifact_type": "infernix_bench_report", "tool": "infernix_bench",
+        "schema_version": 30, "artifact_type": "infernix_bench_report", "tool": "infernix_bench",
         "machine": machine,
         "artifact": {"path": "/models/dense8.infernix", "file_size_bytes": 32_000_000_000},
         "environment": {"gpu_name": gpu, "cuda_runtime_version": "13.3",

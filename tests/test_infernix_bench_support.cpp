@@ -561,7 +561,10 @@ int test_report_contract() {
 
     failures += expect(report.at("config").at("rope_yarn_factor") == 2.5,
                        "report preserves runtime YaRN factor");
-    failures += expect(report.at("schema_version") == 29, "report schema v29");
+    failures += expect(report.at("schema_version") == 30, "report schema v30");
+    failures += expect(report.at("config").at("prefill_groups") == true &&
+                           report.at("config").at("dynamic_ablation") == false,
+                       "report records --prefill-groups and --dynamic-ablation");
     failures += expect(report.at("config").at("kv_window_cache") == "auto", "report records the windows' KV format");
     failures += expect(report.at("config").at("lora") == "" && report.at("load").at("lora_adapter") == "" &&
                            report.at("memory").at("adapter_bytes") == 0 &&

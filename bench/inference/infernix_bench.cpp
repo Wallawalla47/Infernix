@@ -319,6 +319,7 @@ int main(int argc, char** argv) {
         env.lora_path                    = options.lora_path;
         env.ablate_sidecar_path          = options.ablate_sidecar_path;
         env.dynamic_ablation             = options.dynamic_ablation;
+        env.prefill_groups               = options.prefill_groups;
         env.expert_state                 = options.expert_state_off           ? std::string("off")
                                            : options.expert_state_path.empty() ? std::string("calibrated")
                                                                                : options.expert_state_path;

@@ -191,7 +191,10 @@ and to `memory` `draft_screen_bytes` and `adapter_bytes` (the DFlash2 head scree
 beside the weights' arena) and `cuda_graph_measured_bytes` (what CUDA Graph preparation took). Schema v28 adds `ablate`
 to `config` (`--ablate`, empty without a sidecar) and `ablate_sidecar` to `load` (the sidecar the Engine applied, as
 its startup log names it); `memory.adapter_bytes` then counts the sidecar's direction. Schema v29 adds
-`kv_window_cache` to `config` (`--kv-window-dtype`, Inkling 2's sliding windows; `auto` without it).
+`kv_window_cache` to `config` (`--kv-window-dtype`, Inkling 2's sliding windows; `auto` without it). Schema v30
+adds `dynamic_ablation` and `prefill_groups` to `config` (`--dynamic-ablation`, `--prefill-groups`) and
+`prefill_shared_units` to each test (the measured repetitions' prefill units that ran in another lane's prompt
+call: 0 with `--prefill-groups off` or when no group formed).
 
 `--ngram-draft-tokens 1..63 --ngram-min-match 4..64` enables the single-request
 [ngram copy proposer](../docs/ngram.md) alongside the selected neural backend.
@@ -1510,7 +1513,7 @@ Without `--template` it renders `tools/chat_templates/qwen3_6.jinja` and `qwen3_
 
 Table, JSON, and CSV reports identify the architecture, model instance, artifact, Engine configuration,
 load summary, memory capacity, KV payload, workspace peak, phase throughput, and speculative
-statistics. JSON schema version 29 records the public value objects directly:
+statistics. JSON schema version 30 records the public value objects directly:
 
 - `config`: constraint type, source/file, literal choices and mixed-request selection, alongside execution settings;
 - `load`: architecture, public name, actual formats, prefill signature, load/upload time,

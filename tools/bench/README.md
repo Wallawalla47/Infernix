@@ -220,7 +220,7 @@ Use `--resume` to skip completed JSON reports in an existing `--output-dir`, and
 for a minimal script/runner check. `--no-build` uses the binary supplied by `--bench` without
 building it.
 
-Each raw report must be `infernix_bench_report` schema v29, the version `infernix_bench` writes. The flattened summary and schema-v5 matrix
+Each raw report must be `infernix_bench_report` schema v30, the version `infernix_bench` writes. The flattened summary and schema-v5 matrix
 manifest carry native facts from the report: architecture, public name, actual formats, prefill signature, artifact,
 load/read/upload/staging values, Engine memory arenas including the non-additive Vision layout
 inside the unified workspace and CUDA Graph allowance, per-test planned logical and

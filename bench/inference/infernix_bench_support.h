@@ -15,7 +15,7 @@
 
 namespace infernix::bench {
 
-inline constexpr int kSchemaVersion                   = 29;
+inline constexpr int kSchemaVersion                   = 30;
 inline constexpr std::string_view kArtifactType       = "infernix_bench_report";
 inline constexpr std::string_view kDefaultCorpusPath  = "bench/fixtures/bench_corpus.ids";
 inline constexpr int kDecodeSeedTokens                = 1;
@@ -217,6 +217,7 @@ struct BenchEnvironment {
     std::string lora_path; // --lora, empty without an adapter
     std::string ablate_sidecar_path; // --ablate, empty without a sidecar
     bool dynamic_ablation = false;   // --dynamic-ablation on
+    bool prefill_groups   = true;    // --prefill-groups on|off
     std::uint64_t ram_free_bytes = infernix::kDefaultRamFreeBytes;
     std::optional<std::uint64_t> expert_ram_bytes;
     std::optional<ExpertRamLayout> expert_ram_layout;
