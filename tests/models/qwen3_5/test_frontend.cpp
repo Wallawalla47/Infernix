@@ -3638,6 +3638,80 @@ int test_stop_strings_follow_call_openers() {
     return failures;
 }
 
+// A call whose value quotes a whole call (a `<tool_call>` token, then a function opener, up to its `</tool_call>`: a
+// file showing the call format) goes on past the quoted call's closers, as the tool-call decoder reads it, so a stop
+// string later in the value does not fire and the call is published whole; quoted calls nest. After the real call's
+// closer a stop string ends the answer again. The same holds for a call a bare `<function=` opened, whose quoted
+// `</function>` does not end it.
+int test_stop_strings_skip_quoted_calls() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt = frontend.prepare(std::move(input));
+    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    infernix::ToolChoice choice;
+    choice.constraints      = infernix::ToolConstraintMode::Automatic;
+    const auto make_session = [&] {
+        infernix::StopPolicy stop;
+        stop.strings.push_back(infernix::StopString{.text = "STOP"});
+        return frontend.make_output_session(prompt, stop, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {},
+                                            choice);
+    };
+    const auto tokens = [&](std::string_view text) {
+        std::vector<infernix::TokenId> ids = fixture_tokenizer().encode(text);
+        ids.push_back(eos);
+        return ids;
+    };
+    const std::string quoted = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+                               "</tool_call>";
+    const std::string nested = "<tool_call>\n<function=bash>\n<parameter=command>\nprintf '" + quoted +
+                               "'\n</parameter>\n</function>\n</tool_call>";
+    const auto call_with = [](std::string_view opener, const std::string& example, std::string_view closer) {
+        return std::string(opener) + "<function=bash>\n<parameter=command>\ncat > doc.md\n" + example +
+               "\necho STOP\n</parameter>\n</function>" + std::string(closer);
+    };
+    const auto arguments = [](const std::string& example) {
+        std::string escaped;
+        for (const char c : example) { escaped += c == '\n' ? std::string("\\n") : std::string(1, c); }
+        return R"(bash {"command":"cat > doc.md\n)" + escaped + R"(\necho STOP"})";
+    };
+    const std::string token_call = call_with("<tool_call>\n", quoted, "\n</tool_call>");
+
+    int failures = 0;
+    for (const std::size_t round : {0U, 1U, 3U}) {
+        const std::string width = " (round width " + std::to_string(round) + ")";
+        const Published whole   = publish_rounds(make_session, tokens("Running it." + token_call), round);
+        failures += check(whole.content == "Running it." &&
+                              whole.calls == std::vector<std::string>{arguments(quoted)},
+                          ("a stop string after a quoted call's closer cut the call" + width + ": [" + whole.content +
+                           "]")
+                              .c_str());
+        const Published deep = publish_rounds(
+            make_session, tokens("Running it." + call_with("<tool_call>\n", nested, "\n</tool_call>")), round);
+        failures += check(deep.content == "Running it." && deep.calls == std::vector<std::string>{arguments(nested)},
+                          ("a stop string after a nested quoted call's closers cut the call" + width + ": [" +
+                           deep.content + "]")
+                              .c_str());
+        const Published bare = publish_rounds(make_session, tokens("Running it.\n" + call_with("", quoted, "")), round);
+        failures += check(bare.content == "Running it." && bare.calls == std::vector<std::string>{arguments(quoted)},
+                          ("a stop string after a quoted call's closer cut a bare-opened call" + width + ": [" +
+                           bare.content + "]")
+                              .c_str());
+        const Published after =
+            publish_rounds(make_session, tokens("Running it." + token_call + " Then STOP here."), round);
+        failures += check(after.content.ends_with("echo STOP\n</parameter>\n</function>\n</tool_call> Then ") &&
+                              after.calls.empty(),
+                          ("a stop string after the real call's closer did not stop the answer" + width + ": [" +
+                           after.content + "]")
+                              .c_str());
+    }
+    return failures;
+}
+
 int test_tool_call_marker_by_token_identity() {
     const Frontend frontend = make_frontend(resources());
     infernix::PromptInput input;
@@ -4954,6 +5028,7 @@ int main() try {
     failures += test_tool_call_marker_by_token_identity();
     failures += test_stop_strings_skip_tool_calls();
     failures += test_stop_strings_follow_call_openers();
+    failures += test_stop_strings_skip_quoted_calls();
     failures += test_reasoning_split(frontend);
     failures += test_reasoning_close_by_token_identity(frontend);
     failures += test_stray_reasoning_close_is_dropped(frontend);

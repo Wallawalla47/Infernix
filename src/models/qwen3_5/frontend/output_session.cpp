@@ -62,13 +62,23 @@ struct DecoderState {
     // Inside a tool call in the answer stop strings do not match: a call's arguments are the tool's data, not the
     // answer (vLLM #64088). A call opens at the byte where the tool-call decoder's reader opens one (CallMarkers: the
     // model's `<tool_call>` token unless quoted in Markdown code, and on free tool output a bare `<function=`,
-    // `<invoke` or `<function_calls>` marker), and ends at the first closer after it: `</tool_call>` after the token,
-    // the marker's own closer after a bare marker. That closer is the forward reading: a value quoting it ends the
-    // call there. Read only when the policy has stop strings (`calls` empty otherwise). `call_close` is the open
-    // call's closer (empty: none open), and `call_tail` its last bytes, enough to see a closer split by tokens.
+    // `<invoke` or `<function_calls>` marker), and ends at its closer: `</tool_call>` after the token, the marker's own
+    // closer after a bare marker. A call the open call's value quotes (a `<tool_call>` token, format white space, then
+    // `<function` or `<invoke`: a document showing the format) ends at its own `</tool_call>`, the calls it quotes in
+    // turn nested, as the decoder reads it (quoted_call_at, quoted_call_end), so its closer does not end the open
+    // call. Closing lines a value spells without a token stay the forward reading: they end the call there (the
+    // decoder tells them apart by what follows, which a stream has not seen). Read only when the policy has stop
+    // strings (`calls` empty otherwise). `call_close` is the open call's closer (empty: none open), `call_tail` its
+    // last bytes, enough to see a closer split by tokens; `quoted_calls` the quoted calls open inside it,
+    // `quote_skip` the bytes left of a `<tool_call>` token inside it, and `quote_probe` the bytes after that token
+    // (format white space aside) while they may still begin a function opener.
     std::optional<fi::CallMarkers> calls;
     std::string_view call_close;
     std::string call_tail;
+    std::uint32_t quoted_calls = 0;
+    std::size_t quote_skip     = 0;
+    std::optional<std::string> quote_probe;
+    bool opened_by_token = false; // the open call's first byte, still to read, is the token that opened it
 };
 
 inline constexpr std::string_view kToolCallClose = "</tool_call>";
@@ -87,23 +97,55 @@ std::size_t next_call_span(DecoderState& state, std::string_view content, std::s
                 state.calls->step(content[open], token != tokens.end() && *token == open, nullptr);
             if (opened == fi::CallMarkers::Open::None) { continue; }
             // The opening byte (the token's first, a bare marker's last) is the call's.
-            state.call_close = opened == fi::CallMarkers::Open::Token ? kToolCallClose : state.calls->bare_close();
+            state.call_close      = opened == fi::CallMarkers::Open::Token ? kToolCallClose : state.calls->bare_close();
+            state.opened_by_token = opened == fi::CallMarkers::Open::Token;
             state.calls->enter_call();
             return open;
         }
         return content.size();
     }
-    std::string seen = state.call_tail;
-    seen.append(content.substr(at));
-    const std::size_t close = seen.find(state.call_close);
-    if (close != std::string::npos) {
-        const std::size_t end = at + close + state.call_close.size() - state.call_tail.size();
-        state.call_close      = {};
-        state.call_tail.clear();
-        return end;
+    const std::size_t keep = std::max(state.call_close.size(), kToolCallClose.size());
+    auto token             = std::lower_bound(tokens.begin(), tokens.end(), at);
+    if (state.opened_by_token) { // the call's own token is no quoted call
+        if (token != tokens.end() && *token == at) { ++token; }
+        state.opened_by_token = false;
     }
-    const std::size_t keep = std::min(seen.size(), state.call_close.size() - 1U);
-    state.call_tail        = seen.substr(seen.size() - keep);
+    for (std::size_t i = at; i < content.size(); ++i) {
+        const char byte = content[i];
+        if (token != tokens.end() && *token == i) { // a `<tool_call>` token inside the call: a quoted call, if one opens
+            state.quote_skip = fi::kToolCallOpen.size();
+            state.quote_probe.reset();
+            ++token;
+        }
+        if (state.quote_skip > 0) {
+            if (--state.quote_skip == 0) { state.quote_probe.emplace(); }
+        } else if (state.quote_probe && byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n') {
+            state.quote_probe->push_back(byte);
+            const std::string_view probe = *state.quote_probe;
+            if (probe == "<function" || probe == "<invoke") {
+                ++state.quoted_calls;
+                state.quote_probe.reset();
+            } else if (!std::string_view("<function").starts_with(probe) && !std::string_view("<invoke").starts_with(probe)) {
+                state.quote_probe.reset(); // no function follows the token: not a quoted call
+            }
+        }
+        state.call_tail.push_back(byte);
+        if (state.call_tail.size() > keep) { state.call_tail.erase(0, state.call_tail.size() - keep); }
+        if (state.quoted_calls > 0) {
+            if (std::string_view(state.call_tail).ends_with(kToolCallClose)) {
+                --state.quoted_calls; // a quoted call's closer
+                state.call_tail.clear();
+            }
+            continue;
+        }
+        if (std::string_view(state.call_tail).ends_with(state.call_close)) {
+            state.call_close = {};
+            state.call_tail.clear();
+            state.quote_skip = 0;
+            state.quote_probe.reset();
+            return i + 1;
+        }
+    }
     return content.size();
 }
 
