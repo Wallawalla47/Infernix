@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <type_traits>
 
 namespace infernix::ops::detail::gated_delta_net::chunked {
@@ -473,7 +474,14 @@ void launch(const Arguments& args, QkChunk* qk, ControlChunk* control, int* read
         int per_sm = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kThreads<DV>, shared_bytes));
         const int items = chunk_count(args.tokens) * args.qk_heads;
-        blocks += std::min(per_sm * execution.multiprocessor_count - stripes, items);
+        // launch_chunked measured fused_capacity on one form of the kernel; this form must leave the same room, or
+        // a stripe CTA would wait on a prepare CTA that cannot become resident (a hang, not a wrong answer).
+        const int room = per_sm * execution.multiprocessor_count - stripes;
+        if (room < 1) {
+            throw std::logic_error("gated delta net: the fused chunked kernel needs every stripe CTA and a prepare CTA "
+                                   "resident at once");
+        }
+        blocks += std::min(room, items);
         CUDA_CHECK(cudaMemsetAsync(ready, 0, (static_cast<std::size_t>(items) + 1) * sizeof(int), execution.stream));
     }
     kernel<<<blocks, kThreads<DV>, shared_bytes, execution.stream>>>(args, qk, control, ready);
