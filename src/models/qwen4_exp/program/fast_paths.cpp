@@ -1069,10 +1069,12 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
         // A qualified screened-lm-head needs the screen the loader bound (artifacts converted with
         // --screen-heads); without it the configuration keeps the exact head. Qwen4-35B-A3B's registered three-term
         // prompt experts step aside where an option gives the prompt experts its own route: --a8-activations' two
-        // terms (A8Routes), --expert-a4-activations' W4A4 prompt calls (MoeConfig::a4_prompts). A candidate keeps the
-        // three terms.
+        // terms (A8Routes), --expert-a4-activations' W4A4 prompt calls (MoeConfig::a4_prompts), a `--fast-path
+        // expert-a4-residual` request for two terms. A candidate keeps the three terms.
+        const bool two_terms_asked    = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
+                                                  FastPath::ExpertA4Residual) != options.fast_path_candidates.end();
         const bool own_prompt_experts = path == FastPath::ExpertA4Residual3 && out.configuration.hidden == kQwen4MoeHidden &&
-                                        (options.a8_activations || config.text.moe.a4_prompts);
+                                        (options.a8_activations || config.text.moe.a4_prompts || two_terms_asked);
         const bool qualified = options.fast_paths && !own_prompt_experts &&
                                fast_path_applies(path, out.configuration, options) &&
                                fast_path_qualified(path, out.configuration) &&

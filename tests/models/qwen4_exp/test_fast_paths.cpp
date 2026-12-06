@@ -682,6 +682,14 @@ int main() {
                                       with_a8_three.selected(FastPath::ExpertA4Residual3) &&
                                       a8_three_flags.expert_a4_terms == 3,
                                   "--a8-activations takes two A4 terms on Qwen4-35B-A3B, three only as a candidate");
+                // `--fast-path expert-a4-residual` asks for two terms: Dense8's registered three step aside.
+                infernix::EngineOptions two = dflash2;
+                two.fast_path_candidates    = {FastPath::ExpertA4Residual};
+                const q::FastPathSelection with_two = q::select_fast_paths(*config, true, two);
+                failures += check(with_two.selected(FastPath::ExpertA4Residual) &&
+                                      !with_two.selected(FastPath::ExpertA4Residual3) &&
+                                      with_two.forward().expert_a4_terms == 2,
+                                  "a --fast-path expert-a4-residual request takes two A4 terms on Qwen4-35B-A3B");
                 // --a16-activations: 16-bit expert activations in both classes (design §9.4, row 8a). The A4 prompt
                 // routes neither apply nor are selected; every other path stays; asking for one is refused, naming the
                 // option; --reproducible selects nothing (exact A16 everywhere).
