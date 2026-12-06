@@ -22,6 +22,10 @@ infernix_add_test(infernix_direct_scratch_file_test SOURCES "${CMAKE_CURRENT_LIS
 infernix_add_test(infernix_read_only_file_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES infernix_core)
 
+# P1: transient Windows read-submission failures are retried; persistent ones stop at the limit.
+infernix_add_test(infernix_read_only_retry_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_retry.cpp"
+  LIBRARIES infernix_core)
+
 # Pinned host blocks registered whole or in slices at object boundaries (candidates SS-02; a CUDA device).
 infernix_add_test(infernix_host_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_memory.cpp"
   LIBRARIES infernix_core)
