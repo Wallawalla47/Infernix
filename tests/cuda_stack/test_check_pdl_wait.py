@@ -62,6 +62,10 @@ def main() -> int:
         # A merge must trace both definitions: the later lexical definition is bypassed on one path.
         "merge": ["@P0 BRA 0x30", "LDC.64 R2, c[0x0][0x380]", "BRA 0x40",
                   "LDC.64 R2, c[0x0][0x388]", "LDG.E R3, desc[UR4][R2.64]", "ACQBULK"],
+        # A known address on one branch cannot mask an unresolved address on another.
+        "partial_merge": ["@P0 BRA 0x30", "LDC.64 R2, c[0x0][0x380]", "BRA 0x50",
+                          "LDC R2, c[0x0][0x388]", "LDC R3, c[0x0][0x38c]",
+                          "LDG.E R4, desc[UR4][R2.64]", "ACQBULK"],
         # A back edge must terminate and still trace the input through the loop.
         "loop": ["LDC.64 R2, c[0x0][0x380]", "LDG.E R3, desc[UR4][R2.64]", "@P0 BRA 0x10", "ACQBULK"],
         "indirect": ["BRX R2", "ACQBULK"],
@@ -69,7 +73,54 @@ def main() -> int:
     }))
     assert branches == {"skip_wait": {"p+0x0"}, "early_return": {"p+0x0"}, "both_wait": set(),
                         "predicated_wait": {"p+0x0"}, "merge": {"p+0x0", "p+0x8"},
-                        "loop": {"p+0x0"}, "indirect": {"?control"}, "bad_target": {"?control"}}, branches
+                        "partial_merge": {"p+0x0", "?"}, "loop": {"p+0x0"}, "indirect": {"?control"}, "bad_target": {"?control"}}, branches
+
+    assert tool.check({"partial_merge": branches["partial_merge"]}, {"partial_merge": ["p+0x0"]})
+
+    # CUDA 13.4 emits a placeholder call operand and writes the two return-address halves
+    # separately. The writes may be scheduled before argument moves, in either order.
+    calls = listing({
+        "caller": ["LDC.64 R2, c[0x0][0x380]", "MOV R21, 0x0", "MOV R20, 0x0", "MOV R10, R2",
+                   "CALL.ABS.NOINC 0x0", "LDG.E R5, desc[UR4][R6.64]", "ACQBULK"],
+        "helper": ["LDG.E R4, desc[UR4][R10.64]", "LDC.64 R6, c[0x0][0x388]", "RET.ABS.NODEC R20 0x0"],
+    })
+    relocations = tool.parse_relocations([
+        ".section .rela.text.caller RELA",
+        "0x40 helper R_CUDA_ABS55_16_34 0x0",
+        "0x10 caller R_CUDA_ABS32_HI_32 0x50",
+        "0x20 caller R_CUDA_ABS32_LO_32 0x50",
+        ".section .text.helper PROGBITS",
+    ])
+    assert tool.parse_listing(calls, relocations) == {"caller": {"p+0x0", "p+0x8"}}
+    # A predicated setup may leave the return register unset on one path.
+    skipped_setup = [line.replace("MOV R20, 0x0", "@!P0 MOV R20, 0x0") for line in calls]
+    assert "?control" in tool.parse_listing(skipped_setup, relocations)["caller"]
+    clobbered = [line.replace("LDC.64 R6, c[0x0][0x388]", "MOV R20, RZ") for line in calls]
+    assert "?control" in tool.parse_listing(clobbered, relocations)["caller"]
+    assert tool.parse_listing(calls) == {"caller": {"?control"}}
+
+    # A relocatable callee can contain the kernel's only wait. A predicated wait still
+    # allows execution to return to the caller without waiting.
+    helper_wait = listing({
+        "caller": ["MOV R20, 0x0", "MOV R21, 0x0", "CALL.ABS.NOINC 0x0",
+                   "LDC.64 R2, c[0x0][0x380]", "LDG.E R5, desc[UR4][R2.64]", "EXIT"],
+        "helper": ["@P0 ACQBULK", "RET.ABS.NODEC R20 0x0"],
+    })
+    helper_relocations = tool.parse_relocations([
+        ".section .rela.text.caller RELA",
+        "0x0 caller R_CUDA_ABS32_LO_32 0x30",
+        "0x10 caller R_CUDA_ABS32_HI_32 0x30",
+        "0x20 helper R_CUDA_ABS55_16_34 0x0",
+    ])
+    entries = tool.parse_entries(["STT_FUNC STB_GLOBAL STO_ENTRY caller", "STT_FUNC STB_LOCAL STV_DEFAULT helper"])
+    assert tool.parse_listing(helper_wait, helper_relocations, entries) == {"caller": {"p+0x0"}}
+
+    relative_call = listing({
+        "caller": ["LDC.64 R10, c[0x0][0x380]", "MOV R4, 0x30", "CALL.REL.NOINC 0x70",
+                   "LDC.64 R2, c[0x0][0x388]", "LDG.E R5, desc[UR4][R2.64]", "ACQBULK", "EXIT",
+                   "LDG.E R7, desc[UR4][R10.64]", "RET.REL.NODEC R4 0x0"],
+    })
+    assert tool.parse_listing(relative_call) == {"caller": {"p+0x0", "p+0x8"}}
 
     found = {name: sorted(origins) for name, origins in kernels.items()}
     allowed = {"hoisted": ["p+0x18"], "indexed": ["p+0x0"], "copied": ["p+0x20"], "addend": ["*p+0x10", "p+0x10"],

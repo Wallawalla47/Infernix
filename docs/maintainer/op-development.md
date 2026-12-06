@@ -314,8 +314,12 @@ the transitive chain check of candidates XB-05) against the new upstream set.
 `infernix_pdl_wait_check` keeps that audit: `tools/cuda_stack/check_pdl_wait.py` reads the SASS of every CUDA
 object of `infernix_ops`, `infernix_core` and `infernix_nvfp4_non_rdc`, follows each waiting kernel's control-flow
 paths until they execute `ACQBULK`, and lists global loads on those paths with the parameter each address traces
-to (`p+0x18`, `*p+0x8` for an address read from memory, `?` untraced). An unresolved control transfer is
-reported as `?control` and always fails until the transfer is understood. Other origins fail when
+to (`p+0x18`, `*p+0x8` for an address read from memory, `?` untraced). A load may have both a known and
+an untraced origin. When an object contains a reachable absolute device call, the checker uses the CUDA
+image's relocation entries to resolve its target and verify its return address. A relative call inside
+the same section uses the encoded target and return address. The checker traces reads in the callee and
+continues in the caller after a verified return. An unresolved control transfer is reported as
+`?control` and always fails. Other origins fail when
 `tools/cuda_stack/pdl_wait_allowlist.json` does not record them.
 A new origin that is an immutable operand (weights, scales, descriptors, host-written ingress) is recorded after
 review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <build-dir>/pdl_wait_objects_Release.txt`;
