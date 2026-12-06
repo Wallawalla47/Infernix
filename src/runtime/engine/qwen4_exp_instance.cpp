@@ -608,6 +608,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                    " or lower; output changes (lower quality) for faster decode");
     }
 
+    // The dense weights, with the attention parents' 8-bit prompt copies the Parameters make beside them (Dense8 under
+    // --a8-activations or --expert-a4-activations: 205 MiB on Qwen4-35B-A3B).
+    const std::uint64_t prompt_q8 = plan.prompt_q8_bytes();
+    const std::uint64_t dense     = plan.device_bytes() + prompt_q8;
+    // --ablate: the sidecar's direction, beside the dense weights (the Parameters allocate it before the frames).
+    const std::uint64_t adapter = plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0;
+
     // ---- The RAM plan: the experts, then the n-gram table, then the prefix cache's Host tier ----
     // --expert-ram-layout full: every expert keeps a RAM copy (full mode) whenever the ledger allows; an explicit
     // --expert-ram-mib caps it. exclusive (design §19.3.7): RAM holds the experts VRAM does not plus shadows for what
@@ -627,7 +634,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         frames_demand.headroom    = options.vram_headroom_bytes;
         frames_demand.elastic     = true;
         frames_demand.graphs      = estimate.graph_bound;
-        frames_demand.fixed       = plan.device_bytes() + plan.prompt_q8_bytes() + estimate.fixed_bytes();
+        frames_demand.fixed       = dense + adapter + estimate.fixed_bytes();
         frames_demand.frame_bytes = estimate.expert_frame_bytes;
         frames_demand.max_frames  = estimate.max_frames;
         const auto sizing           = expert_offload::size_expert_frames(vram->query(), frames_demand);
@@ -835,12 +842,6 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         report(options, DiagnosticLevel::Debug, line);
     }
 
-    // The dense weights, with the attention parents' 8-bit prompt copies the Parameters make beside them (Dense8 under
-    // --a8-activations or --expert-a4-activations: 205 MiB on Qwen4-35B-A3B).
-    const std::uint64_t prompt_q8 = plan.prompt_q8_bytes();
-    const std::uint64_t dense     = plan.device_bytes() + prompt_q8;
-    // --ablate: the sidecar's direction, beside the dense weights (the Parameters allocate it before the frames).
-    const std::uint64_t adapter = plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0;
     // --max-context auto (resident experts only; design §16 row 2): the largest context whose KV pool, shared by the
     // lanes so one request may fill it, fits beside the weights, the Program's other allocations, the graph reserve and
     // the headroom, up to the model's positions (more with --rope-yarn-factor) and an explicit --kv-capacity. Offloaded
