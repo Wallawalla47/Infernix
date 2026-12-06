@@ -17,7 +17,7 @@ run the CLI or HTTP server.
 | [Ngram copy proposals](ngram.md) | optional copy acceleration alongside MTP, DFlash or DFlash2 at any concurrency |
 | [Ablation sidecars](ablate.md) | `--ablate`: directional ablation (refusal removal) applied to any model at runtime; the sidecar format, what it cuts, memory and speed |
 | [Fitting an ablation sidecar](ablate-fitting.md) | `tools/ablate`: fitting a refusal-ablation sidecar for your own setup and evaluating it; prompt sets, requirements, time, reading the results |
-| [Looped Qwen3.8-27B](looped-qwen.md) | `--loop-adapter`, `--loop-passes`, `--loop-cd-omega`, per-request depth (`loop_passes`): the recurrent-depth loop adapter on the Qwen3.8-27B artifacts at runtime; what it computes, what is not supported yet, measured perplexity and speed |
+| [Looped Qwen3.8-27B and Qwen4-35B-A3B](looped-qwen.md) | `--loop-adapter`, `--loop-passes`, `--loop-cd-omega`, per-request depth (`loop_passes`): the recurrent-depth loop adapters on the Qwen3.8-27B artifacts and on Qwen4-35B-A3B (4-stream hyper-connection form) at runtime; what it computes, what is not supported yet, measured perplexity and speed |
 | [LoRA adapters](lora.md) | `--lora`: a Hugging Face PEFT adapter applied to the Qwen3.8-27B artifacts at runtime; what it may adapt, how the term is computed, memory |
 | [Performance](performance.md) | RTX 5090 measurement coverage, per-model serving results, [engine comparisons](performance/engine-comparison.md), methodology, and publication rules |
 | [Quality](quality.md) | output quality of Infernix and other engines against the exact model (KL divergence on WikiText-2): results, statistics, engine settings, and how to repeat the runs |

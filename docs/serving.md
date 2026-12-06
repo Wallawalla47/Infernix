@@ -979,7 +979,9 @@ request runs. Absent or `null` runs `--loop-default-passes` (reasoning effort ne
 `--loop-passes` is refused with `invalid_prompt`, and a value outside 1 to 8 with `invalid_request_error` on
 `loop_passes`. A server without a loop adapter ignores the field. Rows of different depths never share a
 round, and a depth other than `--loop-passes` keeps prefix-cache states of its own
-([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)).
+([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)). Qwen4-35B-A3B's loop runs every request at
+`--loop-passes`: another `loop_passes` is refused with `invalid_prompt`
+([Looped Qwen4-35B-A3B](looped-qwen.md#looped-qwen4-35b-a3b)).
 
 For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. The selected template
 interprets the other standard values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`).

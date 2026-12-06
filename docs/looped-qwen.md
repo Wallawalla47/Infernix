@@ -1,4 +1,4 @@
-# Looped Qwen3.8-27B (loop adapters)
+# Looped Qwen3.8-27B and Qwen4-35B-A3B (loop adapters)
 
 `--loop-adapter PATH` applies a recurrent-depth loop adapter to a Qwen3.8-27B artifact at runtime: the
 [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) adapter (Jason Titus, MIT; reference
@@ -129,6 +129,47 @@ persisted prefix cache's fingerprint. The reference is always the previous pass 
   operands (their LoRA sites from `LoopAdapter::depth_lora`), and `RoundState::loop_depth` the depth of the forward
   the Program is about to run (`ProgramImpl::select_loop_depth`, which refuses rows of different depths).
 
+## Looped Qwen4-35B-A3B
+
+The same options run [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)'s
+`ckpt_best_alesha_v3` adapter (the `alesha-v3` checkpoint with its `.json` beside it; reference math
+[jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next), `loop_math.py`) on a Qwen4-35B-A3B artifact
+(family `qwen4_exp`) whose routed experts are resident:
+
+```
+infernix-serve qwen4-35b-a3b-nvfp4.infernix --loop-adapter C:\adapters\looped-qwen4-35b\ckpt_best_alesha_v3.safetensors --loop-passes 3
+```
+
+The adapter loops layers 12-27 (12 Gated DeltaNet and 4 attention layers) and was trained on the model's 4-stream
+hyper-connection residual, so every mean and RMS of the loop is taken per stream of 2,048 values:
+
+- The entry (passes 2 and later) mixes the anchor `a` (the residual entering layer 12) with the previous pass's exit
+  `s`: `a + tanh(g_state) (rms_match(norm_s(s), a) - a) + tanh(g_mix) rms_match(delta, a)`, with
+  `delta = entry_b entry_a [norm_s(s); norm_a(a)]` (the `delta_rms_match` form; the adapter's `.json` names it). The RMS
+  of `delta` comes from `entry_b`'s Gram matrix per stream (computed once at load), so the delta is never staged.
+- Four cross-pass mixers (before layers 15, 19, 23 and 27, passes 2 and later) add
+  `tanh(kappa) x + tanh(gamma) rms_match(mix_b mix_a norm(m), x)` to the residual `x`, where `m` is the previous
+  pass's core exit.
+- The gates per pass are the `*_pass` / `*_rem` slots of the 27B's rule (clamped to the trained slots).
+- `--loop-cd-omega X` runs LoopCD-Hidden before the coda as the adapter's `.json` configures it (per stream, against
+  the first or the previous pass); it applies to every prompt.
+- The adapter's 202 LoRA pairs are all zero in the release (its runners drop them), so Infernix runs none of them: an
+  adapter with a nonzero `lora_b` is refused, as are DFlash bridges, `layer_tap` mixers and a stream count or width
+  other than the model's.
+
+What differs from the 27B:
+
+- One depth: every request runs `--loop-passes` (a request's `loop_passes` other than it is refused, and
+  `--loop-default-passes` is not offered). Each extra pass has its own Gated DeltaNet state and attention KV for the
+  core, so `--loop-passes 3` holds 18 attention layers' KV per token instead of 10.
+- Resident experts only: a start that offloads the experts (they do not fit, or an offload option asks for it)
+  refuses the adapter.
+- Prompts and long verification calls run the loop's operations across all their columns; decode and short
+  verification rows run them in slices of at most 64 columns, so a row's result does not depend on the call's width.
+- Layer-major prompt walks, paired calls and prefill groups are not taken with a loop (the forward runs chunk-major),
+  and the lossless route refuses it.
+- DFlash2 and MTP read their taps from the last pass.
+
 ## Not supported yet
 
 - `--lora`, `--ablate` and `--lossless` / `--reference` together with `--loop-adapter` are refused.
@@ -137,7 +178,7 @@ persisted prefix cache's fingerprint. The reference is always the previous pass 
 - The release's recalibrated MTP head (`model-mtp.safetensors`, which reads the residual before the final norm) is not
   read; the artifact's own MTP head and DFlash2 drafter are used (NInfer-all measured more accepted drafts with the base
   heads).
-- Qwen mixture-of-experts models (Flash-Next and the 35B/122B) and Inkling 2 refuse the loop options.
+- Flash-Next, the 122B and Inkling 2 refuse the loop options; Qwen4-35B-A3B runs them with resident experts (above).
 
 ## Measurements
 
