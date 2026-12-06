@@ -364,6 +364,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 |
 | `--loop-default-passes N` | passes the prompt runs (1 to `--loop-passes`; not on Qwen4-35B-A3B, which runs `--loop-passes`) | `--loop-passes` |
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15); a prompt with thinking off runs without it | 0 (off) |
+| `--loop-prompt-split` | the prompt at one pass (the base model's prefill), generation at `--loop-passes`; Qwen4-35B-A3B loop adapters only, `--loop-passes` 2 or more ([prompt split](looped-qwen.md#prompt-split---loop-prompt-split)) | off |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: its `sidecar.json`, with the direction file it names beside it. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
 | `--dynamic-ablation on\|off` | `on` (Inkling 2, a sidecar with a `gate`): the prompt runs on the stock model unless the gate, read at the end of each of its user messages, sends it to the cut ([Dynamic ablation](ablate.md#dynamic-ablation)); `off`: `--ablate` cuts every prompt | `off` |

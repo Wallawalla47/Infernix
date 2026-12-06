@@ -178,6 +178,9 @@ struct LoopConfig {
     bool cd_rms_match       = true;
     bool cd_per_stream      = true;
     bool cd_reference_first = true;
+    // Prompt split (--loop-prompt-split): calls that are not decode or verification rounds run pass 0 alone, and each
+    // core layer copies its pass-0 state into its later passes' slots (Forward::loop_core_impl).
+    bool prompt_split = false;
     // The state slot of core layer core_begin + j on pass p >= 1: state_index[(p - 1) * core_layers() + j], its
     // index among the mixers of its kind, numbered after every stored layer's (TextConfig::compact_layer_indices).
     std::vector<std::uint32_t> state_index;

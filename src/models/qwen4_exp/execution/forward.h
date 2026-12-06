@@ -742,6 +742,10 @@ private:
     std::uint32_t scan_layer_ = 0;
     // The loop pass layer_impl runs (TextConfig::state_index, state_layer): 0 outside a loop's core.
     std::uint32_t pass_ = 0;
+    // The passes the current call runs over the core (LoopConfig::prompt_split: one for a prompt call), and whether
+    // its core layers copy their pass-0 state into the later passes' slots (mixer_impl).
+    std::uint32_t call_passes_ = 1;
+    bool split_copy_           = false;
     bool eager_chunk_ = false;
     const std::uint8_t* lane_cut_device_ = nullptr; // set_lane_cut
     const std::uint8_t* lane_cut_host_   = nullptr;

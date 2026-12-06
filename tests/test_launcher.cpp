@@ -524,8 +524,9 @@ void test_library() {
             check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
                   "the 35B takes the Qwen4Exp options");
             check(supports_option(q35_model, "--loop-adapter") && supports_option(q35_model, "--loop-passes") &&
-                      supports_option(q35_model, "--loop-cd-omega") && !supports_option(q35_model, "--loop-default-passes"),
-                  "the resident 35B takes a loop adapter at one depth");
+                      supports_option(q35_model, "--loop-cd-omega") && !supports_option(q35_model, "--loop-default-passes") &&
+                      supports_option(q35_model, "--loop-prompt-split"),
+                  "the resident 35B takes a loop adapter at one depth, its prompt split or not");
         }
         // The official FP8 checkpoint's artifact: its block-FP8 routed experts (most of its parameters) do not fit the
         // card beside the dense weights, so they are offloaded as Flash-Next's, with Flash-Next's fixed context.
@@ -668,6 +669,7 @@ void test_option_support() {
     row("--lora", true, false, false, false, true);
     row("--loop-adapter", true, false, false, false, false);
     row("--loop-cd-omega", true, false, false, false, false);
+    row("--loop-prompt-split", false, false, false, false, false);
     row("--ablate", true, true, true, true, true);
     row("--q8-weights", false, false, false, false, true);
     row("--kv-window-dtype", false, false, false, false, true);

@@ -19,6 +19,7 @@ struct Options {
     std::filesystem::path loop_adapter_path; // --loop-adapter: EngineOptions::loop_adapter_path
     std::uint32_t loop_passes = 0;           // --loop-passes: EngineOptions::loop_passes
     float loop_cd_omega       = 0;           // --loop-cd-omega: EngineOptions::loop_cd_omega
+    bool loop_prompt_split    = false;       // --loop-prompt-split: EngineOptions::loop_prompt_split
     std::uint32_t loop_default_passes = 0;   // --loop-default-passes: EngineOptions::loop_default_passes
     std::filesystem::path ablate_sidecar_path; // --ablate: EngineOptions::ablate_sidecar_path
     bool dynamic_ablation = false;             // --dynamic-ablation on: EngineOptions::dynamic_ablation

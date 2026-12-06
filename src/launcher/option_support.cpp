@@ -35,6 +35,7 @@ constexpr std::array kRules = {
     Rule{"--loop-passes", kDense},
     Rule{"--loop-default-passes", kDense},
     Rule{"--loop-cd-omega", kDense},
+    Rule{"--loop-prompt-split", kFlash}, // qwen4_exp only (validate_engine_options)
     Rule{"--q8-weights", kInkling},         // normalize_engine_options refuses it elsewhere
     // Routed experts held off the GPU.
     Rule{"--expert-ram-mib", kOffload},
@@ -157,6 +158,7 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-cd-omega") {
         return kind == ModelKind::Qwen35Dense || (kind == ModelKind::FlashNext && !model.offloaded_experts);
     }
+    if (flag == "--loop-prompt-split") { return kind == ModelKind::FlashNext && !model.offloaded_experts; }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).

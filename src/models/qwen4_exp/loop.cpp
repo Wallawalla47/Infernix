@@ -155,6 +155,11 @@ void apply_loop_config(TextConfig& text, const LoadOptions& options) {
         refuse(source, "--loop-cd-omega contrasts the last pass with an earlier one: it needs --loop-passes 2 or more");
     }
     loop.cd_omega = options.loop_cd_omega;
+    if (options.loop_prompt_split && loop.passes < 2) {
+        refuse(source, "--loop-prompt-split runs the prompt on one pass and generation on all of them: it needs "
+                       "--loop-passes 2 or more");
+    }
+    loop.prompt_split = options.loop_prompt_split;
     // The later passes' state slots, after the stored layers' of each kind.
     loop.state_index.clear();
     for (std::uint32_t p = 1; loop.active() && p < loop.passes; ++p) {
@@ -288,6 +293,7 @@ std::string LoopAdapter::describe(const LoopConfig& loop) const {
         std::snprintf(line, sizeof(line), ", LoopCD-Hidden omega %g", loop.cd_omega);
         out += line;
     }
+    if (loop.prompt_split) { out += ", prompt split (prompts at one pass)"; }
     return out;
 }
 

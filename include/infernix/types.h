@@ -772,6 +772,11 @@ struct EngineOptions {
     // LoopCD-Hidden (--loop-cd-omega): with a loop adapter of two or more passes, the last pass's output moves away from
     // the previous pass's by this weight (RMS-matched) for requests that think; 0 is off. The release uses 0.15.
     float loop_cd_omega = 0;
+    // Prompt split (--loop-prompt-split, qwen4_exp only): prompt chunks, forced tokens and scored positions run the
+    // core once, the base model's work, and their state for the later passes is a copy of that pass's (the Loop4-HC
+    // Prompt-Split form: its unbridged later passes compute exactly that state); decode and verification rounds run
+    // all loop_passes. Needs loop_passes 2 or more.
+    bool loop_prompt_split = false;
     // Per-request depth: loop_passes is the deepest a request may run (the visits are allocated for it); a request that
     // names no depth (its loop_passes field) runs loop_default_passes (0: loop_passes). Reasoning effort never picks
     // the depth: only loop_passes does.

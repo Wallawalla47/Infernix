@@ -236,6 +236,17 @@ void refuses() {
     rejects([&] { with([](LoadOptions& o) { o.lossless = true; }); }, "lossless", "the lossless route");
     rejects([&] { with([](LoadOptions& o) { o.loop_passes = 1, o.loop_cd_omega = 0.15F; }); }, "--loop-cd-omega",
             "LoopCD with one pass");
+    rejects([&] { with([](LoadOptions& o) { o.loop_passes = 1, o.loop_prompt_split = true; }); },
+            "--loop-prompt-split", "prompt split with one pass");
+    {
+        TextConfig text = small_text();
+        LoadOptions options;
+        options.loop_adapter      = weights;
+        options.loop_prompt_split = true;
+        apply_loop_config(text, options);
+        require(text.loop.prompt_split && text.loop.passes == 3 && text.state_layers() == 8 + 2 * 4,
+                "prompt split keeps every pass's state slots");
+    }
     const auto config_edit = [&](const std::function<void(Json&)>& edit, const std::string& needle,
                                  const std::string& label) {
         sw::TempDir edited("q4loop_edit");

@@ -607,13 +607,27 @@ void Forward::loop_core_impl(A& a, const ForwardBatch* batch, const CallShape& s
         }
     };
     copy(anchor, residual);
+    // Prompt split (LoopConfig::prompt_split, Loop4-HC's Prompt-Split): a call that is no generation round (a prompt
+    // chunk, forced tokens, scored positions) runs pass 0 alone. Its later passes would enter with their bridges off,
+    // from the anchor itself, and so compute pass 0's state again: each core layer copies its pass-0 state into their
+    // slots instead (mixer_impl), and the generation rounds' later passes read it as theirs. A plan (no batch) covers
+    // both forms: every pass, and pass 0's copies.
+    const bool split =
+        loop.prompt_split && (batch == nullptr || (!batch->decode_round && batch->verify == nullptr));
+    const std::uint32_t passes = split && batch != nullptr ? 1 : loop.passes;
+    call_passes_               = passes;
     // pass_ names the state slots every layer outside the core reads as pass 0: back to 0 however the core ends.
     struct PassReset {
         std::uint32_t& pass;
-        ~PassReset() { pass = 0; }
-    } reset{pass_};
-    for (std::uint32_t pass = 0; pass < loop.passes; ++pass) {
-        pass_ = pass;
+        bool& split_copy;
+        ~PassReset() {
+            pass       = 0;
+            split_copy = false;
+        }
+    } reset{pass_, split_copy_};
+    for (std::uint32_t pass = 0; pass < passes; ++pass) {
+        pass_       = pass;
+        split_copy_ = split && pass == 0;
         if (pass > 0) {
             if constexpr (kRuns<A>) {
                 const ops::LoopGateRow state_gate = p.gate(p.entry.first, loop, pass);
@@ -657,13 +671,16 @@ void Forward::loop_core_impl(A& a, const ForwardBatch* batch, const CallShape& s
             }
             layer_impl(a, l, batch, shape, residual, tap);
         }
-        if (pass + 1 < loop.passes) {
+        if (pass + 1 < passes) {
             if (pass == 0 && first.data != previous.data) { copy(first, residual); }
             copy(previous, residual);
         }
     }
-    pass_ = 0;
-    if (cd) {
+    pass_       = 0;
+    split_copy_ = false;
+    // LoopCD-Hidden contrasts the last pass with an earlier one: a prompt-split call's one pass has none (its later
+    // passes, bridges off, would leave the residual unchanged).
+    if (cd && passes > 1) {
         if constexpr (kRuns<A>) {
             const ops::LoopLaneOmega omega{.lane_omega = Tensor(p.cd.p, DType::FP32, {1}),
                                            .rows = Tensor(static_cast<float*>(p.cd.p) + 1, DType::I32, {1}),
@@ -941,7 +958,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
             // the visit that follows it.
             const LoopConfig& loop = config_.loop;
             const bool last_visit  = layer > 0 && (loop.active() && loop.in_core(layer - 1)
-                                                       ? layer == loop.core_end || pass_ + 1 == loop.passes
+                                                       ? layer == loop.core_end || pass_ + 1 == call_passes_
                                                        : pass_ == 0);
             if (last_visit) { capture_hidden(*batch, layer - 1, xa); }
             if (batch->draft_features.data != nullptr) {
@@ -1134,8 +1151,27 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
     const auto& block           = parameters_.layers[layer];
     const std::uint32_t compact = config_.state_index(layer, pass_); // a loop's later pass: its own state
     scan_layer_                 = layer;
+    const std::uint32_t passes  = split_copy_ ? config_.loop.passes : 1U;
     if (config_.layer_types[layer] == MixerKind::Gdn) {
-        return gdn_impl(a, std::get<GdnParameters>(block.mixer), xa, compact, batch, shape, xa_a8);
+        Tensor y = gdn_impl(a, std::get<GdnParameters>(block.mixer), xa, compact, batch, shape, xa_a8);
+        // Prompt split: the later passes' convolution and recurrent states are this pass's.
+        if constexpr (kRuns<A>) {
+            for (std::uint32_t p = 1; p < passes; ++p) {
+                wait_layer(*batch, config_.state_layer(layer, p));
+                const std::uint32_t later = config_.state_index(layer, p);
+                for (const std::int32_t slot : batch->host_slots) {
+                    for (const bool conv : {true, false}) {
+                        const Tensor from = conv ? state_.gdn->conv_slot(compact, slot)
+                                                 : state_.gdn->recurrent_slot(compact, slot);
+                        const Tensor to   = conv ? state_.gdn->conv_slot(later, slot)
+                                                 : state_.gdn->recurrent_slot(later, slot);
+                        CUDA_CHECK(cudaMemcpyAsync(to.data, from.data, from.bytes(), cudaMemcpyDeviceToDevice,
+                                                   device_.stream));
+                    }
+                }
+            }
+        }
+        return y;
     }
     if constexpr (kRuns<A>) {
         const std::int32_t T = xa.ne[1];
@@ -1155,11 +1191,41 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
                                  .batch            = batch->batch,
                                  .width            = batch->width,
                                  .context_bound    = batch->context_bound};
-        return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), xa_a8);
+        Tensor y = attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), xa_a8);
+        // Prompt split: the later passes' K/V and index-key tails, written from this pass's input by its own steps
+        // (layer_kv_only's call), so their bytes are the ones a later pass entering from the anchor writes.
+        for (std::uint32_t p = 1; p < passes; ++p) {
+            wait_layer(*batch, config_.state_layer(layer, p));
+            const std::uint32_t later = config_.state_index(layer, p);
+            const AttentionCall kv{.layer            = kv_.layers.at(later),
+                                   .tails            = state_.qsa_tails.at(later),
+                                   .key_records      = Tensor{},
+                                   .update_tails     = true,
+                                   .kv_only          = true,
+                                   .positions        = batch->positions,
+                                   .rope_positions   = batch->rope_positions,
+                                   .block_start_rope = batch->block_start_rope,
+                                   .slots            = batch->slots,
+                                   .table_rows       = batch->table_rows,
+                                   .batch            = batch->batch,
+                                   .width            = batch->width,
+                                   .context_bound    = batch->context_bound};
+            auto scope = a.scope();
+            (void)attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &kv, attention_shape(kv), xa_a8);
+        }
+        return y;
     } else {
         (void)batch;
-        return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, nullptr,
-                              AttentionShape{.batch = shape.batch, .width = shape.width, .storage = storage_}, xa_a8);
+        Tensor y = attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, nullptr,
+                                  AttentionShape{.batch = shape.batch, .width = shape.width, .storage = storage_}, xa_a8);
+        if (passes > 1) {
+            auto scope = a.scope();
+            (void)attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, nullptr,
+                                 AttentionShape{.batch = shape.batch, .width = shape.width, .kv_only = true,
+                                                .storage = storage_},
+                                 xa_a8);
+        }
+        return y;
     }
 }
 

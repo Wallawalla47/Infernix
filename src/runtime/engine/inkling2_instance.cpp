@@ -312,6 +312,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     refuse_option(options.loop_passes != 0, "--loop-passes", kQwenLoop);
     refuse_option(options.loop_default_passes != 0, "--loop-default-passes", kQwenLoop);
     refuse_option(options.loop_cd_omega != 0.0F, "--loop-cd-omega", kQwenLoop);
+    refuse_option(options.loop_prompt_split, "--loop-prompt-split", kQwenLoop);
     refuse_option(options.original_int8_prefill_kernel, "--use-original-int8-prefill-kernel", kQwenPromptKernel);
     refuse_option(options.original_nvfp4_prefill_kernel, "--use-original-nvfp4-prefill-kernel", kQwenPromptKernel);
     refuse_option(options.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB, "--prefill-split-workspace-mib",

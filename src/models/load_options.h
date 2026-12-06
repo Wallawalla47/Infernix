@@ -57,6 +57,7 @@ struct LoadOptions {
     std::filesystem::path loop_adapter;
     std::uint32_t loop_passes = 0;
     float loop_cd_omega       = 0; // EngineOptions::loop_cd_omega
+    bool loop_prompt_split    = false; // EngineOptions::loop_prompt_split
     std::uint32_t loop_default_passes = 0; // EngineOptions::loop_default_passes
     // Every model: the ablation sidecar applied at runtime (EngineOptions::ablate_sidecar_path), empty for none.
     std::filesystem::path ablate;
@@ -175,6 +176,7 @@ struct LoadOptions {
             .loop_adapter             = options.loop_adapter_path,
             .loop_passes              = options.loop_passes,
             .loop_cd_omega            = options.loop_cd_omega,
+            .loop_prompt_split        = options.loop_prompt_split,
             .loop_default_passes      = options.loop_default_passes,
             .ablate                   = options.ablate_sidecar_path,
             // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).

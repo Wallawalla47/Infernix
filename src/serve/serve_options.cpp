@@ -43,6 +43,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--loop-passes"},
     ServeOptionArity{"--loop-cd-omega"},
     ServeOptionArity{"--loop-default-passes"},
+    ServeOptionArity{"--loop-prompt-split", false},
     ServeOptionArity{"--claude-code-prompt"},
     ServeOptionArity{"--rope-yarn-factor"},
     ServeOptionArity{"--max-context"},
@@ -465,10 +466,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --chat-template FILE       replace the artifact frontend chat template at\n"
            "                             startup; must match a template the target accepts\n"
            "  --loop-adapter PATH        apply a recurrent-depth loop adapter at runtime (the\n"
-           "                             Looped Qwen3.8-27B adapter's directory or its\n"
-           "                             ckpt_*.safetensors with ckpt_*.json beside it): the\n"
-           "                             core layers run --loop-passes times. Qwen3.5 dense\n"
-           "                             models (docs/looped-qwen.md)\n"
+           "                             Looped Qwen3.8-27B or Looped-Qwen4-35B-A3B adapter's\n"
+           "                             directory or its ckpt_*.safetensors with ckpt_*.json\n"
+           "                             beside it): the core layers run --loop-passes times.\n"
+           "                             Qwen3.5 dense models; qwen4_exp with resident experts\n"
+           "                             (docs/looped-qwen.md)\n"
            "  --loop-passes N            passes over the loop adapter's core (1-8; default 3;\n"
            "                             1 is the base model)\n"
            "  --loop-cd-omega X          LoopCD-Hidden on the loop's last pass, weight X\n"
@@ -477,6 +479,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --loop-default-passes N    passes a request runs when it names none in its\n"
            "                             loop_passes field (1 to --loop-passes; default\n"
            "                             --loop-passes, which is the deepest a request may run)\n"
+           "  --loop-prompt-split        prompts at one pass, generation at --loop-passes\n"
+           "                             (Loop4-HC Prompt-Split; qwen4_exp loop adapters only):\n"
+           "                             prompt prefill costs the base model's time\n"
            "  --lora PATH                apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                             adapter directory (or its adapter_model.safetensors,\n"
            "                             adapter_config.json beside it). Every attention and\n"
@@ -996,6 +1001,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (arg == "--loop-cd-omega") {
             options.loop_cd_omega = product::parse_loop_cd_omega(require_value("--loop-cd-omega"));
+            continue;
+        }
+        if (arg == "--loop-prompt-split") {
+            options.loop_prompt_split = true;
             continue;
         }
         if (arg == "--prefill-groups") {

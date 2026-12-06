@@ -170,6 +170,27 @@ What differs from the 27B:
   and the lossless route refuses it.
 - DFlash2 and MTP read their taps from the last pass.
 
+### Prompt split (`--loop-prompt-split`)
+
+`--loop-prompt-split` runs the prompt at one pass and generation at `--loop-passes`, the Prompt-Split form of
+[Loop4-HC v3.0](https://huggingface.co/0xBakeer/Loop4-HC-35B-A3B) (its `LOOP4HC_PROMPT_SPLIT`), on the same adapter:
+
+- Prompt chunks, forced tokens and scored positions (every call that is not a decode or verification round) run the
+  core once, the base model's work, and LoopCD-Hidden does not apply to them. Their extra passes would enter with the
+  bridges (entry and mixers) off, from the anchor itself, and so compute pass 1's state again: instead, each core layer
+  writes its pass-1 state into the later passes' slots (attention layers append their K/V and index keys there with
+  their own projection, Gated DeltaNet layers copy their convolution and recurrent states). The generation rounds'
+  later passes read the prompt through that state.
+- Decode and verification rounds run every pass, bridged, as without the option.
+- `--loop-passes` must be 2 or more. The option is part of the prefix cache's key: a cache written with it is not read
+  without it.
+
+A prompt then costs about the base model's prefill (the copies add one attention projection per extra pass and
+attention layer of the core), and the KV and state the extra passes hold are those of the plain loop. Loop4-HC
+reports Prompt-Split at three passes within 0.2 points of its uniform three passes on its own 8-suite benchmark
+(80.86 % against 81.02 %, stock 80.29 %), measured on its own adapter, not on `alesha-v3`; Infernix has not measured
+its quality with this adapter.
+
 ## Not supported yet
 
 - `--lora`, `--ablate` and `--lossless` / `--reference` together with `--loop-adapter` are refused.

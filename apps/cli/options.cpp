@@ -90,6 +90,7 @@ constexpr std::array kCliOptions{
     CliOption{"--loop-passes"},
     CliOption{"--loop-cd-omega"},
     CliOption{"--loop-default-passes"},
+    CliOption{"--loop-prompt-split", false},
     CliOption{"--ablate"},
     CliOption{"--dynamic-ablation"},
     CliOption{"--ngram-volume"},
@@ -207,7 +208,7 @@ std::string usage_text(const char* argv0) {
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
            "       [--chat-template FILE] [--lora PATH] [--loop-adapter PATH] [--loop-passes N]\n"
-           "       [--loop-cd-omega X] [--loop-default-passes N]\n"
+           "       [--loop-cd-omega X] [--loop-default-passes N] [--loop-prompt-split]\n"
            "       [--ablate FILE] [--dynamic-ablation on|off] [--ngram-volume FILE]\n"
            "       [--ngram-residency auto|ram|volume]\n"
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a16-activations]\n"
@@ -421,13 +422,16 @@ std::string usage_text(const char* argv0) {
            "                           then loads no DSpark); dspine: the DSpine drafter\n"
            "                           artifact (required)\n"
            "  --loop-adapter PATH      apply a recurrent-depth loop adapter at runtime (the\n"
-           "                           Looped Qwen3.8-27B adapter's directory); Qwen3.5 dense\n"
-           "                           models (docs/looped-qwen.md)\n"
+           "                           Looped Qwen3.8-27B or Looped-Qwen4-35B-A3B adapter's\n"
+           "                           directory); Qwen3.5 dense models, qwen4_exp with\n"
+           "                           resident experts (docs/looped-qwen.md)\n"
            "  --loop-passes N          passes over its core (1-8; default 3; 1: the base model)\n"
            "  --loop-cd-omega X        LoopCD-Hidden on the last pass, weight X (default 0, off;\n"
            "                           the release uses 0.15); requests that think only\n"
            "  --loop-default-passes N  passes the prompt runs (1 to --loop-passes; default\n"
            "                           --loop-passes)\n"
+           "  --loop-prompt-split      the prompt at one pass, generation at --loop-passes\n"
+           "                           (qwen4_exp loop adapters only)\n"
            "  --lora PATH              apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                           adapter directory (or its adapter_model.safetensors,\n"
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
@@ -542,6 +546,8 @@ Options parse_options(int argc, char** argv) {
             options.loop_cd_omega = product::parse_loop_cd_omega(value(arg));
         } else if (arg == "--loop-default-passes") {
             options.loop_default_passes = product::parse_loop_depth(arg, value(arg));
+        } else if (arg == "--loop-prompt-split") {
+            options.loop_prompt_split = true;
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value(arg);
         } else if (arg == "--dynamic-ablation") {
