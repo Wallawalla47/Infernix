@@ -664,7 +664,8 @@ public:
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
           vision_enabled(options.vision_enabled), max_context(options.max_context), loop_cd(options.loop_cd),
-          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes) {
+          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes),
+          loop_fixed_depth(options.loop_fixed_depth) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
@@ -782,11 +783,22 @@ public:
     bool loop_cd                    = false;
     std::uint32_t loop_max_passes     = 0;
     std::uint32_t loop_default_passes = 0;
+    bool loop_fixed_depth             = false;
     std::size_t grammar_cache_bytes = 0;
 
     // The loop depth a prompt runs (FrontendOptions::loop_max_passes; 0 without a loop adapter) and its block keys'
     // mark (the depth when shallower than the visits, else 0). A single pass is the base model: no depth to carry.
     void assign_loop_depth(PreparedPromptData& prompt, const PromptOptions* options) const {
+        if (loop_fixed_depth) {
+            // Every request runs the server's depth (FrontendOptions::loop_fixed_depth).
+            if (options != nullptr && options->loop_passes &&
+                (loop_max_passes == 0 || *options->loop_passes != loop_max_passes)) {
+                throw std::invalid_argument("loop_passes " + std::to_string(*options->loop_passes) +
+                                            ": this model's loop adapter runs every request at the server's depth (" +
+                                            std::to_string(loop_max_passes) + ") for now");
+            }
+            return;
+        }
         if (loop_max_passes == 0) { return; }
         std::uint32_t depth = loop_default_passes;
         if (options != nullptr && options->loop_passes) {

@@ -132,7 +132,12 @@ logits' bits on the default, reproducible and lossless routes.
 the workspace entry, the cross-pass mixer (alone, and a pass's mixers from one product, byte for byte as the mixer alone
 writes them), LoopCD-Hidden and their low-rank products against FP64 oracles at the 27B adapter's shapes, at decode,
 verification and prompt widths. It also checks that a column's bytes do not change with the width of a call of up to
-64 columns, and every refusal.
+64 columns, and every refusal. On Qwen4-35B-A3B ([Looped Qwen4-35B-A3B](../docs/looped-qwen.md#looped-qwen4-35b-a3b))
+it also checks the hyper-connection stack's entry and mixers (`loop_stack_*`) against FP64 oracles at that adapter's
+shapes; `infernix_qwen4_exp_loop_adapter_test` (host only, synthetic adapters) the adapter reader in both layouts, the
+gate-slot rule, the visits and every refusal; `infernix_qwen3_5_frontend_test` a request's `loop_passes` against a
+per-request and a fixed depth; and `infernix_ops_recurrent_test gdn_replay_fold` the replay fold at the looped visit
+counts.
 
 `--ablate` ([Ablation sidecars](../docs/ablate.md)): `infernix_direction_cut_test` checks the cut injects (the plain
 lane form and the fused MoE combine) at Flash-Next's shapes and the single-stream cut after a lane's write

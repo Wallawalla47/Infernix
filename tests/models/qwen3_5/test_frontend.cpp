@@ -1024,6 +1024,53 @@ int test_bounded_tokenizer_prefix() {
                  "bounded tokenizer output is not the exact prefix of unbounded tokenization");
 }
 
+// A request's loop_passes against the server's loop: per-request depth (the Qwen3.8-27B adapter: 1 to the deepest)
+// and a fixed depth (FrontendOptions::loop_fixed_depth, Qwen4-35B-A3B's: only the server's, or none). Without a loop
+// adapter the field is ignored.
+int test_loop_depth() {
+    const auto prompt = [](std::optional<std::uint32_t> passes) {
+        infernix::PromptInput input;
+        infernix::ChatMessage message;
+        message.role = infernix::ChatRole::User;
+        message.parts.push_back(
+            infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "Say hello.", .media = {}});
+        input.messages.push_back(std::move(message));
+        input.options.loop_passes = passes;
+        return input;
+    };
+    const auto accepts = [&](const Frontend& frontend, std::optional<std::uint32_t> passes) {
+        try {
+            (void)frontend.prepare(prompt(passes));
+            return true;
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
+    };
+    infernix::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled = false;
+    int failures           = 0;
+
+    const Frontend plain = make_frontend(resources(), options);
+    failures += check(accepts(plain, 5) && accepts(plain, std::nullopt), "a frontend without a loop refused loop_passes");
+
+    infernix::models::qwen3_5::FrontendOptions per_request = options;
+    per_request.loop_max_passes     = 3;
+    per_request.loop_default_passes = 2;
+    const Frontend dense            = make_frontend(resources(), per_request);
+    failures += check(accepts(dense, std::nullopt) && accepts(dense, 1) && accepts(dense, 2) && accepts(dense, 3),
+                      "per-request depth refused a depth from 1 to the deepest");
+    failures += check(!accepts(dense, 0) && !accepts(dense, 4), "per-request depth accepted a depth outside 1 to 3");
+
+    infernix::models::qwen3_5::FrontendOptions fixed = options;
+    fixed.loop_max_passes  = 3;
+    fixed.loop_fixed_depth = true;
+    const Frontend looped  = make_frontend(resources(), fixed);
+    failures += check(accepts(looped, std::nullopt) && accepts(looped, 3), "a fixed depth refused the server's depth");
+    failures += check(!accepts(looped, 2) && !accepts(looped, 1) && !accepts(looped, 4),
+                      "a fixed depth accepted another depth");
+    return failures;
+}
+
 int test_context_capacity_guard() {
     infernix::PromptInput input;
     infernix::ChatMessage message;
@@ -4865,6 +4912,7 @@ int main() try {
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
     failures += test_context_capacity_guard();
+    failures += test_loop_depth();
     failures += test_selected_template_instruction_prefix();
     failures += test_assistant_continuation();
     failures += test_rewrite_checkpoint_trace();

@@ -64,7 +64,7 @@ using runtime::expert_offload::with_stripe;
 
 // The routed experts the residency caches: every layer's.
 [[nodiscard]] inline ExpertLayout expert_layout(const TextConfig& config) noexcept {
-    return {config.num_hidden_layers, config.moe.experts, config.moe.top_k};
+    return {config.stored_layers(), config.moe.experts, config.moe.top_k};
 }
 
 } // namespace infernix::models::qwen4_exp

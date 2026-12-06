@@ -182,4 +182,129 @@ void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& ome
     detail::loop_cd_hidden_launch(m, reference, omega, rms_match, stream);
 }
 
+namespace {
+
+// A stack form of `width` rows: S streams of H values, H a positive multiple of four.
+void require_form(const LoopStackForm& form, std::int64_t width, const char* op) {
+    require(form.streams > 0 && width % form.streams == 0 && (width / form.streams) % 4 == 0, op,
+            "the stack's rows must be S streams of H values, H a multiple of four");
+}
+
+bool stack(const Tensor& t, std::int64_t width, std::int64_t columns) {
+    return matrix(t, DType::BF16) && t.ne[0] == width && t.ne[1] == columns;
+}
+
+} // namespace
+
+std::size_t loop_stack_entry_workspace_bytes(const LoopStackForm& form, std::int32_t width, std::int32_t rank,
+                                             std::int32_t first, std::int32_t last) {
+    require_interval(first, last, "loop_stack_entry");
+    require_form(form, width, "loop_stack_entry");
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(std::size_t(3) * form.streams * last * sizeof(float));
+    (void)layout.alloc_bytes(std::size_t(rank) * last * sizeof(float));
+    (void)layout.alloc_bytes(std::size_t(width) * last * sizeof(float));
+    return layout.peak_bytes(256);
+}
+
+void loop_stack_entry(const Tensor& anchor, const Tensor& previous, const LoopStackForm& form,
+                      const Tensor& state_norm, const Tensor& anchor_norm, const Tensor& down,
+                      const Tensor& up, const LoopGateRow& state_gate, const LoopGateRow& mix_gate,
+                      Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
+    const char* op = "loop_stack_entry";
+    require(matrix(anchor, DType::BF16) && anchor.ne[0] > 0 && anchor.ne[1] > 0, op,
+            "anchor must be a contiguous BF16 [W, T] tensor");
+    const std::int32_t width   = anchor.ne[0];
+    const std::int32_t columns = anchor.ne[1];
+    require_form(form, width, op);
+    require(stack(previous, width, columns) && stack(out, width, columns), op,
+            "previous and out must be contiguous BF16 [W, T] tensors");
+    require(out.data != anchor.data && out.data != previous.data, op, "out must not alias anchor or previous");
+    require(vector(state_norm, width) && vector(anchor_norm, width), op, "the norms must be FP32 [W]");
+    require(matrix(down, DType::FP32) && down.ne[0] == 2 * width && lane_rank(down.ne[1]), op,
+            "down must be a contiguous FP32 [2W, R] tensor, R a multiple of four up to 128");
+    require(matrix(up, DType::FP32) && up.ne[0] == down.ne[1] && up.ne[1] == width, op,
+            "up must be a contiguous FP32 [R, W] tensor");
+    require_gate(state_gate, width, op);
+    require_gate(mix_gate, width, op);
+    auto scope              = workspace.scope();
+    const std::int32_t rank = down.ne[1];
+    auto* stats = static_cast<float*>(workspace.alloc_bytes(std::size_t(3) * form.streams * columns * 4).data);
+    auto* u     = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * columns * 4).data);
+    auto* delta = static_cast<float*>(workspace.alloc_bytes(std::size_t(width) * columns * 4).data);
+    detail::loop_stack_entry_launch(anchor, previous, form, state_norm, anchor_norm, down, up, state_gate, mix_gate,
+                                    out, stats, u, delta, stream);
+}
+
+void loop_stack_mix_project(const Tensor& previous, std::int32_t streams, std::span<const LoopMixDown> mixers,
+                            Tensor& u, Tensor& stats, cudaStream_t stream) {
+    const char* op = "loop_stack_mix_project";
+    require(matrix(previous, DType::BF16) && previous.ne[0] > 0 && previous.ne[1] > 0, op,
+            "previous must be a contiguous BF16 [W, T] tensor");
+    const std::int32_t width   = previous.ne[0];
+    const std::int32_t columns = previous.ne[1];
+    require_form(LoopStackForm{.streams = streams}, width, op);
+    require(!mixers.empty(), op, "a product reads one or more mixers");
+    std::int64_t rank = 0;
+    for (const LoopMixDown& mixer : mixers) {
+        require(vector(mixer.norm, width), op, "a mixer's norm must be FP32 [W]");
+        require(matrix(mixer.down, DType::FP32) && mixer.down.ne[0] == width && lane_rank(mixer.down.ne[1]), op,
+                "a mixer's down must be a contiguous FP32 [W, R] tensor, R a multiple of four up to 128");
+        rank += mixer.down.ne[1];
+    }
+    require(matrix(u, DType::FP32) && u.ne[0] >= rank && u.ne[1] == columns, op,
+            "u must be a contiguous FP32 [>= sum of R, T] tensor");
+    require(stats.data != nullptr && stats.dtype == DType::FP32 && stats.is_contiguous() &&
+                stats.numel() >= std::int64_t(streams) * columns,
+            op, "stats must be a contiguous FP32 [>= S T] tensor");
+    detail::loop_stack_mix_project_launch(previous, streams, mixers, u, stats, stream);
+}
+
+std::size_t loop_stack_mix_apply_workspace_bytes(const LoopStackForm& form, std::int32_t width, std::int32_t first,
+                                                 std::int32_t last) {
+    require_interval(first, last, "loop_stack_mix_apply");
+    require_form(form, width, "loop_stack_mix_apply");
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(std::size_t(width) * last * sizeof(float));
+    return layout.peak_bytes(256);
+}
+
+void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
+                          const LoopGateRow& kappa, const LoopGateRow& gamma, const LoopStackForm& form,
+                          WorkspaceArena& workspace, cudaStream_t stream) {
+    const char* op = "loop_stack_mix_apply";
+    require(matrix(x, DType::BF16) && x.ne[0] > 0 && x.ne[1] > 0, op, "x must be a contiguous BF16 [W, T] tensor");
+    const std::int32_t width = x.ne[0];
+    require_form(form, width, op);
+    require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] == width, op,
+            "up must be a contiguous FP32 [R, W] tensor, R a multiple of four up to 128");
+    require(matrix(u, DType::FP32) && rank_offset >= 0 && rank_offset + up.ne[0] <= u.ne[0] && u.ne[1] == x.ne[1],
+            op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
+    require_gate(kappa, width, op);
+    require_gate(gamma, width, op);
+    auto scope  = workspace.scope();
+    auto* delta = static_cast<float*>(workspace.alloc_bytes(std::size_t(width) * x.ne[1] * 4).data);
+    detail::loop_stack_mix_apply_launch(x, u, rank_offset, up, kappa, gamma, form, delta, stream);
+}
+
+void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t groups, const LoopLaneOmega& omega,
+                          bool rms_match, cudaStream_t stream) {
+    const char* op = "loop_stack_cd_hidden";
+    require(matrix(m, DType::BF16) && m.ne[0] > 0 && m.ne[1] >= 0, op, "m must be a contiguous BF16 [W, T] tensor");
+    require(groups > 0 && m.ne[0] % groups == 0, op, "groups must divide the stack's rows");
+    require(matrix(reference, DType::BF16) && reference.ne[0] == m.ne[0] && reference.ne[1] == m.ne[1] &&
+                reference.data != m.data,
+            op, "reference must be a contiguous BF16 [W, T] tensor apart from m");
+    require(omega.lane_omega.data != nullptr && omega.lane_omega.dtype == DType::FP32 &&
+                omega.lane_omega.is_contiguous() && omega.lane_omega.numel() > 0,
+            op, "lane_omega must be a contiguous FP32 [lanes] tensor");
+    require(omega.row_width > 0, op, "row_width must be positive");
+    const std::int64_t rows = (std::int64_t(m.ne[1]) + omega.row_width - 1) / omega.row_width;
+    require(omega.rows.data != nullptr && omega.rows.dtype == DType::I32 && omega.rows.is_contiguous() &&
+                omega.rows.numel() >= rows,
+            op, "rows must be a contiguous I32 tensor with a lane for every row of columns");
+    if (m.ne[1] == 0) { return; }
+    detail::loop_stack_cd_hidden_launch(m, reference, groups, omega, rms_match, stream);
+}
+
 } // namespace infernix::ops

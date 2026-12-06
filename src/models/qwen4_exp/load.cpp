@@ -562,6 +562,8 @@ struct LoadPlan::Impl {
     std::uint64_t packed_bytes = 0, packed_host_bytes = 0;
     // LoadOptions::ablate: the sidecar, read at planning so a broken one fails before the weights load.
     std::optional<AblateSidecarBinding> ablate;
+    // LoadOptions::loop_adapter: the adapter, read and checked at planning (its config is in config.text.loop).
+    std::optional<LoopAdapter> loop;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -592,6 +594,8 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_head_screen.valid(); }
 
 const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*impl_->ablate : nullptr; }
+
+const LoopAdapter* LoadPlan::loop() const { return impl_->loop ? &*impl_->loop : nullptr; }
 
 std::optional<qwen3_5::execution::VisionPassGeometry> LoadPlan::vision_pass_geometry() const {
     if (!impl_->weights.vision || !impl_->config.vision) { return std::nullopt; }
@@ -958,6 +962,21 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (out->weights.vision && options.overlay_vision()) {
         out->vision_overlay = vision_overlay_layout(*out->weights.vision, out->pending, out->materialization);
     }
+    if (!options.loop_adapter.empty()) {
+        // The loop adapter (docs/looped-qwen.md): the layers above stay bound as stored; from here on the text
+        // configuration's layers are the visits, each with its own KV or Gated DeltaNet state.
+        const auto refused = [&](const std::string& why) {
+            throw ArtifactError("loop adapter " + options.loop_adapter.string() + " is refused: " + why);
+        };
+        if (!options.ablate.empty()) { refused("--ablate and --loop-adapter cannot be combined"); }
+        if (options.lossless || options.reference) { refused("the lossless and reference routes take no loop adapter"); }
+        // Every expert placement serves the visits as it serves the stored layers: a core layer's visits read its banks
+        // through the same tables (the Program's residency, tiers and CPU service index stored layers).
+        LoopAdapter adapter = read_loop_adapter(options.loop_adapter, out->config.text, options.loop_passes,
+                                                options.loop_default_passes, options.loop_cd_omega);
+        apply_loop(out->config.text, adapter);
+        out->loop = std::move(adapter);
+    }
     out->info.name       = reader.directory().metadata.value(
         "name", out->config.text.architecture_name);
     out->info.metadata_json   = reader.directory().metadata.dump();
@@ -1182,6 +1201,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                   std::move(shared_multipliers),
                                                   resident ? std::move(multipliers) : std::vector<std::vector<float>>{}));
     model->ablate_ = std::move(data->ablate);
+    model->loop_   = std::move(data->loop);
     return model;
 }
 

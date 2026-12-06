@@ -979,7 +979,8 @@ request runs. Absent or `null` runs `--loop-default-passes` (reasoning effort ne
 `--loop-passes` is refused with `invalid_prompt`, and a value outside 1 to 8 with `invalid_request_error` on
 `loop_passes`. A server without a loop adapter ignores the field. Rows of different depths never share a
 round, and a depth other than `--loop-passes` keeps prefix-cache states of its own
-([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)).
+([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)). On Qwen4-35B-A3B every request runs `--loop-passes`: a
+`loop_passes` other than it is refused with `invalid_prompt` ([Looped Qwen4-35B-A3B](looped-qwen.md#looped-qwen4-35b-a3b)).
 
 For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. The selected template
 interprets the other standard values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
@@ -2255,8 +2256,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name`, or architecture name |
 | `--any-model-name` | serve OpenAI-route requests whatever non-empty `model` they name, reporting the public model ID (see Chat Completions) | off: other names are 404 `model_not_found` |
 | `--chat-template FILE` | replace the artifact's chat template at startup; it must be one the target accepts | artifact template |
-| `--loop-adapter PATH` | apply a recurrent-depth loop adapter at runtime: the Looped Qwen3.8-27B adapter's folder, or its `ckpt_*.safetensors` with the `.json` of the same name beside it. Qwen3.5 dense models ([Looped Qwen3.8-27B](looped-qwen.md)) | none |
-| `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 |
+| `--loop-adapter PATH` | apply a recurrent-depth loop adapter at runtime: a Looped Qwen3.8-27B or Looped Qwen4-35B-A3B adapter's folder, or its `ckpt_*.safetensors` with the `.json` of the same name beside it. Qwen3.5 dense models and Qwen4-35B-A3B ([Looped Qwen](looped-qwen.md)) | none |
+| `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 (Qwen4-35B-A3B: the adapter's `num_passes`) |
 | `--loop-default-passes N` | the loop depth of a request that names none in its `loop_passes` field (1 to `--loop-passes`, which is the deepest a request may run) ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)) | `--loop-passes` |
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15), for requests that think; a request with thinking off runs without it and shares no cached prefix with one that runs with it ([Looped Qwen3.8-27B](looped-qwen.md)) | 0 (off) |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |

@@ -1,0 +1,342 @@
+#include "models/qwen4_exp/loop.h"
+
+#include "artifact/schema.h"
+#include "models/qwen3_5/load/loop.h" // loop_adapter_files
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string_view>
+#include <utility>
+
+namespace infernix::models::qwen4_exp {
+namespace {
+
+using artifact::ArtifactError;
+using artifact::Json;
+
+[[noreturn]] void refuse(const std::filesystem::path& source, const std::string& what) {
+    throw ArtifactError("loop adapter " + source.string() + " is refused: " + what);
+}
+
+std::uint32_t member(const Json& value, const char* key, const std::filesystem::path& source) {
+    if (!value.contains(key) || !value.at(key).is_number_integer() || value.at(key).get<std::int64_t>() < 0) {
+        refuse(source, std::string("its loop_config has no non-negative integer '") + key + "'");
+    }
+    return static_cast<std::uint32_t>(value.at(key).get<std::int64_t>());
+}
+
+std::uint64_t elements(const std::vector<std::uint64_t>& shape) {
+    std::uint64_t n = 1;
+    for (const std::uint64_t d : shape) { n *= d; }
+    return n;
+}
+
+bool ends_with(const std::string& name, const std::string& suffix) {
+    return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool starts_with(const std::string& name, const std::string& prefix) { return name.rfind(prefix, 0) == 0; }
+
+// The stored layer a low-rank update tensor belongs to, or -1 for a name of no update.
+std::int64_t update_layer(const std::string& name, const LoopConfig& loop) {
+    if (!(ends_with(name, ".lora_a") || ends_with(name, ".lora_b") || ends_with(name, ".pass_delta") ||
+          ends_with(name, ".rem_delta"))) {
+        return -1;
+    }
+    const auto number = [&](std::size_t from) -> std::int64_t {
+        const std::size_t end = name.find('.', from);
+        if (end == std::string::npos || end == from) { return -1; }
+        try {
+            return std::stoll(name.substr(from, end - from));
+        } catch (const std::exception&) {
+            return -1;
+        }
+    };
+    if (loop.version1) { return starts_with(name, "layers.") ? number(7) : -1; }
+    if (starts_with(name, "core_steps.") && name.find(".layer.") != std::string::npos) {
+        const std::int64_t i = number(11);
+        return i < 0 ? -1 : loop.core_begin + i;
+    }
+    if (starts_with(name, "coda.")) {
+        const std::int64_t j = number(5);
+        return j < 0 ? -1 : loop.core_end + j;
+    }
+    return -1;
+}
+
+} // namespace
+
+std::string LoopAdapter::mixer_name(std::uint32_t layer, const char* leaf) const {
+    return config.version1 ? "cross_pass_mixers." + std::to_string(layer) + "." + leaf
+                           : "core_steps." + std::to_string(layer - config.core_begin) + ".mixer." + leaf;
+}
+
+std::vector<float> LoopAdapter::gain(const std::string& name) const {
+    std::vector<float> values = read(name);
+    if (config.version1) {
+        for (float& v : values) { v += 1.0F; }
+    }
+    return values;
+}
+
+LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfig& text, std::uint32_t passes,
+                              std::uint32_t default_passes, float cd_omega) {
+    const auto [weights, config_path] = qwen3_5::loop_adapter_files(path);
+    LoopAdapter out;
+    out.source = weights.parent_path();
+    Json root;
+    {
+        std::ifstream in(config_path, std::ios::binary);
+        std::stringstream body;
+        body << in.rdbuf();
+        try {
+            root = Json::parse(body.str());
+        } catch (const Json::exception& parse) {
+            refuse(out.source, config_path.string() + " is not JSON (" + parse.what() + ")");
+        }
+    }
+    if (!root.is_object() || !root.contains("loop_config") || !root.at("loop_config").is_object()) {
+        refuse(out.source, config_path.string() + " has no loop_config");
+    }
+    const Json& c = root.at("loop_config");
+    out.file      = std::make_shared<const artifact::SafetensorsFile>(weights);
+    const auto& tensors = out.file->tensors();
+    LoopConfig& loop    = out.config;
+    loop.version1 = std::any_of(tensors.begin(), tensors.end(),
+                                [](const auto& entry) { return starts_with(entry.first, "cross_pass_mixers."); });
+    if (!loop.version1 && c.contains("mode") && c.at("mode") != "gated_workspace") {
+        refuse(out.source, "its mode is not gated_workspace, the loop Infernix implements");
+    }
+    if (c.contains("mixer_source") && c.at("mixer_source") != "core_exit") {
+        refuse(out.source, "its mixers read their layer's previous-pass input (mixer_source layer_tap); Infernix "
+                           "implements the core exit (core_exit)");
+    }
+    const std::uint32_t S = text.hc.streams, H = text.hidden_size, W = S * H;
+    if (c.contains("hc_count") && member(c, "hc_count", out.source) != S) {
+        refuse(out.source, "its hc_count differs from this model's: it was trained for another base model");
+    }
+    if (c.contains("hidden_size") && member(c, "hidden_size", out.source) != H) {
+        refuse(out.source, "its hidden_size differs from this model's: it was trained for another base model");
+    }
+    loop.stored_layers   = text.num_hidden_layers;
+    loop.core_begin      = member(c, "core_start", out.source);
+    loop.core_end        = member(c, "core_end", out.source);
+    loop.coda_end        = loop.core_end + (c.contains("coda_lora_layers") ? member(c, "coda_lora_layers", out.source) : 0);
+    loop.entry_rank      = member(c, "entry_rank", out.source);
+    loop.mixer_rank      = member(c, "mixer_rank", out.source);
+    loop.max_passes      = c.contains("max_passes") ? member(c, "max_passes", out.source) : 8;
+    loop.gate_slots      = loop.max_passes - 1;
+    loop.entry_rms_match = c.value("s_hat_mode", std::string(loop.version1 ? "rms_match" : "mul_ref_rms")) == "rms_match";
+    loop.delta_rms_match = c.value("delta_rms_match", false);
+    // The trained depth as the reference reads it: max_trained_passes, else T_max, else max_passes + 1 (version 3).
+    if (c.contains("max_trained_passes") && c.at("max_trained_passes").is_number_integer()) {
+        loop.trained_passes = member(c, "max_trained_passes", out.source);
+    } else if (root.contains("T_max") && root.at("T_max").is_number_integer()) {
+        loop.trained_passes = member(root, "T_max", out.source);
+    } else if (c.contains("T_max") && c.at("T_max").is_number_integer()) {
+        loop.trained_passes = member(c, "T_max", out.source);
+    } else {
+        loop.trained_passes = loop.version1 ? 4 : loop.max_passes + 1;
+    }
+    if (loop.core_begin >= loop.core_end || loop.coda_end > loop.stored_layers) {
+        refuse(out.source, "its core [" + std::to_string(loop.core_begin) + ", " + std::to_string(loop.core_end) +
+                               ") and coda end " + std::to_string(loop.coda_end) + " lie outside this model's " +
+                               std::to_string(loop.stored_layers) + " layers: it was trained for another base model");
+    }
+    if (text.ple.layer >= loop.core_begin) {
+        refuse(out.source, "this model's PLE injection (layer " + std::to_string(text.ple.layer) +
+                               ") lies inside or after its core, which the looped forward does not define");
+    }
+    for (const auto rank : {loop.mixer_rank, loop.entry_rank}) {
+        if (rank == 0 || rank > 128 || rank % 4 != 0) {
+            refuse(out.source, "its mixer and entry ranks must be multiples of four up to 128");
+        }
+    }
+    if (loop.max_passes < 2 || loop.trained_passes < 2) {
+        refuse(out.source, "its pass counts are inconsistent (max_passes " + std::to_string(loop.max_passes) +
+                               ", trained " + std::to_string(loop.trained_passes) + ")");
+    }
+    const std::uint32_t own_passes = c.contains("num_passes") ? member(c, "num_passes", out.source) : 2;
+    loop.passes                    = passes != 0 ? passes : own_passes;
+    if (loop.passes == 0 || loop.passes > loop.max_passes) {
+        refuse(out.source, "--loop-passes " + std::to_string(loop.passes) + " lies outside 1 .. its max_passes " +
+                               std::to_string(loop.max_passes));
+    }
+    if (default_passes != 0 && default_passes != loop.passes) {
+        refuse(out.source, "--loop-default-passes (a per-request depth) is not implemented for this model yet; every "
+                           "request runs --loop-passes");
+    }
+    if (cd_omega != 0.0F) {
+        refuse(out.source, "--loop-cd-omega (LoopCD-Hidden) is not implemented for this model yet");
+    }
+
+    // The core layers with a cross-pass mixer.
+    loop.mixers.assign(loop.core_layers(), false);
+    for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+        loop.mixers[layer - loop.core_begin] = tensors.contains(out.mixer_name(layer, "mix_a"));
+    }
+    if (std::none_of(loop.mixers.begin(), loop.mixers.end(), [](bool m) { return m; })) {
+        refuse(out.source, "it has no cross-pass mixer in its core");
+    }
+    if (c.contains("mixer_layers") && c.at("mixer_layers").is_array()) {
+        std::set<std::uint32_t> listed;
+        for (const auto& value : c.at("mixer_layers")) {
+            if (!value.is_number_integer()) { refuse(out.source, "its mixer_layers are not layer numbers"); }
+            listed.insert(static_cast<std::uint32_t>(value.get<std::int64_t>()));
+        }
+        for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+            if (listed.contains(layer) != loop.has_mixer(layer)) {
+                refuse(out.source, "its mixer_layers differ from the mixers it stores");
+            }
+        }
+    }
+
+    // Every entry and mixer tensor with its shape (a vector [S, H] or [W], a gate table [slots, S, H] or [slots, W]).
+    enum class Kind { Vector, Table, Matrix };
+    struct Expected {
+        Kind kind;
+        std::vector<std::uint64_t> shape; // Matrix only
+    };
+    std::map<std::string, Expected> expected;
+    const std::uint64_t slots = loop.gate_slots;
+    expected[LoopAdapter::entry_name("norm_s.weight")] = {Kind::Vector, {}};
+    expected[LoopAdapter::entry_name("norm_a.weight")] = {Kind::Vector, {}};
+    expected[LoopAdapter::entry_name("entry_a")]       = {Kind::Matrix, {loop.entry_rank, 2ULL * W}};
+    expected[LoopAdapter::entry_name("entry_b")]       = {Kind::Matrix, {W, loop.entry_rank}};
+    for (const char* gate : {"g_state", "g_mix"}) {
+        expected[LoopAdapter::entry_name((std::string(gate) + "_base").c_str())] = {Kind::Vector, {}};
+        expected[LoopAdapter::entry_name((std::string(gate) + "_pass").c_str())] = {Kind::Table, {}};
+        expected[LoopAdapter::entry_name((std::string(gate) + "_rem").c_str())]  = {Kind::Table, {}};
+    }
+    for (std::uint32_t layer = loop.core_begin; layer < loop.core_end; ++layer) {
+        if (!loop.has_mixer(layer)) { continue; }
+        expected[out.mixer_name(layer, "norm.weight")] = {Kind::Vector, {}};
+        expected[out.mixer_name(layer, "mix_a")]       = {Kind::Matrix, {loop.mixer_rank, W}};
+        expected[out.mixer_name(layer, "mix_b")]       = {Kind::Matrix, {W, loop.mixer_rank}};
+        for (const char* base : {"delta_kappa", "gamma"}) { expected[out.mixer_name(layer, base)] = {Kind::Vector, {}}; }
+        for (const char* table : {"dkappa_pass", "dkappa_rem", "gamma_pass", "gamma_rem"}) {
+            expected[out.mixer_name(layer, table)] = {Kind::Table, {}};
+        }
+    }
+    for (const auto& [name, want] : expected) {
+        const auto found = tensors.find(name);
+        if (found == tensors.end()) {
+            refuse(out.source, "it has no tensor '" + name + "': it was trained for another base model or is not a "
+                               "Looped Qwen adapter");
+        }
+        const auto& shape = found->second.shape;
+        bool fits         = false;
+        switch (want.kind) {
+        case Kind::Vector: fits = (shape.size() == 1 || shape.size() == 2) && elements(shape) == W; break;
+        case Kind::Table: fits = !shape.empty() && shape[0] == slots && elements(shape) == slots * W; break;
+        case Kind::Matrix: fits = shape == want.shape; break;
+        }
+        if (!fits) {
+            refuse(out.source, "its tensor '" + name + "' has another shape than this model needs: it was trained "
+                               "for another base model");
+        }
+        if (found->second.dtype != "F32" && found->second.dtype != "BF16" && found->second.dtype != "F16") {
+            refuse(out.source, "its tensor '" + name + "' is " + found->second.dtype);
+        }
+    }
+    // The low-rank updates: implemented when they are all zero (an adapter trained without them, such as Looped
+    // Qwen4-35B-A3B's), the run then being the entry and the mixers alone. Anything else stored is refused.
+    for (const auto& [name, tensor] : tensors) {
+        if (expected.contains(name)) { continue; }
+        if (!loop.version1 && starts_with(name, "dflash_bridges.")) { continue; } // training only
+        const std::int64_t layer = update_layer(name, loop);
+        if (layer < static_cast<std::int64_t>(loop.core_begin) || layer >= static_cast<std::int64_t>(loop.coda_end)) {
+            refuse(out.source, "its tensor '" + name + "' has no place in the loop");
+        }
+        if (!ends_with(name, ".lora_b")) { continue; }
+        const std::vector<float> b = out.read(name);
+        if (std::any_of(b.begin(), b.end(), [](float v) { return v != 0.0F; })) {
+            refuse(out.source, "its low-rank update '" + name + "' is not zero: the per-pass low-rank updates of the "
+                               "core and coda projections are not implemented for this model yet");
+        }
+    }
+    return out;
+}
+
+void apply_loop(TextConfig& text, const LoopAdapter& adapter) {
+    LoopConfig loop = adapter.config;
+    loop.visits.clear();
+    if (loop.looping()) {
+        for (std::uint32_t layer = 0; layer < loop.stored_layers; ++layer) {
+            if (layer == loop.core_end) {
+                for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                    for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                        loop.visits.push_back({core, pass});
+                    }
+                }
+            }
+            loop.visits.push_back({layer, 0});
+        }
+        if (loop.core_end == loop.stored_layers) {
+            for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                    loop.visits.push_back({core, pass});
+                }
+            }
+        }
+        const std::vector<MixerKind> stored = text.layer_types;
+        text.num_hidden_layers              = static_cast<std::uint32_t>(loop.visits.size());
+        text.attention_layers = text.gdn_layers = 0;
+        text.layer_types.clear();
+        text.compact_layer_indices.clear();
+        for (const LoopVisit& visit : loop.visits) {
+            const MixerKind kind = stored.at(visit.layer);
+            text.layer_types.push_back(kind);
+            text.compact_layer_indices.push_back(kind == MixerKind::Attention ? text.attention_layers++
+                                                                              : text.gdn_layers++);
+        }
+    }
+    text.loop = std::move(loop);
+}
+
+std::vector<std::string> LoopAdapter::tensor_names() const {
+    std::vector<std::string> out;
+    for (const char* leaf : {"norm_s.weight", "norm_a.weight", "entry_a", "entry_b", "g_state_base", "g_state_pass",
+                             "g_state_rem", "g_mix_base", "g_mix_pass", "g_mix_rem"}) {
+        out.push_back(entry_name(leaf));
+    }
+    for (std::uint32_t layer = config.core_begin; layer < config.core_end; ++layer) {
+        if (!config.has_mixer(layer)) { continue; }
+        for (const char* leaf : {"norm.weight", "mix_a", "mix_b", "delta_kappa", "dkappa_pass", "dkappa_rem", "gamma",
+                                 "gamma_pass", "gamma_rem"}) {
+            out.push_back(mixer_name(layer, leaf));
+        }
+    }
+    return out;
+}
+
+bool LoopAdapter::is_gain(const std::string& name) {
+    const auto ends = [&](std::string_view suffix) {
+        return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    return ends(".norm_s.weight") || ends(".norm_a.weight") || ends(".norm.weight");
+}
+
+std::uint64_t LoopAdapter::device_bytes() const {
+    std::uint64_t bytes = 0;
+    for (const std::string& name : tensor_names()) { bytes += (file->tensors().at(name).elements() * 4 + 255) / 256 * 256; }
+    return bytes;
+}
+
+std::string LoopAdapter::describe() const {
+    std::uint32_t mixers = 0;
+    for (const bool m : config.mixers) { mixers += m ? 1U : 0U; }
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "%u passes over layers %u-%u (trained up to %u), workspace entry rank %u, %u cross-pass mixers of "
+                  "rank %u (%s layout)",
+                  config.passes, config.core_begin, config.core_end - 1, config.trained_passes, config.entry_rank,
+                  mixers, config.mixer_rank, config.version1 ? "version 1" : "version 3");
+    return line;
+}
+
+} // namespace infernix::models::qwen4_exp

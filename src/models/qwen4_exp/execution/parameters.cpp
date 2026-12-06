@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <map>
 #include <vector>
 
 #include <array>
@@ -570,6 +571,91 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
         }
     }
     ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+    // Last: every step above reads each stored layer once (the repacks rewrite weights in place).
+    prepare_loop();
+}
+
+void Parameters::prepare_loop() {
+    const LoopAdapter* adapter = model.loop();
+    const TextConfig& c        = model.config().text;
+    if (adapter == nullptr || !c.loops()) { return; }
+    const LoopConfig& loop = *c.loop;
+    if (layers.size() != loop.stored_layers) {
+        throw std::logic_error("--loop-adapter: the text layers are not the stored layers");
+    }
+    // Each visit runs a copy of its stored layer's operands (views: the weights are not copied).
+    std::vector<BlockParameters> stored = std::move(layers);
+    layers.clear();
+    layers.reserve(loop.visits.size());
+    for (const LoopVisit& visit : loop.visits) { layers.push_back(stored.at(visit.layer)); }
+
+    // The FP32 operands the entry and mixers read, one 256-byte aligned region each, in a fixed order.
+    const auto W = static_cast<std::int32_t>(c.residual_width());
+    struct Region {
+        std::uint64_t offset   = 0; // bytes
+        std::uint64_t elements = 0;
+    };
+    std::map<std::string, Region> regions;
+    std::vector<std::string> order;
+    std::uint64_t size = 0;
+    const auto add = [&](const std::string& name) {
+        const std::uint64_t elements = adapter->file->tensors().at(name).elements();
+        regions[name]                = {size, elements};
+        order.push_back(name);
+        size += (elements * 4 + 255) / 256 * 256;
+    };
+    for (const std::string& name : adapter->tensor_names()) { add(name); }
+    loop_storage_ = DeviceBuffer(size); // LoopAdapter::device_bytes()
+    for (const std::string& name : order) {
+        const std::vector<float> values = LoopAdapter::is_gain(name) ? adapter->gain(name) : adapter->read(name);
+        loop_storage_.copy_from_host(values.data(), values.size() * sizeof(float), regions.at(name).offset);
+    }
+    auto* base = static_cast<std::uint8_t*>(loop_storage_.p);
+    // A view of a region from element `first`: [d0] or [d0, d1].
+    const auto view = [&](const std::string& name, std::int32_t d0, std::int32_t d1 = 0, std::uint64_t first = 0) {
+        void* data = base + regions.at(name).offset + first * sizeof(float);
+        return d1 != 0 ? Tensor(data, DType::FP32, {d0, d1}) : Tensor(data, DType::FP32, {d0});
+    };
+    const auto gate = [&](const std::string& base_name, const std::string& pass_name, const std::string& rem_name,
+                          std::uint32_t pass) {
+        return ops::LoopGateRow{view(base_name, W),
+                                view(pass_name, W, 0, static_cast<std::uint64_t>(loop.pass_slot(pass)) * W),
+                                view(rem_name, W, 0, static_cast<std::uint64_t>(loop.remaining_slot(pass)) * W)};
+    };
+    const auto e = [](const char* leaf) { return LoopAdapter::entry_name(leaf); };
+    const auto re = static_cast<std::int32_t>(loop.entry_rank), rm = static_cast<std::int32_t>(loop.mixer_rank);
+    LoopParameters out;
+    out.form = ops::LoopStackForm{
+        .streams     = static_cast<std::int32_t>(c.hc.streams),
+        .entry_scale = loop.entry_rms_match ? ops::LoopEntryScale::RmsMatch : ops::LoopEntryScale::ReferenceRms,
+        .delta_scale = loop.delta_rms_match ? ops::LoopDeltaScale::RmsMatch : ops::LoopDeltaScale::Raw};
+    out.visits.resize(loop.visits.size());
+    for (std::size_t v = 0; v < loop.visits.size(); ++v) {
+        const auto [layer, pass] = loop.visits[v];
+        const bool core          = layer >= loop.core_begin && layer < loop.core_end;
+        if (!core) { continue; }
+        LoopVisitParameters& step = out.visits[v];
+        if (pass == 0) {
+            step.anchor = layer == loop.core_begin;
+            continue;
+        }
+        if (layer == loop.core_begin) {
+            step.entry = LoopStackEntryParameters{view(e("norm_s.weight"), W),
+                                                  view(e("norm_a.weight"), W),
+                                                  view(e("entry_a"), 2 * W, re),
+                                                  view(e("entry_b"), re, W),
+                                                  gate(e("g_state_base"), e("g_state_pass"), e("g_state_rem"), pass),
+                                                  gate(e("g_mix_base"), e("g_mix_pass"), e("g_mix_rem"), pass)};
+        }
+        if (loop.has_mixer(layer)) {
+            const auto m = [&](const char* leaf) { return adapter->mixer_name(layer, leaf); };
+            step.mixer   = LoopStackMixerParameters{ops::LoopMixDown{view(m("norm.weight"), W), view(m("mix_a"), W, rm)},
+                                                    view(m("mix_b"), rm, W),
+                                                    gate(m("delta_kappa"), m("dkappa_pass"), m("dkappa_rem"), pass),
+                                                    gate(m("gamma"), m("gamma_pass"), m("gamma_rem"), pass)};
+        }
+    }
+    this->loop = std::move(out);
 }
 
 Parameters::~Parameters() = default;

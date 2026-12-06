@@ -508,6 +508,14 @@ splits; the gate cut requests at their user turn by probe and by its decision ta
 beside a cut one, cut a restarted engine's repeated request from its saved turn score, and read all 80 user turns of
 one prompt call.
 
+## Loop adapter
+
+`--loop-adapter` runs Jason Titus's Looped Qwen4-35B-A3B recurrent-depth adapter at runtime: layers 12-27 run
+`--loop-passes` times a token (3 by default) through its trained workspace entry and four cross-pass mixers. It runs on
+every artifact (the NVFP4 artifacts' resident experts and the FP8 artifact's offloaded ones) with MTP or DFlash2
+drafting; what it computes, the checks and the
+measured perplexity and speed are in [Looped Qwen4-35B-A3B](looped-qwen.md#looped-qwen4-35b-a3b).
+
 ## Not supported yet
 
 - int8 (W4A8) expert activations: `--a8-activations` gives the experts two A4 terms instead (above).

@@ -1,4 +1,15 @@
-# Looped Qwen3.8-27B (loop adapters)
+# Looped Qwen (loop adapters)
+
+Two recurrent-depth loop adapters run at runtime with `--loop-adapter`: Looped Qwen3.8-27B (below) and
+[Looped Qwen4-35B-A3B](#looped-qwen4-35b-a3b). Both are read from their authors' own files beside the artifact; neither is
+converted into it. Looping needs the adapter: running the core layers again with no trained entry or mixers
+(a launch option alone) changes the model without training it to use the extra passes, and the published measurement
+of that approach on Qwen4-35B-A3B lost accuracy: three passes over layers 20-23 with the base weights answered 54 of
+156 paired GPQA Diamond questions against the single pass's 66, thinking off
+([Shokou1/Looped-Qwen4-35B-A3B-3x-q4](https://huggingface.co/Shokou1/Looped-Qwen4-35B-A3B-3x-q4)). Infernix does
+not offer it.
+
+## Looped Qwen3.8-27B
 
 `--loop-adapter PATH` applies a recurrent-depth loop adapter to a Qwen3.8-27B artifact at runtime: the
 [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) adapter (Jason Titus, MIT; reference
@@ -137,7 +148,8 @@ persisted prefix cache's fingerprint. The reference is always the previous pass 
 - The release's recalibrated MTP head (`model-mtp.safetensors`, which reads the residual before the final norm) is not
   read; the artifact's own MTP head and DFlash2 drafter are used (NInfer-all measured more accepted drafts with the base
   heads).
-- Qwen mixture-of-experts models (Flash-Next and the 35B/122B) and Inkling 2 refuse the loop options.
+- Qwen3.5-family mixture-of-experts models (the Qwen3.6-35B-A3B and the 122B) and Inkling 2 refuse the loop options;
+  Qwen4-35B-A3B's adapter and its limits are in [Looped Qwen4-35B-A3B](#looped-qwen4-35b-a3b).
 
 ## Measurements
 
@@ -193,3 +205,156 @@ with the same options.
 
 All three start and answer the image ("red"). Decode with the one-product mixers is the old build's within the
 noise of different texts (old build: 254-274 tok/s on these problems): decode was already at the visit bound.
+
+## Looped Qwen4-35B-A3B
+
+`--loop-adapter PATH` also applies Jason Titus's
+[Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) adapter (MIT; its `ckpt_best`,
+the release's step-40 checkpoint) to a [Qwen4-35B-A3B](qwen4-35b-a3b.md) artifact, read from its own
+`ckpt_best.safetensors` and `ckpt_best.json` at load as the 27B's is. The folder also holds
+`ckpt_best_alesha_v3.safetensors`, so name the file:
+
+```
+infernix-serve Qwen4-35B-A3B-NVFP4-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram ^
+  --loop-adapter C:\adapters\Looped-Qwen4-35B-A3B\ckpt_best.safetensors --loop-passes 3
+```
+
+`--loop-passes N` is the depth (default: the adapter's own `num_passes`, 3; at most its `max_passes`, 8; 1 is the base
+model). Every request runs it: a request's `loop_passes` must be the server's or absent.
+
+It runs on every Qwen4-35B-A3B artifact: the NVFP4 artifacts keep their routed experts resident in VRAM, the FP8
+artifact offloads them to RAM behind the VRAM expert cache, and each visit of a core layer reads that layer's experts
+through the same tables (the cache, the RAM and SSD tiers and the CPU share count a visit's routes toward its stored
+layer). Drafting is the base model's: `--spec auto` takes the DFlash2 drafter, and a DFlash2 drafter reads the visit
+that leaves each stored layer it taps (a core layer's last pass), as NInfer's loop does. Long prompts with offloaded
+experts do not stream their experts ahead of the layers (the prompt expert stream plans each stored layer once a
+chunk; a loop visits the core's layers once a pass). The FP8 checks below ran with every expert in RAM; the SSD tier
+was not exercised with a loop.
+
+### What it computes
+
+Qwen4-35B-A3B's residual is a hyper-connection stack of four 2,048-wide streams. The adapter runs layers 12-27 (the
+core) `T` times a token, each visit with its own KV or Gated DeltaNet state, as the release's looped forward
+([jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next), `loop_math.py`) does:
+
+1. The prelude (layers 0-11) leaves the anchor stack `a`; pass 0 runs the core unchanged and leaves `m_0`.
+2. Pass `p = 1 .. T-1` starts from the workspace entry, per stream `s` (RMS over the stream's 2,048 values, eps 1e-6;
+   norm gains `1 + w`):
+   `a + tanh(g_s) (match(n_s(m), a) - a) + tanh(g_m) match(B_e A_e [n_s(m); n_a(a)], a)`, with `m = m_{p-1}`,
+   `match(x, y) = x rms(y) / rms(x)` and `A_e`, `B_e` of rank 128 over the whole stack.
+3. Before each sparse attention layer of the core (15, 19, 23 and 27) on those passes the stack `x` becomes
+   `x + tanh(k) x + tanh(g) match(B A n(m_{p-1}), x)` (rank 128; the adapter's `mixer_source` is `core_exit`).
+4. The coda (layers 28-39) runs on the last pass's output.
+
+Each gate is the sum of a base vector and the rows for the pass (`p - 1`) and the passes remaining (`T - 1 - p`), each
+clamped to the trained slots (`max_trained_passes` 3: rows 0 and 1). A token runs 40 + 16 (T - 1) visits: 56 at
+`T = 2`, 72 at `T = 3`. The checkpoint's low-rank updates of the core's and coda's projections, routers and shared
+experts all have a zero `B`, so they add nothing and are not read; the entry and mixers (12.8M FP32 parameters,
+49 MiB of VRAM) are the whole adapter.
+
+The entry and mixers are the stack Ops of `include/infernix/ops/loop.h` (`loop_stack_entry`,
+`loop_stack_mix_project`, `loop_stack_mix_apply`): FP32 parameters as stored, FP32 statistics and low-rank products,
+one BF16 rounding of the stack, each checked against a naive FP64 oracle at the adapter's shapes
+(`infernix_ops_elementwise_test loop`, prompt widths of 515 and 1,024 columns among them). A call of more than 64
+columns sums in another fixed order than a narrower one. Decode and verification calls, whose width is their
+round's rows together, run the Ops in slices of 64 columns or fewer, so a request's bytes do not depend on the other
+requests in its round. A prompt chunk holds one request and keeps the wide products, in slices of up to 1,024
+columns. On the reproducible route its calls are its cold prefill's, as for the model's other width-dependent
+prefill routes: resumes lie on the prefill-chunk grid, and no request is paused for Replay.
+
+### Checked on the 5090
+
+RTX 5090, 2026-12-06, `Qwen4-35B-A3B-NVFP4-Infernix.infernix` (experts resident), FP8 n-gram volume.
+
+| Check | Result |
+|---|---|
+| perplexity, every gate zeroed (entry = anchor, mixers = identity), `T = 2`, `3` and `8`, `--reproducible` (quick corpus) | total NLL 405,085.71264202887 for each, the base model's to the last digit |
+| perplexity, the real adapter at `--loop-passes 1` | 405,085.71264202887, the base model's |
+| perplexity on `Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix`, zeroed gates at `T = 3` | 405,364.9805143764, that artifact's base model's to the last digit |
+| perplexity of the same checkpoint in its other layout (`ckpt_best_alesha_v3.safetensors`: flat vectors, `core_steps` names) at `T = 3` | 405,503.5788268621, `ckpt_best.safetensors`'s to the last digit |
+| served (`--reproducible`, `--spec mtp`, two lanes), zeroed gates at `T = 3` against the base | the same text byte for byte for a request alone, repeated and two at once, also with a KV pool too small for two long answers at once (`--kv-capacity 2560` and `3072`: the second request waited in the queue; nothing was preempted) |
+| served on the default route, zeroed gates at `T = 3` against the base | the same text for a second conversation turn that resumes from the prefix cache (`hybrid_endpoint`, 1,480 cached tokens) and for requests that resume from snapshots (`hybrid_snapshot`) |
+| the real adapter, served | each answer the same alone, repeated and beside another request (`T = 2` and `T = 3`, `--reproducible`); at `T = 3` on the default route it resumes from the prefix cache as the base does (1,466 and 1,316-1,335 cached tokens) |
+| a request's `loop_passes` on a server started without `--loop-passes` (depth 3, the adapter's) | `3` answers; `2` is refused with HTTP 400 `invalid_prompt` |
+| the adapter reader (`infernix_qwen4_exp_loop_adapter_test`, host only, synthetic adapters) | both layouts, the gains, the gate-slot rule, the visits and every refusal |
+| the Gated DeltaNet replay fold (speculative decoding's state commit) at every looped visit count, `T = 2 .. 8` (42 to 114 GDN visits; `infernix_ops_recurrent_test gdn_replay_fold`) | every folded state bit-equal to the recurrence's own snapshot at the committed position |
+| after the merge with the MoE-combine deferral and with wide prompt products: perplexity, zeroed gates at `T = 3` | 405,229.2456570741, that build's base model's to the last digit |
+| `Qwen4-35B-A3B-FP8-Infernix` (experts offloaded to RAM): perplexity, zeroed gates at `T = 3` | 404,590.70538523595, that artifact's base model's to the last digit |
+| the FP8 artifact served (`--reproducible`, `--spec mtp`, two lanes), zeroed gates at `T = 3` | the base's text byte for byte, alone, repeated and two at once; the real adapter's answers the same alone, repeated and beside another request |
+| the FP8 artifact served on the default route, zeroed gates at `T = 3` | the base's text for a turn resumed from the prefix cache (`hybrid_endpoint`), for snapshot resumes and for two requests at once |
+| 8,070-token prompts (two prefill chunks), `--reproducible`, `--spec mtp`, NVFP4 and FP8, zeroed gates at `T = 3` | the base's text byte for byte, cold, repeated, beside another request and for a second prompt sharing the first's document |
+| the same with the real adapter at `T = 3` | each answer the same cold, repeated and beside another request; on NVFP4 the second prompt resumed from 4,096 cached tokens (the chunk grid) gives the text it gives cold on a fresh server (the FP8 artifact resumed nothing on this route, with or without the adapter) |
+| `--spec dflash2` (NVFP4, `--reproducible`, two lanes), zeroed gates at `T = 3` | the base's text byte for byte; the real adapter at `T = 3` gives `--spec mtp`'s text byte for byte |
+
+**Perplexity** of the real adapter (`--reproducible`, BF16 KV):
+
+| Run | Quick corpus, mean NLL (261,161 tokens) | WikiText `00.txt`, first 40 KB, INT8 KV (9,234 tokens) | Quick corpus score rate |
+|---|---|---|---|
+| no adapter | 1.551096 | PPL 6.56691 | 9,193 tok/s |
+| `--loop-passes 2` | 1.552689 (+0.10 %) | 6.57045 (+0.00054 nats a token) | 5,551 tok/s |
+| `--loop-passes 3` | 1.552696 (+0.10 %) | 6.56768 (+0.00012) | 3,956 tok/s |
+
+On reference text the loop does not lower the NLL here: it rises 0.10 % on the quick corpus and stays within 0.0006
+nats a token on WikiText. On the first 40 KB of the same WikiText file (9,450 scored tokens there) NInfer measured
+0.00031 (`T = 2`) and 0.00253 (`T = 3`) nats lower on its UD-IQ4_XS artifact; the release reports 0.16205, 0.15474 and 0.15450 on its own evaluation text (FP8 model).
+The adapter's gates are small (`|tanh g|` up to 0.036), and the differences are smaller than the changes NInfer saw
+from quantization and device splits; no FP64 reference over the BF16 checkpoint was run here, so an error of the loop
+of that size is not excluded.
+
+The release trained the loop on chat answers (its validation text is not published). On a stand-in, the base model's
+own answers to 16 varied prompts (thinking on and off, 9,518 scored tokens, one sample, `--reproducible`), the loop
+does lower the NLL, a little: 0.483349 nats a token without the adapter, 0.480163 at `T = 2` (0.0032 lower, 0.66 %)
+and 0.482207 at `T = 3` (0.0011 lower). With one small sample of plain text (no chat template) and no confidence
+interval, this is the sign the release reports on its own text but not its size: the release's 4.5 % lower NLL at
+`T = 2` and `T = 3` was not reproduced here, and here `T = 2` beats the adapter's default `T = 3`.
+
+The tables above were measured before the merge with the MoE-combine deferral and with 64-column slices in prompt
+calls. After both, on NVFP4: base 1.551645, the real adapter at `T = 3` 1.553034 (+0.09 %); with 64-column slices on
+the same build 1.552835 (+0.077 %), so the wide products' other summation order moved the adapter's NLL by +0.013 %
+(the zeroed gates' total is unchanged, the base's to the last digit). The adapter was trained on
+the FP8 model, and the FP8 artifact (experts offloaded to RAM) shows no gain either:
+
+| FP8 artifact | Quick corpus, mean NLL | Self-generated answers (above), mean NLL | Quick corpus score rate |
+|---|---|---|---|
+| no adapter | 1.549200 | 0.494267 | 2,790 tok/s |
+| `--loop-passes 2` | 1.550875 (+0.11 %) | 0.493648 (−0.13 %) | 2,090 tok/s |
+| `--loop-passes 3` | 1.550258 (+0.07 %) | 0.493928 (−0.07 %) | 1,650 tok/s |
+
+The self-generated text came from the NVFP4 model, and the NVFP4 `T = 2` and self-generated figures above predate
+the merge and the wide products, so the like-for-like NVFP4/FP8 comparison is `T = 3` on the quick corpus: +0.09 %
+against +0.07 %. Rates here are one untimed run each.
+
+**Prompt speed.** Prompt calls keep the wide products; with 64-column slices instead (a temporary switch in
+the same build, one run each, not a quiet window) the real adapter at `T = 3` scored
+the quick corpus at 4,040 tok/s against 5,520 wide: 1.37 times faster, now 0.574 times the base's 9,610 (the visit
+bound is 0.556; the head and embedding run once a token). The FP8 artifact scores at 0.59 times its base at
+`T = 3`. A CUDA profile of the self-generated text (zeroed gates, `T = 3`) puts the loop's own kernels (products,
+delta, finalize) at 3.6 % of GPU kernel time. The rest is the extra layer visits: 1.75 times the base's kernel
+time against the 1.8 visit ratio.
+
+**Serving speed**, `--reproducible --spec mtp --draft-tokens auto`, one request at a time, greedy, thinking off (beside
+an unrelated CPU build, one run each: indicative). Decode of a 209-239-token answer: no adapter 358 tok/s; zeroed
+gates at `T = 3` 228 (0.64, the same text); the real adapter 264-271 at `T = 2` and 206 at `T = 3` (other texts).
+Prefill of a 1,323-token prompt: 16.6-17.4k tok/s without the adapter, 7.1k with zeroed gates at `T = 3` (0.42).
+The visit bound at `T = 3` is 0.56; decode sits above it (the head and the drafter run once a token), and prefill sat
+below it with prompt chunks sliced to 64 columns (the build before wide prompt products, above). After the merge, the
+same answers with `--spec dflash2` (NVFP4, `--reproducible`): no adapter 671-675 tok/s, zeroed gates at `T = 3`
+388-390 (0.58), the real adapter at `T = 3` 377-382, against 213 with `--spec mtp` for the same text, so `--spec auto`
+takes DFlash2. The FP8 artifact with `--spec mtp`: 261-265 tok/s without the adapter, 162 with zeroed gates and
+163-165 with the real adapter at `T = 3`. The KV of the same 16,512 tokens takes 0.36 GiB without the adapter, 0.49 at `T = 2` and 0.62 at `T = 3`
+(BF16).
+
+### Qwen4-35B-A3B: not supported yet
+
+Each is refused at startup or by the request, never run approximately:
+
+- A request depth other than the server's (`loop_passes`), `--loop-default-passes` other than `--loop-passes`, and
+  LoopCD-Hidden (`--loop-cd-omega`, which the adapter does not use: its weight is 0).
+- An adapter with nonzero low-rank updates: the Looped Qwen3.8-Flash-Next adapters (sliderforthewin's and
+  alesha-pro's) update the core's and coda's projections, routers and shared experts, and are refused by name of the
+  first nonzero update.
+- `--ablate`, `--lossless` and `--reference` with `--loop-adapter`.
+- Prefill groups, prefill pair calls and the free-cache resume do not run with a loop adapter.
+- Causal scoring's per-layer hidden states (`hidden_state_layers`) report one row per visit, as on the 27B.
+- Not exercised with the adapter: Replay after a preemption (the checks above queued instead of preempting) and
+  `--loop-passes` between 4 and 7 (8 ran with zeroed gates only).

@@ -238,7 +238,8 @@ struct ForwardBatch {
     // A prompt's hidden states (ScoreOptions::prompt_hidden_states; --dynamic-ablation's gate probes): for each call
     // column hidden_columns[c] (ascending, inside the call), the call writes layer L + 1's mixer input into hidden_out's
     // column c * layers + L and the last layer's MoE input into column c * layers + layers - 1 (BF16 [H, layers * n]),
-    // counting each row it writes in (*hidden_rows)[L]. Empty: none.
+    // counting each row it writes in (*hidden_rows)[L]. `layers` and L count stored layers: with a loop adapter a core
+    // layer's row is its last pass's output (TextConfig::visit_of). Empty: none.
     Tensor hidden_out;
     std::span<const std::int32_t> hidden_columns;
     std::vector<std::uint8_t>* hidden_rows    = nullptr;
@@ -485,7 +486,8 @@ public:
     }
     // ForwardBatch::hidden_out: each column batch.hidden_columns[c] of `x` (BF16 [H, T]) into hidden_out's column
     // c * layers + row.
-    void capture_hidden(const ForwardBatch& batch, std::uint32_t row, const Tensor& x);
+    // The output of visit `visit` into its stored layer's row, when it is that layer's last visit.
+    void capture_hidden(const ForwardBatch& batch, std::uint32_t visit, const Tensor& x);
 
     // Runs the MTP drafter (requires MTP parameters and state).
     void run_mtp(const MtpCall& call);
@@ -579,6 +581,19 @@ private:
                                            const CallShape& tail_shape, Tensor& logits, const Tensor& draft_features,
                                            const std::function<void(std::uint32_t)>* at_split);
     template <class A> void embed_impl(A& a, const ForwardBatch* batch, Tensor& residual);
+    // --loop-adapter (Parameters::loop): the anchor and the previous pass's output over a call's columns (empty without
+    // a loop), and the loop's steps before visit `visit` (LoopVisitParameters) on the call's residual. The stack Ops
+    // run in slices of at most ops' 64 columns, so a column's bytes do not depend on its call's width.
+    struct LoopBuffers {
+        Tensor anchor, previous;
+    };
+    template <class A> LoopBuffers loop_buffers(A& a, std::int32_t columns);
+    template <class A>
+    void loop_before(A& a, std::uint32_t visit, Tensor& residual, const LoopBuffers& buffers, bool prompt);
+    // Whether visit `visit` starts with a loop step (loop_before: the anchor's copy, the entry or a mixer).
+    [[nodiscard]] bool loop_step_at(std::uint32_t visit) const {
+        return parameters_.loop && parameters_.loop->visits.at(visit).acts();
+    }
     template <class A> void layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                        Tensor& residual, const ForwardTap* tap);
     template <class A> void layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,

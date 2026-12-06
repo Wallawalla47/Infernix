@@ -52,7 +52,7 @@ struct LoadOptions {
     std::filesystem::path draft_model;
     // Qwen3.5 dense and Inkling 2: the LoRA adapter applied at runtime (EngineOptions::lora_path), empty for none.
     std::filesystem::path lora;
-    // Qwen3.5 dense: the loop adapter applied at runtime and its pass count (EngineOptions::loop_adapter_path,
+    // Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: the loop adapter applied at runtime and its pass count (EngineOptions::loop_adapter_path,
     // loop_passes), empty for none.
     std::filesystem::path loop_adapter;
     std::uint32_t loop_passes = 0;

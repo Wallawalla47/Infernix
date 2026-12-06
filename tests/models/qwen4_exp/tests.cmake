@@ -48,6 +48,12 @@ infernix_add_test(infernix_qwen4_exp_multiplicity_planner_test
   LIBRARIES infernix_model_runtime)
 set_tests_properties(infernix_qwen4_exp_multiplicity_planner_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 600)
 
+# --loop-adapter: a Looped Qwen adapter read against a text configuration in both layouts, the gate-slot rule, the
+# visit expansion, the device bytes a plan counts and every refusal (host only, synthetic adapters).
+infernix_add_test(infernix_qwen4_exp_loop_adapter_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_adapter.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+
 infernix_add_test(infernix_qwen4_exp_ngram_hash_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash.cpp"
   LIBRARIES infernix_model_loading

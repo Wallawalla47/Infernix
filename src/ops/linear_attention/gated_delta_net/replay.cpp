@@ -168,7 +168,11 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
     // Qwen3.8-27B with a loop adapter: 48 + 12 (T - 1) GDN layer visits, T = 2 .. 8.
     const bool looped_27b = spec.layers > 48 && spec.layers <= 48 + 12 * 7 && (spec.layers - 48) % 12 == 0 &&
                             spec.qk_heads == 16 && spec.value_heads == 48 && spec.conv_channels == 10240;
-    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64 || looped_27b;
+    // Qwen4-35B-A3B with a loop adapter: 30 + 12 (T - 1) visits, T = 2 .. 8. Qwen3.8-Flash-Next's (36 + 12 (T - 1))
+    // are geometry_48's and looped_27b's counts and geometry.
+    const bool looped_35b = spec.layers > 30 && spec.layers <= 30 + 12 * 7 && (spec.layers - 30) % 12 == 0 &&
+                            spec.qk_heads == 16 && spec.value_heads == 32 && spec.conv_channels == 8192;
+    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64 || looped_27b || looped_35b;
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {

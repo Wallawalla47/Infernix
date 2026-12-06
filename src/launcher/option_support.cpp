@@ -28,9 +28,11 @@ struct Rule {
 constexpr std::array kRules = {
     // Adapters and weights.
     Rule{"--lora", kDense | kInkling},      // the Qwen MoE models refuse it (validate_engine_options, bind_lora)
-    // The Looped Qwen3.8-27B adapter: the other models refuse it (validate_engine_options, Inkling 2's normalize).
-    Rule{"--loop-adapter", kDense},
-    Rule{"--loop-passes", kDense},
+    // The Looped Qwen adapters (Qwen3.8-27B, and Qwen4-35B-A3B's at a fixed depth without LoopCD-Hidden:
+    // supports_option): the other models refuse them (validate_engine_options, Inkling 2's normalize,
+    // qwen4_exp::read_loop_adapter).
+    Rule{"--loop-adapter", kDense | kFlash},
+    Rule{"--loop-passes", kDense | kFlash},
     Rule{"--loop-default-passes", kDense},
     Rule{"--loop-cd-omega", kDense},
     Rule{"--q8-weights", kInkling},         // normalize_engine_options refuses it elsewhere
@@ -152,6 +154,11 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    // The Qwen4Exp family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
+    // low-rank updates are not implemented, are refused (qwen4_exp::read_loop_adapter).
+    if (kind == ModelKind::FlashNext && (flag == "--loop-adapter" || flag == "--loop-passes")) {
+        return model.model_type == "qwen4_moe_text";
+    }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).

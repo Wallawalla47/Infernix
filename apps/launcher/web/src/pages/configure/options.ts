@@ -973,14 +973,14 @@ const LORA: FormSection = {
 const LOOP: FormSection = {
   id: "loop",
   title: "Loop adapter",
-  description: "Looped Qwen3.8-27B: the middle layers run several times per token (docs/looped-qwen.md)",
+  description: "Looped Qwen3.8-27B and Qwen4-35B-A3B: the middle layers run several times per token (docs/looped-qwen.md)",
   icon: Repeat,
   controls: [
     {
       kind: "text",
       flag: "--loop-adapter",
       label: "Loop adapter folder",
-      help: "The Looped Qwen3.8-27B adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B only; not with a LoRA adapter or an ablation sidecar.",
+      help: "The Looped Qwen adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B and Qwen4-35B-A3B (on Qwen4-35B-A3B every request runs at this depth); not with a LoRA adapter or an ablation sidecar.",
       placeholder: "none",
       mono: true,
       path: "folder",
@@ -990,7 +990,7 @@ const LOOP: FormSection = {
       kind: "number",
       flag: "--loop-passes",
       label: "Passes",
-      help: "Passes over the adapter's core layers, 1-8 (1 is the base model). Also the deepest a request may ask for with its loop_passes field; each pass costs KV and decode speed.",
+      help: "Passes over the adapter's core layers, 1-8 (1 is the base model). On Qwen3.8-27B also the deepest a request may ask for with its loop_passes field (Qwen4-35B-A3B runs every request at this depth; default its adapter's num_passes); each pass costs KV and decode speed.",
       placeholder: "3 (default)",
       min: 1,
       max: 8,

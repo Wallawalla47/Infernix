@@ -62,10 +62,14 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
-    if (!options.loop_adapter_path.empty() && (architecture != models::Architecture::Qwen3_5 || offloaded_experts)) {
+    // Qwen3.8-27B (dense Qwen3.5 family) and the Qwen4Exp family (Qwen3.8-Flash-Next, Qwen4-35B-A3B), whose loader
+    // checks the rest (models/qwen4_exp/loop.h).
+    if (!options.loop_adapter_path.empty() &&
+        !(architecture == models::Architecture::Qwen4Exp ||
+          (architecture == models::Architecture::Qwen3_5 && !offloaded_experts))) {
         throw std::invalid_argument("loop adapter " + options.loop_adapter_path.string() +
-                                    " is refused: Infernix applies loop adapters to the dense Qwen3.5-family models "
-                                    "(the 27B) only");
+                                    " is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and "
+                                    "Qwen4-35B-A3B only");
     }
     if (options.loop_passes != 0 && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-passes needs a loop adapter (--loop-adapter)");

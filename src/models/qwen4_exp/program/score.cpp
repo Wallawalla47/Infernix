@@ -85,7 +85,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
         if (options.prompt_hidden_states) {
             score_hidden_position_ = static_cast<std::int64_t>(first_target) - 1;
             if (options.hidden_states_at_last_user_end) { score_hidden_position_ = hidden_position; }
-            score_hidden_rows_.assign(c_.num_hidden_layers, 0);
+            score_hidden_rows_.assign(c_.stored_layers(), 0);
         }
         for (;;) {
             PrefillProgress progress = advance_prefill(sequence, nullptr);
@@ -101,12 +101,13 @@ ScoreResult ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint32_t fir
             if (std::any_of(score_hidden_rows_.begin(), score_hidden_rows_.end(), [](std::uint8_t n) { return n != 1; })) {
                 throw std::logic_error("Qwen4Exp: the scored prompt's hidden states were not captured once per layer");
             }
-            const std::size_t values = static_cast<std::size_t>(c_.hidden_size) * c_.num_hidden_layers;
+            // A row a stored layer: a loop's core layers give their last pass's output (Forward::capture_hidden).
+            const std::size_t values = static_cast<std::size_t>(c_.hidden_size) * c_.stored_layers();
             std::vector<std::uint16_t> raw(values);
             CUDA_CHECK(cudaMemcpyAsync(raw.data(), score_hidden_.p, 2 * values, cudaMemcpyDeviceToHost, device_.stream));
             device_.synchronize();
             output.hidden_states.resize(values);
-            output.hidden_state_layers = c_.num_hidden_layers;
+            output.hidden_state_layers = c_.stored_layers();
             for (std::size_t i = 0; i < values; ++i) {
                 const std::uint32_t bits = std::uint32_t{raw[i]} << 16U;
                 std::memcpy(&output.hidden_states[i], &bits, sizeof(bits));

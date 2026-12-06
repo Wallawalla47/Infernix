@@ -11,6 +11,7 @@
 #include "models/qwen4_exp/model.h"
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/weight_input.h"
 
@@ -139,6 +140,38 @@ struct DraftHeadParameters {
     std::optional<Weight> screen;
 };
 
+// --loop-adapter (docs/looped-qwen.md) over the hyper-connection stack: FP32 views of Parameters' loop storage, the
+// gate rows of the visit's pass selected, the norm gains as the stack Ops read them (LoopAdapter::gain).
+struct LoopStackEntryParameters {
+    Tensor state_norm, anchor_norm, down, up; // [W], [W], [2W, R_e], [R_e, W]
+    ops::LoopGateRow state_gate, mix_gate;
+};
+
+struct LoopStackMixerParameters {
+    ops::LoopMixDown down; // norm [W], down [W, R_m]
+    Tensor up;             // [R_m, W]
+    ops::LoopGateRow kappa, gamma;
+};
+
+// The loop's steps around one visit (Forward::loop_before), in order, before the visit's layer:
+// - `anchor` (pass 0's first core visit): the residual is kept as the anchor;
+// - `entry` (a later pass's first core visit): the residual, the previous pass's output, is kept as `previous` and
+//   replaced by the workspace entry of the anchor and it;
+// - `mixer` (a later pass's core visit with a cross-pass mixer): the mixer in place on the residual, reading
+//   `previous`.
+struct LoopVisitParameters {
+    bool anchor = false;
+    std::optional<LoopStackEntryParameters> entry;
+    std::optional<LoopStackMixerParameters> mixer;
+
+    [[nodiscard]] bool acts() const noexcept { return anchor || entry || mixer; }
+};
+
+struct LoopParameters {
+    ops::LoopStackForm form;
+    std::vector<LoopVisitParameters> visits; // one per visit (TextConfig::loop)
+};
+
 struct BlockParameters {
     HyperConnectionParameters attn_hc, mlp_hc;
     std::variant<AttentionParameters, GdnParameters> mixer;
@@ -181,6 +214,9 @@ public:
     std::uint64_t prompt_q8_bytes  = 0; // their device bytes
     // --ablate (docs/ablate.md): the direction's device copy and each layer's cuts; nullopt without a sidecar.
     std::optional<AblateParameters> ablate;
+    // --loop-adapter with two or more passes: the loop's steps per visit (layers above then holds one entry per visit,
+    // a copy of its stored layer's operands); nullopt otherwise.
+    std::optional<LoopParameters> loop;
 
     // A lane's cut at `layer`: inactive without --ablate or where the sidecar leaves the lane uncut.
     [[nodiscard]] ops::DirectionCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane) const noexcept {
@@ -198,6 +234,9 @@ private:
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
     std::vector<DeviceBuffer> prompt_q8_; // the prompt_q8 copies' codes and scales
+    DeviceBuffer loop_storage_;           // the loop adapter's FP32 entry and mixer operands
+
+    void prepare_loop();
 };
 
 } // namespace infernix::models::qwen4_exp::execution

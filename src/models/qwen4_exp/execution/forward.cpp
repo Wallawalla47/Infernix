@@ -258,6 +258,9 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
     if (const auto& dflash2 = parameters_.model.config().dflash2) {
         draft_taps_ = dflash2->target_layer_ids;
         draft_tap_  = dflash2->tap;
+        // With a loop adapter the drafter reads the visits that leave the stored layers it was trained on (a core
+        // layer's last pass; a mixer-input tap the visit after it): the taps are visit indices from here on.
+        for (std::uint32_t& tap : draft_taps_) { tap = config_.visit_of(tap); }
     }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
@@ -271,6 +274,9 @@ Forward::Forward(PlanOnly, const Parameters& parameters, DeviceContext& device, 
     if (const auto& dflash2 = parameters_.model.config().dflash2) {
         draft_taps_ = dflash2->target_layer_ids;
         draft_tap_  = dflash2->tap;
+        // With a loop adapter the drafter reads the visits that leave the stored layers it was trained on (a core
+        // layer's last pass; a mixer-input tap the visit after it): the taps are visit indices from here on.
+        for (std::uint32_t& tap : draft_taps_) { tap = config_.visit_of(tap); }
     }
     scan_ = ActivationScan::from_environment(config_.num_hidden_layers);
 }
@@ -563,6 +569,7 @@ template <class A>
 void Forward::run_impl(A& a, const ForwardBatch* batch, const CallShape& shape, const FinishShape& finish,
                        Tensor* logits, const ForwardTap* tap) {
     Tensor residual = a.alloc(DType::BF16, {dim(config_.residual_width()), shape.batch * shape.width});
+    const LoopBuffers loop = loop_buffers(a, residual.ne[1]);
     embed_impl(a, batch, residual);
     // A prompt call whose layers' mixes take the MoE combine (combine_mix_takes) keeps each MoE's outputs, routing
     // weights, shared output and the injects past its layer's scope (MoeCarry); every layer's MoE then writes them in
@@ -584,7 +591,10 @@ void Forward::run_impl(A& a, const ForwardBatch* batch, const CallShape& shape, 
         carry_.gate    = a.alloc(DType::FP32, {T});
         if (SJ == 0) { carry_.shared = a.alloc(DType::BF16, {H, T}); }
     }
+    // A prompt call holds one request (prefill groups and pair calls stay off while an adapter loops): see loop_before.
+    const bool loop_prompt = eager_chunk_ && shape.batch == 1;
     for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
+        loop_before(a, l, residual, loop, loop_prompt);
         layer_impl(a, l, batch, shape, residual, tap);
     }
     finish_impl(a, batch, finish, residual, logits);
@@ -598,8 +608,71 @@ bool Forward::combine_mix_takes(const HyperConnectionParameters& p, std::int32_t
         dim(config_.hc.streams), dim(config_.hc.rank), T, dim(config_.moe.top_k));
 }
 
+template <class A>
+Forward::LoopBuffers Forward::loop_buffers(A& a, std::int32_t columns) {
+    if (!parameters_.loop) { return {}; }
+    const std::int32_t W = dim(config_.residual_width());
+    return {a.alloc(DType::BF16, {W, columns}), a.alloc(DType::BF16, {W, columns})};
+}
+
+template <class A>
+void Forward::loop_before(A& a, std::uint32_t visit, Tensor& residual, const LoopBuffers& buffers, bool prompt) {
+    if (!parameters_.loop) { return; }
+    const LoopVisitParameters& step = parameters_.loop->visits.at(visit);
+    if (!step.acts()) { return; }
+    const cudaStream_t s          = device_.stream;
+    const ops::LoopStackForm form = parameters_.loop->form;
+    const std::int32_t T = residual.ne[1], W = dim(config_.residual_width());
+    if constexpr (kRuns<A>) {
+        // The anchor (the stack before the core), and the previous pass's output the entry replaces.
+        if (step.anchor || step.entry) {
+            const Tensor& target = step.anchor ? buffers.anchor : buffers.previous;
+            CUDA_CHECK(cudaMemcpyAsync(target.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    // ops/loop.h: the loop Ops sum a call of more than 64 columns in another order than a narrower one. A decode or
+    // verification call's width is its round's rows together, so it runs slices of at most 64 columns: each column's
+    // bytes are a narrow call's whatever shares the round. A prompt call holds one request, and without
+    // free-cache-resume (the reproducible route) its calls are the cold prefill's: resumes lie on the prefill-chunk
+    // grid (ProgramImpl::resume_grid) and no request is paused for Replay (engine-architecture "Replay"), as for the
+    // other prefill routes whose arithmetic follows the call's width. So it keeps the wide products, in slices of at
+    // most kPromptSlice columns that bound the FP32 delta's workspace ([W, slice]: 32 MiB at 1,024).
+    constexpr std::int32_t kStepSlice = 64, kPromptSlice = 1024;
+    const std::int32_t kSlice = prompt ? kPromptSlice : kStepSlice;
+    for (std::int32_t from = 0; from < T; from += kSlice) {
+        const std::int32_t n = std::min(kSlice, T - from);
+        Tensor x             = residual.slice(1, from, n);
+        const Tensor previous = buffers.previous.slice(1, from, n);
+        if (step.entry) {
+            const LoopStackEntryParameters& e = *step.entry;
+            if constexpr (kRuns<A>) {
+                const Tensor anchor = buffers.anchor.slice(1, from, n);
+                ops::loop_stack_entry(anchor, previous, form, e.state_norm, e.anchor_norm, e.down, e.up, e.state_gate,
+                                      e.mix_gate, x, a, s);
+            } else {
+                plan_scratch(a, ops::loop_stack_entry_workspace_bytes(form, W, e.down.ne[1], n, n));
+            }
+        }
+        if (step.mixer) {
+            const LoopStackMixerParameters& m = *step.mixer;
+            auto scope                        = a.scope();
+            Tensor u     = a.alloc(DType::FP32, {m.down.down.ne[1], n});
+            Tensor stats = a.alloc(DType::FP32, {form.streams * n});
+            if constexpr (kRuns<A>) {
+                ops::loop_stack_mix_project(previous, form.streams, std::span<const ops::LoopMixDown>(&m.down, 1), u,
+                                            stats, s);
+                ops::loop_stack_mix_apply(x, u, 0, m.up, m.kappa, m.gamma, form, a, s);
+            } else {
+                (void)u, (void)stats;
+                plan_scratch(a, ops::loop_stack_mix_apply_workspace_bytes(form, W, n, n));
+            }
+        }
+    }
+}
+
 void Forward::run_split(const ForwardBatch& head, const ForwardBatch& tail, Tensor& logits,
                         const Tensor& draft_features, const std::function<void(std::uint32_t)>& at_split) {
+    if (parameters_.loop) { throw std::logic_error("Qwen4Exp forward: a loop adapter runs no pair call"); }
     for (const ForwardBatch* chunk : {&head, &tail}) {
         if (config_.lossless || chunk->batch != 1 || chunk->verify != nullptr || chunk->mtp_chunk != nullptr ||
             chunk->stream || chunk->decode_round || chunk->residual_out.data != nullptr ||
@@ -695,6 +768,7 @@ void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const st
                         Tensor& logits, const Tensor& draft_features,
                         const std::function<void(std::size_t, std::uint32_t)>& after) {
     const std::size_t n = chunks.size();
+    if (parameters_.loop) { throw std::logic_error("Qwen4Exp forward: a loop adapter runs no joint call"); }
     if (config_.lossless || n < 2 || n > static_cast<std::size_t>(kMaxCallChunks) || logit_columns.size() != n) {
         throw std::invalid_argument("Qwen4Exp forward: a joint call takes 2 to 16 chunks, each with its logit column");
     }
@@ -937,14 +1011,18 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
     }
 }
 
-void Forward::capture_hidden(const ForwardBatch& batch, std::uint32_t row, const Tensor& x) {
+void Forward::capture_hidden(const ForwardBatch& batch, std::uint32_t visit, const Tensor& x) {
     if (batch.hidden_columns.empty()) { return; }
+    // A row a stored layer: with a loop adapter a core layer's row is its last visit's (last pass's) output.
+    const std::uint32_t stored = config_.stored_layer(visit);
+    if (config_.visit_of(stored) != visit) { return; }
+    const auto row       = static_cast<std::int32_t>(stored);
     const std::int32_t H = dim(config_.hidden_size);
-    const auto L         = static_cast<std::int32_t>(config_.num_hidden_layers);
+    const auto L         = static_cast<std::int32_t>(config_.stored_layers());
     const auto n         = static_cast<std::int32_t>(batch.hidden_columns.size());
     if (batch.hidden_out.dtype != DType::BF16 || batch.hidden_out.ne[0] != H || batch.hidden_out.ne[1] != L * n ||
         x.dtype != DType::BF16 || x.ne[0] != H || batch.hidden_rows == nullptr ||
-        batch.hidden_rows->size() != config_.num_hidden_layers) {
+        batch.hidden_rows->size() != config_.stored_layers()) {
         throw std::invalid_argument("Qwen4Exp forward: the hidden-state capture does not match the call");
     }
     const std::size_t column_bytes = 2ULL * static_cast<std::size_t>(H);
@@ -1980,7 +2058,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             if (route_skipped < 0 || static_cast<std::size_t>(K) * (logged + route_skipped) > experts_.route_stride) {
                 throw std::invalid_argument("Qwen4Exp MoE: route log is too small for this call");
             }
-            std::int32_t* log = experts_.route_log + layer * experts_.route_stride;
+            std::int32_t* log = experts_.route_log + config_.stored_layer(layer) * experts_.route_stride;
             if (route_skipped > 0) {
                 // A trimmed last layer's skipped columns route nowhere (the residency skips ids past its experts).
                 CUDA_CHECK(
@@ -2052,8 +2130,8 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         source.split_events[0] = experts_.split_events[0];
         source.split_events[1] = experts_.split_events[1];
         if (experts_.landing != nullptr) {
-            source.landing       = experts_.landing + static_cast<std::size_t>(layer) * experts_.landing_slots;
-            source.landed        = experts_.landed + static_cast<std::size_t>(layer) * experts_.landing_slots;
+            source.landing       = experts_.landing + static_cast<std::size_t>(config_.stored_layer(layer)) * experts_.landing_slots;
+            source.landed        = experts_.landed + static_cast<std::size_t>(config_.stored_layer(layer)) * experts_.landing_slots;
             source.landing_slots = experts_.landing_slots;
         }
     }
@@ -2465,8 +2543,10 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
                 ops::moe_combine_cut_inject(routed, routing, shared, cut, *inject, *residual, s);
             } else if (carried && layer + 1 < config_.num_hidden_layers && batch != nullptr &&
                        batch->draft_features.data == nullptr && !parameters_.layers[layer + 1].ple &&
-                       routing.mask.valid == nullptr && combine_mix_takes(parameters_.layers[layer + 1].attn_hc, T)) {
-                // The next layer's mix forms the combine (layer_impl; nothing reads the residual before it).
+                       routing.mask.valid == nullptr && !loop_step_at(layer + 1) &&
+                       combine_mix_takes(parameters_.layers[layer + 1].attn_hc, T)) {
+                // The next layer's mix forms the combine (layer_impl; nothing reads the residual before it: not a
+                // visit whose loop step reads or rewrites the stack first, loop_before).
                 carry_.moe     = ops::MoeCombinePending{routed, routing.weights, routing.shared_gate, shared};
                 carry_.pending = true;
             } else {

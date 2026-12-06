@@ -109,7 +109,8 @@ void check_selection_formats(const models::qwen4_exp::execution::Parameters& par
 }
 
 // The frontend a start makes (Qwen4ExpInstance), whose chat template Engine::plan compiles too.
-models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) {
+// `loop_passes`: the depth a loop adapter runs (its own num_passes when --loop-passes is not given), 0 without one.
+models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, std::uint32_t loop_passes) {
     return {.chat_template_path       = options.chat_template_path,
             .architecture             = models::Architecture::Qwen4Exp,
             .vision_enabled           = options.enable_vision,
@@ -118,7 +119,9 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) 
             .media_live_bytes         = options.media_live_bytes,
             .media_preprocess_threads = options.media_preprocess_threads,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
-            .thinking_budget_message  = options.thinking_budget_message};
+            .thinking_budget_message  = options.thinking_budget_message,
+            .loop_max_passes          = loop_passes,
+            .loop_fixed_depth         = !options.loop_adapter_path.empty()};
 }
 
 // Engine::plan: the device plan and the VRAM check a start makes before it reads the weights
@@ -281,7 +284,8 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
     : model(std::move(source)),
       parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack,
                  models::load_options(options, models::Architecture::Qwen4Exp).prompt_q8),
-      frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options))),
+      frontend(models::qwen3_5::make_frontend(
+          model->resources(), frontend_options(options, model->loop() != nullptr ? model->loop()->config.passes : 0))),
       capacity(options.max_context) {}
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;
@@ -608,7 +612,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         frames_demand.max_frames  = estimate.max_frames;
         const auto sizing           = expert_offload::size_expert_frames(vram->query(), frames_demand);
         const std::uint64_t frames  = sizing.frames;
-        const std::uint64_t keys    = static_cast<std::uint64_t>(plan.config().text.num_hidden_layers) * plan.config().text.moe.experts;
+        const std::uint64_t keys    = static_cast<std::uint64_t>(plan.config().text.stored_layers()) * plan.config().text.moe.experts;
         // A quarter of the frames is the loan; the shadows also cover the copies decode's swaps hold at that moment
         // (a quarter alone left IQ3_S ~570 loan victims a request without a copy: 2026-10-27, x2_iq3_dec8k), so 5/16.
         const std::uint64_t kv_frames =
@@ -813,7 +817,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
 
     const std::uint64_t dense = plan.device_bytes();
     // --ablate: the sidecar's direction, beside the dense weights (the Parameters allocate it before the frames).
-    const std::uint64_t adapter = plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0;
+    const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
+                                  (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
     // --max-context auto (resident experts only; design §16 row 2): the largest context whose KV pool, shared by the
     // lanes so one request may fill it, fits beside the weights, the Program's other allocations, the graph reserve and
     // the headroom, up to the model's positions (more with --rope-yarn-factor) and an explicit --kv-capacity. Offloaded
@@ -879,7 +884,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             plan_refuse(*planned, std::move(shortfall));
         }
         // Then its frontend compiles the chat template (Qwen4ExpInstance), which may refuse --chat-template.
-        (void)models::qwen3_5::make_frontend(plan.resources(), frontend_options(options));
+        (void)models::qwen3_5::make_frontend(
+            plan.resources(), frontend_options(options, plan.loop() != nullptr ? plan.loop()->config.passes : 0));
         return {};
     }
     if (resident_experts) {
@@ -935,6 +941,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     frontend.complete();
     check_selection_formats(instance->parameters, instance->model->config());
     report_ablate(options, *instance->model);
+    if (const auto* loop = instance->model->loop()) {
+        report(options, DiagnosticLevel::Info,
+               "loop adapter " + loop->source.string() + ": " + loop->describe() + "; " +
+                   std::to_string((loop->device_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM");
+    }
     // Qwen4-35B-A3B: the chat template's tokens that open and end a user message (--dynamic-ablation's gate reads the
     // ends; causal scoring offers the hidden states there, ScoreOptions::hidden_states_at_last_user_end).
     if (instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM") {
@@ -1201,7 +1212,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
-    summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (const auto* loop = instance->model->loop()) {
+        summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+    }
+    summary.load_seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     summary.upload_seconds       = stats.upload_seconds;
     summary.artifact_bytes_read  = stats.read_bytes;
     summary.host_to_device_bytes = stats.h2d_bytes;

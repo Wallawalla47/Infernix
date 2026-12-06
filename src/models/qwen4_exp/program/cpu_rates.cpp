@@ -60,12 +60,12 @@ constexpr auto kRetryBudget  = std::chrono::seconds(20);
 
 std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_rate(std::uint64_t record_stride) {
     namespace moe      = ops::offloaded_moe;
-    const auto& layers = parameters_.layers;
+    const std::vector<const execution::BlockParameters*> layers = stored_layer_parameters();
     const auto L       = static_cast<std::uint32_t>(layers.size());
     const auto E       = c_.moe.experts;
     // The records the jobs read: the pinned banks, or the SSD tier's RAM copies once it is filled.
     const auto record_of = [&](std::uint32_t layer, std::uint32_t expert) -> const std::uint8_t* {
-        const auto& bank = *layers[layer].moe.bank;
+        const auto& bank = *layers[layer]->moe.bank;
         if (bank.planes.records != nullptr) {
             return reinterpret_cast<const std::uint8_t*>(bank.planes.records) +
                    static_cast<std::uint64_t>(expert) * bank.planes.record_stride;
@@ -82,12 +82,12 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
     }
     if (!measured) { return std::nullopt; }
     // The service's team and placement (its worker 0, the service thread, is this thread here).
-    const moe::ExpertShape shape = layers.front().moe.bank->shape(); // Flash-Next's, or Qwen4-35B-A3B's
+    const moe::ExpertShape shape = layers.front()->moe.bank->shape(); // Flash-Next's, or Qwen4-35B-A3B's
     moe::CpuExpertTeam team({.workers    = static_cast<int>(cpu_workers()),
                              .max_jobs   = kRateJobs,
-                             .activation = layers.front().moe.bank->activation,
+                             .activation = layers.front()->moe.bank->activation,
                              .narrow_a16 = cpu_narrow_a16(), // the service's arithmetic sets its rates
-                             .ggml       = ggml_format(*layers.front().moe.bank).valid(),
+                             .ggml       = ggml_format(*layers.front()->moe.bank).valid(),
                              .ggml_a8    = cpu_ggml_a8(), // decode's misses take the 8-bit route
                              .nvfp4_a8   = cpu_narrow_a16() == moe::NarrowA16::kA8, // likewise
                              .shape      = shape,
@@ -110,7 +110,7 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
     const auto fill = [&](int round, int columns) {
         for (int k = 0; k < kRateJobs; ++k) {
             const std::uint32_t layer = static_cast<std::uint32_t>(round * kRateJobs + k) % L;
-            const auto& bank          = *layers[layer].moe.bank;
+            const auto& bank          = *layers[layer]->moe.bank;
             const auto& experts       = held[layer];
             const std::uint32_t expert =
                 experts[(static_cast<std::uint32_t>(round) * 131U + static_cast<std::uint32_t>(k) * 37U) % experts.size()];
@@ -131,7 +131,7 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
         }
     };
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    const std::uint64_t source_stride = layers.front().moe.bank->planes.record_stride; // ≤ the staging pitch
+    const std::uint64_t source_stride = layers.front()->moe.bank->planes.record_stride; // ≤ the staging pitch
     // Jobs per second at `columns` columns: the best of kRepeats timed batches, as the link probe
     // takes its best (a batch another process slowed would otherwise move the splits between
     // startups). Each width's batches use their own records.

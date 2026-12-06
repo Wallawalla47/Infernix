@@ -271,10 +271,11 @@ DSpark on short prompts and slower on long contexts and in agentic use
   applied at runtime, such as [Harness Hub](https://huggingface.co/harness-hub)'s adapters for the Pi,
   OpenCode and Hermes agent harnesses. The launcher finds them under **Discover → LoRA adapters**
   ([LoRA adapters](docs/lora.md)).
-- **Loop adapters** (`--loop-adapter`, the Qwen3.8-27B artifacts): Jason Titus's
-  [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) recurrent-depth adapter applied at
-  runtime. Its core layers run `--loop-passes` times per token, and a request can choose a shallower depth with
-  `loop_passes` ([Looped Qwen3.8-27B](docs/looped-qwen.md)).
+- **Loop adapters** (`--loop-adapter`, the Qwen3.8-27B and Qwen4-35B-A3B artifacts): Jason Titus's
+  [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) and
+  [Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) recurrent-depth adapters applied
+  at runtime. Their core layers run `--loop-passes` times per token; on the 27B a request can choose a shallower depth
+  with `loop_passes` ([Looped Qwen](docs/looped-qwen.md)).
 - **Ablation sidecars** (`--ablate`): refusal removal applied to a model at runtime. Make one for your model on
   the launcher's **Ablation** page ([ablation sidecars](docs/ablate.md)). On Inkling 2 Mini, `--dynamic-ablation on`
   cuts only the conversations a gate in the sidecar selects and leaves the rest to the stock model

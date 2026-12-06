@@ -1071,6 +1071,13 @@ int run_test(int argc, char** argv) {
     failures += run_case({48, 48, 10240}, 8, 2, {8, 3}, 1871U, false, 16);
     failures += run_case({48, 48, 10240}, 8, 8, {0, 1, 2, 3, 4, 5, 7, 8}, 1873U, true, 16);
     failures += run_case({30, 32, 8192}, 8, 2, {5, 8}, 1875U, false, 16);
+    // Qwen4-35B-A3B with a loop adapter (docs/looped-qwen.md): 30 + 12 (T - 1) GDN layer visits, here T = 2 and 8.
+    failures += run_case({42, 32, 8192}, 6, 2, {2, 5}, 1877U);
+    failures += run_case({42, 32, 8192}, 16, 8, {0, 1, 2, 3, 16, 7, 12, 5}, 1878U, true);
+    failures += run_case({114, 32, 8192}, 6, 4, {0, 6, 1, 3}, 1879U, true);
+    for (const std::int32_t passes : {3, 4, 5, 6, 7}) { // the other registered depths
+        failures += run_case({30 + 12 * (passes - 1), 32, 8192}, 6, 2, {6, 1}, 1880U + 100U * passes);
+    }
     // Qwen3.5-122B-A10B: 36 GDN layers, 64 value heads, 12,288 conv channels.
     failures += run_case({36, 64, 12288}, 2, 1, {2}, 1881U, true);
     failures += run_case({36, 64, 12288}, 6, 8, {0, 1, 2, 3, 6, 4, 1, 5}, 1883U);

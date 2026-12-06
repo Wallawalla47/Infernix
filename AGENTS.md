@@ -66,8 +66,8 @@ Keep these ownership boundaries visible when selecting a design:
   serving, and inference benchmarks use the public Engine. Infernix has no Python model-inference
   route or installed/exported C++ SDK. A runtime LoRA adapter (`--lora`, [LoRA adapters](docs/lora.md))
   is read from its own Hugging Face PEFT files (`adapter_model.safetensors` and `adapter_config.json`)
-  beside the artifact; it is not converted or stored in one. The Looped Qwen3.8-27B loop adapter
-  (`--loop-adapter`, [Looped Qwen3.8-27B](docs/looped-qwen.md)) is read the same way from its own
+  beside the artifact; it is not converted or stored in one. The Looped Qwen3.8-27B and Qwen4-35B-A3B loop
+  adapters (`--loop-adapter`, [Looped Qwen](docs/looped-qwen.md)) are read the same way from their own
   `ckpt_*.safetensors` and `.json`.
 - The launcher (`infernix-launcher`, `src/launcher`, web UI in `apps/launcher/web`) runs no
   inference: it supervises one `infernix-serve` process per loaded model, proxies its HTTP

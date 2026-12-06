@@ -156,6 +156,59 @@ struct PleConfig {
     }
 };
 
+// A recurrent-depth loop adapter over the hyper-connection stack (--loop-adapter, loop.h, docs/looped-qwen.md): the
+// core layers [core_begin, core_end) run `passes` times; each later pass enters through the workspace entry from the
+// anchor (the stack before the core) and the previous pass's output, and the core layers that have a cross-pass
+// mixer (mixers[layer - core_begin]) take it before the layer, reading the previous pass's output. With passes > 1 the
+// text configuration's layers are the visits: visit v runs stored layer visits[v].layer with its own KV or Gated
+// DeltaNet state.
+struct LoopVisit {
+    std::uint32_t layer = 0; // the stored layer the visit runs
+    std::uint32_t pass  = 0; // its pass over the core (0 outside the core)
+};
+
+struct LoopConfig {
+    std::uint32_t stored_layers = 0;
+    std::uint32_t core_begin    = 0;
+    std::uint32_t core_end      = 0;
+    std::uint32_t coda_end      = 0;
+    std::uint32_t entry_rank    = 0;
+    std::uint32_t mixer_rank    = 0;
+    std::vector<bool> mixers; // [core layers]: the core layer has a cross-pass mixer
+    // The author's tensor layout: loopedqwen-next's version 1 (Looped Qwen4-35B-A3B: [S, H] vectors, norm gains 1 + w)
+    // or alesha-pro's version 3 (flat [S H] vectors, gains as stored).
+    bool version1 = false;
+    // The entry's s_hat scaled to the anchor's RMS (rms_match) rather than multiplied by it (mul_ref_rms), and every
+    // low-rank delta RMS-matched to the value it updates (delta_rms_match).
+    bool entry_rms_match = false;
+    bool delta_rms_match = false;
+    // Rows of the per-pass gate tables (max_passes - 1), and the pass count the adapter trained up to.
+    std::uint32_t gate_slots     = 0;
+    std::uint32_t trained_passes = 0;
+    std::uint32_t max_passes     = 0;
+    std::uint32_t passes         = 1; // --loop-passes
+    std::vector<LoopVisit> visits;
+
+    [[nodiscard]] bool looping() const noexcept { return passes > 1; }
+    [[nodiscard]] std::uint32_t core_layers() const noexcept { return core_end - core_begin; }
+    [[nodiscard]] bool has_mixer(std::uint32_t layer) const noexcept {
+        return layer >= core_begin && layer < core_end && mixers[layer - core_begin];
+    }
+    // The gate-table rows pass p (1 .. passes - 1) reads: the reference's p - 1 and passes - 1 - p, clamped to the
+    // slots and the trained passes as loop_math.clamp_pass_slot clamps them.
+    [[nodiscard]] std::uint32_t pass_slot(std::uint32_t pass) const noexcept { return slot(pass - 1); }
+    [[nodiscard]] std::uint32_t remaining_slot(std::uint32_t pass) const noexcept { return slot(passes - 1 - pass); }
+    // The visit that leaves stored layer `layer`'s output in the residual: the last pass's for a core layer.
+    [[nodiscard]] std::uint32_t visit_of(std::uint32_t layer) const noexcept {
+        return layer < core_begin ? layer : layer + (passes - 1) * core_layers();
+    }
+
+private:
+    [[nodiscard]] std::uint32_t slot(std::uint32_t index) const noexcept {
+        return std::min(index, std::min(gate_slots - 1, trained_passes - 2));
+    }
+};
+
 struct TextConfig {
     // The artifact's architecture name: Qwen4ExpForCausalLM (Qwen3.8-Flash-Next) or Qwen4MoeForCausalLM (Qwen4).
     std::string architecture_name;
@@ -207,6 +260,22 @@ struct TextConfig {
     QType dense_format             = QType::BF16;
     QType expert_format            = QType::NVFP4_MUL;
     std::uint32_t ggml_projections = 0;
+    // Set by the load plan with --loop-adapter: num_hidden_layers and the per-layer vectors above (layer_types,
+    // compact_layer_indices) are then its visits once it loops, the artifact's own layers its stored layers.
+    std::optional<LoopConfig> loop;
+
+    [[nodiscard]] bool loops() const noexcept { return loop && loop->looping(); }
+    [[nodiscard]] std::uint32_t stored_layers() const noexcept {
+        return loops() ? loop->stored_layers : num_hidden_layers;
+    }
+    // The stored layer visit v runs (identity without a looping adapter).
+    [[nodiscard]] std::uint32_t stored_layer(std::uint32_t visit) const noexcept {
+        return loops() ? loop->visits[visit].layer : visit;
+    }
+    // The visit whose output is stored layer `layer`'s (identity without a looping adapter).
+    [[nodiscard]] std::uint32_t visit_of(std::uint32_t layer) const noexcept {
+        return loops() ? loop->visit_of(layer) : layer;
+    }
 
     // The positions a context may use: the native ones times the YaRN factor, at most 1,048,576.
     [[nodiscard]] std::uint32_t context_ceiling() const noexcept {

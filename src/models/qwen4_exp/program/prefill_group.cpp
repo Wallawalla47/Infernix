@@ -55,7 +55,7 @@ std::optional<std::uint32_t> ProgramImpl::group_lane(const SequenceHandle& seque
 bool ProgramImpl::prefill_groups() const {
     // MTP's cells and a scored prompt's residual export read every column of a call; a layer walk holds the call region
     // and the stream; the lossless route's calls are one lane's.
-    return options_.max_concurrency > 1 && !mtp_ && !scoring_ && !options_.causal_scoring && !c_.lossless &&
+    return options_.max_concurrency > 1 && !mtp_ && !scoring_ && !options_.causal_scoring && !c_.lossless && !c_.loops() &&
            !walk_.active && temporary_switches::continuing_prompt() <= 0.0;
 }
 
