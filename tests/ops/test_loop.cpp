@@ -539,6 +539,9 @@ int run_mix_streams(std::int32_t hidden, std::int32_t streams, std::int32_t mixe
         all.push_back(std::make_unique<Mixer>(hidden, rank, streams, seed + 10 + 10 * std::uint32_t(i)));
     }
     std::vector<double> expected(x.begin(), x.end());
+    // The largest value each element held along the mixers' chain (its input, every mixer's output).
+    std::vector<double> chain(expected.size());
+    for (std::size_t k = 0; k < chain.size(); ++k) { chain[k] = std::abs(expected[k]); }
     for (std::int32_t t = 0; t < columns; ++t) {
         std::vector<double> m(hidden);
         for (std::int32_t k = 0; k < hidden; ++k) { m[k] = previous[std::size_t(t) * hidden + k]; }
@@ -563,8 +566,9 @@ int run_mix_streams(std::int32_t hidden, std::int32_t streams, std::int32_t mixe
                     const double dk = form.delta_rms_match ? std::tanh(mixer->kappa.value(i)) : mixer->kappa.value(i);
                     const double gv = form.delta_rms_match ? std::tanh(mixer->gamma.value(i)) : mixer->gamma.value(i);
                     // Each mixer's update is stored as BF16 before the next reads it.
-                    expected[std::size_t(t) * hidden + i] =
-                        double(bf16_to_f32(f32_to_bf16(float(xt[i] + dk * xt[i] + gv * delta[i] * d_scale))));
+                    const std::size_t k = std::size_t(t) * hidden + i;
+                    expected[k] = double(bf16_to_f32(f32_to_bf16(float(xt[i] + dk * xt[i] + gv * delta[i] * d_scale))));
+                    chain[k]    = std::max(chain[k], std::abs(expected[k]));
                 }
             }
         }
@@ -595,9 +599,23 @@ int run_mix_streams(std::int32_t hidden, std::int32_t streams, std::int32_t mixe
         for (std::int32_t t = 0; t < columns; ++t) { apply(alone.p, t, 1); }
     }
     cuda_synchronize();
-    // The mixers' updates in turn: a BF16 store each, so one rounding a mixer.
-    const PointwiseCriterion criterion{2e-3 * mixers, 3.95e-3 * mixers};
-    int failures = verify_pointwise(label, from_device_bf16(together, x.size()), expected, criterion);
+    // The mixers' updates in turn: a BF16 store each, so one rounding a mixer, each at the scale of the value it
+    // rounds. A later mixer may cancel a column far below that scale (a one-ulp difference at |x| = 10 is 0.06), so
+    // each element's bound is taken against the largest value its chain held, not its final value.
+    const std::vector<double> got = from_device_bf16(together, x.size());
+    int failures                  = 0;
+    for (std::size_t k = 0; k < got.size(); ++k) {
+        const double limit = 2e-3 * mixers + 3.95e-3 * mixers * chain[k];
+        const double error = std::abs(got[k] - expected[k]);
+        if (!(error <= limit)) {
+            if (failures < 3) {
+                std::cerr << label << ": element " << k << " is " << got[k] << ", expected " << expected[k]
+                          << " (chain magnitude " << chain[k] << ")\n";
+            }
+            ++failures;
+        }
+    }
+    failures = failures == 0 ? 0 : 1;
     if (columns <= 64 && from_device<std::uint16_t>(together, x.size()) != from_device<std::uint16_t>(alone, x.size())) {
         std::cerr << label << ": columns differ from one-column calls\n";
         ++failures;
