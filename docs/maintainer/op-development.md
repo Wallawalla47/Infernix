@@ -322,10 +322,15 @@ have both a known and an untraced origin. When an object contains a reachable ab
 (and a call's return address). A relative call inside
 the same section uses the encoded target and return address. The checker traces reads in the callee and
 continues in the caller after a verified return. An unresolved control transfer is reported as
-`?control` and always fails. Other origins fail when
-`tools/cuda_stack/pdl_wait_allowlist.json` does not record them.
+`?control` and always fails. Other origins fail when the platform's reviewed list does not record them:
+`tools/cuda_stack/pdl_wait_allowlist.json` on Windows, `tools/cuda_stack/pdl_wait_allowlist_linux.json` on Linux.
+The lists differ because the host ABIs do: MSVC builds pass TMA descriptors through a pointer and GCC builds by
+value, so later parameters sit at other offsets, and the two mangle some kernel names differently (`int64_t`,
+dependent parameter types, internal linkage). A change reviewed on one platform is checked on the other too (on
+Windows, a WSL build of the three libraries).
 A new origin that is an immutable operand (weights, scales, descriptors, host-written ingress) is recorded after
-review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <build-dir>/pdl_wait_objects_Release.txt`;
+review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <build-dir>/pdl_wait_objects_Release.txt`
+(Release, or the build type a single-configuration tree uses), which writes the running platform's list;
 one that a producer writes is a race, fixed by reading it after the wait and dropping its `__restrict__`
 (`0e1c221d`, `0a2e3de5`). The check sees one kernel at a time: whether an allowed origin's writer is safely
 upstream still needs the chain review above, and an untraced load (`?`, in 576 of the 1,688 kernels
