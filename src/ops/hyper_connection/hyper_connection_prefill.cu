@@ -127,6 +127,13 @@ struct HcNormOperands {
 
 constexpr int kNormThreads = 256; // thread x: features [8x, 8x + 8) of every stream
 static_assert(kNormThreads * 8 == kHidden);
+// CTAs an SM the norm is compiled for: unbounded, it took 180 registers, so one CTA (8 warps) an SM ran it at 16.7 %
+// occupancy and 40 % of DRAM bandwidth, 108 us at 4,096 columns (ncu, Qwen4-35B-A3B --a8 routes, 2026-12-06). Registers
+// change no arithmetic (same output bits). hyper_connection_bench at Qwen4-35B-A3B's geometry, 4,096 columns, three
+// rotated runs a call (norm, down and up): the int8 operand (Limbs 1) 250.8 -> 224.0 us at three CTAs (227.5 at two);
+// the BF16 operand (Limbs 0) 272.9 -> 269.8 us at two (271.9 at three).
+template <int Limbs>
+inline constexpr int kNormMinBlocks = Limbs == 0 ? 2 : 3;
 
 // Element i of eight packed BF16 values as FP32 (a BF16 is its FP32's top half).
 __device__ __forceinline__ float bf16_at(const uint4& v, int i) {
@@ -155,7 +162,7 @@ __device__ __forceinline__ unsigned pack2(float a, float b) {
 // thread in stream then feature order, reduced likewise; inject = 2 sigmoid(z / 4)) and the operand from f.
 // InjectKind: 0 none, 1 Q8 rows, 2 BF16 rows. Limbs: 0 BF16 Rn, else the q8-dual-int8 codec's.
 template <class Norm, bool Pending, int InjectKind, int Limbs>
-__global__ __launch_bounds__(kNormThreads) void hc_prefill_norm_kernel(HcNormOperands o) {
+__global__ __launch_bounds__(kNormThreads, kNormMinBlocks<Limbs>) void hc_prefill_norm_kernel(HcNormOperands o) {
     __shared__ float partial[kStreams][kNormThreads / 32];
     __shared__ float dots[kStreams][kNormThreads / 32];
     const int t = static_cast<int>(blockIdx.x), x = static_cast<int>(threadIdx.x), lane = x & 31, warp = x >> 5;
