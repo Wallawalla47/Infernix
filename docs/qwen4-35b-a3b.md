@@ -364,11 +364,11 @@ against the engine before 2026-12-06 was not measured.
   for every value within 2^8 of its group's largest) and each group's exact integer sum times its weight scale added in
   FP32, instead of BF16 MMA over weights rounded to BF16. More precise than the route it replaces (RMS error against
   FP64 sums 0.58-0.92x) and prompts 2.4-3.6 % faster (two windows, INT8 KV, 2026-12-05); every prompt call of those projections takes it whatever its
-  width, so a prompt's bits do not depend on where its calls start. Prompt experts run 16-bit activations by default on
-  the bit-exact artifact (the owner's decision, 2026-12-05; the FP8 artifact's block-FP8 experts take
-  `expert-fp8-pair`, below): every expert of a prompt call on BF16 tensor cores with FP32 sums, one arithmetic at every
-  width, so a prompt token's bits depend on neither the chunk width nor the other tokens routed to its experts; decode
-  and verification keep the exact 16-bit sums. Both NVFP4 artifacts' prompt experts take `expert-a4-residual-3` by
+  width, so a prompt's bits do not depend on where its calls start. The 16-bit prompt experts (`--a16-activations` and
+  `--reproducible`; the bit-exact artifact's default from 2026-12-05 until the three A4 terms below; the FP8 artifact's
+  block-FP8 experts take `expert-fp8-pair`, below) run every expert of a prompt call on BF16 tensor cores with FP32
+  sums, one arithmetic at every width, so a prompt token's bits depend on neither the chunk width nor the other tokens
+  routed to its experts; decode and verification keep the exact 16-bit sums. Both NVFP4 artifacts' prompt experts take `expert-a4-residual-3` by
   default (Dense8 since 2026-12-06, the bit-exact artifact once timed the same day, by the owner's rule: about the 16-bit
   route's quality and faster than the fastest 16-bit route): x and h as three NVFP4 terms each, each term holding what
   the ones before it left, on the FP4 tensor cores. Experts with at most 8 of a call's columns keep 16 bits, so an
@@ -444,11 +444,12 @@ against the engine before 2026-12-06 was not measured.
   | Dense8, `--lossless` | 4.7184 | 0.0176 | 95.1 % |
 
 - `--expert-a4-activations` (opt-in) runs the routed experts' prompt calls W4A4: x and h quantized to NVFP4 with
-  RadixArk's calibrated static input scales, as the checkpoint's ModelOpt export specifies. Decode and verification
-  keep the default's 16-bit experts (since 2026-12-05), so the prompt's state comes from W4A4 and the generated
-  tokens' experts are the default's. W4A4 in every call was measured first and decoded too little faster to keep
-  (decode phase, 16 x (512 + 256) tokens, DFlash2 auto: one lane 0.3-0.6 % slower sampled and level greedy, two lanes
-  about 2 % and four about 4 % faster a round). It is lossier than the 16-bit default: each activation keeps a 1-bit
+  RadixArk's calibrated static input scales, as the checkpoint's ModelOpt export specifies, in place of the default's
+  three A4 terms. Decode and verification keep the default's 16-bit experts (since 2026-12-05), so the prompt's state
+  comes from W4A4 and the generated tokens' experts are the default's. W4A4 in every call was measured first and
+  decoded too little faster to keep (decode phase, 16 x (512 + 256) tokens, DFlash2 auto: one lane 0.3-0.6 % slower
+  sampled and level greedy, two lanes about 2 % and four about 4 % faster a round). It is lossier than the 16-bit
+  prompt experts and the three-term default: each activation keeps a 1-bit
   E2M1 mantissa under its 16-value block's E4M3 scale, and the scales are static and shared by all 256 experts of a
   layer, so an input element above 2,688 times the layer's scale is clipped (about 4.4 to 22 for x across the layers,
   12 to 208 for h). The shared expert stays 16-bit (it is a dense projection). It needs the experts resident in VRAM
@@ -462,8 +463,8 @@ against the engine before 2026-12-06 was not measured.
   the dense projections only (Dense8, INT8 KV, DFlash2 auto, RTX 5090,
   2026-12-05, one build, two runs an arm): prompts pp4096 29,130-29,185 tok/s and pp16384 27,522-27,528, the same as
   with `--a8-activations` added (29,139-29,151 and 27,512-27,547). Before that change, on an earlier build (before the
-  hyper-connection prefill change that made Dense8 prompts about 2 % faster), against the 16-bit
-  default (Dense8, INT8 KV, DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 tok/s and pp16384
+  hyper-connection prefill change that made Dense8 prompts about 2 % faster), against the 16-bit prompt experts,
+  then the default (Dense8, INT8 KV, DFlash2 auto, RTX 5090, 2026-12-05): prompts pp4096 26,162-26,213 tok/s and pp16384
   24,795-24,821 against 21,822-21,876 and 20,972-20,988 (+20 %, +18 %); with `--a8-activations` too 28,604-28,609 and
   27,007-27,027. Decode runs the default's kernels: eight lanes, which barely draft, read the
   same (decode phase of 16 x (512 + 256) tokens: 25.64-25.82 s against 25.67-25.90 s), and with one or two lanes the
@@ -515,8 +516,10 @@ reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-
 `--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (`direction_dim` 2,048)
 inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
 sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
-fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)); no sidecar has been fitted or published for
-it yet. Both run on the FP8 artifact's offloaded experts as on the resident ones: there (2026-12-05) a negligible cut
+fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate,
+fitted on Dense8, is in each of the three Qwen4-35B-A3B repositories (`ablation/refusal-cut-v1-qwen4-35b-a3b/`; its
+fitting and measured refusals are on the model cards). Both run on the FP8 artifact's offloaded experts as on the
+resident ones: there (2026-12-05) a negligible cut
 kept the stock readouts' bits and 32 greedy tokens at 700-3,100-token prompts, a cut of one lane alone moved every
 first-token readout, a strong cut moved decode at least half as much as prefill and kept its bits across prefill-chunk
 splits; the gate cut requests at their user turn by probe and by its decision table, kept a stock request's bits
@@ -538,7 +541,7 @@ measured perplexity and speed are in [Looped Qwen4-35B-A3B](looped-qwen.md#loope
   start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
   E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
   8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
-- LoRA adapters, tree verification and GGUF imports.
+- LoRA adapters, tree verification of neural drafts (`--draft-tree-nodes`; the start refuses it) and GGUF imports.
 
 ## Performance
 
