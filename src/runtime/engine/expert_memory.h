@@ -114,7 +114,9 @@ void reserve_expert_working_set(const EngineOptions& options, const expert_offlo
 
 // The VRAM check before the weights are read: `fixed` (the dense weights and the Program's fixed
 // allocations) and the graph reserve for `graphs` executables must leave the expert cache room for
-// at least one frame of `frame_bytes`. size_expert_vram returns the sizing and, when they do not,
+// at least one frame of `frame_bytes`. `elastic`: the expert cache's pool is elastic (an offloaded start on a
+// VMM-capable device with the VRAM monitor on), so the graph reserve and the display headroom are an elastic pool's,
+// as the Program sizes its frames (expert_frame_demand). size_expert_vram returns the sizing and, when they do not,
 // the refusal naming `model` and `contributors`; check_expert_vram throws it (std::runtime_error)
 // and warns of fewer than kFewExpertFrames frames.
 struct ExpertVramCheck {
@@ -123,12 +125,13 @@ struct ExpertVramCheck {
 };
 [[nodiscard]] ExpertVramCheck size_expert_vram(const EngineOptions& options, const std::string& model,
                                                const VramSnapshot& before, std::uint64_t fixed, std::uint32_t graphs,
-                                               std::uint64_t frame_bytes, std::uint32_t max_frames,
+                                               std::uint64_t frame_bytes, std::uint32_t max_frames, bool elastic,
                                                const std::string& contributors);
 [[nodiscard]] expert_offload::VramSizing check_expert_vram(const EngineOptions& options, const std::string& model,
                                                            const VramSnapshot& before, std::uint64_t fixed,
                                                            std::uint32_t graphs, std::uint64_t frame_bytes,
-                                                           std::uint32_t max_frames, const std::string& contributors);
+                                                           std::uint32_t max_frames, bool elastic,
+                                                           const std::string& contributors);
 
 // An Engine diagnostic, or stderr (Info and above) without an observer.
 void report_engine(const EngineOptions& options, DiagnosticLevel level, const std::string& text);

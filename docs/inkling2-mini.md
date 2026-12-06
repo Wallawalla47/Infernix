@@ -399,7 +399,8 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
   the first token instead of 1.2-7.1 s), and a later prompt that diverges where an earlier one did
   resumes there (a second question 187 ms instead of 1.2 s; four after it 185-745 ms).
   `--kv-capacity` then defaults to `auto`. An explicit
-  `--kv-capacity N` must hold `--max-context`, and caps `--max-context auto`. Queued and paused
+  `--kv-capacity N` must hold `--max-context`, and caps `--max-context auto`, which then counts that whole pool (a
+  pool that does not fit leaves no context, and the start and `--plan` refuse it). Queued and paused
   requests' resume points are evicted last (`--no-queue-holds` turns that off). `--prefix-cache-file` keeps
   it across restarts, and `--ssd-context-gib` with `--ssd-context-dir` adds an SSD tier. Details:
   [Inkling 2's prefix cache](serving.md#inkling-2s-prefix-cache).

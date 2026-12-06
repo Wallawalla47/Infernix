@@ -983,6 +983,13 @@ int main() {
             too_big.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(8U * 262144U);
             const infernix::EnginePlan refused = infernix::Engine::plan(too_big);
             require(!refused.fits && !refused.error.empty(), "plan: eight lanes of 262,144 tokens were reported to fit");
+            // --max-context auto beside that explicit pool: the start allocates the whole pool whatever the context,
+            // so no context fits (a context sized against one lane's pool was reported, which the start then refused).
+            infernix::EngineOptions auto_big = too_big;
+            auto_big.max_context_auto        = true;
+            const infernix::EnginePlan auto_refused = infernix::Engine::plan(auto_big);
+            require(!auto_refused.fits && !auto_refused.max_context,
+                    "plan: --max-context auto found a context beside an explicit KV pool that does not fit");
             std::cout << "plan: fits with " << (plan.vram.left_bytes >> 20U) << " MiB left; eight 262K lanes refused: "
                       << refused.error << '\n';
         }

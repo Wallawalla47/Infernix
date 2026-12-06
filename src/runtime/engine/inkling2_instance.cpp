@@ -597,10 +597,11 @@ Inkling2Instance::~Inkling2Instance() = default;
 
 namespace {
 
-// The largest context one request may hold: the KV pool of that one context fits beside the weights in `free_bytes`
-// less the display headroom (the --max-concurrency lanes share the pool, so a lone request may fill it), up to the
-// model's positions and an explicit --kv-capacity, on the 64-position page grid; empty when none fits. `vision_host`: the
-// tower's pinned groups, as the Program plans them.
+// The largest context one request may hold: the KV pool of that one context (an explicit --kv-capacity's pool, which
+// the start allocates whatever the context: pool_pages) fits beside the weights in `free_bytes` less the display
+// headroom (the --max-concurrency lanes share the pool, so a lone request may fill it), up to the model's positions
+// and an explicit --kv-capacity, on the 64-position page grid; empty when none fits. `vision_host`: the tower's pinned
+// groups, as the Program plans them.
 std::optional<std::uint32_t> largest_context(const EngineOptions& options, const models::inkling2::Config& config,
                                              const models::inkling2::VisionHostWeights* vision_host,
                                              std::uint32_t lora_rank, std::uint64_t free_bytes, std::uint64_t headroom) {
@@ -609,6 +610,9 @@ std::optional<std::uint32_t> largest_context(const EngineOptions& options, const
         trial.max_context                        = context;
         models::inkling2::ProgramOptions program = program_options(trial, lora_rank);
         program.vision_host                      = vision_host;
+        if (options.kv_capacity.mode == KvCapacityMode::Explicit && !program.causal_scoring) {
+            program.kv_pages = pool_pages(trial, program, config, free_bytes, headroom);
+        }
         return models::inkling2::Program::plan_device(program, config).fixed_bytes() + headroom <= free_bytes;
     };
     std::uint32_t upper = config.text.max_position_embeddings;

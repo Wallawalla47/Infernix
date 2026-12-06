@@ -156,9 +156,10 @@ void reserve_expert_working_set(const EngineOptions& options, const expert_offlo
 
 ExpertVramCheck size_expert_vram(const EngineOptions& options, const std::string& model, const VramSnapshot& before,
                                  std::uint64_t fixed, std::uint32_t graphs, std::uint64_t frame_bytes,
-                                 std::uint32_t max_frames, const std::string& contributors) {
+                                 std::uint32_t max_frames, bool elastic, const std::string& contributors) {
     expert_offload::VramDemand demand;
     demand.headroom    = options.vram_headroom_bytes;
+    demand.elastic     = elastic;
     demand.graphs      = graphs;
     demand.fixed       = fixed;
     demand.frame_bytes = frame_bytes; // an average frame of the per-size pools
@@ -179,9 +180,10 @@ ExpertVramCheck size_expert_vram(const EngineOptions& options, const std::string
 
 expert_offload::VramSizing check_expert_vram(const EngineOptions& options, const std::string& model,
                                              const VramSnapshot& before, std::uint64_t fixed, std::uint32_t graphs,
-                                             std::uint64_t frame_bytes, std::uint32_t max_frames,
+                                             std::uint64_t frame_bytes, std::uint32_t max_frames, bool elastic,
                                              const std::string& contributors) {
-    ExpertVramCheck sized = size_expert_vram(options, model, before, fixed, graphs, frame_bytes, max_frames, contributors);
+    ExpertVramCheck sized =
+        size_expert_vram(options, model, before, fixed, graphs, frame_bytes, max_frames, elastic, contributors);
     if (!sized.refusal.empty()) { throw std::runtime_error(sized.refusal); }
     const auto& check = sized.sizing;
     if (check.frames < kFewExpertFrames) {

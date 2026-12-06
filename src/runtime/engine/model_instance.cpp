@@ -1252,8 +1252,11 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         dense_bytes               = plan_only ? planned_weights
                                               : plan.materialization().device_capacity_bytes + plan.draft_device_bytes();
         const VramSnapshot before = spill_source->query();
-        const std::uint64_t headroom =
-            runtime::expert_offload::display_headroom(before.display, false, options.vram_headroom_bytes);
+        // The headroom the expert frames leave (ExpertOffload::frame_demand): an elastic pool's on a VMM-capable
+        // device with the VRAM monitor on, as estimate_offloaded_frames takes it.
+        const std::uint64_t headroom = runtime::expert_offload::display_headroom(
+            before.display, offload_options->engine.vram_monitor && VmmArena::supported(device.device),
+            options.vram_headroom_bytes);
         if (dense_bytes + headroom > before.device_free) {
             std::string refusal = "the model's dense weights (" + std::to_string(dense_bytes >> 20) +
                                   " MiB) do not fit in the free device memory (" +
