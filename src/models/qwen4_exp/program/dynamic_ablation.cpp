@@ -50,7 +50,7 @@ void ProgramImpl::init_ablation(std::uint64_t& allocated) {
     }
     if (!parameters_.ablate || gate_->direction.size() != gate_->layers.size() * c_.hidden_size ||
         gate_->weights.size() != gate_->layers.size() ||
-        std::any_of(gate_->layers.begin(), gate_->layers.end(), [&](std::uint32_t l) { return l >= c_.num_hidden_layers; })) {
+        std::any_of(gate_->layers.begin(), gate_->layers.end(), [&](std::uint32_t l) { return l >= c_.stored_layers(); })) {
         throw std::logic_error("Qwen4Exp: --dynamic-ablation's gate does not match the model");
     }
     allocate(gate_lanes_, plan_.gate_lanes, allocated);
@@ -212,8 +212,9 @@ void ProgramImpl::ablation_fit_call(Lane& lane) {
 
 void ProgramImpl::ablation_arm(execution::ForwardBatch& batch) {
     if (gate_probe_columns_.empty()) { return; }
-    const auto L = static_cast<std::int32_t>(c_.num_hidden_layers);
-    gate_probe_rows_.assign(c_.num_hidden_layers, 0);
+    // A row a stored layer: with a loop adapter a core layer's is its last pass's output (Forward::capture_hidden).
+    const auto L = static_cast<std::int32_t>(c_.stored_layers());
+    gate_probe_rows_.assign(c_.stored_layers(), 0);
     batch.hidden_out     = Tensor(gate_probe_.p, DType::BF16,
                                   {static_cast<std::int32_t>(c_.hidden_size), L * static_cast<std::int32_t>(gate_probe_columns_.size())});
     batch.hidden_columns = gate_probe_columns_;
@@ -228,7 +229,7 @@ bool ProgramImpl::ablation_decide(Lane& lane, std::uint32_t index) {
     if (std::any_of(gate_probe_rows_.begin(), gate_probe_rows_.end(), [](std::uint8_t r) { return r != 1; })) {
         throw std::logic_error("Qwen4Exp: the gate probe's rows were not captured once per layer");
     }
-    const std::size_t H = c_.hidden_size, L = c_.num_hidden_layers;
+    const std::size_t H = c_.hidden_size, L = c_.stored_layers();
     CUDA_CHECK(cudaMemcpyAsync(gate_probe_host_.data(), gate_probe_.p, 2 * H * L * n, cudaMemcpyDeviceToHost,
                                device_.stream));
     {

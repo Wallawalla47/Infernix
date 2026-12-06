@@ -1018,7 +1018,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         const auto refused = [&](const std::string& why) {
             throw ArtifactError("loop adapter " + options.loop_adapter.string() + " is refused: " + why);
         };
-        if (!options.ablate.empty()) { refused("--ablate and --loop-adapter cannot be combined"); }
         if (options.lossless || options.reference) { refused("the lossless and reference routes take no loop adapter"); }
         // Every expert placement serves the visits as it serves the stored layers: a core layer's visits read its banks
         // through the same tables (the Program's residency, tiers and CPU service index stored layers).
@@ -1039,6 +1038,14 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             adapter.config.prompt_split = true;
         }
         apply_loop(out->config.text, adapter);
+        if (!options.ablate.empty() && out->config.text.loops()) {
+            // --ablate with the loop: the sidecar's layers are the stored layers, and a core layer runs once a pass, so
+            // its alphas may be one per pass (a number cuts every pass). Bound again against the passes.
+            std::vector<std::uint32_t> passes(out->config.text.stored_layers(), 0);
+            for (const LoopVisit& visit : out->config.text.loop->visits) { ++passes.at(visit.layer); }
+            out->ablate = bind_ablate(options.ablate, out->config.text.stored_layers(), out->config.text.hidden_size,
+                                      passes);
+        }
         out->loop = std::move(adapter);
     }
     out->info.name       = reader.directory().metadata.value(

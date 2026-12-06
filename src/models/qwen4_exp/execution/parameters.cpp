@@ -577,7 +577,15 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
             }
         }
     }
-    ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+    if (c.loops()) {
+        // With a loop adapter the forward's layers are the visits: each cuts with its stored layer's alpha for its pass.
+        std::vector<AblateVisit> visits;
+        visits.reserve(c.loop->visits.size());
+        for (const LoopVisit& visit : c.loop->visits) { visits.push_back({.layer = visit.layer, .pass = visit.pass}); }
+        ablate = prepare_ablate(source.ablate(), c.stored_layers(), c.hidden_size, visits); // nullopt without --ablate
+    } else {
+        ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+    }
     // Last: every step above reads each stored layer once (the repacks rewrite weights in place).
     prepare_loop();
 }
