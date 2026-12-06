@@ -141,10 +141,14 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
 // counts it. `elastic`: the expert cache's pool is elastic, so the reserve and headroom are an elastic pool's, as the
 // start's check and the Program's frames take them. Resident experts have no expert cache: the plan reports none
 // (null), as the start sizes none.
+std::uint64_t resident_vision_window(const models::qwen4_exp::LoadPlan& plan, std::uint32_t max_context);
+
 void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
-                        const models::qwen4_exp::ProgramOptions& program_options, const models::qwen4_exp::Config& config,
-                        std::uint32_t public_tokens, std::uint64_t dense, std::uint64_t adapter, bool elastic,
-                        const VramSnapshot& before, const std::string& label) {
+                        const models::qwen4_exp::ProgramOptions& program_options, const models::qwen4_exp::LoadPlan& load,
+                        std::uint64_t dense, std::uint64_t adapter, bool elastic, const VramSnapshot& before,
+                        const std::string& label) {
+    const models::qwen4_exp::Config& config = load.config();
+    const std::uint32_t public_tokens       = load.public_token_count();
     const auto device_plan = models::qwen4_exp::Program::plan_device(program_options, config, public_tokens);
     const ExpertVramCheck check =
         size_expert_vram(options, label, before, dense + adapter + device_plan.fixed_bytes(),
@@ -180,6 +184,8 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
         models::qwen4_exp::ProgramOptions trial = program_options;
         trial.max_context                       = context;
         if (kv_follows) { trial.kv_capacity_tokens = context; }
+        // A resident Program's vision window grows with the context below 32,768 tokens, as the start sizes it.
+        if (program_options.resident_experts) { trial.resident_vision_window_bytes = resident_vision_window(load, context); }
         const auto trial_plan = models::qwen4_exp::Program::plan_device(trial, config, public_tokens);
         return size_expert_vram(options, label, before, dense + adapter + trial_plan.fixed_bytes(),
                                 trial_plan.graph_bound, trial_plan.expert_frame_bytes, trial_plan.max_frames, elastic, {})
@@ -801,7 +807,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     const ExpertRamPlan ram = plan_expert_ram(options, demand, snapshot);
     if (!plan_only) { reserve_expert_working_set(options, ram.demand); }
     const bool tier         = ram.tier;
-    if (tier) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(true)); }
+    if (tier) {
+        plan = models::qwen4_exp::plan_load(reader, qwen4_load(true));
+        // The gate lived in the replaced plan's sidecar: this plan's holds the same one.
+        if (program_options.ablation_gate != nullptr) { program_options.ablation_gate = &*plan.ablate()->sidecar.gate; }
+    }
     plan.set_host_reserve(options.ram_free_bytes, demand.later_pinned);
     program_options.ngram_in_ram = ngram_in_ram;
     if (!options.expert_stripe_path.empty()) {
@@ -926,8 +936,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                                                    : models::qwen4_exp::NgramVolume::cache_bytes(table);
         planned_ram.ngram_residency = ngram_in_ram ? NgramResidency::Ram : NgramResidency::Volume;
         plan_ram_totals(*planned, ram.ledger.planned + ram.ledger.expert_ram);
-        plan_device_memory(*planned, options, program_options, plan.config(), plan.public_token_count(), dense, adapter,
-                           elastic_frames, before, label);
+        plan_device_memory(*planned, options, program_options, plan, dense, adapter, elastic_frames, before, label);
         // A start meets the pinned block's check in the load, after the VRAM check.
         if (std::string shortfall = artifact::pinned_shortfall(plan.materialization(), available_host_memory_bytes());
             !shortfall.empty()) {
