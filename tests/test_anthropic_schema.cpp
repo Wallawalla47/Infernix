@@ -12,6 +12,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -2550,6 +2551,19 @@ int test_multi_round_cache_creation() {
     const GenerationOutcome filled = combine_round_outcomes(filled_rounds, c);
     failures += check(filled.prefilled_tokens == 1380 + 40 + 25 && filled.ablated,
                       "server tool rounds did not sum their prefilled tokens or keep the cut");
+    // --dynamic-ablation on: the response's gate decision is every generation's, not the last one's: a stock first
+    // round, a cut second (its turn), a stock last round with no finite score.
+    a.ablation_gate = infernix::AblationGateDecision{.score = 0.2, .threshold = 0.5, .cut = false};
+    b.ablation_gate = infernix::AblationGateDecision{
+        .score = 0.7, .threshold = 0.5, .cut = true, .cut_prefill_tokens = 30, .stock_prefill_tokens = 10, .turn = 1};
+    c.ablation_gate = infernix::AblationGateDecision{
+        .score = std::numeric_limits<double>::quiet_NaN(), .threshold = 0.5, .cut = false, .turn = std::nullopt};
+    const std::vector<ServerToolRound> gated_rounds{ServerToolRound{.outcome = a}, ServerToolRound{.outcome = b}};
+    const GenerationOutcome gated = combine_round_outcomes(gated_rounds, c);
+    failures += check(gated.ablation_gate && gated.ablation_gate->cut && gated.ablation_gate->score == 0.7 &&
+                          gated.ablation_gate->threshold == 0.5 && gated.ablation_gate->cut_prefill_tokens == 30 &&
+                          gated.ablation_gate->stock_prefill_tokens == 10 && gated.ablation_gate->turn == 1U,
+                      "server tool rounds kept only the last generation's ablation gate decision");
     return failures;
 }
 

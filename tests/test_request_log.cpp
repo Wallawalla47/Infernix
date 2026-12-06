@@ -84,6 +84,7 @@ int main() {
     options.allow_prefix_reuse             = true;
     options.preserve_thinking              = true;
     options.default_thinking_budget        = 512;
+    options.max_thinking_budget            = 2048;
     options.sampling_overrides.temperature = 0.6F;
     options.startup_argv = {"infernix-serve", options.artifact_path, "--api-key", "<redacted>"};
 
@@ -203,6 +204,8 @@ int main() {
                       "server_start did not record the thinking answer room");
     failures += check(server.at("server").at("default_thinking_budget") == 512,
                       "server thinking budget missing");
+    failures += check(server.at("server").at("max_thinking_budget") == 2048,
+                      "server_start did not record --max-thinking-budget");
     failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
     failures += check(server.at("engine").at("logits_dtype") == "fp32", "logits dtype missing");
     failures += check(server.at("engine").at("kv_window_cache") == "auto", "the windows' KV format missing");

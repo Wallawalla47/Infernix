@@ -1,6 +1,8 @@
 #include "serve/server_tools.h"
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <utility>
 
 namespace infernix::serve {
@@ -17,6 +19,25 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
     const auto add_counts = [](std::vector<std::uint64_t>& into, const std::vector<std::uint64_t>& from) {
         if (into.size() < from.size()) { into.resize(from.size()); }
         for (std::size_t i = 0; i < from.size(); ++i) { into[i] += from[i]; }
+    };
+    // --dynamic-ablation on: every generation's prompt passed the gate, so the response's decision is theirs together:
+    // cut when any ran cut (its first cutting turn), the highest finite score, each generation's prefill passes summed;
+    // the threshold is the server's for the request's thinking mode, the same in each.
+    std::optional<infernix::AblationGateDecision> gate;
+    const auto fold_gate = [&gate](const std::optional<infernix::AblationGateDecision>& round) {
+        if (!round) { return; }
+        if (!gate) {
+            gate = round;
+            return;
+        }
+        if (std::isnan(gate->score) || round->score > gate->score) { gate->score = round->score; }
+        gate->threshold = round->threshold;
+        gate->cut_prefill_tokens += round->cut_prefill_tokens;
+        gate->stock_prefill_tokens += round->stock_prefill_tokens;
+        if (!gate->cut && round->cut) {
+            gate->cut  = true;
+            gate->turn = round->turn;
+        }
     };
     for (const ServerToolRound& round : rounds) {
         const GenerationOutcome& earlier = round.outcome;
@@ -46,6 +67,7 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
         total.computed_prefill_tokens += earlier.computed_prefill_tokens;
         total.prefilled_tokens += earlier.prefilled_tokens;
         total.ablated = total.ablated || earlier.ablated;
+        fold_gate(earlier.ablation_gate);
         total.timings.prepare_seconds += earlier.timings.prepare_seconds;
         total.timings.vision_seconds += earlier.timings.vision_seconds;
         total.timings.prefill_seconds += earlier.timings.prefill_seconds;
@@ -90,6 +112,8 @@ GenerationOutcome combine_round_outcomes(std::span<const ServerToolRound> rounds
             cache.decode_hits += earlier.expert_cache->decode_hits;
         }
     }
+    fold_gate(total.ablation_gate);
+    total.ablation_gate = gate;
     // The response's first token came from the first generation.
     total.timings.first_token_seconds = rounds.front().outcome.timings.first_token_seconds;
     generated.insert(generated.end(), total.generated_token_ids.begin(),
