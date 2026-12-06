@@ -270,7 +270,10 @@ to 16 columns, the routers keep their one-row-a-warp mapping, the hyper-connecti
 weights once, and the per-layer embedding projection takes tensor-core tiles past 8 columns, prompt chunks included
 (a 512-token chunk's call 904 -> 103 us; prefill end to end not measured). That projection's tiles round differently,
 so greedy output differs from the engine before (the FP8 artifact's plain decoding on 15 of 16 segments; the
-bit-exact artifact runs the same projection, not measured; Dense8 stores it in Q8); the other steps keep every bit. With the exclusive expert layout (RAM holds every expert VRAM does not; the default where it fits, as
+bit-exact artifact runs the same projection, not measured; Dense8 stores it in Q8); the other steps keep every bit.
+`--reproducible` takes the same tiles in its prompt chunks, so its prompt bits change too (its outputs not measured);
+it stays deterministic and request-invariant, and its decode and verification calls, at most 8 columns a row, keep
+theirs. With the exclusive expert layout (RAM holds every expert VRAM does not; the default where it fits, as
 in the Run command) the staging also covers the rows rounds' verify calls, which then keep the fork route, and rounds
 of eight requests draft. Each step against the one before it on one build (the same workload, wall seconds for the
 4,096 tokens, A B B A, temporary switches for the arms):

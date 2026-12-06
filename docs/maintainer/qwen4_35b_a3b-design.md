@@ -393,7 +393,10 @@ Outside Phase A:
     registered BF16 schedules past 8 columns, prompts included (9-16 columns 72-111 -> 31 us, 512 904 -> 103, 4,096
     6,623 -> 792; oracle-checked, but other bits on the default route there: plain greedy decoding on the FP8 artifact
     gave other tokens than the engine before on 15 of 16 segments, and a build with only this shape entry reverted
-    gave the engine before's tokens on all 16, so the other changes leave them unchanged), and the hyper-connection
+    gave the engine before's tokens on all 16, so the other changes leave them unchanged; the policy is the
+    artifact's A16Only on every route, so the reproducible route's prompt chunks change bits too, while its decode and
+    verification calls, at most 8 columns a row, keep the skinny GEMV, and it stays request-invariant: its
+    reproducible digest not run), and the hyper-connection
     up kernel divides by multiply-high and, at rank 256, widens its weights once (2.4-7.3 %
     a call at 2-16 columns, the same hashes). Staging is sized by `DeviceLayout::fork_columns`: with no SSD tier or
     the exclusive layout's, a rows round's verify call within the bank's widest narrow call keeps the fork route (112

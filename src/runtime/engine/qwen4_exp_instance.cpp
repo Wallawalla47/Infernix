@@ -470,7 +470,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     }
     // The speculative rounds of several rows size the verification buffers (verify_rows, verify_columns), so the
     // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and DFlash2's
-    // rounds of several rows (dflash2-rows: up to four rows with resident experts, seven with offloaded ones).
+    // rounds of several rows (dflash2-rows: up to four rows with resident experts, seven with offloaded ones, or eight
+    // where the bank's 16-column narrow calls keep the fork route: DeviceLayout::fork_columns).
     program_options.pair_speculation = fast.selected(FastPath::AdaptiveSpeculation) || fast.selected(FastPath::DFlash2Pairs);
     program_options.row_speculation  = fast.selected(FastPath::DFlash2Rows);
     program_options.causal_scoring  = options.purpose == EnginePurpose::CausalScoring;
