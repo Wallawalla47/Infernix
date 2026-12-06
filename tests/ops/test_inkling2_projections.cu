@@ -608,9 +608,11 @@ void run_case(const Case& c, int columns, std::uint32_t seed, bool packed) {
 }
 
 // Halved inputs (ProjectionArgs::x_tail; the sliding visits' gate downs [64, 4608] x 3, whose inputs share their first half): the same
-// bits as whole [T][K] inputs, at widths of every wide tile shape of few rows.
-void run_halves(int columns, std::uint32_t seed) {
-    constexpr int kK = 4608, kRows = 64, kHalf = kK / 2;
+// bits as whole [T][K] inputs, at widths of every wide tile shape of few rows. kK 384 (an odd multiple of 128): halves of 192, not whole
+// 128-wide K tiles, so calls of at most 256 columns take a 64-wide schedule instead of the 128-wide one.
+void run_halves(int columns, std::uint32_t seed, int kK = 4608) {
+    constexpr int kRows = 64;
+    const int kHalf     = kK / 2;
     std::mt19937 gen(seed);
     const auto head = random_bf16(static_cast<std::size_t>(columns) * kHalf, 1.0F, gen);
     ik::ProjectionArgs whole, halved;
@@ -660,7 +662,8 @@ void run_halves(int columns, std::uint32_t seed) {
         cuda_check(cudaMemcpy(b.data(), outs[static_cast<std::size_t>(2 * i + 1)], b.size() * 2, cudaMemcpyDeviceToHost), "download");
         for (std::size_t j = 0; j < a.size(); ++j) { differ += a[j] != b[j] ? 1 : 0; }
     }
-    std::printf("%-44s MMA  T = %4d: %ld of %d outputs differ from whole inputs\n", "gate downs [64, 4608] x 3, halved inputs", columns, differ,
+    std::printf("%-44s MMA  T = %4d: %ld of %d outputs differ from whole inputs\n",
+                kK == 4608 ? "gate downs [64, 4608] x 3, halved inputs" : "[64, 384] x 3, halved inputs", columns, differ,
                 3 * columns * kRows);
     if (differ != 0) { ++g_failures; }
     for (void* p : frees) { cudaFree(p); }
@@ -714,6 +717,7 @@ INFERNIX_OP_TEST(inkling2_projections) {
     // stages of 128), W_o in 96 x 96 where its CTAs fill fewer waves, few-row matrices in 16-column tiles (up to 2,048 columns) and 64-column ones above.
     for (const int columns : {1024, 3072, 3968, 4032, 4096, 8191}) { run_mma(cases[3], columns, seed++); }
     for (const int columns : {17, 64, 128, 200, 256, 257, 512, 1024, 4032, 8191}) { run_halves(columns, seed++); }
+    for (const int columns : {64, 256, 257}) { run_halves(columns, seed++, 384); }
     for (const auto& c : mma_cases) {
         for (const int columns : {1, 3, 16, 17, 40, 300, 2048, 64, 128, 129, 200, 256, 257, 1024}) { run_mma(c, columns, seed++); }
         // The decode-width MMA arithmetic (projections_dmma) at decode and verify widths.

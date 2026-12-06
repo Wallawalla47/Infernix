@@ -402,7 +402,9 @@ void launch_shape(const MmaParams& p, bool small, cudaStream_t stream, std::int3
         tiles_out   = tiles_for(Sched::kBlockRows, q);
         if constexpr (!Q8) {
             const bool halves = p.seg[0].x_tail != nullptr;
-            if (a.columns <= kFewColumns && a.k % 128 == 0) {
+            // Few's K tiles are 128 wide, and a halved input's halves must be whole tiles: K a multiple of 256 there
+            // (the other schedules' 64-wide tiles take every halved K the check admits, a multiple of 128).
+            if (a.columns <= kFewColumns && a.k % (halves ? 256 : 128) == 0) {
                 using Few = Schedule<64, 16, 16, 16, 3, 2, 128>;
                 halves ? launch<Few, Out, Q8, true>(q, tiles_out, stream) : launch<Few, Out, Q8>(q, tiles_out, stream);
                 return;
