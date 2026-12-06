@@ -173,13 +173,21 @@ void screened_text_head_logits(const Parameters& parameters, const Tensor& x, Te
 }
 
 // The shared expert's SiLU(gate) * up: one fused call for Q8 weights (gate and up stay FP32); BF16
-// weights (recipe A) project, split and multiply.
+// weights (recipe A) project, split and multiply, as do Q8 weights on the 8-bit dense prompt route.
 template <class A>
 void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out, A& work, cudaStream_t s,
                    ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
     // Q8 (Dense8) at every width; BF16 (the bit-exact artifact) on its register-streamed route at decode
-    // and verification widths, the tuned GEMM then SwiGLU beyond.
-    if (gate_up.weight.qtype == QType::Q8_G32_FP16 || (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16)) {
+    // and verification widths, the tuned GEMM then SwiGLU beyond. Under the 8-bit dense prompt route (Q8Int8:
+    // --a8-activations, --expert-a4-activations) a prompt call's Q8 gate/up projects on int8 tensor cores like the
+    // other dense projections, then SwiGLU from BF16 gate and up (the routed experts' boundary): the fused BF16-rate
+    // call took 123 us a layer at 4,096 columns (nsys 2026-12-06).
+    // Every width of such a call, as the route's other projections (Q8Int8 is a prompt call's route only): a column's
+    // bits do not depend on the call's width.
+    const bool int8_prompt =
+        gate_up.weight.qtype == QType::Q8_G32_FP16 && ops::has_route(routes, ops::LinearRoutes::Q8Int8);
+    if (!int8_prompt &&
+        (gate_up.weight.qtype == QType::Q8_G32_FP16 || (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) {
         if constexpr (kRuns<A>) {
             ops::linear_swiglu(x, gate_up.weight, out, gate_up.policy, work, s);
         } else {
@@ -1694,6 +1702,10 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     }
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr &&
                       (!p.index_projection || (p.index_projection->is_ggml() && p.index_projection->input_perm == nullptr));
+    // A prompt call on the 8-bit dense route reads the BF16 parent's Q8 copy (Parameters' prompt_q8).
+    const LinearParameters& parent = p.prompt_projection && ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8)
+                                         ? *p.prompt_projection
+                                         : p.projection;
     Tensor qf = q.view({QW, T}), kf = k.view({KW, T}), vf = v.view({KW, T}), iqf = iq.view({IH * ID, T});
     // linear_qsa_group_supported reads its parts' data, which a plan's tensors do not have (with_data).
     const std::array<Tensor, 6> group_parts{with_data(qf),  with_data(gate), with_data(kf),
@@ -1718,26 +1730,27 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
         } else {
             project_ggml_split(x, segments, bounds, parts, ws, s, dense_routes());
         }
-    } else if (!p.index_projection && !p.projection.is_ggml() &&
-               ops::linear_qsa_group_supported(p.projection.weight,
+    } else if (!p.index_projection && !parent.is_ggml() &&
+               ops::linear_qsa_group_supported(parent.weight,
                                                std::array<const Tensor*, 6>{&group_parts[0], &group_parts[1],
                                                                             &group_parts[2], &group_parts[3],
                                                                             &group_parts[4], &group_parts[5]}
                                                    .data(),
-                                               p.projection.policy)) {
+                                               parent.policy)) {
         // The [13952,2560] parent writes its six parts directly (linear's bits), with no [13952,T] intermediate
         // and no split_rows copy (candidates §7 D7: FP4-Local pp32768 / pp65536 +0.7 / +0.6 %, Dense8 flat, 2026-10-28).
         if constexpr (kRuns<A>) {
             Tensor* parts[] = {&qf, &gate, &kf, &vf, &iqf, &ik};
-            ops::linear_qsa_group(x, p.projection.weight, parts, p.projection.policy, ws, s, dense_routes());
+            ops::linear_qsa_group(x, parent.weight, parts, parent.policy, ws, s, dense_routes());
         } else {
-            // linear_qsa_group's workspace is linear's for the parent problem.
-            plan_scratch(ws, ops::linear_workspace_capacity_bytes(p.projection.weight.qtype, p.projection.weight.n,
-                                                                  p.projection.weight.k, p.projection.policy, T, T));
+            // linear_qsa_group's workspace is linear's for the parent problem (with the route's encoded activations).
+            plan_scratch(ws, ops::linear_workspace_capacity_bytes(parent.weight.qtype, parent.weight.n,
+                                                                  parent.weight.k, parent.policy, T, T,
+                                                                  dense_routes()));
         }
     } else {
         Tensor projected = ws.alloc(DType::BF16, {2 * QW + 2 * KW + (p.index_projection ? 0 : index_rows), T});
-        project(x, p.projection, projected, ws, s, dense_routes());
+        project(x, parent, projected, ws, s, dense_routes());
         if (p.index_projection) {
             Tensor indexed = ws.alloc(DType::BF16, {index_rows, T});
             project(x, *p.index_projection, indexed, ws, s);

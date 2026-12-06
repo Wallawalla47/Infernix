@@ -3,6 +3,7 @@
 #include "core/ggml_format.h"
 #include "core/weight_view.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/q8_g32.h"
 
 #include <cuda_runtime.h>
 
@@ -129,6 +130,7 @@ public:
         const bool joined = one_parent({a.query, a.gate, a.key, a.value, a.index_query, a.index_key});
         AttentionParameters out{joined ? linear({a.query, a.gate, a.key, a.value, a.index_query, a.index_key})
                                        : linear({a.query, a.gate, a.key, a.value}),
+                                std::nullopt,
                                 std::nullopt,
                                 tensor(a.query_norm),
                                 tensor(a.key_norm),
@@ -294,7 +296,7 @@ private:
 
 } // namespace
 
-Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
+Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(source) {
     const Prepare prepare(source);
     const auto& w = source.weights();
     const auto& c = source.config().text;
@@ -507,6 +509,35 @@ Parameters::Parameters(const Model& source, bool hc_q8) : model(source) {
         vision = with_context("vision", [&] { return prepare.vision(*w.vision); });
         if (vision->merger_fc2.weight.n != static_cast<std::int32_t>(model.config().text.hidden_size)) {
             throw std::invalid_argument("Qwen4Exp vision: the merger's output width differs from the text hidden size");
+        }
+    }
+    // prompt_q8: on an artifact whose GDN projections are Q8 (Dense8), the attention blocks' BF16 parents get a Q8 copy
+    // for the 8-bit dense prompt route, which reads Q8 matrices on int8 tensor cores. Dense8 keeps Qwen4-35B-A3B's QSA
+    // parent [9856, 2048] in BF16, the one dense projection that route left on the BF16 tensor cores: 745 us a
+    // 4,096-column call against the int8 route's ~540 us at the larger [12288, 2048] (nsys 2026-12-06).
+    const bool q8_dense = std::any_of(layers.begin(), layers.end(), [](const BlockParameters& block) {
+        const auto* gdn = std::get_if<GdnParameters>(&block.mixer);
+        return gdn != nullptr && gdn->projection.weight.qtype == QType::Q8_G32_FP16;
+    });
+    if (prompt_q8 && q8_dense) {
+        for (auto& block : layers) {
+            auto* attention = std::get_if<AttentionParameters>(&block.mixer);
+            if (attention == nullptr || attention->index_projection || attention->projection.is_ggml() ||
+                !ops::q8_g32_quantizable(attention->projection.weight)) {
+                continue;
+            }
+            const Weight& bf16 = attention->projection.weight;
+            DeviceBuffer& copy = prompt_q8_.emplace_back(ops::q8_g32_bytes(bf16.n, bf16.k));
+            auto* codes        = static_cast<std::uint8_t*>(copy.p);
+            auto* scales       = codes + static_cast<std::size_t>(bf16.n) * ops::q8_g32_padded_columns(bf16.k);
+            attention->prompt_projection =
+                LinearParameters{.weight = ops::quantize_bf16_q8_g32(bf16, codes, scales, nullptr),
+                                 .policy = attention->projection.policy};
+            ++prompt_q8_copies;
+            prompt_q8_bytes += copy.bytes;
+        }
+        if (prompt_q8_copies > 0 && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            throw std::runtime_error("Qwen4Exp: the attention parents' Q8 prompt copies failed");
         }
     }
     // Only a GGUF import's (its dense projections are ggml blocks) hyper-connection matrices are repacked: the 8-bit

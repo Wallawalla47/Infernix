@@ -105,7 +105,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         // q8-dual-int8 / a8-activations: an admitted problem's activations encoded in the workspace, any width.
         if (const int limbs = detail::q8_dual_int8_limbs(routes);
             limbs != 0 && workspace != nullptr && !column_invariant(policy) &&
-            detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1])) {
+            detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs)) {
             detail::q8_dual_int8_linear(x, w, out, limbs, *workspace, stream);
             return;
         }
