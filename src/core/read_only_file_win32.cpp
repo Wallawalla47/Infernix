@@ -6,14 +6,28 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace infernix {
 namespace {
+
+// Unbuffered, overlapped reads are submitted as fast as ring slots allow. Windows can reject a
+// submission when the volume's outstanding-I/O or locked-page budget is momentarily spent; the same
+// read succeeds a few milliseconds later. These codes are transient, so retrying them is correct.
+// Anything else is a real failure and stays fatal.
+[[nodiscard]] bool retryable_submit_error(DWORD error) noexcept {
+    return error == ERROR_NO_SYSTEM_RESOURCES || error == ERROR_NOT_ENOUGH_MEMORY ||
+           error == ERROR_NOT_ENOUGH_QUOTA;
+}
+
+constexpr int kSubmitRetries       = 12;
+constexpr auto kSubmitRetryBackoff = std::chrono::milliseconds(2);
 
 void close_handle(HANDLE& handle) noexcept {
     if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
@@ -144,6 +158,7 @@ void ReadOnlyFile::read_direct_blocks(std::span<const std::uint64_t> offsets, st
     idle.reserve(slots);
     for (std::size_t s = slots; s-- > 0;) { idle.push_back(s); }
     std::size_t next = 0, in_flight = 0;
+    int submit_retries = 0;
     DWORD failure      = ERROR_SUCCESS;
     bool short_read    = false;
     std::exception_ptr consume_error;
@@ -159,6 +174,13 @@ void ReadOnlyFile::read_direct_blocks(std::span<const std::uint64_t> offsets, st
                             nullptr, &op)) {
                 const DWORD error = ::GetLastError();
                 if (error != ERROR_IO_PENDING) {
+                    if (retryable_submit_error(error) && submit_retries < kSubmitRetries) {
+                        // The slot was not taken out of `idle`, and `next` did not advance, so the
+                        // outer loop re-submits this same offset after a short backoff.
+                        ++submit_retries;
+                        std::this_thread::sleep_for(kSubmitRetryBackoff * (1 << (submit_retries - 1)));
+                        break;
+                    }
                     failure = error;
                     break;
                 }
