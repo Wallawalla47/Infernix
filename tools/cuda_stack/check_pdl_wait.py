@@ -50,7 +50,10 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_cuda_stack import stable_name  # noqa: E402
 
-DEFAULT_ALLOWLIST = Path(__file__).with_name("pdl_wait_allowlist.json")
+# Each host ABI has its own reviewed list: MSVC builds pass TMA descriptors through a pointer and GCC builds by
+# value (so later parameters sit at other offsets), and the two mangle some kernel names differently.
+DEFAULT_ALLOWLIST = Path(__file__).with_name("pdl_wait_allowlist.json" if sys.platform == "win32"
+                                             else "pdl_wait_allowlist_linux.json")
 # sm_120's kernel parameters start at this offset of constant bank 0; below it are the driver's values.
 PARAMETER_BASE = 0x380
 WAIT = "ACQBULK"
