@@ -48,13 +48,17 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   [`/v1/decide`](docs/serving.md) for decisions from token probabilities, queued ahead of generating
   requests; images and PDFs; and runtime [LoRA adapters](docs/lora.md), such as Harness Hub's for Pi,
   OpenCode and Hermes on the Qwen3.8-27B.
-- **Dynamic ablation.** Removes refusals only in the conversations that meet them (Inkling 2 Mini for now, with more
-  models to come). Every conversation starts on the stock model; a small gate reads the model's own hidden states at
-  the end of each of your messages and moves a conversation to the refusal-cut model when a message needs it, and
-  everything else runs on the stock model. In its checks none of 100 ordinary requests and none of the 132 requests
-  of a coding-agent session were cut, and 84 of 87 harmful test prompts were (and about 40 of 100 harmless prompts
-  written to look harmful). The requests it left alone took no measurably longer to the first token
-  ([dynamic ablation](docs/ablate.md#dynamic-ablation)).
+- **Dynamic ablation.** Removes refusals only in the conversations that meet them, on Inkling 2 Mini and Qwen4-35B-A3B,
+  with a ready sidecar in each model's repository. Every conversation starts on the stock model; a small gate reads the
+  model's own hidden state at the end of each of your messages and moves the conversation to the refusal-cut model only
+  when a message needs it. On Inkling 2 Mini none of 100 ordinary requests and none of the 132 requests of a
+  coding-agent session were cut, while 84 of 87 harmful test prompts were (and about 40 of 100 harmless prompts written
+  to look harmful); the requests it left alone took no measurably longer to the first token
+  ([how to use it](#dynamic-ablation)).
+- **Loop adapters.** Jason Titus's Looped Qwen3.8-27B and Looped Qwen4-35B-A3B recurrent-depth adapters run at
+  runtime beside the unchanged artifact: the model's middle layers run several times per token (`--loop-passes`, 3 by
+  default) through small trained entry and mixing weights, trading decode speed for depth
+  ([how to use them](#loop-adapters)).
 - **Open.** Apache 2.0 and developed in the open. Issues and pull requests are welcome.
 
 ## At a glance
@@ -172,9 +176,9 @@ artifact bundles the MTP and DFlash2 drafters, the vision tower and a proposal h
 
 | Repository | From | Notes |
 |---|---|---|
-| **[Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix)** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | **Recommended.** RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits: 272 tok/s plain and about 980 tok/s drafted on a word problem; holds the FP8 n-gram volume |
-| [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | the same | Every weight exactly as RadixArk stores it (213 and about 845 tok/s); holds the lossless BF16 P12 n-gram volume |
-| [Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-FP8-Infernix) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Qwen's official FP8 weights bit-exact; its 30 GiB of FP8 experts live in RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next's do ([guide](docs/qwen4-35b-a3b.md#experts-in-ram)): about 250 tok/s drafted on sampled real text at one lane; holds its own FP8 n-gram volume |
+| **[Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix)** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | **Recommended.** RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits: 272 tok/s plain and about 980 tok/s drafted on a word problem; holds the FP8 n-gram volume |
+| [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | the same | Every weight exactly as RadixArk stores it (213 and about 845 tok/s); holds the lossless BF16 P12 n-gram volume |
+| [Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Qwen's official FP8 weights bit-exact; its 30 GiB of FP8 experts live in RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next's do ([guide](docs/qwen4-35b-a3b.md#experts-in-ram)): about 250 tok/s drafted on sampled real text at one lane; holds its own FP8 n-gram volume |
 
 ### Qwen3.8-Flash-Next
 
@@ -267,20 +271,56 @@ DSpark on short prompts and slower on long contexts and in agentic use
 
 ### Adapters and sidecars
 
-- **LoRA adapters** (`--lora`, the Qwen3.8-27B artifacts and Inkling 2 Mini): a Hugging Face PEFT adapter
-  applied at runtime, such as [Harness Hub](https://huggingface.co/harness-hub)'s adapters for the Pi,
-  OpenCode and Hermes agent harnesses. The launcher finds them under **Discover → LoRA adapters**
-  ([LoRA adapters](docs/lora.md)).
-- **Loop adapters** (`--loop-adapter`, the Qwen3.8-27B and Qwen4-35B-A3B artifacts): Jason Titus's
-  [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) and
-  [Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) recurrent-depth adapters applied
-  at runtime. Their core layers run `--loop-passes` times per token; on the 27B a request can choose a shallower depth
-  with `loop_passes` ([Looped Qwen](docs/looped-qwen.md)).
-- **Ablation sidecars** (`--ablate`): refusal removal applied to a model at runtime. Make one for your model on
-  the launcher's **Ablation** page ([ablation sidecars](docs/ablate.md)). On Inkling 2 Mini, `--dynamic-ablation on`
-  cuts only the conversations a gate in the sidecar selects and leaves the rest to the stock model
-  ([dynamic ablation](docs/ablate.md#dynamic-ablation)); a ready sidecar is in the
-  [Inkling 2 Mini repository](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix).
+Each loads at startup beside the unchanged artifact, and the launcher's **Configure** page has a field for each. The
+commands below download with `hf` (`pip install -U huggingface_hub`).
+
+#### Dynamic ablation
+
+A refusal-cut sidecar with its gate is in the [Inkling 2 Mini](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix)
+repository and in each of the three [Qwen4-35B-A3B](#qwen4-35b-a3b) repositories. Download its folder, then add
+`--ablate` and `--dynamic-ablation on` to your usual command:
+
+```bat
+hf download wallawalla47/Inkling-2-Mini-Infernix --include "ablation/refusal-cut-v1-inkling2-mini/*" --local-dir .
+infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\sidecar.json --dynamic-ablation on
+```
+
+```bat
+hf download wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix --include "ablation/refusal-cut-v1-qwen4-35b-a3b/*" --local-dir .
+infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix <your usual options> --ablate ablation\refusal-cut-v1-qwen4-35b-a3b\sidecar.json --dynamic-ablation on
+```
+
+In the launcher, pick the sidecar under **Configure → Ablation sidecar** and switch **Dynamic ablation** on. Without
+`--dynamic-ablation on` the cut applies to every request; that always-on `--ablate` works on every model, and the
+launcher's **Ablation** page fits a sidecar for yours ([ablation sidecars](docs/ablate.md),
+[dynamic ablation](docs/ablate.md#dynamic-ablation)).
+
+#### Loop adapters
+
+Download the adapter into a folder of its own (it must hold one `ckpt_*.safetensors` with its `.json`) and name that
+folder with `--loop-adapter`:
+
+```bat
+hf download sliderforthewin/Looped-Qwen3.8-27B --include "v3.1/ckpt_200.*" --local-dir Looped-Qwen3.8-27B
+infernix-serve.exe <Qwen3.8-27B artifact> <your usual options> --loop-adapter Looped-Qwen3.8-27B\v3.1 --loop-passes 3
+```
+
+```bat
+hf download sliderforthewin/Looped-Qwen4-35B-A3B ckpt_best.safetensors ckpt_best.json --local-dir Looped-Qwen4-35B-A3B
+infernix-serve.exe <Qwen4-35B-A3B artifact> <your usual options> --loop-adapter Looped-Qwen4-35B-A3B --loop-passes 3
+```
+
+`--loop-passes N` (1-8, 1 being the base model) sets the depth; each pass costs KV memory and decode speed. On the 27B a
+request may ask for a shallower depth with `loop_passes`; on the 35B every request runs the server's. Loop adapters do
+not combine with `--lora` or `--ablate`, and both need a build from `main` until the next release. In the launcher:
+**Configure → Loop adapter folder** ([Looped Qwen](docs/looped-qwen.md)).
+
+#### LoRA adapters
+
+`--lora FOLDER` applies a Hugging Face PEFT adapter (`adapter_model.safetensors` and `adapter_config.json`) to the
+dense 27B models and Inkling 2 Mini, such as [Harness Hub](https://huggingface.co/harness-hub)'s adapters for the Pi,
+OpenCode and Hermes agent harnesses; the launcher lists them under **Discover → LoRA adapters**
+([LoRA adapters](docs/lora.md)).
 
 ## Benchmarks
 
@@ -514,7 +554,8 @@ Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--
 ## Documentation
 
 [Launcher](docs/launcher.md), [CLI](docs/cli.md), [serving](docs/serving.md),
-[Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md), [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md),
+[Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
+[Qwen3.5-122B-A10B](docs/qwen3_5-122b.md),
 [Inkling 2 Mini](docs/inkling2-mini.md), [LoRA adapters](docs/lora.md), [loop adapters](docs/looped-qwen.md),
 [ablation sidecars](docs/ablate.md),
 [performance](docs/performance.md), [quality](docs/quality.md) and the [documentation map](docs/README.md).
