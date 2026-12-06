@@ -8,20 +8,29 @@
 // tiles, partly or wholly.
 //
 // Oracle: the expert's mathematics in FP64, the stored weights decoded independently (doubled E2M1 code
-// times the scaled E4M3 block scale times 2^-10 times the expert's multiplier) against the BF16 x as
-// given, with the canonical BF16 boundaries (y_gate, y_up, h) taken from the oracle's own values. On a
-// sample of each call's wide entries (routed and shared) the criteria, fixed before the first run, are,
-// per stage, relative L2 error per entry:
+// times the scaled E4M3 block scale times 2^-10 times the expert's multiplier), with the canonical BF16
+// boundaries (y_gate, y_up, h) taken from the oracle's own values. On a sample of each call's wide entries
+// (routed and shared), relative L2 error per entry, two kinds of criteria:
+//   Implementation, against the FP64 expert on the route's own terms (its semantic quantization
+//   boundary: x and h decoded by the independent oracle_terms of offloaded_moe_a4r_oracle.h):
 //   G  gate/up: the route's BF16 h (the entry's h row of the call's workspace, wide_expert.h) against
-//      h = silu(bf16(g)) bf16(u) in FP64;
-//   D  down: the route's output against the FP64 down product of that same h (its BF16 values);
-//   E  end to end: the route's output against the FP64 chain (h rounded to BF16 at its boundary);
-// two terms: every sampled entry <= 2^-5 and the mean <= 2^-7 plus the rounding control's mean; three
-// terms: <= 2^-6 and <= 2^-9 plus the control's mean (the bounds of the Flash-Next geometry's X1 in
-// test_offloaded_moe_wide, whose measured means were 0.31-0.41 % and 0.09-0.10 %). The rounding control
-// is what the exact route's BF16 boundary alone leaves against the same oracle: bf16(h) for G, bf16(y)
-// for D, the CPU engine's exact output for E. One 4-bit term misses by several per cent; a layout,
-// scale or token-mapping error (a shared entry reading another token's x or row scale) by ~100 %.
+//      h = silu(bf16(g)) bf16(u) from the decoded x terms;
+//   D  down: the route's output against the FP64 down product of the decoded terms of the route's h;
+//   every sampled entry <= 2^-6 for either term count: the BF16 outputs' rounding and the FP32 sums' order,
+//   which can move g and u across a BF16 boundary from the oracle's (an ulp, 2^-8, each) beside h's own
+//   rounding (2^-9), about 2^-7 on an entry one output dominates (measured worst 0.006 on Windows); a
+//   layout, scale or token-mapping error (a shared entry reading another token's x or row scale) misses by
+//   ~100 %, one wrong block scale by several per cent.
+//   Approximation, against the FP64 expert on the BF16 x as given: G, D (against the route's h as BF16
+//   values) and E (end to end, h rounded to BF16 at its boundary): the mean <= 2^-7 plus the rounding
+//   control's mean for two terms, 2^-9 plus it for three (the bounds of the Flash-Next geometry's X1 in
+//   test_offloaded_moe_wide, whose measured means were 0.31-0.41 % and 0.09-0.10 %), and for three terms
+//   every sampled entry <= 2^-6. Two terms bound no single entry here (issue #101): beside an outlier,
+//   a block's other 15 values keep one 4-bit term, and an entry whose output a few large weight-scale
+//   blocks dominate takes that block's error unaveraged (several per cent at Qwen4-35B-A3B's 512-wide h,
+//   beyond 2^-5 on this fixture's rare 448 scales); the worst entry is printed. With three terms those
+//   values keep two. The rounding control is what the exact route's BF16 boundary alone leaves against
+//   the same oracle: bf16(h) for G, bf16(y) for D, the CPU engine's exact output for E.
 //   N  narrow entries (at most eight columns, GPU narrow ring or kernels): the CPU engine's bits.
 //   R  repeat determinism and placement: the outputs of a rerun, and of every record staged through
 //      64 device slots instead of read from frames, are bit-identical to the first run's (the route
@@ -31,6 +40,7 @@
 #include "ops/op_family.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/common/canonical_math.h"
+#include "ops/offloaded_moe_a4r_oracle.h"
 #include "ops/offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
@@ -127,12 +137,11 @@ Decoded decode(const fixtures::Expert& e) {
     return d;
 }
 
-// FP64 h = silu(bf16(g)) bf16(u) of one column.
+// FP64 h = silu(bf16(g)) bf16(u) of one column x (the BF16 x as given, or its decoded terms).
 template <class G>
-std::vector<double> fp64_h(const Decoded& d, const moe::ExpertScales& s, const std::uint16_t* x) {
+std::vector<double> fp64_h(const Decoded& d, const moe::ExpertScales& s, const std::vector<double>& xv) {
     constexpr int H = Geometry<G>::H, I = Geometry<G>::I;
-    std::vector<double> xv(H), h(I);
-    for (int k = 0; k < H; ++k) { xv[static_cast<std::size_t>(k)] = bf16_value(x[k]); }
+    std::vector<double> h(I);
     for (int i = 0; i < I; ++i) {
         const float* wg = &d.gate_up[static_cast<std::size_t>(2 * i) * H];
         const float* wu = wg + H;
@@ -146,6 +155,18 @@ std::vector<double> fp64_h(const Decoded& d, const moe::ExpertScales& s, const s
         h[static_cast<std::size_t>(i)] = gb / (1.0 + std::exp(-gb)) * ub;
     }
     return h;
+}
+
+template <class G>
+std::vector<double> fp64_h(const Decoded& d, const moe::ExpertScales& s, const std::uint16_t* x) {
+    std::vector<double> xv(Geometry<G>::H);
+    for (int k = 0; k < Geometry<G>::H; ++k) { xv[static_cast<std::size_t>(k)] = bf16_value(x[k]); }
+    return fp64_h<G>(d, s, xv);
+}
+
+// A row's activations decoded from the route's terms (two, or three for expert-a4-residual-3).
+std::vector<double> decoded_terms(const std::uint16_t* v, int n, bool three) {
+    return three ? fixtures::oracle_decoded_row<3>(v, n) : fixtures::oracle_decoded_row<2>(v, n);
 }
 
 // FP64 y of the down matrix over h.
@@ -247,27 +268,38 @@ void free_bank(Bank& b) {
     cudaFreeHost(b.host);
 }
 
-// The criteria of one stage over its sampled entries.
+// The criteria of one stage over its sampled entries: `error` against the FP64 expert on the BF16 x as given
+// (the approximation), `implementation` against it on the route's own decoded terms (empty: not judged).
 struct Stage {
     const char* name;
-    std::vector<double> error, control;
+    std::vector<double> error, control, implementation;
 
     void judge(const std::string& where, bool three) const {
         if (error.empty()) { return; }
-        double worst = 0.0, mean = 0.0, control_mean = 0.0;
+        double worst = 0.0, mean = 0.0, control_mean = 0.0, implementation_worst = 0.0;
         for (std::size_t i = 0; i < error.size(); ++i) {
             worst = std::max(worst, error[i]);
             mean += error[i];
             control_mean += control[i];
         }
+        for (const double e : implementation) { implementation_worst = std::max(implementation_worst, e); }
         mean /= static_cast<double>(error.size());
         control_mean /= static_cast<double>(error.size());
-        const double worst_bound = std::ldexp(1.0, three ? -6 : -5);
-        const double mean_bound  = std::ldexp(1.0, three ? -9 : -7) + control_mean;
-        std::printf("   %s %-8s relative L2: mean %.5f (bound %.5f, control %.5f), worst %.5f (bound %.5f), %zu entries\n",
-                    where.c_str(), name, mean, mean_bound, control_mean, worst, worst_bound, error.size());
-        check(worst <= worst_bound, where + " " + name + ": every sampled wide entry within its bound of the FP64 oracle");
+        const double mean_bound           = std::ldexp(1.0, three ? -9 : -7) + control_mean;
+        const double worst_bound          = std::ldexp(1.0, -6); // three terms only
+        const double implementation_bound = std::ldexp(1.0, -6);
+        std::printf("   %s %-8s relative L2: mean %.5f (bound %.5f, control %.5f), worst %.5f (%s)", where.c_str(), name,
+                    mean, mean_bound, control_mean, worst, three ? "bound 0.01562" : "two terms: reported");
+        if (!implementation.empty()) {
+            std::printf("; on its own terms worst %.5f (bound %.5f)", implementation_worst, implementation_bound);
+        }
+        std::printf(", %zu entries\n", error.size());
         check(mean <= mean_bound, where + " " + name + ": the sampled wide entries' mean within its bound");
+        if (three) { check(worst <= worst_bound, where + " " + name + ": every sampled wide entry within 2^-6 of the FP64 oracle"); }
+        if (!implementation.empty()) {
+            check(implementation_worst <= implementation_bound,
+                  where + " " + name + ": every sampled wide entry within 2^-6 of the FP64 expert on its own terms");
+        }
     }
 };
 
@@ -402,9 +434,9 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const c
     check(narrow_bad == 0, where + ": every sampled narrow entry equals the CPU engine bit for bit");
 
     // G, D, E on the wide samples, grouped by expert (each decoded once), threads over experts.
-    Stage g{"gate/up", {}, {}}, d{"down", {}, {}}, e2e{"end2end", {}, {}};
+    Stage g{"gate/up", {}, {}, {}}, d{"down", {}, {}, {}}, e2e{"end2end", {}, {}, {}};
     g.error.assign(wide_samples.size(), 0.0);
-    g.control = d.error = d.control = e2e.error = e2e.control = g.error;
+    g.control = d.error = d.control = e2e.error = e2e.control = g.implementation = d.implementation = g.error;
     std::vector<std::vector<std::size_t>> by_expert(kExperts + 1);
     for (std::size_t s = 0; s < wide_samples.size(); ++s) {
         by_expert[static_cast<std::size_t>(expert_of[static_cast<std::size_t>(wide_samples[s])])].push_back(s);
@@ -425,6 +457,8 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const c
                 const std::vector<double> h = fp64_h<G>(dec, ex.scales, xc);
                 g.error[s]   = relative_l2([&](std::size_t k) { return bf16_value(hg[k]); }, h);
                 g.control[s] = relative_l2([&](std::size_t k) { return bf16_round(h[k]); }, h);
+                const std::vector<double> h_own = fp64_h<G>(dec, ex.scales, decoded_terms(xc, H, three));
+                g.implementation[s] = relative_l2([&](std::size_t k) { return bf16_value(hg[k]); }, h_own);
                 std::vector<double> h_route(I), h_bf16(I);
                 for (int k = 0; k < I; ++k) {
                     h_route[static_cast<std::size_t>(k)] = bf16_value(hg[k]);
@@ -433,6 +467,8 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const c
                 const std::vector<double> y_down = fp64_down<G>(dec, ex.scales, h_route);
                 d.error[s]   = relative_l2([&](std::size_t r) { return bf16_value(y[r]); }, y_down);
                 d.control[s] = relative_l2([&](std::size_t r) { return bf16_round(y_down[r]); }, y_down);
+                const std::vector<double> y_own = fp64_down<G>(dec, ex.scales, decoded_terms(hg, I, three));
+                d.implementation[s] = relative_l2([&](std::size_t r) { return bf16_value(y[r]); }, y_own);
                 const std::vector<double> y_chain = fp64_down<G>(dec, ex.scales, h_bf16);
                 std::vector<std::uint16_t> cpu(H);
                 const std::uint16_t* xp[1] = {xc};

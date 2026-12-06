@@ -93,19 +93,21 @@ inline float oracle_multiplier(float row_scale) {
     return std::isinf(d) ? 0.0F : d;
 }
 
-inline std::array<OracleTerm, kOracleTerms> oracle_terms(const std::uint16_t* v, float multiplier) {
-    std::array<OracleTerm, kOracleTerms> out{};
+// The terms of one 16-element block (expert-a4-residual's two by default; three for expert-a4-residual-3).
+template <int Terms = kOracleTerms>
+inline std::array<OracleTerm, Terms> oracle_terms(const std::uint16_t* v, float multiplier) {
+    std::array<OracleTerm, Terms> out{};
     if (multiplier == 0.0F) { return out; }
     float rem[16];
     for (int j = 0; j < 16; ++j) { rem[j] = oracle_f32(static_cast<double>(oracle_bf16_value(v[j])) * multiplier); }
-    for (int t = 0; t < kOracleTerms; ++t) {
+    for (int t = 0; t < Terms; ++t) {
         double amax = 0.0;
         for (const float r : rem) { amax = std::fmax(amax, std::fabs(static_cast<double>(r))); }
         out[t].scale = oracle_e4m3_rn(oracle_f32(amax / 6.0));
         if (out[t].scale == 0) { continue; }
         const double scale = oracle_e4m3(out[t].scale);
         for (int j = 0; j < 16; ++j) { out[t].code[j] = oracle_e2m1_rn(oracle_f32(static_cast<double>(rem[j]) / scale)); }
-        if (t + 1 == kOracleTerms) { break; }
+        if (t + 1 == Terms) { break; }
         for (int j = 0; j < 16; ++j) {
             rem[j] = oracle_f32(static_cast<double>(rem[j]) - oracle_e2m1_value(out[t].code[j]) * scale);
         }
@@ -115,12 +117,13 @@ inline std::array<OracleTerm, kOracleTerms> oracle_terms(const std::uint16_t* v,
 
 // The decoded activation r * sum_t code * scale of each element of a row (exact in binary64), NaN for
 // a non-finite row.
+template <int Terms = kOracleTerms>
 inline std::vector<double> oracle_decoded_row(const std::uint16_t* v, int n) {
     std::vector<double> out(static_cast<std::size_t>(n));
     const float rs = oracle_row_scale(v, n);
     const float d  = oracle_multiplier(rs);
     for (int b = 0; b < n / 16; ++b) {
-        const auto terms = oracle_terms(v + 16 * b, d);
+        const auto terms = oracle_terms<Terms>(v + 16 * b, d);
         for (int j = 0; j < 16; ++j) {
             double s = 0.0;
             for (const OracleTerm& t : terms) { s += oracle_e2m1_value(t.code[j]) * oracle_e4m3(t.scale); }
