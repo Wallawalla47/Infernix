@@ -38,7 +38,8 @@ tags:
 > (2026-12-05); builds between the two run every prompt on exact expert sums. Drafting for three to seven requests
 > at once and the screened LM head came with [`93934e15b`](https://github.com/Wallawalla47/Infernix/commit/93934e15b)
 > (2026-12-05); drafting for eight requests at once and faster rounds of five to seven with
-> [`e944517f6`](https://github.com/Wallawalla47/Infernix/commit/e944517f6) (2026-12-06).
+> [`ae03f1ba0`](https://github.com/Wallawalla47/Infernix/commit/ae03f1ba0) (2026-12-06; the commits just before it
+> read a hyper-connection input too early).
 
 Qwen's official FP8 checkpoint of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
 [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), packed for
