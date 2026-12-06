@@ -255,3 +255,39 @@ with the same options.
 
 All three start and answer the image ("red"). Decode with the one-product mixers is the old build's within the
 noise of different texts (old build: 254-274 tok/s on these problems): decode was already at the visit bound.
+
+### Looped Qwen4-35B-A3B
+
+RTX 5090, 2026-12-06, Qwen4-35B-A3B NVFP4 Dense8 (`Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix`), `ckpt_best_alesha_v3`.
+
+**Exactness.** With every gate of the adapter zeroed (`g_state`, `g_mix`, `κ`, `γ`: base and per-pass rows), each pass
+enters from the anchor itself and the loop computes the base model three times over. Greedy, `--spec auto` (DFlash2),
+four prompts of 38 to 6,508 tokens and up to 200 answer tokens: `--loop-passes 3` and
+`--loop-passes 3 --loop-prompt-split` gave the base model's answers token for token, so the later passes' state slots,
+and prompt split's copies into them, hold what pass 1 computes.
+
+**Perplexity** (Infernix's `serving.md`, `looped-qwen.md` and `cli.md` as one text, 106,311 scored tokens,
+`--context 4096`):
+
+| Run | Mean NLL | Against depth 1 | Score rate |
+|---|---:|---:|---:|
+| `--loop-passes 1` (the base model) | 1.928482 | | 7,765 tok/s |
+| `--loop-passes 2` | 1.929725 | +0.06 % | 5,734 tok/s |
+| `--loop-passes 3` | 1.929863 | +0.07 % | 4,618 tok/s |
+
+As on the 27B, the loop does not lower the NLL of reference text; the adapter's own gain (0.1621 to 0.1545 nats at
+three passes) is on its held-out validation set.
+
+**Serving** (greedy, `--spec auto` (DFlash2), `--max-context 16384`, `--no-prefix-reuse`, thinking off, one request at a
+time):
+
+| Run | 6,508-token prompt | Its 160 answer tokens | Short prompts' decode |
+|---|---:|---:|---:|
+| no adapter | 19,618 tok/s | 407 tok/s | 665-1,088 tok/s |
+| `--loop-passes 3` | 10,291 tok/s | 226 tok/s | 380-608 tok/s |
+| `--loop-passes 3 --loop-prompt-split` | 17,946 tok/s | 242 tok/s | 361-568 tok/s |
+
+Prompt split takes the prompt back to 0.91 times the base's rate (the plain loop: 0.52); decode stays the loop's. The
+answers of all three agree on the short prompts' facts (1,591; $0.05; an iterative Fibonacci); the long prompt's
+summaries differ in wording. `--loop-cd-omega 0.15` with prompt split, thinking on, answers the same prompts coherently.
+Neither form's quality has been measured on a benchmark here.
