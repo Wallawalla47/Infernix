@@ -312,9 +312,11 @@ When a launch becomes a programmatic dependent, list its successors' pre-wait lo
 the transitive chain check of candidates XB-05) against the new upstream set.
 
 `infernix_pdl_wait_check` keeps that audit: `tools/cuda_stack/check_pdl_wait.py` reads the SASS of every CUDA
-object of `infernix_ops`, `infernix_core` and `infernix_nvfp4_non_rdc`, lists each waiting kernel's global loads
-before its first `ACQBULK` with the parameter each address traces to (`p+0x18`, `*p+0x8` for an address read
-from memory, `?` untraced), and fails on an origin `tools/cuda_stack/pdl_wait_allowlist.json` does not record.
+object of `infernix_ops`, `infernix_core` and `infernix_nvfp4_non_rdc`, follows each waiting kernel's control-flow
+paths until they execute `ACQBULK`, and lists global loads on those paths with the parameter each address traces
+to (`p+0x18`, `*p+0x8` for an address read from memory, `?` untraced). An unresolved control transfer is
+reported as `?control` and always fails until the transfer is understood. Other origins fail when
+`tools/cuda_stack/pdl_wait_allowlist.json` does not record them.
 A new origin that is an immutable operand (weights, scales, descriptors, host-written ingress) is recorded after
 review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <build-dir>/pdl_wait_objects_Release.txt`;
 one that a producer writes is a race, fixed by reading it after the wait and dropping its `__restrict__`

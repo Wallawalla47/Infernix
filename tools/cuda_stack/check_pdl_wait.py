@@ -9,17 +9,17 @@ found the NVFP4 A16 GEMV's activation loads hoisted so, a race the PDL skew buil
 after the wait keeps the compiler from hoisting), and `0a2e3de5` took the qualifier off every
 producer-written input then found.
 
-For every kernel with a wait in the given CUDA objects, `check` lists the global loads before its first
-ACQBULK (LDG, LD, LDGSTS, UTMALDG, UBLKCP) and the kernel parameter each load's address traces back to:
+For every kernel with a wait in the given CUDA objects, `check` lists global loads reachable before
+an executed ACQBULK (LDG, LD, LDGSTS, UTMALDG, UBLKCP) and the kernel parameter each address traces to:
 `p+0x18` is the 64-bit parameter at byte 0x18 of the parameter block, `*p+0x8` an address read from
-memory reached from parameter 0x8, `?` an address the trace could not follow. It compares them with the
+memory reached from parameter 0x8, `?` an address the trace could not follow, and `?control`
+an unsupported control transfer which prevents the check from covering every path. It compares them with the
 allow-list of reviewed origins per kernel; a kernel missing from it may have no load before its wait. A
 new origin fails until it is reviewed: an immutable operand is added with `update`; a producer-written
 one is a race, fixed by loading it after the wait (or dropping its `__restrict__`).
 
 Kernels are keyed by check_cuda_stack.py's stable names (nvcc's per-file ids replaced by the file's
-name). The objects' SASS listings are some 6 GB of text: each is streamed, and only the instructions
-before each function's first wait are kept.
+name). The objects' SASS listings are some 6 GB of text: each is streamed a function at a time.
 
     python tools/cuda_stack/check_pdl_wait.py check (OBJECT... | --objects-file FILE) [--allowlist FILE]
     python tools/cuda_stack/check_pdl_wait.py update (OBJECT... | --objects-file FILE) [--allowlist FILE]
@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,7 +51,7 @@ LOADS = {"LDG", "LD", "LDGSTS", "UTMALDG", "UBLKCP"}
 NO_DESTINATION = {"LDGSTS", "UTMALDG", "UBLKCP", "UTMASTG", "UTMAPF", "ST", "STG", "STS", "STL", "RED", "REDG",
                   "REDUX", "BRA", "BRX", "CALL", "RET", "EXIT", "BAR", "BSSY", "BSYNC", "WARPSYNC", "NOP",
                   "MEMBAR", "FENCE", "ERRBAR", "DEPBAR", "LDGDEPBAR", "ACQBULK", "PREEXIT", "CCTL", "SYNCS"}
-INSTRUCTION = re.compile(r"^\s*/\*[0-9a-f]+\*/\s+(.*?)\s*;")
+INSTRUCTION = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s+(.*?)\s*;")
 REGISTER = re.compile(r"(?<![\w.])(U?R)(\d+)\b")
 CONSTANT = re.compile(r"c\[0x0\]\[(0x[0-9a-f]+)\]")
 BRACKET = re.compile(r"\[([^\[\]]*)\]")
@@ -104,77 +105,124 @@ class Instruction:
         return registers, constants
 
 
-def origins(prologue: list[Instruction], at: int, registers: set[str], depth: int = 0) -> set[str]:
-    """Where the address in `registers`, as instruction `at` of a kernel's pre-wait instructions uses it, comes from:
-    the 64-bit kernel parameters it traces back to (`p+0x18`), an address read from memory (`*` before that load's
-    own origins), or `?`."""
-    found: set[str] = set()
-    pending = [(at, register) for register in registers if register not in ("RZ", "URZ")]
-    seen: set[tuple[int, str]] = set()
+def prewait_graph(instructions: list[Instruction], addresses: list[int]) -> tuple[set[int], list[set[int]], bool]:
+    """Instructions reachable from entry without executing a wait, and their reachable predecessors.
+
+    A predicated wait only stops the path on which it executes. An unresolved transfer is reported
+    separately: ignoring it would incorrectly certify the unvisited part of the function.
+    """
+    by_address = {address: i for i, address in enumerate(addresses)}
+    predecessors: list[set[int]] = [set() for _ in instructions]
+    reachable: set[int] = set()
+    pending = [0] if instructions else []
+    unresolved = False
     while pending:
-        index, register = pending.pop()
-        if (index, register) in seen:
+        index = pending.pop()
+        if index in reachable:
             continue
-        seen.add((index, register))
-        writer = index - 1
-        while writer >= 0 and register not in prologue[writer].written():
-            writer -= 1
-        if writer < 0:
-            continue  # a special register or a value the kernel did not compute from memory
-        instruction = prologue[writer]
-        if instruction.predicated:
-            pending.append((writer, register))  # an earlier definition may be the one in effect
-        if instruction.base in LOADS:
-            if depth < 3:
-                found |= {"*" + origin for origin in
-                          origins(prologue, writer, instruction.address_registers(), depth + 1) or {"?"}}
+        reachable.add(index)
+        ins = instructions[index]
+        next_index = index + 1
+        fallthrough = next_index < len(instructions)
+        successors: set[int] = set()
+        if ins.base == WAIT:
+            fallthrough = fallthrough and ins.predicated
+        elif ins.base in ("EXIT", "RET"):
+            fallthrough = fallthrough and ins.predicated
+        elif ins.base == "BRA":
+            # BRA.U may carry a uniform predicate operand (e.g. BRA.U !UP0, 0x90).
+            target = ins.operands[-1] if ins.operands else ""
+            if re.fullmatch(r"0x[0-9a-f]+", target) and int(target, 16) in by_address:
+                successors.add(by_address[int(target, 16)])
             else:
-                found.add("?")
-            continue
-        if instruction.base in ("LDC", "LDCU", "ULDC"):
-            # A 64-bit parameter is a pointer; a 32-bit constant feeds an index or one half of a split pointer,
-            # which the trace does not follow.
-            if instruction.width() == 2:
-                found |= {f"p+{int(offset, 16) - PARAMETER_BASE:#x}"
-                          for offset in CONSTANT.findall(" ".join(instruction.operands[1:]))
-                          if int(offset, 16) >= PARAMETER_BASE}
-            continue
-        registers, constants = instruction.pointer_sources()
-        # A 64-bit constant operand (IMAD.WIDE R2, R3, 0x2, c[0x0][0x388]) is the parameter itself.
-        found |= {f"p+{offset - PARAMETER_BASE:#x}" for offset in constants if offset >= PARAMETER_BASE}
-        pending.extend((writer, source) for source in registers)
-    return found
+                unresolved = True
+            fallthrough = fallthrough and (ins.predicated or len(ins.operands) > 1)
+        elif ins.base in ("BRX", "JMX", "JMP", "CALL", "JCAL"):
+            unresolved = True
+            fallthrough = fallthrough and ins.predicated
+        if fallthrough:
+            successors.add(next_index)
+        for successor in successors:
+            predecessors[successor].add(index)
+            if successor not in reachable:
+                pending.append(successor)
+    return reachable, predecessors, unresolved
 
 
-def prewait_loads(prologue: list[Instruction]) -> set[str]:
-    """The origins of every global load in a kernel's instructions before its first wait."""
-    found: set[str] = set()
-    for index, instruction in enumerate(prologue):
-        if instruction.base in LOADS:
-            found |= origins(prologue, index, instruction.address_registers()) or {"?"}
+def prewait_loads(instructions: list[Instruction], addresses: list[int]) -> set[str]:
+    """Origins of all global loads reachable on a path that has not executed a wait."""
+    reachable, predecessors, unresolved = prewait_graph(instructions, addresses)
+    written = {index: instructions[index].written() for index in reachable}
+
+    @lru_cache(maxsize=None)
+    def origins(at: int, registers: tuple[str, ...], depth: int = 0) -> frozenset[str]:
+        """Trace an address backwards through all reachable definitions on pre-wait paths."""
+        found: set[str] = set()
+        pending = [(at, register) for register in registers if register not in ("RZ", "URZ")]
+        seen: set[tuple[int, str]] = set()
+        while pending:
+            index, register = pending.pop()
+            if (index, register) in seen:
+                continue
+            seen.add((index, register))
+            for writer in predecessors[index]:
+                ins = instructions[writer]
+                if register not in written[writer]:
+                    pending.append((writer, register))
+                    continue
+                if ins.predicated:
+                    pending.append((writer, register))  # the previous definition may still be in effect
+                if ins.base in LOADS:
+                    if depth < 3:
+                        address = tuple(sorted(ins.address_registers()))
+                        found |= {"*" + origin for origin in origins(writer, address, depth + 1) or {"?"}}
+                    else:
+                        found.add("?")
+                    continue
+                if ins.base in ("LDC", "LDCU", "ULDC"):
+                    if ins.width() == 2:
+                        found |= {f"p+{int(offset, 16) - PARAMETER_BASE:#x}"
+                                  for offset in CONSTANT.findall(" ".join(ins.operands[1:]))
+                                  if int(offset, 16) >= PARAMETER_BASE}
+                    continue
+                sources, constants = ins.pointer_sources()
+                found |= {f"p+{offset - PARAMETER_BASE:#x}" for offset in constants if offset >= PARAMETER_BASE}
+                pending.extend((writer, source) for source in sources)
+        return frozenset(found)
+
+    found: set[str] = {"?control"} if unresolved else set()
+    for index in sorted(reachable):
+        ins = instructions[index]
+        if ins.base in LOADS:
+            found |= origins(index, tuple(sorted(ins.address_registers()))) or {"?"}
+    # Break the recursive cached closure's cycle before processing the next kernel.
+    origins.cache_clear()
+    del origins
     return found
 
 
 def parse_listing(lines) -> dict[str, set[str]]:
-    """Kernel name -> its pre-wait load origins, for every function of a `cuobjdump -sass` listing with a wait."""
+    """Kernel name -> pre-wait load origins, for every function with a wait in a SASS listing."""
     kernels: dict[str, set[str]] = {}
-    name, prologue = None, []
+    name, addresses, instructions = None, [], []
+    has_wait = False
+
+    def finish() -> None:
+        if name is not None and has_wait:
+            kernels.setdefault(name, set()).update(prewait_loads(instructions, addresses))
+
     for line in lines:
         if "Function :" in line:
-            name, prologue = stable_name(line.split("Function :", 1)[1].strip()), []
+            finish()
+            name = stable_name(line.split("Function :", 1)[1].strip())
+            addresses, instructions, has_wait = [], [], False
             continue
-        if name is None:
-            continue
-        if WAIT not in line:
-            prologue.append(line)  # parsed only if the function waits
-            continue
-        match = INSTRUCTION.match(line)
-        if not match or match.group(1).split()[-1] != WAIT:
-            prologue.append(line)
-            continue
-        instructions = [Instruction(m.group(1)) for m in map(INSTRUCTION.match, prologue) if m]
-        kernels.setdefault(name, set()).update(prewait_loads(instructions))
-        name, prologue = None, []  # the rest of the function is after its wait
+        if name is not None and (match := INSTRUCTION.match(line)):
+            addresses.append(int(match.group(1), 16))
+            ins = Instruction(match.group(2))
+            instructions.append(ins)
+            has_wait = has_wait or ins.base == WAIT
+    finish()
     return kernels
 
 
@@ -207,7 +255,7 @@ def format_allowlist(listed: dict[str, list[str]]) -> str:
 def check(kernels: dict[str, list[str]], allowed: dict[str, list[str]]) -> list[str]:
     failures = []
     for name, found in sorted(kernels.items()):
-        new = sorted(set(found) - set(allowed.get(name, [])))
+        new = sorted((set(found) - set(allowed.get(name, []))) | (set(found) & {"?control"}))
         if new:
             failures.append(f"{name}: loads before its PDL wait from {', '.join(new)} (allowed: "
                             f"{', '.join(allowed.get(name, [])) or 'none'})")
@@ -238,6 +286,8 @@ def main() -> int:
                          "recognised, so nothing was checked")
     listed = {name: found for name, found in kernels.items() if found}
     if args.command == "update":
+        if any("?control" in found for found in kernels.values()):
+            raise SystemExit("unresolved pre-wait control flow: cannot safely update the allow-list")
         args.allowlist.write_text(format_allowlist(listed), encoding="utf-8")
         print(f"{len(listed)} of {len(kernels)} waiting kernels load before their wait; wrote {args.allowlist}")
         return 0
@@ -248,6 +298,9 @@ def main() -> int:
     print(f"{len(kernels)} waiting kernels in {len(objects)} objects checked, {len(listed)} load before their wait, "
           f"{len(failures)} from an origin not reviewed")
     if failures:
+        if any("?control" in found for found in kernels.values()):
+            print("An unresolved control transfer prevents auditing all pre-wait paths; inspect it before updating "
+                  "the allow-list.", file=sys.stderr)
         print("A load before a PDL wait reads a new parameter: if it is a producer's output, load it after the wait "
               "(and drop its __restrict__); if it is immutable, after review run "
               "`python tools/cuda_stack/check_pdl_wait.py update ...`.", file=sys.stderr)
