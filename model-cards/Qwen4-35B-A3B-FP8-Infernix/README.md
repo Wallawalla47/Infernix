@@ -37,7 +37,8 @@ tags:
 > and `--a8-activations` came with [`82581da76`](https://github.com/Wallawalla47/Infernix/commit/82581da76)
 > (2026-12-05); builds between the two run every prompt on exact expert sums. Drafting for three to seven requests
 > at once and the screened LM head came with [`93934e15b`](https://github.com/Wallawalla47/Infernix/commit/93934e15b)
-> (2026-12-05).
+> (2026-12-05); drafting for eight requests at once and faster rounds of five to seven with
+> [`e944517f6`](https://github.com/Wallawalla47/Infernix/commit/e944517f6) (2026-12-06).
 
 Qwen's official FP8 checkpoint of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
 [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), packed for
@@ -147,17 +148,27 @@ arm (wall-clock throughput, 2026-12-05):
 | Time against the rounds before | | -4.3 % | -17.5 % | -15.8 % | -6.0 % | -1.6 % | -0.3 % to -1.3 % | level |
 
 Requests decoding together draft together (`dflash2-rows`): one proposal for all of them and one verification of up
-to 8 tokens' worth for up to four requests, one draft each for five to seven; eight decode without drafting. The
+to 8 tokens' worth for up to four requests, one draft each for five to eight (eight since 2026-12-06, below). The
 second row compares each lane count with the rounds it replaced, in A B B A runs on one build (two to four lanes an
 hour earlier, on the engine before its latest merge; the first row is the later build): two-request
 rounds of `dflash2-pairs` at two lanes; at three and four, rounds without drafting; at five and six, rounds of up to
 four requests; at seven, seven requests without drafting; at eight, the engine without `dflash2-rows` (that pair ran
 with rounds of up to six requests).
-Rounds of five to seven requests verify more than 8 tokens at once, on other kernels of the same 16-bit
-precision, so greedy output at five to seven requests is not token for token that of decoding without
-drafting, and it depends on how many requests decode together: on 16 greedy segments it differed from
-decoding without drafting on 16 at six requests and 15 at seven (coherent text where it parts, near-tie word
-choices). `--reproducible` keeps each request's output independent of the others.
+
+On 2026-12-06 rounds of more than 8 tokens got their own decode routes (the experts' calls of up to 16 tokens on the
+narrow kernels, with staging that keeps them on the fork route where RAM holds every expert, as in the command
+above), and rounds of eight requests draft one token each. Each step against the one before it, on the same workload
+and one build (wall seconds for the 4,096 tokens, A B B A, the arms set by temporary switches): narrow calls of up
+to 16 tokens -2.6 % at five lanes, -2.0 % at six, -3.7 % at seven; the staging level at five, -1.6 % at six, -3.2 %
+at seven, -1.5 % at eight; rounds of eight requests -6.9 % at eight (9.59-9.62 -> 8.92-8.97 s, 456.7-459.2 tok/s).
+The arms' staging was set by switch (113 and 129 slots against the engine's 112 and 128); the final build, untimed,
+reproduced their rounds and accepted drafts exactly.
+Rounds of five to eight requests verify more than 8 tokens at once, on other kernels of the same 16-bit
+precision, so greedy output there is not token for token that of plain decoding, and it depends on how many
+requests decode together: on 16 greedy segments it differed on 14 at eight requests from plain decoding, and on 16
+at six requests and 15 at seven from decoding without `dflash2-rows` (which still drafted 4 and 185 rounds); the
+text stays coherent where it parts, at near-tie word choices. `--reproducible` keeps each request's output
+independent of the others.
 These are real-text segments; short predictable prompts accept more drafts. With experts in RAM every verified draft
 routes experts of its own, so drafting gains less than on the NVFP4 artifacts.
 
@@ -202,7 +213,10 @@ less precise route.
   (16.4k against 11.1k tok/s with exact sums; a 4,096-token prompt 1.4 %, INT8 KV, 2026-12-05). Decode,
   draft verification, narrower calls and the experts served from RAM by the CPU keep exact sums. Greedy rounds score
   the LM head through its 2-bit screen and rescore the closest rows exactly (`screened-lm-head`; INT8 KV and
-  narrower): greedy decoding 1.6-4.9 % faster, the same tokens in every measured run. Requests decoding together draft
+  narrower): greedy decoding 1.6-4.9 % faster, the same tokens in every measured run. Since 2026-12-06 the per-layer
+  embedding projection runs tensor-core tiles in calls of more than 8 tokens (a 512-token prompt chunk's call 8.8x
+  faster), which round differently: greedy text differs from earlier builds (15 of 16 segments with plain decoding),
+  and on `--reproducible` its prompts' bits change too. Requests decoding together draft
   together, and are preempted and replayed under KV pressure; these request-coupling paths are fast paths, so a
   request's output can depend on the requests beside it.
 - **`--reproducible`:** deterministic and request-invariant: a request's output never depends on other requests
