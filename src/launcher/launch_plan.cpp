@@ -22,6 +22,7 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
         std::vector<std::string> warnings;
         const std::optional<std::string> alias = flag_value(command.args, "--model-id");
         const std::vector<std::string> removed = strip_managed_flags(command.args, takes);
+        complete_former_switches(command.args); // NInfer's and earlier releases' bare --tolerant-tool-calls meant on
         if (!removed.empty()) {
             std::string list;
             for (const std::string& flag : removed) { list += (list.empty() ? "" : ", ") + flag; }

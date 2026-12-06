@@ -551,8 +551,10 @@ void Launcher::scan_loop() {
 Args Launcher::effective_args(const std::string& config_id, const ScannedModel& model, const LibraryScan& scan) const {
     const std::optional<StoredModelConfig> stored = store_.model_config(config_id);
     if (stored && stored->args) {
-        // A saved value for an option this model no longer takes never reaches the command line.
+        // A saved value for an option this model no longer takes never reaches the command line, and a switch saved
+        // bare by an earlier launcher gets the value it meant.
         Args args = *stored->args;
+        complete_former_switches(args);
         strip_unsupported_options(args, model);
         return args;
     }

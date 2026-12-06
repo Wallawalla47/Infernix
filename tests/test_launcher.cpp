@@ -78,6 +78,15 @@ void test_args() {
     check(contains(args, {"--spec", "auto"}), "set_flag appends an absent flag");
     remove_flag(args, "--preserve-thinking");
     check(!has_flag(args, "--preserve-thinking"), "remove_flag removes a switch");
+    // A bare --tolerant-tool-calls (NInfer's form, and configurations saved before it took on|off) meant on.
+    Args former = {"--tolerant-tool-calls", "--kv-dtype", "int8", "--tolerant-tool-calls"};
+    complete_former_switches(former);
+    check((former == Args{"--tolerant-tool-calls", "on", "--kv-dtype", "int8", "--tolerant-tool-calls", "on"}),
+          "a bare former switch takes the value it meant, before a flag and at the end");
+    Args valued = {"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"};
+    complete_former_switches(valued);
+    check((valued == Args{"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"}),
+          "a former switch given a value keeps it");
     remove_flag(args, "--kv-dtype");
     check(!has_flag(args, "--kv-dtype") && std::find(args.begin(), args.end(), "int8") == args.end(),
           "remove_flag removes a flag with its value");
@@ -1171,7 +1180,7 @@ void test_routing() {
 
 void test_launch_scripts() {
     const TakesValue takes = [](std::string_view flag) -> std::optional<bool> {
-        if (flag == "--lm-head-draft" || flag == "--preserve-thinking" || flag == "--tolerant-tool-calls") { return false; }
+        if (flag == "--lm-head-draft" || flag == "--preserve-thinking") { return false; }
         return true;
     };
     // The owner's NInfer launch script, abridged.
@@ -1189,6 +1198,10 @@ void test_launch_scripts() {
         check(contains(command.args, {"--max-context", "220000"}) && contains(command.args, {"--thinking-budget-message", "Time to act:"}) &&
                   has_flag(command.args, "--tolerant-tool-calls"),
               "arguments, quoted and continued");
+        // NInfer's bare --tolerant-tool-calls (last on the line; infernix-serve's takes on|off) imports as on.
+        Args imported = command.args;
+        complete_former_switches(imported);
+        check(contains(imported, {"--tolerant-tool-calls", "on"}), "NInfer's bare --tolerant-tool-calls imports as on");
         check(command.env.size() == 1 && command.env[0].first == "NINFER_CUDA_SYNC" && command.env[0].second == "blocking",
               "set VAR=value");
     }

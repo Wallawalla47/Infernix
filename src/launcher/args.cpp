@@ -74,6 +74,23 @@ void set_switch(Args& args, std::string_view flag) {
     if (!has_flag(args, flag)) { args.emplace_back(flag); }
 }
 
+void complete_former_switches(Args& args) {
+    struct FormerSwitch {
+        std::string_view flag;
+        std::string_view meant;
+    };
+    // --tolerant-tool-calls takes on|off since 2026-12-04 (1106e5970); NInfer's ninfer-serve and the Infernix releases
+    // before it take it bare, meaning on.
+    static constexpr FormerSwitch kFormer[] = {{"--tolerant-tool-calls", "on"}};
+    for (const FormerSwitch& former : kFormer) {
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (args[i] == former.flag && (i + 1 == args.size() || is_flag_token(args[i + 1]))) {
+                args.insert(args.begin() + static_cast<std::ptrdiff_t>(i + 1), std::string(former.meant));
+            }
+        }
+    }
+}
+
 void remove_flag(Args& args, std::string_view flag, const TakesValue& takes_value) {
     Args out;
     out.reserve(args.size());

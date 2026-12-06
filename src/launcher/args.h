@@ -28,6 +28,10 @@ using TakesValue = std::function<std::optional<bool>(std::string_view flag)>;
 void set_flag(Args& args, std::string_view flag, std::string_view value);
 // Adds a valueless flag when absent.
 void set_switch(Args& args, std::string_view flag);
+// Gives each bare occurrence of a former infernix-serve switch that now takes a value the value its bare form meant
+// (`--tolerant-tool-calls` -> `--tolerant-tool-calls on`): NInfer's commands and configurations saved by earlier
+// launchers write the bare form.
+void complete_former_switches(Args& args);
 // Removes every occurrence of `flag` and the value that follows it when it takes one.
 void remove_flag(Args& args, std::string_view flag, const TakesValue& takes_value = {});
 

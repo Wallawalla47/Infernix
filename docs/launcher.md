@@ -268,7 +268,9 @@ restored to the defaults.
 **Import and export.** **Import script** reads a `.bat`, `.cmd` or `.sh` that starts `infernix-serve`
 (pasted or dropped): its `set`/`export` variables become the environment and the options after the
 artifact become the launch parameters (the ones the launcher sets itself are dropped, and options
-this `infernix-serve` lacks are named), and its `--model-id` the model id. When the artifact is in a
+this `infernix-serve` lacks are named), and its `--model-id` the model id. A bare `--tolerant-tool-calls` (NInfer's
+form, and Infernix's before it took `on|off`) becomes `--tolerant-tool-calls on`, in an imported script and in a
+configuration saved by an earlier launcher alike. When the artifact is in a
 model folder (by path, else by file name), the import replaces one of that model's configurations
 or becomes a new named one; otherwise the launcher says which artifact it needs. **Download as .bat**
 and **Download as .sh** (in the **⋮** menu) write the configuration as a `.bat` (Windows; UTF-8, with
