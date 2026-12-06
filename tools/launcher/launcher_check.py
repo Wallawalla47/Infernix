@@ -603,6 +603,14 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             # The preview leaves an option the model does not take out (named in its warnings) instead.
             alone = [(extra, want) for extra, want in alone if extra[0] != "--ngram-native-sessions"]
             skip("the preview names --ngram-native-sessions alone", f"{model['family']} does not take it")
+        if "--dynamic-ablation" in model["option_support"]["unsupported"]:
+            # A model without the refusal gate (all but Inkling 2 and Qwen4-35B-A3B) leaves the option out.
+            left_out = warned(["--dynamic-ablation", "on"])
+            check("the preview leaves --dynamic-ablation out where the gate does not run",
+                  any("does not take these options" in w and "--dynamic-ablation" in w for w in left_out),
+                  "; ".join(left_out))
+        else:
+            alone.append((["--dynamic-ablation", "on"], "--dynamic-ablation on needs --ablate"))
         unnamed = [want for extra, want in alone if not any(w.startswith(want) for w in warned(extra))]
         check("the preview names each", not unnamed, "; ".join(unnamed))
         together = warned(["--ssd-context-gib", "64", "--ssd-context-dir", str(data), "--ssd-context-gib-per-hour", "4",
@@ -904,13 +912,19 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         # sidecar, the mode and which requests ran cut. The stand-in's gate cuts a prompt that says "fake-cut" (a
         # stock pass past the cache, then a cut pass from the root); Usage counts the server's prefilled tokens.
         name = "an ablation sidecar's gate on the dashboard"
-        if not takes_ablate(model):
-            skip(name, f"{model['family']} does not take --ablate")
+        # The gate runs on Inkling 2 and Qwen4-35B-A3B only (the launcher leaves --dynamic-ablation out elsewhere): the
+        # configured model when it takes it, else the first library model that does.
+        library_models = call(port, "GET", "/launcher/api/library")[1].get("models", [])
+        gate_model = next((m for m in [model] + library_models if m["family"] != "unknown"
+                           and "--dynamic-ablation" not in m["option_support"]["unsupported"]), None)
+        if gate_model is None:
+            skip(name, "no model in --models takes --dynamic-ablation (Inkling 2, Qwen4-35B-A3B)")
         else:
             sidecar = scratch("gate-") / "sidecar.json"
             sidecar.write_text("{}", encoding="utf-8")
-            status, gated = call(port, "POST", f"{cfg}/configs",
-                                 {"name": "Gated", "args": fast + ["--ablate", str(sidecar), "--dynamic-ablation", "on"]})
+            gate_fast = list(gate_model["config"]["default_args"]) + ["--fake-load-ms", "500"]
+            status, gated = call(port, "POST", f"/launcher/api/models/{gate_model['key']}/configs",
+                                 {"name": "Gated", "args": gate_fast + ["--ablate", str(sidecar), "--dynamic-ablation", "on"]})
             gated_id, gated_alias = gated.get("id", ""), gated.get("alias", "")
             plain = call(port, "POST", "/v1/chat/completions", chat(gated_alias, 8))[0]
             cut_request = chat(gated_alias, 8)

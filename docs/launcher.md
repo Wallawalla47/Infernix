@@ -184,10 +184,10 @@ folder levels deep, reading file headers only:
   `artifact_id`) first. A base direction that cuts no layer, another program's `sidecar.json` and the
   trial sidecars inside a `tools/ablate` run folder are not listed; the run's exports are. A sidecar
   whose `sidecar.json` holds a `gate` object is marked "gated" in the **Ablation sidecar** field, where
-  **Dynamic ablation** (`--dynamic-ablation on|off`, shown when the server's `--help` lists it) lets the
-  gate decide per request whether the cut applies; it needs a gated sidecar and an Inkling 2 model, and
-  the plan warns when it is on without `--ablate`. The Ablation page's fit starts the plain model
-  without either flag.
+  **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Inkling 2 and Qwen4-35B-A3B when the
+  server's `--help` lists it; other models leave it out) lets the gate decide per request whether the cut
+  applies; it needs a gated sidecar, and the plan warns when it is on without `--ablate` or with a
+  library sidecar that has no gate. The Ablation page's fit starts the plain model without either flag.
 
 Folders are rescanned when they change in the launcher, after a download and every minute. A folder
 whose listing fails part way (a network share that goes away, say) is marked as scanned only in

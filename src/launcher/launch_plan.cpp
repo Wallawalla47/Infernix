@@ -281,8 +281,21 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     needs("--ngram-native-sessions", "--ngram-archive-mib", set("--ngram-archive-mib"));
     needs("--request-log-max-mib", "--request-log-jsonl", set("--request-log-jsonl"));
     needs("--request-log-keep", "--request-log-max-mib", set("--request-log-max-mib"));
-    if (flag_value(args, "--dynamic-ablation").value_or("") == "on" && !has_flag(args, "--ablate")) {
-        warnings.push_back("--dynamic-ablation on needs --ablate");
+    if (flag_value(args, "--dynamic-ablation").value_or("") == "on") {
+        if (const std::optional<std::string> sidecar = flag_value(args, "--ablate")) {
+            // A sidecar of the library says whether it carries a gate; one outside it is checked at load.
+            const std::filesystem::path wanted = utf8_path(*sidecar);
+            std::lock_guard lock(library_mutex_);
+            for (const ScannedSidecar& known : library_.sidecars) {
+                std::error_code error;
+                if (!known.gated && std::filesystem::equivalent(known.path, wanted, error)) {
+                    warnings.push_back("--dynamic-ablation on needs a sidecar with a gate: " + known.name +
+                                       " has none (the Ablation page writes one with Include the refusal gate)");
+                }
+            }
+        } else {
+            warnings.push_back("--dynamic-ablation on needs --ablate");
+        }
     }
     if (flag_value(args, "--vision-offload").value_or("") == "on" && !has_flag(args, "--vision")) {
         warnings.push_back("--vision-offload on needs --vision");

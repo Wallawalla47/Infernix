@@ -184,7 +184,10 @@ private:
     int in_flight_               = 0;
     bool unload_requested_       = false;
     bool stopping_               = false;
+    // When the front epoch drain_epoch_ began draining the running requests: a drain belongs to its epoch, so an
+    // epoch that fails or gives way to a forced load does not lend its drain to the next one.
     std::optional<std::chrono::steady_clock::time_point> drain_since_;
+    std::uint64_t drain_epoch_ = 0;
     std::chrono::steady_clock::time_point last_activity_ = std::chrono::steady_clock::now();
     std::int64_t last_activity_ms_                        = 0;
     std::thread worker_;

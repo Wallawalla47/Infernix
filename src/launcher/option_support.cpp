@@ -156,6 +156,9 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    // The refusal gate runs on Inkling 2 and Qwen4-35B-A3B; the other models refuse --dynamic-ablation on
+    // (model_instance.cpp, qwen4_exp_instance.cpp), and off is every model's default.
+    if (flag == "--dynamic-ablation") { return kind == ModelKind::Inkling2 || model.model_type == "qwen4_moe_text"; }
     // The Qwen4Exp family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
     // low-rank updates are not implemented, are refused (qwen4_exp::read_loop_adapter).
     if (kind == ModelKind::FlashNext && (flag == "--loop-adapter" || flag == "--loop-passes")) {
@@ -239,7 +242,10 @@ nlohmann::json option_support_json(const ScannedModel& model) {
             note(flag);
         }
     }
-    for (const std::string_view flag : {"--expert-a4-activations", "--a16-activations", "--lm-head-draft"}) { note(flag); }
+    for (const std::string_view flag :
+         {"--expert-a4-activations", "--a16-activations", "--lm-head-draft", "--dynamic-ablation"}) {
+        note(flag);
+    }
     return {{"unsupported", unsupported}, {"spec_values", spec_values(model)}, {"context_auto", supports_context_auto(model)}};
 }
 

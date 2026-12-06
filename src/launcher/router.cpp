@@ -307,6 +307,7 @@ void Router::run() {
         const std::shared_ptr<Epoch> front = epochs_.front();
         if (front->failed) {
             epochs_.pop_front();
+            drain_since_.reset();
             cv_.notify_all();
             continue;
         }
@@ -325,7 +326,10 @@ void Router::run() {
 
         // Another model must be loaded: drain the running requests first.
         if (in_flight_ > 0 && !front->forced) {
-            if (!drain_since_) { drain_since_ = Clock::now(); }
+            if (!drain_since_ || drain_epoch_ != front->id) {
+                drain_since_ = Clock::now();
+                drain_epoch_ = front->id;
+            }
             // Asked without the lock held (the hook copies the settings under the Store's lock); what changed
             // meanwhile is looked at again on the next pass.
             lock.unlock();
@@ -340,8 +344,9 @@ void Router::run() {
             }
         }
         const Clock::time_point load_started = Clock::now();
-        const double drain_seconds =
-            drain_since_ ? std::chrono::duration<double>(load_started - *drain_since_).count() : 0.0;
+        const double drain_seconds = drain_since_ && drain_epoch_ == front->id
+                                         ? std::chrono::duration<double>(load_started - *drain_since_).count()
+                                         : 0.0;
         drain_since_.reset();
         const std::string key = front->key;
         loading_key_          = key;

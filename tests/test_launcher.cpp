@@ -709,6 +709,10 @@ void test_option_support() {
               supports_option(q4_fp8, "--loop-adapter") && supports_option(q4_fp8, "--loop-passes"),
           "option support: Qwen4-35B-A3B loop adapter");
     row("--ablate", true, true, true, true, true);
+    // The refusal gate: Inkling 2 and Qwen4-35B-A3B (either artifact), not Flash-Next or the Qwen3.5 models.
+    row("--dynamic-ablation", false, false, false, false, true);
+    check(supports_option(q4, "--dynamic-ablation") && supports_option(q4_fp8, "--dynamic-ablation"),
+          "option support: Qwen4-35B-A3B dynamic ablation");
     row("--q8-weights", false, false, false, false, true);
     row("--kv-window-dtype", false, false, false, false, true);
     row("--expert-state", false, false, true, true, false);
@@ -973,12 +977,31 @@ void test_router() {
 
     auto held = router.acquire("a", nullptr, refusal);
     check(held != nullptr, "the model loads again after a failure");
+    // A switch to x drains held's request; a forced load of d replaces it, and d's switch reports no drain: the
+    // 300 ms was x's.
+    std::shared_ptr<Router::Lease> x;
+    Router::Refusal x_refusal;
+    std::thread wants_x([&] { x = router.acquire("x", nullptr, x_refusal); });
+    check(settle([&] { return router.pending_model() == "x"; }), "a switch drains the running request");
+    std::this_thread::sleep_for(300ms);
     router.request_load("d", true);
     check(settle([&] {
               const std::vector<std::string> forced = snapshot();
               return !forced.empty() && forced.back() == "load:d";
           }),
           "a forced load does not wait for running requests");
+    wants_x.join();
+    check(!x && x_refusal.code == "model_load_failed", "the drained switch gives way to the forced load");
+    {
+        (void)settle([&] {
+            std::lock_guard lock(mutex);
+            return !switches.empty() && switches.back().key == "d";
+        });
+        std::lock_guard lock(mutex);
+        check(!switches.empty() && switches.back().key == "d" && switches.back().forced &&
+                  switches.back().drain_seconds == 0.0,
+              "a forced switch does not report the drain of the switch it replaced");
+    }
     held.reset();
 
     // Restart (unload, then load the same model) loads it again rather than keeping the old instance.
