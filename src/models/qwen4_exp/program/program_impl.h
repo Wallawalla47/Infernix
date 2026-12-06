@@ -658,6 +658,9 @@ public:
     // options.
     static DeviceLayout plan_device(const ProgramOptions& o, const Config& config, std::int32_t public_tokens) {
         const TextConfig& c = config.text;
+        // TEMPORARY (INFERNIX_TMP_ROWS_MAX_COLUMNS): a malformed value refuses the plan and the start here, before
+        // rows_max_columns() (noexcept, read in the rounds) would fall back to kRowsMaxColumns without a word.
+        (void)temporary_switches::integer("INFERNIX_TMP_ROWS_MAX_COLUMNS", kRowsMaxColumns, 2, kRowsColumnLimit);
         if (o.max_concurrency == 0 || o.max_concurrency > kMaximumConcurrency) {
             throw std::invalid_argument("Qwen4Exp: max_concurrency must be in [1,8]");
         }
