@@ -318,10 +318,15 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && nvfp4_a16 &&
                             ops::offloaded_moe::b16_shape(p.bank->shape());
     const bool fp8_prompt = format == QType::FP8_E4M3FN_B128 && eager_chunk_;
+    // Qwen4-35B-A3B's A4 residual routes (expert-a4-residual-3 on Dense8 by default, --a8-activations' two terms) are
+    // prompt routes, as the BF16 prompt route they replace: its decode and verification calls keep the exact route, so
+    // a round's experts compute as on the 16-bit default whatever the prompt route. Flash-Next's take every call.
+    const bool a4_residual = fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL &&
+                             (eager_chunk_ || p.bank->shape() != ops::offloaded_moe::kQwen4_35BShape);
     return (fast_.a8_experts_wide && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
                ? ops::offloaded_moe::WideA16::kA8
            : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
-           : fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL
+           : a4_residual
                ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
                                              : ops::offloaded_moe::WideA16::kA4Residual)
            : b16_prompt ? ops::offloaded_moe::WideA16::kBf16
@@ -466,11 +471,18 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
-    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs.
+    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs. Under an
+    // A4 residual route the larger of it and the exact route's, which Qwen4-35B-A3B's decode and verification calls
+    // take (expert_wide_a16).
     const auto experts_ws = [&](ops::offloaded_moe::ExpertActivation activation) {
-        return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
-                                                dim(c.moe.experts + sj), dim((k + sj) * t), std::max(columns, 1), activation,
-                                                wide_a16);
+        const auto route_ws = [&](ops::offloaded_moe::WideA16 route) {
+            return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
+                                                    dim(c.moe.experts + sj), dim((k + sj) * t), std::max(columns, 1),
+                                                    activation, route);
+        };
+        const bool a4_residual = wide_a16 == ops::offloaded_moe::WideA16::kA4Residual ||
+                                 wide_a16 == ops::offloaded_moe::WideA16::kA4Residual3;
+        return a4_residual ? std::max(route_ws(wide_a16), route_ws(ops::offloaded_moe::WideA16::kExact)) : route_ws(wide_a16);
     };
     bytes += h * (k + sj) * t * bf +
              (c.moe.a4_prompts ? std::max(experts_ws(expert_activation(c)), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -214,21 +215,20 @@ int main() {
                                               {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}),
                       "expert-a4-residual is qualified only where its kernels were gated and timed");
     // Qwen4-35B-A3B (hidden 2,048): the two-term prompt route applies on both artifacts (Dense8's Q8 dense, the
-    // bit-exact BF16) with every KV format and is registered on neither (both default to the 16-bit prompt class);
-    // the three-term form and the narrow decode form (Flash-Next's geometry only) are not registered there, and the
-    // decode form does not apply.
+    // bit-exact BF16) with every KV format and is registered on neither (--a8-activations takes it); the three-term form
+    // is registered on Dense8 with every KV format (the owner's decision, 2026-12-06), the bit-exact artifact keeping the
+    // 16-bit prompt class; the narrow decode form (Flash-Next's geometry only) does not apply.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
                           KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
                           KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16}) {
             const FastPathConfiguration moe35b{dense, false, kv, q::kQwen4MoeHidden};
-            // Both artifacts default to the 16-bit prompt class (the owner's decisions, 2026-12-05): the path applies
-            // (an opt-in; --a8-activations takes its route) but is not registered.
             failures += check(q::fast_path_applies(FastPath::ExpertA4Residual, moe35b, options) &&
                                   !q::fast_path_qualified(FastPath::ExpertA4Residual, moe35b),
                               "expert-a4-residual applies on Qwen4-35B-A3B with every KV format and is not registered");
-            failures += check(!q::fast_path_qualified(FastPath::ExpertA4Residual3, moe35b),
-                              "expert-a4-residual-3 is not registered on Qwen4-35B-A3B");
+            failures += check(q::fast_path_applies(FastPath::ExpertA4Residual3, moe35b, options) &&
+                                  q::fast_path_qualified(FastPath::ExpertA4Residual3, moe35b) == (dense == DenseKernels::Q8),
+                              "expert-a4-residual-3 is registered on Qwen4-35B-A3B Dense8 (every KV format) only");
             failures += check(!q::fast_path_applies(FastPath::ExpertA4ResidualDecode, moe35b, options),
                               "expert-a4-residual-decode does not apply at Qwen4-35B-A3B's geometry");
             // gdn_input_proj_conv_snapshot's routes form has no [12288, 2048] parent: forcing gdn-conv-fused there failed
@@ -629,11 +629,12 @@ int main() {
             dflash2.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
             mtp.speculative.backend         = infernix::SpeculativeBackend::Mtp;
             for (const q::Config* config : {&qwen4_35b, &qwen4_35b_exact}) {
-                // Both keep the 16-bit prompt class (owner, 12-05) and take screened-lm-head (Dense8's Q8 head's screen,
-                // the bit-exact artifact's BF16 head's); Dense8 also takes q8-dual-int8 (its Q8 dense), the bit-exact
+                // Dense8's prompt experts take expert-a4-residual-3 (owner, 12-06), the bit-exact artifact's keep the
+                // 16-bit prompt class (owner, 12-05); both take screened-lm-head (Dense8's Q8 head's screen, the
+                // bit-exact artifact's BF16 head's); Dense8 also takes q8-dual-int8 (its Q8 dense), the bit-exact
                 // artifact has no Q8 projections.
                 const bool dense8 = config == &qwen4_35b;
-                const std::size_t dual = dense8 ? 1 : 0;
+                const std::size_t dense8_paths = dense8 ? 2 : 0; // q8-dual-int8, expert-a4-residual-3
                 const q::FastPathSelection with_dflash2 = q::select_fast_paths(*config, true, dflash2);
                 const q::FastPathSelection with_mtp     = q::select_fast_paths(*config, true, mtp);
                 failures += check(with_dflash2.selected(FastPath::DFlash2Pairs) &&
@@ -644,32 +645,55 @@ int main() {
                                       !with_mtp.selected(FastPath::DFlash2Rows) &&
                                       !with_dflash2.selected(FastPath::ExpertA4Residual) &&
                                       !with_mtp.selected(FastPath::ExpertA4Residual) &&
-                                      !with_dflash2.selected(FastPath::ExpertA4Residual3) &&
+                                      with_dflash2.selected(FastPath::ExpertA4Residual3) == dense8 &&
+                                      with_mtp.selected(FastPath::ExpertA4Residual3) == dense8 &&
                                       with_dflash2.selected(FastPath::RouterMma) &&
                                       with_dflash2.selected(FastPath::QsaPrepareFused) &&
                                       !with_dflash2.selected(FastPath::Q8SlicedK) &&
                                       !with_dflash2.selected(FastPath::GdnF16Accumulate) &&
                                       with_dflash2.selected(FastPath::Q8DualInt8) == dense8 &&
                                       with_dflash2.selected(FastPath::ScreenedLmHead) &&
-                                      with_mtp.paths.size() == 6 + dual && with_dflash2.paths.size() == 7 + dual,
+                                      with_mtp.paths.size() == 6 + dense8_paths &&
+                                      with_dflash2.paths.size() == 7 + dense8_paths,
                                   "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and the "
-                                  "kernel paths screened-lm-head, q8-dual-int8 (Dense8), router-mma and qsa-prepare-fused");
+                                  "kernel paths screened-lm-head, q8-dual-int8 and expert-a4-residual-3 (Dense8), "
+                                  "router-mma and qsa-prepare-fused");
                 // Without the bound screen (an artifact converted without --screen-heads) the head stays exact.
                 failures += check(!q::select_fast_paths(*config, false, dflash2).selected(FastPath::ScreenedLmHead),
                                   "Qwen4-35B-A3B's screened-lm-head needs the head's screen");
-                failures += check(with_dflash2.forward().expert_a4_terms == 0 && !with_dflash2.forward().expert_a4_narrow,
-                                  "Qwen4-35B-A3B's prompt experts stay 16-bit on both artifacts, decode too");
-                // --a16-activations: 16-bit expert activations in both classes (design §9.4, row 8a). The two-term
-                // prompt route neither applies nor is selected; every other path stays; asking for it is refused,
-                // naming the option; --reproducible selects nothing (exact A16 everywhere).
+                failures += check(with_dflash2.forward().expert_a4_terms == (dense8 ? 3 : 0) &&
+                                      !with_dflash2.forward().expert_a4_narrow,
+                                  "Qwen4-35B-A3B's prompt experts take three A4 terms on Dense8 and stay 16-bit on the "
+                                  "bit-exact artifact; decode has no A4 form");
+                // --a8-activations: its own two-term prompt route (A8Routes) in place of Dense8's registered three
+                // terms; a candidate keeps three.
+                infernix::EngineOptions a8 = dflash2;
+                a8.a8_activations          = true;
+                const q::FastPathSelection with_a8 = q::select_fast_paths(*config, true, a8);
+                auto a8_flags                      = with_a8.forward();
+                q::a8_activation_routes(*config, with_a8).apply(a8_flags);
+                infernix::EngineOptions a8_three = a8;
+                a8_three.fast_path_candidates    = {FastPath::ExpertA4Residual3};
+                const q::FastPathSelection with_a8_three = q::select_fast_paths(*config, true, a8_three);
+                auto a8_three_flags                      = with_a8_three.forward();
+                q::a8_activation_routes(*config, with_a8_three).apply(a8_three_flags);
+                failures += check(!with_a8.selected(FastPath::ExpertA4Residual3) && a8_flags.expert_a4_terms == 2 &&
+                                      with_a8.paths.size() + (dense8 ? 1 : 0) == with_dflash2.paths.size() &&
+                                      with_a8_three.selected(FastPath::ExpertA4Residual3) &&
+                                      a8_three_flags.expert_a4_terms == 3,
+                                  "--a8-activations takes two A4 terms on Qwen4-35B-A3B, three only as a candidate");
+                // --a16-activations: 16-bit expert activations in both classes (design §9.4, row 8a). The A4 prompt
+                // routes neither apply nor are selected; every other path stays; asking for one is refused, naming the
+                // option; --reproducible selects nothing (exact A16 everywhere).
                 infernix::EngineOptions a16 = dflash2;
                 a16.expert_a16_activations  = true;
                 const q::FastPathSelection with_a16 = q::select_fast_paths(*config, true, a16);
                 failures += check(!q::fast_path_applies(FastPath::ExpertA4Residual, with_a16.configuration, a16) &&
                                       !q::fast_path_applies(FastPath::ExpertA4Residual3, with_a16.configuration, a16) &&
                                       !with_a16.selected(FastPath::ExpertA4Residual) &&
+                                      !with_a16.selected(FastPath::ExpertA4Residual3) &&
                                       with_a16.forward().expert_a4_terms == 0 && !with_a16.forward().expert_a4_narrow &&
-                                      with_a16.paths.size() == with_dflash2.paths.size() &&
+                                      with_a16.paths.size() + (dense8 ? 1 : 0) == with_dflash2.paths.size() &&
                                       with_a16.selected(FastPath::DFlash2Rows) &&
                                       with_a16.selected(FastPath::FreeCacheResume),
                                   "--a16-activations keeps Qwen4-35B-A3B's prompt experts on 16-bit activations and "
@@ -695,7 +719,8 @@ int main() {
                               "Flash-Next keeps dflash2-pairs and does not select dflash2-rows");
         }
         // Qwen4-35B-A3B Dense8 with --expert-a4-activations: W4A4 prompt calls on 16-bit banks (MoeConfig::a4_prompts),
-        // whose decode and verification are the 16-bit configuration's, so it selects that configuration's paths.
+        // whose decode and verification are the 16-bit configuration's, so it selects that configuration's paths but
+        // the registered three-term prompt experts (its prompt experts run W4A4).
         {
             q::Config q35_prompt_a4         = qwen4_35b;
             q35_prompt_a4.text.moe.a4_prompts = true;
@@ -706,9 +731,13 @@ int main() {
             for (const infernix::EngineOptions& asked : {int8, served}) {
                 const q::FastPathSelection prompt_a4 = q::select_fast_paths(q35_prompt_a4, true, asked);
                 const q::FastPathSelection a16       = q::select_fast_paths(qwen4_35b, true, asked);
-                failures += check(!prompt_a4.configuration.a4_experts && prompt_a4.paths == a16.paths &&
-                                      prompt_a4.selected(FastPath::Q8DualInt8),
-                                  "Qwen4-35B-A3B's W4A4 prompt calls keep the 16-bit configuration and its paths");
+                std::vector<FastPath> a16_but_three = a16.paths;
+                std::erase(a16_but_three, FastPath::ExpertA4Residual3);
+                failures += check(!prompt_a4.configuration.a4_experts && a16.selected(FastPath::ExpertA4Residual3) &&
+                                      prompt_a4.paths == a16_but_three && prompt_a4.selected(FastPath::Q8DualInt8) &&
+                                      prompt_a4.forward().expert_a4_terms == 0,
+                                  "Qwen4-35B-A3B's W4A4 prompt calls keep the 16-bit configuration and its paths but "
+                                  "expert-a4-residual-3");
             }
             // The option's prompts take --a8-activations' 8-bit dense routes on Dense8's Q8 projections (one int8 code
             // per value, ahead of q8-dual-int8's two) and Q8 hyper-connection mixers, and nothing else; the bit-exact
@@ -765,17 +794,23 @@ int main() {
             failures += check(infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8) &&
                                   !infernix::ops::has_route(flags.dense_routes, infernix::ops::LinearRoutes::Q8Int8),
                               "the 35B's Q8 int8 route is a prefill route");
-            // Both artifacts' defaults keep their prompt experts 16-bit; --a8-activations gives them two terms (Dense8
-            // also its Q8 int8 route), and leaves expert-a4-residual3's three where a candidate asked for them.
+            // The bit-exact artifact's default keeps its prompt experts 16-bit; --a8-activations gives both artifacts'
+            // two terms (Dense8 also its Q8 int8 route), and leaves expert-a4-residual3's three where a candidate asked
+            // for them.
             auto bx_flags = bitexact_paths.forward();
             failures += check(bx_flags.expert_a4_terms == 0, "the bit-exact 35B's default prompt experts are 16-bit");
             bx.apply(bx_flags);
             failures += check(bx_flags.expert_a4_terms == 2 && bx_flags.prefill_routes == infernix::ops::LinearRoutes::Exact,
                               "--a8-activations on the bit-exact 35B: two A4 terms, its BF16 dense routes unchanged");
-            const q::FastPathSelection q35_paths = q::select_fast_paths(q35_a16, false, int8);
+            failures += check(q::select_fast_paths(q35_a16, false, int8).forward().expert_a4_terms == 3,
+                              "Dense8's default prompt experts take three A4 terms");
+            infernix::EngineOptions int8_a8 = int8;
+            int8_a8.a8_activations          = true;
+            const q::FastPathSelection q35_paths = q::select_fast_paths(q35_a16, false, int8_a8);
             auto d8_flags = q35_paths.forward();
-            failures += check(d8_flags.expert_a4_terms == 0 && !q35_paths.selected(FastPath::ExpertA4Residual),
-                              "Dense8's default prompt experts are 16-bit");
+            failures += check(d8_flags.expert_a4_terms == 0 && !q35_paths.selected(FastPath::ExpertA4Residual) &&
+                                  !q35_paths.selected(FastPath::ExpertA4Residual3),
+                              "under --a8-activations Dense8 selects no A4 prompt-expert path");
             q35.apply(d8_flags);
             failures += check(d8_flags.expert_a4_terms == 2 &&
                                   infernix::ops::has_route(d8_flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8),

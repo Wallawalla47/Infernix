@@ -682,15 +682,33 @@ constexpr std::array kQualified{
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
-    // Qwen4-35B-A3B's prompt experts on the two-term A4 route (expert-a4-residual: the wide calls' x and h as two NVFP4
-    // terms each on the FP4 tensor cores, an 8-bit-class precision) are registered on neither artifact: both default to
-    // the 16-bit prompt class, every prompt expert on BF16 tensor cores with FP32 sums (the owner's decisions,
-    // 2026-12-05: the bit-exact artifact first, then Dense8, whose dense projections take q8-dual-int8's 16-bit limbs).
-    // `--a8-activations` takes the two-term route (A8Routes::a4r_experts_prefill) and `--fast-path expert-a4-residual`
-    // opts in. Measured on Dense8 with INT8 KV against the exact integer limbs it was registered over (RTX 5090,
-    // 2026-12-04; infernix_bench, production drafting, 3 repetitions after a warm-up, arms D A A3 A3 A D): pp4096 15,888
-    // -> 21,400-21,419 tok/s (+34.8 %), pp16384 15,737 -> 20,680-20,696 (+31.5 %); the three-term form, slower than two
-    // (20,479-20,482 and 19,800-19,817).
+    // Qwen4-35B-A3B Dense8's prompt experts on three A4 terms (expert-a4-residual-3: the wide prompt calls' x and h as
+    // three NVFP4 terms each on the FP4 tensor cores; decode and verification calls keep the exact route,
+    // Forward::expert_wide_a16), in place of the 16-bit prompt class (every prompt expert on BF16 tensor cores with FP32
+    // sums), by the owner's rule of 2026-12-06: registered if about the 16-bit route's quality and faster than the
+    // fastest 16-bit route. KL at 4,096-token windows (stride 3,072, 112,641 positions, INT8 KV) against the bit-exact
+    // artifact on --lossless with BF16 KV: the 16-bit route 0.019344 (top-1 0.94309), three terms 0.019360 (0.94281),
+    // two 0.019709 (0.9421); against Dense8's 16-bit route: three terms 0.011463 (0.9574), two 0.012275 (0.9555).
+    // Speed against the 16-bit route with the TMA feeds and the exact combine fold (RTX 5090, 2026-12-06; infernix-serve,
+    // INT8 KV, drafting off, one generated token, arms A B B A, the median of the per-prompt changes): 12 prompts of ~8K
+    // tokens +7.43 % (12 of 12 faster, +2.18..+11.26; an earlier window +6.93 %, 12 of 12); 100 prompts each of ~1K
+    // tokens +5.39 % (63 of 100), ~600 +2.36 % (58 of 100) and ~300 -0.31 % (49 of 100; the arm means +1.4 %): level
+    // there within the resolution, a request's wall time varying by up to ~30 % between runs. The bit-exact artifact (BF16 dense
+    // projections) shares no entry: there three terms read KL 0.018876 (top-1 0.9445) against its 16-bit route's 0.018633
+    // (0.9443), speed not measured. `--a8-activations` takes two terms in their place (A8Routes::a4r_experts_prefill:
+    // three there measured 6.04 % slower, 0 of 12 faster, at ~8K tokens; KL against the lossless reference 0.022850
+    // against two terms' 0.023478) and `--expert-a4-activations` its W4A4 prompt calls (select_fast_paths). Earlier, on
+    // Dense8 against the exact integer limbs (2026-12-04; infernix_bench, 3 repetitions after a warm-up, arms D A A3 A3 A
+    // D): two terms pp4096 15,888 -> 21,400-21,419 tok/s (+34.8 %), pp16384 15,737 -> 20,680-20,696 (+31.5 %); three
+    // terms 20,479-20,482 and 19,800-19,817.
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3,
+                  {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen4-35B-A3B Dense8's wide Q8 dense projections of prefill calls on int8 tensor cores, each activation a 16-bit
     // fixed point per 32 values as two int8 limbs (q8-dual-int8; RMS error against the FP64 sums 0.58-0.92x the exact
     // route's, infernix_q8_dual_int8_test). infernix_bench, Dense8, INT8 KV, production drafting, 3 repetitions after a
@@ -894,9 +912,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Its narrow form (decode and verification widths, GPU kernels and CPU engine) serves the same banks; registered
     // nowhere: it decoded slower than the default route (FP4-Local -10.8 % in the 2026-10-25 pass, Dense8 -9..-10 %).
     // Qwen4-35B-A3B's experts run 16-bit activations too (RadixArk's static input scales unused by default), whatever
-    // its dense format; its prompt calls take the wide two-term route at its registered geometry (2048 / 512). The
-    // narrow (decode) form is Flash-Next's geometry only. --a16-activations there means 16-bit expert activations in
-    // both classes (qwen4_35b_a3b-design.md §9.4, plan row 8a), so the two-term prompt route does not apply under it.
+    // its dense format; its prompt calls take the wide A4 residual routes (two or three terms) at its registered geometry
+    // (2048 / 512), its decode and verification calls the exact route (Forward::expert_wide_a16). The narrow (decode)
+    // form is Flash-Next's geometry only. --a16-activations there means 16-bit expert activations in both classes
+    // (qwen4_35b_a3b-design.md §9.4, plan row 8a), so neither A4 prompt route applies under it.
     // (Flash-Next's --a16-activations only runs W4A4 banks as 16-bit banks, where expert-a4-residual stays registered:
     // qwen3_8-flash-next-design.md §16.2.1.)
     case FastPath::ExpertA4Residual:
@@ -1045,8 +1064,14 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
                                          options.fast_path_candidates.end(),
                                          path) != options.fast_path_candidates.end();
         // A qualified screened-lm-head needs the screen the loader bound (artifacts converted with
-        // --screen-heads); without it the configuration keeps the exact head.
-        const bool qualified = options.fast_paths && fast_path_applies(path, out.configuration, options) &&
+        // --screen-heads); without it the configuration keeps the exact head. Qwen4-35B-A3B's registered three-term
+        // prompt experts step aside where an option gives the prompt experts its own route: --a8-activations' two
+        // terms (A8Routes), --expert-a4-activations' W4A4 prompt calls (MoeConfig::a4_prompts). A candidate keeps the
+        // three terms.
+        const bool own_prompt_experts = path == FastPath::ExpertA4Residual3 && out.configuration.hidden == kQwen4MoeHidden &&
+                                        (options.a8_activations || config.text.moe.a4_prompts);
+        const bool qualified = options.fast_paths && !own_prompt_experts &&
+                               fast_path_applies(path, out.configuration, options) &&
                                fast_path_qualified(path, out.configuration) &&
                                (path != FastPath::ScreenedLmHead || output_head_screen);
         const bool excluded = std::find(options.fast_path_exclusions.begin(), options.fast_path_exclusions.end(),
