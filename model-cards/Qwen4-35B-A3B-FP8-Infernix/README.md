@@ -35,7 +35,9 @@ tags:
 > [`f07ff163c`](https://github.com/Wallawalla47/Infernix/commit/f07ff163c) (2026-12-05) or later, which added its FP8
 > Qwen4-35B-A3B support. Older builds refuse the artifact at startup. The faster prompt route (`expert-fp8-pair`)
 > and `--a8-activations` came with [`82581da76`](https://github.com/Wallawalla47/Infernix/commit/82581da76)
-> (2026-12-05); builds between the two run every prompt on exact expert sums.
+> (2026-12-05); builds between the two run every prompt on exact expert sums. Drafting for three to seven requests
+> at once and the screened LM head came with [`93934e15b`](https://github.com/Wallawalla47/Infernix/commit/93934e15b)
+> (2026-12-05).
 
 Qwen's official FP8 checkpoint of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
 [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), packed for
@@ -139,16 +141,31 @@ reasoning effort, tools, images and video, experts in RAM, and conversion.
 its FP8 n-gram table, `--draft-tokens auto` with the proposal head, RTX 5090, each run a fresh process, two runs an
 arm (wall-clock throughput, 2026-12-05):
 
-| Lanes | DFlash2 (`--spec auto`) | MTP | DFlash2, 7 drafts a round | Plain (greedy) |
-|---:|---:|---:|---:|---:|
-| 1 | 249.7-251.7 tok/s | 225.1-225.7 | 213.2-213.5 | 164.2-164.6 |
-| 2 | 331.7-332.9 | 311.8-313.1 | | |
-| 4 | 346.7-347.5 | 345.4-345.5 | | |
-| 8 | 420.1-421.0 | 413.3-414.0 | | |
+| Lanes | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| DFlash2 (`--spec auto`), tok/s | 254.7-255.4 | 338.9-343.7 | 373.9-374.3 | 406.6-410.0 | 403.4-403.8 | 407.8-408.4 | 405.0-408.5 | 417.8-418.5 |
+| Time against the rounds before | | -4.3 % | -17.5 % | -15.8 % | -6.0 % | -1.6 % | -0.3 % to -1.3 % | level |
 
-DFlash2 was the faster drafter at every lane count, so `--spec auto` takes it. With experts in RAM every verified
-draft routes experts of its own, so drafting gains less than on the NVFP4 artifacts, and rounds of three or more
-requests decode without drafting. These are real-text segments; short predictable prompts accept more drafts.
+Requests decoding together draft together (`dflash2-rows`): one proposal for all of them and one verification of up
+to 8 tokens' worth for up to four requests, one draft each for five to seven; eight decode without drafting. The
+second row compares each lane count with the rounds it replaced, in A B B A runs on one build (two to four lanes an
+hour earlier, on the engine before its latest merge; the first row is the later build): two-request
+rounds of `dflash2-pairs` at two lanes; at three and four, rounds without drafting; at five and six, rounds of up to
+four requests; at seven, seven requests without drafting; at eight, the engine without `dflash2-rows` (that pair ran
+with rounds of up to six requests).
+Rounds of five to seven requests verify more than 8 tokens at once, on other kernels of the same 16-bit
+precision, so greedy output at five to seven requests is not token for token that of decoding without
+drafting, and it depends on how many requests decode together: on 16 greedy segments it differed from
+decoding without drafting on 16 at six requests and 15 at seven (coherent text where it parts, near-tie word
+choices). `--reproducible` keeps each request's output independent of the others.
+These are real-text segments; short predictable prompts accept more drafts. With experts in RAM every verified draft
+routes experts of its own, so drafting gains less than on the NVFP4 artifacts.
+
+Earlier the same day, before requests beyond two drafted together, DFlash2 was the faster drafter at every lane count,
+so `--spec auto` takes it: against MTP 249.7-251.7 / 225.1-225.7 tok/s at one lane, 331.7-332.9 / 311.8-313.1 at two,
+346.7-347.5 / 345.4-345.5 at four, 420.1-421.0 / 413.3-414.0 at eight; at one lane 7 drafts every round gave
+213.2-213.5 and plain greedy decoding 164.2-164.6. (The one-lane figures above differ from these with the engine's
+prompt routes, which the wall clock includes.)
 
 **First request after a fresh start:** without a saved expert state the cache starts from the built-in expert order.
 Against an empty cache, on two prompts that were not among the traced requests (greedy, 512 tokens), the first
@@ -183,9 +200,11 @@ less precise route.
   terms (an E4M3 code under a power-of-two scale per 32 values, the second holding what the first left) on FP8
   tensor cores, with FP32 sums; those expert calls run 2.1-2.2x faster, so a 16,384-token prompt prefills 47 % faster
   (16.4k against 11.1k tok/s with exact sums; a 4,096-token prompt 1.4 %, INT8 KV, 2026-12-05). Decode,
-  draft verification, narrower calls and the experts served from RAM by the CPU keep exact sums. Requests decoding
-  together draft together, and are preempted and replayed under KV pressure; these request-coupling paths are fast
-  paths, so a request's output can depend on the requests beside it.
+  draft verification, narrower calls and the experts served from RAM by the CPU keep exact sums. Greedy rounds score
+  the LM head through its 2-bit screen and rescore the closest rows exactly (`screened-lm-head`; INT8 KV and
+  narrower): greedy decoding 1.6-4.9 % faster, the same tokens in every measured run. Requests decoding together draft
+  together, and are preempted and replayed under KV pressure; these request-coupling paths are fast paths, so a
+  request's output can depend on the requests beside it.
 - **`--reproducible`:** deterministic and request-invariant: a request's output never depends on other requests
   (exact expert sums in prompts too; several requests at once decode without drafting there).
 - **`--a8-activations`** (opt-in, 8-bit): one MXFP8 term per activation in those prompt calls in place of two. Against

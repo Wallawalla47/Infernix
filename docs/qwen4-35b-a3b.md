@@ -222,7 +222,8 @@ INT8 KV, wall seconds, two runs an arm: the bit-exact artifact plain at one lane
 (-7.6 %); the FP8 artifact plain at one lane 24.19-24.23 against 25.45-25.52 (-4.9 %), DFlash2 at one lane
 13.53-13.59 against 13.98-14.02 (-3.2 %), plain at eight lanes 9.59-9.66 against 9.75-9.82 (-1.6 %), and
 `dflash2-rows` at four lanes 9.36-9.43 against 9.73-9.74 (-3.4 %). Every run gave the exact head's tokens on all 16
-requests. The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
+requests (verify calls of at most 8 columns; the FP8 artifact's rounds of five to seven requests, up to 14
+columns, were not compared against the exact head). The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
 
 On the FP8 artifact (experts in RAM; the Run command of [Experts in RAM](#experts-in-ram), INT8 KV, its own FP8
 n-gram volume, `--draft-tokens auto` and the proposal head), 16 segments of 512 prompt + 256 new tokens of English
@@ -260,7 +261,8 @@ With `dflash2-rows` on this artifact (since 2026-12-05: rounds of up to seven re
 Each comparison ran A B B A on one build. The two-, three- and four-lane comparisons ran earlier that evening
 (21:34-22:18, the same rounds of up to four rows on the engine before the latest merge; greedy four lanes -19 %); the
 eight-lane runs held rounds of up to six rows (seven rows' drafting, measured at seven lanes in the same window, is
-not in them). The one-lane figures differ from the table above with the engine as well (the prompt routes merged
+not in them); greedy output at five to seven lanes is not plain decoding's
+([Routes and precision](#routes-and-precision)). The one-lane figures differ from the table above with the engine as well (the prompt routes merged
 since, which the wall clock includes), not with `dflash2-rows`.
 
 ## Routes and precision
@@ -277,8 +279,18 @@ since, which the wall clock includes), not with `dflash2-rows`.
   the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
   than plain rounds of five to seven (not profiled), while a single 16-column cap for every row count (more drafts a
   request at four or fewer) lost 1.3 % at four lanes. Rounds of eight requests decode plain there (a 16-column eight-row round
-  measured 0.6 % slower than plain). The measured gains on that artifact are in [Drafting](#drafting); Qwen3.8-Flash-Next
-  does not take the path (shared-length DFlash2 rounds of three or four rows lost there, 0.78 times at four). A
+  measured 0.6 % slower than plain). Rounds of five to seven requests verify past 8 columns on other kernels
+  of the same 16-bit precision (the experts keep their exact route; the 8-bit expert routes take prompts
+  only), so greedy decoding there does not give plain decoding's tokens and depends on how many requests
+  decode together: on 16 greedy segments (512 + 256 tokens, INT8 KV, 2026-12-06) it gave other tokens than
+  plain decoding on all 16 at six lanes and on 15 at seven, and the six- and seven-lane runs parted on 13,
+  where plain decoding gave the same tokens at six and seven lanes on all 16. The text stays coherent where
+  they part (near-tie word choices), and 74 % of the drafts were accepted at six lanes. `--reproducible`
+  keeps a request's output independent of the others. The measured gains on that artifact are in [Drafting](#drafting); the path costs
+  it 3-11 expert-cache frames of about 8,200 and 3-14 more startup graphs (4-18 MiB). Qwen3.8-Flash-Next does not take
+  the path by default (its configurations are not registered; shared-length DFlash2 rounds of three or four rows lost
+  there, 0.78 times at four); `--fast-path dflash2-rows` now forms these rounds there too, unmeasured. A Dense8 or
+  bit-exact artifact whose experts do not fit in VRAM would take the offloaded rule too, also unmeasured. A
   round's proposal computes only the drafts its rows can verify (three a row in rounds of two, one in rounds of three
   or four): the drafter is causal within its block, so in exact arithmetic they are the full block's first drafts (at
   two lanes the drafts accepted were identical; at three and four the rounds' widths, which follow measured costs,

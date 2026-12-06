@@ -373,9 +373,15 @@ Outside Phase A:
     1.003-1.006 at four and 1.015-1.019 at eight, so `resolve_auto_speculative_backend`'s DFlash2 holds on offloaded
     experts. One lane: DFlash2 `auto` 249.7-251.7 tok/s, 7 drafts a round 213.2-213.5, plain greedy 164.2-164.6.
     Rounds of three or more rows then decoded plain. Since 2026-12-05 `dflash2-rows` runs on the offloaded experts too
-    (rounds of up to four rows within 8 columns, five to seven rows at one draft a row; eight plain): two to seven lanes
-    0.8-17.5 % sooner, eight level ([guide](../qwen4-35b-a3b.md#drafting); per-lane figures in model-quality 6.7's
-    `dflash2-rows` row).
+    (rounds of up to four rows within 8 columns, five to seven rows at one draft a row; eight plain): two, three and
+    four lanes 4.3-17.5 % sooner than without it, five and six 6.0 % and 1.6 % sooner than rounds of at most four rows,
+    seven rows drafting 0.3-1.3 % sooner than plain, eight lanes level ([guide](../qwen4-35b-a3b.md#drafting);
+    per-lane figures in model-quality 6.7's `dflash2-rows` row). It costs 3-11 expert-cache frames of about 8,200 and
+    3-14 more startup graphs (4-18 MiB). Its rounds of five to seven rows verify past 8 columns (the experts' exact
+    route, other kernels of the same precision elsewhere), so their greedy output is not plain decoding's
+    (2026-12-06, 16 x (512 + 256), INT8 KV: other tokens on 16 of 16 segments at six lanes and 15 at seven; six
+    lanes against seven 13, where plain decoding gave the same tokens at six and seven lanes on all 16; coherent
+    near-tie choices).
 - BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
   artifact would follow if NVIDIA publishes one.
 
@@ -1221,7 +1227,7 @@ and battery.
     6.50 -> 6.18, two 7.16-7.19 -> 7.08 (at two lanes the same rounds and accepted drafts; at three and four the
     rounds' widths, chosen from measured costs, differed slightly). Four lanes now beat the earlier fixed one draft a
     row (5.47), which the full-block proposal had trailed by 3 %. Greedy output equalled plain decode on all 16
-    measured segments at two, three and four lanes. A single row of 8 columns took about 6.3 ms against 8.9 for 4 x 2 or 8 x 1 (different
+    measured segments at two, three and four lanes (within 8 columns; §6.1 for the offloaded five to seven rows). A single row of 8 columns took about 6.3 ms against 8.9 for 4 x 2 or 8 x 1 (different
     workloads: greedy against sampled; unconfirmed like for like): every multi-row round pays per-row costs.
     Widening the narrow routes to 16 columns would let rounds of 3-4 rows verify 2-3 drafts and rounds of 5-8 rows
     draft at all (phase-2 kernel work). Auto at 4 and 8 lanes was 1.3-2.4 % slower than plain without drafting;
