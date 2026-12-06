@@ -722,8 +722,11 @@ public:
         const auto kv_tokens = o.kv_capacity_tokens != 0 ? o.kv_capacity_tokens : o.max_context * o.max_concurrency;
         d.kv_pages      = (kv_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::int32_t lanes = d.lanes, W = d.max_width;
+        // The fork is a decode and verification question: those calls keep a block-FP8 bank's exact route whatever the
+        // prompt fast paths (Forward::expert_wide_a16: expert-fp8-pair and --a8-activations change prompt calls only),
+        // so wide_a16(o), the prompt calls' route, would give the MXFP8 routes' 8 columns and 64 slots.
         d.fork_columns   = !o.resident_experts && (o.expert_ram_bytes == 0 || o.expert_ram_exclusive)
-                               ? ops::moe_narrow_call_columns(c.expert_format, wide_a16(o))
+                               ? ops::moe_narrow_call_columns(c.expert_format, ops::offloaded_moe::WideA16::kExact)
                                : 0;
         d.verify_rows    = verify_rows(o, d, lanes);
         d.verify_columns = verify_columns(o, d, lanes);
@@ -983,13 +986,14 @@ public:
         // more: without it NVIDIA NVFP4-QAD's eight-column verification calls lost the fork, MTP decode 15 % behind
         // FP4-Local's (2026-11-17).
         // dflash2-rows' rounds verify every row in one call of up to round_columns columns: within the bank's widest
-        // narrow call (fork_columns) the slots cover that call's jobs too. Qwen4-35B-A3B's FP8 artifact (exclusive
-        // layout, own FP8 n-gram volume, INT8 KV, 16 segments of 512 + 256 tokens, temperature 1, wall seconds, A B B A,
-        // RTX 5090, 2026-12-06): with 113 slots (rounds of up to seven rows, 14 columns) against the 64 that top_k x
-        // max_width gave, five lanes 9.67-9.71 -> 9.71-9.72 s, six 9.56-9.61 -> 9.42-9.43, seven 9.52-9.60 ->
-        // 9.25-9.26, eight 9.72-9.73 -> 9.56-9.60 (its rounds of eight rows plain, which 64 slots hold: the drafted
-        // rounds of fewer rows as the batch drains, by inference); one lane of eight 16.26-16.45 -> 16.29-16.31 and four
-        // 9.81-9.83 -> 9.78-9.80 (48 frames fewer of 8,175).
+        // narrow call (fork_columns) the slots cover that call's jobs too: Qwen4-35B-A3B's FP8 artifact (no shared bank)
+        // takes 112 at seven lanes and 128 at eight. Measured on it (exclusive layout, own FP8 n-gram volume, INT8 KV,
+        // 16 segments of 512 + 256 tokens, temperature 1, wall seconds, A B B A, RTX 5090, 2026-12-06) with 113 slots
+        // set by a switch (rounds of up to seven rows, 14 columns) against the 64 that top_k x max_width gave: five lanes
+        // 9.67-9.71 -> 9.71-9.72 s, six 9.56-9.61 -> 9.42-9.43, seven 9.52-9.60 -> 9.25-9.26, eight 9.72-9.73 ->
+        // 9.56-9.60 (not explained: its rounds of eight rows were plain, which 64 slots hold, and its 137 drafted rows as
+        // the batch drained, at seven lanes' 0.6-0.9 ms a round of 409, account for at most 0.09-0.12 s); one lane of
+        // eight 16.26-16.45 -> 16.29-16.31 and four 9.81-9.83 -> 9.78-9.80 (48 frames fewer of 8,175).
         const std::int32_t fixed_slots = temporary_switches::offload().staging_slots;
         const std::int32_t shared_job  = c.moe.shared_bank ? 1 : 0;
         const auto fork_slots          = [&](std::int32_t columns) {
@@ -8917,7 +8921,7 @@ private:
     // (eight lanes with rounds of up to six rows 9.79-9.80 s against 9.77-9.79 without dflash2-rows). Where a round's
     // one verify call of 16 columns keeps the fork route (DeviceLayout::fork_columns: the bank's narrow kernels take it
     // and the staging covers its jobs), rounds of eight rows draft too: the FP8 artifact's exclusive layout, 129
-    // staging slots, eight lanes 9.59-9.62 -> 8.92-8.97 s against plain rounds of eight rows on the fork route
+    // staging slots set by a switch (the rule gives 128), eight lanes 9.59-9.62 -> 8.92-8.97 s against plain rounds of eight rows on the fork route
     // (2026-12-06, the same workload).
     static constexpr std::int32_t kRowsOffloadedMaxRows = 7;
     // The rows state's bounds: rounds of up to 16 columns, so up to 8 rows of one draft each.

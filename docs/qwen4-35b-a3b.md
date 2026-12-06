@@ -285,11 +285,13 @@ of eight requests draft. Each step against the one before it on one build (the s
 | Rounds of eight requests (129 slots) | 8 | 9.59-9.62 | 8.92-8.97 | -6.9 % |
 
 Eight lanes now decode 456.7-459.2 tok/s (417.8-418.5 the evening before, on the engine of that day: not an A/B).
-64 slots already hold a plain round of eight requests (8 x 8 jobs), so the eight-lane staging gain comes, by
-inference (not profiled), from the 137 drafted rounds of fewer rows as the batch drains. The 16-column narrow calls
-were measured with 64 staging slots (without the fork), and the cost check at one and four requests with 113 slots
-(eight lanes take 129). The time of every step in one A/B against the engine before
-2026-12-06 was not measured.
+The arms set the staging by switch (113 and 129 slots); the engine sizes it at top_k x 16 columns, 112 slots at seven
+lanes and 128 at eight (this model has no shared expert bank), which fork the same calls. The eight-lane staging
+gain is not explained: 64 slots already hold a plain round of eight requests (8 x 8 jobs), and its 137 drafted
+requests as the batch drains, at the seven-lane saving a round (0.6-0.9 ms over 409 rounds), account for at most
+0.09-0.12 s of its 0.12-0.17 s. The 16-column narrow calls were measured with 64 staging slots (without the fork),
+and the cost check at one and four requests with 113 slots (eight lanes take 128). The time of every step in one A/B
+against the engine before 2026-12-06 was not measured.
 
 ## Routes and precision
 

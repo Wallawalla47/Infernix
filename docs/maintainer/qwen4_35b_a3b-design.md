@@ -384,15 +384,17 @@ Outside Phase A:
     near-tie choices).
   - **Rounds of up to 16 columns (2026-12-06).** A profile of eight-row rounds at 16 columns against plain rounds of
     eight (nsys node traces, steady rounds 11.6 -> 16.8 ms) put the step in the FP8 experts (two serial staging passes
-    of 64 jobs where 129 were routed, no fork; their wide tiles, planned and launched every pass, nearly empty: 0.73 ms
+    of 64 jobs where 128 were routed, no fork; their wide tiles, planned and launched every pass, nearly empty: 0.73 ms
     a round), the BF16 projections, the hyper-connection mix (81 calls of each kernel a round) and the routers. The
     changes, each bit-identical where it touches an exact route: the block-FP8 narrow kernels take every job of a call
     of up to 16 columns (`ops::moe_narrow_call_columns`; the MXFP8 routes keep 8), the routers keep one row a warp to
     16 columns (25.5 -> 16.7 us a call at 16), the PLE projection at 9-64 columns takes the registered BF16 schedule,
     and the hyper-connection up kernel divides by multiply-high and, at rank 256, widens its weights once (2.4-7.3 %
     a call at 2-16 columns, the same hashes). Staging is sized by `DeviceLayout::fork_columns`: with no SSD tier or
-    the exclusive layout's, a rows round's verify call within the bank's widest narrow call keeps the fork route (113
-    slots at seven lanes, 129 at eight), and where 16 columns fork, rounds of eight rows draft (`rows_max_rows`). The
+    the exclusive layout's, a rows round's verify call within the bank's widest narrow call keeps the fork route (112
+    slots at seven lanes, 128 at eight; the narrow call asked of the decode calls' exact route, which expert-fp8-pair
+    and `--a8-activations` leave alone: the first build asked the prompt route's and kept 64, which the fork test's
+    `rows` case caught), and where 16 columns fork, rounds of eight rows draft (`rows_max_rows`). The
     SSD tier's layout keeps 64 slots (there the larger staging and its ring took RAM and frames from the cache:
     Qwen3.8-Flash-Next's FP8 import with n-gram 7 ran 48.6-49.8 tok/s against 51.2 with 64; `plan_device`) and its
     rounds of eight rows decode plain. Timed A/Bs and the remaining gaps (no single A/B

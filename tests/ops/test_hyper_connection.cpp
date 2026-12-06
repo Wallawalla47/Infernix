@@ -958,7 +958,9 @@ INFERNIX_OP_TEST(hyper_connection) {
                                     (fp32_norm ? "fp32-norm " : "") + (inject ? "inject" : "no inject");
             std::printf("%s\n", tag.c_str());
             const std::vector<double> norm = p.norm_values(fp32_norm);
-            for (const int T : {1, 4, 5, 8, 9, 16, 17, 64, 96, 97, 129, 193}) {
+            // The up kernel's token groups (four, then two and one at two halves; two, then one at one half) and their
+            // tails: 6, 10 and 14 end on a group of two, 7, 11 and 15 on two and one.
+            for (const int T : {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 64, 96, 97, 129, 193}) {
                 const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
                 const Result got = run(p, r, T, inject, ws, stream, false, fp32_norm);
                 compare(got, oracle(r, norm, p.down_values, p.down_rows, p.up_values, T), T <= 16, inject,
@@ -981,6 +983,12 @@ INFERNIX_OP_TEST(hyper_connection) {
             const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * kW);
             const Result five = run(p, r5, 5, inject, ws, stream, false, fp32_norm);
             check(std::equal(five.x.begin(), five.x.end(), all.x.begin()), tag + ": a 5-column call equals the first five");
+            for (const int T : {6, 7, 11, 15}) {
+                const std::vector<std::uint16_t> head(r16.begin(), r16.begin() + static_cast<std::ptrdiff_t>(T) * kW);
+                const Result part = run(p, head, T, inject, ws, stream, false, fp32_norm);
+                check(std::equal(part.x.begin(), part.x.end(), all.x.begin()),
+                      tag + ": a " + std::to_string(T) + "-column call equals the first " + std::to_string(T));
+            }
             const Result captured = run(p, r5, 5, inject, ws, stream, true, fp32_norm);
             check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
         }
