@@ -122,4 +122,67 @@ struct LoopLaneOmega {
 void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega, bool rms_match,
                     cudaStream_t stream);
 
+// --- The hyper-connection form (looped qwen4_exp adapters) ----------------------------------------
+//
+// A column of H = G * D values holds G residual streams of D values each (stream g is rows [g D, (g + 1) D)). Every
+// RMS is taken over one stream with eps 1e-6, rms_g(v) = sqrt(mean over stream g of v^2 + 1e-6), and every norm
+// weight is used as stored (an adapter's (1 + w) is folded in). `delta_rms_match` is the trainer's v4 form: tanh on
+// the delta gates and the low-rank delta RMS-matched per stream to its reference; without it the delta enters as the
+// G = 1 Ops' does. `mul_ref_rms` takes s_hat = ns * rms_g(a) instead of RMS-matching ns to a.
+//
+// A v4 delta's per-stream RMS comes from a Gram matrix of its up matrix: FP32 [R, R, G] (ne[2] = stream),
+// gram[r, s, g] = sum over i in stream g of up[r, i] * up[s, i] (loop_stream_gram), so that
+// mean_g(delta^2) = u^T gram_g u / D. The same column-independence and 64-column rule as above hold.
+struct LoopStreamForm {
+    std::int32_t streams = 1;
+    bool delta_rms_match = false;
+    bool mul_ref_rms     = false;
+};
+
+// gram (FP32 [R, R, G]) of up (FP32 [R, H]), H a multiple of G.
+void loop_stream_gram(const Tensor& up, std::int32_t streams, Tensor& gram, cudaStream_t stream);
+
+[[nodiscard]] std::size_t loop_entry_streams_workspace_bytes(std::int32_t rank, std::int32_t streams,
+                                                             std::int32_t first, std::int32_t last);
+
+/**
+ * The workspace entry in the hyper-connection form. Per stream g of column t, with a = anchor, m = previous:
+ *
+ *   ns    = m * w_s / rms_g(m),   na = a * w_a / rms_g(a)
+ *   s_hat = ns * rms_g(a) / rms_g(ns)            (mul_ref_rms: ns * rms_g(a))
+ *   delta = up^T (down^T [ns; na])               down FP32 [2H, R], up FP32 [R, H]
+ *   out   = a + tanh(gs) (s_hat - a) + gm delta                              (delta_rms_match off)
+ *   out   = a + tanh(gs) (s_hat - a) + tanh(gm) delta rms_g(a) / rms_g(delta)  (delta_rms_match)
+ *
+ * `gram` is up's Gram matrix (FP32 [R, R, G]) with delta_rms_match, else may be empty. Other rules as loop_entry.
+ */
+void loop_entry_streams(const Tensor& anchor, const Tensor& previous, const Tensor& state_norm,
+                        const Tensor& anchor_norm, const Tensor& down, const Tensor& up, const Tensor& gram,
+                        const LoopGateRow& state_gate, const LoopGateRow& mix_gate, const LoopStreamForm& form,
+                        Tensor& out, WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * One pass's cross-pass mixers' products in the hyper-connection form: loop_mix_project with each stream normed on
+ * its own, u[offset_i + r, t] = sum_k down_i[k, r] m[k, t] w_i[k] / rms_g(k)(m). `stats` is FP32 [>= G T] scratch
+ * (1 / rms_g(m) of column t at t G + g) until the call completes.
+ */
+void loop_mix_streams_project(const Tensor& previous, std::span<const LoopMixDown> mixers, std::int32_t streams,
+                              Tensor& u, Tensor& stats, cudaStream_t stream);
+/**
+ * One mixer's update from its rows of a loop_mix_streams_project u, in place on x (BF16 [H, T]):
+ *
+ *   x <- bf16(x + kappa x + gamma delta)                                          (delta_rms_match off)
+ *   x <- bf16(x + tanh(kappa) x + tanh(gamma) delta rms_g(x) / rms_g(delta))     (delta_rms_match)
+ *
+ * with delta = up^T u[rank_offset .. rank_offset + R, t] and rms_g(x) of x before the update. `gram` as
+ * loop_entry_streams; `scale` is FP32 [>= G T] scratch until the call completes.
+ */
+void loop_mix_streams_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
+                            const Tensor& gram, const LoopGateRow& kappa, const LoopGateRow& gamma,
+                            const LoopStreamForm& form, Tensor& scale, cudaStream_t stream);
+
+// loop_cd_hidden with the RMS match taken per stream (the trainer's loop_cd_rms_mode "per_stream").
+void loop_cd_hidden_streams(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega, bool rms_match,
+                            std::int32_t streams, cudaStream_t stream);
+
 } // namespace infernix::ops

@@ -389,6 +389,257 @@ int run_cd(std::int32_t hidden, std::int32_t columns, std::int32_t row_width,
     return failures;
 }
 
+// --- the hyper-connection form ----------------------------------------------------------------
+
+// FP64 per-stream RMS, sqrt(mean over [first, first + width) of v^2 + 1e-6).
+double stream_rms(const std::vector<double>& v, std::int32_t first, std::int32_t width) {
+    double sum = 0.0;
+    for (std::int32_t i = first; i < first + width; ++i) { sum += v[i] * v[i]; }
+    return std::sqrt(sum / width + 1e-6);
+}
+
+// up FP32 [R, H] (row i contiguous over R) -> its per-stream Gram matrix on the device, FP32 [R, R, G].
+DeviceBuffer stream_gram(const DeviceBuffer& up, std::int32_t rank, std::int32_t hidden, std::int32_t streams) {
+    DeviceBuffer gram(std::size_t(rank) * rank * streams * sizeof(float));
+    Tensor out(gram.p, DType::FP32, {rank, rank, streams});
+    ops::loop_stream_gram(Tensor(up.p, DType::FP32, {rank, hidden}), streams, out, nullptr);
+    return gram;
+}
+
+int run_gram(std::int32_t hidden, std::int32_t rank, std::int32_t streams, std::uint32_t seed) {
+    const std::string label = "loop_stream_gram H=" + std::to_string(hidden) + " G=" + std::to_string(streams);
+    const auto up = uniform(std::size_t(rank) * hidden, seed, -0.1F, 0.1F);
+    std::vector<double> expected(std::size_t(rank) * rank * streams), magnitude(expected.size());
+    const std::int32_t width = hidden / streams;
+    for (std::int32_t g = 0; g < streams; ++g) {
+        for (std::int32_t r = 0; r < rank; ++r) {
+            for (std::int32_t c = 0; c < rank; ++c) {
+                double sum = 0.0, size = 0.0;
+                for (std::int32_t i = g * width; i < (g + 1) * width; ++i) {
+                    const double term = double(up[std::size_t(i) * rank + r]) * double(up[std::size_t(i) * rank + c]);
+                    sum += term;
+                    size += std::abs(term);
+                }
+                expected[(std::size_t(g) * rank + r) * rank + c]  = sum;
+                magnitude[(std::size_t(g) * rank + r) * rank + c] = size;
+            }
+        }
+    }
+    const DeviceBuffer dup  = to_device_f32(up);
+    const DeviceBuffer gram = stream_gram(dup, rank, hidden, streams);
+    cuda_synchronize();
+    const auto got = from_device<float>(gram, expected.size());
+    return verify_sums(label, std::vector<double>(got.begin(), got.end()), expected, magnitude);
+}
+
+// The trainer's FourStreamWorkspaceEntry (loop_math.py) in FP64.
+int run_entry_streams(std::int32_t hidden, std::int32_t streams, std::int32_t rank, std::int32_t columns,
+                      ops::LoopStreamForm form, std::uint32_t seed) {
+    form.streams            = streams;
+    const std::string label = "loop_entry_streams H=" + std::to_string(hidden) + " G=" + std::to_string(streams) +
+                              " R=" + std::to_string(rank) + " T=" + std::to_string(columns) +
+                              (form.delta_rms_match ? " v4" : "") + (form.mul_ref_rms ? " mul_ref_rms" : "");
+    const std::int32_t width = hidden / streams;
+    // Streams of different scales, as a hyper-connection residual has them.
+    auto anchor   = uniform(std::size_t(hidden) * columns, seed, -8.0F, 8.0F);
+    auto previous = uniform(std::size_t(hidden) * columns, seed + 1, -12.0F, 12.0F);
+    for (std::size_t k = 0; k < anchor.size(); ++k) {
+        const float stream_scale = 1.0F + 0.75F * float((k % hidden) / width);
+        anchor[k] *= stream_scale;
+        previous[k] *= 2.0F - 0.3F * float((k % hidden) / width);
+    }
+    round_to_bf16(anchor);
+    round_to_bf16(previous);
+    const auto ws   = uniform(hidden, seed + 2, 0.9F, 1.1F);
+    const auto wa   = uniform(hidden, seed + 3, 0.9F, 1.1F);
+    const auto down = uniform(std::size_t(2 * hidden) * rank, seed + 4, -0.03F, 0.03F);
+    const auto up   = uniform(std::size_t(rank) * hidden, seed + 5, -0.1F, 0.1F);
+    const GateRow gs(hidden, seed + 6, 0.8F, true), gm(hidden, seed + 9, 0.5F, true);
+    std::vector<double> expected(std::size_t(hidden) * columns);
+    for (std::int32_t t = 0; t < columns; ++t) {
+        std::vector<double> m(hidden), a(hidden), ns(hidden), cat(2 * hidden), delta(hidden, 0.0);
+        for (std::int32_t i = 0; i < hidden; ++i) {
+            m[i] = previous[std::size_t(t) * hidden + i];
+            a[i] = anchor[std::size_t(t) * hidden + i];
+        }
+        for (std::int32_t g = 0; g < streams; ++g) {
+            const double rs = stream_rms(m, g * width, width), ra = stream_rms(a, g * width, width);
+            for (std::int32_t i = g * width; i < (g + 1) * width; ++i) {
+                ns[i]           = m[i] / rs * double(ws[i]);
+                cat[i]          = ns[i];
+                cat[hidden + i] = a[i] / ra * double(wa[i]);
+            }
+        }
+        std::vector<double> u(rank, 0.0);
+        for (std::int32_t r = 0; r < rank; ++r) {
+            for (std::int32_t k = 0; k < 2 * hidden; ++k) { u[r] += double(down[std::size_t(r) * 2 * hidden + k]) * cat[k]; }
+        }
+        for (std::int32_t i = 0; i < hidden; ++i) {
+            for (std::int32_t r = 0; r < rank; ++r) { delta[i] += double(up[std::size_t(i) * rank + r]) * u[r]; }
+        }
+        for (std::int32_t g = 0; g < streams; ++g) {
+            const double ra      = stream_rms(a, g * width, width);
+            const double s_scale = form.mul_ref_rms ? ra : ra / stream_rms(ns, g * width, width);
+            const double d_scale = form.delta_rms_match ? ra / stream_rms(delta, g * width, width) : 1.0;
+            for (std::int32_t i = g * width; i < (g + 1) * width; ++i) {
+                const double s_hat = ns[i] * s_scale;
+                const double mix   = form.delta_rms_match ? std::tanh(gm.value(i)) : gm.value(i);
+                expected[std::size_t(t) * hidden + i] =
+                    a[i] + std::tanh(gs.value(i)) * (s_hat - a[i]) + mix * delta[i] * d_scale;
+            }
+        }
+    }
+    DeviceBuffer da = to_device_bf16(anchor), dm = to_device_bf16(previous);
+    DeviceBuffer dws = to_device_f32(ws), dwa = to_device_f32(wa);
+    DeviceBuffer dd = to_device_f32(down), du = to_device_f32(up);
+    const DeviceBuffer gram = stream_gram(du, rank, hidden, streams);
+    GuardedDeviceBuffer dout(expected.size() * sizeof(std::uint16_t));
+    Workspace scratch(ops::loop_entry_streams_workspace_bytes(rank, streams, columns, columns));
+    WorkspaceArena arena = scratch.arena();
+    Tensor out(dout.data(), DType::BF16, {hidden, columns});
+    ops::loop_entry_streams(Tensor(da.p, DType::BF16, {hidden, columns}), Tensor(dm.p, DType::BF16, {hidden, columns}),
+                            Tensor(dws.p, DType::FP32, {hidden}), Tensor(dwa.p, DType::FP32, {hidden}),
+                            Tensor(dd.p, DType::FP32, {2 * hidden, rank}), Tensor(du.p, DType::FP32, {rank, hidden}),
+                            Tensor(gram.p, DType::FP32, {rank, rank, streams}), gs.row(hidden), gm.row(hidden), form,
+                            out, arena, nullptr);
+    cuda_synchronize();
+    return verify_pointwise(label, from_device_bf16(dout.data(), expected.size()), expected, bf16_store()) +
+           dout.verify_guards(label);
+}
+
+// The trainer's GroupedCrossPassMixer in FP64: a pass's mixers projected together, each applied in turn; and the
+// columns of a call of up to 64 columns are one-column calls' bytes.
+int run_mix_streams(std::int32_t hidden, std::int32_t streams, std::int32_t mixers, std::int32_t rank,
+                    std::int32_t columns, ops::LoopStreamForm form, std::uint32_t seed) {
+    form.streams            = streams;
+    const std::string label = "loop_mix_streams H=" + std::to_string(hidden) + " G=" + std::to_string(streams) +
+                              " mixers=" + std::to_string(mixers) + " T=" + std::to_string(columns) +
+                              (form.delta_rms_match ? " v4" : "");
+    const std::int32_t width = hidden / streams;
+    auto x        = uniform(std::size_t(hidden) * columns, seed, -8.0F, 8.0F);
+    auto previous = uniform(std::size_t(hidden) * columns, seed + 1, -12.0F, 12.0F);
+    for (std::size_t k = 0; k < x.size(); ++k) {
+        x[k] *= 1.0F + 0.5F * float((k % hidden) / width);
+        previous[k] *= 2.5F - 0.4F * float((k % hidden) / width);
+    }
+    round_to_bf16(x);
+    round_to_bf16(previous);
+    struct Mixer {
+        std::vector<float> w, down, up;
+        GateRow kappa, gamma;
+        DeviceBuffer dw, dd, du, gram;
+        Mixer(std::int32_t hidden, std::int32_t rank, std::int32_t streams, std::uint32_t seed)
+            : w(uniform(hidden, seed, 0.9F, 1.1F)), down(uniform(std::size_t(hidden) * rank, seed + 1, -0.03F, 0.03F)),
+              up(uniform(std::size_t(rank) * hidden, seed + 2, -0.1F, 0.1F)), kappa(hidden, seed + 3, 0.2F, true),
+              gamma(hidden, seed + 6, 0.5F, true), dw(to_device_f32(w)), dd(to_device_f32(down)),
+              du(to_device_f32(up)), gram(stream_gram(du, rank, hidden, streams)) {}
+    };
+    std::vector<std::unique_ptr<Mixer>> all;
+    for (std::int32_t i = 0; i < mixers; ++i) {
+        all.push_back(std::make_unique<Mixer>(hidden, rank, streams, seed + 10 + 10 * std::uint32_t(i)));
+    }
+    std::vector<double> expected(x.begin(), x.end());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        std::vector<double> m(hidden);
+        for (std::int32_t k = 0; k < hidden; ++k) { m[k] = previous[std::size_t(t) * hidden + k]; }
+        for (const auto& mixer : all) {
+            std::vector<double> u(rank, 0.0), delta(hidden, 0.0), xt(hidden);
+            for (std::int32_t g = 0; g < streams; ++g) {
+                const double rs = stream_rms(m, g * width, width);
+                for (std::int32_t r = 0; r < rank; ++r) {
+                    for (std::int32_t k = g * width; k < (g + 1) * width; ++k) {
+                        u[r] += double(mixer->down[std::size_t(r) * hidden + k]) * m[k] / rs * double(mixer->w[k]);
+                    }
+                }
+            }
+            for (std::int32_t i = 0; i < hidden; ++i) {
+                xt[i] = expected[std::size_t(t) * hidden + i];
+                for (std::int32_t r = 0; r < rank; ++r) { delta[i] += double(mixer->up[std::size_t(i) * rank + r]) * u[r]; }
+            }
+            for (std::int32_t g = 0; g < streams; ++g) {
+                const double d_scale =
+                    form.delta_rms_match ? stream_rms(xt, g * width, width) / stream_rms(delta, g * width, width) : 1.0;
+                for (std::int32_t i = g * width; i < (g + 1) * width; ++i) {
+                    const double dk = form.delta_rms_match ? std::tanh(mixer->kappa.value(i)) : mixer->kappa.value(i);
+                    const double gv = form.delta_rms_match ? std::tanh(mixer->gamma.value(i)) : mixer->gamma.value(i);
+                    // Each mixer's update is stored as BF16 before the next reads it.
+                    expected[std::size_t(t) * hidden + i] =
+                        double(bf16_to_f32(f32_to_bf16(float(xt[i] + dk * xt[i] + gv * delta[i] * d_scale))));
+                }
+            }
+        }
+    }
+    DeviceBuffer dm = to_device_bf16(previous), together = to_device_bf16(x), alone = to_device_bf16(x);
+    const std::int32_t total = mixers * rank;
+    DeviceBuffer du(std::size_t(total) * columns * sizeof(float)), stats(std::size_t(streams) * columns * 4),
+        scale(std::size_t(streams) * columns * 4);
+    std::vector<ops::LoopMixDown> downs;
+    for (const auto& mixer : all) {
+        downs.push_back({Tensor(mixer->dw.p, DType::FP32, {hidden}), Tensor(mixer->dd.p, DType::FP32, {hidden, rank})});
+    }
+    const auto apply = [&](void* xbase, std::int32_t first, std::int32_t n) {
+        auto* const xs = static_cast<std::uint8_t*>(xbase) + std::size_t(first) * hidden * 2;
+        auto* const ms = static_cast<std::uint8_t*>(dm.p) + std::size_t(first) * hidden * 2;
+        Tensor u(du.p, DType::FP32, {total, n}), st(stats.p, DType::FP32, {streams * n}),
+            sc(scale.p, DType::FP32, {streams * n});
+        ops::loop_mix_streams_project(Tensor(ms, DType::BF16, {hidden, n}), downs, streams, u, st, nullptr);
+        Tensor xt(xs, DType::BF16, {hidden, n});
+        for (std::int32_t i = 0; i < mixers; ++i) {
+            ops::loop_mix_streams_apply(xt, u, i * rank, Tensor(all[i]->du.p, DType::FP32, {rank, hidden}),
+                                        Tensor(all[i]->gram.p, DType::FP32, {rank, rank, streams}),
+                                        all[i]->kappa.row(hidden), all[i]->gamma.row(hidden), form, sc, nullptr);
+        }
+    };
+    apply(together.p, 0, columns);
+    if (columns <= 64) {
+        for (std::int32_t t = 0; t < columns; ++t) { apply(alone.p, t, 1); }
+    }
+    cuda_synchronize();
+    // The mixers' updates in turn: a BF16 store each, so one rounding a mixer.
+    const PointwiseCriterion criterion{2e-3 * mixers, 3.95e-3 * mixers};
+    int failures = verify_pointwise(label, from_device_bf16(together, x.size()), expected, criterion);
+    if (columns <= 64 && from_device<std::uint16_t>(together, x.size()) != from_device<std::uint16_t>(alone, x.size())) {
+        std::cerr << label << ": columns differ from one-column calls\n";
+        ++failures;
+    }
+    return failures;
+}
+
+int run_cd_streams(std::int32_t hidden, std::int32_t streams, std::int32_t columns, std::uint32_t seed) {
+    const std::string label = "loop_cd_hidden_streams H=" + std::to_string(hidden) + " G=" + std::to_string(streams);
+    const std::int32_t width = hidden / streams;
+    auto m         = uniform(std::size_t(hidden) * columns, seed, -10.0F, 10.0F);
+    auto reference = uniform(std::size_t(hidden) * columns, seed + 1, -10.0F, 10.0F);
+    for (std::size_t k = 0; k < m.size(); ++k) { m[k] *= 1.0F + float((k % hidden) / width); }
+    round_to_bf16(m);
+    round_to_bf16(reference);
+    const std::vector<float> lane_omega{0.15F, 0.0F};
+    const std::vector<int> rows{0, 1, 0};
+    std::vector<double> expected(m.begin(), m.end());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        const double omega = lane_omega[rows[t]];
+        if (omega == 0.0) { continue; }
+        std::vector<double> mt(hidden), h(hidden);
+        for (std::int32_t i = 0; i < hidden; ++i) {
+            mt[i] = m[std::size_t(t) * hidden + i];
+            h[i]  = mt[i] + omega * (mt[i] - double(reference[std::size_t(t) * hidden + i]));
+        }
+        for (std::int32_t g = 0; g < streams; ++g) {
+            const double scale = stream_rms(mt, g * width, width) / stream_rms(h, g * width, width);
+            for (std::int32_t i = g * width; i < (g + 1) * width; ++i) { expected[std::size_t(t) * hidden + i] = h[i] * scale; }
+        }
+    }
+    DeviceBuffer dm = to_device_bf16(m), dr = to_device_bf16(reference);
+    DeviceBuffer domega = to_device_f32(lane_omega), drows = to_device_i32(rows);
+    Tensor mt(dm.p, DType::BF16, {hidden, columns});
+    const ops::LoopLaneOmega lanes{.lane_omega = Tensor(domega.p, DType::FP32, {2}),
+                                   .rows       = Tensor(drows.p, DType::I32, {3}),
+                                   .row_width  = 1};
+    ops::loop_cd_hidden_streams(mt, Tensor(dr.p, DType::BF16, {hidden, columns}), lanes, true, streams, nullptr);
+    cuda_synchronize();
+    return verify_pointwise(label, from_device_bf16(dm, m.size()), expected, bf16_store());
+}
+
 int run_refusals() {
     int failures      = 0;
     const auto refuse = [&](const char* label, const std::function<void()>& call) {
@@ -455,6 +706,18 @@ INFERNIX_OP_TEST(loop) {
     failures += run_cd(5120, 6, 1, {0.15F, 0.0F, 0.3F}, {0, 1, 2, 0, 5, 2}, true, 50);
     failures += run_cd(5120, 8, 2, {0.15F}, {0, 0, 0, 0}, true, 51);
     failures += run_cd(5120, 3, 1, {-0.2F, 0.4F}, {0, 1, 1}, false, 52);
+    // The hyper-connection form: Looped-Qwen4-35B-A3B's shapes (G 4, D 2048, ranks 128), v4 and the v3 forms.
+    failures += run_gram(8192, 128, 4, 80);
+    const ops::LoopStreamForm v4{.delta_rms_match = true}, v3{}, v3_ref{.mul_ref_rms = true};
+    for (const std::int32_t columns : {1, 9, 70}) {
+        failures += run_entry_streams(8192, 4, 128, columns, v4, 81 + columns);
+        failures += run_mix_streams(8192, 4, 4, 128, columns, v4, 82 + columns);
+    }
+    failures += run_entry_streams(2048, 4, 32, 5, v3, 83);
+    failures += run_entry_streams(2048, 4, 32, 5, v3_ref, 84);
+    failures += run_mix_streams(2048, 4, 2, 32, 5, v3, 85);
+    failures += run_mix_streams(5120, 1, 2, 64, 3, v4, 86);
+    failures += run_cd_streams(8192, 4, 3, 87);
     failures += run_refusals();
     std::cout << (failures ? "FAIL" : "OK") << " loop\n";
     return failures ? 1 : 0;
