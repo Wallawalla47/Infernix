@@ -2365,6 +2365,9 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             split.max_job_columns = channel.max_job_columns;
             split.narrow_a16      = channel.narrow_a16;
             split.ggml_a8         = channel.ggml_a8;
+            // The service's expert geometry: without it the split channel kept Flash-Next's, and moe_experts refused
+            // Qwen4-35B-A3B's first split call (an offloaded NVFP4 35B failed every prompt the split took, 2026-12-06).
+            split.shape           = channel.shape;
             // 4,096 stays the assisted share ramp's end; a wider gated call keeps no assisted share (split_keep_columns).
             split.max_columns     = std::max(T, ops::offloaded_moe::kMaxCpuCallColumns);
             split.pcie_divisor    = 0;
