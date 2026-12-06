@@ -1027,6 +1027,8 @@ bool FastPathSelection::request_invariant() const noexcept {
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
         // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries.
+        // q8-dual-int8 couples nothing: it routes by the projection's shape, not the call's width, so every prefill
+        // call of an admitted problem takes it, grouped or resumed (its qualification above).
         // gdn-f16-accumulate couples nothing: without free-cache-resume a prompt's calls start on the prefill chunk
         // grid, and the chunked GDN gives the same bits for calls cut there (64-token multiples) as for one call, in
         // either arithmetic (test_gated_delta_net split_bits_case, the Flash-Next and 27B geometries).
