@@ -379,11 +379,20 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     if (resident_experts) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(false, true)); }
     // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
     // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
-    if (const auto& moe = plan.config().text.moe;
-        !resident_experts && (moe.a4_prompts || (!moe.a16_experts && plan.config().text.hidden_size != 2560))) {
+    if (const auto& moe = plan.config().text.moe; !resident_experts && moe.a4_prompts) {
         throw std::invalid_argument("--expert-a4-activations runs Qwen4-35B-A3B's prompt experts W4A4 on resident banks only: "
                                     "drop the offload option (--expert-csf, --expert-stripe, --expert-ram-mib, "
                                     "--expert-tail-skip) or free the VRAM their 18 GB need");
+    }
+    // Banks W4A4 by their checkpoint (activation scales that are not optional) at a hidden size other than Flash-Next's
+    // need the same resident routes, whatever the options asked.
+    if (const auto& moe = plan.config().text.moe;
+        !resident_experts && !moe.a16_experts && plan.config().text.hidden_size != 2560) {
+        throw std::invalid_argument(
+            "this artifact's routed experts are W4A4 by their checkpoint (activation scales that are not optional), "
+            "which run at Qwen4-35B-A3B's 2,048 x 512 on resident banks only, and they were not made resident: drop the "
+            "offload option (--expert-csf, --expert-stripe, --expert-ram-mib, --expert-tail-skip) or free the VRAM "
+            "the experts need, or run them on 16-bit activations (--a16-activations), which offloaded banks serve");
     }
     // The default prefill chunk (EngineOptions::prefill_chunk 0, by residency). Offloaded experts stream each call's
     // experts over the link, so wide calls pay (16,384; normalize_engine_options records the measurement). Resident
@@ -1183,11 +1192,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
-        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B: the BF16 prompt route by default and under
-        // --reproducible, the two-term A4 route under --a8-activations or its --fast-path; its FP8 import's block-FP8
-        // experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the exact limbs under
-        // --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under --expert-a4-activations,
-        // MoeConfig::a4_prompts): prompt-computed state differs between them.
+        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: expert-a4-residual-3's three A4 terms by default,
+        // the BF16 prompt route under --reproducible or --a16-activations, two A4 terms under --a8-activations; its FP8
+        // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the
+        // exact limbs under --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under
+        // --expert-a4-activations, MoeConfig::a4_prompts): prompt-computed state differs between them.
         const auto& routes = program_options.fast_paths;
         const bool a4_prompts = instance->model->config().text.moe.a4_prompts;
         signature += a4_prompts                    ? ";prompt_experts=w4a4"
