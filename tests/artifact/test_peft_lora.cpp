@@ -198,6 +198,10 @@ void refusals() {
     with_config("pattern alpha as text", [](Json& c) { c["alpha_pattern"] = {{"q_proj", "x"}}; },
                 "states alpha_pattern['q_proj'] as \"x\"");
     with_config("bias as boolean", [](Json& c) { c["bias"] = true; }, "states bias as true");
+    with_config("peft_type as number", [](Json& c) { c["peft_type"] = 3; }, "states peft_type as 3, not a string");
+    with_config("peft_type null", [](Json& c) { c["peft_type"] = nullptr; }, "adapter of no stated type");
+    with_config("base model as number", [](Json& c) { c["base_model_name_or_path"] = 27; },
+                "states base_model_name_or_path as 27, not a string");
 
     const auto with_tensors = [](const std::string& label, std::vector<TensorSpec> tensors, const std::string& needle) {
         Dir dir("tensors");
@@ -283,11 +287,26 @@ void safetensors_validation() {
     }
 }
 
+// PEFT writes base_model_name_or_path as null for an adapter trained on no named model (and older PEFT versions leave
+// peft_version null): such an adapter loads, the null strings read as empty.
+void null_strings() {
+    Dir dir("null_strings");
+    write_safetensors(dir.path / "adapter_model.safetensors", factors("BF16"));
+    Json c                       = config();
+    c["base_model_name_or_path"] = nullptr;
+    c["peft_version"]            = nullptr;
+    write_json(dir.path / "adapter_config.json", c);
+    const PeftLoraAdapter adapter(dir.path);
+    require(adapter.modules().size() == 2, "null strings: two modules expected");
+    require(adapter.base_model().empty(), "null strings: base model should read as empty");
+}
+
 } // namespace
 
 int main() {
     try {
         valid_adapters();
+        null_strings();
         refusals();
         safetensors_validation();
     } catch (const std::exception& error) {

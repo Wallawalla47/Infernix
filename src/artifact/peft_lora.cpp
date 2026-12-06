@@ -111,7 +111,18 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
                             ". Infernix applies plain LoRA only: W x + scale * B (A x) on linear projections, without "
                             "PEFT's variants");
     };
-    const std::string peft_type = config.value("peft_type", std::string{});
+    // PEFT writes these strings or null (base_model_name_or_path is null for an adapter trained on no named model):
+    // null and absent read as empty, and another type is refused by name (nlohmann's value() would throw its own
+    // type error, naming neither the adapter nor the key).
+    const auto text = [&](const char* key) {
+        if (!config.contains(key) || config.at(key).is_null()) { return std::string{}; }
+        if (!config.at(key).is_string()) {
+            throw ArtifactError("LoRA adapter " + config_path_.parent_path().string() + " is refused: its " +
+                                "adapter_config.json states " + key + " as " + config.at(key).dump() + ", not a string");
+        }
+        return config.at(key).get<std::string>();
+    };
+    const std::string peft_type = text("peft_type");
     if (peft_type != "LORA") {
         refuse("is a PEFT " + (peft_type.empty() ? std::string("adapter of no stated type") : "'" + peft_type + "' adapter") +
                ", not a LoRA one (adapter_config.json's peft_type is '" + peft_type + "')");
@@ -177,8 +188,8 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
     }
     rslora_       = config.contains("use_rslora") && config.at("use_rslora").is_boolean() &&
               config.at("use_rslora").get<bool>();
-    base_model_   = config.value("base_model_name_or_path", std::string{});
-    peft_version_ = config.value("peft_version", std::string{});
+    base_model_   = text("base_model_name_or_path");
+    peft_version_ = text("peft_version");
     const double default_alpha = config.contains("lora_alpha") ? config.at("lora_alpha").get<double>() : 8.0;
     const std::uint64_t default_rank = config.contains("r") ? config.at("r").get<std::uint64_t>() : 8;
     const ConfigJson rank_pattern  = config.contains("rank_pattern") && config.at("rank_pattern").is_object()
