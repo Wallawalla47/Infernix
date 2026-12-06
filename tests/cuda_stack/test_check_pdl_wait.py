@@ -188,6 +188,31 @@ def main() -> int:
     })
     assert tool.parse_listing(relative_call) == {"caller": {"p+0x0", "p+0x8"}}
 
+    # Destinations after a leading predicate: a pointer broadcast by SHFL keeps its parameter (the shuffle is a copy of
+    # its source register), and an atomic's returned value is a value read from memory, not the register's earlier
+    # definition. ldmatrix .x4 writes four registers.
+    second = tool.parse_listing(listing({
+        "shuffled": ["LDC.64 R4, c[0x0][0x3a8]", "SHFL.IDX PT, R6, R4, RZ, 0x1f", "SHFL.IDX PT, R7, R5, RZ, 0x1f",
+                     "LDG.E R8, desc[UR4][R6.64]", "ACQBULK"],
+        "returned": ["LDC.64 R4, c[0x0][0x380]", "ATOMG.E.ADD.STRONG.GPU PT, R4, desc[UR4][R2.64], R9",
+                     "LDG.E R8, desc[UR4][R4.64]", "ACQBULK"],
+        "matrix": ["LDC.64 R6, c[0x0][0x390]", "LDSM.16.M88.4 R4, [R3]", "LDG.E R8, desc[UR4][R6.64]", "ACQBULK"],
+    }))
+    assert second == {"shuffled": {"p+0x28"}, "returned": {"?"}, "matrix": {"?"}}, f"traced origins: {second}"
+
+    # A kernel that waits only through a helper is found by the relocatable images' pass alone: an object whose
+    # images cannot be read fails rather than leave it unchecked.
+    original_dump, original_run = tool.dump_listing, tool.subprocess.run
+    tool.dump_listing = lambda cuobjdump, option, path, parser: parser(helper_wait)
+    tool.subprocess.run = lambda *args, **kwargs: None  # extracts no image
+    try:
+        tool.object_loads(("cuobjdump", "ops.cu.obj"))
+        raise AssertionError("an object with an unreadable helper wait must fail")
+    except SystemExit as stop:
+        assert "unchecked" in str(stop.code) and "helper" in str(stop.code), stop.code
+    finally:
+        tool.dump_listing, tool.subprocess.run = original_dump, original_run
+
     found = {name: sorted(origins) for name, origins in kernels.items()}
     allowed = {"hoisted": ["p+0x18"], "indexed": ["p+0x0"], "copied": ["p+0x20"], "addend": ["*p+0x10", "p+0x10"],
                "untraced": ["?", "p+0x8"]}

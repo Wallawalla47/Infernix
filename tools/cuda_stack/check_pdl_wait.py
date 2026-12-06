@@ -65,6 +65,10 @@ MEMORY_READS = {"LDS", "LDL", "LDSM", "ATOMS", "ATOM", "ATOMG", "ATOMCAS"}
 NO_DESTINATION = {"LDGSTS", "UTMALDG", "UBLKCP", "UTMASTG", "UTMAPF", "ST", "STG", "STS", "STL", "RED", "REDG",
                   "REDUX", "BRA", "BRX", "CALL", "RET", "EXIT", "BAR", "BSSY", "BSYNC", "WARPSYNC", "NOP",
                   "MEMBAR", "FENCE", "ERRBAR", "DEPBAR", "LDGDEPBAR", "ACQBULK", "PREEXIT", "CCTL", "SYNCS"}
+# Instructions written with a predicate before the register they write (`SHFL.IDX PT, R5, R4, 0x1f, 0x1f`,
+# `ATOMG.E.ADD.STRONG.GPU PT, R4, desc[UR4][R2.64], R5`): the predicate is the first operand, the register the second.
+PREDICATE_FIRST = {"SHFL", "ATOM", "ATOMG", "ATOMS", "ATOMCAS"}
+PREDICATE = re.compile(r"!?U?P(T|\d+)")
 INSTRUCTION = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s+(.*?)\s*;")
 REGISTER = re.compile(r"(?<![\w.])(U?R)(\d+)\b")
 CONSTANT = re.compile(r"c\[0x0\]\[(0x[0-9a-f]+)\]")
@@ -88,13 +92,20 @@ class Instruction:
 
     def width(self) -> int:
         parts = self.opcode.split(".")
+        if self.base == "LDSM" and parts[-1] in ("2", "4"):  # ldmatrix .x2 / .x4: LDSM.16.M88.2, LDSM.16.MT88.4
+            return int(parts[-1])
         return 4 if "128" in parts else 2 if ("64" in parts or "WIDE" in parts) else 1
 
+    def destination(self) -> int:
+        """The index of the operand this instruction writes (1 after a leading predicate, PREDICATE_FIRST)."""
+        return 1 if self.base in PREDICATE_FIRST and self.operands and PREDICATE.fullmatch(self.operands[0]) else 0
+
     def written(self) -> set[str]:
-        """The registers this instruction writes (its first operand, widened by .64 / .128 / .WIDE)."""
-        if self.base in NO_DESTINATION or not self.operands:
+        """The registers this instruction writes (its destination operand, widened by .64 / .128 / .WIDE)."""
+        at = self.destination()
+        if self.base in NO_DESTINATION or len(self.operands) <= at:
             return set()
-        match = REGISTER.fullmatch(self.operands[0].split(".", 1)[0].lstrip("-~!|"))
+        match = REGISTER.fullmatch(self.operands[at].split(".", 1)[0].lstrip("-~!|"))
         if not match:
             return set()
         kind, first = match.group(1), int(match.group(2))
@@ -112,8 +123,9 @@ class Instruction:
 
     def pointer_sources(self) -> tuple[list[str], list[int]]:
         """The source registers and constant-bank offsets a 64-bit address follows through this instruction:
-        IMAD.WIDE's addend, LEA's base, every source of other arithmetic and moves."""
-        operands = [op for op in self.operands[1:] if not re.fullmatch(r"!?U?P(T|\d+)", op)]
+        IMAD.WIDE's addend, LEA's base, every source of other arithmetic and moves (SHFL's: a copy of its source
+        register from another lane)."""
+        operands = [op for op in self.operands[self.destination() + 1:] if not PREDICATE.fullmatch(op)]
         if self.base in ("IMAD", "UIMAD") and "WIDE" in self.opcode.split("."):
             operands = operands[-1:]
         elif self.base in ("LEA", "ULEA") and "HI" not in self.opcode.split("."):
@@ -522,6 +534,13 @@ def object_loads(job: tuple[str, str]) -> dict[str, list[str]]:
                         resolved.setdefault(name, set()).update(origins)
                 if kernels.keys() - waiting_helpers <= resolved.keys():
                     kernels = resolved
+                    waiting_helpers = set()
+        if waiting_helpers:
+            # The kernels that wait only through a helper have no wait of their own, so only the images' pass finds
+            # them: without it they would go unchecked, and the check pass having checked nothing of them.
+            raise SystemExit(f"{path}: {', '.join(sorted(waiting_helpers))} wait for a PDL dependency inside a device "
+                             "function, and its kernels' relocatable images could not be read (cuobjdump -xelf): the "
+                             "kernels that call it are unchecked")
     # An immediate the images did not resolve is still an address the trace cannot name.
     return {name: sorted({"?" if origin == "?absolute" else origin for origin in found})
             for name, found in kernels.items()}
