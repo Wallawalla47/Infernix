@@ -28,7 +28,9 @@ struct Rule {
 constexpr std::array kRules = {
     // Adapters and weights.
     Rule{"--lora", kDense | kInkling},      // the Qwen MoE models refuse it (validate_engine_options, bind_lora)
-    // The Looped Qwen3.8-27B adapter: the other models refuse it (validate_engine_options, Inkling 2's normalize).
+    // Loop adapters: the Looped Qwen3.8-27B's, and Looped-Qwen4-35B-A3B's on a qwen4_exp model with resident experts
+    // (supports_option; it runs every request at --loop-passes, so no default depth); the other models refuse them
+    // (validate_engine_options, the qwen4_exp start, Inkling 2's normalize).
     Rule{"--loop-adapter", kDense},
     Rule{"--loop-passes", kDense},
     Rule{"--loop-default-passes", kDense},
@@ -152,6 +154,9 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    if (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-cd-omega") {
+        return kind == ModelKind::Qwen35Dense || (kind == ModelKind::FlashNext && !model.offloaded_experts);
+    }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).

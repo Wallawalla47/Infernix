@@ -523,6 +523,9 @@ void test_library() {
                   "the bit-exact 35B offers --a8-activations (its prompt experts on two A4 terms)");
             check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
                   "the 35B takes the Qwen4Exp options");
+            check(supports_option(q35_model, "--loop-adapter") && supports_option(q35_model, "--loop-passes") &&
+                      supports_option(q35_model, "--loop-cd-omega") && !supports_option(q35_model, "--loop-default-passes"),
+                  "the resident 35B takes a loop adapter at one depth");
         }
         // The official FP8 checkpoint's artifact: its block-FP8 routed experts (most of its parameters) do not fit the
         // card beside the dense weights, so they are offloaded as Flash-Next's, with Flash-Next's fixed context.
@@ -549,6 +552,7 @@ void test_library() {
                   "the FP8 35B's experts have no 4-bit activation route and already run 16-bit");
             check(supports_option(fp8_model, "--a8-activations"),
                   "the FP8 35B offers --a8-activations (its experts' wide jobs on MXFP8 tiles)");
+            check(!supports_option(fp8_model, "--loop-adapter"), "the FP8 35B's offloaded experts take no loop adapter");
         }
     }
 
