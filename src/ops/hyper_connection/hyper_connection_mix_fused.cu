@@ -845,10 +845,13 @@ __global__ __launch_bounds__(kUpV4Threads, 1) void hc_up_collapse_v4_kernel(
     pdl::wait_for_dependencies();
     const bool collapses = de < kHidden && te < columns;
     float r[kStreams];
+    // A plain (coherent) load: the residual is the output of the down kernel's predecessor, which may still run (the
+    // down kernel triggers this one before its own wait), and an __ldg (ld.global.nc) may be hoisted above this
+    // kernel's wait: the one-half instances' first stream load was (infernix_pdl_wait_check, 2026-12-06).
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        r[s] = collapses ? __bfloat162float(__ldg(residual + static_cast<std::int64_t>(te) * width +
-                                                  static_cast<std::int64_t>(s) * kHidden + de))
+        r[s] = collapses ? __bfloat162float(residual[static_cast<std::int64_t>(te) * width +
+                                                     static_cast<std::int64_t>(s) * kHidden + de])
                          : 0.0F;
     }
 
