@@ -6,14 +6,44 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace infernix {
 namespace {
+
+// An unbuffered, overlapped ReadFile can be refused at submission, before anything is queued, when
+// the system's locked-page or outstanding-I/O budget is spent for the moment; the same read is
+// accepted once some I/O finishes. Only these three codes are retried; any other is a real failure.
+// A refused read is submitted again, unchanged: after one of the caller's reads in flight finishes
+// (its completion is what frees the budget), or, with none in flight, after a doubling backoff from
+// 2 ms. Twelve backoffs in a row (8.19 s in all) give up with the refusal's own error. A read that
+// is accepted resets the count, so isolated refusals across a long series never add up.
+class SubmitRetry {
+public:
+    // A submission refused with `error`: true to submit the same read again (once a read in flight
+    // has finished, if `in_flight`); false to fail with `error`.
+    [[nodiscard]] bool retry(DWORD error, bool in_flight) {
+        if (error != ERROR_NO_SYSTEM_RESOURCES && error != ERROR_NOT_ENOUGH_MEMORY && error != ERROR_NOT_ENOUGH_QUOTA) {
+            return false;
+        }
+        if (in_flight) { return true; }
+        if (backoffs_ == kBackoffs) { return false; }
+        std::this_thread::sleep_for(kFirstBackoff * (1 << backoffs_++));
+        return true;
+    }
+    void accepted() noexcept { backoffs_ = 0; }
+
+private:
+    static constexpr int kBackoffs      = 12;
+    static constexpr auto kFirstBackoff = std::chrono::milliseconds(2);
+    int backoffs_                       = 0;
+};
 
 void close_handle(HANDLE& handle) noexcept {
     if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
@@ -144,12 +174,14 @@ void ReadOnlyFile::read_direct_blocks(std::span<const std::uint64_t> offsets, st
     idle.reserve(slots);
     for (std::size_t s = slots; s-- > 0;) { idle.push_back(s); }
     std::size_t next = 0, in_flight = 0;
-    DWORD failure      = ERROR_SUCCESS;
-    bool short_read    = false;
+    SubmitRetry submit_retry;
+    bool refused    = false; // a submission was refused with reads in flight: wait for one to finish
+    DWORD failure   = ERROR_SUCCESS;
+    bool short_read = false;
     std::exception_ptr consume_error;
     const auto failed = [&] { return failure != ERROR_SUCCESS || short_read || consume_error; };
     while (in_flight > 0 || (next < offsets.size() && !failed())) {
-        while (next < offsets.size() && !idle.empty() && !failed()) {
+        while (next < offsets.size() && !idle.empty() && !refused && !failed()) {
             const std::size_t slot = idle.back();
             OVERLAPPED& op         = operations[slot];
             op                     = OVERLAPPED{};
@@ -159,10 +191,16 @@ void ReadOnlyFile::read_direct_blocks(std::span<const std::uint64_t> offsets, st
                             nullptr, &op)) {
                 const DWORD error = ::GetLastError();
                 if (error != ERROR_IO_PENDING) {
-                    failure = error;
+                    // Refused: the slot stays idle and `next` stays put, so this read is submitted again.
+                    if (submit_retry.retry(error, in_flight > 0)) {
+                        refused = in_flight > 0;
+                    } else {
+                        failure = error;
+                    }
                     break;
                 }
             }
+            submit_retry.accepted();
             idle.pop_back();
             reading[slot] = next++;
             ++in_flight;
@@ -185,7 +223,11 @@ void ReadOnlyFile::read_direct_blocks(std::span<const std::uint64_t> offsets, st
             --in_flight;
             progressed = true;
         }
-        if (!progressed && in_flight > 0) { YieldProcessor(); }
+        if (progressed) {
+            refused = false;
+        } else if (in_flight > 0) {
+            YieldProcessor();
+        }
     }
     if (consume_error) { std::rethrow_exception(consume_error); }
     if (failure != ERROR_SUCCESS) {
@@ -233,8 +275,10 @@ std::size_t ReadOnlyFile::read_direct(std::uint64_t offset,
     std::vector<DWORD> landed(blocks, 0);
     std::size_t next = 0, in_flight = 0, end_block = blocks; // blocks at or past end_block are not read
     DWORD failure = ERROR_SUCCESS;
+    SubmitRetry submit_retry;
     while (in_flight > 0 || (next < end_block && failure == ERROR_SUCCESS)) {
         bool progressed = false;
+        bool refused    = false; // a submission was refused: none more this pass
         for (std::size_t s = 0; s < slots; ++s) {
             if (reading[s] != blocks) {
                 if (!HasOverlappedIoCompleted(&operations[s])) { continue; }
@@ -256,7 +300,7 @@ std::size_t ReadOnlyFile::read_direct(std::uint64_t offset,
                 --in_flight;
                 progressed = true;
             }
-            if (next < end_block && failure == ERROR_SUCCESS) {
+            if (next < end_block && failure == ERROR_SUCCESS && !refused) {
                 const std::size_t at         = next * kBlock;
                 const auto amount            = static_cast<DWORD>(std::min(kBlock, destination.size() - at));
                 const std::uint64_t absolute = offset + at;
@@ -272,10 +316,17 @@ std::size_t ReadOnlyFile::read_direct(std::uint64_t offset,
                         continue;
                     }
                     if (error != ERROR_IO_PENDING) {
-                        failure = error;
+                        // Refused: `next` stays put, so a later pass submits this read again (after the
+                        // wait below for a read in flight, or after the backoff when none is).
+                        if (submit_retry.retry(error, in_flight > 0)) {
+                            refused = true;
+                        } else {
+                            failure = error;
+                        }
                         continue;
                     }
                 }
+                submit_retry.accepted();
                 reading[s] = next++;
                 ++in_flight;
                 progressed = true;
