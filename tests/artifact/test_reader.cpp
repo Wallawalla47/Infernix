@@ -138,6 +138,22 @@ void geometry_and_views() {
         [&] { (void)weight_geometry(QType::NVFP4_MUL, QuantLayout::ExpertRg16, std::array<std::uint64_t, 3>{3, 64, 40}); },
         "expert bank layout accepted an intermediate size that is not a multiple of 16");
 
+    // ggml expert banks take the gate/up formats the expert kernels decode (layouts.py GGML_EXPERT_GATE_UP_FORMATS):
+    // an IQ3_S bank with IQ4_NL downs equals ggml_expert_geometry's record; the K-quants and the down formats as
+    // gate/up are refused.
+    const auto ggml_bank = weight_geometry(QType::GGML_IQ3_S, QuantLayout::GgmlExpertIq4Nl,
+                                           std::array<std::uint64_t, 3>{2, 256, 256});
+    require(ggml_bank.record_bytes == 2 * 256 * 110 + 256 * 8 * 18 && ggml_bank.record_stride == 94208,
+            "ggml expert bank geometry differs from the Python layout");
+    for (const QType gate_up : {QType::GGML_Q4_K, QType::GGML_Q5_K, QType::GGML_Q6_K, QType::GGML_Q8_0,
+                                QType::GGML_IQ4_NL, QType::GGML_Q2_0, QType::GGML_Q5_0}) {
+        rejects<std::invalid_argument>(
+            [&] {
+                (void)weight_geometry(gate_up, QuantLayout::GgmlExpertIq4Nl, std::array<std::uint64_t, 3>{2, 256, 256});
+            },
+            "ggml expert bank accepted a gate/up format the expert kernels do not decode");
+    }
+
     // Block-FP8 banks (fp8_expert_b128_v1): the official Qwen3.8-Flash-Next-FP8 experts, sizes equal
     // tools/artifact/layouts.py's fp8_expert_geometry.
     const auto fp8_bank = weight_geometry(QType::FP8_E4M3FN_B128, QuantLayout::Fp8ExpertB128,

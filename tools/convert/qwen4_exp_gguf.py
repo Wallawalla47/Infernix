@@ -37,7 +37,7 @@ import torch
 
 from tools.artifact.codecs.ggml import (BY_GGML_ID, GGML_TYPES, GGUF_BF16, GGUF_F16, GGUF_F32, GGUF_Q8_0,
                                         require_finite_scales)
-from tools.artifact.layouts import ggml_expert_geometry
+from tools.artifact.layouts import GGML_EXPERT_DOWN_FORMATS, GGML_EXPERT_GATE_UP_FORMATS, ggml_expert_geometry
 from tools.flash_next.ngram import head_tables, layer_multipliers
 
 from . import qwen4_exp
@@ -59,6 +59,14 @@ NGRAM_ROW_FORMATS = {20: "iq4_nl", 8: "q8_0"}
 # ---------------------------------------------------------------------------- expert banks
 
 
+def _type_name(known, ggml_id: int) -> str:
+    return known.name.removeprefix("ggml_").upper() if known is not None else f"GGML type {ggml_id}"
+
+
+def _names(formats) -> str:
+    return ", ".join(sorted(name.removeprefix("ggml_").upper() for name in formats))
+
+
 class GgmlExpertBank:
     """One layer's routed experts in the GGUF; only ``import_ggml_expert_bank`` reads it."""
 
@@ -74,10 +82,20 @@ class GgmlExpertBank:
             raise ValueError(f"{self.label}: gate/up dims {self.gate.dims} differ from [{hidden}, {inter}, {experts}]")
         if self.down.dims != (inter, hidden, experts):
             raise ValueError(f"{self.label}: down dims {self.down.dims} differ from [{inter}, {hidden}, {experts}]")
-        if self.gate.ggml_type != self.up.ggml_type or self.gate.ggml_type not in BY_GGML_ID or self.down.ggml_type not in BY_GGML_ID:
+        if self.gate.ggml_type != self.up.ggml_type:
             raise ValueError(f"{self.label}: gate and up must share one ggml format")
-        self.gate_up_format = BY_GGML_ID[self.gate.ggml_type].name
-        self.down_format = BY_GGML_ID[self.down.ggml_type].name
+        gate_up = BY_GGML_ID.get(self.gate.ggml_type)
+        down = BY_GGML_ID.get(self.down.ggml_type)
+        # The formats the expert kernels decode (ggml_expert_*_v1; core/ggml_format.h is_ggml_expert_gate_up and
+        # is_ggml_expert_down).
+        if gate_up is None or gate_up.name not in GGML_EXPERT_GATE_UP_FORMATS:
+            raise ValueError(f"{self.label}: gate/up format {_type_name(gate_up, self.gate.ggml_type)} is not one of "
+                             f"{_names(GGML_EXPERT_GATE_UP_FORMATS)}")
+        if down is None or down.name not in GGML_EXPERT_DOWN_FORMATS.values():
+            raise ValueError(f"{self.label}: down format {_type_name(down, self.down.ggml_type)} is not one of "
+                             f"{_names(GGML_EXPERT_DOWN_FORMATS.values())}")
+        self.gate_up_format = gate_up.name
+        self.down_format = down.name
 
     @property
     def layout(self) -> str:

@@ -248,12 +248,12 @@ GGML_TILES16_V1 = Layout("ggml_tiles16_v1", 256, GGML_TILES16_FORMATS)
 
 # Expert banks of GGUF formats: the layout names the down matrices' format; the bank's own format
 # is the gate/up format.
-_GGML_EXPERT_GATE_UP = frozenset(
+GGML_EXPERT_GATE_UP_FORMATS = frozenset(
     ("ggml_iq2_xxs", "ggml_iq2_xs", "ggml_iq2_s", "ggml_iq3_xxs", "ggml_iq3_s", "ggml_iq4_xs")
 )
-GGML_EXPERT_IQ4_NL_V1 = Layout("ggml_expert_iq4_nl_v1", EXPERT_RECORD_ALIGNMENT, _GGML_EXPERT_GATE_UP)
-GGML_EXPERT_Q2_0_V1 = Layout("ggml_expert_q2_0_v1", EXPERT_RECORD_ALIGNMENT, _GGML_EXPERT_GATE_UP)
-GGML_EXPERT_Q5_0_V1 = Layout("ggml_expert_q5_0_v1", EXPERT_RECORD_ALIGNMENT, _GGML_EXPERT_GATE_UP)
+GGML_EXPERT_IQ4_NL_V1 = Layout("ggml_expert_iq4_nl_v1", EXPERT_RECORD_ALIGNMENT, GGML_EXPERT_GATE_UP_FORMATS)
+GGML_EXPERT_Q2_0_V1 = Layout("ggml_expert_q2_0_v1", EXPERT_RECORD_ALIGNMENT, GGML_EXPERT_GATE_UP_FORMATS)
+GGML_EXPERT_Q5_0_V1 = Layout("ggml_expert_q5_0_v1", EXPERT_RECORD_ALIGNMENT, GGML_EXPERT_GATE_UP_FORMATS)
 GGML_EXPERT_DOWN_FORMATS = MappingProxyType(
     {
         GGML_EXPERT_IQ4_NL_V1.name: "ggml_iq4_nl",

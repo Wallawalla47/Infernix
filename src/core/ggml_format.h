@@ -27,9 +27,16 @@ namespace infernix {
     return q == QType::GGML_IQ2_XXS || q == QType::GGML_IQ2_XS || q == QType::GGML_Q5_0;
 }
 
-// The formats a ggml expert bank's down matrices take (its layout names the one; the others are gate/up formats).
+// The formats a ggml expert bank's down matrices take (its layout names the one).
 [[nodiscard]] INFERNIX_GGML_FORMAT_HD constexpr bool is_ggml_expert_down(QType q) noexcept {
     return q == QType::GGML_IQ4_NL || q == QType::GGML_Q2_0 || q == QType::GGML_Q5_0;
+}
+
+// The formats a ggml expert bank's gate/up matrices take (the bank's own format): the ones the expert kernels decode
+// (ops/offloaded_sparse_moe ggml_expert; tools/artifact/layouts.py GGML_EXPERT_GATE_UP_FORMATS).
+[[nodiscard]] INFERNIX_GGML_FORMAT_HD constexpr bool is_ggml_expert_gate_up(QType q) noexcept {
+    return q == QType::GGML_IQ2_XXS || q == QType::GGML_IQ2_XS || q == QType::GGML_IQ2_S || q == QType::GGML_IQ3_XXS ||
+           q == QType::GGML_IQ3_S || q == QType::GGML_IQ4_XS;
 }
 
 // Elements per block (the K-axis unit of a row).

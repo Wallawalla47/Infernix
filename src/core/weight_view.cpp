@@ -154,11 +154,12 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
     }
     if (is_ggml_expert_layout(layout)) {
         const QType down = ggml_expert_down_format(layout);
-        if (!is_ggml(format) || shape.size() != 3 || is_ggml_expert_down(format) || format == QType::GGML_Q8_0 ||
-            shape[1] % ggml_block_elems(format) || shape[2] % ggml_block_elems(down)) {
+        if (!is_ggml_expert_gate_up(format) || shape.size() != 3 || shape[1] % ggml_block_elems(format) ||
+            shape[2] % ggml_block_elems(down)) {
             throw std::invalid_argument(
-                "a ggml expert bank requires an IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS [experts, hidden, intermediate] "
-                "with whole blocks on both matrices");
+                "a ggml expert bank requires gate/up matrices of IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S or IQ4_XS "
+                "[experts, hidden, intermediate] with whole blocks on both matrices (down: its layout's IQ4_NL, Q2_0 "
+                "or Q5_0)");
         }
         const auto experts = shape[0], hidden = shape[1], inter = shape[2];
         const auto gate_row = mul(hidden / ggml_block_elems(format), ggml_block_bytes(format));
@@ -199,7 +200,8 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
             throw std::invalid_argument("ggml_rows_v1 requires a ggml format and whole blocks per row");
         }
         if (is_ggml_expert_only(format)) {
-            throw std::invalid_argument("IQ2_XXS and IQ2_XS are decoded in routed-expert banks only, not as a dense matrix");
+            throw std::invalid_argument(
+                "IQ2_XXS, IQ2_XS and Q5_0 are decoded in routed-expert banks only, not as a dense matrix");
         }
         const bool tiles = layout == QuantLayout::GgmlTiles16;
         if (tiles && ggml_block_elems(format) != 256) {
