@@ -321,8 +321,16 @@ since, which the wall clock includes), not with `dflash2-rows`.
   its experts; decode and verification keep the exact 16-bit sums. The 8-bit-class two-term route, `expert-a4-residual`
   (x and h as two NVFP4 terms each, the second holding the first's remainder, on the FP4 tensor cores; experts with at
   most 8 of a call's columns keep 16 bits, so an expert's arithmetic follows its column count: a request-coupling
-  path), is `--a8-activations`' (below) and a `--fast-path` opt-in. Dense8 prompts read pp4096 21,840-21,846 tok/s and pp16384 20,971-20,987 with it, against 25,359-25,380 and 24,039-24,047 with the two-term route (-13.9 %, -12.8 %; INT8 KV, DFlash2 auto with the proposal head, 2026-12-05, arms N O A A O N). Decode and verification stay 16-bit on
-  every route: measured per layer, 8-bit (18.5 / 28.7 / 71.7 us at 1 / 2 / 8 columns against 18.5 / 26.7 / 63.5) and
+  path), is selected by `--a8-activations` (below) or `--fast-path expert-a4-residual`. In the
+  [synthetic 35B expert geometry test on Linux](https://github.com/Wallawalla47/Infernix/issues/101#issuecomment-7450619680),
+  the two-term route's worst sampled expert output had 4.57 % relative L2 error at 24 columns and 4.82 % at 16,384
+  columns, against the FP64 reference on the original BF16 input. The test bounds mean approximation error and
+  reports the worst sample. It checks gate/up and down implementation error separately against FP64 on the decoded terms.
+  With the default 16-bit prompt experts, Dense8 reads 21,840-21,846 tok/s at pp4096 and 20,971-20,987 at pp16384,
+  about 14 % and 13 % below the two-term route's 25,359-25,380 and 24,039-24,047. The benchmark used INT8 KV
+  and DFlash2 auto with the proposal head (2026-12-05, arms N O A A O N).
+  Decode and verification stay 16-bit on every route: measured per layer, 8-bit (18.5 / 28.7 / 71.7 us at
+  1 / 2 / 8 columns against 18.5 / 26.7 / 63.5) and
   the two-term decode kernels (64-71 % slower than 16-bit on Flash-Next's geometry) were never faster. On the bit-exact
   artifact the two-term route reads pp4096 21,285-21,291 tok/s and pp16384 20,579-20,583 against the default's
   18,734-18,741 and 18,240-18,264 (+13.6 %, +12.8 %; INT8 KV, 2026-12-05, arms D A A D).
