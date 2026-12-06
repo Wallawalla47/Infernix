@@ -216,10 +216,11 @@ void bf16_case(const std::vector<std::int32_t>& rows, std::int32_t k, std::uint3
     std::vector<std::uint16_t> wide_bits;
     std::vector<float> wide_values;
     random_activations(k, 17, seed + 7, wide_bits, wide_values);
-    std::vector<float> single;
-    // Decode widths (every T up to 8) take the one-row-per-warp mapping, wider calls the four-row
-    // one; a column's bits must not depend on either.
-    for (const std::int32_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17}) {
+    // Decode and verification widths (every T up to 16: one or two eight-column groups) take the
+    // one-row-per-warp mapping, wider calls the four-row one; a column's bits must not depend on
+    // either. Every column of every width equals that column of the 17-column call bit for bit.
+    std::vector<float> widest;
+    for (const std::int32_t t : {17, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16}) {
         auto* dx    = device(std::vector<std::uint16_t>(wide_bits.begin(), wide_bits.begin() + static_cast<std::ptrdiff_t>(k) * t));
         float* dout = nullptr;
         cudaMalloc(&dout, sizeof(float) * n * t);
@@ -231,10 +232,10 @@ void bf16_case(const std::vector<std::int32_t>& rows, std::int32_t k, std::uint3
         const std::vector<float> values(wide_values.begin(), wide_values.begin() + static_cast<std::ptrdiff_t>(k) * t);
         verify("bf16 N=" + label + " K=" + std::to_string(k) + " T=" + std::to_string(t),
                host, w, values, n, k, t, {});
-        if (t == 1) {
-            single = host;
+        if (t == 17) {
+            widest = host;
         } else {
-            check(std::memcmp(single.data(), host.data(), sizeof(float) * n) == 0,
+            check(std::memcmp(widest.data(), host.data(), sizeof(float) * n * t) == 0,
                   "bf16 column invariance N=" + std::to_string(n) + " T=" + std::to_string(t));
         }
         cudaFree(dx);
@@ -476,6 +477,7 @@ INFERNIX_OP_TEST(projection_fp32) {
     }
     try {
         bf16_case({512, 1}, 2560, 11); // router rows and the shared-expert gate, as Qwen4Exp concatenates them
+        bf16_case({256, 1}, 2048, 16); // Qwen4-35B-A3B's
         bf16_case({1000, 37}, 2560, 13);
         bf16_case({129}, 2560, 14);           // one segment
         bf16_case({7, 300, 1, 64}, 1024, 15); // four segments, one of a single row

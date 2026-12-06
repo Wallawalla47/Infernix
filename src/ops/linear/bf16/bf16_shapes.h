@@ -9,6 +9,7 @@ namespace infernix::ops::detail {
 [[nodiscard]] Bf16Launch select_bf16_n48_k2560(std::int32_t tokens);
 // Qwen4-35B-A3B (shapes/qwen4_35b.cu).
 [[nodiscard]] Bf16Launch select_bf16_n9856_k2048(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n64_k2048(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n12288_k2048(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n2048_k4096(std::int32_t tokens);
@@ -50,5 +51,9 @@ namespace infernix::ops::detail {
 
 // Runtime-shape GEMM fallback for any (n, k) the table above does not specialise.
 [[nodiscard]] Bf16Launch select_bf16_general_launch(std::int32_t tokens);
+
+// The column-invariant route of a problem whose one-column call is the runtime-shape route's (the skinny GEMV): that
+// GEMV at every width, in launches of up to 16 columns (bf16_general.cu).
+[[nodiscard]] Bf16Launch bf16_column_invariant_launch();
 
 } // namespace infernix::ops::detail

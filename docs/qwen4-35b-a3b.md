@@ -265,6 +265,41 @@ not in them); greedy output at five to seven lanes is not plain decoding's
 ([Routes and precision](#routes-and-precision)). The one-lane figures differ from the table above with the engine as well (the prompt routes merged
 since, which the wall clock includes), not with `dflash2-rows`.
 
+On 2026-12-06 the rounds past 8 columns got their own decode routes: the FP8 experts' narrow kernels take calls of up
+to 16 columns, the routers keep their one-row-a-warp mapping, the hyper-connection mix's up kernel widens its
+weights once, and the per-layer embedding projection takes tensor-core tiles past 8 columns, prompt chunks included
+(a 512-token chunk's call 904 -> 103 us; prefill end to end not measured). That projection's tiles round differently,
+so greedy output differs from the engine before (the FP8 artifact's plain decoding on 15 of 16 segments; the
+bit-exact artifact runs the same projection, not measured; Dense8 stores it in Q8); the other steps keep every bit.
+`--reproducible` takes the same tiles in its prompt chunks, so its prompt bits change too (its outputs not measured);
+it stays deterministic and request-invariant, and its decode and verification calls, at most 8 columns a row, keep
+theirs. With the exclusive expert layout (RAM holds every expert VRAM does not; the default where it fits, as
+in the Run command) the staging also covers the rows rounds' verify calls, which then keep the fork route, and rounds
+of eight requests draft. Each step against the one before it on one build (the same workload, wall seconds for the
+4,096 tokens, A B B A, temporary switches for the arms):
+
+| Step | Lanes | Before | After | Time |
+|---|---:|---:|---:|---:|
+| FP8 narrow calls of up to 16 columns (instead of 8) | 5 | 9.92-9.93 s | 9.67 | -2.6 % |
+| | 6 | 9.76-9.78 | 9.56-9.59 | -2.0 % |
+| | 7 | 9.89-9.90 | 9.52-9.54 | -3.7 % |
+| Staging for the rows calls (113 slots instead of 64) | 5 | 9.67-9.71 | 9.71-9.72 | +0.2 % (level) |
+| | 6 | 9.56-9.61 | 9.42-9.43 | -1.6 % |
+| | 7 | 9.52-9.60 | 9.25-9.26 | -3.2 % |
+| | 8 (rounds of eight rows plain) | 9.72-9.73 | 9.56-9.60 | -1.5 % |
+| | 1 and 4 requests on eight lanes | 16.26-16.45 / 9.81-9.83 | 16.29-16.31 / 9.78-9.80 | level |
+| Rounds of eight requests (129 slots) | 8 | 9.59-9.62 | 8.92-8.97 | -6.9 % |
+
+Eight lanes now decode 456.7-459.2 tok/s (417.8-418.5 the evening before, on the engine of that day: not an A/B).
+The arms set the staging by switch (113 and 129 slots); the engine sizes it at top_k x 16 columns, 112 slots at seven
+lanes and 128 at eight (this model has no shared expert bank), which fork the same calls: the final build, untimed,
+reproduced the eight- and seven-lane arms' rounds and accepted drafts exactly with the same seeds. The eight-lane staging
+gain is not explained: 64 slots already hold a plain round of eight requests (8 x 8 jobs), and its 137 drafted
+requests as the batch drains, at the seven-lane saving a round (0.6-0.9 ms over 409 rounds), account for at most
+0.09-0.12 s of its 0.12-0.17 s. The 16-column narrow calls were measured with 64 staging slots (without the fork),
+and the cost check at one and four requests with 113 slots (eight lanes take 128). The time of every step in one A/B
+against the engine before 2026-12-06 was not measured.
+
 ## Routes and precision
 
 - The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
@@ -277,17 +312,26 @@ since, which the wall clock includes), not with `dflash2-rows`.
   measured cost, and a plain round where drafting would not pay. With resident experts rounds of five or more
   requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
   the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
-  than plain rounds of five to seven (not profiled), while a single 16-column cap for every row count (more drafts a
-  request at four or fewer) lost 1.3 % at four lanes. Rounds of eight requests decode plain there (a 16-column eight-row round
-  measured 0.6 % slower than plain). Rounds of five to seven requests verify past 8 columns on other kernels
+  than plain rounds of five to seven, while a single 16-column cap for every row count (more drafts a request at four
+  or fewer) lost 1.3 % at four lanes. Since 2026-12-06 its experts' narrow kernels take calls of up to 16 columns, and
+  with the exclusive expert layout (the default where it fits) the staging covers those calls' jobs, so they keep the
+  fork route and rounds of eight requests take one draft a request too (16 columns; 6.9 % less time at eight lanes
+  than plain rounds of eight). With the SSD tier's layout (RAM short of the experts VRAM does not hold) the staging
+  keeps 64 slots and rounds of eight requests decode plain (a 16-column eight-row round there measured 0.6 % slower
+  than plain, before the 16-column narrow calls). Rounds of five to eight requests verify past 8 columns on other kernels
   of the same 16-bit precision (the experts keep their exact route; the 8-bit expert routes take prompts
   only), so greedy decoding there does not give plain decoding's tokens and depends on how many requests
   decode together: on 16 greedy segments (512 + 256 tokens, INT8 KV, 2026-12-06) it gave other tokens than
-  plain decoding on all 16 at six lanes and on 15 at seven, and the six- and seven-lane runs parted on 13,
-  where plain decoding gave the same tokens at six and seven lanes on all 16. The text stays coherent where
-  they part (near-tie word choices), and 74 % of the drafts were accepted at six lanes. `--reproducible`
-  keeps a request's output independent of the others. The measured gains on that artifact are in [Drafting](#drafting); the path costs
-  it 3-11 expert-cache frames of about 8,200 and 3-14 more startup graphs (4-18 MiB). Qwen3.8-Flash-Next does not take
+  decoding without `dflash2-rows` (all but 4 and 185 of whose rounds were plain) on all 16 at six lanes and on 15
+  at seven, and the six- and seven-lane runs parted on 13, where decoding without it gave the same tokens at six
+  and seven lanes on all 16. With rounds of eight requests (eight lanes, 16 columns) 14 of the 16 parted from plain
+  decoding (no drafting), first between the 8th and the 223rd of their 256 tokens, while plain decoding gave the
+  same tokens at six and eight lanes on all 16. The text
+  stays coherent where they part (near-tie word choices), and 74 % of the drafts were accepted at six lanes.
+  `--reproducible` keeps a request's output independent of the others. The measured gains on that artifact are in
+  [Drafting](#drafting); the path costs it 3-11 expert-cache frames of about 8,200 and 3-14 more startup graphs
+  (4-18 MiB), the larger staging another 67 frames at eight lanes (8,183 -> 8,116) and its rounds of eight rows four
+  more startup graphs (76 -> 80, 8 MiB). Qwen3.8-Flash-Next does not take
   the path by default (its configurations are not registered; shared-length DFlash2 rounds of three or four rows lost
   there, 0.78 times at four); `--fast-path dflash2-rows` now forms these rounds there too, unmeasured. A Dense8 or
   bit-exact artifact whose experts do not fit in VRAM would take the offloaded rule too, also unmeasured. A

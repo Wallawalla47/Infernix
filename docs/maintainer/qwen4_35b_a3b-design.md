@@ -379,9 +379,37 @@ Outside Phase A:
     per-lane figures in model-quality 6.7's `dflash2-rows` row). It costs 3-11 expert-cache frames of about 8,200 and
     3-14 more startup graphs (4-18 MiB). Its rounds of five to seven rows verify past 8 columns (the experts' exact
     route, other kernels of the same precision elsewhere), so their greedy output is not plain decoding's
-    (2026-12-06, 16 x (512 + 256), INT8 KV: other tokens on 16 of 16 segments at six lanes and 15 at seven; six
-    lanes against seven 13, where plain decoding gave the same tokens at six and seven lanes on all 16; coherent
-    near-tie choices).
+    (2026-12-06, 16 x (512 + 256), INT8 KV: against decoding without the path, whose rounds were all but 4 and 185
+    plain, other tokens on 16 of 16 segments at six lanes and 15 at seven; six lanes against seven 13, where
+    decoding without it gave the same tokens at six and seven lanes on all 16; coherent near-tie choices; rounds of
+    eight rows against plain decoding 14 of 16, plain the same at six and eight lanes on all 16).
+  - **Rounds of up to 16 columns (2026-12-06).** A profile of eight-row rounds at 16 columns against plain rounds of
+    eight (nsys node traces, steady rounds 11.6 -> 16.8 ms) put the step in the FP8 experts (two serial staging passes
+    of 64 jobs where 128 were routed, no fork; their wide tiles, planned and launched every pass, nearly empty: 0.73 ms
+    a round), the BF16 projections, the hyper-connection mix (81 calls of each kernel a round) and the routers. The
+    changes, each bit-identical except the PLE projection's: the block-FP8 narrow kernels take every job of a call
+    of up to 16 columns (`ops::moe_narrow_call_columns`; the MXFP8 routes keep 8), the routers keep one row a warp to
+    16 columns (25.5 -> 16.7 us a call at 16), the PLE projection [10240, 2048] of the BF16-dense artifacts takes the
+    registered BF16 schedules past 8 columns, prompts included (9-16 columns 72-111 -> 31 us, 512 904 -> 103, 4,096
+    6,623 -> 792; oracle-checked, but other bits on the default route there: plain greedy decoding on the FP8 artifact
+    gave other tokens than the engine before on 15 of 16 segments, and a build with only this shape entry reverted
+    gave the engine before's tokens on all 16, so the other changes leave them unchanged; the policy is the
+    artifact's A16Only on every route, so the reproducible route's prompt chunks change bits too, while its decode and
+    verification calls, at most 8 columns a row, keep the skinny GEMV, and it stays request-invariant: its
+    reproducible digest not run), and the hyper-connection
+    up kernel divides by multiply-high and, at rank 256, widens its weights once (2.4-7.3 %
+    a call at 2-16 columns, the same hashes). Staging is sized by `DeviceLayout::fork_columns`: with no SSD tier or
+    the exclusive layout's, a rows round's verify call within the bank's widest narrow call keeps the fork route (112
+    slots at seven lanes, 128 at eight; the narrow call asked of the decode calls' exact route, which expert-fp8-pair
+    and `--a8-activations` leave alone: the first build asked the prompt route's and kept 64, which the fork test's
+    `rows` case caught), and where 16 columns fork, rounds of eight rows draft (`rows_max_rows`). The
+    SSD tier's layout keeps 64 slots (there the larger staging and its ring took RAM and frames from the cache:
+    Qwen3.8-Flash-Next's FP8 import with n-gram 7 ran 48.6-49.8 tok/s against 51.2 with 64; `plan_device`) and its
+    rounds of eight rows decode plain. Timed A/Bs and the remaining gaps (no single A/B
+    against the engine before; the narrow calls measured without the fork; the eight-lane staging gain not
+    explained; the final build untimed, its default checked to reproduce the timed arms' rounds and accepted drafts
+    at seven and eight lanes) are in [Drafting](../qwen4-35b-a3b.md#drafting); greedy rounds of eight rows part from
+    plain decoding on 14 of 16 segments ([Routes](../qwen4-35b-a3b.md#routes-and-precision)). Resident experts keep rounds within 8 columns.
 - BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
   artifact would follow if NVIDIA publishes one.
 
@@ -1276,7 +1304,8 @@ and battery.
     measured segments at two, three and four lanes (within 8 columns; §6.1 for the offloaded five to seven rows). A single row of 8 columns took about 6.3 ms against 8.9 for 4 x 2 or 8 x 1 (different
     workloads: greedy against sampled; unconfirmed like for like): every multi-row round pays per-row costs.
     Widening the narrow routes to 16 columns would let rounds of 3-4 rows verify 2-3 drafts and rounds of 5-8 rows
-    draft at all (phase-2 kernel work). Auto at 4 and 8 lanes was 1.3-2.4 % slower than plain without drafting;
+    draft at all (phase-2 kernel work; done for the FP8 artifact's offloaded experts on 2026-12-06, §6.1, where rounds
+    of five to eight rows take one draft a row; resident experts' narrow routes are unchanged). Auto at 4 and 8 lanes was 1.3-2.4 % slower than plain without drafting;
     attributed to the drafter's per-round catch-up by inference only.
   - **Still owed:** the served corpus (B3) and C = 8.
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range

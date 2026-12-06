@@ -1,8 +1,10 @@
 #include "ops/linear/bf16/bf16_general.cuh"
 #include "core/device.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
+#include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/bf16/bf16_skinny.cuh"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -10,6 +12,8 @@ namespace infernix::ops::detail {
 namespace {
 
 constexpr std::int32_t kSkinnyMaxTokens = 8;
+// The column-invariant route's launch width: the skinny GEMV's widest instance.
+constexpr std::int32_t kSkinnyInvariantColumns = 16;
 
 constexpr std::int32_t kSkinnySmallNRows    = 256;
 constexpr std::int32_t kSkinnySmallNPreload = 16; // chunks per lane: K <= 4096
@@ -28,6 +32,8 @@ void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
     }
 }
 
+// Calls of 1 to kSkinnyInvariantColumns columns (wider calls never reach it: the runtime-shape route sends them to the
+// chain or the GEMM, the column-invariant route launches them in pieces of at most that many).
 void bf16_skinny_dispatch(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     switch (x.ne[1]) {
     case 1: return bf16_skinny_gemv<1>(x, weight, out, stream);
@@ -37,7 +43,15 @@ void bf16_skinny_dispatch(const Tensor& x, const Weight& weight, Tensor& out, cu
     case 5: return bf16_skinny_gemv<5>(x, weight, out, stream);
     case 6: return bf16_skinny_gemv<6>(x, weight, out, stream);
     case 7: return bf16_skinny_gemv<7>(x, weight, out, stream);
-    default: return bf16_skinny_gemv<8>(x, weight, out, stream);
+    case 8: return bf16_skinny_gemv<8>(x, weight, out, stream);
+    case 9: return bf16_skinny_gemv<9>(x, weight, out, stream);
+    case 10: return bf16_skinny_gemv<10>(x, weight, out, stream);
+    case 11: return bf16_skinny_gemv<11>(x, weight, out, stream);
+    case 12: return bf16_skinny_gemv<12>(x, weight, out, stream);
+    case 13: return bf16_skinny_gemv<13>(x, weight, out, stream);
+    case 14: return bf16_skinny_gemv<14>(x, weight, out, stream);
+    case 15: return bf16_skinny_gemv<15>(x, weight, out, stream);
+    default: return bf16_skinny_gemv<16>(x, weight, out, stream);
     }
 }
 
@@ -91,11 +105,28 @@ void bf16_general_small(const Tensor& x, const Weight& weight, Tensor& out, cuda
     }
 }
 
+// The column-invariant route (LinearPolicy::A16ColumnInvariant) of a problem whose one-column call is the skinny
+// GEMV: that GEMV in launches of up to 16 columns, so a column has its one-column call's bits at every width. Rows the
+// GEMV cannot read in 16-byte chunks take the one-column fallback once per column, as linear() would.
+void bf16_column_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    const bool vector = weight.k % 8 == 0 && reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
+                        reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0;
+    const std::int32_t columns = x.ne[1], step = vector ? kSkinnyInvariantColumns : 1;
+    for (std::int32_t first = 0; first < columns; first += step) {
+        const std::int32_t n = std::min(step, columns - first);
+        const Tensor part_x  = x.slice(1, first, n);
+        Tensor part_out      = out.slice(1, first, n);
+        bf16_general_small(part_x, weight, part_out, stream);
+    }
+}
+
 } // namespace
 
 [[nodiscard]] Bf16Launch select_bf16_general_launch(std::int32_t tokens) {
     if (tokens <= kSkinnyMaxTokens) { return &bf16_general_small; }
     return tokens <= kChainMaxTokens ? &bf16_general_chain : &bf16_general_gemm;
 }
+
+[[nodiscard]] Bf16Launch bf16_column_invariant_launch() { return &bf16_column_invariant; }
 
 } // namespace infernix::ops::detail

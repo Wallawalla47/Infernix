@@ -38,6 +38,8 @@
 //                                  [temperature=T] [logits=fp32|bf16] (the head's logits; bf16 for comparisons)
 //                                  [ngram-volume=FILE] (Qwen3.8-Flash-Next; default <artifact>.ngram)
 //                                  [route-trace=FILE] (offloaded experts' route trace, route_trace.h)
+//                                  [debug] (every Engine diagnostic to stderr, Debug included: the rounds' measured
+//                                  costs and widths; not NInfer)
 // Output, one line per segment: <corpus token offset> <prompt_tokens> <generated ids...>
 
 #include "infernix/engine.h"
@@ -46,6 +48,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -84,6 +87,7 @@ int main(int argc, char** argv) {
         std::optional<float> min_p;
         infernix::KvCacheStorage kv = infernix::KvCacheStorage::Int8Group64;
         bool bf16_logits            = false;
+        bool debug                  = false;
         for (int i = 7; i < argc; ++i) {
             const std::string flag = argv[i];
             if (flag == "ngram") {
@@ -151,6 +155,8 @@ int main(int argc, char** argv) {
                 paths.push_back(flag.substr(5));
             } else if (flag.starts_with("no-path=")) {
                 excluded.push_back(flag.substr(8));
+            } else if (flag == "debug") {
+                debug = true;
             } else if (flag == "logits=fp32" || flag == "logits=bf16") {
                 bf16_logits = flag == "logits=bf16";
             } else if (flag.starts_with("kv=")) {
@@ -177,7 +183,7 @@ int main(int argc, char** argv) {
                 std::cerr << "unknown option " << flag
                           << " (ngram, ngram=N, min-match=M, ngram-tree=N, tree=auto|N, prompts, mtp, dflash, dspine, auto, min-p=P, "
                              "plain, reproducible, a16, a8, a4, path=NAME, no-path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
-                             "ngram-volume=FILE, route-trace=FILE, kv=NAME, logits=fp32|bf16)\n";
+                             "ngram-volume=FILE, route-trace=FILE, kv=NAME, logits=fp32|bf16, debug)\n";
                 return 2;
             }
         }
@@ -215,9 +221,14 @@ int main(int argc, char** argv) {
         options.kv_cache      = kv;
 #if !defined(INFERNIX_DECODE_QUALITY_NINFER)
         options.logits_dtype  = bf16_logits ? infernix::LogitsDtype::BF16 : infernix::LogitsDtype::FP32;
+        if (debug) {
+            options.diagnostic_observer.callback = [](const infernix::Diagnostic& diagnostic) {
+                std::fprintf(stderr, "[engine] %s\n", diagnostic.message.c_str());
+            };
+        }
 #else
-        if (bf16_logits) {
-            std::cerr << "logits=bf16 is not available in NInfer\n";
+        if (bf16_logits || debug) {
+            std::cerr << "logits=bf16 and debug are not available in NInfer\n";
             return 2;
         }
 #endif

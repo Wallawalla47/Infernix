@@ -520,7 +520,11 @@ the staging slots), and an eight-column call must have. It prints the counts per
 expert in RAM or VRAM: a drafter whose start was short of RAM (the rest read from the artifact, 64 staging slots by
 design) is skipped and reported, so give it the RAM of an exclusive-layout start (about 60 GiB free). It reads
 `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM` and `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it); run it on
-a shared-bank artifact (NVFP4-QAD) and a dense-shared one.
+a shared-bank artifact (NVFP4-QAD) and a dense-shared one. Its `rows` case (`infernix_qwen4_exp_fork_route_rows_real_test`)
+runs Qwen4-35B-A3B's FP8 artifact with `INFERNIX_QWEN4_DFLASH2=bundled` on eight lanes and eight requests:
+dflash2-rows' rounds of up to eight rows verify in one call of up to 16 columns, every call of 1-16 columns must keep
+the fork and a 16-column call must have taken it; an artifact whose expert calls past 8 columns cannot fork (not a
+block-FP8 bank on its exact route) is skipped and reported.
 
 The entries above compare requests inside one Engine. `tools/reproducible_digest.py` compares two processes: it
 starts `infernix-serve --reproducible` twice with launch arguments of your choice (`--a`, `--b`: fewer expert frames

@@ -174,6 +174,7 @@ constexpr Shape kShapes[] = {
     {"q35out", 2048, 4096, 4096},      // GDN and QSA output projections
     {"q35shgu", 1024, 2048, 4096},     // shared expert gate and up
     {"q35shdown", 2048, 512, 4096},    // shared expert down
+    {"q35ple", 10240, 2048, 4096},     // per-layer embedding key and value
 };
 
 const std::vector<int> kDefaultTs{9,   12,  16,  24,   32,   48,   64,   96,   100,  128, 192,
@@ -181,7 +182,8 @@ const std::vector<int> kDefaultTs{9,   12,  16,  24,   32,   48,   64,   96,   1
 
 const std::vector<int> kVm1Ts{};
 
-const std::vector<int> kDecodeTs{1, 2, 3, 4, 5, 6, 8};
+// Decode widths, and the verification widths decode calls take the column-invariant route at (9-16).
+const std::vector<int> kDecodeTs{1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 14, 16};
 
 struct Options {
     std::string shape;
@@ -369,10 +371,11 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
     DeviceBuffer ref(static_cast<std::size_t>(shape.n) * screens.back() * 2);
     const auto& list = candidates();
 
-    // Decode widths (T <= 8, where Infernix needs a column's bits to be independent of how many
-    // columns share the call): the skinny GEMV, the registered routes, and the registered T = 8 route
-    // applied at every width. Each is checked for column invariance (column 0's bits at every T
-    // against T = 8) and timed against the floor.
+    // Decode and verification widths (T <= 16, where a decode call needs a column's bits to be independent of how
+    // many columns share the call): the runtime-shape route ("general": the skinny GEMV to 8 columns, then the chain),
+    // the registered (prompt) routes, the column-invariant route decode calls take ("invariant": the skinny GEMV at
+    // every width) and the skinny instances. Each is checked for column invariance (column 0's bits at every T against
+    // T = 8) and timed against the floor.
     const double weight_bytes = 2.0 * shape.n * shape.k;
     const double floor_us     = weight_bytes / (options.dram_gbps * 1e3);
     struct DecodeRoute {
@@ -380,9 +383,9 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
         std::function<Bf16Launch(int)> select;
     };
     std::vector<DecodeRoute> decode_routes{
-        {"skinny", [](int t) { return select_bf16_general_launch(t); }},
+        {"general", [](int t) { return select_bf16_general_launch(t); }},
         {"registered", [&](int t) { return select_bf16_launch(shape.n, shape.k, t, ops::LinearPolicy::A16Only); }},
-        {"t8_route", [&](int) { return select_bf16_launch(shape.n, shape.k, 8, ops::LinearPolicy::A16Only); }},
+        {"invariant", [](int) { return bf16_column_invariant_launch(); }},
     };
     // Skinny GEMV instances <warps, rows per warp, preload>: the same bits as "skinny" by construction
     // (checked below), so a selector may take the fastest per width. A preloading instance must cover
@@ -397,6 +400,7 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
     INFERNIX_SKINNY(2, 1, 10) INFERNIX_SKINNY(4, 1, 10) INFERNIX_SKINNY(8, 1, 10) INFERNIX_SKINNY(16, 1, 10)
     INFERNIX_SKINNY(4, 2, 10) INFERNIX_SKINNY(8, 2, 10)
     INFERNIX_SKINNY(4, 1, 24) INFERNIX_SKINNY(8, 1, 24)
+    INFERNIX_SKINNY(1, 1, 8) INFERNIX_SKINNY(2, 1, 8) INFERNIX_SKINNY(1, 1, 16) INFERNIX_SKINNY(2, 1, 16)
 #undef INFERNIX_SKINNY
     // The default skinny route's T = 8 output, which every skinny instance must reproduce bit for bit.
     std::vector<std::uint16_t> skinny_reference;
@@ -409,7 +413,7 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
     }
     std::printf("\n## %s [%d,%d] decode widths (floor %.2f us = weight bytes at %.0f GB/s)\n", shape.label,
                 shape.n, shape.k, floor_us, options.dram_gbps);
-    std::printf("%-12s %-10s", "route", "invariant");
+    std::printf("%-12s %-10s", "route", "inv 1-16");
     for (const int t : kDecodeTs) std::printf(" %8s", ("T=" + std::to_string(t)).c_str());
     std::printf("\n");
     DeviceBuffer column(static_cast<std::size_t>(shape.n) * 8 * 2);

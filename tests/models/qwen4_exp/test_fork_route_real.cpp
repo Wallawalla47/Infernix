@@ -10,11 +10,16 @@
 // calls lose the fork). The rule holds where every routed expert is in RAM or VRAM (the exclusive layout's tier): a
 // start short of RAM reads the rest from the artifact and keeps 64 slots by design, so a drafter whose start did is
 // skipped, reported (on 2026-11-18 a start right after another process freed its RAM did, and failed at 7-8 columns).
-// Skips (77) without INFERNIX_QWEN4_ARTIFACT or when every drafter is skipped; dflash2 skips without
+// The rows case (Qwen4-35B-A3B's FP8 artifact and its bundled DFlash2 drafter, dflash2-rows by default) runs eight
+// lanes and eight requests: its rounds verify up to eight rows in one call of up to 16 columns, which a block-FP8 bank
+// takes on its narrow kernels (ops::moe_narrow_call_columns), so every call of 1-16 columns must keep the fork and a
+// 16-column call (an eight-row round's) must have; a bank whose narrow calls stop at 8 columns is skipped, reported.
+// Skips (77) without INFERNIX_QWEN4_ARTIFACT or when every case is skipped; dflash2 and rows skip without
 // INFERNIX_QWEN4_DFLASH2.
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] [INFERNIX_QWEN4_DFLASH2=drafter.infernix]
 //   infernix_qwen4_exp_fork_route_real_test mtp dflash2
+//   INFERNIX_QWEN4_ARTIFACT=qwen4-35b-fp8.infernix INFERNIX_QWEN4_DFLASH2=bundled infernix_qwen4_exp_fork_route_real_test rows
 
 #include "models/qwen4_exp/program/prefix/test_taps.h"
 #include "dflash2_drafter.h"
@@ -50,27 +55,32 @@ const char* const kPrompts[] = {
 constexpr std::uint32_t kLanes     = 2;
 constexpr std::uint32_t kDrafts    = 7; // Flash-Next's most: calls of up to eight columns
 constexpr std::int32_t kWidest     = 8; // the fork route's widest call (and kDrafts + 1)
+constexpr std::uint32_t kRowsLanes = 8;  // the rows case: rounds of up to eight rows
+constexpr std::int32_t kRowsWidest = 16; // an eight-row round's verify call, one draft a row
+constexpr std::int32_t kCounted    = 16; // the fork counters' widest call (ops::testing::moe_forked_calls)
 constexpr std::uint32_t kMaxTokens = 96;
 
 infernix::EngineOptions engine_options(const Setup& setup, std::string_view drafter) {
+    const bool rows = drafter == "rows";
     infernix::EngineOptions options;
     options.artifact_path = setup.artifact;
     if (setup.ngram != nullptr) { options.ngram_volume_path = setup.ngram; }
-    options.max_context                   = 4096;
-    options.kv_capacity                   = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    options.kv_cache                      = infernix::KvCacheStorage::Int8Group64;
-    options.max_concurrency               = kLanes;
-    options.max_pending_requests          = kLanes;
-    options.context_cache.enabled         = false;
-    options.speculative.draft_tokens      = kDrafts;
+    options.max_context           = 4096;
+    options.kv_capacity           = infernix::KvCapacityPolicy::explicit_capacity(4096);
+    options.kv_cache              = infernix::KvCacheStorage::Int8Group64;
+    options.max_concurrency       = rows ? kRowsLanes : kLanes;
+    options.max_pending_requests  = rows ? kRowsLanes : kLanes;
+    options.context_cache.enabled = false;
+    // The rows case as the bench's `auto` runs it: the drafter's whole block, --draft-tokens auto.
+    options.speculative.draft_tokens      = rows ? 0U : kDrafts;
     options.speculative.draft_tokens_auto = true;
     if (drafter == "mtp") {
         options.speculative.backend = infernix::SpeculativeBackend::Mtp;
-    } else if (drafter == "dflash2") {
+    } else if (drafter == "dflash2" || rows) {
         options.speculative.backend     = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_model = infernix::test::dflash2_draft_model(setup.drafter);
     } else {
-        throw std::invalid_argument("the drafter must be mtp or dflash2");
+        throw std::invalid_argument("the case must be mtp, dflash2 or rows");
     }
     return options;
 }
@@ -110,14 +120,17 @@ Outcome run(const Setup& setup, std::string_view drafter) {
             ++failures;
         }
     };
-    // Per column count 1..kWidest: calls that forked and that lost the fork, at startup (the graph set's capture) and
+    const bool rows            = drafter == "rows";
+    const std::int32_t widest  = rows ? kRowsWidest : kWidest;
+    const std::uint32_t lanes  = rows ? kRowsLanes : kLanes;
+    // Per column count 1..kCounted: calls that forked and that lost the fork, at startup (the graph set's capture) and
     // in all (the runs' eager calls and any graph captured at its first use).
     struct Counts {
-        std::uint64_t forked[kWidest + 1] = {}, lost[kWidest + 1] = {};
+        std::uint64_t forked[kCounted + 1] = {}, lost[kCounted + 1] = {};
     };
     const auto read = [] {
         Counts c;
-        for (std::int32_t w = 1; w <= kWidest; ++w) {
+        for (std::int32_t w = 1; w <= kCounted; ++w) {
             c.forked[w] = testing::moe_forked_calls(w);
             c.lost[w]   = testing::moe_lost_forks(w);
         }
@@ -128,10 +141,12 @@ Outcome run(const Setup& setup, std::string_view drafter) {
     program_taps::note_staging(0, false); // cleared: the Engine's Program notes its own
     {
         infernix::Engine engine(engine_options(setup, drafter), infernix::test::engine_host());
-        startup                    = read();
-        const std::uint32_t drafts = engine.options().speculative.draft_tokens;
-        check(drafts == kDrafts, "the Engine drafts at most " + std::to_string(drafts) + " tokens, not " +
-                                     std::to_string(kDrafts) + ": the widest calls are not checked");
+        startup = read();
+        if (!rows) {
+            const std::uint32_t drafts = engine.options().speculative.draft_tokens;
+            check(drafts == kDrafts, "the Engine drafts at most " + std::to_string(drafts) + " tokens, not " +
+                                         std::to_string(kDrafts) + ": the widest calls are not checked");
+        }
         // The rule's case: every routed expert in RAM or VRAM (the Program notes its slots and tier at its start).
         const std::int32_t slots = program_taps::staging_slots();
         if (slots == 0) {
@@ -147,24 +162,33 @@ Outcome run(const Setup& setup, std::string_view drafter) {
         std::printf("%s: %d staging slots, every routed expert in RAM or VRAM\n", name.c_str(), slots);
         engine.generate(engine.prepare(prompt_input(kPrompts[0])), request_options());
         std::vector<infernix::GenerationHandle> handles;
-        for (std::uint32_t i = 0; i < kLanes; ++i) {
+        for (std::uint32_t i = 0; i < lanes; ++i) {
             handles.push_back(engine.submit(engine.prepare(prompt_input(kPrompts[i % 2])), request_options()));
         }
         for (auto& handle : handles) { handle.wait(); }
     }
     const Counts after = read();
     std::printf("%s: calls offered the fork route, forked / lost (startup capture; all):\n", name.c_str());
-    for (std::int32_t w = 1; w <= kWidest; ++w) {
+    std::uint64_t past_eight = 0; // calls of more than 8 columns offered the fork
+    for (std::int32_t w = 1; w <= kCounted; ++w) {
         const std::uint64_t forked = after.forked[w] - before.forked[w], lost = after.lost[w] - before.lost[w];
+        if (w > widest && forked + lost == 0) { continue; }
         std::printf("  %d columns: %llu / %llu; %llu / %llu\n", w,
                     static_cast<unsigned long long>(startup.forked[w] - before.forked[w]),
                     static_cast<unsigned long long>(startup.lost[w] - before.lost[w]),
                     static_cast<unsigned long long>(forked), static_cast<unsigned long long>(lost));
         check(lost == 0, std::to_string(lost) + " expert calls of " + std::to_string(w) +
                              " columns lost the fork route: their jobs exceeded the staging slots");
+        if (w > kWidest) { past_eight += forked + lost; }
     }
-    check(after.forked[kWidest] > before.forked[kWidest],
-          "no expert call of " + std::to_string(kWidest) + " columns took the fork route (the widest was not checked)");
+    if (rows && past_eight == 0 && failures == 0) {
+        std::printf("skip rows: no expert call of more than %d columns was offered the fork (the bank's narrow calls "
+                    "stop there: not a block-FP8 bank on its exact route)\n",
+                    kWidest);
+        return {.failures = failures, .skipped = true};
+    }
+    check(after.forked[widest] > before.forked[widest],
+          "no expert call of " + std::to_string(widest) + " columns took the fork route (the widest was not checked)");
     return {.failures = failures, .skipped = false};
 }
 
@@ -182,7 +206,7 @@ int main(int argc, char** argv) {
     }
     if (argc < 2) {
         // No case named: report it instead of passing with nothing checked.
-        std::fprintf(stderr, "FAIL: usage: infernix_qwen4_exp_fork_route_real_test mtp|dflash2...\n");
+        std::fprintf(stderr, "FAIL: usage: infernix_qwen4_exp_fork_route_real_test mtp|dflash2|rows...\n");
         return 2;
     }
     if (infernix::test::resident_experts(engine_options(setup, "mtp"))) {
@@ -194,8 +218,8 @@ int main(int argc, char** argv) {
         int cases    = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string_view drafter = argv[i];
-            if (drafter == "dflash2" && (setup.drafter == nullptr || *setup.drafter == '\0')) {
-                std::printf("skip dflash2: INFERNIX_QWEN4_DFLASH2 is not set\n");
+            if ((drafter == "dflash2" || drafter == "rows") && (setup.drafter == nullptr || *setup.drafter == '\0')) {
+                std::printf("skip %s: INFERNIX_QWEN4_DFLASH2 is not set\n", std::string(drafter).c_str());
                 continue;
             }
             const Outcome outcome = run(setup, drafter);

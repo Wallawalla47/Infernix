@@ -4,13 +4,14 @@
 // Records are random E4M3FN codes (no NaN) with random positive BF16 tile scales spanning several
 // binades, in a pinned host bank, some copied into device frames whose pitch exceeds the record
 // stride. Misses are read zero-copy, staged through 3 or 64 slots, forked, or computed by the CPU
-// route through the miss service; calls of 1, 3, 9, 40 and 300 columns, at both geometries the bank
+// route through the miss service; calls of 1, 3, 9, 16, 40 and 300 columns, at both geometries the bank
 // format has routes at (moe::fp8_shape: Flash-Next's 2560 / 640 and Qwen4-35B-A3B's 2048 / 512). Oracle:
 // each routed (column, expert) pair on the host by the scalar reference of ops/fp8_block/fp8_exact.h (x
 // and h A16-encoded, gate/up rounded to BF16, SwiGLU, the down rows); that reference is itself checked
 // on sampled rows against an independent bignum sum of decoded values. Every output must be
 // bit-equal in every configuration. Calls of 40 and 300 columns run the tensor-core tiles for jobs
-// of more than 8 columns.
+// of more than 8 columns; calls of 9 and 16 columns (kFp8NarrowCallColumns) run every job on the narrow
+// kernels, an expert routed in every column among them (a job past eight columns, in passes).
 //
 // `--bench [tokens] [35b] [a8|pair]` times one layer's expert call of a prefill chunk (512 experts, top-10, every
 // record resident; with 35b, Qwen4-35B-A3B's geometry with 256 experts, top-8; with a8 or pair, on the one- or
@@ -331,6 +332,9 @@ void run(const Geometry& g, int columns, std::mt19937& rng, moe::WideA16 route =
             logits[static_cast<std::size_t>(t) * (experts + 1) + 1] += 3.0F;
             logits[static_cast<std::size_t>(t) * (experts + 1) + 2] += 2.0F;
         }
+    } else if (columns > moe::kMaxColumns && columns <= 16) {
+        // A narrow-only call's job past eight columns: expert 1 in every column.
+        for (int t = 0; t < columns; ++t) { logits[static_cast<std::size_t>(t) * (experts + 1) + 1] += 8.0F; }
     }
     auto* d_logits = device_copy(logits);
     std::int32_t* d_ids = nullptr;
@@ -442,7 +446,8 @@ void run(const Geometry& g, int columns, std::mt19937& rng, moe::WideA16 route =
                               {64, false, true, "CPU-served misses"}, {64, true, true, "forked, CPU-served misses"},
                               {64, true, true, "forked, split staging, CPU-served misses", true}};
     for (const auto& config : configs) {
-        if (config.fork && columns > moe::kMaxColumns) { continue; }
+        // The fork takes narrow calls only: up to kFp8NarrowCallColumns on the exact route, kMaxColumns on the MXFP8 ones.
+        if (config.fork && columns > (a8 ? moe::kMaxColumns : 16)) { continue; }
         if (config.cpu && columns > 64) { continue; }
         infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
         cuda_check(cudaMemset(d_out, 0xFF, expected.size() * sizeof(std::uint16_t)), "cudaMemset");
@@ -479,8 +484,15 @@ void run(const Geometry& g, int columns, std::mt19937& rng, moe::WideA16 route =
         Tensor tx(d_x, DType::BF16, {H, columns});
         Tensor out(d_out, DType::BF16, {H, top_k * columns});
         const std::uint64_t served = service.served_experts();
+        const std::uint64_t forks  = infernix::ops::testing::moe_forked_calls(columns);
         infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr);
         cuda_check(cudaDeviceSynchronize(), "moe_experts");
+        if (config.fork) {
+            char lost[160];
+            std::snprintf(lost, sizeof lost, "%s fp8 experts at %d columns, %s: the call did not take the fork", g.name,
+                          columns, config.name);
+            check(infernix::ops::testing::moe_forked_calls(columns) == forks + 1, lost);
+        }
         if (config.cpu) {
             char none[160];
             std::snprintf(none, sizeof none, "%s fp8 experts at %d columns, %s: the CPU served no expert", g.name, columns,
@@ -658,9 +670,10 @@ INFERNIX_OP_TEST(offloaded_moe_fp8) {
     }
     for (const Geometry* g : {&flash_next, &qwen4_35b}) {
         check_reference(*g, rng);
-        for (const int columns : {1, 3, 9, 40, 300}) { run(*g, columns, rng); }
+        for (const int columns : {1, 3, 9, 16, 40, 300}) { run(*g, columns, rng); }
+        // The MXFP8 wide routes keep their tiles from nine columns (16: a wide job among narrow ones).
         for (const moe::WideA16 route : {moe::WideA16::kA8, moe::WideA16::kFp8Pair}) {
-            for (const int columns : {40, 300}) { run(*g, columns, rng, route); }
+            for (const int columns : {16, 40, 300}) { run(*g, columns, rng, route); }
         }
     }
     if (g_failures != 0) {

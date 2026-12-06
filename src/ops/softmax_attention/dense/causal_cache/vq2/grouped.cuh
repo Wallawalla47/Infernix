@@ -405,7 +405,9 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
             const int key_l = item / 17;
             const int part  = item - key_l * 17;
             const int key   = k0 + key_l;
-            if (key >= live_end) continue;
+            // A rounded tile may include keys outside every query's exact window.
+            // Their ring slots can already belong to keys that this call appends.
+            if (key >= live_end || !vq_exact_key(key, query_first)) continue;
             const int slot = kv_window_slot(key);
             if (part < 16) {
                 const std::int64_t src =
@@ -435,7 +437,7 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
             const int role  = item & 1;
             const int key   = k0 + key_l;
             bool keep       = false;
-            if (key < live_end) {
+            if (key < live_end && vq_exact_key(key, query_first)) {
                 const std::uint32_t tag =
                     role ? vq_row_tag<kVqValueCodeBytes>(
                                key, codes + Shape::kStageVOffset + key_l * kVqValueCodeBytes,
