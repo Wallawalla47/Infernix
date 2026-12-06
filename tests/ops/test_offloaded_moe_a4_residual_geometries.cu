@@ -1,5 +1,6 @@
 // The expert-a4-residual fast paths (WideA16::kA4Residual: two NVFP4 terms per x and h row;
-// kA4Residual3: three) at Qwen3.5-122B-A10B's expert geometry (H 3072, I 1024; NVFP4 W4A16 banks with
+// kA4Residual3: three; kA4Residual3H2, Qwen4-35B-A3B's opt-in, three per x row and two per h row, at 24, 160 and
+// 4,096 columns) at Qwen3.5-122B-A10B's expert geometry (H 3072, I 1024; NVFP4 W4A16 banks with
 // the shared expert as the call's last job, docs/maintainer/qwen3_5-122b-offload-design.md §8.6) and at
 // Qwen4-35B-A3B's (H 2048, I 512; docs/maintainer/qwen4_35b_a3b-design.md), through
 // the layer route (moe_route at BF16 logits, moe_dispatch with the shared job, moe_experts) at 24 (a
@@ -308,9 +309,13 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const c
     constexpr moe::ExpertShape kShape = Geometry<G>::kShape;
     constexpr int H = Geometry<G>::H, I = Geometry<G>::I;
     constexpr int kHRowElements = moe::wide::A16Planes<G>::kHRowElements;
-    const bool three = route == moe::WideA16::kA4Residual3;
-    const std::string where =
-        std::string(geometry) + " " + (three ? "three-term" : "two-term") + " T " + std::to_string(columns);
+    // kA4Residual3H2: three terms per x row, two per h row (the gate/up stage judged as three terms, the down stage and
+    // end to end as two).
+    const bool x_three = route == moe::WideA16::kA4Residual3 || route == moe::WideA16::kA4Residual3H2;
+    const bool h_three = route == moe::WideA16::kA4Residual3;
+    const std::string where = std::string(geometry) + " " +
+                              (h_three ? "three-term" : x_three ? "three-x two-h" : "two-term") + " T " +
+                              std::to_string(columns);
     std::printf("== %s\n", where.c_str());
     const bool nonfinite = columns == 160;
     const auto logits    = routing_logits(rng, columns);
@@ -457,7 +462,7 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const c
                 const std::vector<double> h = fp64_h<G>(dec, ex.scales, xc);
                 g.error[s]   = relative_l2([&](std::size_t k) { return bf16_value(hg[k]); }, h);
                 g.control[s] = relative_l2([&](std::size_t k) { return bf16_round(h[k]); }, h);
-                const std::vector<double> h_own = fp64_h<G>(dec, ex.scales, decoded_terms(xc, H, three));
+                const std::vector<double> h_own = fp64_h<G>(dec, ex.scales, decoded_terms(xc, H, x_three));
                 g.implementation[s] = relative_l2([&](std::size_t k) { return bf16_value(hg[k]); }, h_own);
                 std::vector<double> h_route(I), h_bf16(I);
                 for (int k = 0; k < I; ++k) {
@@ -467,7 +472,7 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const c
                 const std::vector<double> y_down = fp64_down<G>(dec, ex.scales, h_route);
                 d.error[s]   = relative_l2([&](std::size_t r) { return bf16_value(y[r]); }, y_down);
                 d.control[s] = relative_l2([&](std::size_t r) { return bf16_round(y_down[r]); }, y_down);
-                const std::vector<double> y_own = fp64_down<G>(dec, ex.scales, decoded_terms(hg, I, three));
+                const std::vector<double> y_own = fp64_down<G>(dec, ex.scales, decoded_terms(hg, I, h_three));
                 d.implementation[s] = relative_l2([&](std::size_t r) { return bf16_value(y[r]); }, y_own);
                 const std::vector<double> y_chain = fp64_down<G>(dec, ex.scales, h_bf16);
                 std::vector<std::uint16_t> cpu(H);
@@ -482,9 +487,9 @@ void run(Bank& bank, int columns, moe::WideA16 route, std::mt19937& rng, const c
     std::vector<std::thread> threads;
     for (unsigned w = 0; w < std::min(16U, std::max(1U, std::thread::hardware_concurrency())); ++w) { threads.emplace_back(work); }
     for (auto& t : threads) { t.join(); }
-    g.judge(where, three);
-    d.judge(where, three);
-    e2e.judge(where, three);
+    g.judge(where, x_three);
+    d.judge(where, h_three);
+    e2e.judge(where, h_three);
     check(!wide_samples.empty() && (columns <= moe::kMaxColumns || !wide_shared.empty()),
           where + ": the call has wide routed and shared entries to check");
 
@@ -516,6 +521,10 @@ void run_geometry(const char* name, std::uint32_t seed) {
     Bank bank = make_bank<G>(rng);
     for (const moe::WideA16 route : {moe::WideA16::kA4Residual, moe::WideA16::kA4Residual3}) {
         for (const int columns : {24, 160, 1024, 4096, 16384}) { run<G>(bank, columns, route, rng, name); }
+    }
+    // Qwen4-35B-A3B's expert-a4-residual-3h2 opt-in: three x terms, two h terms.
+    if constexpr (Geometry<G>::H == 2048 && Geometry<G>::I == 512) {
+        for (const int columns : {24, 160, 4096}) { run<G>(bank, columns, moe::WideA16::kA4Residual3H2, rng, name); }
     }
     free_bank(bank);
 }

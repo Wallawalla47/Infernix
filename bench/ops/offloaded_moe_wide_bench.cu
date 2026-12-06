@@ -29,7 +29,7 @@
 // Decode shapes: --tokens 1,2,4,8 --cold (one call is a layer's routed experts of one decode or MTP round).
 //
 //   infernix_offloaded_moe_wide_bench [--tokens 64,256,1024,4096] [--placement frames|staged|both]
-//                                   [--activation a4|a16|a16b|a16x2|a16x3|a8] [--narrow exact|a4r] [--cold] [--warmup 3]
+//                                   [--activation a4|a16|a16b|a16x2|a16x3|a16x3h2|a8] [--narrow exact|a4r] [--cold] [--warmup 3]
 //                                   [--repeat 10] [--seed N]
 //                                   [--columns-per-expert C] [--split-scales] [--geometry flash-next|122b|35b]
 //                                   [--bank nvfp4|ggml] [--formats iq3_s,iq4_nl] [--ggml-wide exact|bf16|a8]
@@ -178,12 +178,13 @@ Options parse_options(int argc, char** argv) {
             options.repeat = std::stoi(value());
         } else if (arg == "--activation") {
             const std::string v = value();
-            if (v != "a4" && v != "a16" && v != "a16b" && v != "a16x2" && v != "a16x3" && v != "a8") {
-                throw std::invalid_argument("--activation takes a4, a16, a16b, a16x2, a16x3 or a8");
+            if (v != "a4" && v != "a16" && v != "a16b" && v != "a16x2" && v != "a16x3" && v != "a16x3h2" && v != "a8") {
+                throw std::invalid_argument("--activation takes a4, a16, a16b, a16x2, a16x3, a16x3h2 or a8");
             }
             options.a16      = v != "a4";
-            options.wide_a16 = v == "a16x2"   ? moe::WideA16::kA4Residual
-                               : v == "a16x3" ? moe::WideA16::kA4Residual3
+            options.wide_a16 = v == "a16x2"     ? moe::WideA16::kA4Residual
+                               : v == "a16x3"   ? moe::WideA16::kA4Residual3
+                               : v == "a16x3h2" ? moe::WideA16::kA4Residual3H2
                                : v == "a8"    ? moe::WideA16::kA8
                                : v == "a16b"  ? moe::WideA16::kBf16
                                               : moe::WideA16::kExact;
@@ -596,6 +597,7 @@ const char* wide_name(moe::WideA16 wide) {
     switch (wide) {
     case moe::WideA16::kA4Residual: return "a4x2";
     case moe::WideA16::kA4Residual3: return "a4x3";
+    case moe::WideA16::kA4Residual3H2: return "a4x3h2";
     case moe::WideA16::kGgmlBf16: return "ggml-bf16";
     case moe::WideA16::kA8: return "a8";
     case moe::WideA16::kLossless: return "lossless";

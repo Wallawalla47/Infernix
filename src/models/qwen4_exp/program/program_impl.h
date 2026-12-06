@@ -1078,12 +1078,15 @@ public:
     // 16-bit-activation experts' wide route under these options, which sizes the workspace: --a8-activations'
     // (GGUF, NVFP4 W4A16 and block-FP8 banks; the exact layout, with a block-FP8 bank's MXFP8 x plane),
     // expert-fp8-pair's (block-FP8 banks; the same layout), the expert-a4-residual fast paths' (NVFP4 W4A16 banks, two
-    // or three terms) or ggml-bf16-prefill's (GGUF banks' BF16 stage-decode tiles; the exact layout), in the
-    // Forward's order.
+    // or three terms, or three x terms with two h terms) or ggml-bf16-prefill's (GGUF banks' BF16 stage-decode tiles;
+    // the exact layout), in the Forward's order.
     static ops::offloaded_moe::WideA16 wide_a16(const ProgramOptions& o) noexcept {
         if (o.fast_paths.a8_experts_wide || o.fast_paths.fp8_a8_experts_wide) { return ops::offloaded_moe::WideA16::kA8; }
         if (o.fast_paths.expert_fp8_pair) { return ops::offloaded_moe::WideA16::kFp8Pair; }
-        if (o.fast_paths.expert_a4_terms == 3) { return ops::offloaded_moe::WideA16::kA4Residual3; }
+        if (o.fast_paths.expert_a4_terms == 3) {
+            return o.fast_paths.expert_a4_h_terms == 2 ? ops::offloaded_moe::WideA16::kA4Residual3H2
+                                                       : ops::offloaded_moe::WideA16::kA4Residual3;
+        }
         if (o.fast_paths.expert_a4_terms == 2) { return ops::offloaded_moe::WideA16::kA4Residual; }
         return ops::has_route(o.fast_paths.prefill_routes, ops::LinearRoutes::GgmlBf16Wide) ? ops::offloaded_moe::WideA16::kGgmlBf16
                                                                                             : ops::offloaded_moe::WideA16::kExact;

@@ -685,20 +685,24 @@ constexpr std::array kQualified{
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
-    // Qwen4-35B-A3B Dense8's prompt experts on three A4 terms (expert-a4-residual-3: the wide prompt calls' x and h as
+    // Qwen4-35B-A3B's NVFP4 prompt experts on three A4 terms (expert-a4-residual-3: the wide prompt calls' x and h as
     // three NVFP4 terms each on the FP4 tensor cores; decode and verification calls keep the exact route,
     // Forward::expert_wide_a16), in place of the 16-bit prompt class (every prompt expert on BF16 tensor cores with FP32
     // sums), by the owner's rule of 2026-12-06: registered if about the 16-bit route's quality and faster than the
-    // fastest 16-bit route. KL at 4,096-token windows (stride 3,072, 112,641 positions, INT8 KV) against the bit-exact
-    // artifact on --lossless with BF16 KV: the 16-bit route 0.019344 (top-1 0.94309), three terms 0.019360 (0.94281),
-    // two 0.019709 (0.9421); against Dense8's 16-bit route: three terms 0.011463 (0.9574), two 0.012275 (0.9555).
-    // Speed against the 16-bit route with the TMA feeds and the exact combine fold (RTX 5090, 2026-12-06; infernix-serve,
-    // INT8 KV, drafting off, one generated token, arms A B B A, the median of the per-prompt changes): 12 prompts of ~8K
-    // tokens +7.43 % (12 of 12 faster, +2.18..+11.26; an earlier window +6.93 %, 12 of 12); 100 prompts each of ~1K
-    // tokens +5.39 % (63 of 100), ~600 +2.36 % (58 of 100) and ~300 -0.31 % (49 of 100; the arm means +1.4 %): level
-    // there within the resolution, a request's wall time varying by up to ~30 % between runs. The bit-exact artifact (BF16 dense
-    // projections) shares no entry: there three terms read KL 0.018876 (top-1 0.9445) against its 16-bit route's 0.018633
-    // (0.9443), speed not measured. `--a8-activations` takes two terms in their place (A8Routes::a4r_experts_prefill:
+    // fastest 16-bit route. Measured on each NVFP4 artifact (RTX 5090, 2026-12-06; infernix-serve, INT8 KV, drafting
+    // off, one generated token, arms A B B A, the median of the per-prompt changes; a request's wall time varies by up
+    // to ~30 % between runs at the short sizes). Dense8 (Q8 dense): KL at 4,096-token windows (stride 3,072, 112,641
+    // positions, INT8 KV) against the bit-exact artifact on --lossless with BF16 KV: the 16-bit route 0.019344 (top-1
+    // 0.94309), three terms 0.019360 (0.94281), two 0.019709 (0.9421); against Dense8's 16-bit route: three terms
+    // 0.011463 (0.9574), two 0.012275 (0.9555). Speed against the 16-bit route with the TMA feeds and the exact combine
+    // fold: 12 prompts of ~8K tokens +7.43 % (12 of 12 faster, +2.18..+11.26; an earlier window +6.93 %, 12 of 12); 100
+    // prompts each of ~1K tokens +5.39 % (63 of 100), ~600 +2.36 % (58 of 100) and ~300 -0.31 % (49 of 100; the arm
+    // means +1.4 %): level there within the resolution. The bit-exact artifact (BF16 dense; the FP8 artifact shares its
+    // key, and fast_path_applies keeps the A4 routes off its block-FP8 banks): KL on the same windows 0.018876 (top-1
+    // 0.9445) against its 16-bit route's 0.018633 (0.9443); speed against its 16-bit route with the exact combine fold
+    // (the same binary, decision rule fixed before the run): ~8K +7.72 % (12 of 12, +4.70..+10.95), ~1K +0.81 % (52 of
+    // 100; each prompt's faster run of the two arms +6.79 %, 75 of 100), ~600 +4.70 % (69 of 100) and ~300 +3.25 % (60
+    // of 100). `--a8-activations` takes two terms in their place (A8Routes::a4r_experts_prefill:
     // three there measured 6.04 % slower, 0 of 12 faster, at ~8K tokens; KL against the lossless reference 0.022850
     // against two terms' 0.023478) and `--expert-a4-activations` its W4A4 prompt calls (select_fast_paths). Earlier, on
     // Dense8 against the exact integer limbs (2026-12-04; infernix_bench, 3 repetitions after a warm-up, arms D A A3 A3 A
@@ -712,6 +716,18 @@ constexpr std::array kQualified{
                   {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::ExpertA4Residual3,
+                  {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
     // Qwen4-35B-A3B Dense8's wide Q8 dense projections of prefill calls on int8 tensor cores, each activation a 16-bit
     // fixed point per 32 values as two int8 limbs (q8-dual-int8; RMS error against the FP64 sums 0.58-0.92x the exact
     // route's, infernix_q8_dual_int8_test). infernix_bench, Dense8, INT8 KV, production drafting, 3 repetitions after a
@@ -921,10 +937,15 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // (qwen4_35b_a3b-design.md §9.4, plan row 8a), so neither A4 prompt route applies under it.
     // (Flash-Next's --a16-activations only runs W4A4 banks as 16-bit banks, where expert-a4-residual stays registered:
     // qwen3_8-flash-next-design.md §16.2.1.)
+    // Block-FP8 banks (Qwen4-35B-A3B FP8, which shares the bit-exact artifact's configuration) have no A4 route.
+    // expert-a4-residual-3h2 (three x terms, two h terms) is Qwen4-35B-A3B's opt-in only.
+    case FastPath::ExpertA4Residual3H2:
+        return !configuration.a4_experts && configuration.hidden == kQwen4MoeHidden && !configuration.fp8_experts &&
+               !options.expert_a16_activations;
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
         if (!configuration.a4_experts && configuration.hidden == kQwen4MoeHidden) {
-            return !options.expert_a16_activations;
+            return !configuration.fp8_experts && !options.expert_a16_activations;
         }
         [[fallthrough]];
     case FastPath::ExpertA4ResidualDecode:
@@ -1012,7 +1033,8 @@ bool FastPathSelection::request_invariant() const noexcept {
         return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs || path == FastPath::DFlash2Rows ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
-               path == FastPath::ExpertA4ResidualDecode || path == FastPath::ExpertFp8Pair ||
+               path == FastPath::ExpertA4Residual3H2 || path == FastPath::ExpertA4ResidualDecode ||
+               path == FastPath::ExpertFp8Pair ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
                path == FastPath::RouterMma || path == FastPath::ScreenedLmHead || path == FastPath::PrefillGroups;
@@ -1034,8 +1056,12 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
             .prefill_routes     = prefill,
             .gdn_conv_fused     = selected(FastPath::GdnConvFused),
             .qsa_prepare_fused  = selected(FastPath::QsaPrepareFused),
-            .expert_a4_terms    = selected(FastPath::ExpertA4Residual3) ? 3
-                                  : selected(FastPath::ExpertA4Residual) ? 2
+            .expert_a4_terms    = selected(FastPath::ExpertA4Residual3H2) || selected(FastPath::ExpertA4Residual3) ? 3
+                                  : selected(FastPath::ExpertA4Residual)                                         ? 2
+                                                                                                                 : 0,
+            .expert_a4_h_terms  = selected(FastPath::ExpertA4Residual3H2)  ? 2
+                                  : selected(FastPath::ExpertA4Residual3) ? 3
+                                  : selected(FastPath::ExpertA4Residual)  ? 2
                                                                           : 0,
             .expert_a4_narrow   = selected(FastPath::ExpertA4ResidualDecode),
             .expert_fp8_pair    = selected(FastPath::ExpertFp8Pair),
@@ -1051,7 +1077,8 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
                                              (options.speculative.backend != SpeculativeBackend::None ||
                                               options.speculative.ngram_draft_tokens != 0)};
     for (const FastPath path : options.fast_path_candidates) {
-        if ((path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3) &&
+        if ((path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
+             path == FastPath::ExpertA4Residual3H2) &&
             out.configuration.hidden == kQwen4MoeHidden && options.expert_a16_activations) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
                                         ": --a16-activations runs Qwen4-35B-A3B's experts on 16-bit activations in "
@@ -1070,11 +1097,15 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
         // --screen-heads); without it the configuration keeps the exact head. Qwen4-35B-A3B's registered three-term
         // prompt experts step aside where an option gives the prompt experts its own route: --a8-activations' two
         // terms (A8Routes), --expert-a4-activations' W4A4 prompt calls (MoeConfig::a4_prompts), a `--fast-path
-        // expert-a4-residual` request for two terms. A candidate keeps the three terms.
-        const bool two_terms_asked    = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                                                  FastPath::ExpertA4Residual) != options.fast_path_candidates.end();
+        // expert-a4-residual` or `expert-a4-residual-3h2` request for another A4 route. A candidate keeps the three
+        // terms.
+        const auto asked = [&](FastPath other) {
+            return std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(), other) !=
+                   options.fast_path_candidates.end();
+        };
         const bool own_prompt_experts = path == FastPath::ExpertA4Residual3 && out.configuration.hidden == kQwen4MoeHidden &&
-                                        (options.a8_activations || config.text.moe.a4_prompts || two_terms_asked);
+                                        (options.a8_activations || config.text.moe.a4_prompts ||
+                                         asked(FastPath::ExpertA4Residual) || asked(FastPath::ExpertA4Residual3H2));
         const bool qualified = options.fast_paths && !own_prompt_experts &&
                                fast_path_applies(path, out.configuration, options) &&
                                fast_path_qualified(path, out.configuration) &&
@@ -1170,8 +1201,11 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     }
     // The one-limb int8 route takes precedence over q8-dual-int8 in the dispatch.
     if (q8_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::Q8Int8; }
-    // Two terms where no expert-a4-residual path gave any (expert-a4-residual3's three stay).
-    if (a4r_experts_prefill && fast.expert_a4_terms == 0) { fast.expert_a4_terms = 2; }
+    // Two terms where no expert-a4-residual path gave any (expert-a4-residual-3's and -3h2's stay).
+    if (a4r_experts_prefill && fast.expert_a4_terms == 0) {
+        fast.expert_a4_terms   = 2;
+        fast.expert_a4_h_terms = 2;
+    }
     fast.fp8_a8_experts_wide = fp8_experts_wide;
     fast.a8_hc_prefill       = hc_prefill;
 }

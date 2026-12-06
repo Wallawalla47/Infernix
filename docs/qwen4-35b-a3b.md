@@ -362,18 +362,24 @@ against the engine before 2026-12-06 was not measured.
   the bit-exact artifact (the owner's decision, 2026-12-05; the FP8 artifact's block-FP8 experts take
   `expert-fp8-pair`, below): every expert of a prompt call on BF16 tensor cores with FP32 sums, one arithmetic at every
   width, so a prompt token's bits depend on neither the chunk width nor the other tokens routed to its experts; decode
-  and verification keep the exact 16-bit sums. Dense8's prompt experts take `expert-a4-residual-3` by default (since
-  2026-12-06, by the owner's rule: about the 16-bit route's quality and faster than the fastest 16-bit route): x and h
-  as three NVFP4 terms each, each term holding what the ones before it left, on the FP4 tensor cores. Experts with at
-  most 8 of a call's columns keep 16 bits, so an expert's arithmetic follows its column count (a request-coupling path;
-  `--reproducible` and `--a16-activations` keep the 16-bit prompt experts). Against the bit-exact artifact's lossless
-  route (4,096-token windows, stride 3,072, 112,641 positions, INT8 KV) it reads KL 0.019360 and top-1 agreement
-  94.28 % against the 16-bit route's 0.019344 and 94.31 %, and KL 0.0115 from Dense8's 16-bit route. Its prompts
-  against the 16-bit prompt experts with the same build's other kernels (infernix-serve, INT8 KV, drafting off, one
-  generated token, arms A B B A, the median of the per-prompt changes, RTX 5090, 2026-12-06): +7.4 % at ~8K tokens (12
-  of 12 prompts faster), +5.4 % at ~1K (63 of 100), +2.4 % at ~600 (58 of 100) and level at ~300 (-0.3 %, 49 of 100;
-  within the resolution of requests of about 40 ms). The two-term route, `expert-a4-residual` (KL 0.019709, top-1
-  94.21 %), is `--a8-activations`' (below) and a `--fast-path` opt-in. With the 16-bit prompt experts Dense8 prompts
+  and verification keep the exact 16-bit sums. Both NVFP4 artifacts' prompt experts take `expert-a4-residual-3` by
+  default (Dense8 since 2026-12-06, the bit-exact artifact once timed the same day, by the owner's rule: about the 16-bit
+  route's quality and faster than the fastest 16-bit route): x and h as three NVFP4 terms each, each term holding what
+  the ones before it left, on the FP4 tensor cores. Experts with at most 8 of a call's columns keep 16 bits, so an
+  expert's arithmetic follows its column count (a request-coupling path; `--reproducible` and `--a16-activations` keep
+  the 16-bit prompt experts). Against the bit-exact artifact's lossless route (4,096-token windows, stride 3,072, 112,641
+  positions, INT8 KV), on Dense8 it reads KL 0.019360 and top-1 agreement 94.28 % against the 16-bit route's 0.019344
+  and 94.31 % (KL 0.0115 from Dense8's 16-bit route), on the bit-exact artifact 0.018876 and 94.45 % against 0.018633
+  and 94.43 %. Its prompts against the 16-bit prompt experts with the same build's other kernels (infernix-serve, INT8
+  KV, drafting off, one generated token, arms A B B A, the median of the per-prompt changes, RTX 5090, 2026-12-06):
+  Dense8 +7.4 % at ~8K tokens (12 of 12 prompts faster), +5.4 % at ~1K (63 of 100), +2.4 % at ~600 (58 of 100) and
+  level at ~300 (-0.3 %, 49 of 100); the bit-exact artifact +7.7 % at ~8K (12 of 12), +0.8 % at ~1K (52 of 100; each
+  prompt's faster run +6.8 %, 75 of 100), +4.7 % at ~600 (69 of 100) and +3.3 % at ~300 (60 of 100). Below ~1K tokens
+  these are within the resolution of requests of 40-80 ms, which vary by up to ~30 % between runs. The two-term route,
+  `expert-a4-residual` (KL 0.019709, top-1 94.21 % on Dense8), is `--a8-activations`' (below) and a `--fast-path`
+  opt-in. Between the two, `--fast-path expert-a4-residual-3h2` takes x as three terms and h as two (Dense8: KL
+  0.019445, top-1 94.25 %; prompts +11.7 % over the 16-bit route at ~8K tokens, where three terms gave +7.4 % and two
+  +13.7 %; shorter prompts not measured), in place of the other A4 routes, under `--a8-activations` too. With the 16-bit prompt experts Dense8 prompts
   read pp4096 21,840-21,846 tok/s and pp16384 20,971-20,987, against 25,359-25,380 and 24,039-24,047 with the two-term
   route (-13.9 %, -12.8 %; INT8 KV, DFlash2 auto with the proposal head, 2026-12-05, arms N O A A O N). The A4 routes
   take prompt calls only (since 2026-12-06; before, a verification call's experts with more than 8 of its columns took
@@ -410,17 +416,18 @@ against the engine before 2026-12-06 was not measured.
 - The Dense8 artifact's 8-bit vocabulary head runs on BF16 tensor cores at every width (since 2026-12-04, on every
   route: other bits than before within the same FP32 bound, a column's bits independent of the call's width), at the
   DRAM floor where the earlier kernels slowed with the columns: DFlash2 rounds 1-2 % faster.
-- `--a16-activations` keeps Dense8's prompt experts on 16-bit activations, in place of `expert-a4-residual-3`. It
-  changes nothing on the other artifacts, whose experts already run 16-bit activations in prompts and decode. It
-  refuses a `--fast-path expert-a4-residual` or `expert-a4-residual-3` request beside it.
+- `--a16-activations` keeps the NVFP4 artifacts' prompt experts on 16-bit activations, in place of
+  `expert-a4-residual-3`. It changes nothing on the FP8 artifact, whose experts already run 16-bit activations in
+  prompts and decode. It refuses a `--fast-path expert-a4-residual`, `expert-a4-residual-3` or
+  `expert-a4-residual-3h2` request beside it.
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
   chunk.
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
 - Quality against the bit-exact artifact's lossless route (the perplexity corpus's quick set, 261,161 scored tokens,
   4,096-token windows; 2026-12-04, before `expert-a4-residual`: the default rows ran 16-bit prompt experts, as
-  `--reproducible` did before its BF16 prompt experts of 2026-12-05; Dense8's default since 2026-12-06, with
-  `expert-a4-residual-3`, is compared on other windows above):
+  `--reproducible` did before its BF16 prompt experts of 2026-12-05; both NVFP4 defaults since 2026-12-06, with
+  `expert-a4-residual-3`, are compared on other windows above):
 
   | Artifact and route | Perplexity | KL divergence | Top-1 agreement |
   |---|---|---|---|
@@ -464,9 +471,10 @@ against the engine before 2026-12-06 was not measured.
   and 16,402-16,404 (+1.2 %, +18 %; INT8 KV, a fresh process and expert state a run, 2026-12-05). Perplexity quick set
   (INT8 KV): 4.7053 against the exact route's 4.7094, KL 0.0182 from it and top-1 agreement 95.0 % (two terms 0.0114
   and 96.1 %; the bit-exact artifact's `--a8-activations` 0.0125 and 95.9 % from its default). On both NVFP4
-  artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the default's (above:
-  Dense8's three A4 terms, the bit-exact artifact's 16 bits). Three terms there measured 6.0 % slower than two at ~8K
-  tokens (0 of 12 prompts faster; KL from the lossless route 0.0229 against 0.0235). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a
+  artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the default's three
+  (above). Three terms there measured 6.0 % slower than two at ~8K tokens (0 of 12 prompts faster; KL from the lossless
+  route 0.0229 against 0.0235), three x terms with two h terms 4.3 % slower (KL 0.0232); a `--fast-path` request for
+  either keeps its terms. On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a
   power-of-two scale per 32 values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op
   level), among them the shared expert's gate/up and down projections and, through an 8-bit copy made at load (about
   215 MiB of VRAM; Dense8 stores the parent in BF16, which decode and verification keep reading), the attention

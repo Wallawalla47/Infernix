@@ -1148,7 +1148,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         signature += a4_prompts                    ? ";prompt_experts=w4a4"
                      : routes.a8_experts_wide || routes.fp8_a8_experts_wide ? ";prompt_experts=a8"
                      : routes.expert_fp8_pair      ? ";prompt_experts=fp8pair"
-                     : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms)
+                     : routes.expert_a4_terms != 0 ? ";prompt_experts=a4r" + std::to_string(routes.expert_a4_terms) +
+                                                         (routes.expert_a4_h_terms != routes.expert_a4_terms
+                                                              ? "h" + std::to_string(routes.expert_a4_h_terms)
+                                                              : std::string())
                      : routes.expert_b16_prompt    ? ";prompt_experts=b16"
                                                    : ";prompt_experts=a16";
         // The Q8 dense projections' prompt arithmetic (Qwen4-35B-A3B Dense8): q8-dual-int8's two int8 limbs or

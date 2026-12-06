@@ -170,6 +170,7 @@ std::int32_t b16_max_tiles(std::int32_t max_jobs, std::int32_t entries) {
 ResidualTerms residual_terms(WideA16 route) {
     if (route == WideA16::kA4Residual) { return {2, 2}; }
     if (route == WideA16::kA4Residual3) { return {3, 3}; }
+    if (route == WideA16::kA4Residual3H2) { return {3, 2}; }
     return {};
 }
 
