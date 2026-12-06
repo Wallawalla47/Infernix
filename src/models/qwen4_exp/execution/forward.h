@@ -14,6 +14,7 @@
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/execution/activation_scan.h"
 #include "models/qwen4_exp/execution/fast_path_flags.h"
+#include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/rope.h"
@@ -737,6 +738,22 @@ private:
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
     bool eager_chunk_ = false;
+    // A prompt call's MoE combine left for the next layer's attention mix (ops::hyper_connection_combine_mix), which
+    // folds it into its norm: the residual streams are read and written once. The buffers live for the whole
+    // Forward::run_impl call (beyond a layer's workspace scope) and each layer's MoE writes its outputs into them in
+    // place; `enabled` only inside that call. A layer defers its combine only where the next layer's mix takes it
+    // (combine_mix_takes) and nothing reads the residual between; otherwise it combines at once (moe_combine_inject).
+    struct MoeCarry {
+        bool enabled = false;
+        bool pending = false;
+        Tensor inject;                // FP32 [S, T]: every layer's inject coefficients (the pending ones are read first)
+        Tensor outputs;               // BF16 [H, (top_k + shared job) * T]
+        Tensor weights;               // FP32 [top_k, T]
+        Tensor gate;                  // FP32 [T]
+        Tensor shared;                // BF16 [H, T]: the dense shared expert's output (unused with a shared job)
+        ops::MoeCombinePending moe;   // the deferred combine's operands
+    } carry_;
+    [[nodiscard]] bool combine_mix_takes(const HyperConnectionParameters& p, std::int32_t T) const;
     const std::uint8_t* lane_cut_device_ = nullptr; // set_lane_cut
     const std::uint8_t* lane_cut_host_   = nullptr;
     CutCall cut_call_                    = CutCall::Always;

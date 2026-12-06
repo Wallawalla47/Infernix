@@ -446,7 +446,7 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     }
     if (prefill) {
         Tensor r = residual; // the prefill route reads it (no pending inject)
-        detail::hc_prefill(r, norm_weight, eps, nullptr, nullptr, down, nullptr, up, x, inject, routes, workspace, stream);
+        detail::hc_prefill(r, norm_weight, eps, nullptr, nullptr, nullptr, down, nullptr, up, x, inject, routes, workspace, stream);
         return;
     }
     detail::hc_mix_composed(residual, norm_weight, down, nullptr, up, policy, policy, streams, rank, eps, x, inject,
@@ -508,7 +508,7 @@ void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weigh
     auto scope = workspace.scope();
     if (prefill) {
         Tensor r = residual; // the prefill route reads it (no pending inject)
-        detail::hc_prefill(r, norm_weight, eps, nullptr, nullptr, down, &inject_rows, up, x, &inject, routes, workspace,
+        detail::hc_prefill(r, norm_weight, eps, nullptr, nullptr, nullptr, down, &inject_rows, up, x, &inject, routes, workspace,
                            stream);
         return;
     }
@@ -533,8 +533,36 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending, Tensor&
                 (inject == nullptr || (contiguous_2d(*inject, DType::FP32) && inject->ne[0] == streams && inject->ne[1] == T)),
             "inject mix shapes disagree");
     auto scope = workspace.scope();
-    detail::hc_prefill(residual, norm_weight, eps, &y, &pending, down, inject_rows, up, x, inject, routes, workspace,
+    detail::hc_prefill(residual, norm_weight, eps, &y, &pending, nullptr, down, inject_rows, up, x, inject, routes, workspace,
                        stream);
+}
+
+bool hyper_connection_combine_mix_supported(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                            LinearPolicy policy, std::int32_t streams, std::int32_t rank,
+                                            std::int32_t columns, std::int32_t top_k) noexcept {
+    return top_k == kHyperConnectionCombineTopK &&
+           hyper_connection_mix_takes_inject(down, inject_rows, up, policy, streams, rank, columns);
+}
+
+void hyper_connection_combine_mix(const MoeCombinePending& moe, const Tensor& pending, Tensor& residual,
+                                  const Tensor& norm_weight, const Weight& down, const Weight* inject_rows,
+                                  const Weight& up, LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
+                                  Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                  LinearRoutes routes) {
+    require(contiguous_2d(pending, DType::FP32) && contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
+                (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && eps > 0,
+            "combine mix requires contiguous tensors, a BF16 or FP32 norm weight and eps > 0");
+    const std::int32_t T = residual.ne[1];
+    require(hyper_connection_combine_mix_supported(down, inject_rows, up, policy, streams, rank, T,
+                                                   kHyperConnectionCombineTopK),
+            "combine mix serves the prefill route's calls only");
+    require(pending.ne[0] == streams && pending.ne[1] == T && x.ne[1] == T && norm_weight.ne[0] == residual.ne[0] &&
+                down.k == residual.ne[0] && up.n == residual.ne[0] &&
+                (inject == nullptr || (contiguous_2d(*inject, DType::FP32) && inject->ne[0] == streams && inject->ne[1] == T)),
+            "combine mix shapes disagree");
+    auto scope = workspace.scope();
+    detail::hc_prefill(residual, norm_weight, eps, nullptr, &pending, &moe, down, inject_rows, up, x, inject, routes,
+                       workspace, stream);
 }
 
 bool hyper_connection_mix_a8_encoded(const Tensor& residual, const Tensor& norm_weight, const Weight& down,

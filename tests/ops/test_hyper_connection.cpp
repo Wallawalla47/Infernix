@@ -45,6 +45,7 @@
 #include "core/weight_view.h"
 #include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/op_family.h"
 #include "ops/hyper_connection/hyper_connection_prefill.h"
@@ -934,6 +935,107 @@ void inject_mix_oracle(cudaStream_t stream) {
     }
 }
 
+// hyper_connection_combine_mix: moe_combine_inject then the mix, in one pass. The residual, x and the injects have the
+// separate Ops' bits exactly (both operand forms, both norm weight dtypes, Dense8's form with its injection rows in down,
+// the bit-exact artifact's split form and a BF16 form without injects), the shared output as its own tensor and as the
+// routed outputs' tail; calls of 96 columns or fewer are not served (the predicate), so they keep the separate Ops.
+void combine_mix_identity(cudaStream_t stream) {
+    std::printf("combine mix\n");
+    constexpr int kTopK = infernix::ops::kHyperConnectionCombineTopK;
+    for (const PrefillForm form : {PrefillForm::Q8, PrefillForm::PackedSplit, PrefillForm::Bf16}) {
+        const bool inject = form != PrefillForm::Bf16;
+        PrefillProblem q  = make_prefill(form, inject, stream);
+        std::vector<infernix::ops::LinearRoutes> route_sets{infernix::ops::LinearRoutes::Exact};
+        if (form == PrefillForm::Q8) { route_sets.push_back(infernix::ops::LinearRoutes::Q8Int8); }
+        constexpr auto policy        = infernix::ops::LinearPolicy::A16Only;
+        const infernix::Weight* rows = q.split && inject ? &q.rows->weight : nullptr;
+        for (const int T : {2, 37, 97, 300, 4096}) {
+            const std::string name = std::string(form == PrefillForm::Q8 ? "q8" : form == PrefillForm::Bf16 ? "bf16" : "split") +
+                                     " T=" + std::to_string(T);
+            const bool served = infernix::ops::hyper_connection_combine_mix_supported(q.p.down_w, rows, q.p.up_w, policy, kS,
+                                                                                       kRank, T, kTopK);
+            check(served == (T > 96), "combine mix " + name + ": served exactly past 96 columns");
+            check(!infernix::ops::hyper_connection_combine_mix_supported(q.p.down_w, rows, q.p.up_w, policy, kS, kRank, T, 10),
+                  "combine mix " + name + ": a top-k of 10 is not served");
+            if (!served) { continue; }
+            for (const auto routes : route_sets) {
+                for (const bool fp32_norm : {false, true}) {
+                    if (fp32_norm && (T != 300 || routes != infernix::ops::LinearRoutes::Exact)) { continue; }
+                    for (const bool tail : {false, true}) {
+                        if (tail && T != 300 && T != 4096) { continue; }
+                        const std::string label = "combine mix " + name + (routes != infernix::ops::LinearRoutes::Exact ? " a8" : "") +
+                                                  (fp32_norm ? " fp32 norm" : "") + (tail ? " shared tail" : "");
+                        std::uint32_t state = 9100U + static_cast<std::uint32_t>(T);
+                        const auto r = residual(T, 9200U + static_cast<std::uint32_t>(T));
+                        std::vector<std::uint16_t> outputs(static_cast<std::size_t>(kH) * (kTopK + 1) * T);
+                        std::vector<float> weights(static_cast<std::size_t>(kTopK) * T), gate(static_cast<std::size_t>(T)),
+                            a(static_cast<std::size_t>(kS) * T);
+                        for (auto& v : outputs) { v = t::f32_to_bf16(2.0F * uniform(state)); }
+                        for (auto& v : weights) { v = 0.5F * (1.0F + uniform(state)); }
+                        for (auto& v : gate) { v = 1.0F / (1.0F + std::exp(-uniform(state))); }
+                        for (auto& v : a) { v = 1.0F + uniform(state); }
+                        Device rd(r.size() * 2), rr(r.size() * 2), od(outputs.size() * 2), sd(static_cast<std::size_t>(kH) * T * 2),
+                            wd(weights.size() * 4), gd(gate.size() * 4), ad(a.size() * 4), ar(a.size() * 4),
+                            xd(static_cast<std::size_t>(kH) * T * 2), xr(static_cast<std::size_t>(kH) * T * 2),
+                            oi(a.size() * 4);
+                        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+                        t::cuda_check(cudaMemcpy(rr.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual ref");
+                        t::cuda_check(cudaMemcpy(od.p, outputs.data(), outputs.size() * 2, cudaMemcpyHostToDevice), "outputs");
+                        t::cuda_check(cudaMemcpy(sd.p, outputs.data() + static_cast<std::size_t>(kH) * kTopK * T,
+                                                 static_cast<std::size_t>(kH) * T * 2, cudaMemcpyHostToDevice),
+                                      "shared");
+                        t::cuda_check(cudaMemcpy(wd.p, weights.data(), weights.size() * 4, cudaMemcpyHostToDevice), "weights");
+                        t::cuda_check(cudaMemcpy(gd.p, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice), "gate");
+                        t::cuda_check(cudaMemcpy(ad.p, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "pending");
+                        t::cuda_check(cudaMemcpy(ar.p, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "pending ref");
+                        const Tensor all(od.p, DType::BF16, {kH, (kTopK + 1) * T});
+                        infernix::ops::MoeCombinePending moe{all.slice(1, 0, kTopK * T),
+                                                             Tensor(wd.p, DType::FP32, {kTopK, T}),
+                                                             Tensor(gd.p, DType::FP32, {T}),
+                                                             tail ? all.slice(1, kTopK * T, T)
+                                                                  : Tensor(sd.p, DType::BF16, {kH, T})};
+                        const Tensor w = fp32_norm ? Tensor(q.p.norm32_device->p, DType::FP32, {kW})
+                                                   : Tensor(q.p.norm_device->p, DType::BF16, {kW});
+                        Tensor R(rd.p, DType::BF16, {kW, T}), Rr(rr.p, DType::BF16, {kW, T});
+                        Tensor x(xd.p, DType::BF16, {kH, T}), xref(xr.p, DType::BF16, {kH, T});
+                        Tensor pending(ad.p, DType::FP32, {kS, T}), pending_ref(ar.p, DType::FP32, {kS, T});
+                        Tensor out_ref(oi.p, DType::FP32, {kS, T});
+                        infernix::WorkspaceArena ws(prefill_capacity(q, inject, T, routes));
+                        // The separate Ops.
+                        infernix::ops::MoeRouting routing{};
+                        routing.weights     = moe.weights;
+                        routing.shared_gate = moe.shared_gate;
+                        infernix::ops::moe_combine_inject(moe.routed, routing, moe.shared, pending_ref, Rr, stream);
+                        if (rows != nullptr) {
+                            infernix::ops::hyper_connection_mix_split(Rr, w, q.p.down_w, *rows, q.p.up_w, policy, policy, kS,
+                                                                      kRank, kEps, xref, out_ref, ws, stream, routes);
+                        } else {
+                            infernix::ops::hyper_connection_mix(Rr, w, q.p.down_w, q.p.up_w, policy, kS, kRank, kEps, xref,
+                                                                inject ? &out_ref : nullptr, ws, stream, routes);
+                        }
+                        // The combined Op, its injects written over the pending coefficients.
+                        infernix::ops::hyper_connection_combine_mix(moe, pending, R, w, q.p.down_w, rows, q.p.up_w, policy, kS,
+                                                                    kRank, kEps, x, inject ? &pending : nullptr, ws, stream,
+                                                                    routes);
+                        t::cuda_check(cudaStreamSynchronize(stream), "sync");
+                        const auto fetch = [](const void* p, std::size_t bytes) {
+                            std::vector<unsigned char> v(bytes);
+                            t::cuda_check(cudaMemcpy(v.data(), p, bytes, cudaMemcpyDeviceToHost), "fetch");
+                            return v;
+                        };
+                        check(fetch(rd.p, r.size() * 2) == fetch(rr.p, r.size() * 2), label + ": the residual has the combine's bits");
+                        check(fetch(xd.p, static_cast<std::size_t>(kH) * T * 2) == fetch(xr.p, static_cast<std::size_t>(kH) * T * 2),
+                              label + ": x has the separate Ops' bits");
+                        if (inject) {
+                            check(fetch(ad.p, a.size() * 4) == fetch(oi.p, a.size() * 4), label + ": the injects have the separate Ops' bits");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(hyper_connection) {
@@ -993,6 +1095,7 @@ INFERNIX_OP_TEST(hyper_connection) {
         prefill_oracle(PrefillForm::Bf16, true, stream);
         prefill_oracle(PrefillForm::Packed, true, stream);
         inject_mix_oracle(stream);
+        combine_mix_identity(stream);
         kH = 2560, kRank = 320, kW = kS * kH; // the remaining checks: Flash-Next's geometry
         up_collapse_bit_identity(Codec::Q8, stream);
         repack_q8(true, stream);

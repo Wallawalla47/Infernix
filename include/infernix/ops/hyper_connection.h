@@ -76,6 +76,38 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending, Tensor&
                                  std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject,
                                  WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 
+/// A MoE layer's combine left for the next mix: the same operands as moe_combine_inject (offloaded_sparse_moe.h). Its
+/// value for column t is v = bf16(sum_{k < top_k} weights[k, t] * routed[:, t * top_k + k] + shared_gate[t] * shared[:,
+/// t]), the products accumulated in slot order in FP32 (one contracted multiply-add each, from 0), and the residual
+/// gets hyper_connection_inject's expression of v. `routed` BF16 [H, top_k * T], `weights` FP32 [top_k, T],
+/// `shared_gate` FP32 [T], `shared` BF16 [H, T]: contiguous, 16-byte aligned.
+struct MoeCombinePending {
+    Tensor routed;
+    Tensor weights;
+    Tensor shared_gate;
+    Tensor shared;
+};
+
+/// The top-k the combined mix is built for.
+inline constexpr std::int32_t kHyperConnectionCombineTopK = 8;
+
+/// Whether hyper_connection_combine_mix serves a call: hyper_connection_mix_takes_inject, and `top_k` the combined
+/// route's.
+[[nodiscard]] bool hyper_connection_combine_mix_supported(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                                          LinearPolicy policy, std::int32_t streams, std::int32_t rank,
+                                                          std::int32_t columns, std::int32_t top_k) noexcept;
+
+/// moe_combine_inject (pending = the injects of the MoE's own mix, `moe` its operands, residual updated in place), then
+/// hyper_connection_mix or hyper_connection_mix_split of the updated residual, in one pass: the prefill route's norm
+/// kernel forms the combine's value from `moe` and applies it as hyper_connection_inject_mix applies its y, so the
+/// residual streams are read and written once. The residual, x and `inject` (which may be `pending`) have
+/// hyper_connection_inject_mix's bits for that y. Where hyper_connection_combine_mix_supported.
+void hyper_connection_combine_mix(const MoeCombinePending& moe, const Tensor& pending, Tensor& residual,
+                                  const Tensor& norm_weight, const Weight& down, const Weight* inject_rows,
+                                  const Weight& up, LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
+                                  Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                  LinearRoutes routes = LinearRoutes::Exact);
+
 /// hyper_connection_mix where the injection rows are their own projection: down [rank, S*H] and inject_rows
 /// [S, S*H] in different formats or parents (a GGUF import whose down is Q8_0 and whose inject rows are plain
 /// values, stored as the GGUF holds them). It runs the composed route: z's two parts by their own linears (each

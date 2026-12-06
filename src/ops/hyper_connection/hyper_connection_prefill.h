@@ -19,6 +19,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/linear.h"
 
 #include <cuda_runtime.h>
@@ -50,10 +51,11 @@ enum class HcActivations : std::uint8_t { Bf16, Int8 };
                                                      std::int32_t columns, LinearRoutes routes) noexcept;
 
 // x (BF16 [H, T]) and inject (FP32 [S, T], or null when there are no injection rows) from the residual (BF16 [S*H, T];
-// with `y`, R += pending[s] y first, in place: y BF16 [H, T], pending FP32 [S, T], which may be `inject` itself).
+// with `y`, R += pending[s] y first, in place: y BF16 [H, T], pending FP32 [S, T], which may be `inject` itself; with
+// `moe` (instead of `y`) y is the MoE combine's value formed in the norm kernel from its operands).
 void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Tensor* y, const Tensor* pending,
-                const Weight& down, const Weight* inject_rows, const Weight& up, Tensor& x, Tensor* inject,
-                LinearRoutes routes, WorkspaceArena& workspace, cudaStream_t stream);
+                const MoeCombinePending* moe, const Weight& down, const Weight* inject_rows, const Weight& up, Tensor& x,
+                Tensor* inject, LinearRoutes routes, WorkspaceArena& workspace, cudaStream_t stream);
 
 // The composed route (hyper_connection.cu): the norm, the down linear (and the injection rows' own, `inject_rows`),
 // the gates, then W_up and the collapse, each step its own Op. hyper_connection_mix and hyper_connection_mix_split run

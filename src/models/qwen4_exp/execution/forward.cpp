@@ -552,10 +552,38 @@ void Forward::run_impl(A& a, const ForwardBatch* batch, const CallShape& shape, 
                        Tensor* logits, const ForwardTap* tap) {
     Tensor residual = a.alloc(DType::BF16, {dim(config_.residual_width()), shape.batch * shape.width});
     embed_impl(a, batch, residual);
+    // A prompt call whose layers' mixes take the MoE combine (combine_mix_takes) keeps each MoE's outputs, routing
+    // weights, shared output and the injects past its layer's scope (MoeCarry); every layer's MoE then writes them in
+    // place. One predicate for runs and plans, so the plan's workspace holds them.
+    struct CarryScope {
+        MoeCarry& carry;
+        ~CarryScope() { carry = MoeCarry{}; }
+    } carry_scope{carry_};
+    carry_ = MoeCarry{};
+    const std::int32_t T = residual.ne[1];
+    if (eager_chunk_ && tap == nullptr && !config_.lossless && config_.num_hidden_layers > 1 &&
+        combine_mix_takes(parameters_.layers[1].attn_hc, T)) {
+        const std::int32_t H = dim(config_.hidden_size), K = dim(config_.moe.top_k);
+        const std::int32_t SJ = config_.moe.shared_bank ? 1 : 0;
+        carry_.enabled = true;
+        carry_.inject  = a.alloc(DType::FP32, {dim(config_.hc.streams), T});
+        carry_.outputs = a.alloc(DType::BF16, {H, (K + SJ) * T});
+        carry_.weights = a.alloc(DType::FP32, {K, T});
+        carry_.gate    = a.alloc(DType::FP32, {T});
+        if (SJ == 0) { carry_.shared = a.alloc(DType::BF16, {H, T}); }
+    }
     for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
         layer_impl(a, l, batch, shape, residual, tap);
     }
     finish_impl(a, batch, finish, residual, logits);
+}
+
+bool Forward::combine_mix_takes(const HyperConnectionParameters& p, std::int32_t T) const {
+    // mix_takes_inject's choice of injection rows, and the combine's top-k.
+    if (p.inject && p.inject->policy != p.down.policy) { return false; }
+    return ops::hyper_connection_combine_mix_supported(
+        p.down.weight, p.inject && p.combine ? &p.inject->weight : nullptr, p.up.weight, p.down.policy,
+        dim(config_.hc.streams), dim(config_.hc.rank), T, dim(config_.moe.top_k));
 }
 
 void Forward::run_split(const ForwardBatch& head, const ForwardBatch& tail, Tensor& logits,
@@ -804,9 +832,27 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
     try {
         auto scope = a.scope();
         if (block.ple) { ple_impl(a, *block.ple, residual, batch, shape); }
-        Tensor inject = a.alloc(DType::FP32, {dim(config_.hc.streams), T});
+        Tensor inject = carry_.enabled ? carry_.inject : a.alloc(DType::FP32, {dim(config_.hc.streams), T});
         Tensor xa_a8;
-        Tensor xa     = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
+        Tensor xa;
+        if constexpr (kRuns<A>) {
+            if (carry_.pending) {
+                // The previous layer's MoE combine (its moe_impl left it for this mix, which takes it: combine_mix_takes):
+                // formed in the mix's norm, `inject` holding its coefficients until the norm writes this mix's own.
+                carry_.pending = false;
+                const HyperConnectionParameters& p = block.attn_hc;
+                xa                                 = a.alloc(DType::BF16, {dim(config_.hidden_size), T});
+                ops::hyper_connection_combine_mix(carry_.moe, inject, residual, p.norm, p.down.weight,
+                                                  p.inject && p.combine ? &p.inject->weight : nullptr, p.up.weight,
+                                                  p.down.policy, dim(config_.hc.streams), dim(config_.hc.rank),
+                                                  config_.rms_norm_eps, xa, p.combine ? &inject : nullptr, a, device_.stream,
+                                                  hc_routes());
+            } else {
+                xa = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
+            }
+        } else {
+            xa = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
+        }
         if constexpr (kRuns<A>) {
             if (layer > 0) { capture_hidden(*batch, layer - 1, xa); }
             if (batch->draft_features.data != nullptr) {
@@ -1907,7 +1953,11 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         call_chunks = {{0, T}};
     }
     Tensor logits = a.alloc(DType::FP32, {E + 1, T});
-    ops::MoeRouting routing{a.alloc(DType::I32, {K, T}), a.alloc(DType::FP32, {K, T}), a.alloc(DType::FP32, {T})};
+    // A prompt call's carried buffers (MoeCarry): this layer's combine inject is the call's persistent one.
+    const bool carried = carry_.enabled && inject != nullptr && residual != nullptr && inject->data == carry_.inject.data &&
+                         chunks.count == 0 && trimmed.shared == nullptr && trimmed.routes == nullptr && T == carry_.inject.ne[1];
+    ops::MoeRouting routing{a.alloc(DType::I32, {K, T}), carried ? carry_.weights : a.alloc(DType::FP32, {K, T}),
+                            carried ? carry_.gate : a.alloc(DType::FP32, {T})};
     // The route log holds the call's last `logged` columns: all of them (written by the dispatch), or
     // the trailing ones (a layer walk's grouped call logs its last chunk), copied from the routing.
     const std::int32_t logged = route_columns < 0 ? T : std::min(route_columns, T);
@@ -2096,7 +2146,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         source.shared_expert = E;
         source.shared_record = reinterpret_cast<const std::uint8_t*>(p.shared_bank->planes.device_records);
     }
-    Tensor outputs = a.alloc(DType::BF16, {H, (K + SJ) * T});
+    Tensor outputs = carried ? carry_.outputs : a.alloc(DType::BF16, {H, (K + SJ) * T});
     const std::int32_t max_jobs = std::min(E, K * T) + SJ;
     // The bank's wide route (expert_wide_a16, the plan's too) and narrow route.
     source.wide_a16   = expert_wide_a16(p);
@@ -2121,7 +2171,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     // The dense shared expert's product and output (over its input), and the trailing T columns the combine reads; a
     // shared job's output is the call's last T columns.
     Tensor product    = shared_job ? Tensor{} : a.alloc(DType::BF16, {I, SW});
-    Tensor shared_all = shared_job ? Tensor{} : a.alloc(DType::BF16, {H, SW});
+    Tensor shared_all = shared_job ? Tensor{} : carried && SW == T ? carry_.shared : a.alloc(DType::BF16, {H, SW});
     Tensor shared     = shared_job ? outputs.slice(1, K * T, T) : shared_all.slice(1, SW - T, T);
     // Each call of the dense shared expert as that call alone runs it: every gate/up projection, then every down.
     const auto run_shared = [&](cudaStream_t stream) {
@@ -2401,6 +2451,12 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             }
             if (const ops::DirectionCut cut = ablate_cut(layer, AblateParameters::Lane::Mlp, batch); cut.active()) {
                 ops::moe_combine_cut_inject(routed, routing, shared, cut, *inject, *residual, s);
+            } else if (carried && layer + 1 < config_.num_hidden_layers && batch != nullptr &&
+                       batch->draft_features.data == nullptr && !parameters_.layers[layer + 1].ple &&
+                       routing.mask.valid == nullptr && combine_mix_takes(parameters_.layers[layer + 1].attn_hc, T)) {
+                // The next layer's mix forms the combine (layer_impl; nothing reads the residual before it).
+                carry_.moe     = ops::MoeCombinePending{routed, routing.weights, routing.shared_gate, shared};
+                carry_.pending = true;
             } else {
                 ops::moe_combine_inject(routed, routing, shared, *inject, *residual, s);
             }

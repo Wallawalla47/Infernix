@@ -10,12 +10,15 @@
 // also writing x's 8-bit columns for a GGUF projection under --a8-activations; 2-16 columns). --split times
 // hyper_connection_mix_split (the injection rows a matrix of their own, as the Qwen4-35B-A3B bit-exact artifact stores
 // them). --inject times hyper_connection_inject followed by the mix against hyper_connection_inject_mix (both with
-// --split). --a8-routes passes LinearRoutes::Q8Int8 (--a8-activations' prefill route on Q8 matrices).
+// --split). --a8-routes passes LinearRoutes::Q8Int8 (--a8-activations' prefill route on Q8 matrices). --combine times
+// moe_combine_inject then the mix against hyper_connection_combine_mix (top-k 8; the MoE combine formed in the mix's
+// norm), the two graphs in rotated rounds, the first round discarded.
 //
 //   infernix_hyper_connection_bench [--columns 1,2,5] [--codec q8|bf16|p12] [--layers 48] [--warmup 5] [--repeat 50]
 //                                   [--seed N] [--a8 | --split | --inject] [--a8-routes] [--hidden 2048 --rank 256 (Qwen4-35B-A3B)]
 
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/offloaded_sparse_moe.h"
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -54,6 +57,7 @@ struct Options {
     bool a8            = false;
     bool split         = false;
     bool inject        = false;
+    bool combine       = false; // --combine: moe_combine_inject + the mix against hyper_connection_combine_mix
     bool int8          = false; // --a8-routes: LinearRoutes::Q8Int8 (--a8-activations' prefill route)
     int layers         = 48;
     int warmup         = 5;
@@ -102,6 +106,8 @@ Options parse_options(int argc, char** argv) {
             options.split = true;
         } else if (arg == "--a8-routes") {
             options.int8 = true;
+        } else if (arg == "--combine") {
+            options.combine = true;
         } else if (arg == "--inject") {
             options.inject = true;
         } else if (arg == "--hidden") {
@@ -230,6 +236,64 @@ int main(int argc, char** argv) {
             const Tensor tw(norm.p, DType::BF16, {kWidth});
             Tensor tx(x.p, DType::BF16, {kHidden, columns});
             Tensor ti(inject.p, DType::FP32, {kStreams, columns});
+            if (options.combine) {
+                // --combine: moe_combine_inject then the mix, against hyper_connection_combine_mix (the MoE combine
+                // formed in the mix's norm). The graphs are timed in rotated rounds, the first round discarded.
+                const int K = ops::kHyperConnectionCombineTopK;
+                const DeviceBuffer routed = bench::make_bf16(static_cast<std::size_t>(kHidden) * (K + 1) * columns,
+                                                             options.seed + 5, -1.0F, 1.0F);
+                DeviceBuffer wf(sizeof(float) * K * columns), gf(sizeof(float) * columns);
+                {
+                    std::vector<float> w(static_cast<std::size_t>(K) * columns, 1.0F / K), g(static_cast<std::size_t>(columns), 0.5F);
+                    bench::upload(wf.p, w.data(), wf.bytes);
+                    bench::upload(gf.p, g.data(), gf.bytes);
+                }
+                const Tensor all(routed.p, DType::BF16, {kHidden, (K + 1) * columns});
+                const ops::MoeCombinePending moe{all.slice(1, 0, K * columns), Tensor(wf.p, DType::FP32, {K, columns}),
+                                                 Tensor(gf.p, DType::FP32, {columns}), all.slice(1, K * columns, columns)};
+                ops::MoeRouting routing{};
+                routing.weights     = moe.weights;
+                routing.shared_gate = moe.shared_gate;
+                Tensor rw(residual.p, DType::BF16, {kWidth, columns});
+                std::vector<float> ones(static_cast<std::size_t>(kStreams) * columns, 1.0F);
+                bench::TimedGraph graphs[2];
+                for (int arm = 0; arm < 2; ++arm) {
+                    graphs[arm].capture(context.stream, [&](cudaStream_t s) {
+                        for (int l = 0; l < options.layers; ++l) {
+                            auto scope      = workspace.scope();
+                            const auto li   = static_cast<std::size_t>(l);
+                            const Weight* r = options.split ? &injects[li]->weight : nullptr;
+                            if (arm == 1) {
+                                ops::hyper_connection_combine_mix(moe, ti, rw, tw, downs[li]->weight, r, ups[li]->weight,
+                                                                  policy, kStreams, kRank, 1e-6F, tx, &ti, workspace, s,
+                                                                  routes);
+                                continue;
+                            }
+                            ops::moe_combine_inject(moe.routed, routing, moe.shared, ti, rw, s);
+                            if (options.split) {
+                                ops::hyper_connection_mix_split(rw, tw, downs[li]->weight, *r, ups[li]->weight, policy,
+                                                                policy, kStreams, kRank, 1e-6F, tx, ti, workspace, s, routes);
+                            } else {
+                                ops::hyper_connection_mix(rw, tw, downs[li]->weight, ups[li]->weight, policy, kStreams,
+                                                          kRank, 1e-6F, tx, &ti, workspace, s, routes);
+                            }
+                        }
+                    });
+                }
+                const char* names[2] = {"combine_inject + mix", "combine_mix"};
+                for (int round = 0; round < 4; ++round) {
+                    for (int i = 0; i < 2; ++i) {
+                        const int arm = (round & 1) != 0 ? 1 - i : i;
+                        bench::upload(inject.p, ones.data(), inject.bytes);
+                        const auto timing = bench::measure_graph(graphs[arm], context.stream, options.warmup, options.repeat);
+                        const double per  = 1.0 / options.layers;
+                        std::printf("T=%d | round %d%s | %-20s | per call median %7.2f us (min %7.2f, p95 %7.2f)\n", columns,
+                                    round, round == 0 ? " (discarded)" : "", names[arm], timing.median_us * per,
+                                    timing.min_us * per, timing.p95_us * per);
+                    }
+                }
+                continue;
+            }
             if (options.inject) {
                 // --inject: hyper_connection_inject then hyper_connection_mix, against hyper_connection_inject_mix
                 // (the prefill route's widths).

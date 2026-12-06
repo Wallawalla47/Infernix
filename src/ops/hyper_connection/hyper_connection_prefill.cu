@@ -115,7 +115,11 @@ struct HcInjectRows {
 struct HcNormOperands {
     bf16* residual;          // [T][W], updated in place under a pending inject
     const bf16* y;           // [T][H]: the pending inject's block output, or null
-    const float* pending;    // [T][S]: its coefficients (may be `inject`)
+    const bf16* routed;      // [T][top_k][H]: a pending MoE combine's routed outputs (instead of `y`), or null
+    const float* weights;    // [T][top_k]: its routing weights
+    const float* gate;       // [T]: its shared expert's gate
+    const bf16* shared;      // [T][H]: its shared expert's output
+    const float* pending;    // [T][S]: the pending inject's coefficients (may be `inject`)
     const void* weight;      // [W] BF16 or FP32
     float eps;
     HcInjectRows rows;       // when `inject`
@@ -157,11 +161,33 @@ __device__ __forceinline__ unsigned pack2(float a, float b) {
     return *reinterpret_cast<const unsigned*>(&p);
 }
 
+// Features [d0, d0 + 8) of column t of a pending MoE combine's value, eight BF16 packed: moe_combine_inject's
+// (combine_inject_kernel's) sum over the top-k slots in slot order of weight * output as one FP32 multiply-add each
+// from zero, then the shared expert's gate * output, rounded to BF16 once.
+__device__ __forceinline__ uint4 hc_combined(const HcNormOperands& o, int t, int d0) {
+    constexpr int K = kHyperConnectionCombineTopK;
+    const bf16* column = o.routed + static_cast<std::size_t>(t) * K * kHidden + d0;
+    float sum[8]       = {};
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const float w  = o.weights[static_cast<std::size_t>(t) * K + k];
+        const uint4 ov = *reinterpret_cast<const uint4*>(column + static_cast<std::size_t>(k) * kHidden);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { sum[i] = fmaf(w, bf16_at(ov, i), sum[i]); }
+    }
+    const float gate = o.gate[t];
+    const uint4 own  = *reinterpret_cast<const uint4*>(o.shared + static_cast<std::size_t>(t) * kHidden + d0);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { sum[i] = fmaf(gate, bf16_at(own, i), sum[i]); }
+    return make_uint4(pack2(sum[0], sum[1]), pack2(sum[2], sum[3]), pack2(sum[4], sum[5]), pack2(sum[6], sum[7]));
+}
+
 // One CTA a column: the pending inject, each stream's sum of squares (per thread in feature order, a warp butterfly,
 // then the warps in order), r = rsqrt(sum / H + eps), f = (R r)(1 + w) in FP32, the injection rows' dots over f (per
 // thread in stream then feature order, reduced likewise; inject = 2 sigmoid(z / 4)) and the operand from f.
-// InjectKind: 0 none, 1 Q8 rows, 2 BF16 rows. Limbs: 0 BF16 Rn, else the q8-dual-int8 codec's.
-template <class Norm, bool Pending, int InjectKind, int Limbs>
+// InjectKind: 0 none, 1 Q8 rows, 2 BF16 rows. Limbs: 0 BF16 Rn, else the q8-dual-int8 codec's. Pending: 0 none, 1 the
+// block output `y`, 2 a MoE combine's value formed here from its operands (hc_combined).
+template <class Norm, int Pending, int InjectKind, int Limbs>
 __global__ __launch_bounds__(kNormThreads, kNormMinBlocks<Limbs>) void hc_prefill_norm_kernel(HcNormOperands o) {
     __shared__ float partial[kStreams][kNormThreads / 32];
     __shared__ float dots[kStreams][kNormThreads / 32];
@@ -171,9 +197,14 @@ __global__ __launch_bounds__(kNormThreads, kNormMinBlocks<Limbs>) void hc_prefil
     uint4 r[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) { r[s] = *reinterpret_cast<const uint4*>(column + s * kHidden + d0); }
-    if constexpr (Pending) {
+    if constexpr (Pending != 0) {
         // hyper_connection_inject's expression: bf16(R + a y).
-        const uint4 yw = *reinterpret_cast<const uint4*>(o.y + static_cast<std::size_t>(t) * kHidden + d0);
+        uint4 yw;
+        if constexpr (Pending == 1) {
+            yw = *reinterpret_cast<const uint4*>(o.y + static_cast<std::size_t>(t) * kHidden + d0);
+        } else {
+            yw = hc_combined(o, t, d0);
+        }
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
             const float a = o.pending[static_cast<std::size_t>(t) * kStreams + s];
@@ -302,7 +333,7 @@ __global__ __launch_bounds__(kNormThreads, kNormMinBlocks<Limbs>) void hc_prefil
     }
 }
 
-template <class Norm, bool Pending, int InjectKind>
+template <class Norm, int Pending, int InjectKind>
 void launch_norm_limbs(const HcNormOperands& o, int limbs, int T, cudaStream_t stream) {
     if (limbs == 0) {
         hc_prefill_norm_kernel<Norm, Pending, InjectKind, 0><<<T, kNormThreads, 0, stream>>>(o);
@@ -314,8 +345,8 @@ void launch_norm_limbs(const HcNormOperands& o, int limbs, int T, cudaStream_t s
 
 template <class Norm>
 void launch_norm(const HcNormOperands& o, int inject_kind, int limbs, int T, cudaStream_t stream) {
-    const bool pending = o.y != nullptr;
-    const auto by_inject = [&]<bool Pending>() {
+    const int pending = o.y != nullptr ? 1 : o.routed != nullptr ? 2 : 0;
+    const auto by_inject = [&]<int Pending>() {
         if (inject_kind == 0) {
             launch_norm_limbs<Norm, Pending, 0>(o, limbs, T, stream);
         } else if (inject_kind == 1) {
@@ -324,7 +355,13 @@ void launch_norm(const HcNormOperands& o, int inject_kind, int limbs, int T, cud
             launch_norm_limbs<Norm, Pending, 2>(o, limbs, T, stream);
         }
     };
-    pending ? by_inject.template operator()<true>() : by_inject.template operator()<false>();
+    if (pending == 0) {
+        by_inject.template operator()<0>();
+    } else if (pending == 1) {
+        by_inject.template operator()<1>();
+    } else {
+        by_inject.template operator()<2>();
+    }
 }
 
 // ---- TMA tensor-core GEMM ------------------------------------------------------------------------------------------
@@ -847,16 +884,28 @@ std::size_t hc_prefill_workspace_bytes(const Weight& down, const Weight* inject_
 }
 
 void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Tensor* y, const Tensor* pending,
-                const Weight& down, const Weight* inject_rows, const Weight& up, Tensor& x, Tensor* inject,
-                LinearRoutes routes, WorkspaceArena& workspace, cudaStream_t stream) {
+                const MoeCombinePending* moe, const Weight& down, const Weight* inject_rows, const Weight& up, Tensor& x,
+                Tensor* inject, LinearRoutes routes, WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t T = residual.ne[1];
     const bool fp32_norm = norm_weight.dtype == DType::FP32;
     if (!hc_prefill_supported(down, inject_rows, up, x.ne[0], kStreams, kRank, T, LinearPolicy::A16Only) ||
         residual.ne[0] != kWidth || x.ne[1] != T || norm_weight.ne[0] != kWidth ||
         (inject != nullptr) != (inject_rows != nullptr || down.n == kRank + kStreams) ||
-        (y != nullptr) != (pending != nullptr) ||
+        (y != nullptr && moe != nullptr) || ((y != nullptr || moe != nullptr) != (pending != nullptr)) ||
         reinterpret_cast<std::uintptr_t>(norm_weight.data) % 16 != 0) {
         throw std::invalid_argument("hyper_connection: prefill route shapes disagree");
+    }
+    if (moe != nullptr) {
+        const std::int64_t K = kHyperConnectionCombineTopK;
+        const auto aligned   = [](const Tensor& t) { return reinterpret_cast<std::uintptr_t>(t.data) % 16 == 0; };
+        if (pending->ne[0] != kStreams || pending->ne[1] != T || moe->routed.dtype != DType::BF16 ||
+            moe->routed.ne[0] != kHidden || moe->routed.ne[1] != K * T || moe->shared.dtype != DType::BF16 ||
+            moe->shared.ne[0] != kHidden || moe->shared.ne[1] != T || moe->weights.dtype != DType::FP32 ||
+            moe->weights.numel() != K * T || moe->shared_gate.dtype != DType::FP32 || moe->shared_gate.numel() != T ||
+            !moe->routed.is_contiguous() || !moe->shared.is_contiguous() || !aligned(moe->routed) ||
+            !aligned(moe->shared)) {
+            throw std::invalid_argument("hyper_connection: the prefill route's pending MoE combine disagrees with the call");
+        }
     }
     if (y != nullptr && (y->ne[0] != kHidden || y->ne[1] != T || pending->ne[0] != kStreams || pending->ne[1] != T)) {
         throw std::invalid_argument("hyper_connection: the prefill route's pending inject disagrees with the call");
@@ -868,6 +917,12 @@ void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Te
     o.residual = static_cast<bf16*>(residual.data);
     o.y        = y != nullptr ? static_cast<const bf16*>(y->data) : nullptr;
     o.pending  = pending != nullptr ? static_cast<const float*>(pending->data) : nullptr;
+    if (moe != nullptr) {
+        o.routed  = static_cast<const bf16*>(moe->routed.data);
+        o.weights = static_cast<const float*>(moe->weights.data);
+        o.gate    = static_cast<const float*>(moe->shared_gate.data);
+        o.shared  = static_cast<const bf16*>(moe->shared.data);
+    }
     o.weight   = norm_weight.data;
     o.eps      = eps;
     const bf16* down_bf16 = limbs == 0 ? decode(down, kRank, workspace, stream) : nullptr;
