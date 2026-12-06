@@ -25,6 +25,11 @@ namespace infernix::models::qwen4_exp {
 // (docs/maintainer/qwen3_8-flash-next-design.md §7).
 using FrontendResources = qwen3_5::FrontendResources;
 
+// Dense8's 8-bit prompt copies of its attention parents (execution::Parameters makes them, LoadPlan::prompt_q8_bytes
+// counts them): one device allocation with each copy at this alignment. An allocation each was rounded up to 2 MiB by
+// the driver, 15 MiB more than the copies on Qwen4-35B-A3B (2026-12-06).
+inline constexpr std::uint64_t kPromptQ8Alignment = 256;
+
 struct InstanceInfo {
     std::string name;
     std::string metadata_json;

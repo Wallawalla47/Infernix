@@ -32,9 +32,15 @@ feature's status (§16).
 ## Requirements
 
 - **GPU.** Built and tuned on an RTX 5090 (`sm_120a`, 32 GB).
-- **VRAM.** The Dense8 artifact's weights take 19.4 GiB with every routed expert resident. What is left holds the KV
-  cache: `--max-context auto` with INT8 KV took 799,552 tokens (8.3 GiB) beside the weights and drafters (the
-  bit-exact artifact's 21.4 GiB left 663,168 tokens, 6.9 GiB; 2026-12-04, two lanes, DFlash2 with the proposal head).
+- **VRAM.** The Dense8 artifact's weights take 19.5 GiB with every routed expert resident, 20.1 GiB with the bundled
+  drafters and the proposal head that `--spec auto --lm-head-draft` loads. What is left holds the KV cache:
+  `--max-context auto` with INT8 KV took 767,040 tokens (8.0 GiB) beside them (the bit-exact artifact's 21.7 GiB left
+  608,960 tokens, 6.4 GiB; 2026-12-06, an RTX 5090 without a display, two lanes, the default 4,096-token prefill
+  chunk). The workspace grows with `--prefill-chunk` (about 0.33 MiB a token on the default 4-bit prompt route), so
+  `--prefill-chunk 16384` leaves 384,384 tokens (bit-exact 225,920); `--a16-activations` leaves 779,584 (621,504). On
+  Dense8, `--a8-activations` and `--expert-a4-activations` also take 205 MiB for 8-bit prompt copies (752,320 and
+  760,640 tokens). `infernix-serve --plan` reports the same context without loading
+  ([Sizing a start without loading](serving.md#sizing-a-start-without-loading)).
 - **RAM (the FP8 artifact).** By default 26.0 GiB for the experts VRAM does not hold and 19.1 GiB for the FP8 n-gram
   table ([experts in RAM](#experts-in-ram)); less with `--expert-ram-mib` or `--ngram-residency volume`.
 - **Disk.** 24.0 GB for the Dense8 artifact (26.0 GB bit-exact, 40.1 GB FP8), and 20.5 GB for the FP8 n-gram volume
@@ -451,7 +457,7 @@ against the engine before 2026-12-06 was not measured.
   against an FP64 oracle. Every expert of a prompt call takes one arithmetic at every width (the block-scaled FP4
   tensor cores' FP32 sums), and the option runs the default's fast paths. On Dense8 its prompt calls also run the wide
   Q8 dense projections and the hyper-connection mixers on `--a8-activations`' 8-bit routes (one int8 code per value,
-  since 2026-12-05), so the 4-bit option is never more precise or slower in prompts than the 8-bit one; `--reproducible`
+  since 2026-12-05; with the attention parents' 205 MiB 8-bit copy, counted by the VRAM sizing), so the 4-bit option is never more precise or slower in prompts than the 8-bit one; `--reproducible`
   keeps them exact, and the bit-exact artifact's BF16 dense projections and mixers have no 8-bit route. With the mixers too (the build before them against the one with them, the same conditions, O N N O, 2026-12-05): pp4096 29,759-29,980 → 30,650-30,731 tok/s (+2.7 %) and pp16384 28,163-28,202 → 28,791-28,834 (+2.2 %), the same as with `--a8-activations` added (30,591-30,683 and 28,741-28,828). With
   the dense projections only (Dense8, INT8 KV, DFlash2 auto, RTX 5090,
   2026-12-05, one build, two runs an arm): prompts pp4096 29,130-29,185 tok/s and pp16384 27,522-27,528, the same as
@@ -476,8 +482,9 @@ against the engine before 2026-12-06 was not measured.
   route 0.0229 against 0.0235), three x terms with two h terms 4.3 % slower (KL 0.0232); a `--fast-path` request for
   either keeps its terms. On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a
   power-of-two scale per 32 values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op
-  level), among them the shared expert's gate/up and down projections and, through an 8-bit copy made at load (about
-  215 MiB of VRAM; Dense8 stores the parent in BF16, which decode and verification keep reading), the attention
+  level), among them the shared expert's gate/up and down projections and, through an 8-bit copy made at load (205 MiB
+  of VRAM, which `--max-context auto` and `infernix-serve --plan` count beside the weights, so the context is ~19,000
+  tokens smaller; Dense8 stores the parent in BF16, which decode and verification keep reading), the attention
   blocks' parent projection; and its hyper-connection mixers' prompt calls with one int8 code per 32 values on int8 tensor cores (RMS
   error 2.3x the 16-bit mixers' at the op level; with the mixers' prefill structure above, pp4096 28,067-28,125 →
   28,669-28,678 tok/s and pp16384 26,562-26,564 → 27,065-27,068, +2.0 % and +1.9 %, 2026-12-05). On Dense8 its prompts

@@ -197,7 +197,7 @@ private:
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
-    std::vector<DeviceBuffer> prompt_q8_; // the prompt_q8 copies' codes and scales
+    DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
 };
 
 } // namespace infernix::models::qwen4_exp::execution

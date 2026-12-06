@@ -8,6 +8,7 @@
 #include "core/weight_view.h"
 #include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/q8_g32.h"
 #include "infernix/ops/screened_head.h"
 #include "models/qwen3_5/load/vision_overlay.h"
 #include "models/registry.h"
@@ -642,6 +643,55 @@ std::uint64_t LoadPlan::pinned_expert_bytes() const {
     // A packed embedding is pinned outside the block.
     const std::uint64_t other = pinned_other_bytes() - (impl_->embedding_in_block ? 0 : impl_->embedding_bytes);
     return pinned > other ? pinned - other : 0;
+}
+
+std::uint64_t LoadPlan::prompt_q8_bytes() const {
+    if (!impl_->options.prompt_q8) { return 0; }
+    const artifact::Reader& reader = *impl_->materialization.source;
+    // The parent object each weight's parts lie in, when they all lie in one.
+    const auto parent = [&](WeightId id) -> std::optional<artifact::ObjectHandle> {
+        const auto& parts = impl_->pending.at(id.index).reference.binding.parts;
+        if (parts.empty()) { return std::nullopt; }
+        for (const auto& part : parts) {
+            if (part.object != parts.front().object) { return std::nullopt; }
+        }
+        return parts.front().object;
+    };
+    const auto format = [&](artifact::ObjectHandle object) {
+        return std::find(impl_->packed_objects.begin(), impl_->packed_objects.end(), object) != impl_->packed_objects.end()
+                   ? QType::BF16_P12
+                   : artifact::parse_format(reader.directory().tensor(object).format);
+    };
+    // As execution::Parameters makes them: only on an artifact whose GDN projections are Q8 (Dense8), one copy per
+    // attention block whose six input projections are one BF16 Contiguous parent with k a multiple of 32, laid out in
+    // one allocation at kPromptQ8Alignment.
+    const auto& layers = impl_->weights.layers;
+    const bool q8_dense = std::any_of(layers.begin(), layers.end(), [&](const BlockWeights& block) {
+        const auto* gdn = std::get_if<GdnWeights>(&block.mixer);
+        if (gdn == nullptr) { return false; }
+        const auto object = parent(gdn->query);
+        return object && format(*object) == QType::Q8_G32_FP16;
+    });
+    if (!q8_dense) { return 0; }
+    std::uint64_t bytes = 0;
+    for (const BlockWeights& block : layers) {
+        const auto* a = std::get_if<AttentionWeights>(&block.mixer);
+        if (a == nullptr) { continue; }
+        const WeightId ids[] = {a->query, a->gate, a->key, a->value, a->index_query, a->index_key};
+        const auto object    = parent(ids[0]);
+        if (!object || std::any_of(std::begin(ids), std::end(ids), [&](WeightId id) { return parent(id) != object; }) ||
+            format(*object) != QType::BF16 ||
+            artifact::parse_layout(reader.directory().tensor(*object).layout) != QuantLayout::Contiguous) {
+            continue;
+        }
+        std::uint64_t rows = 0;
+        for (const WeightId id : ids) { rows += impl_->pending.at(id.index).reference.shape.at(0); }
+        const std::uint64_t k = impl_->pending.at(ids[0].index).reference.shape.at(1);
+        if (k % 32 != 0) { continue; }
+        bytes = (bytes + kPromptQ8Alignment - 1) / kPromptQ8Alignment * kPromptQ8Alignment +
+                ops::q8_g32_bytes(static_cast<std::int32_t>(rows), static_cast<std::int32_t>(k));
+    }
+    return bytes;
 }
 
 void LoadPlan::set_host_reserve(std::uint64_t reserve_bytes, std::uint64_t later_pinned_bytes) {

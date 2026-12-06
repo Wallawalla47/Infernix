@@ -122,13 +122,18 @@ nothing else on it, Windows, 2026-10-31.) Sizes are bytes; `null` marks a quanti
 the options do not have. On that machine a start with the same options reports the same capacity:
 the plan's `kv_tokens` matched the start's `capacity` line on the 27B (222,272 tokens, INT8 KV, two
 lanes) and on Qwen3.8-Flash-Next (524,416), and a context above `max_context` was refused with the
-plan's `error`.
+plan's `error`. On Qwen4-35B-A3B's three artifacts (2026-12-06, the same machine without a display) it
+matched in every configuration checked: on the NVFP4 artifacts the 16-, 8- and 4-bit prompt routes, MTP,
+DFlash2 and no drafter, one, two and eight lanes, prefill chunks of 4,096 and 16,384 tokens, BF16 KV, an
+ablation sidecar with `--dynamic-ablation`, `--vision` and an expert offload, where `max_context` was
+also the context a `--max-context auto` start logged; on the FP8 artifact the same routes, lanes and
+chunks and its RAM layout and n-gram residency options.
 
 | Field | Meaning |
 |---|---|
 | `fits`, `error` | whether a start passes its memory checks now, and otherwise the first check's refusal in the start's words (the dense weights against free VRAM with offloaded experts, the KV capacity's reservation, Qwen3.8-Flash-Next's expert-cache check, the pinned weights against free RAM, an `--expert-ram-mib` the ledger cannot give) |
 | `gpu` | the device's `name` and `total_bytes`, its `free_bytes` now (on Windows with a video-memory budget, the budget less this process's use), and that budget, `budget_bytes`, where Windows reports one |
-| `vram.weights_bytes` | the dense weights' device arena (with offloaded experts everything but the routed experts) |
+| `vram.weights_bytes` | the dense weights' device arena (with offloaded experts everything but the routed experts), and copies the load makes beside it (Qwen4-35B-A3B Dense8 under `--a8-activations` or `--expert-a4-activations`: the attention parents' 8-bit prompt copies, 205 MiB) |
 | `vram.kv_bytes`, `kv_tokens` | the KV cache's payload and token capacity as the start sizes them (Qwen3.8-Flash-Next: the KV at `--max-context`; its pool starts smaller and grows from the expert cache) |
 | `vram.minimum_reservation_bytes` | the least the Program needs beside the weights at these options: persistent state, the smallest KV a start accepts, workspace and CUDA Graph allowance (Qwen3.8-Flash-Next: its fixed allocations) |
 | `vram.bytes_per_page_group`, `page_group_tokens` | Qwen3.5 family: each further 64-token KV page group's bytes, the capacity curve's slope |
