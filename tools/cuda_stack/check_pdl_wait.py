@@ -9,17 +9,18 @@ found the NVFP4 A16 GEMV's activation loads hoisted so, a race the PDL skew buil
 after the wait keeps the compiler from hoisting), and `0a2e3de5` took the qualifier off every
 producer-written input then found.
 
-For every kernel with a wait in the given CUDA objects, `check` lists the global loads before its first
-ACQBULK (LDG, LD, LDGSTS, UTMALDG, UBLKCP) and the kernel parameter each load's address traces back to:
+For every kernel with a wait in the given CUDA objects, `check` lists global loads reachable before
+an executed ACQBULK (LDG, LD, LDGSTS, UTMALDG, UBLKCP) and the kernel parameter each address traces to:
 `p+0x18` is the 64-bit parameter at byte 0x18 of the parameter block, `*p+0x8` an address read from
-memory reached from parameter 0x8, `?` an address the trace could not follow. It compares them with the
+memory reached from parameter 0x8, `?` an address the trace could not follow, and `?control`
+an unsupported control transfer which prevents the check from covering every path. It compares them with the
 allow-list of reviewed origins per kernel; a kernel missing from it may have no load before its wait. A
 new origin fails until it is reviewed: an immutable operand is added with `update`; a producer-written
 one is a race, fixed by loading it after the wait (or dropping its `__restrict__`).
 
+Absolute device calls use CUDA image relocations. In-section relative calls use their encoded target.
 Kernels are keyed by check_cuda_stack.py's stable names (nvcc's per-file ids replaced by the file's
-name). The objects' SASS listings are some 6 GB of text: each is streamed, and only the instructions
-before each function's first wait are kept.
+name). The objects' SASS listings are some 6 GB of text: each is streamed a function at a time.
 
     python tools/cuda_stack/check_pdl_wait.py check (OBJECT... | --objects-file FILE) [--allowlist FILE]
     python tools/cuda_stack/check_pdl_wait.py update (OBJECT... | --objects-file FILE) [--allowlist FILE]
@@ -34,8 +35,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_cuda_stack import stable_name  # noqa: E402
@@ -50,9 +54,11 @@ LOADS = {"LDG", "LD", "LDGSTS", "UTMALDG", "UBLKCP"}
 NO_DESTINATION = {"LDGSTS", "UTMALDG", "UBLKCP", "UTMASTG", "UTMAPF", "ST", "STG", "STS", "STL", "RED", "REDG",
                   "REDUX", "BRA", "BRX", "CALL", "RET", "EXIT", "BAR", "BSSY", "BSYNC", "WARPSYNC", "NOP",
                   "MEMBAR", "FENCE", "ERRBAR", "DEPBAR", "LDGDEPBAR", "ACQBULK", "PREEXIT", "CCTL", "SYNCS"}
-INSTRUCTION = re.compile(r"^\s*/\*[0-9a-f]+\*/\s+(.*?)\s*;")
+INSTRUCTION = re.compile(r"^\s*/\*([0-9a-f]+)\*/\s+(.*?)\s*;")
 REGISTER = re.compile(r"(?<![\w.])(U?R)(\d+)\b")
 CONSTANT = re.compile(r"c\[0x0\]\[(0x[0-9a-f]+)\]")
+RELOCATION_SECTION = re.compile(r"^\.section\s+\.rela\.text\.(\S+)\s+RELA\s*$")
+RELOCATION = re.compile(r"^\s*(0x[0-9a-f]+)\s+(\S+)\s+(R_CUDA_\S+)\s+(0x[0-9a-f]+)\s*$")
 BRACKET = re.compile(r"\[([^\[\]]*)\]")
 
 
@@ -104,87 +110,307 @@ class Instruction:
         return registers, constants
 
 
-def origins(prologue: list[Instruction], at: int, registers: set[str], depth: int = 0) -> set[str]:
-    """Where the address in `registers`, as instruction `at` of a kernel's pre-wait instructions uses it, comes from:
-    the 64-bit kernel parameters it traces back to (`p+0x18`), an address read from memory (`*` before that load's
-    own origins), or `?`."""
-    found: set[str] = set()
-    pending = [(at, register) for register in registers if register not in ("RZ", "URZ")]
-    seen: set[tuple[int, str]] = set()
+def parse_relocations(lines) -> dict[str, dict[int, tuple[str, str, int]]]:
+    """Read relocations within a single CUDA image, keyed by raw function name and instruction address."""
+    relocations: dict[str, dict[int, tuple[str, str, int]]] = {}
+    section = None
+    for line in lines:
+        if line.startswith(".section "):
+            match = RELOCATION_SECTION.match(line)
+            section = relocations.setdefault(match[1], {}) if match else None
+        elif section is not None and (match := RELOCATION.match(line)):
+            address, symbol, kind, addend = match.groups()
+            offset = int(address, 16)
+            section[offset] = (symbol, kind, int(addend, 16)) if offset not in section else ("", "", -1)
+    return relocations
+
+
+class CallContext(NamedTuple):
+    name: str
+    offsets: list[int]
+    by_address: dict[int, int]
+    first: int
+    resume: int | None
+    call_opcode: str | None
+
+
+def has_return_address(node, register, expected, nodes, predecessors, node_relocations):
+    """Every path reaching the return must set this half of the expected return address."""
+    immediate, relocation = expected
+    pending = [node]
+    seen = set()
     while pending:
-        index, register = pending.pop()
-        if (index, register) in seen:
+        index = pending.pop()
+        if index in seen:
             continue
-        seen.add((index, register))
-        writer = index - 1
-        while writer >= 0 and register not in prologue[writer].written():
-            writer -= 1
-        if writer < 0:
-            continue  # a special register or a value the kernel did not compute from memory
-        instruction = prologue[writer]
-        if instruction.predicated:
-            pending.append((writer, register))  # an earlier definition may be the one in effect
-        if instruction.base in LOADS:
-            if depth < 3:
-                found |= {"*" + origin for origin in
-                          origins(prologue, writer, instruction.address_registers(), depth + 1) or {"?"}}
+        seen.add(index)
+        if index == 0 or not predecessors[index]:
+            return False
+        for writer in predecessors[index]:
+            ins = nodes[writer]
+            if register in ins.written():
+                if (ins.opcode != "MOV" or ins.operands != [register, immediate]
+                        or node_relocations[writer] != relocation):
+                    return False
+                if not ins.predicated:
+                    continue
+            pending.append(writer)
+    return True
+
+
+def prewait_graph(instructions, addresses, function="", relocations=None, functions=None):
+    """Build reachable pre-wait edges, with a separate instruction context for each call site."""
+    relocations = relocations or {}
+    functions = functions or {}
+    nodes = []
+    predecessors = []
+    contexts = []
+    node_relocations = []
+    returns = []
+    reachable = set()
+    unresolved = False
+
+    def add_context(name, body, offsets, resume=None, call_opcode=None):
+        first = len(nodes)
+        nodes.extend(body)
+        entries = relocations.get(name, {})
+        node_relocations.extend(entries.get(offset) for offset in offsets)
+        predecessors.extend(set() for _ in body)
+        context = CallContext(name, offsets, {offset: first + i for i, offset in enumerate(offsets)},
+                              first, resume, call_opcode)
+        contexts.extend([context] * len(body))
+        return first
+
+    pending = [add_context(function, instructions, addresses)] if instructions else []
+    while pending:
+        node = pending.pop()
+        if node in reachable:
+            continue
+        reachable.add(node)
+        name, offsets, by_address, first, resume, call_opcode = contexts[node]
+        index = node - first
+        ins = nodes[node]
+        address = offsets[index]
+        fallthrough = index + 1 < len(offsets)
+        successors = set()
+        if ins.base in (WAIT, "EXIT"):
+            fallthrough = fallthrough and ins.predicated
+        elif ins.base == "RET":
+            match = re.fullmatch(r"R([0-9]+) 0x0", ins.operands[0]) if len(ins.operands) == 1 else None
+            if resume is not None and match and ins.opcode == call_opcode.replace("CALL", "RET").replace("NOINC", "NODEC"):
+                successors.add(resume)
+                returns.append((node, resume, call_opcode, int(match[1])))
             else:
+                unresolved = True
+            fallthrough = fallthrough and ins.predicated
+        elif ins.base == "BRA":
+            # BRA.U and BRA can carry a predicate operand in addition to the instruction predicate.
+            target = ins.operands[-1] if ins.operands else ""
+            if re.fullmatch(r"0x[0-9a-f]+", target) and int(target, 16) in by_address:
+                successors.add(by_address[int(target, 16)])
+            else:
+                unresolved = True
+            fallthrough = fallthrough and (ins.predicated or len(ins.operands) > 1)
+        elif ins.base in ("BRX", "JMX", "JMP", "CALL", "JCAL"):
+            if resume is None and fallthrough and offsets[index + 1] == address + 16:
+                relocation = node_relocations[node]
+                if ins.opcode == "CALL.ABS.NOINC" and relocation is not None:
+                    target, kind, addend = relocation
+                    if kind == "R_CUDA_ABS55_16_34" and addend == 0 and target in functions:
+                        callee, callee_offsets = functions[target]
+                        if callee and callee_offsets[0] == 0:
+                            successors.add(add_context(target, callee, callee_offsets, node + 1, ins.opcode))
+                elif ins.opcode == "CALL.REL.NOINC" and relocation is None and len(ins.operands) == 1:
+                    target = ins.operands[0]
+                    if re.fullmatch(r"0x[0-9a-f]+", target) and int(target, 16) in by_address:
+                        # For an in-section call the instruction operand is already the callee address.
+                        entry = by_address[int(target, 16)] - first
+                        successors.add(add_context(name, instructions, offsets, node + 1, ins.opcode) + entry)
+            if not successors:
+                unresolved = True
+            fallthrough = fallthrough and ins.predicated
+        if fallthrough:
+            successors.add(node + 1)
+        for successor in successors:
+            predecessors[successor].add(node)
+            if successor not in reachable:
+                pending.append(successor)
+    # Check after the traversal so loops and alternate entries cannot bypass return-address setup.
+    for node, resume, opcode, low in returns:
+        caller = contexts[resume]
+        address = caller.offsets[resume - caller.first]
+        if opcode == "CALL.ABS.NOINC" and low % 2 == 0:
+            checks = [(f"R{low}", ("0x0", (caller.name, "R_CUDA_ABS32_LO_32", address))),
+                      (f"R{low + 1}", ("0x0", (caller.name, "R_CUDA_ABS32_HI_32", address)))]
+        elif opcode == "CALL.REL.NOINC":
+            checks = [(f"R{low}", (hex(address), None))]
+        else:
+            unresolved = True
+            continue
+        if any(not has_return_address(node, reg, expected, nodes, predecessors, node_relocations)
+               for reg, expected in checks):
+            unresolved = True
+    return nodes, reachable, predecessors, unresolved
+
+
+def prewait_loads(instructions, addresses, function="", relocations=None, functions=None) -> set[str]:
+    """Origins of all global loads reachable on a path that has not executed a wait."""
+    instructions, reachable, predecessors, unresolved = prewait_graph(
+        instructions, addresses, function, relocations, functions)
+    written = {index: instructions[index].written() for index in reachable}
+
+    @lru_cache(maxsize=None)
+    def origins(at: int, registers: tuple[str, ...], depth: int = 0) -> frozenset[str]:
+        """Trace an address backwards through all reachable definitions on pre-wait paths."""
+        found: set[str] = set()
+        pending = [(at, register) for register in registers if register not in ("RZ", "URZ")]
+        seen: set[tuple[int, str]] = set()
+        while pending:
+            index, register = pending.pop()
+            if (index, register) in seen:
+                continue
+            seen.add((index, register))
+            if not predecessors[index] or index == 0:
                 found.add("?")
-            continue
-        if instruction.base in ("LDC", "LDCU", "ULDC"):
-            # A 64-bit parameter is a pointer; a 32-bit constant feeds an index or one half of a split pointer,
-            # which the trace does not follow.
-            if instruction.width() == 2:
-                found |= {f"p+{int(offset, 16) - PARAMETER_BASE:#x}"
-                          for offset in CONSTANT.findall(" ".join(instruction.operands[1:]))
-                          if int(offset, 16) >= PARAMETER_BASE}
-            continue
-        registers, constants = instruction.pointer_sources()
-        # A 64-bit constant operand (IMAD.WIDE R2, R3, 0x2, c[0x0][0x388]) is the parameter itself.
-        found |= {f"p+{offset - PARAMETER_BASE:#x}" for offset in constants if offset >= PARAMETER_BASE}
-        pending.extend((writer, source) for source in registers)
+            for writer in predecessors[index]:
+                ins = instructions[writer]
+                if register not in written[writer]:
+                    pending.append((writer, register))
+                    continue
+                if ins.predicated:
+                    pending.append((writer, register))  # the previous definition may still be in effect
+                if ins.base in LOADS:
+                    if depth < 3:
+                        address = tuple(sorted(ins.address_registers()))
+                        found |= {"*" + origin for origin in origins(writer, address, depth + 1) or {"?"}}
+                    else:
+                        found.add("?")
+                    continue
+                if ins.base in ("LDC", "LDCU", "ULDC"):
+                    offsets = CONSTANT.findall(" ".join(ins.operands[1:])) if ins.width() == 2 else []
+                    found |= {f"p+{int(offset, 16) - PARAMETER_BASE:#x}"
+                              for offset in offsets if int(offset, 16) >= PARAMETER_BASE} or {"?"}
+                    continue
+                sources, constants = ins.pointer_sources()
+                parameters = {f"p+{offset - PARAMETER_BASE:#x}" for offset in constants if offset >= PARAMETER_BASE}
+                found.update(parameters)
+                pending.extend((writer, source) for source in sources)
+                if not sources and not parameters:
+                    found.add("?")
+        return frozenset(found)
+
+    found: set[str] = {"?control"} if unresolved else set()
+    for index in sorted(reachable):
+        ins = instructions[index]
+        if ins.base in LOADS:
+            found |= origins(index, tuple(sorted(ins.address_registers()))) or {"?"}
+    # Break the recursive cached closure's cycle before processing the next kernel.
+    origins.cache_clear()
+    del origins
     return found
 
 
-def prewait_loads(prologue: list[Instruction]) -> set[str]:
-    """The origins of every global load in a kernel's instructions before its first wait."""
-    found: set[str] = set()
-    for index, instruction in enumerate(prologue):
-        if instruction.base in LOADS:
-            found |= origins(prologue, index, instruction.address_registers()) or {"?"}
-    return found
-
-
-def parse_listing(lines) -> dict[str, set[str]]:
-    """Kernel name -> its pre-wait load origins, for every function of a `cuobjdump -sass` listing with a wait."""
+def parse_listing(lines, relocations=None, entries=None, waiting_helpers=None) -> dict[str, set[str]]:
+    """Kernel name -> pre-wait origins. Relocations, when present, belong to this single CUDA image."""
     kernels: dict[str, set[str]] = {}
-    name, prologue = None, []
+    name, addresses, instructions = None, [], []
+    has_wait = False
+    functions = {}
+    deferred = []
+    waits = set()
+    targets = {symbol for entries in (relocations or {}).values() for symbol, kind, _ in entries.values()
+               if kind == "R_CUDA_ABS55_16_34"}
+
+    def finish() -> None:
+        if name in targets:
+            functions[name] = (instructions, addresses)
+        if has_wait:
+            waits.add(name)
+            if (waiting_helpers is not None and any(ins.base == "RET" for ins in instructions)
+                    and not any(ins.base == "EXIT" for ins in instructions)):
+                waiting_helpers.add(stable_name(name))
+        if name is None or (entries is not None and name not in entries):
+            return
+        if relocations and name in relocations:
+            deferred.append((name, instructions, addresses))
+        elif has_wait:
+            kernels.setdefault(stable_name(name), set()).update(prewait_loads(instructions, addresses))
+
     for line in lines:
         if "Function :" in line:
-            name, prologue = stable_name(line.split("Function :", 1)[1].strip()), []
+            finish()
+            name = line.split("Function :", 1)[1].strip()
+            addresses, instructions, has_wait = [], [], False
+        elif name is not None and (match := INSTRUCTION.match(line)):
+            addresses.append(int(match.group(1), 16))
+            ins = Instruction(match.group(2))
+            instructions.append(ins)
+            has_wait = has_wait or ins.base == WAIT
+    finish()
+    if entries is not None:
+        # A kernel can delegate its only wait to a separate function in a relocatable image.
+        callers = [(name, target) for name, records in relocations.items()
+                   for target, kind, addend in records.values()
+                   if kind == "R_CUDA_ABS55_16_34" and addend == 0]
+        while True:
+            waiting_callers = {name for name, target in callers if target in waits}
+            if waiting_callers <= waits:
+                break
+            waits.update(waiting_callers)
+    for name, instructions, addresses in deferred:
+        if name not in waits:
             continue
-        if name is None:
-            continue
-        if WAIT not in line:
-            prologue.append(line)  # parsed only if the function waits
-            continue
-        match = INSTRUCTION.match(line)
-        if not match or match.group(1).split()[-1] != WAIT:
-            prologue.append(line)
-            continue
-        instructions = [Instruction(m.group(1)) for m in map(INSTRUCTION.match, prologue) if m]
-        kernels.setdefault(name, set()).update(prewait_loads(instructions))
-        name, prologue = None, []  # the rest of the function is after its wait
+        origins = prewait_loads(instructions, addresses, name, relocations, functions)
+        kernels.setdefault(stable_name(name), set()).update(origins)
     return kernels
+
+
+def dump_listing(cuobjdump: str, option: str, path: str, parser):
+    with subprocess.Popen([cuobjdump, option, path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, errors="replace") as process:
+        result = parser(process.stdout)
+    if process.returncode != 0:
+        raise SystemExit(f"cuobjdump {option} failed on {path}")
+    return result
+
+
+def parse_entries(lines) -> set[str] | None:
+    """Read the entry-point flags when a wait may live in an out-of-line device function."""
+    entries = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) == 4 and fields[0] == "STT_FUNC" and fields[2] == "STO_ENTRY":
+            entries.add(fields[3])
+    return entries or None
 
 
 def object_loads(job: tuple[str, str]) -> dict[str, list[str]]:
     cuobjdump, path = job
-    with subprocess.Popen([cuobjdump, "-sass", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          text=True, errors="replace") as process:
-        kernels = parse_listing(process.stdout)
-    if process.returncode != 0:
-        raise SystemExit(f"cuobjdump -sass failed on {path}")
+    waiting_helpers = set()
+    kernels = dump_listing(cuobjdump, "-sass", path,
+                           lambda lines: parse_listing(lines, waiting_helpers=waiting_helpers))
+    if waiting_helpers or any("?control" in origins for origins in kernels.values()):
+        # Match relocations and disassembly within each image, even when a host object embeds several.
+        with tempfile.TemporaryDirectory() as directory:
+            executable = shutil.which(cuobjdump) or cuobjdump
+            if Path(executable).exists():
+                executable = str(Path(executable).resolve())
+            subprocess.run([executable, "-xelf", "all", str(Path(path).resolve())], cwd=directory,
+                           stdout=subprocess.DEVNULL, check=True)
+            images = sorted(Path(directory).glob("*.cubin"))
+            if images:
+                resolved = {}
+                for image in images:
+                    relocations = dump_listing(cuobjdump, "-elf", str(image), parse_relocations)
+                    entries = None
+                    if waiting_helpers:
+                        entries = dump_listing(cuobjdump, "-symbols", str(image), parse_entries)
+                    image_kernels = dump_listing(cuobjdump, "-sass", str(image),
+                                                 lambda lines: parse_listing(lines, relocations, entries))
+                    for name, origins in image_kernels.items():
+                        resolved.setdefault(name, set()).update(origins)
+                if kernels.keys() - waiting_helpers <= resolved.keys():
+                    kernels = resolved
     return {name: sorted(found) for name, found in kernels.items()}
 
 
@@ -207,7 +433,7 @@ def format_allowlist(listed: dict[str, list[str]]) -> str:
 def check(kernels: dict[str, list[str]], allowed: dict[str, list[str]]) -> list[str]:
     failures = []
     for name, found in sorted(kernels.items()):
-        new = sorted(set(found) - set(allowed.get(name, [])))
+        new = sorted((set(found) - set(allowed.get(name, []))) | (set(found) & {"?control"}))
         if new:
             failures.append(f"{name}: loads before its PDL wait from {', '.join(new)} (allowed: "
                             f"{', '.join(allowed.get(name, [])) or 'none'})")
@@ -238,6 +464,8 @@ def main() -> int:
                          "recognised, so nothing was checked")
     listed = {name: found for name, found in kernels.items() if found}
     if args.command == "update":
+        if any("?control" in found for found in kernels.values()):
+            raise SystemExit("unresolved pre-wait control flow: cannot safely update the allow-list")
         args.allowlist.write_text(format_allowlist(listed), encoding="utf-8")
         print(f"{len(listed)} of {len(kernels)} waiting kernels load before their wait; wrote {args.allowlist}")
         return 0
@@ -248,6 +476,9 @@ def main() -> int:
     print(f"{len(kernels)} waiting kernels in {len(objects)} objects checked, {len(listed)} load before their wait, "
           f"{len(failures)} from an origin not reviewed")
     if failures:
+        if any("?control" in found for found in kernels.values()):
+            print("An unresolved control transfer prevents auditing all pre-wait paths; inspect it before updating "
+                  "the allow-list.", file=sys.stderr)
         print("A load before a PDL wait reads a new parameter: if it is a producer's output, load it after the wait "
               "(and drop its __restrict__); if it is immutable, after review run "
               "`python tools/cuda_stack/check_pdl_wait.py update ...`.", file=sys.stderr)
