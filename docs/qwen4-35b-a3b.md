@@ -409,7 +409,9 @@ since, which the wall clock includes), not with `dflash2-rows`.
   artifacts: the routed experts' prompt calls on `expert-a4-residual`'s two A4 terms in place of the 16-bit default
   (above). On Dense8 also the wide Q8 dense projections of prompt calls with one int8 code per value under a
   power-of-two scale per 32 values, in place of `q8-dual-int8`'s two (RMS error 2-3.3x the exact route's at the op
-  level), and its hyper-connection mixers' prompt calls with one int8 code per 32 values on int8 tensor cores (RMS
+  level), among them the shared expert's gate/up and down projections and, through an 8-bit copy made at load (about
+  215 MiB of VRAM; Dense8 stores the parent in BF16, which decode and verification keep reading), the attention
+  blocks' parent projection; and its hyper-connection mixers' prompt calls with one int8 code per 32 values on int8 tensor cores (RMS
   error 2.3x the 16-bit mixers' at the op level; with the mixers' prefill structure above, pp4096 28,067-28,125 →
   28,669-28,678 tok/s and pp16384 26,562-26,564 → 27,065-27,068, +2.0 % and +1.9 %, 2026-12-05). On Dense8 its prompts
   read pp4096 27,672-27,683 tok/s and pp16384 26,121-26,137 against the default's 21,840-21,846 and 20,971-20,987
