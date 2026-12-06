@@ -16,9 +16,12 @@ a cross-check. --wsl runs the engine in WSL (Basalt's measured platform): BIN an
 the base and work paths are translated from Windows drive paths.
 
 --first-token-stride S: instead, every S-th scored position p of a chunk (n_ctx/2, n_ctx/2 + S, ...) as its own
-request: the chunk's tokens 0..p as a prompt and row p scored (score=p, Basalt's stream scoring), which is the row of a
-first token after a cold prefill. Basalt's prompt path writes no logits (it reads a prompt's last token through a
-decode window), so this is the nearest it has to a prompt-path row. Pass --prompt-cache 0 among the engine arguments
+request: the chunk's tokens 0..p+1 sent with score=p (Basalt's stream scoring) and the dumped row of position p kept,
+which is the row of a first token after a cold prefill. Basalt's prompt path writes no logits (it reads a prompt's last
+tokens through a decode window), so this is the nearest it has to a prompt-path row. The rows are position p's, not a
+neighbor's: on Inkling 2 (2026-11-29, 611 chunks, every 16th position) their mean KLD against the reference rows at
+the same positions was 0.00998, beside Basalt's decode rows' 0.01048, where a row one position off would differ by
+whole nats. Pass --prompt-cache 0 among the engine arguments
 so no request reuses an earlier one's prefix; the rows go to infernix-certify llama-rows --stride S.
 """
 
