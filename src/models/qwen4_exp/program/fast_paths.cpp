@@ -667,9 +667,10 @@ constexpr std::array kQualified{
     // 2026-12-06 rounds of eight rows draft too where their 16-column calls keep the fork route (the exclusive expert
     // layout: eight lanes 6.9 % less time than plain rounds of eight). Its offloaded rounds of five to eight rows
     // verify past 8 columns on other kernels of the same precision, so greedy output there is not plain decoding's
-    // (2026-12-06, 16 x (512 + 256), INT8 KV: other tokens on 16 of 16 segments at six lanes and 15 at seven, six
-    // lanes against seven on 13, plain decoding the same at six and seven lanes on all 16; coherent near-tie
-    // choices; eight rows not measured).
+    // (2026-12-06, 16 x (512 + 256), INT8 KV: against decoding without the path, other tokens on 16 of 16 segments
+    // at six lanes and 15 at seven, six lanes against seven on 13, decoding without it the same at six and seven lanes
+    // on all 16; coherent near-tie choices; rounds of eight rows against plain decoding 14 of 16, plain the same at
+    // six and eight lanes on all 16).
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},

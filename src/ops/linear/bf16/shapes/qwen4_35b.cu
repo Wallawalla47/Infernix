@@ -47,9 +47,10 @@ Bf16Launch select_bf16_n9856_k2048(std::int32_t tokens) {
 }
 
 // The per-layer embedding's key and value rows [10240, 2048] (every layer's in one call a round): the QSA parent's
-// schedules. On the runtime-shape route its calls of 9-64 columns took the chain kernel, 74.3 / 78.4 / 88.7 / 98.9 /
-// 109.2 us at T = 9 / 10 / 12 / 14 / 16 against the skinny GEMV's 29.3-35.4 (bf16_flash_next_sweep --decode-only,
-// RTX 5090, 2026-12-06).
+// schedules. The runtime-shape route it took before (the chain kernel to 64 columns, the GEMM past) against these, us
+// at T = 9 / 16 / 64 / 65 / 128 / 129 / 512 / 4,096: 72.3 / 111.1 / 426.6 / 246.9 / 264.8 / 356.9 / 903.8 / 6,623.4
+// -> 31.4 / 31.4 / 31.3 / 33.4 / 33.4 / 51.8 / 103.0 / 791.7 (bf16_flash_next_sweep, RTX 5090, 2026-12-06). Past 8
+// columns, prompts included, a column's bits differ from that route's (the tiles' K order).
 Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens) { return select_bf16_n9856_k2048(tokens); }
 
 Bf16Launch select_bf16_n64_k2048(std::int32_t tokens) {
