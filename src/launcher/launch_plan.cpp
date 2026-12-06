@@ -221,7 +221,17 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
         for (const std::string& flag : removed) { list += (list.empty() ? "" : ", ") + flag; }
         warnings.push_back("set by the launcher, so removed: " + list);
     }
-    const std::vector<std::string> unsupported = strip_unsupported_options(args, model, takes);
+    // An offload option on a model whose experts would stay resident (Qwen4-35B-A3B's NVFP4 artifacts) keeps them
+    // offloaded, which refuses --max-context auto: the strip below drops it, said here as what it is.
+    const bool offloaded_auto = context_auto(args) && supports_context_auto(model) && !supports_context_auto(model, args);
+    std::vector<std::string> unsupported = strip_unsupported_options(args, model, takes);
+    if (offloaded_auto) {
+        std::erase(unsupported, std::string("--max-context"));
+        warnings.push_back("--max-context auto is left out: the expert offload options (--expert-ram-mib N, --expert-csf, "
+                           "--expert-stripe, --expert-tail-skip) keep " + model.family_label +
+                           "'s routed experts offloaded, which share the VRAM with the KV cache; infernix-serve's default "
+                           "context (8192) applies unless --max-context N is given (Will it fit? reports the largest)");
+    }
     if (!unsupported.empty()) {
         std::string list;
         for (const std::string& flag : unsupported) { list += (list.empty() ? "" : ", ") + flag; }

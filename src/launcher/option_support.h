@@ -36,8 +36,13 @@ enum class ModelKind {
 // The --spec values this model takes (off and auto always; each drafter it bundles or, on Flash-Next, can be given).
 [[nodiscard]] std::vector<std::string> spec_values(const ScannedModel& model);
 
-// Whether this model takes --max-context auto (offloaded experts share the VRAM the KV pool would take).
-[[nodiscard]] bool supports_context_auto(const ScannedModel& model);
+// Whether an option keeps a model's routed experts offloaded where they would otherwise stay resident (Qwen4-35B-A3B's
+// NVFP4 artifacts): --expert-csf, a non-zero --expert-tail-skip, --expert-stripe or an --expert-ram-mib size.
+[[nodiscard]] bool keeps_experts_offloaded(const Args& args);
+
+// Whether this model, with these launch parameters, takes --max-context auto: offloaded experts (an offloaded model, or
+// keeps_experts_offloaded) share the VRAM the KV pool would take, so infernix-serve refuses it there.
+[[nodiscard]] bool supports_context_auto(const ScannedModel& model, const Args& args = {});
 
 // Removes every option this model does not take, and a --spec or --max-context value it refuses (the server's default
 // then applies). Returns the removed options, each once and in order.

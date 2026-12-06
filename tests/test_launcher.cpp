@@ -511,8 +511,14 @@ void test_library() {
                   "the 35B offers its bundled drafters");
             check(supports_option(q35_model, "--expert-a4-activations"),
                   "the 35B offers its checkpoint's W4A4 experts as an opt-in");
-            check(!supports_option(q35_model, "--a16-activations"),
-                  "the 35B does not offer --a16-activations (its experts already run 16-bit by default)");
+            check(supports_option(q35_model, "--a16-activations"),
+                  "the NVFP4 35B offers --a16-activations (its prompt experts run three A4 terms by default)");
+            Args saved_a16 = q35_args;
+            saved_a16.emplace_back("--a16-activations");
+            const std::vector<std::string> a16_removed = strip_unsupported_options(saved_a16, q35_model);
+            check(has_flag(saved_a16, "--a16-activations") &&
+                      std::find(a16_removed.begin(), a16_removed.end(), "--a16-activations") == a16_removed.end(),
+                  "a saved --a16-activations reaches the NVFP4 35B's launch");
             check(supports_option(q35_model, "--a8-activations"),
                   "the Dense8 35B offers --a8-activations (its two-term prompt experts and one-limb Q8 dense)");
             ScannedModel bitexact = q35_model;
@@ -523,6 +529,28 @@ void test_library() {
                   "the bit-exact 35B offers --a8-activations (its prompt experts on two A4 terms)");
             check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
                   "the 35B takes the Qwen4Exp options");
+            // An expert offload option keeps the resident 35B's experts offloaded, where the server refuses --max-context
+            // auto: the launch drops it (the server's default context applies) instead of failing; the options that
+            // ask for nothing keep it.
+            for (const Args& extra : std::vector<Args>{{"--expert-ram-mib", "20000"},
+                                                       {"--expert-csf"},
+                                                       {"--expert-stripe", "Z:/stripe"},
+                                                       {"--expert-tail-skip", "2"}}) {
+                Args offloaded = q35_args;
+                offloaded.insert(offloaded.end(), extra.begin(), extra.end());
+                const std::vector<std::string> dropped = strip_unsupported_options(offloaded, q35_model);
+                check(keeps_experts_offloaded(offloaded) && !supports_context_auto(q35_model, offloaded) &&
+                          !has_flag(offloaded, "--max-context") && has_flag(offloaded, extra.front()) &&
+                          dropped == std::vector<std::string>{"--max-context"},
+                      ("an offloaded 35B (" + extra.front() + ") leaves out --max-context auto and keeps the option").c_str());
+            }
+            for (const Args& extra : std::vector<Args>{{"--expert-ram-mib", "auto"}, {"--expert-tail-skip", "0"}}) {
+                Args resident = q35_args;
+                resident.insert(resident.end(), extra.begin(), extra.end());
+                check(!keeps_experts_offloaded(resident) && strip_unsupported_options(resident, q35_model).empty() &&
+                          contains(resident, {"--max-context", "auto"}),
+                      ("the 35B keeps --max-context auto with " + extra.front() + " " + extra.back()).c_str());
+            }
         }
         // The official FP8 checkpoint's artifact: its block-FP8 routed experts (most of its parameters) do not fit the
         // card beside the dense weights, so they are offloaded as Flash-Next's, with Flash-Next's fixed context.
