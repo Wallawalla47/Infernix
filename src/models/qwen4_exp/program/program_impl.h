@@ -6316,6 +6316,13 @@ private:
             const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
             fb.lossless_keys      = *std::max_element(positions, positions + cols) + 1;
         }
+        // An eager call (prefill chunk, forced tokens) bounds its columns' contexts by the staged positions, which
+        // sizes the QSA selection's score rows. Decode and verification rounds are graph calls whose replays stage new
+        // positions, so they keep the max_context bound.
+        if (!decode_round && verify == nullptr) {
+            const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
+            fb.context_bound      = *std::max_element(positions, positions + cols) + 1;
+        }
         Tensor logits = head_logits(logit_columns);
         forward_->run(fb, logits);
         round_logits(logit_columns, device_.stream);

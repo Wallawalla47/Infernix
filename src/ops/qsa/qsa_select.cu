@@ -57,12 +57,13 @@ constexpr int kSliceBlocks       = 4096; // selection: blocks per CTA at the lar
 constexpr int kWalkBatch         = 4;    // 128-score chunks each warp keeps in flight
 static_assert(kScoreBins == 4 * kSelectThreads, "find_score_bin gives each thread four bins");
 
+// A group is at most kMaxGroupTiles tiles (4,096 columns of one 4,096-column prompt row: one launch pair a chunk).
+constexpr int kMaxGroupTiles = 256;
 struct ScoreTiles {
     std::int32_t count = 0;
-    std::uint8_t first[kQsaSelectGroupColumns];   // first column, counted from the group's first
-    std::uint8_t columns[kQsaSelectGroupColumns]; // 1..kScoreTileColumns, all of one row
+    std::uint16_t first[kMaxGroupTiles];  // first column, counted from the group's first
+    std::uint8_t columns[kMaxGroupTiles]; // 1..kScoreTileColumns, all of one row
 };
-static_assert(kQsaSelectGroupColumns <= 256, "ScoreTiles stores group-relative columns in bytes");
 
 // ------------------------------------------------------------------------------------- scoring
 
@@ -793,6 +794,11 @@ __global__ void __launch_bounds__(kSelectThreads)
     __syncthreads();
     score_histogram(column, slice_begin(n, slice, slices), slice_begin(n, slice + 1, slices), hist);
     __syncthreads();
+    if (slices == 1) { // the CTA's histogram is the column's: no global histogram, arrival or clear
+        select_from_histogram(column, n, top_blocks, dynamic_smem, selected + static_cast<std::size_t>(t) * top_blocks, sh);
+        if (threadIdx.x == 0) { counts[t] = top_blocks; }
+        return;
+    }
     unsigned* column_hist = histograms + static_cast<std::size_t>(c) * kScoreBins;
     for (int i = static_cast<int>(threadIdx.x); i < kScoreBins; i += kSelectThreads) {
         if (hist[i] != 0) { atomicAdd(column_hist + i, hist[i]); }
@@ -829,34 +835,65 @@ int multiprocessors() {
     return count;
 }
 
+// Scratch: the FP32 scores of a group of columns (one row of `stride` floats each) and the selection state of
+// the groups that split a column across CTAs (at most kQsaSelectGroupColumns columns, see qsa_select).
+// The scores region holds the larger of kQsaSelectGroupColumns columns and kScoreBudgetBytes of rows at
+// max_context's stride: a call whose positions are bounded (QsaBatch::context_bound) has a shorter stride and so
+// a larger group in the same region.
+constexpr std::size_t kScoreBudgetBytes = std::size_t{32} << 20;
+
 struct Layout {
-    std::int32_t group  = 0; // columns per score pass
-    std::int32_t stride = 0; // floats per column score row
+    std::int32_t state_columns = 0; // columns the state covers
     std::size_t scores = 0, state = 0, total = 0;
 };
 
+std::int32_t score_stride(const QsaGeometry& g, std::int32_t context) {
+    return (context / g.ratio + 1 + 31) / 32 * 32;
+}
+
 Layout layout(const QsaGeometry& g, std::int32_t columns, std::int32_t max_context) {
     Layout l;
-    l.group  = std::min(columns, kQsaSelectGroupColumns);
-    l.stride = (max_context / g.ratio + 1 + 31) / 32 * 32;
-    l.scores = align256(sizeof(float) * static_cast<std::size_t>(l.group) * l.stride);
+    l.state_columns        = std::min(columns, kQsaSelectGroupColumns);
+    const std::size_t row  = sizeof(float) * static_cast<std::size_t>(score_stride(g, max_context));
+    l.scores = align256(std::max(row * static_cast<std::size_t>(l.state_columns),
+                                 std::min(row * static_cast<std::size_t>(columns), kScoreBudgetBytes)));
     // One arrival counter per column, then kScoreBins histogram words per column.
-    l.state = align256(sizeof(std::uint32_t) * static_cast<std::size_t>(l.group) * (1 + kScoreBins));
+    l.state = align256(sizeof(std::uint32_t) * static_cast<std::size_t>(l.state_columns) * (1 + kScoreBins));
     l.total = l.scores + l.state;
     return l;
 }
 
-ScoreTiles score_tiles(std::int32_t begin, std::int32_t columns, std::int32_t width) {
+// What a call scores per group: the rows' stride, from the positions' bound when the host gives one, and the columns
+// a group holds (the scores region at that stride).
+struct CallPlan {
+    std::int32_t context = 0, stride = 0, capacity = 0;
+};
+
+CallPlan plan_call(const QsaGeometry& g, const Layout& l, std::int32_t columns, std::int32_t max_context,
+                   std::int32_t context_bound) {
+    CallPlan p;
+    p.context  = context_bound > 0 ? std::min(context_bound, max_context) : max_context;
+    p.stride   = score_stride(g, p.context);
+    p.capacity = static_cast<std::int32_t>(
+        std::min<std::size_t>(static_cast<std::size_t>(columns), l.scores / (sizeof(float) * static_cast<std::size_t>(p.stride))));
+    return p;
+}
+
+// The tiles of the group starting at column `begin`: at most `limit` columns and kMaxGroupTiles tiles; `covered`
+// receives the columns they hold.
+ScoreTiles score_tiles(std::int32_t begin, std::int32_t limit, std::int32_t width, std::int32_t& covered) {
     ScoreTiles tiles;
-    for (std::int32_t c = 0; c < columns;) {
+    std::int32_t c = 0;
+    while (c < limit && tiles.count < kMaxGroupTiles) {
         const std::int32_t t       = begin + c;
         const std::int32_t row_end = (t / width + 1) * width;
-        const std::int32_t n       = std::min({kScoreTileColumns, columns - c, row_end - t});
-        tiles.first[tiles.count]   = static_cast<std::uint8_t>(c);
+        const std::int32_t n       = std::min({kScoreTileColumns, limit - c, row_end - t});
+        tiles.first[tiles.count]   = static_cast<std::uint16_t>(c);
         tiles.columns[tiles.count] = static_cast<std::uint8_t>(n);
         ++tiles.count;
         c += n;
     }
+    covered = c;
     return tiles;
 }
 
@@ -890,8 +927,18 @@ std::size_t qsa_select_scratch_bytes(const QsaGeometry& geometry, std::int32_t c
     return layout(geometry, columns, max_context).total;
 }
 
-QsaSelectScores qsa_select_scores(const void* scratch, const QsaGeometry& geometry, std::int32_t max_context) {
-    return {static_cast<const float*>(scratch), layout(geometry, 1, max_context).stride};
+QsaSelectScores qsa_select_scores(const void* scratch, const QsaGeometry& geometry, std::int32_t max_context,
+                                  const QsaBatch& batch) {
+    const std::int32_t columns = batch.batch * batch.width;
+    const Layout l             = layout(geometry, columns, max_context);
+    const CallPlan plan        = plan_call(geometry, l, columns, max_context, batch.context_bound);
+    std::int32_t begin = 0, covered = 0, last = 0;
+    while (begin < columns) {
+        last = begin;
+        (void)score_tiles(begin, std::min(plan.capacity, columns - begin), batch.width, covered);
+        begin += covered;
+    }
+    return {static_cast<const float*>(scratch), plan.stride, last};
 }
 
 void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatch& batch,
@@ -910,18 +957,22 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 pooled_pages.ne[0] == kIndexDim / geometry.ratio,
             "pooled pages must be the layer's BF16 plane");
     require(output.selected != nullptr && output.counts != nullptr, "selection outputs are missing");
+    require(batch.context_bound >= 0, "context_bound is negative");
     const Layout l = layout(geometry, columns, max_context);
     require(scratch != nullptr && scratch_bytes >= l.total, "scratch is too small");
+    const CallPlan plan = plan_call(geometry, l, columns, max_context, batch.context_bound);
 
     const std::int32_t top_blocks = geometry.budget / geometry.ratio;
-    const std::int32_t max_blocks = max_context / geometry.ratio;
+    // Blocks of the longest column (every column's position + 1 is at most plan.context): the grids and the
+    // selection's bitmap are sized by them.
+    const std::int32_t max_blocks = plan.context / geometry.ratio;
     auto* base                    = static_cast<unsigned char*>(scratch);
     auto* scores                  = reinterpret_cast<float*>(base);
     auto* state                   = reinterpret_cast<std::uint32_t*>(base + l.scores);
     auto* arrivals                = state;
-    auto* histograms              = state + l.group;
-    // The score kernel zeroes the arrival counters and the histograms.
-    const int clear_words = l.group * (1 + kScoreBins);
+    auto* histograms              = state + l.state_columns;
+    // The score kernel zeroes the arrival counters and the histograms of a group whose columns split across CTAs.
+    const int clear_words = l.state_columns * (1 + kScoreBins);
 
     // Dynamic shared memory: candidates (aliasing the histogram) and the column bitmap.
     const std::size_t smem = kCandidateBytes + sizeof(unsigned) * 4 * static_cast<std::size_t>(ceil_div(max_blocks + 1, 128));
@@ -941,9 +992,16 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
     const bool wide = batch.width >= kWideMinWidth && geometry.ratio <= kPagedKVPageSize &&
                       (kIndexDim / geometry.ratio) % 8 == 0;
     if (wide) { reserve_shared(qsa_score_wide_kernel, kWideSharedBytes, g_wide_reserved); }
-    for (std::int32_t begin = 0; begin < columns; begin += l.group) {
-        const std::int32_t n   = std::min(l.group, columns - begin);
-        const ScoreTiles tiles = score_tiles(begin, n, batch.width);
+    // Groups of plan.capacity columns (fewer where a tile limit ends one): bit-identical for every grouping, since a
+    // column's scores and selection depend on nothing else. A group of at most kQsaSelectGroupColumns columns may
+    // split each column across CTAs (the state holds that many); a larger one gives each column a CTA.
+    for (std::int32_t begin = 0, n = 0; begin < columns; begin += n) {
+        const ScoreTiles tiles = score_tiles(begin, std::min(plan.capacity, columns - begin), batch.width, n);
+        const int slices =
+            n > l.state_columns ? 1
+                                : std::clamp(std::min(ceil_div(max_blocks, kSliceBlocks), ceil_div(std::int64_t{4} * sms, n)),
+                                             1, kMaxSlices);
+        std::uint32_t* clear = slices > 1 ? state : nullptr;
         if (wide) {
             const int ctas = std::clamp(ceil_div(std::int64_t{kWideCtasPerSm} * sms, tiles.count), 1,
                                         std::max(1, ceil_div(max_blocks + 1, kWideBlocks)));
@@ -951,7 +1009,7 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 {dim3(static_cast<unsigned>(ctas), static_cast<unsigned>(tiles.count)), dim3(kWideThreads),
                  kWideSharedBytes, stream},
                 qsa_score_wide_kernel, index, geometry.index_heads, pooled, tables, table_stride, rows, positions,
-                batch.width, geometry.ratio, top_blocks, begin, tiles, scores, l.stride, state, clear_words, spaces));
+                batch.width, geometry.ratio, top_blocks, begin, tiles, scores, plan.stride, clear, clear_words, spaces));
         } else {
             const int ctas = std::clamp(ceil_div(std::int64_t{kScoreCtasPerSm} * sms, tiles.count), 1,
                                         std::max(1, ceil_div(max_steps, kScoreWarps)));
@@ -959,14 +1017,12 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                                              dim3(kScoreThreads), 0, stream},
                                             qsa_score_kernel, index, geometry.index_heads, pooled, tables,
                                             table_stride, rows, positions, batch.width, geometry.ratio, top_blocks,
-                                            begin, tiles, scores, l.stride, state, clear_words, spaces));
+                                            begin, tiles, scores, plan.stride, clear, clear_words, spaces));
         }
-        const int slices = std::clamp(std::min(ceil_div(max_blocks, kSliceBlocks), ceil_div(std::int64_t{4} * sms, n)),
-                                      1, kMaxSlices);
         CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(slices), static_cast<unsigned>(n)),
                                          dim3(kSelectThreads), smem, stream},
                                         qsa_select_global_kernel, positions, geometry.ratio, top_blocks, begin,
-                                        static_cast<const float*>(scores), l.stride, histograms, arrivals,
+                                        static_cast<const float*>(scores), plan.stride, histograms, arrivals,
                                         output.selected, output.counts));
     }
 }

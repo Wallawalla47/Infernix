@@ -257,8 +257,9 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         // The chunks' batches: each a one-row call over its columns of the io image.
         auto* io = static_cast<std::byte*>(io_device_.p);
         const std::size_t row_bytes = static_cast<std::size_t>(hash_.heads()) * ngram_table().row_bytes;
-        const auto chunk_batch = [&](std::int32_t row, std::int32_t column, std::int32_t w) {
+        const auto chunk_batch = [&](std::int32_t row, std::int32_t column, std::int32_t w, std::int32_t begin) {
             execution::ForwardBatch fb = io_batch(io, 1, w, 1);
+            fb.context_bound           = begin + w; // positions begin .. begin + w - 1
             const auto c = static_cast<std::size_t>(column), r = static_cast<std::size_t>(row);
             fb.ids              = Tensor(io + io_layout_.ids + 4 * c, DType::I32, {w});
             fb.positions        = Tensor(io + io_layout_.positions + 4 * c, DType::I32, {w});
@@ -279,7 +280,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         for (std::size_t i = 0; i < group.size(); ++i) {
             const Member& m = group[i];
             const Lane& lane = lanes_[m.index];
-            execution::ForwardBatch head = chunk_batch(m.row, m.column, m.unit.head);
+            execution::ForwardBatch head = chunk_batch(m.row, m.column, m.unit.head, m.begin);
             // The lane's first chunk waits per layer for its restore and any copy-out in flight (prefix_waits).
             head.layer_waits = prefix_waits(lane);
             chunks.push_back(head);
@@ -287,7 +288,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
                 logit_columns.push_back(-1);
                 pair_heads.push_back(&m);
                 // The tail waits per layer for the tap's copy of that layer, enqueued by then (pair_step).
-                execution::ForwardBatch tail = chunk_batch(m.row + 1, m.column + m.unit.head, m.unit.tail);
+                execution::ForwardBatch tail = chunk_batch(m.row + 1, m.column + m.unit.head, m.unit.tail, m.begin + m.unit.head);
                 if (m.walk.taps[0].staged != 0) { tail.layer_waits[1] = prefix_->staged_events(m.walk.taps[0].staged); }
                 chunks.push_back(tail);
             }

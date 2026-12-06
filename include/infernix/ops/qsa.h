@@ -105,6 +105,11 @@ struct QsaBatch {
     // False leaves the tails unchanged (speculative verification, committed later by
     // qsa_commit_tails); pooled keys of blocks completing in the call are still written.
     bool update_tails = true;
+    // Read by qsa_select (qsa_attention): the host's upper bound on every column's position + 1, at most the call's
+    // max_context; 0: none (max_context). It sizes the selection's score rows and groups, so a prompt chunk near the
+    // start of a long context scores in few launches. Positions are device data a CUDA Graph replays with new
+    // values, so only an eager call that knows its largest position sets it; a column past it is out of bounds.
+    std::int32_t context_bound = 0;
 };
 
 /// q: BF16 [Di, index_heads, T] in place: q = RoPE(norm(q; weight), rope_positions), with

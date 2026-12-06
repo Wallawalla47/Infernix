@@ -16,7 +16,7 @@
 // ReLUs are added in head order to 0 and the sum is multiplied by rsqrtf(Di). Scores, ids and
 // counts are therefore bitwise equal to the original one-CTA-per-column kernel's.
 //
-// Execution, per group of at most kQsaSelectGroupColumns columns:
+// Execution, per group of columns (as many as the scores scratch holds; see kQsaSelectGroupColumns):
 //   1. qsa_score_kernel: CTAs split each row's blocks; a warp reads 8 pooled keys once and scores
 //      them for every column of its row tile (up to 16), reduce-scattering the 32 (block, head)
 //      lane partials of a column in the butterfly's pairing. FP32 scores go to scratch. Rows of at
@@ -45,10 +45,13 @@
 
 namespace infernix::ops::detail {
 
-/// Columns whose scores share one scratch pass (prefill chunks run several groups).
+/// Columns a call's scratch holds scores for at any context (a group of at most this many splits each column across
+/// CTAs). Prefill chunks run groups of as many columns as the scores region holds at the call's score-row length
+/// (kScoreBudgetBytes of rows, QsaBatch::context_bound): one group where the bound is short.
 inline constexpr std::int32_t kQsaSelectGroupColumns = 128;
 
-/// Scratch for the selection of `columns` columns (monotone in columns and max_context).
+/// Scratch for the selection of `columns` columns (monotone in columns and max_context); it holds every call
+/// whose QsaBatch::context_bound is at most max_context.
 [[nodiscard]] std::size_t qsa_select_scratch_bytes(const QsaGeometry& geometry, std::int32_t columns,
                                                    std::int32_t max_context);
 
@@ -66,12 +69,13 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 const QsaPageSpaces& spaces = {});
 
 /// After qsa_select, the FP32 scores of its last group: column c of the group (c counted from
-/// the group's first column) holds block b at scores[c * stride + b] for b < its block count.
+/// `first_column`, the group's first column) holds block b at scores[c * stride + b] for b < its block count.
 struct QsaSelectScores {
-    const float* scores = nullptr;
-    std::int32_t stride = 0;
+    const float* scores       = nullptr;
+    std::int32_t stride       = 0;
+    std::int32_t first_column = 0;
 };
 [[nodiscard]] QsaSelectScores qsa_select_scores(const void* scratch, const QsaGeometry& geometry,
-                                                std::int32_t max_context);
+                                                std::int32_t max_context, const QsaBatch& batch);
 
 } // namespace infernix::ops::detail

@@ -1010,7 +1010,8 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
                                  .slots            = batch->slots,
                                  .table_rows       = batch->table_rows,
                                  .batch            = batch->batch,
-                                 .width            = batch->width};
+                                 .width            = batch->width,
+                                 .context_bound    = batch->context_bound};
         return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), xa_a8);
     } else {
         (void)batch;
@@ -1767,7 +1768,8 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
                                   .block_start_rope = call->block_start_rope,
                                   .batch            = call->batch,
                                   .width            = call->width,
-                                  .update_tails     = call->update_tails};
+                                  .update_tails     = call->update_tails,
+                                  .context_bound    = call->context_bound};
     }
     const std::int32_t KVH          = dim(a.kv_heads);
     const ops::QsaGeometry geometry = qsa_geometry(config_);
