@@ -578,6 +578,10 @@ private:
                                            const CallShape& tail_shape, Tensor& logits, const Tensor& draft_features,
                                            const std::function<void(std::uint32_t)>* at_split);
     template <class A> void embed_impl(A& a, const ForwardBatch* batch, Tensor& residual);
+    // --loop-adapter (TextConfig::loop): the core layers' passes over `residual`, from the anchor it holds when called
+    // to the coda's input; each pass's layers run on its own state (pass_).
+    template <class A> void loop_core_impl(A& a, const ForwardBatch* batch, const CallShape& shape, Tensor& residual,
+                                           const ForwardTap* tap);
     template <class A> void layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                        Tensor& residual, const ForwardTap* tap);
     template <class A> void layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
@@ -736,6 +740,8 @@ private:
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
+    // The loop pass layer_impl runs (TextConfig::state_index, state_layer): 0 outside a loop's core.
+    std::uint32_t pass_ = 0;
     bool eager_chunk_ = false;
     const std::uint8_t* lane_cut_device_ = nullptr; // set_lane_cut
     const std::uint8_t* lane_cut_host_   = nullptr;

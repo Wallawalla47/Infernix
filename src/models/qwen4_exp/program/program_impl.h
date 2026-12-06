@@ -3762,7 +3762,7 @@ public:
         out.weights                 = ArenaMemorySummary{weights, weights, weights};
         out.workspace               = ArenaMemorySummary{work_capacity_, work_capacity_, work_capacity_};
         // --ablate's direction beside the weights' arena (0 without a sidecar), where a LoRA adapter's factors are counted.
-        out.adapter_bytes           = parameters_.ablate_bytes();
+        out.adapter_bytes           = parameters_.adapter_bytes();
         // The graphs' share of the frames' sizing reserve, and what their startup capture took (serve warns when it
         // took more).
         out.cuda_graph_allowance_bytes = sizing_.reserve;
@@ -3797,7 +3797,7 @@ public:
         const std::uint64_t draft   = model.draft_device_bytes();
         out.device.weights          = model.device_weight_bytes() - draft;
         out.device.drafter          = draft + plan_.bytes.drafter;
-        out.device.adapter          = parameters_.ablate_bytes(); // --ablate's direction (0 without a sidecar)
+        out.device.adapter          = parameters_.adapter_bytes(); // --ablate's direction and the loop adapter
         out.device.state            = plan_.bytes.state + plan_.bytes.io - plan_.bytes.drafter;
         out.device.workspace        = work_capacity_;
         out.device.staging          = plan_.bytes.staging + plan_.bytes.residency;

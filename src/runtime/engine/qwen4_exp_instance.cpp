@@ -109,7 +109,8 @@ void check_selection_formats(const models::qwen4_exp::execution::Parameters& par
 }
 
 // The frontend a start makes (Qwen4ExpInstance), whose chat template Engine::plan compiles too.
-models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) {
+// `loop_passes`: the depth a loop adapter runs every prompt at (0 without one; the plan's compile passes none).
+models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, std::uint32_t loop_passes = 0) {
     return {.chat_template_path       = options.chat_template_path,
             .architecture             = models::Architecture::Qwen4Exp,
             .vision_enabled           = options.enable_vision,
@@ -118,7 +119,10 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options) 
             .media_live_bytes         = options.media_live_bytes,
             .media_preprocess_threads = options.media_preprocess_threads,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
-            .thinking_budget_message  = options.thinking_budget_message};
+            .thinking_budget_message  = options.thinking_budget_message,
+            .loop_max_passes          = loop_passes,
+            .loop_default_passes      = loop_passes,
+            .loop_fixed_depth         = loop_passes != 0};
 }
 
 // Engine::plan: the device plan and the VRAM check a start makes before it reads the weights
@@ -281,7 +285,9 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
     : model(std::move(source)),
       parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack,
                  models::load_options(options, models::Architecture::Qwen4Exp).prompt_q8),
-      frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options))),
+      frontend(models::qwen3_5::make_frontend(
+          model->resources(),
+          frontend_options(options, model->config().text.loop.active() ? model->config().text.loop.passes : 0U))),
       capacity(options.max_context) {}
 
 Qwen4ExpInstance::~Qwen4ExpInstance() = default;
@@ -355,6 +361,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4_exp::plan_load(reader, qwen4_load(false, true)); }
+    // A loop adapter re-runs its core layers' experts on every pass: Infernix runs it over resident banks only (the
+    // offload service plans one visit of each layer a call).
+    if (!options.loop_adapter_path.empty() && !resident_experts) {
+        throw std::invalid_argument("loop adapter " + options.loop_adapter_path.string() +
+                                    " is refused: a qwen4_exp model runs a loop adapter with resident experts only, "
+                                    "and this start offloads them (they do not fit the card, or an offload option asks for it)");
+    }
     // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
     // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
     if (const auto& moe = plan.config().text.moe;
@@ -813,7 +826,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
 
     const std::uint64_t dense = plan.device_bytes();
     // --ablate: the sidecar's direction, beside the dense weights (the Parameters allocate it before the frames).
-    const std::uint64_t adapter = plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0;
+    // A loop adapter's gates, projections and Gram matrices (execution::LoopParameters) beside it.
+    const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
+                                  models::qwen4_exp::loop_device_bytes(plan.config().text);
     // --max-context auto (resident experts only; design §16 row 2): the largest context whose KV pool, shared by the
     // lanes so one request may fill it, fits beside the weights, the Program's other allocations, the graph reserve and
     // the headroom, up to the model's positions (more with --rope-yarn-factor) and an explicit --kv-capacity. Offloaded
@@ -1200,6 +1215,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     summary.model_name           = instance->model->info().name;
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
+    }
+    if (const auto* loop = instance->model->loop()) {
+        summary.loop_adapter = loop->source.string() + ": " + loop->describe(text.loop);
     }
     summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     summary.upload_seconds       = stats.upload_seconds;

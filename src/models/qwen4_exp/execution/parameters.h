@@ -10,6 +10,7 @@
 #include "models/ablate/parameters.h"
 #include "models/qwen4_exp/model.h"
 #include "infernix/ops/ggml_linear.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/weight_input.h"
@@ -30,6 +31,28 @@ struct LinearParameters {
     const std::int32_t* input_perm = nullptr; // device: the input's block permutation (GDN output)
     std::int32_t perm_block        = 0;
     [[nodiscard]] bool is_ggml() const noexcept { return !ggml.empty(); }
+};
+
+// The loop adapter on the device (Model::loop, TextConfig::loop): its FP32 tensors over the 4 x H residual, the
+// Gram matrices of its up matrices (v4 deltas, ops::loop_stream_gram), and the gate tables each later pass reads rows of.
+struct LoopParameters {
+    struct GateTable {
+        DeviceBuffer base, pass, remaining; // FP32 [S*H], [slots, S*H], [slots, S*H]
+    };
+    struct Block {
+        DeviceBuffer norm, down, up, gram; // norm FP32 [S*H] (the entry: state then anchor norm, [2, S*H])
+        GateTable first, second;           // entry: state and mix gates; mixer: kappa and gamma
+    };
+    Block entry;
+    std::vector<Block> mixers; // LoopConfig::mixer_steps' order
+    DeviceBuffer cd;           // FP32 omega, then I32 0 (LoopCD-Hidden's lane row)
+    ops::LoopStreamForm form;
+    std::int32_t width   = 0; // S*H
+    std::int32_t entry_rank = 0, mixer_rank = 0;
+
+    // Pass `pass`'s row of a gate table (LoopConfig::pass_slot, remaining_slot).
+    [[nodiscard]] ops::LoopGateRow gate(const GateTable& table, const LoopConfig& loop, std::uint32_t pass) const;
+    [[nodiscard]] std::uint64_t bytes() const noexcept;
 };
 
 struct HyperConnectionParameters {
@@ -181,6 +204,8 @@ public:
     std::uint64_t prompt_q8_bytes  = 0; // their device bytes
     // --ablate (docs/ablate.md): the direction's device copy and each layer's cuts; nullopt without a sidecar.
     std::optional<AblateParameters> ablate;
+    // --loop-adapter on a run that loops (TextConfig::loop); nullopt otherwise.
+    std::optional<LoopParameters> loop;
 
     // A lane's cut at `layer`: inactive without --ablate or where the sidecar leaves the lane uncut.
     [[nodiscard]] ops::DirectionCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane) const noexcept {
@@ -188,6 +213,8 @@ public:
     }
     // The device bytes beside the weights' arena the sidecar's direction takes (MemorySummary::adapter_bytes).
     [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->direction.bytes : 0; }
+    // The device bytes beside the weights' arena of the sidecar's direction and the loop adapter.
+    [[nodiscard]] std::uint64_t adapter_bytes() const noexcept { return ablate_bytes() + (loop ? loop->bytes() : 0); }
 
 private:
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.

@@ -67,7 +67,7 @@ struct DraftRingGeometry {
 
 // Byte sizes of one lane's state, per layer where it is per layer.
 struct StateImageSpec {
-    std::vector<MixerKind> layer_types; // decoder layers in order
+    std::vector<MixerKind> layer_types; // the mixers' state slots in order (TextConfig::state_layer_types)
     std::uint32_t ple_layer          = 0; // the PLE history joins this layer's group
     std::size_t gdn_recurrent_bytes  = 0;
     std::size_t gdn_conv_bytes       = 0;

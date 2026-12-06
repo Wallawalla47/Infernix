@@ -365,6 +365,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                 out.proposal_rows = static_cast<std::uint32_t>(proposal->rows);
             }
         }
+        apply_loop_config(out.text, options);
         return out;
     } catch (const std::exception& error) {
         throw ArtifactError(std::string("Qwen4Exp config: ") + error.what());

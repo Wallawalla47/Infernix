@@ -156,6 +156,55 @@ struct PleConfig {
     }
 };
 
+// A recurrent-depth loop adapter's run (--loop-adapter; docs/looped-qwen.md, "Looped Qwen4-35B-A3B"): the stored layers
+// [core_begin, core_end) run `passes` times, each later pass entering from a gated workspace update of the anchor (the
+// residual before the core) and the previous pass's core exit, its cross-pass mixers before their core layers, every
+// pass on its own GDN and QSA state. A run of one pass is the base model. Read from the adapter's .json at
+// parse_config (apply_loop_config); its tensors are read at load (read_loop_adapter).
+struct LoopConfig {
+    std::uint32_t core_begin     = 0;
+    std::uint32_t core_end       = 0;
+    std::uint32_t passes         = 1;
+    std::uint32_t max_passes     = 0; // the adapter's gate tables hold max_passes - 1 slots
+    std::uint32_t trained_passes = 0; // max_trained_passes: slots past trained_passes - 2 clamp to it
+    std::uint32_t entry_rank     = 0;
+    std::uint32_t mixer_rank     = 0;
+    std::vector<std::uint32_t> mixer_steps; // core steps (layer - core_begin) with a cross-pass mixer, ascending
+    bool delta_rms_match = false;           // the v4 form (ops::LoopStreamForm)
+    bool mul_ref_rms     = false;           // s_hat = ns * rms(a) (the v3 Flash-Next form)
+    // LoopCD-Hidden before the coda (--loop-cd-omega; 0 = off): per-stream or whole-column RMS match, against the
+    // first pass's core exit or the penultimate pass's.
+    float cd_omega          = 0;
+    bool cd_rms_match       = true;
+    bool cd_per_stream      = true;
+    bool cd_reference_first = true;
+    // The state slot of core layer core_begin + j on pass p >= 1: state_index[(p - 1) * core_layers() + j], its
+    // index among the mixers of its kind, numbered after every stored layer's (TextConfig::compact_layer_indices).
+    std::vector<std::uint32_t> state_index;
+
+    [[nodiscard]] bool active() const noexcept { return passes > 1; }
+    [[nodiscard]] std::uint32_t core_layers() const noexcept { return core_end - core_begin; }
+    [[nodiscard]] bool in_core(std::uint32_t layer) const noexcept { return layer >= core_begin && layer < core_end; }
+    // The gate slots of pass p >= 1 of `passes` (the trainer's pass_indices): p - 1 and passes - 1 - p, clamped to
+    // the slots the adapter trained.
+    [[nodiscard]] std::uint32_t pass_slot(std::uint32_t pass) const noexcept { return clamp_slot(pass - 1); }
+    [[nodiscard]] std::uint32_t remaining_slot(std::uint32_t pass) const noexcept {
+        return clamp_slot(passes - 1 - pass);
+    }
+    // The index of core step `step`'s mixer in mixer_steps, -1 without one.
+    [[nodiscard]] std::int32_t mixer_of(std::uint32_t step) const noexcept {
+        const auto it = std::find(mixer_steps.begin(), mixer_steps.end(), step);
+        return it == mixer_steps.end() ? -1 : static_cast<std::int32_t>(it - mixer_steps.begin());
+    }
+
+private:
+    [[nodiscard]] std::uint32_t clamp_slot(std::uint32_t slot) const noexcept {
+        const std::uint32_t slots   = max_passes > 1 ? max_passes - 2 : 0;
+        const std::uint32_t trained = trained_passes > 2 ? trained_passes - 2 : 0;
+        return std::min({slot, slots, trained});
+    }
+};
+
 struct TextConfig {
     // The artifact's architecture name: Qwen4ExpForCausalLM (Qwen3.8-Flash-Next) or Qwen4MoeForCausalLM (Qwen4).
     std::string architecture_name;
@@ -168,8 +217,10 @@ struct TextConfig {
     std::vector<MixerKind> layer_types;
     // Index of each layer among the layers of its kind.
     std::vector<std::uint32_t> compact_layer_indices;
+    // The state slots of each kind: the stored layers' and, with a loop, its later passes' (LoopConfig::state_index).
     std::uint32_t attention_layers = 0;
     std::uint32_t gdn_layers       = 0;
+    LoopConfig loop;
     AttentionConfig attention;
     RopeConfig rope;
     GdnConfig gdn;
@@ -215,6 +266,28 @@ struct TextConfig {
     }
 
     [[nodiscard]] std::uint32_t residual_width() const noexcept { return hc.streams * hidden_size; }
+
+    // The mixers' state slots in order (the prefix cache's groups): one a stored layer, then one per core layer of
+    // each later loop pass.
+    [[nodiscard]] std::uint32_t state_layers() const noexcept {
+        return num_hidden_layers + (loop.active() ? loop.core_layers() * (loop.passes - 1) : 0);
+    }
+    [[nodiscard]] std::vector<MixerKind> state_layer_types() const {
+        std::vector<MixerKind> out = layer_types;
+        for (std::uint32_t p = 1; loop.active() && p < loop.passes; ++p) {
+            for (std::uint32_t l = loop.core_begin; l < loop.core_end; ++l) { out.push_back(layer_types[l]); }
+        }
+        return out;
+    }
+    // Layer `layer`'s state slot on pass `pass` (0 outside the core) in state_layers() order, and its index among
+    // the slots of its kind.
+    [[nodiscard]] std::uint32_t state_layer(std::uint32_t layer, std::uint32_t pass) const noexcept {
+        return pass == 0 ? layer : num_hidden_layers + (pass - 1) * loop.core_layers() + (layer - loop.core_begin);
+    }
+    [[nodiscard]] std::uint32_t state_index(std::uint32_t layer, std::uint32_t pass) const noexcept {
+        return pass == 0 ? compact_layer_indices[layer]
+                         : loop.state_index[(pass - 1) * loop.core_layers() + (layer - loop.core_begin)];
+    }
 };
 
 // What a DFlash2 drafter reads of each tapped target layer L (target_layer_ids), as it was trained:
@@ -273,6 +346,11 @@ struct Config {
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
+
+// LoadOptions::loop_adapter: its .json checked against `text` and the run recorded in text.loop (LoopConfig), the
+// state slots of the later passes appended (gdn_layers, attention_layers, LoopConfig::state_index). Called by
+// parse_config; refuses an adapter for another model or a form Infernix does not implement.
+void apply_loop_config(TextConfig& text, const LoadOptions& options);
 
 // The DFlash2 drafter of `directory`, checked against the target's text config: a companion artifact (a directory
 // without text whose dflash2 component records the target identity it was converted for, tools/convert/qwen4_exp.py)

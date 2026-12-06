@@ -294,6 +294,68 @@ private:
     const Model& model_;
 };
 
+
+DeviceBuffer device_f32(const std::vector<float>& host) {
+    DeviceBuffer out(host.size() * sizeof(float));
+    out.copy_from_host(host.data(), out.bytes);
+    return out;
+}
+
+// The loop adapter's tensors on the device, with the Gram matrices of its up matrices for v4 deltas.
+LoopParameters prepare_loop(const LoopAdapter& adapter, const TextConfig& c) {
+    const LoopConfig& loop = c.loop;
+    LoopParameters out;
+    out.width      = static_cast<std::int32_t>(c.hc.streams * c.hidden_size);
+    out.entry_rank = static_cast<std::int32_t>(loop.entry_rank);
+    out.mixer_rank = static_cast<std::int32_t>(loop.mixer_rank);
+    out.form       = {.streams         = static_cast<std::int32_t>(c.hc.streams),
+                      .delta_rms_match = loop.delta_rms_match,
+                      .mul_ref_rms     = loop.mul_ref_rms};
+    const auto table = [&](const std::string& prefix) {
+        return LoopParameters::GateTable{device_f32(adapter.read(prefix + "_base")), device_f32(adapter.read(prefix + "_pass")),
+                                         device_f32(adapter.read(prefix + "_rem"))};
+    };
+    const auto gram = [&](const DeviceBuffer& up, std::int32_t rank) {
+        if (!loop.delta_rms_match) { return DeviceBuffer{}; }
+        DeviceBuffer g(static_cast<std::size_t>(rank) * rank * out.form.streams * sizeof(float));
+        Tensor gt(g.p, DType::FP32, {rank, rank, out.form.streams});
+        ops::loop_stream_gram(Tensor(up.p, DType::FP32, {rank, out.width}), out.form.streams, gt, nullptr);
+        return g;
+    };
+    const std::string e = kLoopEntryPrefix;
+    std::vector<float> norms = adapter.read(e + "norm_s.weight");
+    const std::vector<float> anchor_norm = adapter.read(e + "norm_a.weight");
+    norms.insert(norms.end(), anchor_norm.begin(), anchor_norm.end());
+    out.entry.norm   = device_f32(norms);
+    out.entry.down   = device_f32(adapter.read(e + "entry_a")); // [R, 2SH] = the Op's [2SH, R]
+    out.entry.up     = device_f32(adapter.read(e + "entry_b")); // [SH, R] = the Op's [R, SH]
+    out.entry.gram   = gram(out.entry.up, out.entry_rank);
+    out.entry.first  = table(e + "g_state");
+    out.entry.second = table(e + "g_mix");
+    for (const std::uint32_t step : loop.mixer_steps) {
+        const std::string m = loop_mixer_prefix(step);
+        LoopParameters::Block block;
+        block.norm   = device_f32(adapter.read(m + "norm.weight"));
+        block.down   = device_f32(adapter.read(m + "mix_a"));
+        block.up     = device_f32(adapter.read(m + "mix_b"));
+        block.gram   = gram(block.up, out.mixer_rank);
+        block.first  = LoopParameters::GateTable{device_f32(adapter.read(m + "delta_kappa")),
+                                                 device_f32(adapter.read(m + "dkappa_pass")),
+                                                 device_f32(adapter.read(m + "dkappa_rem"))};
+        block.second = table(m + "gamma");
+        out.mixers.push_back(std::move(block));
+    }
+    out.cd = DeviceBuffer(2 * sizeof(float));
+    const float omega       = loop.cd_omega;
+    const std::int32_t zero = 0;
+    out.cd.copy_from_host(&omega, sizeof(omega));
+    out.cd.copy_from_host(&zero, sizeof(zero), sizeof(omega));
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        throw std::runtime_error("Qwen4Exp: the loop adapter's Gram matrices failed");
+    }
+    return out;
+}
+
 } // namespace
 
 Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(source) {
@@ -570,8 +632,29 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
         }
     }
     ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+    if (source.loop() != nullptr) { loop = prepare_loop(*source.loop(), c); }
 }
 
 Parameters::~Parameters() = default;
+
+ops::LoopGateRow LoopParameters::gate(const GateTable& table, const LoopConfig& loop, std::uint32_t pass) const {
+    const auto row = [&](const DeviceBuffer& buffer, std::uint32_t slot) {
+        return Tensor(static_cast<float*>(buffer.p) + static_cast<std::size_t>(slot) * width, DType::FP32, {width});
+    };
+    return {.base      = row(table.base, 0),
+            .pass      = row(table.pass, loop.pass_slot(pass)),
+            .remaining = row(table.remaining, loop.remaining_slot(pass))};
+}
+
+std::uint64_t LoopParameters::bytes() const noexcept {
+    std::uint64_t out = cd.bytes;
+    const auto add = [&](const Block& b) {
+        out += b.norm.bytes + b.down.bytes + b.up.bytes + b.gram.bytes;
+        for (const GateTable* t : {&b.first, &b.second}) { out += t->base.bytes + t->pass.bytes + t->remaining.bytes; }
+    };
+    add(entry);
+    for (const Block& mixer : mixers) { add(mixer); }
+    return out;
+}
 
 } // namespace infernix::models::qwen4_exp::execution

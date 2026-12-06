@@ -4,6 +4,7 @@
 target_sources(infernix_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/loop.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/ngram_hash.cpp"
 )
 

@@ -562,6 +562,8 @@ struct LoadPlan::Impl {
     std::uint64_t packed_bytes = 0, packed_host_bytes = 0;
     // LoadOptions::ablate: the sidecar, read at planning so a broken one fails before the weights load.
     std::optional<AblateSidecarBinding> ablate;
+    // LoadOptions::loop_adapter: the adapter's tensors, checked at planning (read_loop_adapter); only when it loops.
+    std::optional<LoopAdapter> loop;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -673,6 +675,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (!options.ablate.empty()) {
         out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
     }
+    if (out->config.text.loop.active()) { out->loop = read_loop_adapter(options.loop_adapter, out->config.text); }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         // The --draft-model companion when one is named, else the drafter the artifact bundles.
         if (!options.draft_model.empty()) {
@@ -1182,6 +1185,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                   std::move(shared_multipliers),
                                                   resident ? std::move(multipliers) : std::vector<std::vector<float>>{}));
     model->ablate_ = std::move(data->ablate);
+    model->loop_   = std::move(data->loop);
     return model;
 }
 

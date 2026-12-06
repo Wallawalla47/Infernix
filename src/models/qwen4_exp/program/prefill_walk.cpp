@@ -69,7 +69,9 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
 std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     const std::size_t first = lane.next_call;
     // --dynamic-ablation: a lane still probing its gate runs its prompt chunk-major (a walk reads no hidden state).
-    if (!expert_stream_ || residency_->frames() == 0 || walk_.active || lane.ablation.undecided()) { return first; }
+    if (!expert_stream_ || residency_->frames() == 0 || walk_.active || lane.ablation.undecided() || c_.loop.active()) {
+        return first;
+    }
     std::size_t end     = first;
     std::uint32_t from  = lane.state_tokens;
     std::uint32_t total = 0;
@@ -745,7 +747,9 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
 
 bool ProgramImpl::pair_ready(const Lane& lane) const {
     // Without free-cache-resume (the reproducible route) a prefill runs the cold prefill's calls and nothing else.
-    if (!options_.free_cache_resume || walk_.active || mtp_ || scoring_ || c_.lossless || lane.vision || lane.replay ||
+    // A loop adapter's model runs chunk-major calls only (Forward::run_split refuses it).
+    if (!options_.free_cache_resume || walk_.active || mtp_ || scoring_ || c_.lossless || c_.loop.active() ||
+        lane.vision || lane.replay ||
         lane.next_call + 2 != lane.calls.size()) {
         return false;
     }

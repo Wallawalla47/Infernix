@@ -220,6 +220,11 @@ infernix_add_test(infernix_qwen4_exp_rope_positions_test
   LIBRARIES infernix_model_runtime)
 
 # The startup RAM ledger (host only).
+# --loop-adapter's configuration and tensor checks on a synthetic text configuration (CPU only).
+infernix_add_test(infernix_qwen4_exp_loop_config_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_config.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+
 infernix_add_test(infernix_qwen4_exp_memory_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_memory_plan.cpp"
   LIBRARIES infernix_engine infernix_model_loading)

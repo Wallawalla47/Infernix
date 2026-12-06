@@ -47,6 +47,9 @@ struct FrontendOptions {
     // A loop adapter's depths (0 without one): the deepest a prompt may name and the default.
     std::uint32_t loop_max_passes     = 0;
     std::uint32_t loop_default_passes = 0;
+    // The loop runs every prompt at loop_max_passes (a qwen4_exp loop adapter): a prompt naming another depth is
+    // refused, and no prompt carries a depth.
+    bool loop_fixed_depth = false;
 };
 
 struct FrontendResources;

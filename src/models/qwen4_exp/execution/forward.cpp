@@ -15,6 +15,7 @@
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/argmax.h"
@@ -510,7 +511,7 @@ bool Forward::check_call(const ForwardBatch& batch, const Tensor* logits) const 
         throw std::invalid_argument("Qwen4Exp forward: RoPE positions must be [T, 3] and block starts [batch, 3]");
     }
     for (const auto& events : batch.layer_waits) {
-        if (!events.empty() && events.size() != config_.num_hidden_layers + 1U) {
+        if (!events.empty() && events.size() != config_.state_layers() + 1U) {
             throw std::invalid_argument("Qwen4Exp forward: layer waits do not match the layers");
         }
     }
@@ -552,14 +553,131 @@ void Forward::run_impl(A& a, const ForwardBatch* batch, const CallShape& shape, 
                        Tensor* logits, const ForwardTap* tap) {
     Tensor residual = a.alloc(DType::BF16, {dim(config_.residual_width()), shape.batch * shape.width});
     embed_impl(a, batch, residual);
+    const LoopConfig& loop = config_.loop;
     for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
+        if (loop.active() && l == loop.core_begin) {
+            loop_core_impl(a, batch, shape, residual, tap);
+            l = loop.core_end - 1;
+            continue;
+        }
         layer_impl(a, l, batch, shape, residual, tap);
     }
     finish_impl(a, batch, finish, residual, logits);
 }
 
+template <class A>
+void Forward::loop_core_impl(A& a, const ForwardBatch* batch, const CallShape& shape, Tensor& residual,
+                             const ForwardTap* tap) {
+    const LoopConfig& loop = config_.loop;
+    if (!parameters_.loop) { throw std::logic_error("Qwen4Exp forward: the loop adapter's parameters are missing"); }
+    const LoopParameters& p = *parameters_.loop;
+    const std::int32_t W    = residual.ne[0];
+    const std::int32_t T    = residual.ne[1];
+    const std::int32_t G    = p.form.streams;
+    auto scope              = a.scope();
+    // The anchor the later passes enter from, the previous pass's core exit their entry and mixers read, and, for
+    // LoopCD-Hidden against the first pass over three or more, that pass's exit.
+    Tensor anchor   = a.alloc(DType::BF16, {W, T});
+    Tensor previous = a.alloc(DType::BF16, {W, T});
+    const bool cd   = loop.cd_omega != 0.0F;
+    Tensor first    = cd && loop.cd_reference_first && loop.passes > 2 ? a.alloc(DType::BF16, {W, T}) : previous;
+    const auto mixer_rows = static_cast<std::int32_t>(p.mixers.size()) * p.mixer_rank;
+    Tensor u, stats, scale;
+    if (mixer_rows > 0) {
+        u     = a.alloc(DType::FP32, {mixer_rows, T});
+        stats = a.alloc(DType::FP32, {G * T});
+        scale = a.alloc(DType::FP32, {G * T});
+    }
+    // The loop Ops sum a call of more than 64 columns in another order than a narrower one: decode and verification
+    // calls (whose width is their round's rows together) run them in slices of at most 64 columns, so each column's
+    // bytes are a narrow call's whatever shares the round; a prompt call keeps the wide products (its width is its
+    // own request's).
+    const bool prompt        = batch == nullptr || (batch->verify == nullptr && batch->width > 1);
+    const std::int32_t slice = prompt ? T : std::min<std::int32_t>(T, 64);
+    if constexpr (!kRuns<A>) {
+        plan_scratch(a, ops::loop_entry_streams_workspace_bytes(p.entry_rank, G, std::min(slice, T), slice));
+    }
+    const auto each_slice = [&](auto&& run) {
+        for (std::int32_t at = 0; at < T; at += slice) { run(at, std::min(slice, T - at)); }
+    };
+    const cudaStream_t s = device_.stream;
+    const auto copy      = [&](Tensor& destination, const Tensor& source) {
+        if constexpr (kRuns<A>) {
+            CUDA_CHECK(cudaMemcpyAsync(destination.data, source.data, source.bytes(), cudaMemcpyDeviceToDevice, s));
+        }
+    };
+    copy(anchor, residual);
+    for (std::uint32_t pass = 0; pass < loop.passes; ++pass) {
+        pass_ = pass;
+        if (pass > 0) {
+            if constexpr (kRuns<A>) {
+                const ops::LoopGateRow state_gate = p.gate(p.entry.first, loop, pass);
+                const ops::LoopGateRow mix_gate   = p.gate(p.entry.second, loop, pass);
+                const Tensor state_norm(p.entry.norm.p, DType::FP32, {W});
+                const Tensor anchor_norm(static_cast<float*>(p.entry.norm.p) + W, DType::FP32, {W});
+                const Tensor down(p.entry.down.p, DType::FP32, {2 * W, p.entry_rank});
+                const Tensor up(p.entry.up.p, DType::FP32, {p.entry_rank, W});
+                const Tensor gram(p.entry.gram.p, DType::FP32, {p.entry_rank, p.entry_rank, G});
+                std::vector<ops::LoopMixDown> downs;
+                for (const auto& mixer : p.mixers) {
+                    downs.push_back({Tensor(mixer.norm.p, DType::FP32, {W}),
+                                     Tensor(mixer.down.p, DType::FP32, {W, p.mixer_rank})});
+                }
+                each_slice([&](std::int32_t at, std::int32_t n) {
+                    Tensor out = residual.slice(1, at, n);
+                    ops::loop_entry_streams(anchor.slice(1, at, n), previous.slice(1, at, n), state_norm, anchor_norm,
+                                            down, up, gram, state_gate, mix_gate, p.form, out, a, s);
+                    if (mixer_rows > 0) {
+                        Tensor us = u.slice(1, at, n), st = stats.slice(0, at * G, n * G);
+                        ops::loop_mix_streams_project(previous.slice(1, at, n), downs, G, us, st, s);
+                    }
+                });
+            }
+        }
+        for (std::uint32_t l = loop.core_begin; l < loop.core_end; ++l) {
+            const std::int32_t mixer = pass > 0 ? loop.mixer_of(l - loop.core_begin) : -1;
+            if constexpr (kRuns<A>) {
+                if (mixer >= 0) {
+                    const auto& m = p.mixers[static_cast<std::size_t>(mixer)];
+                    const ops::LoopGateRow kappa = p.gate(m.first, loop, pass);
+                    const ops::LoopGateRow gamma = p.gate(m.second, loop, pass);
+                    const Tensor up(m.up.p, DType::FP32, {p.mixer_rank, W});
+                    const Tensor gram(m.gram.p, DType::FP32, {p.mixer_rank, p.mixer_rank, G});
+                    each_slice([&](std::int32_t at, std::int32_t n) {
+                        Tensor x = residual.slice(1, at, n), sc = scale.slice(0, at * G, n * G);
+                        ops::loop_mix_streams_apply(x, u.slice(1, at, n), mixer * p.mixer_rank, up, gram, kappa, gamma,
+                                                    p.form, sc, s);
+                    });
+                }
+            }
+            layer_impl(a, l, batch, shape, residual, tap);
+        }
+        if (pass + 1 < loop.passes) {
+            if (pass == 0 && first.data != previous.data) { copy(first, residual); }
+            copy(previous, residual);
+        }
+    }
+    pass_ = 0;
+    if (cd) {
+        if constexpr (kRuns<A>) {
+            const ops::LoopLaneOmega omega{.lane_omega = Tensor(p.cd.p, DType::FP32, {1}),
+                                           .rows = Tensor(static_cast<float*>(p.cd.p) + 1, DType::I32, {1}),
+                                           .row_width = std::max<std::int32_t>(T, 1)};
+            const Tensor& reference = loop.cd_reference_first ? first : previous;
+            if (loop.cd_per_stream) {
+                ops::loop_cd_hidden_streams(residual, reference, omega, loop.cd_rms_match, G, s);
+            } else {
+                ops::loop_cd_hidden(residual, reference, omega, loop.cd_rms_match, s);
+            }
+        }
+    }
+}
+
 void Forward::run_split(const ForwardBatch& head, const ForwardBatch& tail, Tensor& logits,
                         const Tensor& draft_features, const std::function<void(std::uint32_t)>& at_split) {
+    if (config_.loop.active()) {
+        throw std::invalid_argument("Qwen4Exp forward: a loop adapter's model runs chunk-major calls only");
+    }
     for (const ForwardBatch* chunk : {&head, &tail}) {
         if (config_.lossless || chunk->batch != 1 || chunk->verify != nullptr || chunk->mtp_chunk != nullptr ||
             chunk->stream || chunk->decode_round || chunk->residual_out.data != nullptr ||
@@ -654,6 +772,9 @@ bool Forward::routes_by_width(std::int32_t columns) {
 void Forward::run_joint(std::span<const ForwardBatch> chunks, std::span<const std::int32_t> logit_columns,
                         Tensor& logits, const Tensor& draft_features,
                         const std::function<void(std::size_t, std::uint32_t)>& after) {
+    if (config_.loop.active()) {
+        throw std::invalid_argument("Qwen4Exp forward: a loop adapter's model runs chunk-major calls only");
+    }
     const std::size_t n = chunks.size();
     if (config_.lossless || n < 2 || n > static_cast<std::size_t>(kMaxCallChunks) || logit_columns.size() != n) {
         throw std::invalid_argument("Qwen4Exp forward: a joint call takes 2 to 16 chunks, each with its logit column");
@@ -779,6 +900,9 @@ void Forward::inject_lane(const Tensor& y, std::uint32_t layer, AblateParameters
 }
 
 void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap) {
+    if (config_.loop.active()) {
+        throw std::invalid_argument("Qwen4Exp forward: a loop adapter's model runs chunk-major calls only");
+    }
     layer_impl(work_, layer, &batch, call_shape(batch), residual, tap);
 }
 
@@ -789,7 +913,7 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
     const std::int32_t T = residual.ne[1];
     const auto& block    = parameters_.layers[layer];
     if constexpr (kRuns<A>) {
-        wait_layer(*batch, layer);
+        wait_layer(*batch, config_.state_layer(layer, pass_));
         if (config_.lossless) {
             if (tap != nullptr) { throw std::invalid_argument("Qwen4Exp forward: the lossless route takes no taps"); }
             check_lossless_call(*batch);
@@ -808,7 +932,13 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
         Tensor xa_a8;
         Tensor xa     = mix_mixer_input_impl(a, block, residual, inject, xa_a8);
         if constexpr (kRuns<A>) {
-            if (layer > 0) { capture_hidden(*batch, layer - 1, xa); }
+            // Row layer - 1 holds the output of its last visit (a loop's core layer: the last pass's), captured at
+            // the visit that follows it.
+            const LoopConfig& loop = config_.loop;
+            const bool last_visit  = layer > 0 && (loop.active() && loop.in_core(layer - 1)
+                                                       ? layer == loop.core_end || pass_ + 1 == loop.passes
+                                                       : pass_ == 0);
+            if (last_visit) { capture_hidden(*batch, layer - 1, xa); }
             if (batch->draft_features.data != nullptr) {
                 const std::int32_t n = batch->draft_features.ne[1];
                 capture_mixer_input(layer, xa, MixerCapture{batch->draft_features, T - n, 0});
@@ -997,7 +1127,7 @@ template <class A>
 Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape, const Tensor& xa,
                            const Tensor* xa_a8) {
     const auto& block           = parameters_.layers[layer];
-    const std::uint32_t compact = config_.compact_layer_indices[layer];
+    const std::uint32_t compact = config_.state_index(layer, pass_); // a loop's later pass: its own state
     scan_layer_                 = layer;
     if (config_.layer_types[layer] == MixerKind::Gdn) {
         return gdn_impl(a, std::get<GdnParameters>(block.mixer), xa, compact, batch, shape, xa_a8);
@@ -1030,6 +1160,9 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
 
 void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject,
                           const MixerCapture* capture) {
+    if (config_.loop.active()) {
+        throw std::invalid_argument("Qwen4Exp forward: a loop adapter's model runs chunk-major calls only");
+    }
     if (config_.lossless) { throw std::logic_error("Qwen4Exp forward: the lossless route runs no layer walks"); }
     layer_mixer_impl(work_, layer, &batch, call_shape(batch), residual, xm, inject, capture);
 }
@@ -1061,6 +1194,9 @@ void Forward::layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* ba
 
 void Forward::layer_kv_only(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& inject,
                             const MixerCapture* capture) {
+    if (config_.loop.active()) {
+        throw std::invalid_argument("Qwen4Exp forward: a loop adapter's model runs chunk-major calls only");
+    }
     if (config_.lossless) { throw std::logic_error("Qwen4Exp forward: the lossless route runs no layer walks"); }
     if (config_.layer_types.at(layer) == MixerKind::Gdn) {
         throw std::invalid_argument("Qwen4Exp forward: a GDN layer has no K/V-only form");
@@ -1146,7 +1282,7 @@ void Forward::finish_impl(A& a, const ForwardBatch* batch, const FinishShape& sh
         if (batch->residual_out.data != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(batch->residual_out.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
         }
-        wait_layer(*batch, config_.num_hidden_layers);
+        wait_layer(*batch, config_.state_layers());
         if (scan_ != nullptr && eager_chunk_) { scan_->write(s); }
         mtp_cells = batch->mtp_chunk != nullptr;
     }

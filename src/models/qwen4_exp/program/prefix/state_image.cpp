@@ -107,7 +107,7 @@ StateImageSpec state_image_spec(const TextConfig& c, bool mtp, KvCacheStorage st
         throw std::invalid_argument("Qwen4Exp state image: the GDN state is FP32 or FP16");
     }
     StateImageSpec spec;
-    spec.layer_types         = c.layer_types;
+    spec.layer_types         = c.state_layer_types(); // a loop's later passes' state after the stored layers'
     spec.ple_layer           = c.ple.layer;
     spec.gdn_recurrent_bytes = static_cast<std::size_t>(c.gdn.key_head_dim) * c.gdn.value_head_dim * c.gdn.value_heads *
                                (gdn_state == DType::FP16 ? 2U : sizeof(float));
