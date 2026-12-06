@@ -108,6 +108,61 @@ dim3 wide_grid(std::int32_t outputs, std::int32_t columns) {
 
 } // namespace
 
+void lowrank_project_launch(const Tensor& x, std::span<const Tensor> downs, Tensor& u, cudaStream_t stream) {
+    LowRankDowns table{};
+    for (std::size_t i = 0; i < downs.size(); ++i) {
+        table.data[i]     = f32(downs[i]);
+        table.rank[i]     = downs[i].ne[1];
+        table.offset[i]   = table.total_rank;
+        table.tile[i + 1] = table.tile[i] + static_cast<std::int32_t>(blocks(downs[i].ne[1], kLowRankRows));
+        table.total_rank += downs[i].ne[1];
+    }
+    table.count               = static_cast<std::int32_t>(downs.size());
+    table.stride              = table.total_rank;
+    const std::int32_t inputs = x.ne[0];
+    project(LowRankPlain{bf16(x), inputs}, table, inputs, x.ne[1], static_cast<float*>(u.data), stream);
+}
+
+void lowrank_expand_add_launch(const Tensor& u, std::span<const LowRankExpansion> expansions, cudaStream_t stream) {
+    const std::int32_t rank    = expansions.front().up.ne[0];
+    const std::int32_t columns = expansions.front().destination->ne[1];
+    const bool fp32            = expansions.front().destination->dtype == DType::FP32;
+    const std::int64_t element = fp32 ? 4 : 2;
+    const int rows             = wide(columns) ? kWideExpandRows : kLowRankThreads / lanes(rank);
+    LowRankExpansions table{};
+    for (std::size_t i = 0; i < expansions.size(); ++i) {
+        const LowRankExpansion& e = expansions[i];
+        table.up[i]               = f32(e.up);
+        table.pass[i]             = f32(e.gate.pass);
+        table.remaining[i]        = f32(e.gate.remaining);
+        table.scale[i]            = e.gate.scale;
+        table.offset[i]           = e.rank_offset;
+        table.outputs[i]          = e.up.ne[1];
+        table.stride[i]           = e.destination->nb[1] / element;
+        table.destination[i]      = e.destination->data;
+        table.first_block[i + 1]  = table.first_block[i] + static_cast<std::int32_t>(blocks(e.up.ne[1], rows));
+    }
+    table.count       = static_cast<std::int32_t>(expansions.size());
+    const auto launch = [&]<class Out>() {
+        if (wide(columns)) {
+            const dim3 grid(static_cast<unsigned int>(table.first_block[table.count]), blocks(columns, kWideExpandColumns));
+            lowrank_expand_add_wide_kernel<Out><<<grid, kLowRankThreads, 0, stream>>>(f32(u), u.ne[0], table, rank, columns);
+            return;
+        }
+        const dim3 grid(static_cast<unsigned int>(table.first_block[table.count]), blocks(columns, kLoopExpandColumns));
+        with_lanes(rank, [&]<int Lanes>() {
+            lowrank_expand_add_kernel<Lanes, Out><<<grid, kLowRankThreads, 0, stream>>>(f32(u), u.ne[0], table, rank,
+                                                                                        columns);
+        });
+    };
+    if (fp32) {
+        launch.template operator()<float>();
+    } else {
+        launch.template operator()<__nv_bfloat16>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tensor& state_norm,
                        const Tensor& anchor_norm, const Tensor& down, const Tensor& up,
                        const LoopGateRow& state_gate, const LoopGateRow& mix_gate, Tensor& out,

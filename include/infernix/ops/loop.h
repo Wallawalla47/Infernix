@@ -13,8 +13,9 @@ namespace infernix::ops {
 
 /**
  * Recurrent-depth loop Ops: a loop adapter's workspace entry, its cross-pass mixers and
- * LoopCD-Hidden (docs/looped-qwen.md). The adapter's per-pass low-rank updates of the core's
- * projections are LoRA sites (include/infernix/ops/lora.h).
+ * LoopCD-Hidden (docs/looped-qwen.md). The 27B adapter's per-pass low-rank updates of the core's
+ * projections are LoRA sites (include/infernix/ops/lora.h); Qwen4Exp's (Flash-Next) are the
+ * lowrank_project / lowrank_expand_add pair below, ported from NInfer-all's loop Ops.
  *
  * Shapes follow the Tensor convention (ne[0] fastest). Activations are contiguous BF16 [H, T]
  * (column t is token t). A low-rank down matrix is FP32 [K, R] (row r of the adapter's [R, K] matrix
@@ -39,6 +40,39 @@ struct LoopGateRow {
     Tensor pass;
     Tensor remaining;
 };
+
+// The gate a low-rank expansion scales rank value r by: g[r] = scale * (1 + pass[r] + remaining[r]) (pass and
+// remaining FP32 [R] or empty: an ungated update is its scale alone).
+struct LowRankGate {
+    Tensor pass;
+    Tensor remaining;
+    float scale = 1.0F;
+};
+
+// The most down matrices one low-rank product reads, and expansions one expansion launch writes.
+inline constexpr std::size_t kLowRankMaximumDowns      = 4;
+inline constexpr std::size_t kLowRankMaximumExpansions = 4;
+
+// u[offset_i + r, t] = sum_k A_i[k, r] * x[k, t] for x BF16 [K, T] contiguous and each down matrix A_i FP32 [K, R_i]
+// contiguous (one to four, sum of R_i = R <= 128), u FP32 [R, T] contiguous: the matrices' rank rows follow each other
+// in u, offset_i = R_0 + ... + R_(i-1). No workspace. (A loop adapter's low-rank update of a projection: Flash-Next.)
+void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u, cudaStream_t stream);
+
+// One expansion of lowrank_expand_add: its rank rows of u, up matrix and gate, and the destination it adds into.
+struct LowRankExpansion {
+    std::int32_t rank_offset = 0;
+    Tensor up;
+    LowRankGate gate;
+    Tensor* destination = nullptr;
+};
+
+// destination_e[n, t] = bf16(destination_e[n, t] + sum_r B_e[r, n] * g_e[r] * u[offset_e + r, t]) for each of one to
+// four expansions: B FP32 [R, N] contiguous (R a multiple of four up to 128, one R for the launch), u FP32
+// [>= offset + R, T] contiguous, each destination BF16 [N, T] with contiguous rows in each column and any column stride
+// (rows of a wider plane); an FP32 destination (router logits) takes the sum unrounded. The update is added after the
+// projection's own rounding, as PEFT adds a LoRA's term to its base layer's output. The destinations share a dtype and
+// width and overlap neither each other nor u; updated in place, no workspace.
+void lowrank_expand_add(const Tensor& u, std::span<const LowRankExpansion> expansions, cudaStream_t stream);
 
 // Workspace of loop_entry and loop_mix for T in [first, last] with rank R (a multiple of four up to
 // 128).

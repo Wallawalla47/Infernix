@@ -56,6 +56,53 @@ bool lane_rank(std::int64_t rank) { return rank > 0 && rank <= kMaximumRank && r
 
 } // namespace
 
+void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u, cudaStream_t stream) {
+    const char* op = "lowrank_project";
+    require(matrix(x, DType::BF16) && x.ne[0] > 0 && x.ne[1] > 0, op, "x must be a contiguous BF16 [K, T] tensor");
+    require(!downs.empty() && downs.size() <= kLowRankMaximumDowns, op, "a product reads one to four down matrices");
+    std::int64_t rank = 0;
+    for (const Tensor& down : downs) {
+        require(matrix(down, DType::FP32) && down.ne[0] == x.ne[0] && down.ne[1] > 0, op,
+                "each down must be a contiguous FP32 [K, R_i] tensor");
+        rank += down.ne[1];
+    }
+    require(rank <= kMaximumRank, op, "the down matrices' ranks sum to at most 128");
+    require(matrix(u, DType::FP32) && u.ne[0] == rank && u.ne[1] == x.ne[1], op,
+            "u must be a contiguous FP32 [R, T] tensor");
+    detail::lowrank_project_launch(x, downs, u, stream);
+}
+
+void lowrank_expand_add(const Tensor& u, std::span<const LowRankExpansion> expansions, cudaStream_t stream) {
+    const char* op = "lowrank_expand_add";
+    require(!expansions.empty() && expansions.size() <= kLowRankMaximumExpansions, op,
+            "a launch takes one to four expansions");
+    const Tensor* const first = expansions.front().destination;
+    require(first != nullptr, op, "every expansion needs a destination");
+    for (const LowRankExpansion& expansion : expansions) {
+        const Tensor& up = expansion.up;
+        require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] > 0, op,
+                "up must be a contiguous FP32 [R, N] tensor, R a multiple of four up to 128");
+        require(up.ne[0] == expansions.front().up.ne[0], op, "the expansions share one rank");
+        require(expansion.destination != nullptr, op, "every expansion needs a destination");
+        const Tensor& destination  = *expansion.destination;
+        const std::int64_t element = destination.dtype == DType::FP32 ? 4 : 2;
+        require(destination.data != nullptr && (destination.dtype == DType::BF16 || destination.dtype == DType::FP32) &&
+                    destination.dtype == first->dtype && destination.ne[0] == up.ne[1] && destination.ne[1] > 0 &&
+                    destination.ne[1] == first->ne[1] && destination.ne[2] == 1 && destination.ne[3] == 1 &&
+                    destination.nb[0] == element && destination.nb[1] >= destination.ne[0] * element &&
+                    destination.nb[1] % element == 0,
+                op,
+                "each destination must be a BF16 or FP32 [N, T] tensor with contiguous columns, all of one dtype and "
+                "width");
+        require(matrix(u, DType::FP32) && expansion.rank_offset >= 0 && expansion.rank_offset + up.ne[0] <= u.ne[0] &&
+                    u.ne[1] == destination.ne[1],
+                op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
+        require(optional_vector(expansion.gate.pass, up.ne[0]) && optional_vector(expansion.gate.remaining, up.ne[0]),
+                op, "a gate row is FP32 [R] or empty");
+    }
+    detail::lowrank_expand_add_launch(u, expansions, stream);
+}
+
 std::size_t loop_entry_workspace_bytes(std::int32_t rank, std::int32_t first, std::int32_t last) {
     require_interval(first, last, "loop_entry");
     return block_bytes(3, rank, last);

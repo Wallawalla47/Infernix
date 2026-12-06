@@ -682,6 +682,149 @@ int run_stack_cd(std::int32_t streams, std::int32_t hidden, std::int32_t groups,
     return failures;
 }
 
+// --- lowrank_project and lowrank_expand_add ------------------------------------------------------
+
+// One product of x through `ranks.size()` down matrices, then one expansion each into its own destination (BF16 or
+// FP32, columns `stride` elements apart when larger than its rows, the rows past its own left untouched): u against
+// FP64 and each destination against fl(dest + sum_r B[n, r] g[r] u[r]) evaluated in FP64.
+int run_lowrank(std::int32_t inputs, const std::vector<std::int32_t>& ranks, const std::vector<std::int32_t>& outputs,
+                std::int32_t columns, bool gated, bool fp32_out, std::int32_t stride, std::uint32_t seed) {
+    const std::string label = "lowrank K=" + std::to_string(inputs) + " T=" + std::to_string(columns) +
+                              (gated ? " gated" : " ungated") + (fp32_out ? " fp32" : "");
+    const auto count = ranks.size();
+    const auto x     = uniform(std::size_t(inputs) * columns, seed, -4.0F, 4.0F, true);
+    std::int32_t total = 0;
+    std::vector<std::vector<float>> downs, ups, passes, remainings, destinations;
+    for (std::size_t e = 0; e < count; ++e) {
+        downs.push_back(uniform(std::size_t(ranks[e]) * inputs, seed + 10 * std::uint32_t(e) + 1, -0.05F, 0.05F));
+        ups.push_back(uniform(std::size_t(outputs[e]) * ranks[e], seed + 10 * std::uint32_t(e) + 2, -0.2F, 0.2F));
+        passes.push_back(uniform(ranks[e], seed + 10 * std::uint32_t(e) + 3, -0.5F, 0.5F));
+        remainings.push_back(uniform(ranks[e], seed + 10 * std::uint32_t(e) + 4, -0.5F, 0.5F));
+        const std::int32_t width = std::max(outputs[e], stride);
+        destinations.push_back(uniform(std::size_t(width) * columns, seed + 10 * std::uint32_t(e) + 5, -8.0F, 8.0F, true));
+        total += ranks[e];
+    }
+    constexpr float kScale = 2.0F; // alpha 32 over rank 16
+    // FP64 u and each destination.
+    std::vector<double> u(std::size_t(total) * columns), u_magnitude(u.size());
+    for (std::int32_t t = 0, offset = 0; t < columns; ++t, offset = 0) {
+        for (std::size_t e = 0; e < count; ++e) {
+            for (std::int32_t r = 0; r < ranks[e]; ++r) {
+                double sum = 0.0, magnitude = 0.0;
+                for (std::int32_t k = 0; k < inputs; ++k) {
+                    const double p = double(downs[e][std::size_t(r) * inputs + k]) * x[std::size_t(t) * inputs + k];
+                    sum += p;
+                    magnitude += std::abs(p);
+                }
+                u[std::size_t(t) * total + offset + r]           = sum;
+                u_magnitude[std::size_t(t) * total + offset + r] = magnitude;
+            }
+            offset += ranks[e];
+        }
+    }
+    std::vector<DeviceBuffer> d_downs, d_ups, d_pass, d_rem, d_dest;
+    std::vector<Tensor> down_tensors, dest_tensors(count);
+    std::vector<ops::LowRankExpansion> expansions;
+    for (std::size_t e = 0; e < count; ++e) {
+        d_downs.push_back(to_device_f32(downs[e]));
+        d_ups.push_back(to_device_f32(ups[e]));
+        d_pass.push_back(to_device_f32(passes[e]));
+        d_rem.push_back(to_device_f32(remainings[e]));
+        d_dest.push_back(fp32_out ? to_device_f32(destinations[e]) : to_device_bf16(destinations[e]));
+    }
+    std::int32_t offset = 0;
+    for (std::size_t e = 0; e < count; ++e) {
+        down_tensors.push_back(Tensor(d_downs[e].p, DType::FP32, {inputs, ranks[e]}));
+        const std::int32_t width = std::max(outputs[e], stride);
+        dest_tensors[e] = Tensor(d_dest[e].p, fp32_out ? DType::FP32 : DType::BF16, {width, columns}).slice(0, 0, outputs[e]);
+        ops::LowRankGate gate{.scale = kScale};
+        if (gated) {
+            gate.pass      = Tensor(d_pass[e].p, DType::FP32, {ranks[e]});
+            gate.remaining = Tensor(d_rem[e].p, DType::FP32, {ranks[e]});
+        }
+        expansions.push_back({.rank_offset = offset,
+                              .up          = Tensor(d_ups[e].p, DType::FP32, {ranks[e], outputs[e]}),
+                              .gate        = gate,
+                              .destination = &dest_tensors[e]});
+        offset += ranks[e];
+    }
+    DeviceBuffer du(std::size_t(total) * columns * sizeof(float));
+    Tensor ut(du.p, DType::FP32, {total, columns});
+    DeviceBuffer dx = to_device_bf16(x);
+    ops::lowrank_project(Tensor(dx.p, DType::BF16, {inputs, columns}), down_tensors, ut, nullptr);
+    // Expansions sharing a rank go in one launch (all of these do).
+    ops::lowrank_expand_add(ut, expansions, nullptr);
+    cuda_synchronize();
+    int failures = verify_sums(label + " u", from_device_f32(du, u.size()), u, u_magnitude);
+    offset       = 0;
+    for (std::size_t e = 0; e < count; ++e) {
+        const std::int32_t width = std::max(outputs[e], stride);
+        std::vector<double> expected(std::size_t(width) * columns), magnitude(expected.size());
+        for (std::int32_t t = 0; t < columns; ++t) {
+            for (std::int32_t n = 0; n < width; ++n) {
+                const std::size_t i = std::size_t(t) * width + n;
+                double value = destinations[e][i], mag = std::abs(value);
+                if (n < outputs[e]) {
+                    for (std::int32_t r = 0; r < ranks[e]; ++r) {
+                        const double g = kScale * (1.0 + (gated ? double(passes[e][r]) + remainings[e][r] : 0.0));
+                        const double p = double(ups[e][std::size_t(n) * ranks[e] + r]) * g *
+                                         u[std::size_t(t) * total + offset + r];
+                        value += p;
+                        mag += std::abs(double(ups[e][std::size_t(n) * ranks[e] + r]) * g) *
+                               u_magnitude[std::size_t(t) * total + offset + r];
+                    }
+                }
+                expected[i]  = value;
+                magnitude[i] = mag;
+            }
+        }
+        const std::string which = label + " expansion " + std::to_string(e);
+        failures += fp32_out ? verify_sums(which, from_device_f32(d_dest[e], expected.size()), expected, magnitude)
+                             : verify_pointwise(which, from_device_bf16(d_dest[e], expected.size()), expected, bf16_store());
+        offset += ranks[e];
+    }
+    return failures;
+}
+
+// A column's bytes from lowrank_project and lowrank_expand_add in a call of up to 64 columns are a one-column call's
+// (a decode or verification call runs them in slices of at most 64).
+int run_lowrank_width_invariance(std::int32_t inputs, std::int32_t rank, std::int32_t outputs, std::int32_t columns,
+                                 std::uint32_t seed) {
+    const std::string label = "lowrank width invariance T=" + std::to_string(columns);
+    const auto x    = uniform(std::size_t(inputs) * columns, seed, -4.0F, 4.0F, true);
+    const auto down = uniform(std::size_t(rank) * inputs, seed + 1, -0.05F, 0.05F);
+    const auto up   = uniform(std::size_t(outputs) * rank, seed + 2, -0.2F, 0.2F);
+    const auto pass = uniform(rank, seed + 3, -0.5F, 0.5F), remaining = uniform(rank, seed + 4, -0.5F, 0.5F);
+    const auto y    = uniform(std::size_t(outputs) * columns, seed + 5, -8.0F, 8.0F, true);
+    DeviceBuffer dx = to_device_bf16(x), dd = to_device_f32(down), du = to_device_f32(up);
+    DeviceBuffer dp = to_device_f32(pass), dr = to_device_f32(remaining);
+    DeviceBuffer sliced = to_device_bf16(y), alone = to_device_bf16(y);
+    DeviceBuffer u(std::size_t(rank) * columns * sizeof(float));
+    const auto run = [&](std::int32_t first, std::int32_t width, void* out) {
+        const Tensor xt(static_cast<std::uint8_t*>(dx.p) + std::size_t(first) * inputs * 2, DType::BF16, {inputs, width});
+        const Tensor down_t(dd.p, DType::FP32, {inputs, rank});
+        Tensor ut(u.p, DType::FP32, {rank, width});
+        ops::lowrank_project(xt, std::span<const Tensor>(&down_t, 1), ut, nullptr);
+        Tensor yt(static_cast<std::uint8_t*>(out) + std::size_t(first) * outputs * 2, DType::BF16, {outputs, width});
+        const ops::LowRankExpansion expansion{
+            .rank_offset = 0,
+            .up          = Tensor(du.p, DType::FP32, {rank, outputs}),
+            .gate        = {.pass = Tensor(dp.p, DType::FP32, {rank}), .remaining = Tensor(dr.p, DType::FP32, {rank}),
+                            .scale = 2.0F},
+            .destination = &yt};
+        ops::lowrank_expand_add(ut, std::span<const ops::LowRankExpansion>(&expansion, 1), nullptr);
+    };
+    for (std::int32_t first = 0; first < columns; first += 64) { run(first, std::min(std::int32_t{64}, columns - first), sliced.p); }
+    for (std::int32_t t = 0; t < columns; ++t) { run(t, 1, alone.p); }
+    cuda_synchronize();
+    const std::size_t count = std::size_t(outputs) * columns;
+    if (from_device<std::uint16_t>(sliced, count) != from_device<std::uint16_t>(alone, count)) {
+        std::cerr << label << ": columns differ from one-column calls\n";
+        return 1;
+    }
+    return 0;
+}
+
 int run_refusals() {
     int failures      = 0;
     const auto refuse = [&](const char* label, const std::function<void()>& call) {
@@ -769,11 +912,26 @@ INFERNIX_OP_TEST(loop) {
     // Qwen4-35B-A3B's prompt calls: wide products in slices of up to 1,024 columns, an uneven one among them.
     failures += run_stack_entry(4, 2048, 128, 515, a3b, 140);
     failures += run_stack_entry(4, 2048, 128, 1024, a3b, 141);
-    failures += run_stack_mix(4, 2048, 4, 128, 515, a3b, 142);    failures += run_stack_mix(2, 16, 17, 8, 3, flash, 135);
+    failures += run_stack_mix(4, 2048, 4, 128, 515, a3b, 142);
+    failures += run_stack_mix(2, 16, 17, 8, 3, flash, 135);
     failures += run_stack_width_invariance(4, 2560, 128, 9, flash, 136);
     failures += run_stack_width_invariance(4, 2048, 128, 130, a3b, 137);
     failures += run_stack_cd(4, 2560, 1, 4, {0.15F, 0.0F}, {0, 1, 0, 3}, 138);
     failures += run_stack_cd(4, 2048, 4, 3, {0.15F}, {0, 0, 0}, 139);
+    // Qwen3.8-Flash-Next's low-rank updates (rank 16, alpha 32): the Gated DeltaNet input projections' four from one
+    // product (qkv 10240, z 6144, a and b 48 rows), the attention's q/k/v, the output projections (6144 and the shared
+    // expert's 640 inputs) and the router's 512 FP32 logits in a plane of 513 rows; gated (a core visit) and ungated
+    // (a coda visit) at decode, verification and prompt widths.
+    failures += run_lowrank(2560, {16, 16, 16, 16}, {10240, 6144, 48, 48}, 1, true, false, 0, 300);
+    failures += run_lowrank(2560, {16, 16, 16, 16}, {10240, 6144, 48, 48}, 9, true, false, 0, 301);
+    failures += run_lowrank(2560, {16, 16, 16}, {12288, 512, 512}, 70, false, false, 0, 302);
+    failures += run_lowrank(6144, {16}, {2560}, 64, true, false, 0, 303);
+    failures += run_lowrank(640, {16}, {2560}, 515, true, false, 0, 304);
+    failures += run_lowrank(2560, {16, 16, 16}, {512, 640, 640}, 3, true, false, 0, 305);
+    failures += run_lowrank(2560, {16}, {512}, 9, true, true, 513, 306);
+    failures += run_lowrank(2560, {16}, {512}, 130, false, true, 513, 307);
+    failures += run_lowrank(2560, {16, 16}, {10240, 6144}, 7, true, false, 16384, 308);
+    failures += run_lowrank_width_invariance(2560, 16, 6144, 130, 309);
     failures += run_refusals();
     std::cout << (failures ? "FAIL" : "OK") << " loop\n";
     return failures ? 1 : 0;
