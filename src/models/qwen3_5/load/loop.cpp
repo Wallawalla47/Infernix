@@ -189,8 +189,10 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
     loop.lora_scale = static_cast<float>(c.at("lora_alpha").get<double>() / loop.lora_rank);
     loop.passes     = passes != 0 ? passes : kDefaultPasses;
     if (loop.passes > loop.max_passes) {
-        refuse(out.source, "--loop-passes " + std::to_string(loop.passes) + " exceeds its max_passes " +
-                               std::to_string(loop.max_passes));
+        refuse(out.source, (passes != 0 ? "--loop-passes " : "the default --loop-passes ") + std::to_string(loop.passes) +
+                               " exceeds its max_passes " + std::to_string(loop.max_passes) +
+                               (passes != 0 ? std::string() : ": give --loop-passes " + std::to_string(loop.max_passes) +
+                                                                  " or less"));
     }
     loop.default_passes = default_passes != 0 ? default_passes : loop.passes;
     if (loop.default_passes > loop.passes) {
@@ -304,7 +306,15 @@ LoraBinding loop_binding(const LoopAdapter& adapter, const LoopConfig& loop, std
     LoraBinding binding;
     binding.file        = adapter.file;
     binding.source      = adapter.source;
-    binding.dtype       = adapter.file->tensors().begin()->second.dtype;
+    // The factors' stored type for describe(): read_loop_adapter takes F32, BF16 and F16 tensor by tensor.
+    for (const auto& [name, tensor] : adapter.file->tensors()) {
+        if (binding.dtype.empty()) {
+            binding.dtype = tensor.dtype;
+        } else if (binding.dtype != tensor.dtype) {
+            binding.dtype = "mixed";
+            break;
+        }
+    }
     binding.base_model  = "Qwen/Qwen3.8-27B";
     binding.padded_rank = (loop.lora_rank + 15U) / 16U * 16U;
     binding.layers.resize(layers);

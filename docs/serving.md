@@ -2632,7 +2632,10 @@ would make the series cardinality unbounded.
 Each request row carries its id, completion time in Unix seconds, `label` (the request's
 `X-Infernix-Request-Label`, or `null` without one), protocol, finish reason, token counts, cache
 reuse, TTFT/prompt/decode milliseconds, total seconds, speculative draft and accept counts, and the
-Qwen3.8-Flash-Next expert-cache lookups. Inkling 2's `prompt_ms` is its prompt calls' time on the
+Qwen3.8-Flash-Next expert-cache lookups. A prompt call that prefills several requests together (`--prefill-groups on`)
+counts in full in each one's `prompt_ms` (each waited that long), so the session rows' `prefill_s` counts that call
+once for each request in it and their `prefill_tok_s` is the requests' rate, not the GPU's; decode time is shared out
+by rows (`decode_ms` is a request's share of its rounds). Inkling 2's `prompt_ms` is its prompt calls' time on the
 GPU (timing events around each call), so a prompt that prefills beside decoding requests is not
 credited only with its last chunk's wait; a restore from the prefix cache before the calls is not in
 it (the time to first token is), so its prefill rate is the rate of the computed tokens. Time sums the engine does not accumulate (`prompt_ms` and

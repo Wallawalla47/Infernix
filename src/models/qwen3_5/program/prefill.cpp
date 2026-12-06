@@ -1504,7 +1504,8 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         seconds = std::chrono::duration<double>(Clock::now() - started).count();
 
         // The lanes that ended their prompts: their first tokens (the call synchronized), as advance_prefill's last
-        // pass. The cost model does not learn from a group's time (it is no prompt's own).
+        // pass. The cost model does not learn from a group's time (it is no prompt's own); each lane's prefill time
+        // counts the whole call, as Inkling 2's group calls do (each waited that long; docs/serving.md, metrics).
         for (std::size_t row = 0; row < sampled; ++row) {
             const std::uint32_t lane          = completed_lanes[row];
             SequenceState& sequence           = active_sequence(lane);
