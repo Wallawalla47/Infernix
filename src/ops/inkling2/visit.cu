@@ -1458,6 +1458,12 @@ namespace {
 // from; one of the two.
 template <class Args>
 void check_message_outputs(const Args& a, const char* op) {
+    if constexpr (std::is_base_of_v<EntryArgs, Args>) {
+        // Only the wide kernel writes the gate's inputs in halves; the narrow one writes gate_input whatever gate_m is.
+        if (a.gate_m != nullptr && a.columns <= kNarrowColumns) {
+            throw std::invalid_argument(std::string(op) + ": the gate's inputs in halves (gate_m) are for wide calls");
+        }
+    }
     const bool inputs = [&] {
         if constexpr (std::is_base_of_v<EntryArgs, Args>) {
             if (a.gate_m != nullptr) { return a.gate_x != nullptr && a.gate_input == nullptr && a.nq == 1; }
