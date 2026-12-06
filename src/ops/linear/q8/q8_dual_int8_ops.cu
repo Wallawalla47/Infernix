@@ -16,7 +16,7 @@ void run(const Tensor& x, const Weight& weight, Output output, int limbs, Worksp
     if (limbs != 1 && limbs != 2) { throw std::invalid_argument("q8-dual-int8: limbs must be 1 or 2"); }
     const Q8LinearOperands operands = q8_linear_operands(x, weight);
     validate_q8_operands(operands);
-    if (!q8_dual_int8_admits(operands.rows, operands.k, operands.padded_k)) {
+    if (!q8_dual_int8_admits(operands.rows, operands.k, operands.padded_k, limbs)) {
         throw std::invalid_argument("q8-dual-int8: the problem is not admitted");
     }
     auto scope = workspace.scope();
@@ -37,7 +37,7 @@ void run(const Tensor& x, const Weight& weight, Output output, int limbs, Worksp
 std::size_t q8_dual_int8_workspace_bytes(std::int32_t rows, std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
                                          LinearRoutes routes) {
     const int limbs = q8_dual_int8_limbs(routes);
-    if (limbs == 0 || !q8_dual_int8_admits(rows, k, padded_k)) { return 0; }
+    if (limbs == 0 || !q8_dual_int8_admits(rows, k, padded_k, limbs)) { return 0; }
     // The arena's own alignment slack.
     return q8_dual_int8_planes_bytes(padded_k, tokens, limbs) + 256;
 }

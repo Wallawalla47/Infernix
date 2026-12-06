@@ -271,6 +271,10 @@ struct ForwardBatch {
     // Forward::last_layer_kept(T) columns only. The other columns' final residuals keep the attention half alone and
     // are not read; the layer's route log holds -1 for them.
     bool trim_last_layer = false;
+    // An eager prompt call's bound on every column's position + 1 (ops::QsaBatch::context_bound), from the host's own
+    // staged positions: it sizes the QSA selection's score rows. 0 (decode and verification rounds, which CUDA Graphs
+    // replay with new positions, and every call that does not know it): the max_context bound.
+    std::int32_t context_bound = 0;
 };
 
 // One call of the MTP drafter (design §11.2). Cell c of a sequence pairs a residual at position c
@@ -696,6 +700,7 @@ private:
         const Tensor& slots;
         const Tensor& table_rows;
         std::int32_t batch = 0, width = 0;
+        std::int32_t context_bound = 0; // ForwardBatch::context_bound
     };
     // moe_impl: `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many
     // columns. With inject and residual, the output is injected into the residual streams (and not

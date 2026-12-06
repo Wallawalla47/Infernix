@@ -267,11 +267,20 @@ std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesyst
     return out;
 }
 
+// The 8-bit prompt copies of the attention parents (Parameters' prompt_q8), for the route's Info line.
+static std::string prompt_q8_note(const models::qwen4_exp::execution::Parameters& parameters) {
+    if (parameters.prompt_q8_copies == 0) { return {}; }
+    return "; the " + std::to_string(parameters.prompt_q8_copies) + " BF16 attention parents read through 8-bit copies (" +
+           std::to_string((parameters.prompt_q8_bytes + (1 << 20) - 1) >> 20) + " MiB)";
+}
+
 Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> source, const EngineOptions& options)
     // --a8-activations: a GGUF import's hyper-connection matrices repacked to Q8 at load (execution::Parameters'
-    // hc_q8; the loader left them unpacked for it).
+    // hc_q8; the loader left them unpacked for it). --a8-activations / --expert-a4-activations: the attention
+    // parents' Q8 prompt copies on a Dense8 artifact (prompt_q8).
     : model(std::move(source)),
-      parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack),
+      parameters(*model, models::load_options(options, models::Architecture::Qwen4Exp).hc_q8_repack,
+                 models::load_options(options, models::Architecture::Qwen4Exp).prompt_q8),
       frontend(models::qwen3_5::make_frontend(model->resources(), frontend_options(options))),
       capacity(options.max_context) {}
 
@@ -1011,7 +1020,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                         ? "; the " + std::to_string(instance->parameters.hc_q8_repacked) +
                               " hyper-connection matrices repacked to 8-bit weights at load"
                         : std::string()) +
-                   "; every other call keeps its route");
+                   prompt_q8_note(instance->parameters) + "; every other call keeps its route");
     }
     // --expert-a4-activations on Qwen4-35B-A3B (W4A4 prompt calls): its prompts' dense projections take --a8-activations'
     // 8-bit route too, so the 4-bit option is never more precise or slower than the 8-bit one in prompts (owner,
@@ -1023,7 +1032,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             report(options, DiagnosticLevel::Info,
                    "--expert-a4-activations (approximate): prompt calls run the routed experts W4A4 and the wide Q8 "
                    "dense projections and hyper-connection mixers on 8-bit activations (int8 codes per 32 values, as "
-                   "--a8-activations); decode and verification stay 16-bit");
+                   "--a8-activations)" + prompt_q8_note(instance->parameters) +
+                       "; decode and verification stay 16-bit");
         }
     }
     // Every default route forks the shared expert at the layer's input (after the routed experts' early encoding,

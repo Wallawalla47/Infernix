@@ -48,6 +48,9 @@ struct AttentionParameters {
     // [q | gate | k | v, H] here and [index q | index k, H] in index_projection.
     LinearParameters projection;
     std::optional<LinearParameters> index_projection;
+    // A Q8 copy of a BF16 `projection` that the 8-bit dense prompt route reads (Parameters' prompt_q8): prompt calls
+    // under LinearRoutes::Q8Int8 only; every other call reads `projection`.
+    std::optional<LinearParameters> prompt_projection;
     Tensor query_norm, key_norm, index_query_norm, index_key_norm;
     LinearParameters output;
 };
@@ -150,7 +153,10 @@ public:
     // (ops::hyper_connection_repack_q8), so each mix reads half the weight bytes; the MTP drafter keeps its own.
     // Other artifacts keep theirs (the repack was measured faster on a GGUF import only). The Model's views of those matrices are not BF16
     // afterwards: only these Parameters may read them.
-    explicit Parameters(const Model& model, bool hc_q8 = false);
+    // prompt_q8 (--a8-activations or --expert-a4-activations, LOSSY, opt-in): on an artifact with Q8 dense
+    // projections (Dense8), each attention block's BF16 parent projection also gets a Q8 copy (q8_g32.h) for prompt
+    // calls on the 8-bit dense route (AttentionParameters::prompt_projection); decode keeps the BF16 matrix.
+    explicit Parameters(const Model& model, bool hc_q8 = false, bool prompt_q8 = false);
     ~Parameters();
     Parameters(const Parameters&)            = delete;
     Parameters& operator=(const Parameters&) = delete;
@@ -171,6 +177,8 @@ public:
     DraftHeadParameters draft_head;
     std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
     std::uint32_t hc_q8_repacked = 0; // matrices the hc_q8 repack rewrote
+    std::uint32_t prompt_q8_copies = 0; // attention parents given a prompt_q8 copy
+    std::uint64_t prompt_q8_bytes  = 0; // their device bytes
     // --ablate (docs/ablate.md): the direction's device copy and each layer's cuts; nullopt without a sidecar.
     std::optional<AblateParameters> ablate;
 
@@ -189,6 +197,7 @@ private:
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
+    std::vector<DeviceBuffer> prompt_q8_; // the prompt_q8 copies' codes and scales
 };
 
 } // namespace infernix::models::qwen4_exp::execution

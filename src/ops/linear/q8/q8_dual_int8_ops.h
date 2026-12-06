@@ -20,12 +20,13 @@ namespace infernix::ops::detail {
     return has_route(routes, LinearRoutes::Q8Int8) ? 1 : has_route(routes, LinearRoutes::Q8DualInt8) ? 2 : 0;
 }
 
-// The problems the routes take: K of 2,048 or more and N of 1,024 or more (whole 64-value K tiles). Measured at 4,096
-// columns (RTX 5090, encode included, two limbs): [12288,2048] 1.13x, [9856,2048] 1.16x (a Q8 matrix of that shape;
-// Qwen4-35B-A3B Dense8 stores its QSA parent in BF16), [2048,4096] 1.19x, [1024,2048] 1.09x the row-split ring; the
-// narrower ones (K 256 / 512, N 260) were slower with their encode.
-[[nodiscard]] constexpr bool q8_dual_int8_admits(std::int32_t rows, std::int32_t k, std::int32_t padded_k) noexcept {
-    return k >= 2048 && rows >= 1024 && k == padded_k && padded_k % 128 == 0;
+// The problems the routes take: N of 1,024 or more (whole 64-value K tiles) and K of 2,048 or more for two limbs, 512 or
+// more for one. Measured at 4,096 columns (RTX 5090, encode included), two limbs: [12288,2048] 1.13x, [9856,2048] 1.16x,
+// [2048,4096] 1.19x, [1024,2048] 1.09x the row-split ring; the narrower ones (K 256 / 512, N 260) were slower with their
+// encode. One limb: [2048,512] (Qwen4-35B-A3B's shared expert down) 41.1 us against the ring's 57.5 (2026-12-06).
+[[nodiscard]] constexpr bool q8_dual_int8_admits(std::int32_t rows, std::int32_t k, std::int32_t padded_k,
+                                                 int limbs) noexcept {
+    return k >= (limbs == 1 ? 512 : 2048) && rows >= 1024 && k == padded_k && padded_k % 128 == 0;
 }
 
 // The workspace the route needs for `tokens` columns (the encoded activations), 0 where it does not apply.

@@ -2971,7 +2971,22 @@ public:
         }
         // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
         if (last && lane.vision) { vision_release(lane); }
-        if (!last) {
+        // A non-last call's routes reach the residency once the device has run it. Resident experts (Qwen4-35B-A3B in
+        // VRAM) keep no route log, frames or VRAM control, so with no route trace and no busy KV shrink nothing here
+        // reads the call's results: the host goes on to stage the next call (its n-gram rows; eager uploads copy
+        // through the pinned staging ring, so the io image is free at once) while this one runs. The sync left the
+        // GPU idle ~4 ms at every 4,096-token chunk boundary (nsys 2026-12-06: device wait, 2.2 ms of n-gram rows,
+        // then the launches). The prompt's last call still synchronizes (sample) and checks the device. The host still
+        // waits for the call before this one (prompt_call_done_), so at most two prompt calls are in flight: the device
+        // never runs more than one call ahead of the host, as a decode round or another lane's call enqueued next waits
+        // behind at most this call and the one before it.
+        const bool overlap_next = residency_->resident() && !trace_ && !kv_shrink_busy_;
+        if (!last && overlap_next) {
+            const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+            prompt_call_done_.synchronize(); // the previous call (a no-op once it has run, or before any call)
+            prompt_call_done_.record(device_.stream);
+        }
+        if (!last && !overlap_next) {
             {
                 const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
                 device_.synchronize();
@@ -2983,6 +2998,8 @@ public:
                         static_cast<std::uint32_t>(begin));
             apply_prompt_routes(lane, width, promotions);
             apply_vram_target(false);
+        } else if (!last) {
+            apply_vram_target(false); // host-only for resident experts: no VRAM control, and no KV shrink while busy
         }
 
         return prefill_progress(lane, index, begin, width, static_cast<std::uint32_t>(width), last, promotions, start);
@@ -3053,7 +3070,8 @@ public:
 
     // The progress of a prefill unit whose calls were enqueued (the last ends at `begin + width`,
     // `tokens` prompt tokens in all): for the prompt's last call the first token is sampled and the
-    // pending batch returned. Non-last units have already synchronized and applied their routes.
+    // pending batch returned. Non-last units have already synchronized and applied their routes (resident experts:
+    // nothing to apply, and the device runs on while the next unit is staged).
     // `head`: a pair call's head (apply_prompt_routes).
     PrefillProgress prefill_progress(Lane& lane, std::uint32_t index, std::int32_t begin, std::int32_t width,
                                      std::uint32_t tokens, bool last, std::size_t promotions,
@@ -6335,6 +6353,13 @@ private:
             const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
             fb.lossless_keys      = *std::max_element(positions, positions + cols) + 1;
         }
+        // An eager call (prefill chunk, forced tokens) bounds its columns' contexts by the staged positions, which
+        // sizes the QSA selection's score rows. Decode and verification rounds are graph calls whose replays stage new
+        // positions, so they keep the max_context bound.
+        if (!decode_round && verify == nullptr) {
+            const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
+            fb.context_bound      = *std::max_element(positions, positions + cols) + 1;
+        }
         Tensor logits = head_logits(logit_columns);
         forward_->run(fb, logits);
         round_logits(logit_columns, device_.stream);
@@ -8014,6 +8039,9 @@ private:
     std::atomic<std::int64_t> kv_busy_at_{0};
     std::atomic<bool> kv_grown_{false};
     const bool kv_shrink_busy_ = temporary_switches::flag("INFERNIX_TMP_KV_SHRINK_BUSY");
+    // Recorded after each non-last prompt call that does not synchronize (resident experts): the next such call waits
+    // for it, so at most two prompt calls are in flight (prefill's overlap_next).
+    CudaCompletionEvent prompt_call_done_{device_};
     void kv_busy() noexcept { kv_busy_at_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
     bool kv_idle_due() const noexcept {
         return kv_grown_.load() && std::chrono::steady_clock::now().time_since_epoch().count() - kv_busy_at_.load() >=

@@ -257,14 +257,16 @@ struct Fixture {
     std::vector<float> q;                 // [columns, index_heads, 128], BF16 values
     std::vector<std::int32_t> positions, table_rows, tables, tail_slots;
     DeviceBuffer d_q, d_pooled, d_positions, d_table_rows, d_tables, d_tail_slots;
+    int context_bound = 0; // QsaBatch::context_bound of the production runs
 
     QsaBatch batch_view() const {
-        return {.block_tables = Tensor(d_tables.p, DType::I32, {pages_per_row, batch}),
-                .table_rows   = Tensor(d_table_rows.p, DType::I32, {batch}),
-                .positions    = Tensor(d_positions.p, DType::I32, {columns}),
-                .tail_slots   = Tensor(d_tail_slots.p, DType::I32, {batch}),
-                .batch        = batch,
-                .width        = width};
+        return {.block_tables  = Tensor(d_tables.p, DType::I32, {pages_per_row, batch}),
+                .table_rows    = Tensor(d_table_rows.p, DType::I32, {batch}),
+                .positions     = Tensor(d_positions.p, DType::I32, {columns}),
+                .tail_slots    = Tensor(d_tail_slots.p, DType::I32, {batch}),
+                .batch         = batch,
+                .width         = width,
+                .context_bound = context_bound};
     }
     Tensor index_q() const { return Tensor(d_q.p, DType::BF16, {kDi, g.index_heads, columns}); }
     Tensor pooled() const {
@@ -487,9 +489,8 @@ Selection read_production(const Fixture& f, ProductionBuffers& buffers, const st
     out.counts.resize(f.columns);
     buffers.selected.copy_to_host(out.selected.data(), out.selected.size() * 4);
     buffers.counts.copy_to_host(out.counts.data(), out.counts.size() * 4);
-    const auto scores = infernix::ops::detail::qsa_select_scores(buffers.scratch.data(), f.g, f.max_context);
-    const int group   = infernix::ops::detail::kQsaSelectGroupColumns;
-    out.score_begin   = (f.columns - 1) / group * group;
+    const auto scores = infernix::ops::detail::qsa_select_scores(buffers.scratch.data(), f.g, f.max_context, f.batch_view());
+    out.score_begin   = scores.first_column;
     out.score_stride  = scores.stride;
     out.scores.resize(static_cast<std::size_t>(f.columns - out.score_begin) * scores.stride);
     cuda_check(cudaMemcpy(out.scores.data(), scores.scores, out.scores.size() * 4, cudaMemcpyDeviceToHost),
@@ -620,16 +621,25 @@ void run_case(const Case& c) {
     const Selection ref = run_reference(f, nullptr);
     std::vector<std::pair<int, Fp64Scores>> oracle;
     for (const int t : fp64_columns(f)) { oracle.emplace_back(t, fp64_scores(f, t)); }
-    const std::string& tag = c.name;
-    ProductionBuffers buffers(f);
-    buffers.scratch.fill(0xA5);
-    buffers.selected.fill(0x7F);
-    buffers.counts.fill(0x7F);
-    launch_production(f, buffers, nullptr);
-    cuda_check(cudaStreamSynchronize(nullptr), "production select");
-    const Selection got = read_production(f, buffers, tag);
-    compare(f, ref, got, tag);
-    for (const auto& [t, o] : oracle) { check_fp64(f, got, t, o, tag); }
+    // The production over the same buffers' worth of scratch with no bound (max_context's rows), the tightest bound
+    // (the call's largest position + 1: short score rows, the largest groups) and the loosest (max_context): every
+    // grouping gives the reference's bits.
+    const int tight = *std::max_element(f.positions.begin(), f.positions.end()) + 1;
+    for (const int bound : {0, tight, f.max_context}) {
+        f.context_bound        = bound;
+        const std::string tag  = c.name + (bound == 0 ? "" : bound == tight ? " [tight bound]" : " [max_context bound]");
+        ProductionBuffers buffers(f);
+        buffers.scratch.fill(0xA5);
+        buffers.selected.fill(0x7F);
+        buffers.counts.fill(0x7F);
+        launch_production(f, buffers, nullptr);
+        cuda_check(cudaStreamSynchronize(nullptr), "production select");
+        const Selection got = read_production(f, buffers, tag);
+        compare(f, ref, got, tag);
+        if (bound == 0) {
+            for (const auto& [t, o] : oracle) { check_fp64(f, got, t, o, tag); }
+        }
+    }
     std::printf("  %-44s %5d columns, %6d..%6d blocks\n", c.name.c_str(), f.columns, blocks_of(f, 0),
                 blocks_of(f, f.columns - 1));
 }
@@ -731,6 +741,21 @@ std::vector<Case> cases() {
     wide_r8->ratio  = 8;
     wide_r8->budget = 512;
     add("prefill W=4096 at 27K blocks", 1, 4096, {110000});
+    // Prompt chunks of the serving shape (Qwen4-35B-A3B: ratio 4, top 512) near the start and deep in a context,
+    // whose bounded calls run few large groups: the chunk whose columns pass the budget (position 2048) at 0, the
+    // chunks at ~60K, a chunk narrower than the 4,096 one, and a small max_context where the unbounded group is wide.
+    add("prompt chunk W=4096 at 0", 1, 4096, {0});
+    add("prompt chunk W=2000 at 0", 1, 2000, {0});
+    add("prompt chunk W=4096 at 60000", 1, 4096, {60000});
+    add("prompt chunk W=2000 at 60000", 1, 2000, {60000});
+    add("prompt chunk W=100 at 60000 (one small group)", 1, 100, {60000});
+    auto* small_context = add("prompt chunk W=4096 at 6000, max_context 16K", 1, 4096, {6000});
+    small_context->max_context = 16384;
+    auto* two_rows = add("prompt chunks B=2 W=1500 at 3000 / 60000", 2, 1500, {3000, 60000});
+    two_rows->seed += 1;
+    // Narrow and decode-like calls at the same bound.
+    add("decode-like B=1 W=1 at 60000", 1, 1, {60000});
+    add("verify-like B=2 W=4 at 60000", 2, 4, {60000, 2500});
     // Ties and near ties.
     add("ties period 97, 4K blocks", 2, 3, {16000, 16100}, Keys::Ties, 97);
     add("ties period 3, 1K blocks", 1, 2, {4000}, Keys::Ties, 3);

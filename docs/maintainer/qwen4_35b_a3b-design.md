@@ -645,6 +645,10 @@ bounds.
   274.8 and 1,274.8 → 1,190.6; `--a8` 263.3 / 1,098.0 (MLP 307.9 / 1,270.3). At 4,096 columns: norm 93 µs (its
   bytes, 128 MB, are ~70 µs of DRAM), down 84 µs (17.2 GFLOP: the BF16 FP32-accumulate peak's 82), up + collapse
   94 µs. 97-256 columns unchanged within 0.4 µs.
+  - *Norm occupancy (2026-12-06).* Unbounded, the norm took 180 registers, so one CTA (8 warps) an SM ran it at
+    16.7 % occupancy and 40 % of DRAM bandwidth (ncu: 108 µs at 4,096 columns, `--a8` routes). It is compiled for two
+    CTAs an SM on the BF16 operand and three on the int8 one (registers change no bits; the hashes matched). Op bench a
+    mix at 4,096 columns, three rotated runs: `--a8` 250.8 → 224.0 µs, BF16 272.9 → 269.8.
   - *Rejected:* q8-dual-int8's two int8 limbs as Dense8's down operand. Their RMS error equals the BF16 operand's
     (m's BF16 rounding dominates) and the down GEMM took 115-117 µs on its best tiles (411 on the linear's 128 × 128
     plus tail plan) against BF16's 84 at 4,096 columns: two k32 integer MMAs and a per-group FP32 epilogue a 32-value
@@ -1037,6 +1041,22 @@ and battery.
 - **Prefill:** TMA tensor-core GEMMs, TMA rings fenced (L20).
 - **`--reproducible`:** every problem has a column-invariant route.
 - **Grids:** whole waves on 170 SMs (L3).
+- **The 8-bit dense prompt route (`--a8-activations`, `--expert-a4-activations` on Dense8; 2026-12-06).** Beside the
+  wide projections it covers:
+  - the shared expert, gate/up projected on int8 tensor cores and then SwiGLU from BF16 gate and up (the fused
+    BF16-rate call took 123 us a layer at 4,096 columns), and its [2,048, 512] down, since the one-limb kernel admits
+    K >= 512 (41.1 against the row-split ring's 57.5 us at 4,096 columns);
+  - the QSA parent through a Q8 copy made at load (`Parameters`' prompt_q8, about 215 MiB): Dense8 stores it in BF16,
+    which decode and verification keep reading (745 us a 4,096-column call on BF16 tensor cores).
+  Both changes left the routes' prompt KLD within its interval (WikiText-2, 200 chunks against the lossless NVFP4
+  reference: `--expert-a4-activations` 0.0731 -> 0.0736, `--a8-activations` 0.0330 -> 0.0333).
+- **Rejected (2026-12-06, op bench, same bits).** Tile, stage and CTA-per-SM choices of the one-limb kernel at
+  [2,048, 4,096] (none of 17 faster); a one-limb kernel on the FP8 TMA structure (128 x 256, BK 128, 2 stages): the same
+  bits, 11-26 % slower (long-scoreboard stalls on its bias loads and spills); its variant with BK 64, 3 stages and the
+  biases staged in shared memory still +7.6 % at [12,288, 2,048] x 4,096 (634.9 against 590.1 µs; -9.6 % at 2,000
+  columns, +10 % at [1,024, 2,048]). A timing stub with one scale per 128
+  (or 64) values instead of 32 ran only 13.6-15.6 % (4-8 %) faster, so the per-group epilogue is not what bounds the
+  kernel.
 
 ### 9.6 PLE (D8)
 
@@ -1105,6 +1125,16 @@ and battery.
   - **QSA:** the sparse prompt kernel, attending ≤ 2,051 keys a query, so prefill cost per token stays near flat with
     context (B5).
   - **PLE rows:** a host copy from RAM, or a read from SSD, before the launch.
+  - **QSA selection:** an eager prompt call passes the host bound of its positions (`QsaBatch::context_bound`), so
+    the score rows and groups follow the blocks the call can reach rather than `max_context`: one score and one select
+    launch a layer for a 4,096-token chunk near the start of a context (359 -> 91 us a layer call; 2,509 -> 2,044 us at
+    positions 60,000-64,095), the same selected blocks (2026-12-06).
+- **No mid-prompt sync (resident experts).** A non-last prompt call synchronized the device and then applied its
+  routes to the expert residency; resident banks keep no route log or frames, so (without a route trace or the busy
+  KV shrink) the host stages the next call while the device runs this one. The sync had left the GPU idle about 4 ms
+  at every 4,096-token chunk boundary (nsys 2026-12-06: the device wait, then the next chunk's 2.2 ms of n-gram rows).
+  The host still waits for the call before this one (an event recorded after each such call), so at most two prompt
+  calls are in flight and a decode round enqueued next waits behind at most those two.
 - **Last-chunk handoff.** The final chunk's last token goes to the decode graph as Flash-Next does.
 
 ## 12. Speculation (D9)

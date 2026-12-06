@@ -306,6 +306,8 @@ void run_pass_b16(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (call.tile_columns == B16NarrowShape::kColumns) {
         run_shape<G, B16NarrowShape>(call, pass, stream);
     } else if (call.tile_columns == B16WideShape::kColumns) {
+        // Rejected (same bits): 64 x 128 tiles, 3 stages, two CTAs an SM measured 1,904 against 1,594 us at 4,096
+        // columns (+19 %; offloaded_moe_wide_bench --geometry 35b --activation a16b, 2026-12-06).
         run_shape<G, B16WideShape>(call, pass, stream);
     } else {
         throw std::invalid_argument("offloaded_sparse_moe wide: no BF16 tile shape of " +
