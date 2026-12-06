@@ -37,8 +37,8 @@ using namespace infernix::test;
 
 namespace {
 
-// The launch view of the current device on the legacy stream.
-DeviceExecutionView test_execution() {
+// The launch view of the current device.
+DeviceExecutionView test_execution(cudaStream_t stream = nullptr) {
     static const int multiprocessors = [] {
         int device = 0;
         int count  = 0;
@@ -46,7 +46,7 @@ DeviceExecutionView test_execution() {
         cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device);
         return count;
     }();
-    return {nullptr, multiprocessors};
+    return {stream, multiprocessors};
 }
 
 constexpr int kDim   = 256;
@@ -299,6 +299,7 @@ struct Call {
                                           // 32K it selects the 8-column verification CTAs
     bool prompt_pv8              = false; // the prompt kernel's 8-bit PV form
     bool row_invariant           = false; // the reproducible route's row-invariant partition
+    bool graph_replay            = false;
 };
 
 int run_call(const Geometry& g, KvCacheStorage storage, const Call& c, const std::string& name,
@@ -365,15 +366,35 @@ int run_call(const Geometry& g, KvCacheStorage storage, const Call& c, const std
                                              cache.single(0), envelope, workspace, out3,
                                              test_execution());
     } else {
-        ops::causal_softmax_attention(
-            Tensor(dq.p, DType::BF16, {kDim, g.q_heads, width, batch}),
-            Tensor(dk.p, DType::BF16, {kDim, g.kv_heads, width, batch}),
-            Tensor(dv.p, DType::BF16, {kDim, g.kv_heads, width, batch}),
-            Tensor(dp.p, DType::I32, {width, batch}),
-            c.valid.empty() ? Tensor{} : Tensor(dvalid.p, DType::I32, {batch}),
-            Tensor(drows.p, DType::I32, {batch}),
-            c.tree.empty() ? Tensor{} : Tensor(dtree.p, DType::I32, {width, batch}), geometry,
-            0.0625f, cache.batch(), envelope, workspace, tout, test_execution());
+        const auto launch = [&](cudaStream_t stream) {
+            ops::causal_softmax_attention(
+                Tensor(dq.p, DType::BF16, {kDim, g.q_heads, width, batch}),
+                Tensor(dk.p, DType::BF16, {kDim, g.kv_heads, width, batch}),
+                Tensor(dv.p, DType::BF16, {kDim, g.kv_heads, width, batch}),
+                Tensor(dp.p, DType::I32, {width, batch}),
+                c.valid.empty() ? Tensor{} : Tensor(dvalid.p, DType::I32, {batch}),
+                Tensor(drows.p, DType::I32, {batch}),
+                c.tree.empty() ? Tensor{} : Tensor(dtree.p, DType::I32, {width, batch}), geometry,
+                0.0625f, cache.batch(), envelope, workspace, tout, test_execution(stream));
+        };
+        launch(nullptr);
+        if (c.graph_replay) {
+            // Prime the route-local CUDA function attributes before capture.
+            cuda_synchronize();
+            cudaStream_t stream = nullptr;
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t executable = nullptr;
+            cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create VQ attention stream");
+            cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "begin VQ attention capture");
+            launch(stream);
+            cuda_check(cudaStreamEndCapture(stream, &graph), "end VQ attention capture");
+            cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate VQ attention graph");
+            cuda_check(cudaGraphLaunch(executable, stream), "launch VQ attention graph");
+            cuda_check(cudaStreamSynchronize(stream), "synchronize VQ attention graph");
+            cuda_check(cudaGraphExecDestroy(executable), "destroy VQ attention graph executable");
+            cuda_check(cudaGraphDestroy(graph), "destroy VQ attention graph");
+            cuda_check(cudaStreamDestroy(stream), "destroy VQ attention stream");
+        }
     }
     cuda_synchronize();
     std::vector<std::uint16_t> out(q_count);
@@ -531,6 +552,12 @@ INFERNIX_OP_TEST(vq_attention) {
             for (const int w : {9, 33, 64})
                 failures += run_call(g, storage, Call{.width = w, .prefix = {1300}, .seed = 31u + w},
                                      "verify W=" + std::to_string(w));
+            // The first recent-key tile starts at 512, but the exact window starts at 532.
+            // Appending 256 keys reuses the slots for that tile's padding keys.
+            failures += run_call(g, storage,
+                                 Call{.width = 256, .prefix = {1300}, .seed = 36, .oracle_columns = 16,
+                                      .graph_replay = true},
+                                 "verify W=256 unaligned window wrap");
             failures += run_call(g, storage,
                                  Call{.width = 40, .prefix = {900, 2000}, .valid = {40, 23}, .seed = 37},
                                  "verify W=40 B=2 masked");
