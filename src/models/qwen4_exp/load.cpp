@@ -1025,16 +1025,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         LoopAdapter adapter = read_loop_adapter(options.loop_adapter, out->config.text, options.loop_passes,
                                                 options.loop_default_passes, options.loop_cd_omega);
         if (adapter.config.looping() && out->config.text.moe.shared_bank) {
-            // A shared expert bank runs inside the routed call, whose gate/up products a low-rank update cannot reach.
-            for (std::uint32_t layer = adapter.config.core_begin; layer < adapter.config.coda_end; ++layer) {
-                for (const LoopSite site : {LoopSite::SharedGate, LoopSite::SharedUp, LoopSite::SharedDown}) {
-                    if (adapter.update(layer, site) != nullptr) {
-                        refused("its low-rank updates of the shared expert are not implemented for an artifact that "
-                                "stores the shared expert in its expert bank (the NVIDIA NVFP4 QAD artifacts); use an "
-                                "artifact with a dense shared expert");
-                    }
-                }
-            }
+            // A shared expert bank runs inside the routed call, whose gate/up products a low-rank update cannot reach:
+            // an adapted visit runs that layer's shared expert as dense W4A16 projections of the same record (its
+            // gate and up split into planes of their own, Parameters::prepare_loop).
+            adapter.mark_shared_split(out->config.text.moe.shared_intermediate, out->config.text.hidden_size);
         }
         if (options.loop_prompt_split) {
             if (!adapter.config.looping()) { refused("--loop-prompt-split needs --loop-passes 2 or more"); }

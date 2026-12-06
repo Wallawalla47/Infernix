@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,12 @@ struct LoopAdapter {
     // The attention's query heads and head dim: q_proj's lora_b holds each head's query rows, then its gate rows
     // (operand() reorders them into the converter's query parent, then its gate parent).
     std::uint32_t query_heads = 0, head_dim = 0;
+    // An artifact that stores the shared expert in its expert bank (the NVFP4-QAD artifacts, MoeConfig::shared_bank):
+    // the stored layers whose shared expert takes low-rank updates, whose gate and up the Program splits into dense
+    // nvfp4_rg16_v1 planes (split_rg16_gate_up) for its adapted visits, and those planes' device bytes. Set by the
+    // loader (mark_shared_split); empty otherwise.
+    std::vector<std::uint32_t> shared_split_layers;
+    std::uint64_t shared_split_bytes = 0;
 
     [[nodiscard]] std::vector<float> read(const std::string& name) const { return file->read_f32(name); }
     // A stored layer's update at `site`, or null.
@@ -81,10 +88,18 @@ struct LoopAdapter {
     // then each update's by layer and site), and whether a name is a norm's gain (read through gain()).
     [[nodiscard]] std::vector<std::string> tensor_names() const;
     [[nodiscard]] static bool is_gain(const std::string& name);
-    // The device bytes those tensors take as the Program's parameters upload them (FP32, each at a 256-byte offset), so
-    // a plan counts them beside the weights.
+    // The device bytes those tensors take as the Program's parameters upload them (FP32, each at a 256-byte offset), and
+    // the shared expert's split planes (shared_split_bytes), so a plan counts them beside the weights.
     [[nodiscard]] std::uint64_t device_bytes() const;
+    // Records the stored layers whose shared expert takes updates and their split planes' bytes (two planes of
+    // [intermediate, hidden] a layer, each at a 256-byte offset): an artifact with MoeConfig::shared_bank.
+    void mark_shared_split(std::uint32_t intermediate, std::uint32_t hidden);
 };
+
+// The bytes of one nvfp4_rg16_v1 matrix [rows, k]: a 144-byte unit per 16 rows and 16 inputs.
+[[nodiscard]] constexpr std::uint64_t rg16_matrix_bytes(std::uint32_t rows, std::uint32_t k) {
+    return static_cast<std::uint64_t>(rows / 16) * (k / 16) * 144;
+}
 
 // Reads and checks the adapter at `path` (its directory holding one ckpt_*.safetensors, or that file, with the .json of
 // the same name beside it) against the stored text configuration: every entry and mixer tensor present with its shape,
@@ -99,5 +114,13 @@ struct LoopAdapter {
 // Records the adapter's run in `text.loop`; with two or more passes the text layers become its visits (each core
 // layer once per pass, the coda after the last pass).
 void apply_loop(TextConfig& text, const LoopAdapter& adapter);
+
+// An nvfp4_expert_rg16_v1 record's gate/up matrix (rows interleaved: 2i gate row i, 2i + 1 up row i; 16-row groups of
+// 144-byte units, docs/maintainer/storage-layouts.md §6) split into two nvfp4_rg16_v1 unit planes [intermediate,
+// hidden], gate and up: the same E2M1 codes and E4M3 scale words, each row moved to its own matrix. The NVFP4-QAD
+// artifacts' shared expert runs as dense projections on a loop visit with low-rank updates (whose gate and up take
+// their updates before SiLU(gate) * up); each plane takes its own multiplier.
+void split_rg16_gate_up(std::span<const std::uint8_t> gate_up, std::uint32_t intermediate, std::uint32_t hidden,
+                        std::span<std::uint8_t> gate, std::span<std::uint8_t> up);
 
 } // namespace infernix::models::qwen4_exp

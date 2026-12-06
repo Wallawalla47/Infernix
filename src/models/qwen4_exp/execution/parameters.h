@@ -73,6 +73,10 @@ struct MoeParameters {
     // Or (MoeConfig::shared_bank) the shared expert as one device-resident record of the routed bank's layout and
     // arithmetic, the routed call's last job; shared_gate_up and shared_down are then empty.
     const ExpertBank* shared_bank = nullptr;
+    // A loop visit that updates a shared expert bank's layer (LoopAdapter::shared_split_layers): shared_bank is null,
+    // shared_gate_up holds the gate rows alone and shared_up the up rows ([I_shared, H] each, dense nvfp4_rg16_v1
+    // planes split from the record), shared_down the record's down matrix; each with its own multiplier.
+    std::optional<LinearParameters> shared_up;
     const ExpertBank* bank = nullptr;
     const ops::offloaded_moe::ExpertScales* device_scales = nullptr; // [E], or [E + 1] with shared_bank
     // MoeConfig::a4_prompts: the W4A4 scalars a prompt call of the 16-bit bank reads (ExpertBank::prompt_scales,
@@ -255,6 +259,7 @@ private:
     DeviceBuffer gdn_value_perm_;
     DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
     DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
+    DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
 
     void prepare_loop();
 };

@@ -2,7 +2,7 @@
 // nvfp4_rg16_v1 matrix at every registered shape, FP32 and BF16 outputs: Qwen3.5-122B-A10B's head
 // [248320, 3072] and Qwen3.8-Flash-Next FP4-Local's vision MLP ([4304, 1152]: rows not whole
 // 128-row blocks; [1152, 4304]: K not whole 128-element stages) and merger ([4608, 4608],
-// [2560, 4608]), on the dp4a GEMV (1-8 columns; 1-4 at K 4304 and 4608) and the integer tensor-core
+// [2560, 4608]) and Flash-Next NVFP4-QAD's shared expert ([640, 2560], [2560, 640]), on the dp4a GEMV (1-8 columns; 1-4 at K 4304 and 4608) and the integer tensor-core
 // route (beyond, in passes of 4,096 columns).
 //
 // Exact oracle, every shape: the exact int64 row sums of the CPU engine (offloaded_moe::rg16_row_sums_a16,
@@ -13,7 +13,7 @@
 // boundary: the GEMV's column templates, the GEMV's last width and the wide route's first, a partial,
 // a whole and a second tile, an interior width, and the pass boundary (4,095 / 4,096 / 4,097).
 //
-// FP64 oracle, the vision shapes: the weights decoded independently from the units (E2M1 code times
+// FP64 oracle, the vision and shared-expert shapes: the weights decoded independently from the units (E2M1 code times
 // E4M3 scale times the FP32 multiplier, in binary64) times the BF16 activations, summed naively in
 // binary64. The BF16 outputs meet the canonical W4A16 criterion: normwise, ||y - y_ref|| <=
 // 2^-8 ||y_ref||; pointwise (gross cap), |y - y_ref| <= 2^-8 |y_ref| + 2^-22 (|y_ref| + a) + 1.01 a +
@@ -416,6 +416,9 @@ INFERNIX_OP_TEST(rg16_linear) {
          {1, 5, 65, 300}},
         {"merger fc1 [4608, 4608]", 4608, 4608, 1.7e-4F, {1, 3, 64, 300}, {4, 66}, {4, 5, 65}},
         {"merger fc2 [2560, 4608]", 2560, 4608, 5.3e-4F, {1, 4, 64, 129}, {2, 70}, {5, 300}},
+        // Flash-Next NVFP4-QAD's shared expert on a loop adapter's visits (decode slices of 64, prompt slices).
+        {"shared gate/up [640, 2560]", 640, 2560, 4.4e-4F, {1, 2, 3, 8, 9, 64, 1024}, {4, 70}, {1, 8, 64, 515}},
+        {"shared down [2560, 640]", 2560, 640, 6.2e-4F, {1, 2, 3, 8, 9, 64, 1024}, {5, 66}, {1, 8, 64, 515}},
     };
     for (const VisionCase& c : cases) {
         Matrix m = make_matrix(c.name, c.rows, c.k, c.multiplier, rng);

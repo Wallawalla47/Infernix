@@ -416,8 +416,13 @@ prompt chunk), so the reproducible route stays request-invariant. A visit with u
 fuses: the Q8 decode projection's convolution epilogue, the gated norm's and the attention gate's GGUF encoding, and
 the fused SwiGLU of the shared expert (its gate and up project to BF16, take their updates, then SiLU(gate) * up).
 
-The QAD artifacts store the shared expert in the routed expert bank, whose gate and up products the updates cannot
-reach; they refuse the adapter for now. `--loop-prompt-split` refuses an adapter with low-rank updates.
+The QAD artifacts store the shared expert in the routed expert bank, where it runs as the routed call's last job and
+its gate and up products are out of the updates' reach. A visit whose updates touch the shared expert runs that layer's
+shared expert as dense W4A16 projections of the same stored codes and scales instead (`rg16_linear`, exact sums): at
+load the gate and up rows of each adapted layer's record are split into two matrices of their own (about 1.8 MiB a
+layer, 44 MiB for the 24 adapted layers, counted in the VRAM plan), and down is read in place in the record. The base
+model's visits, and pass 0's, keep the bank's job and its activations (W4A4 by default on the QAD artifacts); the
+adapted visits' shared expert takes 16-bit activations. `--loop-prompt-split` refuses an adapter with low-rank updates.
 
 ### Checked on the 5090
 
@@ -444,11 +449,11 @@ checkpoint, is the evidence that the updates are wired as trained.
 | `infernix_ops_elementwise_test loop`: `lowrank_project` and `lowrank_expand_add` at the adapter's shapes (2,560 → 10,240/6,144/48 GDN, 12,288/512 attention, 6,144 and 640 → 2,560, the router's 512 FP32 rows), 1 to 515 columns, and width invariance | against the FP64 oracle |
 | `infernix_qwen4_exp_loop_adapter_test` (host, synthetic adapters): sites, gates, scale, the q reorder, and every refusal | pass |
 | served Dense8 (`--reproducible`, `--spec auto`: DFlash2, two lanes) at `T = 2` | each answer the same alone, repeated and beside another request |
-| a QAD artifact with the adapter | refused at load with the reason |
+| the QAD shared expert's gate/up split (`infernix_qwen4_exp_loop_adapter_test`) and `rg16_linear` at [640, 2,560] and [2,560, 640] (`infernix_ops_projection_test rg16`) | split exact against an independent decode; projections against the exact oracle |
 
 **Speed**, one run each, beside an unrelated CPU build: Dense8 served with DFlash2 decoded 119-141 tok/s at
-`T = 2` against 218-231 without the adapter (different texts; 0.61 times, below the 0.71 of the visit count, 56 against
-40); the first token of a 1,500-token prompt came after 1.69 s against 0.74 s. Scoring the 9,234 tokens ran at 0.43 to
+`T = 2` against 218-231 without the adapter (different texts; 0.61 times, below the 0.75 of the visit count, 64 against
+48); the first token of a 1,500-token prompt came after 1.69 s against 0.74 s. Scoring the 9,234 tokens ran at 0.43 to
 0.50 times the base on the resident artifacts (Dense8 657 against 1,322 tok/s) and 0.74 times on FP8 (287 against
 390, bound by expert reads). The composed visits (no fused convolution, encoded producers or fused SwiGLU on adapted
 layers) cost the rest; they were not profiled.

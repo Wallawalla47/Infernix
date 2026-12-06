@@ -500,6 +500,15 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A loop visit's low-rank updates (Forward::low_rank): u of up to four downs over a slice of the columns.
     if (c.loop && c.loop->looping() && c.loop->lowrank_rank != 0) {
         bytes += 4 * std::size_t(c.loop->lowrank_rank) * std::min<std::size_t>(t, 1024) * 4 + 512;
+        // A shared expert bank's layer whose visit updates it runs dense (MoeParameters::shared_up): its output and
+        // the W4A16 projections' encoded activations.
+        if (c.moe.shared_bank) {
+            bytes += h * t * bf + ops::linear_workspace_capacity_bytes(QType::NVFP4_MUL, dim(h), dim(c.moe.shared_intermediate),
+                                                                       ops::LinearPolicy::A16Only, dim(t), dim(t),
+                                                                       ops::LinearRoutes::Exact) +
+                     ops::linear_workspace_capacity_bytes(QType::NVFP4_MUL, dim(c.moe.shared_intermediate), dim(h),
+                                                          ops::LinearPolicy::A16Only, dim(t), dim(t), ops::LinearRoutes::Exact);
+        }
     }
     // Linear and GDN scratch (chunked recurrence), plus alignment slack per allocation.
     bytes += ops::gated_delta_net_workspace_capacity_bytes(dim(c.gdn.key_heads), dim(c.gdn.value_heads), 1,
@@ -2208,7 +2217,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
     const LoopVisitUpdates* const updates = updates_; // a loop visit's low-rank updates (the router's, the shared expert's)
     if (updates != nullptr && updates->shared() && p.shared_bank != nullptr) {
-        throw std::logic_error("Qwen4Exp MoE: a shared expert bank takes no low-rank updates (the loader refuses them)");
+        throw std::logic_error("Qwen4Exp MoE: a visit that updates a shared expert bank runs it dense (prepare_loop)");
     }
     // A joint call's chunks (CallChunks: a pair call's two, a prefill group's one a lane): the router and the shared
     // expert pick their routes by the columns they are given, so each chunk's run on their own, as that chunk's own
@@ -2230,7 +2239,9 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     }
     Tensor logits = a.alloc(DType::FP32, {E + 1, T});
     // A prompt call's carried buffers (MoeCarry): this layer's combine inject is the call's persistent one.
-    const bool carried = carry_.enabled && inject != nullptr && residual != nullptr && inject->data == carry_.inject.data &&
+    // Not a visit that runs a shared expert bank's layer dense (MoeParameters::shared_up): the carried buffers hold the
+    // bank's job.
+    const bool carried = carry_.enabled && (p.shared_bank != nullptr || !config_.moe.shared_bank) && inject != nullptr && residual != nullptr && inject->data == carry_.inject.data &&
                          chunks.count == 0 && trimmed.shared == nullptr && trimmed.routes == nullptr && T == carry_.inject.ne[1];
     ops::MoeRouting routing{a.alloc(DType::I32, {K, T}), carried ? carry_.weights : a.alloc(DType::FP32, {K, T}),
                             carried ? carry_.gate : a.alloc(DType::FP32, {T})};
@@ -2402,6 +2413,7 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
                 add(next.moe.shared_bank->planes.device_records, next.moe.shared_bank->shape().record_bytes());
             } else {
                 add_linear(next.moe.shared_gate_up, H, ~std::size_t{0});
+                if (next.moe.shared_up) { add_linear(*next.moe.shared_up, H, ~std::size_t{0}); }
                 add_linear(next.moe.shared_down, dim(config_.moe.shared_intermediate), ~std::size_t{0});
             }
         }
@@ -2456,6 +2468,17 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     const auto run_shared = [&](cudaStream_t stream) {
         for (const auto [from, n] : shared_chunks) {
             Tensor product_chunk = product.slice(1, from, n);
+            if (shared_updates && p.shared_up) {
+                // A shared expert bank's layer run dense: gate and up are matrices of their own.
+                auto scope = a.scope();
+                Tensor gate = a.alloc(DType::BF16, {I, n}), up = a.alloc(DType::BF16, {I, n});
+                project(sx.slice(1, from, n), p.shared_gate_up, gate, a, stream, dense_routes());
+                project(sx.slice(1, from, n), *p.shared_up, up, a, stream, dense_routes());
+                const LowRankTarget targets[] = {{&updates->shared_gate, gate}, {&updates->shared_up, up}};
+                low_rank(a, sx.slice(1, from, n), targets, stream);
+                if constexpr (kRuns<A>) { ops::silu_mul(gate, up, product_chunk, stream); }
+                continue;
+            }
             if (shared_updates) {
                 auto scope = a.scope();
                 Tensor gate_up = a.alloc(DType::BF16, {2 * I, n});

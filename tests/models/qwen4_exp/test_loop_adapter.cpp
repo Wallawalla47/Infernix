@@ -1,7 +1,7 @@
 // --loop-adapter on Qwen4Exp (docs/looped-qwen.md): a Looped Qwen adapter read against a text configuration, in both
 // layouts (version 1, Looped Qwen4-35B-A3B's; version 3, alesha-pro's), the gate-slot rule the reference's
 // clamp_pass_slot defines, the visit expansion, the device bytes a plan counts, the low-rank updates' sites and q_proj's
-// row order, and every refusal. Host only, on synthetic adapters (2 streams of 8, 8 layers, core [2, 6), mixers before
+// row order, the QAD shared expert's gate/up split, and every refusal. Host only, on synthetic adapters (2 streams of 8, 8 layers, core [2, 6), mixers before
 // layers 3 and 5).
 
 #include "artifact/safetensors_writer.h"
@@ -359,6 +359,50 @@ void check_updates() {
     }
 }
 
+// split_rg16_gate_up against the layout's definition (storage-layouts.md §6): every E2M1 code and E4M3 scale word of
+// interleaved row 2i (2i + 1) lands at gate (up) row i, the same block and column, on random bytes.
+void check_shared_split() {
+    constexpr std::uint32_t I = 48, H = 64; // three row groups, four blocks
+    constexpr std::size_t kUnit = 144, blocks = H / 16;
+    const auto at = [](const std::vector<std::uint8_t>& plane, std::uint32_t row, std::uint32_t k) {
+        const std::uint8_t* unit = plane.data() + ((row / 16) * blocks + k / 16) * kUnit;
+        const std::uint32_t r = row % 16, kk = k % 16;
+        const std::uint8_t byte = unit[32 * (kk / 4) + 4 * (r % 8) + kk % 4];
+        return r < 8 ? byte & 0x0F : byte >> 4;
+    };
+    const auto scale = [](const std::vector<std::uint8_t>& plane, std::uint32_t row, std::uint32_t b) {
+        return plane[((row / 16) * blocks + b) * kUnit + 128 + row % 16];
+    };
+    std::vector<std::uint8_t> gate_up(2 * I / 16 * blocks * kUnit);
+    std::uint32_t state = 12345;
+    for (auto& byte : gate_up) {
+        state = state * 1664525U + 1013904223U;
+        byte  = static_cast<std::uint8_t>(state >> 24);
+    }
+    std::vector<std::uint8_t> gate(I / 16 * blocks * kUnit, 0xAA), up(gate.size(), 0x55);
+    split_rg16_gate_up(gate_up, I, H, gate, up);
+    for (std::uint32_t i = 0; i < I; ++i) {
+        for (std::uint32_t k = 0; k < H; ++k) {
+            require(at(gate, i, k) == at(gate_up, 2 * i, k), "gate code of row " + std::to_string(i));
+            require(at(up, i, k) == at(gate_up, 2 * i + 1, k), "up code of row " + std::to_string(i));
+        }
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            require(scale(gate, i, b) == scale(gate_up, 2 * i, b), "gate scale of row " + std::to_string(i));
+            require(scale(up, i, b) == scale(gate_up, 2 * i + 1, b), "up scale of row " + std::to_string(i));
+        }
+    }
+    const auto refused = [&](std::uint32_t intermediate, std::uint32_t hidden, const std::string& needle) {
+        try {
+            split_rg16_gate_up(gate_up, intermediate, hidden, gate, up);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what()).find(needle) != std::string::npos;
+        }
+        return false;
+    };
+    require(refused(I, H + 8, "whole row groups"), "a partial block is refused");
+    require(refused(2 * I, H, "smaller than its matrix"), "a short buffer is refused");
+}
+
 } // namespace
 
 int main() {
@@ -369,6 +413,7 @@ int main() {
         {"visits", check_visits},
         {"refusals", check_refusals},
         {"low-rank updates", check_updates},
+        {"shared gate/up split", check_shared_split},
     };
     int failures = 0;
     for (const auto& [name, run] : sections) {
