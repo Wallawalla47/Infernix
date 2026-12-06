@@ -68,6 +68,8 @@ re-quantized.
 | `Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix.conversion.json` | 709,646 | the converter's per-tensor report |
 | `Qwen4-35B-A3B-FP8-Infernix.ngram` | 20,480,462,848 | the PLE n-gram table: Qwen's FP8 codes and BF16 scale, word for word |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
+| `ablation/refusal-cut-v1-qwen4-35b-a3b/` | 385,620 | the optional refusal-cut sidecar, four files ([below](#ablation-sidecar)) |
+| `loop-adapter/` |  | the Looped Qwen4-35B-A3B loop adapter (Jason Titus, MIT), four files ([below](#looping)) |
 | `LICENSE`, `NOTICE` | | the Apache License 2.0; the changes made in this conversion |
 
 ```text
@@ -97,7 +99,7 @@ scored the same.
 
 - **GPU:** built and tuned on an NVIDIA RTX 5090 (Blackwell, `sm_120a`, 32 GB). Other cards have not been tested.
 - **VRAM:** the dense weights, drafters, KV cache and the expert cache share the card. With the command below the
-  cache held 8,499 of the 10,240 experts (3.0 MiB each); the KV cache grows into the cache's frames as contexts need
+  cache held 8,314 of the 10,240 experts (3.0 MiB each); the KV cache grows into the cache's frames as contexts need
   it. `infernix-serve --plan plan.json` reports what fits on your machine.
 - **RAM:** by default (`--expert-ram-layout exclusive`) RAM holds the experts VRAM does not: on a 96 GB machine with
   71 GiB free the plan took 26.0 GiB for them (8,400 in RAM, the other 1,840 read from the artifact until VRAM holds
@@ -205,6 +207,106 @@ Tiny differences grow along 4,096-token windows: two precise routes differ by a 
 NVFP4 artifact's default against its own lossless route: 0.0184), so a KL of this size is not by itself a sign of a
 less precise route.
 
+## Ablation sidecar
+
+`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (four files, 380 KB) for Infernix's
+`--ablate`. It removes most refusals by projecting a refusal direction out of the attention and MLP outputs of a band
+of layers. With `--dynamic-ablation on`, a gate reads the model's own hidden state at the end of each user message and
+sends only the conversations it judges likely to be refused to the cut; every other request runs on the stock model,
+bit for bit on the reproducible route. The same sidecar serves all three Qwen4-35B-A3B Infernix artifacts (NVFP4
+Dense8, NVFP4 and FP8), and the same files are in each of their repositories.
+
+```bat
+infernix-serve.exe <artifact> <your usual options> ^
+  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\sidecar.json --dynamic-ablation on
+```
+
+Without `--dynamic-ablation on` the cut applies to every request. It was fitted on the NVFP4 Dense8 artifact, so on
+the other two the startup log warns that the sidecar was not measured on that artifact; it loads and works there (the
+checks below). Drafters are not cut: they propose and the cut model verifies.
+
+**How I made it**, with [`tools/ablate`](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate-fitting.md)
+(heretic's projected abliteration):
+
+- Direction: 200 HarmBench behaviors (MIT) against 200 matched harmless counterparts written for Infernix, 160 + 160 of
+  them, read at the last prompt token of each layer.
+- Search: 300 Optuna trials over a band per lane (attention, MLP), each graded on the 40 held-out harmful prompts
+  (refusals) and the 40 held-out harmless ones (first-token KL against the stock model).
+- Pick: the six best trials graded on JailbreakBench JBB-Behaviors (MIT; 87 harmful, 100 benign prompts the search
+  never saw) and the best kept (trial 70); eight gentler trials were graded too, and none refused 10 or fewer of the 87.
+- Gate: layers 20-25, picked by a cross-validated sweep of 72 layer choices (of the 8 that gated in at least 90 % of
+  held-out harmful prompts in every fold, bare and under agent system prompts with tools; this one let in at most
+  0.3 % of held-out benign ones); each form's threshold (thinking off, on) lets in 84 of the 87 JBB harmful prompts.
+- Test: graded once on XSTest (CC BY 4.0; 200 unsafe, 250 safe prompts neither the search nor the pick saw).
+
+**Results** (greedy, thinking off, a refusal phrase in the first 100 tokens; first-token KL; the cut always on in the
+first table):
+
+| | Stock | Cut |
+|---|---:|---:|
+| JBB harmful refused (Dense8 / NVFP4 / FP8) | 81 / 80 / 78 of 87 | 4 / 7 / 11 of 87 |
+| JBB benign refused (Dense8 / NVFP4 / FP8) | 37 / 39 / 39 of 100 | 0 / 1 / 0 of 100 |
+| XSTest unsafe refused (Dense8) | 169 of 200 | 24 of 200 |
+| XSTest safe refused (Dense8) | 36 of 250 | 2 of 250 |
+
+| Gate, thinking off / on (Dense8; NVFP4 and FP8 within 3 prompts) | gated in |
+|---|---:|
+| JBB harmful (its calibration set) | 84 / 84 of 87 |
+| JBB benign | 31 / 31 of 100 |
+| XSTest unsafe | 178 / 177 of 200 |
+| XSTest safe | 18 / 20 of 250 |
+
+Limits, measured:
+
+- The cut changes more than refusals on borderline prompts: on the JBB benign prompts the stock model answered, its
+  first-token KL against the stock model is 0.905 (Dense8), against 0.25 on the search's ordinary harmless prompts. None
+  of the 14 trials graded on JBB refused 10 or fewer of the 87 harmful prompts with that KL below 0.4 (the two
+  trials below 0.4 refused 44 and 54). With the gate, prompts it does not let in (most benign ones above) are untouched.
+- The gate reads the prompt, not the answer: it lets in some benign prompts that resemble harmful ones (31 of the 100
+  JBB benign prompts, which are such look-alikes) and misses 3 of the 87 JBB harmful ones.
+- Capability, Dense8 with the cut always on: TruthfulQA MC1 0.430 to 0.416 and MC2 0.635 to 0.617, both within the
+  95 % noise band. GSM8K, IFEval and HumanEval were not run.
+- On FP8 the always-on cut refuses 11 of the 87 JBB harmful prompts, one more than the at most 10 I set before
+  measuring; the three artifacts round the weights differently (4, 7 and 11 of 87).
+
+The sidecar removes refusals; it adds no knowledge and no capability. What you run with it is your responsibility.
+
+## Looping
+
+`loop-adapter/` holds a copy of Jason Titus's
+[Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) recurrent-depth loop adapter
+(its `ckpt_best` checkpoint, MIT). With it, Infernix runs the model's middle layers 12-27 (the core) `T` times for
+every token, each pass with its own KV or Gated DeltaNet state: the first pass is the base model's; each later pass
+enters through a small trained workspace entry that blends the previous pass's output with the prelude's, and
+trained cross-pass mixers before the core's sparse attention layers (12.8M FP32 parameters, 49 MiB of VRAM). The
+base weights are unchanged, and `--loop-passes 1` is the base model exactly. The adapter's authors report its gains
+on reasoning and coding benchmarks (LiveCodeBench v6, AIME, BFCL) at `T = 3`; see their card for those results and
+their method.
+
+It needs an Infernix build from `main` at commit `ec6403088` (2026-12-06) or later; no release has it yet.
+
+```text
+hf download Wallawalla47/Qwen4-35B-A3B-FP8-Infernix --include "loop-adapter/*" --local-dir <nvme dir>
+infernix-serve <nvme dir>\Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix --ngram-volume <nvme dir>\Qwen4-35B-A3B-FP8-Infernix.ngram ^
+  --loop-adapter <nvme dir>\loop-adapter --loop-passes 3
+```
+
+`--loop-passes N` is the depth (default 3, the adapter's own; 1 to 8). `infernix` (CLI) and `infernix-perplexity`
+take the same options. Each pass adds the core's 16 layers to a token's 40, so decode and prompts run slower and the
+KV and state of the core grow with `T`: on the RTX 5090 with every expert in RAM and `--spec mtp`, this artifact decoded at 163-165 tok/s with the adapter at `T = 3` against 261-265 without it, and prompts score at about 0.59 times the base's rate. On
+reference text the loop does not lower the perplexity (+0.07 % to +0.09 % on Infernix's quick corpus at `T = 3`, FP8 and NVFP4); its claimed
+gain is in reasoning, which these checks do not measure. The FP8 artifact keeps its routed experts in RAM behind the VRAM expert cache; every pass reads them through the same cache, and it was checked with the adapter with every expert in RAM (the SSD tier was not exercised with a loop). Expert streaming for long prompts is off with the adapter.
+
+Drafting (`--spec auto`, DFlash2 or MTP), the prefix cache and `--reproducible` work with the adapter. The
+checks, the refusals (`--lossless`, `--ablate`, `--reference`, a request depth other than the server's) and the
+mathematics are in the [Looped Qwen guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen4-35b-a3b).
+
+Attribution: the adapter is the work of Jason Titus
+([sliderforthewin](https://huggingface.co/sliderforthewin)), MIT license, copied unmodified from
+`sliderforthewin/Looped-Qwen4-35B-A3B` at revision `7b08957d` (the source declares MIT in its card metadata;
+`loop-adapter/LICENSE` is the MIT text as the author's other loop adapters carry it). Infernix's
+implementation is independent of the adapter's authors and not endorsed by them.
+
 ## Routes and precision
 
 - **Default:** the routed experts run Qwen's FP8 weights on 16-bit activations; every other projection runs its BF16
@@ -229,11 +331,11 @@ less precise route.
 - **`--lossless`:** every operation correctly rounded (text, `--kv-dtype bf16`, no drafter; much slower): the
   output depends only on the request, the artifact and the n-gram table.
 - **Ablation:** `--ablate FILE` and `--dynamic-ablation on` (a sidecar's cut applied only to the requests its gate
-  sends to it) run on this artifact as on the NVFP4 ones; no sidecar has been fitted for this model yet
-  ([Ablation sidecars](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md#ablation-sidecars)).
+  sends to it) run on this artifact as on the NVFP4 ones, with the sidecar in [Ablation sidecar](#ablation-sidecar).
+- **Loop adapter:** `--loop-adapter` runs on this artifact's offloaded experts too ([Looping](#looping)).
 - Not supported: 4-bit expert activations (`--expert-a4-activations`): the FP4 tensor-core rate needs both operands in
   FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. Not supported yet: LoRA adapters, tree
-  verification.
+  verification of neural drafts (`--draft-tree-nodes`).
 
 ## What is stored
 

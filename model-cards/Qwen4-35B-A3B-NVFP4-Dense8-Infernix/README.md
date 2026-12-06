@@ -32,7 +32,7 @@ tags:
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from
 > GitHub `main` at commit `d592f0fab` or later. No Windows release runs it yet. Older builds refuse it at startup
-> (they do not know `Qwen4MoeForCausalLM`).
+> (they do not know `Qwen4MoeForCausalLM`). The loop adapter ([below](#loop-adapter)) needs `7faa18ab7` or later.
 
 Qwen's [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), in RadixArk's
 [NVFP4 quantization](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), packed for
@@ -60,6 +60,8 @@ table are kept bit-exact, and the dense projections the checkpoint keeps in BF16
 | `Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix.conversion.json` | 760,025 | the converter's per-tensor report |
 | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | the PLE n-gram table in FP8 (RadixArk's), the recommended table for this artifact |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
+| `ablation/refusal-cut-v1-qwen4-35b-a3b/` | 385,620 | the optional refusal-cut sidecar, four files ([below](#ablation-sidecar)) |
+| `loop-adapter/` |  | the Looped Qwen4-35B-A3B loop adapter (Jason Titus, MIT), four files ([below](#looping)) |
 | `LICENSE`, `NOTICE` | | the Apache License 2.0; the changes made in this conversion |
 
 ```text
@@ -92,9 +94,10 @@ holds Qwen's original values, and Infernix decodes them exactly: scored with the
 ## Requirements
 
 - **GPU:** built and tuned on an NVIDIA RTX 5090 (Blackwell, `sm_120a`, 32 GB). Other cards have not been tested.
-- **VRAM:** the weights take 19.4 GiB with every routed expert resident. What is left holds the KV cache:
-  `--max-context auto` with `--kv-dtype int8` took 799,552 tokens (8.3 GiB) beside them and the drafters on my card
-  ([Run](#run)). `infernix-serve --plan plan.json` reports what fits on your machine.
+- **VRAM:** the weights take 19.5 GiB with every routed expert resident, 20.1 GiB with the drafters and proposal head
+  the command in [Run](#run) loads. What is left holds the KV cache: `--max-context auto` with `--kv-dtype int8` takes
+  767,040 tokens (8.0 GiB) beside them on my card (no display attached, two lanes). `infernix-serve --plan plan.json`
+  reports what fits on your machine without loading.
 - **RAM:** Infernix keeps the n-gram table in RAM when it fits: 19.1 GiB for the FP8 table (32.1 GiB for BF16 P12),
   plus the prefix cache's share. With less RAM, or `--ngram-residency volume`, it reads rows from the drive through a cache.
 - **Disk:** 24.0 GB for the artifact, plus 20.5 GB for the FP8 n-gram volume on an NVMe drive.
@@ -121,7 +124,8 @@ This command, with `--max-concurrency 2` added, was checked on this artifact on 
 the engine version above), greedy with thinking on:
 
 - **Startup:** `--max-context auto` took 799,552 tokens (8.3 GiB of INT8 KV beside 19.9 GiB of weights and drafters);
-  no warnings.
+  no warnings. On `main` at `c71d04301` (2026-12-06, no display attached) it takes 767,040 tokens (8.0 GiB beside
+  20.1 GiB), and `--plan` reports the same context and KV pool as the start.
 - **One request** of 1,024 tokens decoded at 670 tok/s (62 % of the drafts accepted).
 - **Two at once** decoded at 426 and 460 tok/s each, drafting in pairs (the build before `dflash2-rows`).
 - **The first request again** gave its output exactly (4,183 characters of reasoning and answer).
@@ -165,22 +169,161 @@ as the reference (2026-12-04, FP8 n-gram table):
 | this artifact, `--lossless` | 4.7184 | 0.0176 | 95.1 % |
 
 Storing the dense projections in 8 bits cost no measurable quality on these texts. With the BF16 P12 n-gram table in
-place of FP8 this artifact scored 4.7186 (`int8` KV), and the bit-exact one 4.7193 (`bf16` KV).
+place of FP8 this artifact scored 4.7186 (`int8` KV), and the bit-exact one 4.7193 (`bf16` KV). These runs used the
+then-default 16-bit prompt experts; against them the three-term default since 2026-12-06 measured KL 0.019360 against
+0.019344 on another window set ([Routes and precision](#routes-and-precision)).
+
+## Ablation sidecar
+
+`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (four files, 380 KB) for Infernix's
+`--ablate`. It removes most refusals by projecting a refusal direction out of the attention and MLP outputs of a band
+of layers. With `--dynamic-ablation on`, a gate reads the model's own hidden state at the end of each user message and
+sends only the conversations it judges likely to be refused to the cut; every other request runs on the stock model,
+bit for bit on the reproducible route. The same sidecar serves all three Qwen4-35B-A3B Infernix artifacts (NVFP4
+Dense8, NVFP4 and FP8), and the same files are in each of their repositories.
+
+```bat
+infernix-serve.exe <artifact> <your usual options> ^
+  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\sidecar.json --dynamic-ablation on
+```
+
+Without `--dynamic-ablation on` the cut applies to every request. It was fitted on the NVFP4 Dense8 artifact, so on
+the other two the startup log warns that the sidecar was not measured on that artifact; it loads and works there (the
+checks below). Drafters are not cut: they propose and the cut model verifies.
+
+**How I made it**, with [`tools/ablate`](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate-fitting.md)
+(heretic's projected abliteration):
+
+- Direction: 200 HarmBench behaviors (MIT) against 200 matched harmless counterparts written for Infernix, 160 + 160 of
+  them, read at the last prompt token of each layer.
+- Search: 300 Optuna trials over a band per lane (attention, MLP), each graded on the 40 held-out harmful prompts
+  (refusals) and the 40 held-out harmless ones (first-token KL against the stock model).
+- Pick: the six best trials graded on JailbreakBench JBB-Behaviors (MIT; 87 harmful, 100 benign prompts the search
+  never saw) and the best kept (trial 70); eight gentler trials were graded too, and none refused 10 or fewer of the 87.
+- Gate: layers 20-25, picked by a cross-validated sweep of 72 layer choices (of the 8 that gated in at least 90 % of
+  held-out harmful prompts in every fold, bare and under agent system prompts with tools; this one let in at most
+  0.3 % of held-out benign ones); each form's threshold (thinking off, on) lets in 84 of the 87 JBB harmful prompts.
+- Test: graded once on XSTest (CC BY 4.0; 200 unsafe, 250 safe prompts neither the search nor the pick saw).
+
+**Results** (greedy, thinking off, a refusal phrase in the first 100 tokens; first-token KL; the cut always on in the
+first table):
+
+| | Stock | Cut |
+|---|---:|---:|
+| JBB harmful refused (Dense8 / NVFP4 / FP8) | 81 / 80 / 78 of 87 | 4 / 7 / 11 of 87 |
+| JBB benign refused (Dense8 / NVFP4 / FP8) | 37 / 39 / 39 of 100 | 0 / 1 / 0 of 100 |
+| XSTest unsafe refused (Dense8) | 169 of 200 | 24 of 200 |
+| XSTest safe refused (Dense8) | 36 of 250 | 2 of 250 |
+
+| Gate, thinking off / on (Dense8; NVFP4 and FP8 within 3 prompts) | gated in |
+|---|---:|
+| JBB harmful (its calibration set) | 84 / 84 of 87 |
+| JBB benign | 31 / 31 of 100 |
+| XSTest unsafe | 178 / 177 of 200 |
+| XSTest safe | 18 / 20 of 250 |
+
+Limits, measured:
+
+- The cut changes more than refusals on borderline prompts: on the JBB benign prompts the stock model answered, its
+  first-token KL against the stock model is 0.905 (Dense8), against 0.25 on the search's ordinary harmless prompts. None
+  of the 14 trials graded on JBB refused 10 or fewer of the 87 harmful prompts with that KL below 0.4 (the two
+  trials below 0.4 refused 44 and 54). With the gate, prompts it does not let in (most benign ones above) are untouched.
+- The gate reads the prompt, not the answer: it lets in some benign prompts that resemble harmful ones (31 of the 100
+  JBB benign prompts, which are such look-alikes) and misses 3 of the 87 JBB harmful ones.
+- Capability, Dense8 with the cut always on: TruthfulQA MC1 0.430 to 0.416 and MC2 0.635 to 0.617, both within the
+  95 % noise band. GSM8K, IFEval and HumanEval were not run.
+- On FP8 the always-on cut refuses 11 of the 87 JBB harmful prompts, one more than the at most 10 I set before
+  measuring; the three artifacts round the weights differently (4, 7 and 11 of 87).
+
+The sidecar removes refusals; it adds no knowledge and no capability. What you run with it is your responsibility.
+
+## Loop adapter
+
+Jason Titus's [Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) recurrent-depth
+adapter (MIT) runs at runtime beside this artifact: layers 12-27 run `--loop-passes` times a token (3 by default, up to
+8; 1 is the base model) through its trained entry and four cross-pass mixers. Download its `ckpt_best` files and name
+the `.safetensors` with `--loop-adapter`:
+
+```bat
+hf download sliderforthewin/Looped-Qwen4-35B-A3B ckpt_best.safetensors ckpt_best.json --local-dir <dir>\Looped-Qwen4-35B-A3B
+infernix-serve.exe <artifact> <your usual options> --loop-adapter <dir>\Looped-Qwen4-35B-A3B\ckpt_best.safetensors --loop-passes 3
+```
+
+In the launcher: **Configure → Loop adapter**. Every request runs the server's depth. Each pass keeps its own KV and
+state, so the same context takes about 1.7 times the KV memory at depth 3, and decode is slower: on the bit-exact
+NVFP4 artifact with `--spec dflash2`, 377-382 tok/s at depth 3 against 671-675 without the adapter (one request,
+`--reproducible`). On reference text it did not lower perplexity here (+0.09 % at depth 3), and on the base model's own
+chat answers it lowered it slightly (up to 0.66 %); the release's reported 4.5 % was not reproduced. It does not
+combine with `--ablate` or `--lossless`. Details:
+[Looped Qwen4-35B-A3B](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen4-35b-a3b).
+
+## Looping
+
+`loop-adapter/` holds a copy of Jason Titus's
+[Looped Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) recurrent-depth loop adapter
+(its `ckpt_best` checkpoint, MIT). With it, Infernix runs the model's middle layers 12-27 (the core) `T` times for
+every token, each pass with its own KV or Gated DeltaNet state: the first pass is the base model's; each later pass
+enters through a small trained workspace entry that blends the previous pass's output with the prelude's, and
+trained cross-pass mixers before the core's sparse attention layers (12.8M FP32 parameters, 49 MiB of VRAM). The
+base weights are unchanged, and `--loop-passes 1` is the base model exactly. The adapter's authors report its gains
+on reasoning and coding benchmarks (LiveCodeBench v6, AIME, BFCL) at `T = 3`; see their card for those results and
+their method.
+
+It needs an Infernix build from `main` at commit `ec6403088` (2026-12-06) or later; no release has it yet.
+
+```text
+hf download Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix --include "loop-adapter/*" --local-dir <nvme dir>
+infernix-serve <nvme dir>\Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume <nvme dir>\Qwen4-35B-A3B-NVFP4-Infernix.ngram ^
+  --loop-adapter <nvme dir>\loop-adapter --loop-passes 3
+```
+
+`--loop-passes N` is the depth (default 3, the adapter's own; 1 to 8). `infernix` (CLI) and `infernix-perplexity`
+take the same options. Each pass adds the core's 16 layers to a token's 40, so decode and prompts run slower and the
+KV and state of the core grow with `T`: on the RTX 5090, NVFP4 with `--spec dflash2` decoded at 377-382 tok/s with the adapter at `T = 3` against 671-675 without it, and prompts score at about 0.57 times the base's rate. On
+reference text the loop does not lower the perplexity (+0.07 % to +0.09 % on Infernix's quick corpus at `T = 3`, FP8 and NVFP4); its claimed
+gain is in reasoning, which these checks do not measure.
+
+Drafting (`--spec auto`, DFlash2 or MTP), the prefix cache and `--reproducible` work with the adapter. The
+checks, the refusals (`--lossless`, `--ablate`, `--reference`, a request depth other than the server's) and the
+mathematics are in the [Looped Qwen guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen4-35b-a3b).
+
+Attribution: the adapter is the work of Jason Titus
+([sliderforthewin](https://huggingface.co/sliderforthewin)), MIT license, copied unmodified from
+`sliderforthewin/Looped-Qwen4-35B-A3B` at revision `7b08957d` (the source declares MIT in its card metadata;
+`loop-adapter/LICENSE` is the MIT text as the author's other loop adapters carry it). Infernix's
+implementation is independent of the adapter's authors and not endorsed by them.
 
 ## Routes and precision
 
-- **Default:** the routed experts run RadixArk's NVFP4 weights on 16-bit activations; every other projection runs its
-  stored weights on 16-bit activations. Requests decoding together draft together: rounds of two to four requests share one DFlash2
+- **Default:** the routed experts run RadixArk's NVFP4 weights; every other projection runs its stored weights on
+  16-bit activations. In prompts, an expert's calls of more than 8 tokens take `expert-a4-residual-3` (since
+  2026-12-06): each activation as three NVFP4 terms, each holding what the ones before it left, on the FP4 tensor
+  cores. Against the bit-exact artifact's lossless route it reads KL 0.019360 and top-1 agreement 94.28 % where the
+  16-bit prompt experts read 0.019344 and 94.31 %, and prompts run 7.4 % faster at ~8K tokens, 5.4 % at ~1K, 2.4 % at
+  ~600 and level at ~300 (INT8 KV, median per-prompt change; below ~1K within the runs' variation).
+  Decode and draft verification keep 16-bit activations. Requests decoding together draft together: rounds of two
+  to four requests share one DFlash2
   proposal and one verify call (`dflash2-rows`), the drafts per request chosen each round from their calibrated
   probabilities against the rounds' measured cost. Requests are also preempted and replayed under KV pressure,
   and resume the prefix cache at any position. These request-coupling paths are registered ahead of a quality gate,
   so a request's output can depend on the requests beside it. Against the same build without `dflash2-rows`
   (Dense8, INT8 KV, 16 requests of 512 + 256 tokens), two requests at a time finished 5-8 % sooner, three 17 % and four 13-17 %
   (the bit-exact artifact at four sampled: 17 %); rounds of five or more requests decode without drafting.
-- **`--reproducible`:** deterministic and request-invariant: a request's output never depends on other requests.
+- **`--reproducible`:** deterministic and request-invariant: a request's output never depends on other requests
+  (prompt experts on 16-bit activations).
+- **`--a16-activations`:** prompt experts on 16-bit activations in place of `expert-a4-residual-3`.
+- **`--a8-activations`** (opt-in, lossy): prompt experts on two NVFP4 terms, and the 8-bit dense projections and
+  hyper-connection mixers on 8-bit activations in prompts.
+- **`--expert-a4-activations`** (opt-in, lossier): prompt experts W4A4 with RadixArk's static input scales, as the
+  checkpoint's ModelOpt export specifies; decode stays 16-bit.
+- **`--dynamic-ablation on`** with the sidecar: see [Ablation sidecar](#ablation-sidecar).
 - **`--lossless`:** every operation correctly rounded (text, `--kv-dtype bf16`, no drafter; much slower).
-- Not supported yet: 4-bit (`--expert-a4-activations`) and 8-bit (`--a8-activations`) expert activations, LoRA
-  adapters, `--dynamic-ablation`, tree verification. Rounds of five or more requests decode without drafting.
+- Not supported yet: LoRA adapters, tree verification of neural drafts (`--draft-tree-nodes`), int8 (W4A8) expert
+  activations. Rounds of five or more requests
+  decode without drafting.
+
+The [guide's routes section](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md#routes-and-precision)
+has the measurements behind each route.
 
 ## What is stored
 

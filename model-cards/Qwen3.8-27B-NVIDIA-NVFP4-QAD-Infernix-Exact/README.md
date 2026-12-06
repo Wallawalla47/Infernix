@@ -17,6 +17,7 @@ tags:
   - qad
   - mtp
   - dflash2
+  - dspine
   - speculative-decoding
   - blackwell
   - rtx-5090
@@ -40,7 +41,8 @@ tags:
 NVIDIA's [Qwen3.8-27B-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) (revision `8158ac56`), a
 quantization-aware distillation of Qwen3.8-27B, packed for [Infernix](https://github.com/Wallawalla47/Infernix), a
 C++/CUDA engine that runs it on **one RTX 5090** (32 GB), with an MTP drafter, a DFlash2 drafter, an indexed
-proposal head for `--lm-head-draft`, and vision.
+proposal head for `--lm-head-draft`, and vision. The [`drafter`](drafter) folder adds Tencent's DSpine drafter, an
+opt-in for long agent and coding sessions ([below](#faster-decode-with-dspine-long-agent-and-coding-sessions)).
 
 **The conversion is bit-exact.** Every NVFP4 and FP8 projection keeps NVIDIA's codes, block scales and FP32
 per-tensor weight and input scales exactly as the checkpoint stores them (no scale is rounded into another format),
@@ -69,6 +71,8 @@ full-attention layers' q/k/v/o FP8 in both.
 | `Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix.conversion.json` | the converter's per-tensor report |
 | `config.json` | not read by Infernix; lets the Hub count downloads |
 | `LICENSE`, `NOTICE` | licences (below) |
+| `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix` | Tencent's DSpine drafter for Qwen3.8-27B (1,647,599,104 bytes), a standalone Infernix drafter artifact for any Qwen3.8-27B NVFP4 artifact ([its README](drafter/README.md)) |
+| `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix.conversion.json`, `drafter/README.md`, `drafter/LICENSE`, `drafter/NOTICE` | its conversion report, description, Apache-2.0 licence and notice |
 
 The artifact holds the `text` backbone (64 layers, hidden 5120, vocabulary 248,320, native context 262,144), the
 `vision` tower, the `mtp` drafter, the `dflash2` drafter and an indexed 131,072-row `proposal` head.
@@ -106,11 +110,52 @@ The two options are for precision comparisons: they read prompts about 4x and 5x
 ## Run
 
 ```bat
-infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --max-context auto --max-concurrency 2 --spec dflash2 --draft-tokens auto --lm-head-draft --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --tolerant-tool-calls
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --max-context auto --max-concurrency 2 --spec dflash2 --draft-tokens auto --lm-head-draft --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on
 ```
 
 It runs DFlash2 drafting with `--draft-tokens auto` (each round verifies the width its probabilities favour), the
-proposal head, n-gram copies and INT8 KV. Add `--vision` for images and video.
+proposal head, n-gram copies and INT8 KV. Add `--vision` for images and video. `--tolerant-tool-calls on` takes its
+value on builds of `main` from 2026-12-04 (`1106e5970`); the Windows releases up to `windows-2026.12.02` take the bare
+`--tolerant-tool-calls`, so drop the `on` there.
+
+## Faster decode with DSpine (long agent and coding sessions)
+
+The [`drafter`](drafter) folder holds Tencent's [DSpine drafter](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)
+for Qwen3.8-27B, converted for Infernix (1.53 GiB; attention output, MLP and feature projection NVFP4, q/k/v Q8). It
+replaces the artifact's DFlash2 drafter and needs Infernix `main` at `e095b683a` or later (a release after
+`windows-2026.11.25`):
+
+```bat
+hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --local-dir .
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --max-context auto --max-concurrency 2 --spec dspine --draft-model drafter\Qwen3.8-27B-DSpine-b16-Infernix.infernix --draft-tokens auto --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on
+```
+
+Measured on this artifact on an RTX 5090 (INT8 KV, against its DFlash2 drafter with `--lm-head-draft`): at one request
+17-24 % faster on code and 1-10 % on sampled docs; with two requests decoding together 4.5 % faster on code and level
+on sampled docs; on short chats 8-10 % slower, so keep DFlash2 for those. With DSpine the artifact's DFlash2 drafter
+and proposal head are not loaded, so at two lanes the KV cache holds 2.8 % more tokens. It takes no `--lm-head-draft`
+and no draft trees, and `--spec auto` never picks it. The drafter's [README](drafter/README.md) has the measurements,
+including NVIDIA's NVFP4 artifact and an agentic replay.
+
+## Loop adapter
+
+Jason Titus's [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) recurrent-depth adapter
+(MIT, v3.1) runs at runtime beside this artifact: the model's core layers run `--loop-passes` times a token (3 by
+default, up to 8; 1 is the base model) through its trained entry and mixers, and a request may ask for a shallower
+depth with `loop_passes`. It needs Infernix `main` at `1738eae7b` or later (no Windows release has it yet):
+
+```bat
+hf download sliderforthewin/Looped-Qwen3.8-27B --include "v3.1/ckpt_200.*" --local-dir Looped-Qwen3.8-27B
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix <your usual options> --loop-adapter Looped-Qwen3.8-27B\v3.1 --loop-passes 3
+```
+
+In the launcher: **Configure → Loop adapter folder**. Each pass keeps its own KV and Gated DeltaNet state, so at depth 3 the
+same context takes 1.5 times the KV memory, and decode runs at about 0.66 times the base. The adapter was trained on
+`Qwen/Qwen3.8-27B`; NVIDIA's QAD checkpoint has the same shapes, so it loads here, but the measurements ran on the plain
+Qwen3.8-27B NVFP4 artifact: perplexity of reference text +0.32 % at depth 3 (its claimed gain is in reasoning, which
+three AIME problems cannot settle), decode 261-282 tok/s at depth 3 against 388-412 without it. It does not combine
+with `--lora`, `--ablate` or `--lossless`. Details:
+[Looped Qwen](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md).
 
 ## Quality
 
@@ -163,4 +208,5 @@ report and the artifact's own provenance record the paths of the machine that co
 Use of this model is governed by the
 [NVIDIA Open Model Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/),
 as for the source checkpoint (see `NOTICE`); the Qwen3.8-27B base model is licensed under Apache 2.0 (`LICENSE`,
-copied from the source checkpoint). The Infernix engine has its own license in its repository.
+copied from the source checkpoint). The DSpine drafter in `drafter` is Tencent's, under the Apache License 2.0
+(`drafter/LICENSE`, `drafter/NOTICE`). The Infernix engine has its own license in its repository.

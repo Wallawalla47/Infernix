@@ -48,6 +48,7 @@ n-gram table are kept as the checkpoint stores them.
 | `Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00003-of-00003.infernix` | 13,375,571,200 | model, part 3 of 3 |
 | `Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram` | 29,127,258,112 | PLE n-gram volume (read in random 4 KiB blocks), NVIDIA's NVFP4 rows |
 | `Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00001-of-00003.infernix.conversion.json` | 883,511 | conversion report: sources, methods and formats per object |
+| `loop-adapter/` |  | the Looped Qwen3.8-Flash-Next loop adapter (Jason Titus, after alesha-pro; MIT), four files ([below](#looping)) |
 | `LICENSE`, `NOTICE` | | the Qwen Community License 1.0; attribution and the NVIDIA agreement |
 
 Keep the three model parts in one directory and give Infernix part 1, as with a split GGUF. Put the
@@ -137,6 +138,47 @@ KV, 384-token continuations of 1,280-token slices of code and docs): 220 tok/s o
 tok/s on docs (sampled at temperature 1). The 2026-10-24 version changes only the vision MLPs and adds
 the head screens: its text path gives the previous version's logits bit for bit, and it scores the
 same 3.4865.
+
+## Looping
+
+`loop-adapter/` holds a copy of the
+[Looped Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) recurrent-depth loop
+adapter: Jason Titus's merged release (`ckpt_final`, MIT), which continues alesha-pro's
+[Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) RLVR adapter (MIT). With
+it, Infernix runs layers 16-31 (the core) `T` times for every token, each pass with its own KV or Gated DeltaNet
+state. The first pass is the base model's; each later pass enters through a trained workspace entry and cross-pass
+mixers, and both the core's later passes and the coda (layers 32-39) add rank-16 updates to their projections,
+routers and shared experts. The base weights are unchanged, and `--loop-passes 1` is the base model exactly. The
+adapter's authors report gains on AIME 2025 and GPQA Diamond with fewer thinking tokens at `T = 2`; see their card
+for those results and their method.
+
+It needs an Infernix build from `main` at commit `ec6403088` (2026-12-06) or later; no release has it yet.
+
+```text
+hf download Wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix --include "loop-adapter/*" --local-dir <nvme dir>
+infernix-serve <nvme dir>\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00001-of-00003.infernix --ngram-volume <nvme dir>\Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram ^
+  --loop-adapter <nvme dir>\loop-adapter --loop-passes 2
+```
+
+`--loop-passes N` is the depth (default 2, the adapter's own; 1 to 8). `infernix` (CLI) and `infernix-perplexity`
+take the same options. Each pass adds the core's 16 layers to a token's 48, and the adapted layers run their
+projections unfused, so decode and prompts run slower: on the RTX 5090 the NVFP4 Dense8 artifact with `--spec auto`
+(DFlash2) decoded at about 0.61 times the base at `T = 2` (119-141 against 218-231 tok/s) and scored prompts at about
+half its rate. On reference text the loop raises the perplexity: on the first 40 KB of WikiText (4,096-token windows, stride 2,048, INT8 KV, `--reproducible`), this artifact's mean NLL went from 0.640639 without the adapter to 0.721187 at `T = 2` (+0.0805 nats a token). NInfer measured the same rise (+0.085 nats on
+its UD-IQ2_XS artifact); the adapter's claimed gain is in reasoning, which these checks do not measure. `--loop-passes
+1` gave the base model's numbers to the last digit (checked on IQ3_S), and `--reproducible` answers stay the same alone and beside other
+requests (checked on Dense8). Drafting (DFlash2) and the expert RAM and SSD tiers work with the adapter (the SSD tier checked by perplexity on FP8);
+`--loop-prompt-split` does not (the adapter's low-rank updates refuse it). The NVIDIA NVFP4 QAD artifacts, which store
+the shared expert in the expert bank, refuse this adapter for now.
+
+The checks, the refusals and the mathematics are in the
+[Looped Qwen guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen38-flash-next).
+
+Attribution: the adapter is the work of Jason Titus ([sliderforthewin](https://huggingface.co/sliderforthewin)),
+building on alesha-pro's ([alesha-pro](https://huggingface.co/alesha-pro)) adapter; MIT license (Copyright (c) 2026
+Jason Titus), copied unmodified from `sliderforthewin/Looped-Qwen3.8-Flash-Next` at revision `a54edcdd`;
+`loop-adapter/LICENSE` is its license file. Infernix's implementation is independent of the adapter's authors and not
+endorsed by them.
 
 ## License
 
