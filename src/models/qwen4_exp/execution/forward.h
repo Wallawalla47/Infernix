@@ -594,6 +594,33 @@ private:
     [[nodiscard]] bool loop_step_at(std::uint32_t visit) const {
         return parameters_.loop && parameters_.loop->visits.at(visit).acts();
     }
+    // --loop-prompt-split (LoopConfig::prompt_split): a prompt call runs the prelude, the core's pass 0 and the coda.
+    // After a pass-0 core visit's mixer, split_state gives its layer's later visits that pass's state: an attention
+    // visit writes its K/V and index keys from the same input (its weights are the stored layer's), a Gated DeltaNet
+    // visit copies the convolution and recurrent states of the call's slot. The later passes then hold what the
+    // reference's later prompt passes compute with their bridges off (entered from the anchor, no mixers).
+    template <class A>
+    void split_state(A& a, std::uint32_t visit, const ForwardBatch* batch, const CallShape& shape, const Tensor& xa,
+                     const Tensor* xa_a8);
+    // In such a call a pass-0 core visit's output stands for its stored layer's: the visit the drafter taps and the
+    // hidden-state rows know it by (its layer's last visit), else `visit` itself.
+    [[nodiscard]] std::uint32_t tap_visit(std::uint32_t visit) const noexcept {
+        if (!split_call_) { return visit; }
+        const LoopConfig& loop = *config_.loop;
+        const LoopVisit& v     = loop.visits[visit];
+        return v.layer >= loop.core_begin && v.layer < loop.core_end ? loop.visit_of(v.layer) : visit;
+    }
+    // A loop visit's low-rank updates of its projections (LoopVisitUpdates; Flash-Next's adapters): each target's
+    // update of input x (BF16 [K, T] contiguous) added into its destination (the projection's output, BF16 or the
+    // router's FP32 logits, over x's columns). Targets that share a down share its rank rows. Decode and verification
+    // calls run slices of at most 64 columns (ops/loop.h), so a column's bytes do not depend on its round's width; a
+    // prompt call runs wide slices (the loop's prompt rule, loop_before).
+    struct LowRankTarget {
+        const std::optional<LoopLowRank>* update;
+        Tensor destination;
+    };
+    template <class A>
+    void low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
     template <class A> void layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                        Tensor& residual, const ForwardTap* tap);
     template <class A> void layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
@@ -753,6 +780,11 @@ private:
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;
     bool eager_chunk_ = false;
+    // The call runs its loop's core once (LoopConfig::prompt_split on a prompt call): see split_state and tap_visit.
+    bool split_call_ = false;
+    // The low-rank updates of the visit whose mixer and MoE layer_impl runs (LoopVisitParameters::updates), else null:
+    // set around those two calls only, so the MTP block's attention after the last layer never reads them.
+    const LoopVisitUpdates* updates_ = nullptr;
     // A prompt call's MoE combine left for the next layer's attention mix (ops::hyper_connection_combine_mix), which
     // folds it into its norm: the residual streams are read and written once. The buffers live for the whole
     // Forward::run_impl call (beyond a layer's workspace scope) and each layer's MoE writes its outputs into them in

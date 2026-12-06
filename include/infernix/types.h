@@ -770,11 +770,15 @@ struct EngineOptions {
     // W x + s B (A x) exactly (include/infernix/ops/lora.h); the artifact is unchanged. Qwen3.5 dense models and
     // Inkling 2.
     std::filesystem::path lora_path;
-    // A recurrent-depth loop adapter applied at runtime (--loop-adapter, docs/looped-qwen.md): the directory of the
-    // Looped Qwen3.8-27B adapter's ckpt_*.safetensors and ckpt_*.json, or that .safetensors. The core layers run
-    // loop_passes times (0: the adapter's release default, 3; 1: the base model). Qwen3.5 dense models only.
+    // A recurrent-depth loop adapter applied at runtime (--loop-adapter, docs/looped-qwen.md): the directory of a
+    // Looped Qwen adapter's ckpt_*.safetensors and ckpt_*.json, or that .safetensors. The core layers run loop_passes
+    // times (0: the adapter's own num_passes; 1: the base model). Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B.
     std::filesystem::path loop_adapter_path;
     std::uint32_t loop_passes = 0;
+    // Prompt split (--loop-prompt-split): prompt calls run the core once and give the later passes that pass's state;
+    // decode and verification run every pass. Prompts then cost about the base model's; the output changes (an opt-in).
+    // Qwen4Exp loop adapters without low-rank updates (Qwen4-35B-A3B).
+    bool loop_prompt_split = false;
     // LoopCD-Hidden (--loop-cd-omega): with a loop adapter of two or more passes, the last pass's output moves away from
     // the previous pass's by this weight (RMS-matched) for requests that think; 0 is off. The release uses 0.15.
     float loop_cd_omega = 0;

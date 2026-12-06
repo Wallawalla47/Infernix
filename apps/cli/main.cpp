@@ -393,6 +393,7 @@ int main(int argc, char** argv) {
         engine_options.loop_passes              = cli.loop_passes;
         engine_options.loop_cd_omega            = cli.loop_cd_omega;
         engine_options.loop_default_passes      = cli.loop_default_passes;
+        engine_options.loop_prompt_split        = cli.loop_prompt_split;
         engine_options.ablate_sidecar_path      = cli.ablate_sidecar_path;
         engine_options.dynamic_ablation         = cli.dynamic_ablation;
         engine_options.chat_template_path       = cli.chat_template_path;

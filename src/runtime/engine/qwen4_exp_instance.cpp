@@ -94,7 +94,12 @@ void check_selection_formats(const models::qwen4_exp::execution::Parameters& par
                              const models::qwen4_exp::Config& config) {
     std::optional<QType> dense;
     std::uint32_t ggml = 0;
-    for (const auto& block : parameters.layers) {
+    // A loop adapter's visits repeat the core's stored layers (Parameters::layers holds one block a visit): the load
+    // plan counted each stored layer once, so count each layer's pass-0 visit only.
+    const auto& loop = config.text.loop;
+    for (std::size_t visit = 0; visit < parameters.layers.size(); ++visit) {
+        if (loop && loop->looping() && loop->visits.at(visit).pass != 0) { continue; }
+        const auto& block = parameters.layers[visit];
         if (const auto* gdn = std::get_if<models::qwen4_exp::execution::GdnParameters>(&block.mixer)) {
             if (!dense) { dense = gdn->projection.weight.qtype; }
             ggml += std::uint32_t{gdn->projection.is_ggml()} + gdn->output.is_ggml();

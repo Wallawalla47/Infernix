@@ -1,7 +1,8 @@
 // --loop-adapter on Qwen4Exp (docs/looped-qwen.md): a Looped Qwen adapter read against a text configuration, in both
 // layouts (version 1, Looped Qwen4-35B-A3B's; version 3, alesha-pro's), the gate-slot rule the reference's
-// clamp_pass_slot defines, the visit expansion, the device bytes a plan counts, and every refusal. Host only, on
-// synthetic adapters (2 streams of 8, 8 layers, core [2, 6), mixers before layers 3 and 5).
+// clamp_pass_slot defines, the visit expansion, the device bytes a plan counts, the low-rank updates' sites and q_proj's
+// row order, and every refusal. Host only, on synthetic adapters (2 streams of 8, 8 layers, core [2, 6), mixers before
+// layers 3 and 5).
 
 #include "artifact/safetensors_writer.h"
 #include "artifact/schema.h"
@@ -30,6 +31,7 @@ namespace {
 
 constexpr std::uint32_t kStreams = 2, kHidden = 8, kWidth = kStreams * kHidden, kLayers = 8;
 constexpr std::uint32_t kCoreBegin = 2, kCoreEnd = 6, kRank = 4, kMaxPasses = 4, kSlots = kMaxPasses - 1;
+constexpr std::uint32_t kHeads = 2, kHeadDim = 2;
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -52,6 +54,17 @@ TextConfig text_config() {
     text.hc.streams        = kStreams;
     text.num_hidden_layers = kLayers;
     text.ple.layer         = 0;
+    // The low-rank sites' widths: q [2 QW = 8], k/v [KW = 2], GDN q/k/v [C = 8], z [VW = 4], a/b [NV = 2], router
+    // [E = 6], shared [I = 4].
+    text.attention.heads        = kHeads;
+    text.attention.kv_heads     = 1;
+    text.attention.head_dim     = kHeadDim;
+    text.gdn.key_heads          = 1;
+    text.gdn.key_head_dim       = 2;
+    text.gdn.value_heads        = 2;
+    text.gdn.value_head_dim     = 2;
+    text.moe.experts            = 6;
+    text.moe.shared_intermediate = 4;
     for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
         text.layer_types.push_back(layer % 4 == 3 ? MixerKind::Attention : MixerKind::Gdn);
     }
@@ -120,6 +133,23 @@ Fixture adapter(bool version1) {
 std::string update_name(const Fixture& f, std::uint32_t layer, const char* leaf) {
     return (f.version1 ? "layers." + std::to_string(layer) : "core_steps." + std::to_string(layer - kCoreBegin) + ".layer") +
            ".mlp.shared_expert.gate_proj." + leaf;
+}
+
+// A low-rank update of `module` at stored layer `layer` (core or coda): lora_a [rank, inputs], lora_b [outputs, rank]
+// and, when gated, its tables [slots, rank]; lora_b from `seed` (nonzero).
+void add_update(Fixture& f, std::uint32_t layer, const std::string& module, std::uint64_t outputs, std::uint64_t inputs,
+                bool gated, int seed, std::uint64_t rank = kRank) {
+    const std::string prefix =
+        f.version1 ? "layers." + std::to_string(layer)
+        : layer < kCoreEnd ? "core_steps." + std::to_string(layer - kCoreBegin) + ".layer"
+                           : "coda." + std::to_string(layer - kCoreEnd);
+    const std::string stem = prefix + "." + module + ".";
+    f.tensors.push_back({stem + "lora_a", "F32", {rank, inputs}, pattern(rank * inputs, seed)});
+    f.tensors.push_back({stem + "lora_b", "F32", {outputs, rank}, pattern(outputs * rank, seed + 1)});
+    if (gated) {
+        f.tensors.push_back({stem + "pass_delta", "F32", {kSlots, rank}, pattern(kSlots * rank, seed + 2)});
+        f.tensors.push_back({stem + "rem_delta", "F32", {kSlots, rank}, pattern(kSlots * rank, seed + 3)});
+    }
 }
 
 LoopAdapter load(const Dir& dir, const Fixture& f, std::uint32_t passes = 0, std::uint32_t default_passes = 0,
@@ -233,8 +263,29 @@ void check_refusals() {
         }
     };
     const auto none = [](Fixture&) {};
-    refused([](Fixture& f) { f.tensors.push_back({update_name(f, 3, "lora_b"), "F32", {kHidden, 4}, pattern(32, 9)}); },
-            "is not zero", "nonzero lora_b");
+    refused([](Fixture& f) { add_update(f, 3, "linear_attn.in_proj_z", 4, kHidden, true, 5); }, "adds to a mixer layer",
+            "a GDN update on an attention layer");
+    refused([](Fixture& f) { add_update(f, 4, "self_attn.k_proj", 2, kHidden, true, 5); }, "adds to a mixer layer",
+            "an attention update on a GDN layer");
+    refused([](Fixture& f) { add_update(f, 4, "linear_attn.in_proj_z", 5, kHidden, true, 5); }, "another shape",
+            "an update of another width");
+    refused([](Fixture& f) { add_update(f, 4, "linear_attn.in_conv", 4, kHidden, true, 5); },
+            "a projection this model does not have",
+            "an update of an unknown projection");
+    refused(
+        [](Fixture& f) {
+            add_update(f, 4, "linear_attn.in_proj_z", 4, kHidden, true, 5);
+            f.tensors.pop_back(); // rem_delta
+        },
+        "lacks", "an update with one gate table");
+    refused(
+        [](Fixture& f) {
+            add_update(f, 4, "linear_attn.in_proj_z", 4, kHidden, true, 5);
+            add_update(f, 4, "linear_attn.in_proj_a", 2, kHidden, true, 9, 8);
+        },
+        "more than one rank", "two ranks");
+    refused([](Fixture& f) { add_update(f, 4, "linear_attn.in_proj_z", 4, kHidden, true, 5, 6); }, "multiple of four up",
+            "rank 6");
     refused([](Fixture& f) { f.tensors.push_back({"lm_head.lora_b", "F32", {4}, {0, 0, 0, 0}}); }, "has no place",
             "unknown tensor");
     refused([](Fixture& f) { f.tensors.push_back({update_name(f, 7, "lora_a"), "F32", {4}, {0, 0, 0, 0}}); }, "has no place",
@@ -265,6 +316,49 @@ void check_refusals() {
     }
 }
 
+// Nonzero low-rank updates (Flash-Next's adapters): their sites, gates, rank and scale, the tensors uploaded, and q_proj's
+// up reordered from Hugging Face's per-head [query rows, gate rows] into the converter's query parent, then gate parent.
+void check_updates() {
+    for (const bool version1 : {true, false}) {
+        const std::string label = version1 ? " (version 1)" : " (version 3)";
+        Dir dir("qwen4_loop_updates");
+        Fixture f                  = adapter(version1);
+        const std::size_t base     = f.tensors.size();
+        constexpr std::uint32_t QW = kHeads * kHeadDim;
+        add_update(f, 3, "self_attn.q_proj", 2 * QW, kHidden, true, 11);      // attention layer 3
+        add_update(f, 4, "linear_attn.in_proj_qkv", 8, kHidden, true, 21);    // GDN layer 4
+        add_update(f, 4, "linear_attn.out_proj", kHidden, 4, true, 31);
+        add_update(f, 6, version1 ? "mlp.gate.lora_proj" : "mlp.gate", 6, kHidden, false, 41); // the coda's router
+        f.config["loop_config"]["coda_lora_layers"] = 1;
+        f.config["loop_config"]["lora_alpha"]       = 8.0;
+        const LoopAdapter a = load(dir, f);
+        require(a.config.lowrank_rank == kRank && a.lowrank_scale == 2.0F && a.config.coda_end == kCoreEnd + 1,
+                "rank, scale and coda" + label);
+        require(a.update(3, LoopSite::Query) && a.update(4, LoopSite::GdnQkv) && a.update(4, LoopSite::GdnOut) &&
+                    a.update(6, LoopSite::Router) && !a.update(4, LoopSite::GdnZ) && !a.update(5, LoopSite::Router),
+                "sites" + label);
+        require(!a.update(3, LoopSite::Query)->pass.empty() && a.update(6, LoopSite::Router)->pass.empty(),
+                "the core's updates are gated, the coda's not" + label);
+        require(a.tensor_names().size() == base + 3 * 4 + 2, "uploaded tensors" + label);
+        require(a.describe().find("4 low-rank updates of rank 4") != std::string::npos, "description" + label);
+        const std::string up      = a.update(3, LoopSite::Query)->up;
+        const std::vector<float> stored = a.read(up), uploaded = a.operand(up);
+        for (std::uint32_t head = 0; head < kHeads; ++head) {
+            for (std::uint32_t part = 0; part < 2; ++part) {
+                for (std::uint32_t j = 0; j < kHeadDim; ++j) {
+                    for (std::uint32_t r = 0; r < kRank; ++r) {
+                        require(uploaded[((part * kHeads + head) * kHeadDim + j) * kRank + r] ==
+                                    stored[((head * 2 + part) * kHeadDim + j) * kRank + r],
+                                "q_proj's up reordered" + label);
+                    }
+                }
+            }
+        }
+        require(a.operand(a.update(4, LoopSite::GdnQkv)->up) == a.read(a.update(4, LoopSite::GdnQkv)->up),
+                "other updates uploaded as stored" + label);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -274,6 +368,7 @@ int main() {
         {"gate slots", check_slots},
         {"visits", check_visits},
         {"refusals", check_refusals},
+        {"low-rank updates", check_updates},
     };
     int failures = 0;
     for (const auto& [name, run] : sections) {

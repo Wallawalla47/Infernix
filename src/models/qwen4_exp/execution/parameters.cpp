@@ -614,7 +614,7 @@ void Parameters::prepare_loop() {
     for (const std::string& name : adapter->tensor_names()) { add(name); }
     loop_storage_ = DeviceBuffer(size); // LoopAdapter::device_bytes()
     for (const std::string& name : order) {
-        const std::vector<float> values = LoopAdapter::is_gain(name) ? adapter->gain(name) : adapter->read(name);
+        const std::vector<float> values = adapter->operand(name);
         loop_storage_.copy_from_host(values.data(), values.size() * sizeof(float), regions.at(name).offset);
     }
     auto* base = static_cast<std::uint8_t*>(loop_storage_.p);
@@ -636,12 +636,61 @@ void Parameters::prepare_loop() {
         .streams     = static_cast<std::int32_t>(c.hc.streams),
         .entry_scale = loop.entry_rms_match ? ops::LoopEntryScale::RmsMatch : ops::LoopEntryScale::ReferenceRms,
         .delta_scale = loop.delta_rms_match ? ops::LoopDeltaScale::RmsMatch : ops::LoopDeltaScale::Raw};
+    // A visit's low-rank updates: the reference's lora(layer, gates) on a later pass's core visit (gated by the pass's
+    // rows where the update has tables), lora(layer, None) on a coda visit (its scale alone).
+    const auto low_rank = [&](std::uint32_t layer, std::uint32_t pass, bool gated) {
+        std::optional<LoopVisitUpdates> updates;
+        const auto site = [&](LoopSite which, std::optional<LoopLowRank>& into) {
+            const LoopUpdateTensors* u = adapter->update(layer, which);
+            if (u == nullptr) { return; }
+            const auto r = static_cast<std::int32_t>(loop.lowrank_rank);
+            LoopLowRank update{.down = view(u->down, static_cast<std::int32_t>(u->inputs), r),
+                               .up   = view(u->up, r, static_cast<std::int32_t>(u->outputs)),
+                               .gate = ops::LowRankGate{.scale = adapter->lowrank_scale}};
+            if (gated && !u->pass.empty()) {
+                update.gate.pass      = view(u->pass, r, 0, static_cast<std::uint64_t>(loop.pass_slot(pass)) * r);
+                update.gate.remaining = view(u->remaining, r, 0, static_cast<std::uint64_t>(loop.remaining_slot(pass)) * r);
+            }
+            if (!updates) { updates.emplace(); }
+            into = update;
+        };
+        LoopVisitUpdates scratch;
+        site(LoopSite::GdnQkv, scratch.gdn_qkv);
+        site(LoopSite::GdnZ, scratch.gdn_z);
+        site(LoopSite::GdnA, scratch.gdn_a);
+        site(LoopSite::GdnB, scratch.gdn_b);
+        site(LoopSite::GdnOut, scratch.gdn_out);
+        site(LoopSite::Query, scratch.query);
+        site(LoopSite::Key, scratch.key);
+        site(LoopSite::Value, scratch.value);
+        site(LoopSite::Output, scratch.output);
+        site(LoopSite::Router, scratch.router);
+        site(LoopSite::SharedGate, scratch.shared_gate);
+        site(LoopSite::SharedUp, scratch.shared_up);
+        site(LoopSite::SharedDown, scratch.shared_down);
+        if (scratch.query) {
+            // q_proj's update: operand() stored its up as the query parent's rows [R, QW], then the gate parent's.
+            const std::int32_t QW = scratch.query->up.ne[1] / 2, r = scratch.query->up.ne[0];
+            const Tensor whole    = scratch.query->up;
+            scratch.query->up     = Tensor(whole.data, DType::FP32, {r, QW});
+            scratch.query_gate    = scratch.query;
+            scratch.query_gate->up =
+                Tensor(static_cast<std::uint8_t*>(whole.data) + static_cast<std::size_t>(r) * QW * sizeof(float),
+                       DType::FP32, {r, QW});
+        }
+        if (updates) { updates = std::move(scratch); }
+        return updates;
+    };
     out.visits.resize(loop.visits.size());
     for (std::size_t v = 0; v < loop.visits.size(); ++v) {
         const auto [layer, pass] = loop.visits[v];
         const bool core          = layer >= loop.core_begin && layer < loop.core_end;
-        if (!core) { continue; }
+        if (!core) {
+            if (layer >= loop.core_end && layer < loop.coda_end) { out.visits[v].updates = low_rank(layer, 0, false); }
+            continue;
+        }
         LoopVisitParameters& step = out.visits[v];
+        if (pass != 0) { step.updates = low_rank(layer, pass, true); }
         if (pass == 0) {
             step.anchor = layer == loop.core_begin;
             continue;

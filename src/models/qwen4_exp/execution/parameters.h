@@ -153,6 +153,24 @@ struct LoopStackMixerParameters {
     ops::LoopGateRow kappa, gamma;
 };
 
+// One low-rank update of a projection at a visit: down FP32 [K, R], up FP32 [R, N] (views of Parameters' loop storage)
+// and the visit's gate (a core visit's pass rows of its tables and the scale, a coda visit's scale alone).
+struct LoopLowRank {
+    Tensor down, up;
+    ops::LowRankGate gate;
+};
+
+// A visit's low-rank updates by site (LoopSite): a later pass's core visit or, with two or more passes, a coda visit.
+// `query` adds to the query parent's rows and `query_gate` to the gate parent's, from the same down (q_proj's update).
+struct LoopVisitUpdates {
+    std::optional<LoopLowRank> gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out;
+    std::optional<LoopLowRank> query, query_gate, key, value, output;
+    std::optional<LoopLowRank> router, shared_gate, shared_up, shared_down;
+
+    [[nodiscard]] bool gdn_input() const noexcept { return gdn_qkv || gdn_z || gdn_a || gdn_b; }
+    [[nodiscard]] bool shared() const noexcept { return shared_gate || shared_up || shared_down; }
+};
+
 // The loop's steps around one visit (Forward::loop_before), in order, before the visit's layer:
 // - `anchor` (pass 0's first core visit): the residual is kept as the anchor;
 // - `entry` (a later pass's first core visit): the residual, the previous pass's output, is kept as `previous` and
@@ -163,6 +181,8 @@ struct LoopVisitParameters {
     bool anchor = false;
     std::optional<LoopStackEntryParameters> entry;
     std::optional<LoopStackMixerParameters> mixer;
+    // The visit's own layer's low-rank updates (Forward::updates_), none on pass 0 and at one pass.
+    std::optional<LoopVisitUpdates> updates;
 
     [[nodiscard]] bool acts() const noexcept { return anchor || entry || mixer; }
 };
@@ -234,7 +254,7 @@ private:
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
     DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
-    DeviceBuffer loop_storage_; // the loop adapter's FP32 entry and mixer operands
+    DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
 
     void prepare_loop();
 };

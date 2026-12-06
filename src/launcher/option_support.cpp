@@ -33,6 +33,7 @@ constexpr std::array kRules = {
     // qwen4_exp::read_loop_adapter).
     Rule{"--loop-adapter", kDense | kFlash},
     Rule{"--loop-passes", kDense | kFlash},
+    Rule{"--loop-prompt-split", kFlash},
     Rule{"--loop-default-passes", kDense},
     Rule{"--loop-cd-omega", kDense},
     Rule{"--q8-weights", kInkling},         // normalize_engine_options refuses it elsewhere
@@ -158,7 +159,8 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (flag == "--a16-activations") { return takes_a16(model); }
     // The Qwen4Exp family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
     // low-rank updates are not implemented, are refused (qwen4_exp::read_loop_adapter).
-    if (kind == ModelKind::FlashNext && (flag == "--loop-adapter" || flag == "--loop-passes")) {
+    if (kind == ModelKind::FlashNext &&
+        (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-prompt-split")) {
         return model.model_type == "qwen4_moe_text";
     }
     if (flag == "--lm-head-draft") {
