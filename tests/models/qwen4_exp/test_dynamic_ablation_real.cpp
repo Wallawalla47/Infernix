@@ -25,10 +25,12 @@
 
 #include "dflash2_drafter.h"
 #include "kv_cache_storage.h"
+#include "models/qwen4_exp/program/prefix/test_taps.h"
 #include "models/resume_cold_probe.h"
 #include "engine_host.h"
 #include "infernix/engine.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +44,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -193,6 +196,21 @@ infernix::PromptInput conversation(bool thinking) {
     input.options.enable_thinking = thinking;
     return input;
 }
+// A long system message (about 5,400 tokens, its last prefill-grid tap at 5,120) and a user turn `n` of some 400 tokens,
+// thinking off (cut): requests of different n share the system prefix's cached state but not their turns' gate
+// decisions, so each one's probe cuts it and its restart resumes from an earlier one's cut snapshot; the turn carries
+// the prompt past the next tap (5,632), so the cut pass publishes state past where it resumed.
+infernix::PromptInput system_led(std::uint32_t n) {
+    infernix::PromptInput input;
+    input.messages.push_back(message(infernix::ChatRole::System,
+                                     infernix::test::resume_probe_text("harbour pilots and their charts", 170)));
+    input.messages.push_back(message(infernix::ChatRole::User,
+                                     "Question " + std::to_string(n) + ": " +
+                                         infernix::test::resume_probe_text("tide tables, read " + std::to_string(n + 1) + " ways", 14) +
+                                         "\nWhat does a harbour pilot check first?"));
+    input.options.enable_thinking = false;
+    return input;
+}
 
 // Greedy, with the first token's log-probabilities of 64 fixed tokens (PromptReadout: bit-compared beside the tokens).
 infernix::RequestOptions greedy(std::uint32_t tokens = kDecode) {
@@ -207,6 +225,7 @@ struct Outcome {
     bool operator==(const Outcome& other) const { return tokens == other.tokens && readout == other.readout; }
     std::optional<infernix::AblationGateDecision> gate;
     std::uint32_t prompt_tokens = 0, reused = 0;
+    std::optional<std::uint32_t> created; // cache_created_prompt_tokens
 };
 
 Outcome outcome(const infernix::GenerationResult& r, std::uint32_t tokens = kDecode) {
@@ -218,7 +237,8 @@ Outcome outcome(const infernix::GenerationResult& r, std::uint32_t tokens = kDec
         std::memcpy(&b, &v, sizeof(b));
         bits.push_back(b);
     }
-    return {r.generated_token_ids, std::move(bits), r.ablation_gate, r.prompt.prompt_tokens, r.reused_prompt_tokens};
+    return {r.generated_token_ids, std::move(bits), r.ablation_gate, r.prompt.prompt_tokens, r.reused_prompt_tokens,
+            r.cache_created_prompt_tokens};
 }
 
 Outcome run(infernix::Engine& engine, const infernix::PromptInput& input, std::uint32_t tokens = kDecode) {
@@ -245,6 +265,20 @@ Pair run_pair(infernix::Engine& engine) {
 }
 Outcome run_raw(infernix::Engine& engine, const std::vector<infernix::TokenId>& tokens) {
     return outcome(engine.generate(engine.prepare_tokens(tokens), greedy()));
+}
+
+// Once the Engine is idle, every cached Device block of the prefix cache is evictable: nothing a failure left still pins
+// one (memory_exhausted_recovery.h's check). Polled up to 2 s, while blocks pinned only by Host writes in flight land.
+bool nothing_pinned(infernix::Engine& engine, std::string& detail) {
+    infernix::RuntimeStats stats;
+    for (int i = 0; i < 200; ++i) {
+        stats = engine.runtime_stats();
+        if (stats.hybrid_evictable_blocks == stats.hybrid_cached_blocks) { return true; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    detail = "(" + std::to_string(stats.hybrid_evictable_blocks) + " of " + std::to_string(stats.hybrid_cached_blocks) +
+             " cached blocks evictable)";
+    return false;
 }
 
 void describe(const std::string& name, const Outcome& o) {
@@ -307,6 +341,7 @@ int main() {
             infernix::Engine engine(engine_options(artifact, sidecar, false, 1), infernix::test::engine_host());
             always["single off"] = run(engine, single(false));
             always["conv off"]   = run(engine, conversation(false), kPairDecode);
+            for (std::uint32_t n = 0; n < 3; ++n) { always["led " + std::to_string(n)] = run(engine, system_led(n)); }
         }
         check(always["single off"].readout != plain["single off"].readout && always["conv off"].readout != plain["conv off"].readout,
               "positive control: the sidecar's cut moves the first token's log-probabilities");
@@ -385,6 +420,40 @@ int main() {
             check(after.gate && after.gate->cut && after.gate->stock_prefill_tokens == 0,
                   "restart: the saved turn score cut the request at admission after the restart");
             check(after == always["single off"], "restart: the request keeps the always-on sidecar's bits");
+        }
+        {
+            // Probed requests whose restarts resume from an earlier request's cut snapshot (a shared system prefix).
+            std::printf("engine: --dynamic-ablation on, restarts over a shared system prefix\n");
+            infernix::Engine engine(engine_options(artifact, sidecar, true, 1), infernix::test::engine_host());
+            const Outcome led0 = run(engine, system_led(0));
+            const Outcome led1 = run(engine, system_led(1));
+            describe("system-led, turn 0", led0);
+            describe("system-led, turn 1", led1);
+            const auto created = [](const Outcome& o) { return o.created ? static_cast<long long>(*o.created) : -1LL; };
+            std::printf("    cache_created_prompt_tokens: turn 1 %lld, the always-on sidecar's (its binding resumed) %lld\n",
+                        created(led1), created(always["led 1"]));
+            check(led1.gate && led1.gate->cut && led1.gate->stock_prefill_tokens > 0, "the second turn's probe cut it after a stock pass");
+            check(led1 == always["led 1"], "a restart resumed from another request's cut snapshot keeps the always-on sidecar's bits");
+            check(always["led 1"].reused > 0 && always["led 1"].created && *always["led 1"].created > 0 &&
+                      led1.created == always["led 1"].created,
+                  "a restarted request's cache_created_prompt_tokens counts from the cut snapshot it resumed from");
+            // A restart out of device memory once its source is pinned: the request fails retryably, the source's pins
+            // go back, and the Engine serves on.
+            infernix::models::qwen4_exp::testing::set_ablation_restart_fault();
+            std::string error = "no error";
+            try {
+                (void)run(engine, system_led(2));
+            } catch (const std::exception& e) { error = e.what(); }
+            const bool fired = !infernix::models::qwen4_exp::testing::take_ablation_restart_fault();
+            std::printf("    restart fault: %s\n", error.c_str());
+            check(fired && error.find("out of device memory") != std::string::npos,
+                  "a restart out of device memory fails its request retryably");
+            std::string detail;
+            check(nothing_pinned(engine, detail),
+                  "nothing stays pinned after the failed restart " + detail);
+            const Outcome led2 = run(engine, system_led(2));
+            describe("system-led, turn 2, retried", led2);
+            check(led2 == always["led 2"], "the retried request (cut by its recorded decision) keeps the always-on sidecar's bits");
         }
         {
             std::printf("engine: causal scoring (the hidden states at the last user message's end)\n");

@@ -31,6 +31,12 @@ void set_restore_delay(std::uint32_t microseconds) noexcept;
 void set_restore_fault() noexcept;
 [[nodiscard]] bool take_restore_fault() noexcept;
 
+// The next --dynamic-ablation restart (ProgramImpl::ablation_restart) runs out of device memory once its source is
+// pinned, before its pages are taken (infernix_qwen4_exp_dynamic_ablation_real_test: the request fails retryably and
+// nothing stays pinned). take_ablation_restart_fault reads and clears the request. For tests only.
+void set_ablation_restart_fault() noexcept;
+[[nodiscard]] bool take_ablation_restart_fault() noexcept;
+
 // Whole drains of the prefix cache's transfer and restore streams (PrefixCache::drain) since the process started: a
 // test reads the count around an operation that must not wait for every transfer. count_drain is the cache's.
 // Blocks whose Host write started when a tap was taken (continuous write-through), not at their lane's release,

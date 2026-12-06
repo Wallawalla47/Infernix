@@ -305,9 +305,18 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
         lane.prefix.exclusions     = prefix_exclusions(data);
         const std::uint32_t pages  = binding_pages(*plan, lane.prompt_tokens);
         std::optional<PrefixSelection> selection;
+        // A throw from here on (out of device memory taking pages or at a restore copy, a failed activation) gives
+        // back what the restart took, as a binding's does: the selection's pins before its activation, the cache once
+        // an activation began (abandon_binding). The lane is released with them; the Engine's recovery fails its request.
+        BindingStage stage = BindingStage::Taking;
+        const BindingFailureGuard guard(*this, index, selection, stage);
         if (reuse) { selection = prefix_select(keyed, *plan, index, nullptr); } // a lane's selection reads no SSD
         if (!selection || !selection->snapshot) { selection = prefix_root(keyed, *plan); }
         prefix_pin(*selection);
+        stage = BindingStage::Pinned;
+        if (testing::take_ablation_restart_fault()) {
+            throw DeviceMemoryExhausted("out of device memory (testing::set_ablation_restart_fault)");
+        }
         const auto take = [&](std::uint32_t need) {
             pc_make_room(need);
             if (pool_->available_pages() < need) { (void)grow_kv(need); }
@@ -318,8 +327,10 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
         std::uint32_t total = pages;
         if (!reservation && selection->snapshot) {
             prefix_unpin(*selection);
+            stage     = BindingStage::Taking;
             selection = prefix_root(keyed, *plan);
             prefix_pin(*selection);
+            stage       = BindingStage::Pinned;
             reservation = take(selection->need);
         }
         if (!reservation) {
@@ -329,7 +340,15 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
             reservation = pool_->reserve(total);
             if (!reservation) { throw std::logic_error("Qwen4Exp: the KV pool refused pages it reported available"); }
         }
+        const std::uint64_t restored = prefix_->counters().host_restore_bytes;
+        stage                        = BindingStage::Activating;
         prefix_activate(lane, index, *selection, *reservation, total, false);
+        stage = BindingStage::Activated;
+        // What the cut pass resumed from, as a binding records it (prefix_release zeroed the stock pass's): the
+        // request's cache_created_prompt_tokens counts from it.
+        lane.prefix.cached_tokens  = selection->cached_tokens;
+        lane.prefix.restored_bytes = prefix_->counters().host_restore_bytes - restored;
+        lane.prefix.reused         = selection->frontier;
         lane.reservation = std::move(*reservation);
         lane.calls       = selection->plan.ends;
         // No snapshot inside the prompt's first block: its key is its tokens alone, which a stock request reads.

@@ -22,6 +22,7 @@ namespace {
 std::atomic<std::int64_t> forced_tap_position{-1}; // -1: none
 std::atomic<std::uint32_t> restore_delay_us{0};
 std::atomic<bool> restore_fault{false};
+std::atomic<bool> ablation_restart_fault{false};
 std::atomic<std::uint64_t> drain_count{0};
 std::atomic<std::uint64_t> captures_known{0};
 std::atomic<std::uint64_t> tap_block_write_count{0};
@@ -87,6 +88,10 @@ std::uint64_t held_finishes() noexcept { return held_finish_count.load(std::memo
 void set_restore_fault() noexcept { restore_fault.store(true); }
 
 bool take_restore_fault() noexcept { return restore_fault.exchange(false); }
+
+void set_ablation_restart_fault() noexcept { ablation_restart_fault.store(true); }
+
+bool take_ablation_restart_fault() noexcept { return ablation_restart_fault.exchange(false); }
 
 void count_tap_block_writes(std::uint64_t blocks) noexcept {
     tap_block_write_count.fetch_add(blocks, std::memory_order_relaxed);
