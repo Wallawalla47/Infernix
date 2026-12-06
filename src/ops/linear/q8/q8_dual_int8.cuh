@@ -28,20 +28,25 @@
 // before the epilogue), as a non-finite input surfaces on the BF16 route.
 //
 // The CTA is warp-specialized (q8_dual_int8_linear.cuh): consumer warps over the tile, then one producer warpgroup that
-// only issues cp.async copies (the weights need no decode on integer tensor cores) and arrives on each stage's full
-// barrier; the producers hand registers to the consumers (setmaxnreg). Stage storage: weight codes [BM][64] s8, hi
-// [BN][64] s8, lo [BN][64] u8 (Limbs == 2), each row XOR-swizzled in 16-byte chunks; the rows' FP16 scales [BM][2]; the
-// tokens' FP32 scales [2][BN] (Limbs 2) or B bits [2][BN / 2][4] (Limbs 1).
+// hands its registers to the consumers (setmaxnreg) and fills the stages (the weights need no decode on integer tensor
+// cores), arriving on each stage's full barrier: with TMA from its first warp (TmaFeed, produce_tma: lane 0 loads the
+// weight codes and planes as 2D tiles, the warp's lanes copy the scales and token words), or with cp.async copies from
+// all four warps (produce). Stage storage: weight codes [BM][64] s8, hi [BN][64] s8, lo [BN][64] u8 (Limbs == 2), each
+// row XOR-swizzled in 16-byte chunks; the rows' FP16 scales [BM][2]; the tokens' FP32 scales [2][BN] (Limbs 2) or B
+// bits [2][BN / 2][4] (Limbs 1).
 
 #include "core/device.h"
+#include "core/tma_descriptor_staging.cuh"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/rowsplit_mma.cuh"
 #include "ops/common/token_slices.h"
 #include "ops/common/dynamic_shared.cuh"
+#include "ops/linear/fp8/fp8_a8_tma_mma.cuh"
 #include "ops/linear/q8/q8_operands.h"
 
+#include <cuda.h>
 #include <cuda_fp16.h>
 
 #include <cstdint>
@@ -83,7 +88,28 @@ __device__ __forceinline__ void q8_dual_mma_s8u8(int& d0, int& d1, int& d2, int&
 // ldmatrix reads at one chunk column fall in distinct banks.
 __device__ __forceinline__ int q8_dual_swz(int row, int chunk) { return row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4); }
 
-template <class Tile, int Stages, int ProducerWarps, int Limbs>
+// The tensor maps of the TMA-fed q8 launches (Q8DualInt8Ring::produce_tma, q8_int8_tma.cuh): the weight codes
+// [rows][padded_k] and the activation planes [tokens][padded_k], 2D uint8 tensors.
+struct alignas(128) Q8DualInt8TmaDescriptors {
+    CUtensorMap weight;
+    CUtensorMap hi;
+    CUtensorMap lo; // Limbs == 2
+};
+
+#ifdef _WIN32
+inline TmaDescriptorStaging<Q8DualInt8TmaDescriptors>& q8_dual_int8_tma_descriptor_staging() {
+    static TmaDescriptorStaging<Q8DualInt8TmaDescriptors> staging;
+    return staging;
+}
+#endif
+
+// TmaFeed: produce_tma fills the stages. They are 1024-aligned (the TMA's 64-byte swizzle follows the shared address
+// bits, and on 512-aligned tiles it is q8_dual_swz), the full barrier takes lane 0's expect_tx arrival and the warp's 32
+// cp.async arrivals, and each consumer thread orders its reads of a stage before its warp releases it to the async
+// proxy (fence_reads_before_async_refill). Measured against the cp.async feed at the linear's tiles (RTX 5090, 4,096
+// tokens, paired medians of 25 rounds, 2026-12-06): two limbs 0.939x the time at [12288, 2048] and [9856, 2048], 0.946x
+// at [2048, 4096], 0.960x at [1024, 2048] (every round faster); one limb 0.940-0.965x.
+template <class Tile, int Stages, int ProducerWarps, int Limbs, bool TmaFeed = false>
 struct Q8DualInt8Ring {
     static_assert(Tile::BK == 64 && (Limbs == 1 || Limbs == 2) && Tile::NT % 2 == 0);
     static constexpr int kStages          = Stages;
@@ -97,14 +123,22 @@ struct Q8DualInt8Ring {
     // loads every stage and starved the consumers: 864 -> 990 us at [12288, 2048], 2026-12-05).
     static constexpr int kScaleBytes      = Tile::BM * 4;
     static constexpr int kTokenBytes      = Limbs == 2 ? 2 * Tile::BN * 4 : 2 * Tile::BN * 8;
-    static constexpr int kStageBytes      = (kWeightBytes + Limbs * kPlaneBytes + kScaleBytes + kTokenBytes + 127) / 128 * 128;
+    static constexpr int kStageAlign      = TmaFeed ? 1024 : 128;
+    static constexpr int kStageBytes      = (kWeightBytes + Limbs * kPlaneBytes + kScaleBytes + kTokenBytes + kStageAlign - 1) /
+                                       kStageAlign * kStageAlign;
     static constexpr int kBarrierOffset   = Stages * kStageBytes;
     static constexpr int kSharedBytes     = kBarrierOffset + Stages * 2 * static_cast<int>(sizeof(std::uint64_t));
     static_assert(Stages >= 2 && kThreads <= 1024 && kSharedBytes <= 99 * 1024);
+    static_assert(!TmaFeed || (kWeightBytes % 512 == 0 && kPlaneBytes % 512 == 0), "the TMA swizzle needs 512-aligned tiles");
 
     __device__ static __forceinline__ unsigned char* storage() {
-        extern __shared__ __align__(128) unsigned char q8_dual_int8_shared[];
-        return q8_dual_int8_shared;
+        if constexpr (TmaFeed) {
+            extern __shared__ __align__(1024) unsigned char q8_dual_int8_tma_shared[];
+            return q8_dual_int8_tma_shared;
+        } else {
+            extern __shared__ __align__(128) unsigned char q8_dual_int8_shared[];
+            return q8_dual_int8_shared;
+        }
     }
     __device__ static __forceinline__ unsigned char* weights(int stage) { return storage() + stage * kStageBytes; }
     __device__ static __forceinline__ unsigned char* hi(int stage) { return weights(stage) + kWeightBytes; }
@@ -129,14 +163,55 @@ struct Q8DualInt8Ring {
 
     __device__ static __forceinline__ void init() {
         if (threadIdx.x == 0) {
+            // The consumers' swizzled reads of TMA-filled stages assume 1024-aligned storage.
+            if (TmaFeed && (smem_addr(storage()) & 1023U) != 0) { __trap(); }
 #pragma unroll
             for (int stage = 0; stage < Stages; ++stage) {
-                cta_mbarrier_init(full() + stage, kProducerThreads);
+                cta_mbarrier_init(full() + stage, TmaFeed ? 33 : kProducerThreads);
                 cta_mbarrier_init(empty() + stage, Tile::WARPS);
             }
             cta_mbarrier_fence_init();
         }
         __syncthreads();
+    }
+
+    // Stage `stage`'s (K tile kt's) rows' two FP16 group scales (zero past `rows`) and its tokens' FP32 scales (Limbs 2)
+    // or B bits (Limbs 1), copied by cp.async from producer thread `p` of `threads`.
+    template <int StripeRows>
+    __device__ static __forceinline__ void copy_stage_words(const Q8LinearOperands& w, const Q8DualInt8X& x, int row0,
+                                                            int token_begin, int tokens, int kt, int stage, int p,
+                                                            int threads) {
+        const int kg      = w.padded_k / 32;
+        unsigned char* sc = scales(stage);
+#pragma unroll 1
+        for (int r = p; r < Tile::BM; r += threads) {
+            const int grow   = weight_row<StripeRows>(row0, r);
+            const bool valid = grow < w.rows;
+            cp_async_zfill<4>(sc + r * 4,
+                              reinterpret_cast<const unsigned char*>(w.scales) +
+                                  (static_cast<std::int64_t>(valid ? grow : 0) * kg + kt * 2) * 2,
+                              valid ? 4 : 0);
+        }
+        if constexpr (Limbs == 2) {
+            // Four tokens' FP32 scales a copy (the tile's tokens rounded up to 4: the scale rows' stride is a multiple
+            // of 16, so the copies stay inside them; values past the call's tokens feed columns never stored).
+            const int quads = (tokens + 3) / 4;
+#pragma unroll 1
+            for (int c = p; c < 2 * quads; c += threads) {
+                const int g = c / quads, q = c - g * quads;
+                cp_async<16, Cache::cg>(token_data(stage) + (g * Tile::BN + q * 4) * 4,
+                                        x.token_scales + static_cast<std::int64_t>(kt * 2 + g) * x.exp_stride + token_begin + q * 4);
+            }
+        } else {
+            // A token pair's B bits a copy (16 bytes; the tile's tokens rounded up to 2).
+            const int pairs = (tokens + 1) / 2;
+#pragma unroll 1
+            for (int c = p; c < 2 * pairs; c += threads) {
+                const int g = c / pairs, q = c - g * pairs;
+                const std::int64_t at = (static_cast<std::int64_t>(kt * 2 + g) * x.exp_stride + token_begin) * 2 + q * 4;
+                cp_async<16, Cache::cg>(token_data(stage) + (g * Tile::BN + q * 2) * 8, x.hi_bias + at);
+            }
+        }
     }
 
     // A producer thread's copies of `k_tiles` stages: the tile's rows [row0, row0 + BM) (rows past `rows` zero) and
@@ -147,15 +222,14 @@ struct Q8DualInt8Ring {
     template <int StripeRows = 0>
     __device__ static __forceinline__ void produce(const Q8LinearOperands& w, const Q8DualInt8X& x, int row0,
                                                    int token_begin, int tokens, int k_tiles, int step0 = 0) {
+        static_assert(!TmaFeed);
         const int p     = static_cast<int>(threadIdx.x) - kConsumerThreads;
-        const int kg    = w.padded_k / 32;
         const int rows  = w.rows;
         const int k     = w.padded_k; // the planes' row length: the encode pads K to padded_k with zeros
         for (int kt = 0; kt < k_tiles; ++kt) {
             const int step = step0 + kt, stage = step % Stages;
             cta_mbarrier_wait(empty() + stage, 1U ^ ((step / Stages) & 1U));
             unsigned char* ws = weights(stage);
-            unsigned char* sc = scales(stage);
             const int k0 = kt * 64;
 #pragma unroll 1
             for (int c = p; c < Tile::BM * 4; c += kProducerThreads) {
@@ -172,35 +246,40 @@ struct Q8DualInt8Ring {
                 cp_async<16, Cache::cg>(hi(stage) + q8_dual_swz(t, chunk), x.hi + off);
                 if constexpr (Limbs == 2) { cp_async<16, Cache::cg>(lo(stage) + q8_dual_swz(t, chunk), x.lo + off); }
             }
-#pragma unroll 1
-            for (int r = p; r < Tile::BM; r += kProducerThreads) {
-                const int grow = weight_row<StripeRows>(row0, r);
-                const bool valid = grow < rows;
-                cp_async_zfill<4>(sc + r * 4,
-                                  reinterpret_cast<const unsigned char*>(w.scales) +
-                                      (static_cast<std::int64_t>(valid ? grow : 0) * kg + kt * 2) * 2,
-                                  valid ? 4 : 0);
+            copy_stage_words<StripeRows>(w, x, row0, token_begin, tokens, kt, stage, p, kProducerThreads);
+            asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(full() + stage)) : "memory");
+        }
+        asm volatile("cp.async.wait_all;\n" ::: "memory");
+    }
+
+    // The TMA feed (TmaFeed), run by the producer warpgroup's first warp alone: lane 0 loads a stage's weight codes
+    // [BM][64] and planes [BN][64] as 2D tiles of `d` (the tensors' bounds zero-fill rows past the weight's and tokens
+    // past the call's), the warp's lanes copy the stage's words (copy_stage_words), and all of it arrives on the stage's
+    // full barrier. A quarter of the cp.async feed's copy instructions shared the consumers' sub-partitions.
+    template <bool InPlace>
+    __device__ static __forceinline__ void produce_tma(const Q8DualInt8TmaDescriptors& d, const Q8LinearOperands& w,
+                                                       const Q8DualInt8X& x, int row0, int token_begin, int tokens,
+                                                       int k_tiles) {
+        static_assert(TmaFeed);
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+#ifdef _WIN32
+        if (lane == 0) {
+            acquire_staged_tensor_map<InPlace>(&d.weight);
+            acquire_staged_tensor_map<InPlace>(&d.hi);
+            if constexpr (Limbs == 2) { acquire_staged_tensor_map<InPlace>(&d.lo); }
+        }
+#endif
+        constexpr unsigned kTxBytes = kWeightBytes + Limbs * kPlaneBytes;
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            const int stage = kt % Stages;
+            cta_mbarrier_wait(empty() + stage, 1U ^ ((kt / Stages) & 1U));
+            if (lane == 0) {
+                cta_mbarrier_arrive_expect_tx(full() + stage, kTxBytes);
+                fp8_tma_load(weights(stage), &d.weight, kt * 64, row0, full() + stage);
+                fp8_tma_load(hi(stage), &d.hi, kt * 64, token_begin, full() + stage);
+                if constexpr (Limbs == 2) { fp8_tma_load(lo(stage), &d.lo, kt * 64, token_begin, full() + stage); }
             }
-            if constexpr (Limbs == 2) {
-                // Four tokens' FP32 scales a copy (the tile's tokens rounded up to 4: the scale rows' stride is a multiple
-                // of 16, so the copies stay inside them; values past the call's tokens feed columns never stored).
-                const int quads = (tokens + 3) / 4;
-#pragma unroll 1
-                for (int c = p; c < 2 * quads; c += kProducerThreads) {
-                    const int g = c / quads, q = c - g * quads;
-                    cp_async<16, Cache::cg>(token_data(stage) + (g * Tile::BN + q * 4) * 4,
-                                            x.token_scales + static_cast<std::int64_t>(kt * 2 + g) * x.exp_stride + token_begin + q * 4);
-                }
-            } else {
-                // A token pair's B bits a copy (16 bytes; the tile's tokens rounded up to 2).
-                const int pairs = (tokens + 1) / 2;
-#pragma unroll 1
-                for (int c = p; c < 2 * pairs; c += kProducerThreads) {
-                    const int g = c / pairs, q = c - g * pairs;
-                    const std::int64_t at = (static_cast<std::int64_t>(kt * 2 + g) * x.exp_stride + token_begin) * 2 + q * 4;
-                    cp_async<16, Cache::cg>(token_data(stage) + (g * Tile::BN + q * 2) * 8, x.hi_bias + at);
-                }
-            }
+            copy_stage_words<0>(w, x, row0, token_begin, tokens, kt, stage, lane, 32);
             asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" : : "r"(smem_addr(full() + stage)) : "memory");
         }
         asm volatile("cp.async.wait_all;\n" ::: "memory");
@@ -277,6 +356,7 @@ struct Q8DualInt8Ring {
                     }
                 }
                 if (g == 1) {
+                    if constexpr (TmaFeed) { fence_reads_before_async_refill(); }
                     __syncwarp();
                     if (lane == 0) cta_mbarrier_arrive(empty() + stage);
                 }
@@ -308,6 +388,7 @@ struct Q8DualInt8Ring {
                     }
                 }
                 if (g == 1) {
+                    if constexpr (TmaFeed) { fence_reads_before_async_refill(); }
                     __syncwarp();
                     if (lane == 0) cta_mbarrier_arrive(empty() + stage);
                 }

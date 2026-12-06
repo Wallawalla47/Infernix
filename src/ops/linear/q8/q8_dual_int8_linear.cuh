@@ -4,9 +4,16 @@
 // linear takes them (ops/linear/common/rowsplit_ring_linear.cuh): a tile epilogue (finish_tile<Schedule, Full>) or a
 // pointwise one (apply(row, token, value)). A token marked non-finite by the encode takes NaN in every accumulator
 // before the epilogue, so every epilogue surfaces it.
+//
+// The linear route (launch_q8_dual_int8_linear): the 8-bit form on the tokens-as-A TMA kernel (q8_int8_tma.cuh) where
+// its tiles divide the problem, else the ring with its stages filled by TMA (q8_dual_int8_tma_kernel); both take every
+// output's sums in the same order, so the route's bits are those of either kernel. The ring's cp.async feed
+// (launch_q8_dual_int8_tiles) serves the hyper-connection's fused down projection, whose tile epilogue it was measured
+// with.
 
 #include "ops/common/math.h"
 #include "ops/linear/q8/q8_dual_int8.cuh"
+#include "ops/linear/q8/q8_int8_tma.cuh"
 
 #include <cuda_bf16.h>
 
@@ -92,29 +99,23 @@ __device__ __forceinline__ void q8_dual_int8_finish(float (&acc)[Tile::MT][Tile:
     }
 }
 
-template <class Tile, int Limbs>
-using Q8DualInt8LinearRing = Q8DualInt8Ring<Tile, kQ8DualInt8Stages, kQ8DualInt8ProducerWarps, Limbs>;
+template <class Tile, int Limbs, bool TmaFeed = false>
+using Q8DualInt8LinearRing = Q8DualInt8Ring<Tile, kQ8DualInt8Stages, kQ8DualInt8ProducerWarps, Limbs, TmaFeed>;
 
-template <class Tile, int Limbs, bool Full, class Output, class Epilogue>
-__global__ __launch_bounds__(Q8DualInt8LinearRing<Tile, Limbs>::kThreads, 1)
-void q8_dual_int8_linear_kernel(Q8LinearOperands weights, Q8DualInt8X x, Output output, Epilogue epilogue,
-                                std::int32_t cols, std::int32_t token_begin) {
-    using Ring = Q8DualInt8LinearRing<Tile, Limbs>;
-    constexpr int kLaunchRegs = (65536 / Ring::kThreads) / 8 * 8;
-    static_assert((kQ8DualInt8ConsumerRegs - kLaunchRegs) * Ring::kConsumerThreads <=
-                      (kLaunchRegs - kQ8DualInt8ProducerRegs) * Ring::kProducerThreads &&
-                  Ring::kProducerThreads == 128,
-                  "the consumers' setmaxnreg.inc would wait for registers the producer warpgroup does not release");
-    Ring::init();
-    const int rows    = weights.rows;
-    const int k_tiles = weights.padded_k / Tile::BK;
-    const int row0    = static_cast<int>(blockIdx.x) * Tile::BM;
-    const int col0    = static_cast<int>(blockIdx.y) * Tile::BN;
-    if (Ring::producer()) {
-        asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" : : "n"(kQ8DualInt8ProducerRegs) : "memory");
-        Ring::produce(weights, x, row0, token_begin + col0, Full ? Tile::BN : min(Tile::BN, cols - col0), k_tiles);
-        return;
-    }
+// The consumers' setmaxnreg.inc waits for registers the producer warpgroup releases inside the CTA.
+template <class Ring>
+inline constexpr bool kQ8DualInt8RegistersFit = [] {
+    constexpr int launch = (65536 / Ring::kThreads) / 8 * 8;
+    return (kQ8DualInt8ConsumerRegs - launch) * Ring::kConsumerThreads <= (launch - kQ8DualInt8ProducerRegs) * Ring::kProducerThreads &&
+           Ring::kProducerThreads == 128;
+}();
+
+// A consumer thread's part of a linear tile after the producers' register release: the K loop, the 8-bit form's
+// unshift and the finish.
+template <class Ring, class Tile, int Limbs, bool Full, class Output, class Epilogue>
+__device__ __forceinline__ void q8_dual_int8_linear_consume(const Q8DualInt8X& x, Output& output, Epilogue& epilogue,
+                                                            int rows, int k_tiles, int row0, int col0, int cols,
+                                                            int token_begin) {
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" : : "n"(kQ8DualInt8ConsumerRegs) : "memory");
     float acc[Tile::MT][Tile::NT][4] = {};
     Ring::consume(acc, k_tiles);
@@ -131,6 +132,58 @@ void q8_dual_int8_linear_kernel(Q8LinearOperands weights, Q8DualInt8X x, Output 
         }
     }
     q8_dual_int8_finish<Ring, Tile, Full>(acc, x, output, epilogue, row0, col0, rows, cols, token_begin);
+}
+
+// The ring with its cp.async feed.
+template <class Tile, int Limbs, bool Full, class Output, class Epilogue>
+__global__ __launch_bounds__(Q8DualInt8LinearRing<Tile, Limbs>::kThreads, 1)
+void q8_dual_int8_linear_kernel(Q8LinearOperands weights, Q8DualInt8X x, Output output, Epilogue epilogue,
+                                std::int32_t cols, std::int32_t token_begin) {
+    using Ring = Q8DualInt8LinearRing<Tile, Limbs>;
+    static_assert(kQ8DualInt8RegistersFit<Ring>);
+    Ring::init();
+    const int k_tiles = weights.padded_k / Tile::BK;
+    const int row0    = static_cast<int>(blockIdx.x) * Tile::BM;
+    const int col0    = static_cast<int>(blockIdx.y) * Tile::BN;
+    if (Ring::producer()) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" : : "n"(kQ8DualInt8ProducerRegs) : "memory");
+        Ring::produce(weights, x, row0, token_begin + col0, Full ? Tile::BN : min(Tile::BN, cols - col0), k_tiles);
+        return;
+    }
+    q8_dual_int8_linear_consume<Ring, Tile, Limbs, Full>(x, output, epilogue, weights.rows, k_tiles, row0, col0, cols,
+                                                         token_begin);
+}
+
+// The ring with its TMA feed: the producer warpgroup's first warp fills the stages, the other three only release their
+// registers.
+template <class Tile, int Limbs, bool Full, bool InPlace, class Output, class Epilogue>
+__global__ __launch_bounds__(Q8DualInt8LinearRing<Tile, Limbs, true>::kThreads, 1)
+void q8_dual_int8_tma_kernel(
+#ifdef _WIN32
+    const __grid_constant__ TmaDescriptorParameter<Q8DualInt8TmaDescriptors, InPlace> descriptors_pointer,
+#else
+    const __grid_constant__ Q8DualInt8TmaDescriptors descriptors,
+#endif
+    Q8LinearOperands weights, Q8DualInt8X x, Output output, Epilogue epilogue, std::int32_t cols, std::int32_t token_begin) {
+#ifdef _WIN32
+    const Q8DualInt8TmaDescriptors& descriptors = *descriptors_pointer;
+#endif
+    using Ring = Q8DualInt8LinearRing<Tile, Limbs, true>;
+    static_assert(kQ8DualInt8RegistersFit<Ring>);
+    Ring::init();
+    const int k_tiles = weights.padded_k / Tile::BK;
+    const int row0    = static_cast<int>(blockIdx.x) * Tile::BM;
+    const int col0    = static_cast<int>(blockIdx.y) * Tile::BN;
+    if (Ring::producer()) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" : : "n"(kQ8DualInt8ProducerRegs) : "memory");
+        if (static_cast<int>(threadIdx.x) < Ring::kConsumerThreads + 32) {
+            Ring::template produce_tma<InPlace>(descriptors, weights, x, row0, token_begin + col0,
+                                                Full ? Tile::BN : min(Tile::BN, cols - col0), k_tiles);
+        }
+        return;
+    }
+    q8_dual_int8_linear_consume<Ring, Tile, Limbs, Full>(x, output, epilogue, weights.rows, k_tiles, row0, col0, cols,
+                                                         token_begin);
 }
 
 // The device's SM count: one CTA an SM, so a launch runs in waves of this many CTAs.
@@ -166,6 +219,7 @@ inline int q8_dual_int8_tail_tokens(int rows, int count) {
     return best;
 }
 
+// Tokens [offset, offset + count) of the call on the cp.async-fed ring (one launch of `Tile`).
 template <class Tile, int Limbs, class Output, class Epilogue>
 void launch_q8_dual_int8_tiles(const Q8LinearOperands& weights, const Q8DualInt8X& x, Output output, Epilogue epilogue,
                                int offset, int count, cudaStream_t stream) {
@@ -184,18 +238,59 @@ void launch_q8_dual_int8_tiles(const Q8LinearOperands& weights, const Q8DualInt8
     }
 }
 
-// weights: the Q8 operands (their x is not read); x: the call's encoded activations (q8_dual_int8_encode over all
-// `weights.tokens` tokens).
+// Tokens [offset, offset + count) of the call on the TMA-fed ring (one launch of `Tile`).
+template <class Tile, int Limbs, class Output, class Epilogue>
+void launch_q8_dual_int8_tma_tiles(const Q8LinearOperands& weights, const Q8DualInt8X& x, Output output,
+                                   Epilogue epilogue, int offset, int count, cudaStream_t stream) {
+    using Ring = Q8DualInt8LinearRing<Tile, Limbs, true>;
+    Q8DualInt8TmaDescriptors descriptors{};
+    descriptors.weight = fp8_tma_map(weights.codes, weights.rows, weights.padded_k, Tile::BM, Tile::BK);
+    descriptors.hi = fp8_tma_map(reinterpret_cast<const std::uint8_t*>(x.hi), weights.tokens, weights.padded_k, Tile::BN, Tile::BK);
+    if constexpr (Limbs == 2) { descriptors.lo = fp8_tma_map(x.lo, weights.tokens, weights.padded_k, Tile::BN, Tile::BK); }
+    const dim3 grid(static_cast<unsigned>(div_up(weights.rows, Tile::BM)), static_cast<unsigned>(div_up(count, Tile::BN)));
+    const auto launch_slices = [&]<bool InPlace>(std::bool_constant<InPlace>, const auto& parameter) {
+        const auto launch = [&]<bool Full>() {
+            constexpr auto kernel = q8_dual_int8_tma_kernel<Tile, Limbs, Full, InPlace, Output, Epilogue>;
+            kernel<<<grid, Ring::kThreads, reserve_dynamic_shared<kernel, Ring::kSharedBytes>(), stream>>>(
+                parameter, weights, x, output, epilogue, count, offset);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (weights.rows % Tile::BM == 0 && count % Tile::BN == 0) {
+            launch.template operator()<true>();
+        } else {
+            launch.template operator()<false>();
+        }
+    };
+#ifdef _WIN32
+    with_tma_descriptor_parameter(q8_dual_int8_tma_descriptor_staging(), descriptors, stream, launch_slices);
+#else
+    launch_slices(std::false_type{}, descriptors);
+#endif
+}
+
+// The linear route. weights: the Q8 operands (their x is not read); x: the call's encoded activations
+// (q8_dual_int8_encode over all `weights.tokens` tokens). A token slice's last tokens run on the tail tile where
+// q8_dual_int8_tail_tokens moves them (the tokens-as-A kernel's tiles have the ring's shapes).
 template <int Limbs, class Output, class Epilogue>
 void launch_q8_dual_int8_linear(const Q8LinearOperands& weights, const Q8DualInt8X& x, Output output, Epilogue epilogue,
                                 cudaStream_t stream) {
+    static_assert(Q8Int8TmaTile::BR == Q8DualInt8Tile::BM && Q8Int8TmaTile::BT == Q8DualInt8Tile::BN &&
+                  Q8Int8TmaTailTile::BR == Q8DualInt8TailTile::BM && Q8Int8TmaTailTile::BT == Q8DualInt8TailTile::BN);
     if (weights.padded_k % 64 != 0) { throw std::invalid_argument("q8-dual-int8 needs whole 64-value K tiles"); }
+    const bool token_tiles = Limbs == 1 && q8_int8_tma_admits(weights.rows, weights.padded_k);
     for_each_token_slice(weights.tokens, Q8DualInt8Tile::BN, [&](int offset, int count) {
         const int tail  = q8_dual_int8_tail_tokens(weights.rows, count);
         const int large = count - tail;
-        if (large > 0) { launch_q8_dual_int8_tiles<Q8DualInt8Tile, Limbs>(weights, x, output, epilogue, offset, large, stream); }
+        if constexpr (Limbs == 1) {
+            if (token_tiles) {
+                if (large > 0) { launch_q8_int8_tma<Q8Int8TmaTile>(weights, x, output, epilogue, offset, large, stream); }
+                if (tail > 0) { launch_q8_int8_tma<Q8Int8TmaTailTile>(weights, x, output, epilogue, offset + large, tail, stream); }
+                return;
+            }
+        }
+        if (large > 0) { launch_q8_dual_int8_tma_tiles<Q8DualInt8Tile, Limbs>(weights, x, output, epilogue, offset, large, stream); }
         if (tail > 0) {
-            launch_q8_dual_int8_tiles<Q8DualInt8TailTile, Limbs>(weights, x, output, epilogue, offset + large, tail, stream);
+            launch_q8_dual_int8_tma_tiles<Q8DualInt8TailTile, Limbs>(weights, x, output, epilogue, offset + large, tail, stream);
         }
     });
 }

@@ -1034,13 +1034,29 @@ and battery.
     which decode and verification keep reading (745 us a 4,096-column call on BF16 tensor cores).
   Both changes left the routes' prompt KLD within its interval (WikiText-2, 200 chunks against the lossless NVFP4
   reference: `--expert-a4-activations` 0.0731 -> 0.0736, `--a8-activations` 0.0330 -> 0.0333).
-- **Rejected (2026-12-06, op bench, same bits).** Tile, stage and CTA-per-SM choices of the one-limb kernel at
-  [2,048, 4,096] (none of 17 faster); a one-limb kernel on the FP8 TMA structure (128 x 256, BK 128, 2 stages): the same
-  bits, 11-26 % slower (long-scoreboard stalls on its bias loads and spills); its variant with BK 64, 3 stages and the
-  biases staged in shared memory still +7.6 % at [12,288, 2,048] x 4,096 (634.9 against 590.1 µs; -9.6 % at 2,000
-  columns, +10 % at [1,024, 2,048]). A timing stub with one scale per 128
-  (or 64) values instead of 32 ran only 13.6-15.6 % (4-8 %) faster, so the per-group epilogue is not what bounds the
-  kernel.
+- **The TMA feeds of the q8-dual-int8 linear (2026-12-06, op bench, the same bits).** At [12,288, 2,048] x 4,096
+  (one limb, 606 µs) timing stubs put about 280 µs in the MMAs, 130 µs in the per-group epilogue and the rest in the
+  ring: the ring without the producers' copies ran 30 % faster, and an int8 m16n8k32 MMA issues at the rate of
+  NInfer's block-scaled FP8 MMA (16.1 cycles a sub-partition), so NInfer's ~310 µs is an int8 target. Two changes,
+  each taking every output's sums in the same order:
+  - the ring's stages filled by TMA from one producer warp instead of cp.async from four (q8_dual_int8.cuh's
+    `TmaFeed`): two limbs 0.939-0.960x the time at the four real shapes (paired medians of 25 rounds, every round
+    faster), one limb 0.940-0.965x;
+  - the 8-bit form on a tokens-as-A kernel of the FP8 TMA structure with the ring's 128 x 128 tile (four warps over
+    rows by two over tokens, K steps of 128, two stages, the bias words staged by the producer, a step's B fragments
+    before its MMAs; q8_int8_tma.cuh) where rows and K are multiples of 128: 0.852-0.873x the cp.async ring's time at
+    the four shapes and 0.835x at 2,000 columns.
+  The hyper-connection's fused down projection keeps the cp.async feed (not measured on TMA).
+- **Rejected (2026-12-06, op bench, same bits).** Tile, stage and CTA-per-SM choices of the one-limb ring at
+  [2,048, 4,096] (none of 17 faster). The first one-limb kernels on the FP8 TMA structure: 128 x 256 tiles, K steps of
+  128 and the bias words read from global memory a group ahead, 11-26 % slower (long-scoreboard stalls on the bias
+  loads, spills); K steps of 64, three stages and the bias words staged, still +7.6 % at [12,288, 2,048] x 4,096
+  (634.9 against 590.1 µs; the 128 x 128 tile above replaced both). The group scale's power of two added to its
+  exponent on the integer pipe (one FP32 instruction an output fewer): slower at every shape, as an IMAD issues only on
+  the FMA-heavy pipe while FMUL and FFMA dual-issue (the dual form's half repeats 2026-12-05's rejection). On the cp.async
+  ring a timing stub with one scale per 128 (or 64) values instead of 32 ran 13.6-15.6 % (4-8 %) faster; on the
+  tokens-as-A kernel an int32 chain over all of K without the per-group epilogue took 401 against 531 µs, so the
+  epilogue is about a quarter of the 8-bit kernel's time.
 
 ### 9.6 PLE (D8)
 

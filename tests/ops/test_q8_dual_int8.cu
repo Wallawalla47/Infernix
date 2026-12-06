@@ -1,6 +1,8 @@
 // The q8-dual-int8 GEMM (ops/linear/q8/q8_dual_int8*.cuh): Q8G32 weights x activations encoded as two int8 limbs per
 // value (Limbs 2: a 16-bit fixed point per 32-value group under a power-of-two scale) or one (Limbs 1: the 8-bit form),
-// on int8 tensor cores, into a BF16 output, at Qwen4-35B-A3B's dense prefill shapes.
+// on int8 tensor cores, into a BF16 output, at Qwen4-35B-A3B's dense prefill shapes. Every check runs the linear route
+// (launch_q8_dual_int8_linear: the 8-bit form on the tokens-as-A TMA kernel where rows and K are multiples of 128, else
+// the TMA-fed ring; N 260 takes the ring's partial row tile).
 //
 // Oracle: FP64 sums of the stored weights (int8 code times its FP16 group scale, decoded independently) and either the
 // BF16 x as given (ref) or the values the encoding represents (ref_enc: the host's own encoding of x by the rule in
@@ -15,11 +17,16 @@
 //   I  invariance: a sub-call over tokens [5, 42) (37 tokens: a partial token tile at another offset) gives those
 //      tokens the full call's bits; rows past a whole 128-row tile (N = 260) are covered by the shape list;
 //   F  a token holding an Inf: NaN in every one of its outputs, every other token's bits unchanged against the call
-//      without the Inf;
+//      without the Inf, both forms;
+//   R  every output of the full call, both forms, equal bit for bit to the ring with its cp.async feed (the
+//      hyper-connection down projection's kernel), which X samples only;
+//   S  (Windows) the same full call with every TMA launch reading its staged descriptors (the fallback for a misaligned
+//      parameter block) gives the same bits;
+//   G  [12288, 2048]: the GDN input projection's split output (qkv rows, z rows) holds the full call's bits, both forms;
 //   adversarial x: a 1000x outlier group, an all-zero group, a group of values near 1e-35 (the exponent clamp at -94), and a
 //   token whose values span 2^-20 .. 2^4 inside its groups.
-// --bench: CUDA-event timings (warm, 20 calls) of the ring, the dual-int8 GEMM (with and without its encode) and the
-// 8-bit form at 4,096 tokens for the 35B's shapes.
+// --bench: CUDA-event timings (warm, 20 calls) of the ring, the linear route at both forms (with and without the dual
+// form's encode) and the cp.async-fed ring at 4,096 tokens for the 35B's shapes.
 
 #include "ops/op_family.h"
 
@@ -170,16 +177,44 @@ Q8LinearOperands operands(const Problem& p, const __nv_bfloat16* x, int tokens) 
             p.k};
 }
 
-// out [tokens][n]
-void run_dual(const Problem& p, int limbs, int token0, int tokens, __nv_bfloat16* out, void* planes_mem, cudaStream_t s) {
+// The linear route over tokens [token0, token0 + tokens) into `output`.
+template <class Output>
+void run_route(const Problem& p, int limbs, int token0, int tokens, Output output, void* planes_mem, cudaStream_t s) {
     const Q8DualInt8Planes planes = carve_q8_dual_int8_planes(planes_mem, p.k, tokens, limbs);
     const __nv_bfloat16* x = p.dx + static_cast<std::size_t>(token0) * p.k;
     if (limbs == 2) launch_q8_dual_int8_encode<2>(x, p.k, p.k, tokens, planes, s);
     else launch_q8_dual_int8_encode<1>(x, p.k, p.k, tokens, planes, s);
-    const LinearBf16Output output{out, p.n};
     const auto ops = operands(p, x, tokens);
     if (limbs == 2) launch_q8_dual_int8_linear<2>(ops, planes.view(), output, LinearIdentityEpilogue{}, s);
     else launch_q8_dual_int8_linear<1>(ops, planes.view(), output, LinearIdentityEpilogue{}, s);
+}
+
+// out [tokens][n]
+void run_dual(const Problem& p, int limbs, int token0, int tokens, __nv_bfloat16* out, void* planes_mem, cudaStream_t s) {
+    run_route(p, limbs, token0, tokens, LinearBf16Output{out, p.n}, planes_mem, s);
+}
+
+// The GEMM of the encoded planes on the cp.async-fed ring, split as the route splits a call (criterion R, --bench).
+template <int Limbs>
+void run_cp_async_gemm(const Problem& p, const Q8DualInt8Planes& planes, int tokens, __nv_bfloat16* out, cudaStream_t s) {
+    const auto ops  = operands(p, p.dx, tokens);
+    const int tail  = q8_dual_int8_tail_tokens(p.n, tokens), large = tokens - tail;
+    const LinearBf16Output output{out, p.n};
+    if (large > 0) launch_q8_dual_int8_tiles<Q8DualInt8Tile, Limbs>(ops, planes.view(), output, LinearIdentityEpilogue{}, 0, large, s);
+    if (tail > 0) {
+        launch_q8_dual_int8_tiles<Q8DualInt8TailTile, Limbs>(ops, planes.view(), output, LinearIdentityEpilogue{}, large, tail, s);
+    }
+}
+
+void run_cp_async(const Problem& p, int limbs, __nv_bfloat16* out, void* planes_mem, cudaStream_t s) {
+    const Q8DualInt8Planes planes = carve_q8_dual_int8_planes(planes_mem, p.k, p.t, limbs);
+    if (limbs == 2) {
+        launch_q8_dual_int8_encode<2>(p.dx, p.k, p.k, p.t, planes, s);
+        run_cp_async_gemm<2>(p, planes, p.t, out, s);
+    } else {
+        launch_q8_dual_int8_encode<1>(p.dx, p.k, p.k, p.t, planes, s);
+        run_cp_async_gemm<1>(p, planes, p.t, out, s);
+    }
 }
 
 void run_ring(const Problem& p, __nv_bfloat16* out, cudaStream_t s) {
@@ -284,24 +319,71 @@ void verify_shape(int n, int k, int t, std::uint32_t seed) {
         }
     }
 
-    // F: an Inf in token 3.
+    // R: every output of the full call against the cp.async-fed ring; S: the same call through staged descriptors.
+    const auto same_all = [](const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (!same_bits(a[i], b[i])) return false;
+        return true;
+    };
+    for (const int limbs : {2, 1}) {
+        const auto& full = limbs == 2 ? h2 : h1;
+        const std::string form = " (" + std::to_string(limbs) + " limbs)";
+        run_cp_async(p, limbs, dsub, planes, s);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        check(same_all(download(dsub, static_cast<std::size_t>(t) * n), full),
+              tag + " R: an output differs from the cp.async-fed ring's" + form);
+#ifdef _WIN32
+        infernix::tma_descriptor_force_staging(true);
+        run_dual(p, limbs, 0, t, dsub, planes, s);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        infernix::tma_descriptor_force_staging(false);
+        check(same_all(download(dsub, static_cast<std::size_t>(t) * n), full),
+              tag + " S: staged descriptors changed an output" + form);
+#endif
+        // G: the GDN input projection's split output (rows [0, 8192) into qkv, [8192, 12288) into z; the 8-bit form's
+        // paired row stores), the full call's bits.
+        if (n == 12288) {
+            __nv_bfloat16 *qkv, *z;
+            CUDA_CHECK(cudaMalloc(&qkv, static_cast<std::size_t>(t) * 8192 * 2));
+            CUDA_CHECK(cudaMalloc(&z, static_cast<std::size_t>(t) * 4096 * 2));
+            run_route(p, limbs, 0, t, LinearBf16SegmentedOutput<8192, 4096>{qkv, z}, planes, s);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto hq = download(qkv, static_cast<std::size_t>(t) * 8192);
+            const auto hz = download(z, static_cast<std::size_t>(t) * 4096);
+            bool same = true;
+            for (int tok = 0; tok < t && same; ++tok)
+                for (int row = 0; row < n; ++row) {
+                    const auto v = row < 8192 ? hq[static_cast<std::size_t>(tok) * 8192 + row]
+                                              : hz[static_cast<std::size_t>(tok) * 4096 + row - 8192];
+                    same = same && same_bits(v, full[static_cast<std::size_t>(tok) * n + row]);
+                }
+            check(same, tag + " G: the split output differs from the full output" + form);
+            cudaFree(qkv), cudaFree(z);
+        }
+    }
+
+    // F: an Inf in token 3, both forms.
     if (t > 3) {
         const std::size_t at = static_cast<std::size_t>(3) * k + 77;
         const __nv_bfloat16 inf = __float2bfloat16_rn(INFINITY), saved = p.x[at];
         CUDA_CHECK(cudaMemcpy(p.dx + at, &inf, 2, cudaMemcpyHostToDevice));
-        run_dual(p, 2, 0, t, dsub, planes, s);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        const auto hf = download(dsub, static_cast<std::size_t>(t) * n);
+        for (const int limbs : {2, 1}) {
+            const auto& full = limbs == 2 ? h2 : h1;
+            run_dual(p, limbs, 0, t, dsub, planes, s);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto hf = download(dsub, static_cast<std::size_t>(t) * n);
+            bool nan_ok = true, others_ok = true;
+            for (int tok = 0; tok < t; ++tok)
+                for (int row = 0; row < n; ++row) {
+                    const auto v = hf[static_cast<std::size_t>(tok) * n + row];
+                    if (tok == 3) nan_ok = nan_ok && std::isnan(__bfloat162float(v));
+                    else others_ok = others_ok && same_bits(v, full[static_cast<std::size_t>(tok) * n + row]);
+                }
+            const std::string form = " (" + std::to_string(limbs) + " limbs)";
+            check(nan_ok, tag + " F: a non-finite token's output is not NaN" + form);
+            check(others_ok, tag + " F: a non-finite token changed another token's outputs" + form);
+        }
         CUDA_CHECK(cudaMemcpy(p.dx + at, &saved, 2, cudaMemcpyHostToDevice));
-        bool nan_ok = true, others_ok = true;
-        for (int tok = 0; tok < t; ++tok)
-            for (int row = 0; row < n; ++row) {
-                const auto v = hf[static_cast<std::size_t>(tok) * n + row];
-                if (tok == 3) nan_ok = nan_ok && std::isnan(__bfloat162float(v));
-                else others_ok = others_ok && same_bits(v, h2[static_cast<std::size_t>(tok) * n + row]);
-            }
-        check(nan_ok, tag + " F: a non-finite token's output is not NaN");
-        check(others_ok, tag + " F: a non-finite token changed another token's outputs");
     }
     cudaFree(d2), cudaFree(d1), cudaFree(dr), cudaFree(dsub), cudaFree(planes);
     free_problem(p);
@@ -341,8 +423,12 @@ void bench_shape(int n, int k, int t) {
     const float g1 = timed([&] {
         launch_q8_dual_int8_linear<1>(operands(p, p.dx, t), p1.view(), output, LinearIdentityEpilogue{}, s);
     });
+    const float c2 = timed([&] { run_cp_async_gemm<2>(p, p2, t, out, s); });
+    const float c1 = timed([&] { run_cp_async_gemm<1>(p, p1, t, out, s); });
     std::printf("   dual %.1f us (%.0f TF, %.2fx ring; %.2fx with encode) | 8-bit %.1f us (%.2fx ring)\n", g2, tf / g2,
                 ring / g2, ring / (g2 + enc2), g1, ring / g1);
+    std::printf("   cp.async-fed ring: dual %.1f us (route %.3fx its time), 8-bit %.1f us (route %.3fx)\n", c2, g2 / c2, c1,
+                g1 / c1);
     cudaFree(out), cudaFree(planes);
     free_problem(p);
 }
@@ -378,6 +464,8 @@ INFERNIX_OP_TEST(q8_dual_int8) {
     std::uint32_t seed = 20261205;
     for (const auto& sh : shapes) verify_shape(sh[0], sh[1], sh[0] * sh[1] > 8'000'000 ? 512 : 300, seed++);
     verify_shape(2048, 4096, 4096, seed++); // a full-width call
-    if (failures == 0) std::printf("PASS q8-dual-int8 (bound, exact arithmetic, accuracy, invariance, non-finite)\n");
+    if (failures == 0) {
+        std::printf("PASS q8-dual-int8 (bound, exact arithmetic, accuracy, invariance, feeds, split output, non-finite)\n");
+    }
     return failures == 0 ? 0 : 1;
 }

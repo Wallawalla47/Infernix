@@ -25,6 +25,11 @@ struct LinearBf16Output {
     __device__ __forceinline__ void store_vector(int row, int token, uint4 values) const {
         store_vec(at(row, token), values);
     }
+
+    // Rows row (even) and row + 1 of one token, as two store()s give them.
+    __device__ __forceinline__ void store_row_pair(int row, int token, float first, float second) const {
+        *reinterpret_cast<__nv_bfloat162*>(at(row, token)) = __floats2bfloat162_rn(first, second);
+    }
 };
 
 // The FP32 sum itself, unrounded (vocabulary heads: BF16 logits tie near-equal tokens). Kernels that
@@ -101,6 +106,12 @@ struct LinearBf16SegmentOutput {
     __device__ __forceinline__ void store_vector(int row, int token, uint4 values) const {
         store_vec(data + static_cast<std::int64_t>(token) * rows + row - parent_row_begin, values);
     }
+
+    // Rows row and row + 1 of one token (row - parent_row_begin even), as two store()s give them.
+    __device__ __forceinline__ void store_row_pair(int row, int token, float first, float second) const {
+        *reinterpret_cast<__nv_bfloat162*>(data + static_cast<std::int64_t>(token) * rows + row - parent_row_begin) =
+            __floats2bfloat162_rn(first, second);
+    }
 };
 
 template <int... SegmentRows>
@@ -137,6 +148,13 @@ struct LinearBf16SegmentedOutput {
                       __bfloat162float(__ushort_as_bfloat16(
                           static_cast<unsigned short>(words[i / 2] >> ((i & 1) * 16)))));
         }
+    }
+
+    // Rows row (even) and row + 1 of one token, in one segment when every segment's rows are even.
+    __device__ __forceinline__ void store_row_pair(int row, int token, float first, float second) const
+        requires(((SegmentRows % 2 == 0) && ...))
+    {
+        segment(row).store_row_pair(row, token, first, second);
     }
 
     template <int TileRows>
