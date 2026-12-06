@@ -22,10 +22,12 @@ infernix_add_test(infernix_direct_scratch_file_test SOURCES "${CMAKE_CURRENT_LIS
 infernix_add_test(infernix_read_only_file_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES infernix_core)
 
-# Transient Windows read-submission failures are retried; persistent ones stop at the limit.
-infernix_add_test(infernix_read_only_retry_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_retry.cpp"
-  LIBRARIES infernix_core)
-set_tests_properties(infernix_read_only_retry_test PROPERTIES SKIP_RETURN_CODE 77)
+if(WIN32)
+  # Direct reads refused at submission with a transient resource error are submitted again; a
+  # persistent refusal or another error fails with its code (ReadFile intercepted; ~8.3 s).
+  infernix_add_test(infernix_read_only_retry_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_retry.cpp"
+    LIBRARIES infernix_core)
+endif()
 
 # Pinned host blocks registered whole or in slices at object boundaries (candidates SS-02; a CUDA device).
 infernix_add_test(infernix_host_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_memory.cpp"
