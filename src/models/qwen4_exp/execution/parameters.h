@@ -233,8 +233,8 @@ private:
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).
     DeviceBuffer gdn_value_perm_;
-    std::vector<DeviceBuffer> prompt_q8_; // the prompt_q8 copies' codes and scales
-    DeviceBuffer loop_storage_;           // the loop adapter's FP32 entry and mixer operands
+    DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
+    DeviceBuffer loop_storage_; // the loop adapter's FP32 entry and mixer operands
 
     void prepare_loop();
 };

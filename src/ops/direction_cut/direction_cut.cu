@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace infernix::ops {
 namespace {
@@ -61,6 +62,8 @@ __device__ __forceinline__ float bf16_lane(const uint4& v, int i) {
     return __uint_as_float((i & 1) != 0 ? (word & 0xFFFF0000U) : (word << 16));
 }
 
+__device__ __forceinline__ uint4 load_packed(const bf16* p) { return *reinterpret_cast<const uint4*>(p); }
+
 __device__ __forceinline__ Bf16x8 load_bf16x8(const bf16* p) {
     const uint4 raw = *reinterpret_cast<const uint4*>(p);
     Bf16x8 out;
@@ -96,48 +99,61 @@ __device__ __forceinline__ float column_dot(const float* y, const float* d, bool
     return c;
 }
 
+// residual[s*H + h, t] = bf16(residual + inject[s, t] * v[h]) for the thread's eight elements of each stream, every
+// stream's residual loaded before the arithmetic. Packed holds the residuals as loaded (four registers a stream,
+// widened exactly at use), as the combine kernel needs: widened up front they took 32 registers there and spilled it
+// under its 128-register bound. The cut inject kernel holds them widened, which was faster there at decode widths.
+template <bool Packed>
+__device__ __forceinline__ void inject_streams(const float* v, const float* inject, int streams, bf16* residual_column,
+                                               int hidden, int h0) {
+    using Held = std::conditional_t<Packed, uint4, Bf16x8>;
+    Held r[kMaxStreams];
+#pragma unroll
+    for (int s = 0; s < kMaxStreams; ++s) {
+        if (s < streams) {
+            const bf16* p = residual_column + static_cast<std::size_t>(s) * hidden + h0;
+            if constexpr (Packed) {
+                r[s] = load_packed(p);
+            } else {
+                r[s] = load_bf16x8(p);
+            }
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kMaxStreams; ++s) {
+        if (s < streams) {
+            float out[kVector];
+#pragma unroll
+            for (int i = 0; i < kVector; ++i) {
+                float held;
+                if constexpr (Packed) {
+                    held = bf16_lane(r[s], i);
+                } else {
+                    held = r[s].v[i];
+                }
+                out[i] = __fmaf_rn(inject[s], v[i], held);
+            }
+            *reinterpret_cast<uint4*>(residual_column + static_cast<std::size_t>(s) * hidden + h0) = pack_bf16x8(out);
+        }
+    }
+}
+
 // residual[s*H + h, t] = bf16(residual + inject[s, t] * (y - g * dir)) for the thread's eight elements.
+template <bool Packed>
 __device__ __forceinline__ void cut_and_inject(const float* y, const float* d, float g, const float* inject,
                                                int streams, bf16* residual_column, int hidden, int h0) {
     float v[kVector];
 #pragma unroll
     for (int i = 0; i < kVector; ++i) { v[i] = __fmaf_rn(-g, d[i], y[i]); }
-    Bf16x8 r[kMaxStreams];
-#pragma unroll
-    for (int s = 0; s < kMaxStreams; ++s) {
-        if (s < streams) { r[s] = load_bf16x8(residual_column + static_cast<std::size_t>(s) * hidden + h0); }
-    }
-#pragma unroll
-    for (int s = 0; s < kMaxStreams; ++s) {
-        if (s < streams) {
-            float out[kVector];
-#pragma unroll
-            for (int i = 0; i < kVector; ++i) { out[i] = __fmaf_rn(inject[s], v[i], r[s].v[i]); }
-            *reinterpret_cast<uint4*>(residual_column + static_cast<std::size_t>(s) * hidden + h0) =
-                pack_bf16x8(out);
-        }
-    }
+    inject_streams<Packed>(v, inject, streams, residual_column, hidden, h0);
 }
 
 // residual[s*H + h, t] = bf16(residual + inject[s, t] * y): an uncut column (--dynamic-ablation's lane switch off),
 // the plain inject kernels' arithmetic (one FMA a stream, as they compile it) and so their bits.
+template <bool Packed>
 __device__ __forceinline__ void plain_inject(const float* y, const float* inject, int streams, bf16* residual_column,
                                              int hidden, int h0) {
-    Bf16x8 r[kMaxStreams];
-#pragma unroll
-    for (int s = 0; s < kMaxStreams; ++s) {
-        if (s < streams) { r[s] = load_bf16x8(residual_column + static_cast<std::size_t>(s) * hidden + h0); }
-    }
-#pragma unroll
-    for (int s = 0; s < kMaxStreams; ++s) {
-        if (s < streams) {
-            float out[kVector];
-#pragma unroll
-            for (int i = 0; i < kVector; ++i) { out[i] = __fmaf_rn(inject[s], y[i], r[s].v[i]); }
-            *reinterpret_cast<uint4*>(residual_column + static_cast<std::size_t>(s) * hidden + h0) =
-                pack_bf16x8(out);
-        }
-    }
+    inject_streams<Packed>(y, inject, streams, residual_column, hidden, h0);
 }
 
 // Whether column t is cut (DirectionCut::lane_on; null: every column). The same value in every thread of the CTA.
@@ -168,12 +184,12 @@ __global__ void __launch_bounds__(kMaxThreads)
 #pragma unroll
         for (int s = 0; s < kMaxStreams; ++s) { a[s] = s < streams ? inject[static_cast<std::size_t>(t) * streams + s] : 0.0F; }
         if (!column_cut(lane_on, slots, width, t)) {
-            if (owns) { plain_inject(yv.v, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0); }
+            if (owns) { plain_inject<false>(yv.v, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0); }
             continue;
         }
         const float c = column_dot(yv.v, d, owns, scratch);
         if (owns) {
-            cut_and_inject(yv.v, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0);
+            cut_and_inject<false>(yv.v, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0);
         }
     }
 }
@@ -232,14 +248,13 @@ __global__ void __launch_bounds__(kMaxThreads)
         float a[kMaxStreams];
 #pragma unroll
         for (int s = 0; s < kMaxStreams; ++s) { a[s] = s < streams ? inject[static_cast<std::size_t>(t) * streams + s] : 0.0F; }
+        bf16* column = residual + static_cast<std::size_t>(t) * row;
         if (!column_cut(lane_on, slots, width, t)) {
-            if (owns) { plain_inject(y, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0); }
+            if (owns) { plain_inject<true>(y, a, streams, column, hidden, h0); }
             continue;
         }
         const float c = column_dot(y, d, owns, scratch);
-        if (owns) {
-            cut_and_inject(y, d, alpha * c, a, streams, residual + static_cast<std::size_t>(t) * row, hidden, h0);
-        }
+        if (owns) { cut_and_inject<true>(y, d, alpha * c, a, streams, column, hidden, h0); }
     }
 }
 

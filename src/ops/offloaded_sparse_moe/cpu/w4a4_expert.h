@@ -180,7 +180,9 @@ enum class ExpertActivation : std::uint8_t { kA4, kA16 };
 // row to two NVFP4 terms (the row's NVFP4 and the NVFP4 of its remainder, one FP32 row scale) and runs
 // them on the FP4 Tensor Cores, so its outputs depend on that rounding and on the tensor core's FP32
 // order, not only on the weights; kA4Residual3, the same with three terms (the third encodes what two
-// left: more precise, slower); kGgmlBf16 (GGUF banks, the ggml-bf16-prefill fast path), in calls of at least
+// left: more precise, slower); kA4Residual3H2, three terms per x row with two per h row (between the two in precision
+// and speed: the down GEMM's third term and its encode go; Qwen4-35B-A3B's expert-a4-residual-3h2 opt-in);
+// kGgmlBf16 (GGUF banks, the ggml-bf16-prefill fast path), in calls of at least
 // wide::kGgmlStageDecodeMinColumns columns BF16 tiles that decode each expert's codes per K stage, with x and h
 // as stored and FP32 sums (ops/ggml/ggml_bf16_tile.cuh compute_decode); narrower calls keep the exact tiles.
 // Every other bank ignores the value it does not name. kLossless (every bank, A4 banks too, GPU only)
@@ -203,7 +205,17 @@ enum class ExpertActivation : std::uint8_t { kA4, kA16 };
 // of more than kMaxColumns columns runs its jobs of more than kMaxColumns columns on block-scaled FP8 tensor-core tiles
 // with each x and h value as MXFP8 terms (one under kA8, --a8-activations; two under kFp8Pair, the expert-fp8-pair
 // fast path), its narrower jobs and CPU-served misses exact; the workspace is kExact's plus the x term plane.
-enum class WideA16 : std::uint8_t { kExact, kA4Residual, kA4Residual3, kGgmlBf16, kLossless, kA8, kBf16, kFp8Pair };
+enum class WideA16 : std::uint8_t {
+    kExact,
+    kA4Residual,
+    kA4Residual3,
+    kGgmlBf16,
+    kLossless,
+    kA8,
+    kBf16,
+    kFp8Pair,
+    kA4Residual3H2
+};
 
 // The narrow route of 16-bit-activation experts (calls of at most kMaxColumns columns per expert:
 // decode and verification) and of the CPU engine: kExact, the exact limb arithmetic of §16.2.1;

@@ -31,6 +31,9 @@ public:
     [[nodiscard]] std::uint64_t pinned_other_bytes() const;
     // Device bytes of the dense weights, and the tokenizer's public token count.
     [[nodiscard]] std::uint64_t device_bytes() const;
+    // Device bytes of the attention parents' 8-bit prompt copies the load makes beside the weights (LoadOptions::
+    // prompt_q8 on an artifact with Q8 GDN projections: execution::Parameters' prompt_q8), so a plan counts them.
+    [[nodiscard]] std::uint64_t prompt_q8_bytes() const;
     [[nodiscard]] std::uint32_t public_token_count() const;
     // Whether the LM head's 2-bit screen is bound (LoadOptions::lm_head_screen, screened_lm_head).
     [[nodiscard]] bool has_output_head_screen() const;

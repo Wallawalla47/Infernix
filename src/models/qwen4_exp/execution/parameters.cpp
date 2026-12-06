@@ -521,21 +521,28 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
         return gdn != nullptr && gdn->projection.weight.qtype == QType::Q8_G32_FP16;
     });
     if (prompt_q8 && q8_dense) {
+        // Every copy in one allocation, each at kPromptQ8Alignment (LoadPlan::prompt_q8_bytes counts the same layout).
+        std::vector<std::pair<AttentionParameters*, std::size_t>> copies; // each copy's block and offset
         for (auto& block : layers) {
             auto* attention = std::get_if<AttentionParameters>(&block.mixer);
             if (attention == nullptr || attention->index_projection || attention->projection.is_ggml() ||
                 !ops::q8_g32_quantizable(attention->projection.weight)) {
                 continue;
             }
+            const Weight& bf16        = attention->projection.weight;
+            const std::size_t offset = (prompt_q8_bytes + kPromptQ8Alignment - 1) / kPromptQ8Alignment * kPromptQ8Alignment;
+            copies.emplace_back(attention, offset);
+            prompt_q8_bytes = offset + ops::q8_g32_bytes(bf16.n, bf16.k);
+        }
+        if (!copies.empty()) { prompt_q8_ = DeviceBuffer(prompt_q8_bytes); }
+        for (const auto& [attention, offset] : copies) {
             const Weight& bf16 = attention->projection.weight;
-            DeviceBuffer& copy = prompt_q8_.emplace_back(ops::q8_g32_bytes(bf16.n, bf16.k));
-            auto* codes        = static_cast<std::uint8_t*>(copy.p);
+            auto* codes        = static_cast<std::uint8_t*>(prompt_q8_.p) + offset;
             auto* scales       = codes + static_cast<std::size_t>(bf16.n) * ops::q8_g32_padded_columns(bf16.k);
             attention->prompt_projection =
                 LinearParameters{.weight = ops::quantize_bf16_q8_g32(bf16, codes, scales, nullptr),
                                  .policy = attention->projection.policy};
             ++prompt_q8_copies;
-            prompt_q8_bytes += copy.bytes;
         }
         if (prompt_q8_copies > 0 && cudaStreamSynchronize(nullptr) != cudaSuccess) {
             throw std::runtime_error("Qwen4Exp: the attention parents' Q8 prompt copies failed");

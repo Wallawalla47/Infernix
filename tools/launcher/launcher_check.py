@@ -223,6 +223,11 @@ def takes_lora(model: dict) -> bool:
     return model["family"] in QWEN35_DENSE or model["family"] == "inkling2-mini"
 
 
+def takes_ablate(model: dict) -> bool:
+    # The models with a fitted sidecar and its gate (docs/ablate.md): the dense 27Bs, Inkling 2 and Qwen4-35B-A3B.
+    return takes_lora(model) or model["family"] == "qwen4-35b-a3b"
+
+
 def first_model(port: int) -> dict:
     """The model the groups configure: the first Qwen3.8-27B in --models (every check was written for it), else the
     first model of a known family, on which the checks of options it does not take are skipped by name."""
@@ -532,8 +537,8 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         status_lora, adapted = call(port, "POST", f"{cfg}/plan",
                                     {"args": fast + ["--max-context", "65536", "--lora", str(adapter_dir)]})
         labels = [part.get("label") for part in (adapted.get("vram") or {}).get("parts", [])]
-        # The launcher leaves --lora and --ablate out for a model that does not take them (the Qwen MoE models): there
-        # the two adapter checks are skipped by name.
+        # The launcher leaves --lora out for a model that does not take it (the MoE models): there the LoRA checks are
+        # skipped by name, and the sidecar's alone on a model that takes --ablate (Qwen4-35B-A3B).
         lora = takes_lora(model)
         no_lora = f"{model['family']} does not take --lora"
         if lora:
@@ -561,8 +566,13 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
                   status_cut == 200 and status_both == 200 and adapters(cut) == 20480 and adapters(both) == 318767104 + 20480
                   and planned(cut) - planned(plain) == 20480 and planned(both) - planned(adapted) == 20480,
                   f"{adapters(cut)} {adapters(both)} {planned(cut) - planned(plain)} {planned(both) - planned(adapted)}")
+        elif takes_ablate(model):
+            check("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
+                  status_cut == 200 and adapters(cut) == 20480 and planned(cut) - planned(plain) == 20480,
+                  f"{adapters(cut)} {planned(cut) - planned(plain)}")
         else:
-            skip("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans", no_lora)
+            skip("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
+                 f"{model['family']} does not take --ablate")
         status, plan = call(port, "POST", f"{cfg}/plan", {"args": fast + ["--max-context", "250000"]})
         suggestions = plan.get("suggestions", [])
         first = suggestions[0] if suggestions and isinstance(suggestions[0], dict) else {}
@@ -601,7 +611,19 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
                            "--request-log-jsonl", str(data / "requests.jsonl"), "--request-log-max-mib", "8",
                            "--request-log-keep", "2", "--vision", "--vision-offload", "on",
                            "--causal-scoring", "--max-context", "8192"])
-        check("...and none of them when both are given", not any(" needs " in w for w in together), "; ".join(together))
+        # Only the pairs' own warnings: a model's other needs (a Qwen4Exp model's n-gram volume) are not theirs.
+        paired = [w for w in together if any(w.startswith(want) for _, want in alone)]
+        check("...and none of them when both are given", not paired, "; ".join(paired))
+        # An expert offload option keeps a resident model's experts offloaded (Qwen4-35B-A3B's NVFP4 artifacts), where the
+        # server refuses --max-context auto: the preview says the launch leaves auto out, and why.
+        if "--max-context" in base and base[base.index("--max-context") + 1] == "auto" and \
+                model["family"] == "qwen4-35b-a3b" and not model.get("offloaded_experts"):
+            offload = warned(["--expert-ram-mib", "20000"])
+            check("an expert offload option leaves --max-context auto out, said as such",
+                  any(w.startswith("--max-context auto is left out") for w in offload)
+                  and not any("does not take" in w and "--max-context" in w for w in offload), "; ".join(offload))
+        else:
+            skip("an expert offload option leaves --max-context auto out", "not a resident Qwen4-35B-A3B")
         absent = warned(["--ssd-context-gib", "64", "--ssd-context-dir", str(data / "no-such-folder")])
         check("...and an SSD prefix cache folder that does not exist",
               any(w.startswith("--ssd-context-dir: folder not found") for w in absent), "; ".join(absent))
@@ -882,7 +904,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         # sidecar, the mode and which requests ran cut. The stand-in's gate cuts a prompt that says "fake-cut" (a
         # stock pass past the cache, then a cut pass from the root); Usage counts the server's prefilled tokens.
         name = "an ablation sidecar's gate on the dashboard"
-        if not takes_lora(model):
+        if not takes_ablate(model):
             skip(name, f"{model['family']} does not take --ablate")
         else:
             sidecar = scratch("gate-") / "sidecar.json"

@@ -681,8 +681,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // run only as a --fast-path candidate.
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3: return configuration.offloaded_experts;
-    // The narrow form is Flash-Next's geometry only (its CPU engine and narrow A4 kernels).
-    case FastPath::ExpertA4ResidualDecode: return false;
+    // The narrow form is Flash-Next's geometry only (its CPU engine and narrow A4 kernels); three x terms with two h
+    // terms are Qwen4-35B-A3B's opt-in.
+    case FastPath::ExpertA4ResidualDecode:
+    case FastPath::ExpertA4Residual3H2: return false;
     // Qwen3.8-Flash-Next's two-row DFlash2 rounds; Qwen3.5's several-row DFlash2 rounds are
     // adaptive-speculation's.
     case FastPath::DFlash2Pairs:

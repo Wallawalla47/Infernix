@@ -181,8 +181,9 @@ int readout(infernix::Engine& engine, bool dump, std::size_t suffix) {
     // each other registered path alone or all together), the top token the same in every arm. With it the claim is the
     // same bound.
     const bool narrow_terms = has("expert-a4-residual-decode");
-    const bool wide_terms   = has("expert-a4-residual") || has("expert-a4-residual-3");
-    const bool width_arithmetic = narrow_terms != wide_terms || has("expert-a4-residual-3") || has("ggml-bf16-prefill");
+    const bool wide_terms   = has("expert-a4-residual") || has("expert-a4-residual-3") || has("expert-a4-residual-3h2");
+    const bool width_arithmetic = narrow_terms != wide_terms || has("expert-a4-residual-3") ||
+                                  has("expert-a4-residual-3h2") || has("ggml-bf16-prefill");
     const bool same_top = a.readout && b.readout && a.readout->top_token == b.readout->top_token;
     if (width_arithmetic) {
         constexpr double kWidthDrift = 0.75; // the largest drift measured (0.53 nats), with room

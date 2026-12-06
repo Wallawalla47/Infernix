@@ -119,7 +119,7 @@ std::string usage_text() {
            "        static activation scales; lossier; default 16-bit)\n"
            "       [--a16-activations] (16-bit activations where the checkpoint specifies fewer\n"
            "        bits: Flash-Next's W4A4 NVFP4 experts, NVIDIA's NVFP4 27B's NVFP4 and FP8 layers;\n"
-           "        Qwen4-35B-A3B Dense8's prompt experts, three A4 terms by default)\n"
+           "        Qwen4-35B-A3B's NVFP4 prompt experts, three A4 terms by default)\n"
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"

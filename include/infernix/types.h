@@ -165,6 +165,10 @@ enum class FastPath : std::uint8_t {
     // about a quarter of the two-term activation error for roughly a quarter of its prefill gain. It
     // takes precedence where both are selected.
     ExpertA4Residual3,
+    // Qwen4-35B-A3B's prompt experts between the two: expert-a4-residual-3's three NVFP4 terms per x row
+    // with two per h row (the down GEMM's third term and its encode go). An opt-in candidate, registered
+    // nowhere; where selected it takes the place of either.
+    ExpertA4Residual3H2,
     // Qwen3.8-Flash-Next W4A16 experts: experts of at most eight columns in a call (decode and
     // verification, short prompts) take each x and h row as expert-a4-residual's two NVFP4 terms with
     // an FP32 row scale, their products summed exactly (int64) on the GPU narrow kernels and in the CPU
@@ -312,7 +316,7 @@ enum class FastPath : std::uint8_t {
     ExpertFp8Pair,
 };
 
-inline constexpr std::array<FastPath, 45> kFastPaths{
+inline constexpr std::array<FastPath, 46> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -324,7 +328,8 @@ inline constexpr std::array<FastPath, 45> kFastPaths{
     FastPath::BatchedA8ResidualDecode, FastPath::BatchedA8SubsetDecode,
     FastPath::SingleColumnDecode,
     FastPath::ExpertA4Residual,    FastPath::ExpertA4Residual3,
-    FastPath::ExpertA4ResidualDecode, FastPath::ExpertFp8Pair,
+    FastPath::ExpertA4Residual3H2, FastPath::ExpertA4ResidualDecode,
+    FastPath::ExpertFp8Pair,
     FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
     FastPath::AdaptiveMtp,         FastPath::AdaptiveDFlash,
     FastPath::DFlash2Pairs,        FastPath::DFlash2Rows,
@@ -351,6 +356,7 @@ inline constexpr std::array<FastPath, 45> kFastPaths{
     case FastPath::SingleColumnDecode: return "single-column-decode";
     case FastPath::ExpertA4Residual: return "expert-a4-residual";
     case FastPath::ExpertA4Residual3: return "expert-a4-residual-3";
+    case FastPath::ExpertA4Residual3H2: return "expert-a4-residual-3h2";
     case FastPath::ExpertA4ResidualDecode: return "expert-a4-residual-decode";
     case FastPath::BatchSplitAttention: return "batch-split-attention";
     case FastPath::AdaptiveSpeculation: return "adaptive-speculation";

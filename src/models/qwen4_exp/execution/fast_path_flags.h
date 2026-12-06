@@ -27,9 +27,12 @@ struct ForwardFastPaths {
     // qsa-prepare-fused: one QSA prepare kernel (norms, rotations, K/V and index-key appends).
     bool qsa_prepare_fused = false;
     // expert-a4-residual (2) or expert-a4-residual-3 (3): W4A16 experts' wide calls take the A4
-    // residual route of that many NVFP4 terms per x and h row (ops::offloaded_moe::WideA16::kA4Residual,
+    // residual route of that many NVFP4 terms per x row (ops::offloaded_moe::WideA16::kA4Residual,
     // kA4Residual3, design §19.3.23); 0 keeps them exact. No effect on W4A4 experts.
     int expert_a4_terms = 0;
+    // The A4 residual route's terms per h row: expert_a4_terms, but 2 under expert-a4-residual-3h2 (three x terms,
+    // ops::offloaded_moe::WideA16::kA4Residual3H2). Set with expert_a4_terms.
+    int expert_a4_h_terms = 0;
     // expert-a4-residual-decode: W4A16 experts' narrow calls (at most eight columns per expert), on the
     // GPU and in the CPU expert engine, take two NVFP4 terms per x and h row with exact sums
     // (ops::offloaded_moe::NarrowA16::kA4Residual); false keeps them exact. No effect on W4A4 experts.

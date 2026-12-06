@@ -71,8 +71,8 @@ from tools.quality import llama_kld
 
 # Where each fast path's kernels run in this measurement (include/infernix/types.h describes each path).
 PROMPT_PATHS = {"prompt-pv8", "fp8-a8-pair", "fp8-a8-pair-block32", "q4-w4a8", "gdn-f16-accumulate",
-                "expert-a4-residual", "expert-a4-residual-3", "ggml-bf16-prefill", "f16-accumulate-prefill",
-                "bf16-prompt-split", "router-mma"}
+                "expert-a4-residual", "expert-a4-residual-3", "expert-a4-residual-3h2", "ggml-bf16-prefill",
+                "f16-accumulate-prefill", "bf16-prompt-split", "router-mma"}
 DECODE_PATHS = {"decode-split64", "q8-sliced-k", "q5-ksplit-mma", "batched-decode", "batched-a8-decode",
                 "batched-a4-decode", "batched-a4-residual-decode", "batched-a8-residual-decode",
                 "batched-a8-subset-decode", "single-column-decode", "expert-a4-residual-decode", "batch-split-attention",

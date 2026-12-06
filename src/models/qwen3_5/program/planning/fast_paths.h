@@ -85,6 +85,7 @@ struct FastPathConfiguration {
     case FastPath::GumbelSampling: return false;
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
+    case FastPath::ExpertA4Residual3H2:
     case FastPath::ExpertA4ResidualDecode:
     case FastPath::BatchedDecode:
     case FastPath::BatchedA8Decode:

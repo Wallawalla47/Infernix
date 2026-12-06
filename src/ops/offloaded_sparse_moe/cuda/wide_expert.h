@@ -141,7 +141,8 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
 [[nodiscard]] inline bool ring_call(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16,
                                     int columns) {
     return shape == kQwen3_5_122BShape && activation == ExpertActivation::kA16 &&
-           (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3) &&
+           (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3 ||
+            wide_a16 == WideA16::kA4Residual3H2) &&
            columns <= kRingColumns;
 }
 
@@ -164,6 +165,7 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
     if (!registered_shape(shape) || ggml) { return false; }
     if (activation == ExpertActivation::kA4) { return a4_shape(shape) && wide_a16 != WideA16::kLossless; }
     return wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA4Residual || wide_a16 == WideA16::kA4Residual3 ||
+           wide_a16 == WideA16::kA4Residual3H2 ||
            wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8;
 }
 
@@ -250,7 +252,8 @@ static_assert(W4A4Planes<Qwen4_35BExperts>::kXRowBytes == 1152 && W4A4Planes<Qwe
     return with_expert_geometry(shape, [&]<class G>() { return A4Planes<G>::h_terms_row_bytes(terms); });
 }
 
-// The x and h term counts of an A4 residual route (kA4Residual two each, kA4Residual3 three each);
+// The x and h term counts of an A4 residual route (kA4Residual two each, kA4Residual3 three each, kA4Residual3H2
+// three x and two h);
 // {0, 0} for another route.
 struct ResidualTerms {
     int x = 0, h = 0;

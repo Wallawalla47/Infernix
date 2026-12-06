@@ -324,17 +324,19 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && nvfp4_a16 &&
                             ops::offloaded_moe::b16_shape(p.bank->shape());
     const bool fp8_prompt = format == QType::FP8_E4M3FN_B128 && eager_chunk_;
-    // Qwen4-35B-A3B's A4 residual routes (expert-a4-residual-3 on Dense8 by default, --a8-activations' two terms) are
-    // prompt routes, as the BF16 prompt route they replace: its decode and verification calls keep the exact route, so
-    // a round's experts compute as on the 16-bit default whatever the prompt route. Flash-Next's take every call.
+    // Qwen4-35B-A3B's A4 residual routes (expert-a4-residual-3 by default on its NVFP4 artifacts, --a8-activations' two
+    // terms, the expert-a4-residual-3h2 opt-in) are prompt routes, as the BF16 prompt route they replace: its decode and
+    // verification calls keep the exact route, so a round's experts compute as on the 16-bit default whatever the prompt
+    // route. Flash-Next's take every call.
     const bool a4_residual = fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL &&
                              (eager_chunk_ || p.bank->shape() != ops::offloaded_moe::kQwen4_35BShape);
     return (fast_.a8_experts_wide && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
                ? ops::offloaded_moe::WideA16::kA8
            : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
            : a4_residual
-               ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
-                                             : ops::offloaded_moe::WideA16::kA4Residual)
+               ? (fast_.expert_a4_terms != 3     ? ops::offloaded_moe::WideA16::kA4Residual
+                  : fast_.expert_a4_h_terms == 2 ? ops::offloaded_moe::WideA16::kA4Residual3H2
+                                                 : ops::offloaded_moe::WideA16::kA4Residual3)
            : b16_prompt ? ops::offloaded_moe::WideA16::kBf16
            : ggml_bank && ops::has_route(dense_routes(), ops::LinearRoutes::GgmlBf16Wide)
                ? ops::offloaded_moe::WideA16::kGgmlBf16
@@ -487,7 +489,8 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
                                                     activation, route);
         };
         const bool a4_residual = wide_a16 == ops::offloaded_moe::WideA16::kA4Residual ||
-                                 wide_a16 == ops::offloaded_moe::WideA16::kA4Residual3;
+                                 wide_a16 == ops::offloaded_moe::WideA16::kA4Residual3 ||
+                                 wide_a16 == ops::offloaded_moe::WideA16::kA4Residual3H2;
         return a4_residual ? std::max(route_ws(wide_a16), route_ws(ops::offloaded_moe::WideA16::kExact)) : route_ws(wide_a16);
     };
     bytes += h * (k + sj) * t * bf +
@@ -2440,6 +2443,9 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             split.max_job_columns = channel.max_job_columns;
             split.narrow_a16      = channel.narrow_a16;
             split.ggml_a8         = channel.ggml_a8;
+            // The service's expert geometry: without it the split channel kept Flash-Next's, and moe_experts refused
+            // Qwen4-35B-A3B's first split call (an offloaded NVFP4 35B failed every prompt the split took, 2026-12-06).
+            split.shape           = channel.shape;
             // 4,096 stays the assisted share ramp's end; a wider gated call keeps no assisted share (split_keep_columns).
             split.max_columns     = std::max(T, ops::offloaded_moe::kMaxCpuCallColumns);
             split.pcie_divisor    = 0;
