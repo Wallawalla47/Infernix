@@ -55,9 +55,9 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   coding-agent session were cut, while 84 of 87 harmful test prompts were (and about 40 of 100 harmless prompts written
   to look harmful); the requests it left alone took no measurably longer to the first token
   ([how to use it](#dynamic-ablation)).
-- **Loop adapters.** Jason Titus's Looped Qwen3.8-27B and Looped Qwen4-35B-A3B recurrent-depth adapters run at
-  runtime beside the unchanged artifact: the model's middle layers run several times per token (`--loop-passes`, 3 by
-  default) through small trained entry and mixing weights, trading decode speed for depth
+- **Loop adapters.** Jason Titus's Looped Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next recurrent-depth adapters
+  run at runtime beside the unchanged artifact: the model's middle layers run several times per token
+  (`--loop-passes`) through small trained entry and mixing weights, trading decode speed for depth
   ([how to use them](#loop-adapters)).
 - **Open.** Apache 2.0 and developed in the open. Issues and pull requests are welcome.
 
@@ -298,22 +298,26 @@ launcher's **Ablation** page fits a sidecar for yours ([ablation sidecars](docs/
 #### Loop adapters
 
 Download the adapter into a folder of its own (it must hold one `ckpt_*.safetensors` with its `.json`) and name that
-folder with `--loop-adapter`:
+folder with `--loop-adapter`. The three Qwen4-35B-A3B repositories and the Flash-Next NVIDIA NVFP4, Dense8, IQ3_S, FP8
+and FP4-Local repositories carry a copy in `loop-adapter/`:
+
+```bat
+hf download wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix --include "loop-adapter/*" --local-dir .
+infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix <your usual options> --loop-adapter loop-adapter --loop-passes 3
+```
+
+The 27B's is in its author's repository (any Qwen3.8-27B artifact):
 
 ```bat
 hf download sliderforthewin/Looped-Qwen3.8-27B --include "v3.1/ckpt_200.*" --local-dir Looped-Qwen3.8-27B
 infernix-serve.exe <Qwen3.8-27B artifact> <your usual options> --loop-adapter Looped-Qwen3.8-27B\v3.1 --loop-passes 3
 ```
 
-```bat
-hf download sliderforthewin/Looped-Qwen4-35B-A3B ckpt_best.safetensors ckpt_best.json --local-dir Looped-Qwen4-35B-A3B
-infernix-serve.exe <Qwen4-35B-A3B artifact> <your usual options> --loop-adapter Looped-Qwen4-35B-A3B --loop-passes 3
-```
-
-`--loop-passes N` (1-8, 1 being the base model) sets the depth; each pass costs KV memory and decode speed. On the 27B a
-request may ask for a shallower depth with `loop_passes`; on the 35B every request runs the server's. Loop adapters do
-not combine with `--lora` or `--ablate`, and both need a build from `main` until the next release. In the launcher:
-**Configure → Loop adapter folder** ([Looped Qwen](docs/looped-qwen.md)).
+`--loop-passes N` (1-8, 1 being the base model) sets the depth, by default the adapter's own (3; 2 on Flash-Next); each
+pass costs KV memory and decode speed. On the 27B a request may ask for a shallower depth with `loop_passes`; elsewhere
+every request runs the server's. Loop adapters do not combine with `--lora` or `--ablate`, Flash-Next's NVIDIA QAD
+artifacts refuse its adapter for now, and all of them need a build from `main` until the next release. In the
+launcher: **Configure → Loop adapter folder** ([Looped Qwen](docs/looped-qwen.md)).
 
 #### LoRA adapters
 
