@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace infernix::ops::offloaded_moe::wide {
 namespace {
@@ -184,44 +185,61 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(con
         const int columns = min(S::kColumns, d.offsets[expert + 1] - first);
         const int live    = min((columns + 15) / 16, kMt); // the 16-column MMA tiles holding a valid column (warp-uniform)
         float acc[kMt][2][4] = {};
+        // The K loop over the tile's L live MMA tiles, L a compile-time count (a switch below): no per-MMA guard, so the
+        // hot loop holds no predicate, branch or reconvergence before each mma.sync (the same MMAs as a runtime guard).
+        const auto k_loop = [&](auto live_tiles) {
+            constexpr int L = decltype(live_tiles)::value;
 #pragma unroll 1
-        for (int k_tile = 0; k_tile < kKTiles; ++k_tile, ++it) {
-            const int stage = it % S::kStages;
-            cta_mbarrier_wait(&shared.full[stage], (static_cast<unsigned>(it) / S::kStages) & 1U);
-            const std::uint8_t* rows  = shared.a_rows[stage];
-            const std::uint8_t* units = shared.b_units[stage] + warp * kB16UnitRun;
+            for (int k_tile = 0; k_tile < kKTiles; ++k_tile, ++it) {
+                const int stage = it % S::kStages;
+                cta_mbarrier_wait(&shared.full[stage], (static_cast<unsigned>(it) / S::kStages) & 1U);
+                const std::uint8_t* rows  = shared.a_rows[stage];
+                const std::uint8_t* units = shared.b_units[stage] + warp * kB16UnitRun;
 #pragma unroll
-            for (int u = 0; u < kB16UnitsStage; ++u) {
-                unsigned a[kMt][4];
+                for (int u = 0; u < kB16UnitsStage; ++u) {
+                    unsigned a[L][4];
 #pragma unroll
-                for (int m = 0; m < kMt; ++m) {
-                    if (m >= live) { continue; }
-                    ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
-                                smem_addr(rows + (m * 16 + a_row) * kB16ARowStride + a_piece + 32 * u));
-                }
-                const std::uint8_t* unit = units + u * static_cast<int>(kUnitBytes);
-                // The codes of rows g (low nibbles) and g + 8 (high nibbles), elements 2t, 2t + 1 and 2t + 8, 2t + 9.
-                const unsigned w0 = *reinterpret_cast<const std::uint16_t*>(unit + 32 * pair_q + 4 * g + pair_byte);
-                const unsigned w1 = *reinterpret_cast<const std::uint16_t*>(unit + 32 * (2 + pair_q) + 4 * g + pair_byte);
-                const unsigned s0 = shared.scaled[unit[128 + g]], s1 = shared.scaled[unit[136 + g]];
-                const unsigned b[2][2] = {
-                    {bf16w::pair_weights((w0 | (w0 << 8)) & 0x000F000FU, s0),
-                     bf16w::pair_weights((w1 | (w1 << 8)) & 0x000F000FU, s0)},
-                    {bf16w::pair_weights(((w0 >> 4) | (w0 << 4)) & 0x000F000FU, s1),
-                     bf16w::pair_weights(((w1 >> 4) | (w1 << 4)) & 0x000F000FU, s1)}};
+                    for (int m = 0; m < L; ++m) {
+                        ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
+                                    smem_addr(rows + (m * 16 + a_row) * kB16ARowStride + a_piece + 32 * u));
+                    }
+                    const std::uint8_t* unit = units + u * static_cast<int>(kUnitBytes);
+                    // The codes of rows g (low nibbles) and g + 8 (high nibbles), elements 2t, 2t + 1 and 2t + 8, 2t + 9.
+                    const unsigned w0 = *reinterpret_cast<const std::uint16_t*>(unit + 32 * pair_q + 4 * g + pair_byte);
+                    const unsigned w1 = *reinterpret_cast<const std::uint16_t*>(unit + 32 * (2 + pair_q) + 4 * g + pair_byte);
+                    const unsigned s0 = shared.scaled[unit[128 + g]], s1 = shared.scaled[unit[136 + g]];
+                    const unsigned b[2][2] = {
+                        {bf16w::pair_weights((w0 | (w0 << 8)) & 0x000F000FU, s0),
+                         bf16w::pair_weights((w1 | (w1 << 8)) & 0x000F000FU, s0)},
+                        {bf16w::pair_weights(((w0 >> 4) | (w0 << 4)) & 0x000F000FU, s1),
+                         bf16w::pair_weights(((w1 >> 4) | (w1 << 4)) & 0x000F000FU, s1)}};
 #pragma unroll
-                for (int m = 0; m < kMt; ++m) {
-                    if (m >= live) { continue; }
+                    for (int m = 0; m < L; ++m) {
 #pragma unroll
-                    for (int r = 0; r < 2; ++r) {
-                        mma_bf16(acc[m][r][0], acc[m][r][1], acc[m][r][2], acc[m][r][3], a[m][0], a[m][1], a[m][2],
-                                 a[m][3], b[r][0], b[r][1]);
+                        for (int r = 0; r < 2; ++r) {
+                            mma_bf16(acc[m][r][0], acc[m][r][1], acc[m][r][2], acc[m][r][3], a[m][0], a[m][1], a[m][2],
+                                     a[m][3], b[r][0], b[r][1]);
+                        }
                     }
                 }
+                fence_reads_before_async_refill();
+                __syncwarp();
+                if (lane == 0) { cta_mbarrier_arrive(&shared.empty[stage]); }
             }
-            fence_reads_before_async_refill();
-            __syncwarp();
-            if (lane == 0) { cta_mbarrier_arrive(&shared.empty[stage]); }
+        };
+        static_assert(kMt >= 1 && kMt <= 4, "live counts 1..4");
+        if (live == kMt) {
+            k_loop(std::integral_constant<int, kMt>{});
+        } else if constexpr (kMt > 1) {
+            if (live == 1) {
+                k_loop(std::integral_constant<int, 1>{});
+            } else if constexpr (kMt > 2) {
+                if (live == 2) {
+                    k_loop(std::integral_constant<int, 2>{});
+                } else if constexpr (kMt > 3) {
+                    k_loop(std::integral_constant<int, 3>{});
+                }
+            }
         }
         // Registers and global memory only, so the producer already fills the next tile's stages.
         const ExpertScales sc = call.scales[expert];
@@ -309,6 +327,7 @@ void run_pass_b16(const Call& call, std::int32_t pass, cudaStream_t stream) {
         // Rejected (same bits): 64 x 128 tiles, 3 stages, two CTAs an SM measured 1,904 against 1,594 us at 4,096
         // columns (+19 %; offloaded_moe_wide_bench --geometry 35b --activation a16b, 2026-12-06).
         run_shape<G, B16WideShape>(call, pass, stream);
+
     } else {
         throw std::invalid_argument("offloaded_sparse_moe wide: no BF16 tile shape of " +
                                     std::to_string(call.tile_columns) + " columns");
