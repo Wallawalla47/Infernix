@@ -164,8 +164,8 @@ What differs from the 27B:
   core, so `--loop-passes 3` holds 18 attention layers' KV per token instead of 10.
 - Resident experts only: a start that offloads the experts (they do not fit, or an offload option asks for it)
   refuses the adapter.
-- Prompts and long verification calls run the loop's operations across all their columns; decode and short
-  verification rows run them in slices of at most 64 columns, so a row's result does not depend on the call's width.
+- Prompt calls run the loop's operations across all their columns; decode and verification calls run them in slices
+  of at most 64 columns, so a row's result does not depend on how many rows share the round.
 - Layer-major prompt walks, paired calls and prefill groups are not taken with a loop (the forward runs chunk-major),
   and the lossless route refuses it.
 - DFlash2 and MTP read their taps from the last pass.

@@ -98,11 +98,13 @@ void apply_loop_config(TextConfig& text, const LoadOptions& options) {
     loop.trained_passes  = c.contains("max_trained_passes") ? member(c, "max_trained_passes", source)
                            : root.contains("T_max")         ? member(root, "T_max", source)
                                                             : loop.max_passes + 1;
-    if (loop.core_begin >= loop.core_end || loop.core_end > text.num_hidden_layers) {
+    // The last layer stays out of the core: its trimmed MoE (the logit columns only) must run once, after the loop.
+    if (loop.core_begin >= loop.core_end || loop.core_end >= text.num_hidden_layers) {
         refuse(source, "its core [" + std::to_string(loop.core_begin) + ", " + std::to_string(loop.core_end) +
-                           ") lies outside this model's " + std::to_string(text.num_hidden_layers) + " layers");
+                           ") does not lie before the last of this model's " + std::to_string(text.num_hidden_layers) +
+                           " layers");
     }
-    if (text.ple.layer > 0 && loop.in_core(text.ple.layer)) {
+    if (loop.in_core(text.ple.layer)) {
         refuse(source, "its core holds the PLE injection's layer");
     }
     for (const auto rank : {loop.entry_rank, loop.mixer_rank}) {
@@ -231,6 +233,32 @@ LoopAdapter read_loop_adapter(const std::filesystem::path& path, const TextConfi
         if (tensor.dtype != "F32" && tensor.dtype != "BF16" && tensor.dtype != "F16") {
             refuse(out.source, "its tensor '" + name + "' is " + tensor.dtype);
         }
+    }
+    return out;
+}
+
+LoopTensors read_loop_tensors(const LoopAdapter& adapter, const LoopConfig& loop) {
+    const auto gates = [&](const std::string& base, const std::string& tables) {
+        return LoopGateTensors{adapter.read(base), adapter.read(tables + "_pass"), adapter.read(tables + "_rem")};
+    };
+    LoopTensors out;
+    const std::string e = kLoopEntryPrefix;
+    out.entry.norm = adapter.read(e + "norm_s.weight");
+    const std::vector<float> anchor_norm = adapter.read(e + "norm_a.weight");
+    out.entry.norm.insert(out.entry.norm.end(), anchor_norm.begin(), anchor_norm.end());
+    out.entry.down   = adapter.read(e + "entry_a");
+    out.entry.up     = adapter.read(e + "entry_b");
+    out.entry.first  = gates(e + "g_state_base", e + "g_state");
+    out.entry.second = gates(e + "g_mix_base", e + "g_mix");
+    for (const std::uint32_t step : loop.mixer_steps) {
+        const std::string m = loop_mixer_prefix(step);
+        LoopBlockTensors block;
+        block.norm   = adapter.read(m + "norm.weight");
+        block.down   = adapter.read(m + "mix_a");
+        block.up     = adapter.read(m + "mix_b");
+        block.first  = gates(m + "delta_kappa", m + "dkappa");
+        block.second = gates(m + "gamma", m + "gamma");
+        out.mixers.push_back(std::move(block));
     }
     return out;
 }

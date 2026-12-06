@@ -5,7 +5,11 @@
 // layers 2-5 (GDN, attention, GDN, GDN) with mixers before layers 3 and 5. Checked: the later passes' state slots
 // after the stored layers' of each kind, the gate slots per pass clamped to the trained ones, the mixers' order, one
 // pass as the base model, the device bytes, and the refusals (depths, other options, other forms, tensors).
+// With INFERNIX_QWEN4_ARTIFACT (a Qwen4-35B-A3B artifact) and INFERNIX_LOOP_QWEN4_ADAPTER (Looped-Qwen4-35B-A3B's
+// ckpt_best_alesha_v3.safetensors, its .json beside it) it also reads the release against the artifact's
+// configuration (CPU only: the adapter's tensors, not the model's weights).
 
+#include "artifact/reader.h"
 #include "artifact/safetensors_writer.h"
 #include "artifact/schema.h"
 #include "models/qwen4_exp/config.h"
@@ -13,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -175,6 +180,33 @@ void numbers_the_state_slots_and_gates() {
     sw::TempDir with_lora("q4loop_lora");
     const auto lora_weights = write_adapter(with_lora, loop_json(), tensors);
     (void)read_loop_adapter(lora_weights, configured(lora_weights));
+    // The run's tensors as the device parameters take them: every gate table base [W] and slots [slots, W], the
+    // entry's norms [s; a], the mixers in mixer_steps order (the pattern's values tell the tensors apart).
+    const LoopTensors host = read_loop_tensors(read_loop_adapter(weights, text), loop);
+    const std::size_t w = kWidth, table = (kMaxPasses - 1) * kWidth;
+    const auto gates_sized = [&](const LoopGateTensors& g) {
+        return g.base.size() == w && g.pass.size() == table && g.remaining.size() == table;
+    };
+    require(host.entry.norm.size() == 2 * w && host.entry.down.size() == kRank * 2 * w &&
+                host.entry.up.size() == w * kRank && gates_sized(host.entry.first) && gates_sized(host.entry.second),
+            "the entry's tensors");
+    require(host.mixers.size() == 2, "two mixers");
+    for (const LoopBlockTensors& m : host.mixers) {
+        require(m.norm.size() == w && m.down.size() == kRank * w && m.up.size() == w * kRank && gates_sized(m.first) &&
+                    gates_sized(m.second),
+                "a mixer's tensors");
+    }
+    const auto named = [&](const std::string& name) {
+        for (const auto& spec : adapter_tensors()) {
+            if (spec.name == name) { return spec.values; }
+        }
+        throw std::runtime_error("no tensor " + name);
+    };
+    require(host.mixers[1].second.base == named("core_steps.3.mixer.gamma") &&
+                host.mixers[1].second.pass == named("core_steps.3.mixer.gamma_pass") &&
+                host.mixers[1].first.remaining == named("core_steps.3.mixer.dkappa_rem") &&
+                host.entry.second.base == named("workspace_entry.g_mix_base"),
+            "the gate tables read their own tensors");
 }
 
 void one_pass_is_the_base_model() {
@@ -219,7 +251,15 @@ void refuses() {
     config_edit([](Json& c) { c["mixer_layers"] = Json::array({1}); }, "outside its core", "a mixer outside the core");
     config_edit([](Json& c) { c["mixer_source"] = "layer_tap"; }, "core_exit", "layer_tap mixers");
     config_edit([](Json& c) { c["entry_rank"] = 6; }, "ranks", "a rank not a multiple of four");
-    config_edit([](Json& c) { c["core_end"] = 9; }, "lies outside", "a core past the model");
+    config_edit([](Json& c) { c["core_end"] = 9; }, "does not lie before", "a core past the model");
+    config_edit([](Json& c) { c["core_end"] = 8; }, "does not lie before", "a core holding the last layer");
+    {
+        TextConfig text = small_text();
+        text.ple.layer  = 3;
+        LoadOptions options;
+        options.loop_adapter = weights;
+        rejects([&] { apply_loop_config(text, options); }, "PLE", "a core holding the PLE layer");
+    }
     // The tensors.
     const auto tensors_edit = [&](const std::function<void(std::vector<sw::TensorSpec>&)>& edit,
                                   const std::string& needle, const std::string& label) {
@@ -237,6 +277,33 @@ void refuses() {
     tensors_edit([](auto& t) { t[2].shape = {kRank * 2, kWidth}; }, "another shape", "a wrong shape");
 }
 
+// The released adapter on the released model: core 12-27 (12 GDN and 4 attention layers per extra pass), four
+// rank-128 mixers before layers 15, 19, 23, 27, the v4 form, gate tables of 7 slots over the 4 x 2,048 residual.
+bool reads_the_release() {
+    const char* artifact_path = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    const char* adapter_path  = std::getenv("INFERNIX_LOOP_QWEN4_ADAPTER");
+    if (artifact_path == nullptr || adapter_path == nullptr) { return false; }
+    const artifact::Reader reader(artifact_path);
+    LoadOptions options;
+    options.loop_adapter = adapter_path;
+    const Config config  = parse_config(reader.directory(), options);
+    const TextConfig& text = config.text;
+    const LoopConfig& loop = text.loop;
+    require(loop.passes == 3 && loop.core_begin == 12 && loop.core_end == 28 && loop.delta_rms_match &&
+                !loop.mul_ref_rms && loop.cd_per_stream && loop.cd_reference_first,
+            "the release's loop");
+    require((loop.mixer_steps == std::vector<std::uint32_t>{3, 7, 11, 15}), "the release's mixers");
+    require(text.state_layers() == 40 + 2 * 16, "the release's state slots");
+    const LoopTensors host = read_loop_tensors(read_loop_adapter(adapter_path, text), loop);
+    require(host.mixers.size() == 4 && host.entry.down.size() == 128ULL * 2 * 8192 &&
+                host.mixers[0].second.pass.size() == 7ULL * 8192,
+            "the release's tensors");
+    const std::uint64_t gates = 2 * (8192 + 2 * 7 * 8192), gram = 128 * 128 * 4;
+    const std::uint64_t entry = 2 * 8192 + 3 * 8192 * 128 + gates + gram, mixer = 8192 + 2 * 8192 * 128 + gates + gram;
+    require(loop_device_bytes(text) == (entry + 4 * mixer + 2) * sizeof(float), "the release's device bytes");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -244,6 +311,7 @@ int main() {
         numbers_the_state_slots_and_gates();
         one_pass_is_the_base_model();
         refuses();
+        if (reads_the_release()) { std::cout << "qwen4_exp loop config: the release reads\n"; }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << "\n";
         return 1;

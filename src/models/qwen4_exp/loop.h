@@ -31,6 +31,23 @@ struct LoopAdapter {
     [[nodiscard]] std::string describe(const LoopConfig& loop) const;
 };
 
+// The adapter's run tensors in host memory, FP32, as execution::LoopParameters uploads them (read_loop_tensors).
+struct LoopGateTensors {
+    std::vector<float> base, pass, remaining; // [W], [slots, W], [slots, W]
+};
+struct LoopBlockTensors {
+    std::vector<float> norm; // [W] (the entry: norm_s then norm_a, [2W])
+    std::vector<float> down; // entry_a [R, 2W] / mix_a [R, W]
+    std::vector<float> up;   // entry_b / mix_b [W, R]
+    LoopGateTensors first;   // g_state / delta_kappa
+    LoopGateTensors second;  // g_mix / gamma
+};
+struct LoopTensors {
+    LoopBlockTensors entry;
+    std::vector<LoopBlockTensors> mixers; // in LoopConfig::mixer_steps order
+};
+[[nodiscard]] LoopTensors read_loop_tensors(const LoopAdapter& adapter, const LoopConfig& loop);
+
 // `core_steps.<step>.mixer.` and `workspace_entry.`: the tensor name prefixes of a mixer and of the entry.
 [[nodiscard]] std::string loop_mixer_prefix(std::uint32_t step);
 inline constexpr const char* kLoopEntryPrefix = "workspace_entry.";

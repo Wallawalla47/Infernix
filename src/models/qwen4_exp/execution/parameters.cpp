@@ -311,10 +311,6 @@ LoopParameters prepare_loop(const LoopAdapter& adapter, const TextConfig& c) {
     out.form       = {.streams         = static_cast<std::int32_t>(c.hc.streams),
                       .delta_rms_match = loop.delta_rms_match,
                       .mul_ref_rms     = loop.mul_ref_rms};
-    const auto table = [&](const std::string& prefix) {
-        return LoopParameters::GateTable{device_f32(adapter.read(prefix + "_base")), device_f32(adapter.read(prefix + "_pass")),
-                                         device_f32(adapter.read(prefix + "_rem"))};
-    };
     const auto gram = [&](const DeviceBuffer& up, std::int32_t rank) {
         if (!loop.delta_rms_match) { return DeviceBuffer{}; }
         DeviceBuffer g(static_cast<std::size_t>(rank) * rank * out.form.streams * sizeof(float));
@@ -322,29 +318,22 @@ LoopParameters prepare_loop(const LoopAdapter& adapter, const TextConfig& c) {
         ops::loop_stream_gram(Tensor(up.p, DType::FP32, {rank, out.width}), out.form.streams, gt, nullptr);
         return g;
     };
-    const std::string e = kLoopEntryPrefix;
-    std::vector<float> norms = adapter.read(e + "norm_s.weight");
-    const std::vector<float> anchor_norm = adapter.read(e + "norm_a.weight");
-    norms.insert(norms.end(), anchor_norm.begin(), anchor_norm.end());
-    out.entry.norm   = device_f32(norms);
-    out.entry.down   = device_f32(adapter.read(e + "entry_a")); // [R, 2SH] = the Op's [2SH, R]
-    out.entry.up     = device_f32(adapter.read(e + "entry_b")); // [SH, R] = the Op's [R, SH]
-    out.entry.gram   = gram(out.entry.up, out.entry_rank);
-    out.entry.first  = table(e + "g_state");
-    out.entry.second = table(e + "g_mix");
-    for (const std::uint32_t step : loop.mixer_steps) {
-        const std::string m = loop_mixer_prefix(step);
+    const auto upload = [&](const LoopBlockTensors& host, std::int32_t rank) {
+        const auto table = [](const LoopGateTensors& t) {
+            return LoopParameters::GateTable{device_f32(t.base), device_f32(t.pass), device_f32(t.remaining)};
+        };
         LoopParameters::Block block;
-        block.norm   = device_f32(adapter.read(m + "norm.weight"));
-        block.down   = device_f32(adapter.read(m + "mix_a"));
-        block.up     = device_f32(adapter.read(m + "mix_b"));
-        block.gram   = gram(block.up, out.mixer_rank);
-        block.first  = LoopParameters::GateTable{device_f32(adapter.read(m + "delta_kappa")),
-                                                 device_f32(adapter.read(m + "dkappa_pass")),
-                                                 device_f32(adapter.read(m + "dkappa_rem"))};
-        block.second = table(m + "gamma");
-        out.mixers.push_back(std::move(block));
-    }
+        block.norm   = device_f32(host.norm);
+        block.down   = device_f32(host.down); // [R, inputs] = the Op's [inputs, R]
+        block.up     = device_f32(host.up);   // [W, R] = the Op's [R, W]
+        block.gram   = gram(block.up, rank);
+        block.first  = table(host.first);
+        block.second = table(host.second);
+        return block;
+    };
+    const LoopTensors host = read_loop_tensors(adapter, loop);
+    out.entry              = upload(host.entry, out.entry_rank);
+    for (const LoopBlockTensors& mixer : host.mixers) { out.mixers.push_back(upload(mixer, out.mixer_rank)); }
     out.cd = DeviceBuffer(2 * sizeof(float));
     const float omega       = loop.cd_omega;
     const std::int32_t zero = 0;

@@ -607,6 +607,11 @@ void Forward::loop_core_impl(A& a, const ForwardBatch* batch, const CallShape& s
         }
     };
     copy(anchor, residual);
+    // pass_ names the state slots every layer outside the core reads as pass 0: back to 0 however the core ends.
+    struct PassReset {
+        std::uint32_t& pass;
+        ~PassReset() { pass = 0; }
+    } reset{pass_};
     for (std::uint32_t pass = 0; pass < loop.passes; ++pass) {
         pass_ = pass;
         if (pass > 0) {
