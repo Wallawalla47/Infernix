@@ -36,7 +36,9 @@ export function IdleUnloadField({
       <div className="min-w-0 sm:max-w-[58%]">
         <div className="text-sm font-medium">Unload when idle</div>
         <div className="mt-0.5 text-xs text-muted-foreground">
-          Unload after this many minutes without requests, freeing the GPU. Now: {mode === "global" ? globalText : mode === "never" ? "never" : `${value} min`}.
+          Stops the server after this many minutes without requests, freeing the GPU; the next request loads it again,
+          which takes a while. Global follows Settings, Never keeps it loaded. Use a short time on a GPU you share and
+          Never for a model that must answer at once. Now: {mode === "global" ? globalText : mode === "never" ? "never" : `${value} min`}.
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 sm:justify-end">

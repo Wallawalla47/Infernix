@@ -232,13 +232,33 @@ function Controls({ controls, form }: { controls: Control[]; form: FormContext }
   );
 }
 
-function FieldShell({ label, flag, help, children }: { label: string; flag: string; help: string; children: ReactNode }) {
+/** A field the page draws itself: the option's name and `help` (what it does) under the label, then `usage` (how and
+ * when to use it) when it has any, as the controls' tooltips do. */
+function FieldShell({
+  label,
+  flag,
+  help,
+  usage,
+  children,
+}: {
+  label: string;
+  flag: string;
+  help: string;
+  usage?: string;
+  children: ReactNode;
+}) {
   return (
     <div className="flex flex-col gap-2 py-2.5">
       <div>
         <div className="text-sm font-medium">{label}</div>
         <div className="mt-0.5 text-xs text-muted-foreground">
           <code className="font-mono text-[11px]">{flag}</code> · {help}
+          {usage ? (
+            <span className="mt-1 block">
+              <span className="font-medium text-foreground/80">When to use: </span>
+              {usage}
+            </span>
+          ) : null}
         </div>
       </div>
       {children}
@@ -261,9 +281,12 @@ function ContextField({ model, form }: { model: ModelArtifact; form: FormContext
     <FieldShell
       label="Context length"
       flag="--max-context"
-      help={`Tokens per request (prompt and output). Native ${formatInt(model.native_context)}; without the flag the server uses 8,192.${
-        model.option_support.context_auto ? " Auto sizes it at startup to the largest the KV cache holds beside the weights." : ""
+      help={`The most tokens one request may hold, prompt and output together. The model's native length is ${formatInt(model.native_context)}; without the flag the server uses 8,192.${
+        model.option_support.context_auto ? " Auto sizes it at startup to the largest the KV cache holds beside the weights, so one request may fill the KV cache." : ""
       }`}
+      usage={`Set the longest conversation you need. With offloaded experts the KV cache is this length times the concurrency, so a longer context leaves less VRAM for the expert cache.${
+        model.option_support.context_auto ? " Auto suits models whose experts stay in VRAM." : ""
+      } Longer than the native length needs a YaRN factor. Will it fit? checks a size before you load.`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
         {!model.option_support.context_auto ? null : (
@@ -326,7 +349,8 @@ function ConcurrencyField({ form }: { form: FormContext }) {
     <FieldShell
       label="Concurrent requests"
       flag="--max-concurrency"
-      help="Resident execution lanes (1-8). Two suits a coding agent with subagents; each lane holds its own context."
+      help="Resident execution lanes (1-8; the server's default is 1), fixed at startup. Each lane holds its own context and requests decode together in one batch. Requests beyond the lanes wait in the queue."
+      usage="Two suits a coding agent with subagents, and is the launcher's default. Raise it for several clients at once. Each lane takes GPU memory from the KV cache, so more lanes leave less room for context."
     >
       <div className="flex items-center gap-4">
         <Slider
@@ -376,7 +400,13 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
       <div>
         <div className="text-sm font-medium">Speculative decoding</div>
         <div className="mt-0.5 text-xs text-muted-foreground">
-          <code className="font-mono text-[11px]">--spec</code> · Auto picks the drafter measured fastest for this artifact.
+          <code className="font-mono text-[11px]">--spec</code> · Which drafter proposes tokens for the model to verify. Auto
+          picks the one measured fastest for this artifact and reports it at startup; Off decodes plainly.
+          <span className="mt-1 block">
+            <span className="font-medium text-foreground/80">When to use: </span>
+            Leave on Auto. Name a drafter only to compare them; DSpine, for long agent and coding sessions, is never
+            chosen by Auto. The lossless route decodes plainly whatever is chosen here.
+          </span>
         </div>
       </div>
       <div className="sm:w-60">
@@ -434,8 +464,13 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
       flag="--draft-model"
       help={
         dspine
-          ? "Tencent's DSpine drafter: for long agent and coding sessions, 12-17 % faster at one request on code, 0-4 % on sampled prose, 5-6 % slower on short chats. Naming it selects --spec dspine (Auto never picks it)."
-          : "Inco AI's DFlash2 drafter is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it."
+          ? "Tencent's DSpine drafter artifact, verified as DFlash2's drafts. Measured at one request: 12-17 % faster on code, 0-4 % on sampled prose, 5-6 % slower on short chats. Naming it selects --spec dspine (Auto never picks it)."
+          : "Inco AI's DFlash2 drafter, a companion artifact to the model. It is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it."
+      }
+      usage={
+        dspine
+          ? "Choose it for long agent and coding sessions; leave None for short chats. It takes no tree verification or proposal head."
+          : "Choose it: it is the recommended drafter for this model. With None the model's own MTP drafter runs."
       }
     >
       <Select value={value} onValueChange={choose}>
@@ -483,7 +518,8 @@ function NgramVolumeField({ model, form, library }: { model: ModelArtifact; form
     <FieldShell
       label="N-gram volume"
       flag="--ngram-volume"
-      help="The model's PLE n-gram table, read from NVMe (or RAM). Any of the published tables runs any Flash-Next conversion."
+      help="The model's per-layer (PLE) n-gram embedding table, read from the drive on demand or held in RAM (see N-gram table residency). Any of the published tables runs any Flash-Next conversion."
+      usage="The model cannot start without one. Use the FP8 table (recommended), or the artifact's own when it has one beside it."
     >
       <Select
         value={value}
@@ -548,7 +584,8 @@ function AdapterField({ model, form, library }: { model: ModelArtifact; form: Fo
     <FieldShell
       label="LoRA adapter"
       flag="--lora"
-      help="A Hugging Face PEFT LoRA adapter for this base model (its folder, or its adapter_model.safetensors with adapter_config.json beside it): plain LoRA on the attention, Gated DeltaNet and MLP projections, up to rank 128; GGUF adapters are not read. The lossless route computes it as PEFT does. Will it fit? asks the server whether it applies it."
+      help="A Hugging Face PEFT LoRA adapter (its folder, or its adapter_model.safetensors with adapter_config.json beside it), applied at load on top of the model's weights: plain LoRA on the attention, Gated DeltaNet and MLP projections, up to rank 128. The artifact is unchanged; GGUF adapters are not read. The lossless route computes it as PEFT does."
+      usage="Use it to add a fine-tune, such as a coding-agent adapter, without converting a new artifact. Pick one made for this base model; another base's gives output it was not trained for. Its factors take VRAM (304 MiB for a rank-32 adapter on every projection of a 27B): Will it fit? checks as soon as you pick one."
     >
       <div className="flex gap-2">
         <Select
@@ -641,7 +678,8 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
     <FieldShell
       label="Ablation sidecar"
       flag="--ablate"
-      help="An ablation sidecar's sidecar.json, with the direction file it names beside it: a direction removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. A sidecar is fitted to one artifact's activations; one fitted on another conversion of the same model may load (the geometry matches) but was not measured there. The start refuses a malformed sidecar, and --lossless. docs/ablate.md"
+      help="An ablation sidecar's sidecar.json, with the direction file it names beside it: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. docs/ablate.md"
+      usage="Make one on the Ablation page. A sidecar is fitted to one artifact's activations: one fitted on another conversion of the same model may load (the geometry matches) but was not measured there, so prefer one fitted on this artifact. The start refuses a malformed sidecar, and the lossless route."
     >
       <div className="flex gap-2">
         <Select
@@ -1170,7 +1208,10 @@ export function ModelConfigurePage() {
               <div className="flex items-center justify-between gap-3 py-2.5">
                 <div>
                   <div className="text-sm font-medium">Listed for coding tools</div>
-                  <div className="mt-0.5 text-xs text-muted-foreground">Shown in /v1/models; a hidden model still answers its id.</div>
+                  <div className="mt-0.5 text-xs text-muted-foreground">
+                    Shows this configuration in /v1/models, the list coding tools read to offer models; a hidden model
+                    still answers its id. Hide a configuration to keep the list short.
+                  </div>
                 </div>
                 <Switch checked={draft.listed} onCheckedChange={(checked) => setDraft({ ...draft, listed: checked })} aria-label="Listed" />
               </div>
@@ -1178,8 +1219,8 @@ export function ModelConfigurePage() {
                 <div>
                   <div className="text-sm font-medium">Default model</div>
                   <div className="mt-0.5 text-xs text-muted-foreground">
-                    Loaded for requests that name no known model while nothing is loaded, and at startup with autoload.
-                    Applies at once.
+                    The model loaded for requests that name no known model while nothing is loaded, and at startup with
+                    autoload. Set it on the configuration you use most. Applies at once.
                   </div>
                 </div>
                 <Switch
@@ -1223,7 +1264,7 @@ export function ModelConfigurePage() {
             <Section
               icon={Variable}
               title="Environment variables"
-              description="Set for infernix-serve when this configuration starts, besides the launcher's own."
+              description="Set for infernix-serve when this configuration starts, besides the launcher's own: switches the form has no option for"
               setCount={envCount}
               open={sections.isOpen("environment", false)}
               onOpenChange={(open) => sections.setOpen("environment", open)}
