@@ -724,7 +724,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
-    if (!options.ablate.empty()) {
+    if (!options.ablate.empty() && options.loop_adapter.empty()) {
+        // With a loop adapter the sidecar is bound once the loop's passes are known (below).
         out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
     }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
@@ -1038,11 +1039,14 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             adapter.config.prompt_split = true;
         }
         apply_loop(out->config.text, adapter);
-        if (!options.ablate.empty() && out->config.text.loops()) {
-            // --ablate with the loop: the sidecar's layers are the stored layers, and a core layer runs once a pass, so
-            // its alphas may be one per pass (a number cuts every pass). Bound again against the passes.
-            std::vector<std::uint32_t> passes(out->config.text.stored_layers(), 0);
-            for (const LoopVisit& visit : out->config.text.loop->visits) { ++passes.at(visit.layer); }
+        if (!options.ablate.empty()) {
+            // --ablate with the loop: the sidecar's layers are the stored layers, and with two or more passes a core
+            // layer runs once a pass, so its alphas may be one per pass (a number cuts every pass).
+            std::vector<std::uint32_t> passes;
+            if (out->config.text.loops()) {
+                passes.assign(out->config.text.stored_layers(), 0);
+                for (const LoopVisit& visit : out->config.text.loop->visits) { ++passes.at(visit.layer); }
+            }
             out->ablate = bind_ablate(options.ablate, out->config.text.stored_layers(), out->config.text.hidden_size,
                                       passes);
         }
