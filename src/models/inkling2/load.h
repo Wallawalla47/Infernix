@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace infernix::artifact {
 class Reader;
@@ -25,6 +26,9 @@ public:
     [[nodiscard]] const artifact::MaterializationPlan& materialization() const;
     // Device bytes of the weights, and the tokenizer's public token count.
     [[nodiscard]] std::uint64_t device_bytes() const;
+    // The same bytes by the device allocation a start makes for each (the artifact's arena, the packed BF16 and 8-bit
+    // copies, the draft head, a companion drafter's arena; zeros left out), which take whole driver pages each.
+    [[nodiscard]] std::vector<std::uint64_t> device_allocations() const;
     [[nodiscard]] std::uint32_t public_token_count() const;
     // --vision-offload on: the tower's pinned groups (their block address set at materialization); otherwise empty.
     [[nodiscard]] const std::optional<VisionHostWeights>& vision_host() const;

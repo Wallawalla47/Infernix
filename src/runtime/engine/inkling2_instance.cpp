@@ -648,10 +648,12 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         return inkling2_kv_fit_bytes(s, automatic, headroom, retry, adapter_bytes);
     };
     if (planned != nullptr) {
-        // Engine::plan: the memory a start reads after its weights, so the largest context and the pool are the start's.
+        // Engine::plan: the memory a start reads after its weights (their allocations in whole pages, and the kernel
+        // images), so the largest context and the pool are the start's.
+        const std::vector<std::uint64_t> allocations = plan.device_allocations();
         const std::uint64_t sizing_after =
             planned_free_after_weights(kv_sizing_bytes(vram, automatic, static_cast<std::size_t>(headroom), 0),
-                                       plan.device_bytes(), adapter_bytes);
+                                       planned_start_device_bytes(allocations), adapter_bytes);
         const auto* vision_host        = plan.vision_host() ? &*plan.vision_host() : nullptr;
         planned->max_context = largest_context(options, plan.config(), vision_host, lora_rank, sizing_after, headroom);
         if (options.max_context_auto) {
@@ -679,14 +681,14 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         // --kv-capacity or --max-concurrency that does not fit is refused here, as its start would fail).
         const HostMemorySnapshot host = host_memory_snapshot();
         plan_readings(*planned, device.props.name, vram, host, options);
-        // Against what the pool was sized in (inkling2_kv_fit_bytes, before the weights and adapters).
-        const std::uint64_t free_now = inkling2_kv_fit_bytes(vram, automatic, headroom, 0, 0);
-        const std::uint64_t used     = planned->vram.planned_bytes + headroom;
-        planned->vram.left_bytes     = free_now > used ? free_now - used : 0;
-        if (used > free_now) {
-            plan_refuse(*planned, "the weights, KV cache and workspaces need " + std::to_string(used >> 20U) +
-                                      " MiB with the display headroom, and " + std::to_string(free_now >> 20U) +
-                                      " MiB of VRAM is free");
+        // Against what the pool was sized in, as the start checks it: the memory after the weights' pages and the
+        // adapters (checked against the weights' bytes alone, a plan passed a context the start then refused).
+        const std::uint64_t needed = device_plan.fixed_bytes() + headroom;
+        planned->vram.left_bytes   = sizing_after > needed ? sizing_after - needed : 0;
+        if (needed > sizing_after) {
+            plan_refuse(*planned, "the KV pool, the lanes' state and the workspaces need " +
+                                      std::to_string(needed >> 20U) + " MiB with the display headroom beside the "
+                                      "weights, and " + std::to_string(sizing_after >> 20U) + " MiB of VRAM is free");
         }
         // RAM: the weights the load pins (the vision tower offloaded with --vision-offload on) and the Host tier.
         const std::uint64_t pinned = plan.materialization().pinned_capacity_bytes;

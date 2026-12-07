@@ -22,6 +22,11 @@
 // INFERNIX_TEST_ARTIFACT names the artifact; argv[1] selects speculation (none, mtp, dflash or
 // dflash2, default none; the artifact must hold that drafter). Under speculation a sampled request
 // accepts or rejects against its drafts, so they too must not depend on the other requests.
+// INFERNIX_TEST_LOOP_ADAPTER (a Looped Qwen3.8-27B adapter's directory, --loop-adapter) runs every
+// comparison with the adapter at its own depth: its loop kernels change their order past 64 columns, so
+// the warm prefix (3), which resumes a ~3,000-token prompt, checks that the exact route's resume gives
+// the cold prompt's arithmetic (it never Replays a prompt at another width: held_extent reserves the
+// whole extent).
 namespace {
 
 constexpr std::uint32_t kOutputTokens = 256;
@@ -77,6 +82,9 @@ infernix::EngineOptions exact_options(const std::filesystem::path& artifact,
     }
     options.context_cache.enabled = prefix_cache;
     if (prefix_cache) { options.context_cache.host_capacity_bytes = std::size_t{1} << 30U; }
+    if (const char* loop = std::getenv("INFERNIX_TEST_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
+        options.loop_adapter_path = loop;
+    }
     return options;
 }
 
@@ -152,6 +160,10 @@ int main(int argc, char** argv) {
                 exact_options(artifact, backend, kConcurrency * kContext, true));
             require(engine.load_summary().request_invariant,
                     "the exact route does not report request invariance");
+            if (!exact_options(artifact, backend, 0, false).loop_adapter_path.empty()) {
+                require(!engine.load_summary().loop_adapter.empty(), "the loop adapter was not applied");
+                std::cout << "loop adapter: " << engine.load_summary().loop_adapter << "\n";
+            }
 
             // 1. Each request alone.
             for (std::size_t i = 0; i < texts.size(); ++i) {

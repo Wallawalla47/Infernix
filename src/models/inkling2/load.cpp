@@ -496,6 +496,15 @@ std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes + impl_->packed_bytes + impl_->q8_bytes + impl_->draft_bytes +
            (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
 }
+std::vector<std::uint64_t> LoadPlan::device_allocations() const {
+    std::vector<std::uint64_t> out;
+    for (const std::uint64_t bytes :
+         {impl_->materialization.device_capacity_bytes, impl_->packed_bytes, impl_->q8_bytes, impl_->draft_bytes,
+          impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0}) {
+        if (bytes != 0) { out.push_back(bytes); }
+    }
+    return out;
+}
 std::uint32_t LoadPlan::public_token_count() const { return impl_->resources.public_token_count; }
 const std::optional<VisionHostWeights>& LoadPlan::vision_host() const { return impl_->vision_host; }
 

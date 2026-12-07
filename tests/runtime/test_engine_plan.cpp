@@ -160,6 +160,32 @@ int main() {
         failures += check(EvictableWeightPool::mirror_bytes(10 * kChunk, 0) == 0, "no ladder: no mirror");
     }
 
+    // ---- what a Qwen3.5-family start has taken when it reads free memory: whole 2 MiB pages and one block ----
+    {
+        // The start's measured shortfall against the bytes alone (RTX 5090, 2026-12-06): the official Qwen3.8-27B
+        // NVFP4 (weights and drafter 22,602,414,592 bytes, draft screen 357,580,800) 3,819,008 bytes; with an
+        // --ablate direction of 1,310,720 bytes 4,605,440; with the loop adapter at 3 passes (304,225,280 bytes)
+        // 5,777,920; with a LoRA adapter of 956,301,312 bytes (whole pages) 3,819,008.
+        constexpr std::uint64_t kWeights = 22602414592ULL, kScreen = 357580800ULL;
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 0) == kWeights + kScreen + 3819008ULL,
+                          "the 27B's weights and screen take their pages and one block");
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 1310720ULL) ==
+                              kWeights + kScreen + 1310720ULL + 4605440ULL,
+                          "an ablation direction takes a whole page");
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 304225280ULL) ==
+                              kWeights + kScreen + 304225280ULL + 5777920ULL,
+                          "the loop adapter's storage takes its pages");
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 956301312ULL) ==
+                              kWeights + kScreen + 956301312ULL + 3819008ULL,
+                          "an adapter of whole pages takes no more");
+        failures += check(planned_start_device_bytes(0, 0, 0, 0) == 2ULL << 20, "nothing allocated: the block alone");
+        // Inkling 2 Mini (RTX 5090, 2026-12-07): its arena, packed BF16 and 8-bit copies and draft head took
+        // 19,287,506,944 bytes when the start read free memory, 6,192,664 more than their bytes.
+        const std::uint64_t inkling[] = {18075996392ULL, 694001408ULL, 332665344ULL, 178651136ULL};
+        failures += check(planned_start_device_bytes(inkling) == 19287506944ULL,
+                          "Inkling 2's four allocations take their pages and one block");
+    }
+
     // ---- the RAM totals ----
     {
         EnginePlan plan;

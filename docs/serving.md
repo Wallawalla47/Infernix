@@ -157,8 +157,11 @@ What is exact and what is estimated (`estimated` is always `true`):
   n-gram table) and Qwen3.8-Flash-Next's device plan and expert-frame sizing. Qwen3.8-Flash-Next's
   start makes these checks before it reads any weight, as it refuses a `--fast-path` candidate or
   `--a8-activations` that does not apply, so `fits` is the start's own decision (the plan compiles
-  the chat template as the start's frontend does); its Program then re-plans with the fast paths
-  selected, so its actual frames can differ slightly from `expert_frames`. Both families'
+  the chat template as the start's frontend does) and sizes the Program with the fast paths the
+  start selects. A start's frames still came out 1 to 6 below `expert_frames` (up to 16 MiB of
+  22-26 GiB of frames; Qwen3.8-Flash-Next and the Qwen4-35B-A3B FP8 artifact, RTX 5090,
+  2026-12-06): the plan does not round each upload up to the driver's allocation pages, and loads
+  no kernel image. Both families'
   `expert_frames` leave off the 64 MiB chunk per record-size pool a start keeps free (a GGUF import's
   layers have up to seven). A start reads the CUDA kernel images (about 1.5 GiB of RAM) on a thread of
   its own beside its weight read, after its RAM ledger, which counts them as process growth, as the
@@ -168,10 +171,21 @@ What is exact and what is estimated (`estimated` is always `true`):
   below the driver's free figure; a KV sized past it would be demoted to system memory), less
   the weights' arena the plan did not upload (with `--vision-offload on`, in whole 16 MiB chunks: the
   vision window borrows the evicted ones) and the draft screen and adapter it did not allocate (a start
-  allocates both before it sizes the KV). A start reads it after the upload, which may differ by the
-  driver's allocation granularity; an automatic `kv_tokens` and `kv_bytes` follow from it.
-- The CUDA Graph allowance is the planned one. When a start's graphs need more, an automatic KV
-  capacity retries once with 1 GiB more headroom (fewer KV pages); the plan cannot see that.
+  allocates both before it sizes the KV), each rounded up to the driver's 2 MiB allocation pages,
+  and 2 MiB more for the kernel images the start's first launches load; an automatic `kv_tokens`
+  and `kv_bytes` follow from it. Measured on Qwen3.8-27B and Qwen3.6-35B-A3B (RTX 5090,
+  2026-12-07), that is the free VRAM a start reads, to the byte, with and without the draft screen,
+  a LoRA adapter, a loop adapter or an ablation sidecar. Inkling 2's plan counts its weights the same
+  way (its arena, its packed BF16 and 8-bit copies and its draft head, each in whole pages, and the
+  kernel images' 2 MiB; its adapters come after the start sizes the pool), and checks an explicit
+  `--max-context` or `--kv-capacity` against what is left as the start does: on Inkling 2 Mini
+  (RTX 5090, 2026-12-07) the plan's context and pool were the start's, and the largest explicit
+  context it passed started while 64 tokens more were refused.
+- The CUDA Graph allowance is the planned one. The Qwen3.5 family's grows with each executable's
+  layer visits (a loop adapter's, at `--loop-default-passes`, the depth its graphs run), LoRA
+  sites (a loop adapter's included) and an ablation sidecar's cut lanes. When a start's graphs need
+  more, an automatic KV capacity retries once with 1 GiB more headroom (fewer KV pages); the plan
+  cannot see that.
 - A Qwen3.5 model with offloaded experts (Qwen3.5-122B-A10B) sizes its expert frames from a live
   reading once the Program's allocations exist. The plan takes the weights, the Program's
   reservation less its graph allowance (with the elastic KV region whole, as with every lane's

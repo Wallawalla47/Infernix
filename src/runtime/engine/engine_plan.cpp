@@ -49,6 +49,19 @@ std::size_t planned_free_after_weights(std::size_t free_now, std::uint64_t weigh
     return free_now > taken ? static_cast<std::size_t>(free_now - taken) : 0;
 }
 
+std::uint64_t planned_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept {
+    constexpr std::uint64_t kPage = 2ULL << 20;
+    std::uint64_t bytes           = kPage;
+    for (const std::uint64_t allocation : allocations) { bytes += (allocation + kPage - 1) / kPage * kPage; }
+    return bytes;
+}
+
+std::uint64_t planned_start_device_bytes(std::uint64_t weights_bytes, std::uint64_t screen_bytes,
+                                         std::uint64_t dspine_bytes, std::uint64_t adapter_bytes) noexcept {
+    const std::uint64_t allocations[] = {weights_bytes, screen_bytes, dspine_bytes, adapter_bytes};
+    return planned_start_device_bytes(allocations);
+}
+
 std::uint64_t planned_beside_weights_bytes(const EnginePlanVram& vram) noexcept {
     return vram.draft_screen_bytes.value_or(0) + vram.adapter_bytes.value_or(0);
 }

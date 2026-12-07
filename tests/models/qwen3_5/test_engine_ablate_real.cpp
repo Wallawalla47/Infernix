@@ -18,7 +18,9 @@
 // 3. The decode path is cut: from a one-token prompt, a forced 32-token continuation's log-probabilities move under
 //    a strong cut (alpha 2 on every lane) on the decode path at least half as much as on the prefill path.
 // 4. Exact identities under the strong cut: a repeated request keeps its bits; two lanes give one lane's tokens; each
-//    drafter gives the tokens decoding without it gives (verification is cut as decoding is) and accepts drafts.
+//    drafter gives the tokens decoding without it gives (verification is cut as decoding is) and accepts drafts. Eight
+//    lanes on the default route with every lane cut and the first drafter named: the CUDA graphs fit the KV sizing's
+//    allowance.
 // 5. CausalScoring with a sidecar: the strong cut moves the scored log-probabilities, and a repeated window keeps its
 //    bits.
 // 6. With --lora (dense, INFERNIX_TEST_LORA names a PEFT adapter directory; skipped without it): a negligible cut
@@ -134,6 +136,7 @@ struct Arm {
     std::string drafter; // empty: none
     std::uint32_t lanes = 1;
     bool scoring        = false;
+    bool fast_paths     = false; // the default route (true) instead of the reproducible route
 };
 
 infernix::EngineOptions engine_options(const char* artifact, const Arm& arm) {
@@ -147,7 +150,7 @@ infernix::EngineOptions engine_options(const char* artifact, const Arm& arm) {
     options.max_pending_requests = 2 * arm.lanes + 2;
     options.prefill_chunk        = kChunk;
     options.enable_vision        = false;
-    options.fast_paths           = false; // the reproducible route
+    options.fast_paths           = arm.fast_paths; // false: the reproducible route
     options.ablate_sidecar_path  = arm.sidecar;
     options.lora_path            = arm.lora;
     if (arm.scoring) { options.purpose = infernix::EnginePurpose::CausalScoring; }
@@ -383,6 +386,20 @@ int main(int argc, char** argv) {
                 check(handles[p].wait().generated_token_ids == decoded["strong"][p].tokens,
                       "4. two lanes give one lane's tokens under the strong cut" + at(p));
             }
+        }
+        // Eight lanes on the default route, every lane of every layer cut, with the first drafter named (its
+        // verification executables multiply the graphs' cut nodes): the graphs fit the KV sizing's allowance for them (a
+        // 64-lane cut took 608 MiB against 408 allowed on the 27B before it counted them).
+        {
+            const std::string drafter = argc > 2 ? argv[2] : "";
+            auto engine = start("strong on eight lanes, default route" + (drafter.empty() ? std::string() : ", " + drafter),
+                                {.sidecar = strong, .drafter = drafter, .lanes = 8, .fast_paths = true});
+            const infernix::MemorySummary memory = engine->memory_summary();
+            check(memory.cuda_graph_allowance_bytes != 0 &&
+                      memory.cuda_graph_measured_bytes <= memory.cuda_graph_allowance_bytes,
+                  "4. eight lanes' CUDA graphs with every lane cut fit their allowance (used " +
+                      std::to_string(memory.cuda_graph_measured_bytes) + " of " +
+                      std::to_string(memory.cuda_graph_allowance_bytes) + " bytes)");
         }
         for (int a = 2; a < argc; ++a) {
             const std::string drafter = argv[a];

@@ -465,12 +465,14 @@ void plan_qwen3_5_program(EnginePlan& plan, const EngineOptions& options, const 
         }
     }
     if (offload != nullptr) {
-        // Not yet on the device: the weights and what a start allocates beside them before its frames. On the 122B
-        // that is an --ablate sidecar's direction (12 KiB shared, 576 KiB per layer: under one frame); it takes no
-        // --lora, and its DFlash2 head (hidden size 3072) has no draft screen.
+        // Not yet on the device: the weights and what a start allocates beside them before its frames, in the device
+        // pages they take (planned_start_device_bytes). On the 122B that is an --ablate sidecar's direction (12 KiB
+        // shared, 576 KiB per layer: under one frame); it takes no --lora, and its DFlash2 head (hidden size 3072) has
+        // no draft screen.
         const OffloadedFrames estimate =
             estimate_offloaded_frames(*instance.model, sequence, reservation,
-                                      vram.weights_bytes + planned_beside_weights_bytes(vram),
+                                      planned_start_device_bytes(vram.weights_bytes, vram.draft_screen_bytes.value_or(0),
+                                                                 0, vram.adapter_bytes.value_or(0)),
                                       open_vram_budget_source(device.device, options.vram_past_budget)->query(),
                                       *offload, device);
         vram.expert_frames      = estimate.frames;
@@ -1463,10 +1465,11 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         const std::size_t sizing_now = kv_sizing_bytes(
             vram_now, !expert_ram && kv_policy.mode == KvCapacityMode::Automatic, sizing_headroom, retry_headroom);
         std::size_t free_bytes =
-            plan_only ? planned_free_after_weights(sizing_now, planned_weights,
-                                                   planned_beside_weights + instance->parameters.draft_screen_bytes() +
-                                                       instance->parameters.dspine_head_write_bytes() +
-                                                       instance->parameters.adapter_bytes())
+            plan_only ? planned_free_after_weights(
+                            sizing_now, planned_start_device_bytes(planned_weights + planned_beside_weights,
+                                                                   instance->parameters.draft_screen_bytes(),
+                                                                   instance->parameters.dspine_head_write_bytes(),
+                                                                   instance->parameters.adapter_bytes()))
                       : sizing_now;
         // Other processes' VRAM by NVML, which counts every process (the OS budget does not): its device-wide use
         // less this process's; 0 without NVML. On the RTX 5090 it read ~200 MiB on a quiet card (the desktop
