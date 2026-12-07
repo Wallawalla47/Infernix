@@ -686,9 +686,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         const std::uint64_t needed = device_plan.fixed_bytes() + headroom;
         planned->vram.left_bytes   = sizing_after > needed ? sizing_after - needed : 0;
         if (needed > sizing_after) {
+            // Needed rounded up and free rounded down, so a shortfall under 1 MiB still reads as one.
             plan_refuse(*planned, "the KV pool, the lanes' state and the workspaces need " +
-                                      std::to_string(needed >> 20U) + " MiB with the display headroom beside the "
-                                      "weights, and " + std::to_string(sizing_after >> 20U) + " MiB of VRAM is free");
+                                      std::to_string((needed + (1ULL << 20U) - 1) >> 20U) + " MiB with the display "
+                                      "headroom beside the weights, and " + std::to_string(sizing_after >> 20U) +
+                                      " MiB of VRAM is free");
         }
         // RAM: the weights the load pins (the vision tower offloaded with --vision-offload on) and the Host tier.
         const std::uint64_t pinned = plan.materialization().pinned_capacity_bytes;
@@ -762,7 +764,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
             throw std::runtime_error(
                 "Inkling 2: the KV pool (" + std::to_string(pool_tokens(sized.kv_pages)) + " tokens, " +
                 std::to_string(sized.kv / mib) + " MiB), the lanes' state and the workspaces need " +
-                std::to_string((sized.fixed_bytes() + headroom) / mib) + " MiB with the display headroom beside the " +
+                std::to_string((sized.fixed_bytes() + headroom + mib - 1) / mib) + " MiB with the display headroom beside the " +
                 "weights, and " + std::to_string(free_now / mib) + " MiB of VRAM is free: lower --max-context or " +
                 "--kv-capacity (--max-context auto takes the largest that fits)");
         }
