@@ -417,7 +417,7 @@ support arrived in v0.22 (MoE) and v0.23 (`lm_head`). SGLang 0.5.9 has no
 | Shared expert | Auxiliary stream overlapping router and routed experts | Resident job in the routed kernels (§8.6), no extra stream |
 | MTP | BF16 drafter (4.8 GB); SGLang NEXTN 3/1/4; accept length 2.5-3.3 on 122B/397B | q8/q4 drafter (1.4 GB), Infernix `auto` (§12) |
 | Prefix cache with GDN state | State at block boundaries (vLLM ≈ 2K-token blocks for this model); SGLang `extra_buffer` every 256 tokens | Existing hybrid prefix cache |
-| Expert offload | vLLM: whole-weight UVA only. SGLang Paged Experts: GPU-side LRU, SM float4 gather from pinned host, prefill in waves; rejects NVFP4 and speculation. KTransformers: fixed or frequency placement, CPU experts with **deferral** of the lowest-weight experts to the next layer (inexact, up to 1.45× decode) | Flash-Next's LFRU cache, CPU in-place misses, SM-staged copies, layer-walk prefill (§11, §10). Deferral changes the mathematics and is out of scope, as in the [GLM-5.3](glm5_3-flash-design.md) and [DeepSeek-V4.1](deepseek_v4_1-flash-design.md) designs |
+| Expert offload | vLLM: whole-weight UVA only. SGLang Paged Experts: GPU-side LRU, SM float4 gather from pinned host, prefill in waves; rejects NVFP4 and speculation. KTransformers: fixed or frequency placement, CPU experts with **deferral** of the lowest-weight experts to the next layer (inexact, up to 1.45× decode) | Flash-Next's LFRU cache, CPU in-place misses, SM-staged copies, layer-walk prefill (§11, §10). Deferral changes the mathematics and is out of scope, as in the [GLM-5.3](glm5_3-flash-design.md) design |
 
 Lessons kept:
 

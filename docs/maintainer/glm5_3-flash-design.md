@@ -7,10 +7,10 @@ authorities named in [§24](#24-documentation-and-authority-changes) and this fi
 design reuses the Qwen3.8-Flash-Next work wherever it transfers; that design is cited as
 **FN §x** ([qwen3_8-flash-next-design.md](qwen3_8-flash-next-design.md)).
 
-**Shared pieces come from the DeepSeek-V4.1-Flash track** (owner decision, 2026-10-24): it builds
-the offload extraction with its page pool, the EXL3 codec (K = 2-6) and the `exl3_mul1` expert
-routes first, and this design reuses them ([DeepSeek design](deepseek_v4_1-flash-design.md) §8.2);
-§8.2 and §23 say what that moves.
+**Shared pieces were to come from the DeepSeek-V4.1-Flash track** (owner decision, 2026-10-24): the
+offload extraction with its page pool, the EXL3 codec (K = 2-6) and the `exl3_mul1` expert routes.
+That track was dropped on 2026-12-07 (DeepSeek is left to other engines), so this design would have
+to build them itself; §8.2 and §23 say what they move.
 
 Labels used for numbers: **measured** (on this machine, with the method named), **upstream**
 (read from the reference code, config or artifact metadata), **model** (derived from measured or
