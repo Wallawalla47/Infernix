@@ -208,6 +208,7 @@ export const KNOWN_SWITCHES: ReadonlySet<string> = new Set([
   "--causal-scoring",
   "--greedy",
   "--ngram-native-sessions",
+  "--loop-prompt-split",
   "--use-original-int8-prefill-kernel",
   "--use-original-nvfp4-prefill-kernel",
 ]);
