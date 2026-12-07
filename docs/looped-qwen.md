@@ -168,7 +168,9 @@ revision), adapter v3.1 (`ckpt_200`).
 | `--loop-passes 4` | 1.493789 | +0.20 % | 2,219 tok/s |
 
 The loop does not lower the NLL of reference text (NInfer-all found the same on WikiText); its claimed gain is in
-reasoning. The rates above are the first port's (`632dc8ab`), whose entry and mixers ran their narrow kernels over
+reasoning. On the published NVIDIA artifacts (same corpus and options, 2026-12-07): NVFP4-QAD Exact 1.467186 without the
+adapter, the same total at `--loop-passes 1`, 1.474245 at `T = 3` (+0.48 %, 4,490 against 7,220 tok/s); NInfer's NVFP4
+`.ninfer` 1.470036, the same total at depth 1, 1.478241 at `T = 3` (+0.56 %, 4,050 against 6,550 tok/s). The rates above are the first port's (`632dc8ab`), whose entry and mixers ran their narrow kernels over
 prompt chunks: `T = 3` scored at 0.41 times the base. With the tiled wide products (same day, same corpus):
 
 | Run | Mean NLL | Against the base | Score rate |
@@ -437,6 +439,17 @@ RTX 5090, 2026-12-06, `ckpt_final` of sliderforthewin's release. **Perplexity** 
 | NVIDIA NVFP4 | 0.660406 | not run | 0.744869 | +0.0845 (+12.8 %) |
 | NVIDIA FP4-Local | 0.640639 | not run | 0.721187 | +0.0805 (+12.6 %) |
 | FP8 (69.4 of 112.6 GiB of experts in RAM, the rest read from the model files) | 0.625728 | not run | 0.703697 | +0.0780 (+12.5 %) |
+| NVIDIA NVFP4-QAD (2026-12-07; BF16 n-gram table) | 0.612389 | the base's total to the last digit | 0.688380 | +0.0760 (+12.4 %) |
+| NVIDIA NVFP4-QAD Dense8 (2026-12-07; BF16 n-gram table) | 0.619339 | not run | 0.685576 | +0.0662 (+10.7 %) |
+
+The QAD artifacts' dense shared expert was checked against the bank's job itself: with `--a16-activations` (both
+then 16-bit arithmetic on the same stored codes) and an adapter whose shared-expert `lora_b` are all 1e-30 (the
+adapted visits run the dense route, their updates add nothing visible), `T = 2` gives 0.667358; the same adapter
+without its shared-expert updates (the visits keep the bank's job) 0.666728. The 0.0006 nats between them are not
+zero: both routes sum exactly and round each projection's output once, but the bank's SwiGLU is the canonical
+`silu_c` of the Flash-Next design and the dense route's `silu_mul` rounds differently in its private arithmetic (read
+from the two contracts, not measured apart). A swapped gate and up, a wrong multiplier or a misplaced down matrix
+would move the NLL by far more.
 
 On IQ3_S, `T = 3` gives 0.740979 (+0.0591), alesha-pro's own `ckpt_final` at `T = 2` 0.764325, and a second
 `T = 2` run the same total to the last digit. NInfer measured the same rise on its UD-IQ2_XS artifact with the same
@@ -450,7 +463,9 @@ checkpoint, is the evidence that the updates are wired as trained.
 | `infernix_ops_elementwise_test loop`: `lowrank_project` and `lowrank_expand_add` at the adapter's shapes (2,560 → 10,240/6,144/48 GDN, 12,288/512 attention, 6,144 and 640 → 2,560, the router's 512 FP32 rows), 1 to 515 columns, and width invariance | against the FP64 oracle |
 | `infernix_qwen4_exp_loop_adapter_test` (host, synthetic adapters): sites, gates, scale, the q reorder, and every refusal | pass |
 | served Dense8 (`--reproducible`, `--spec auto`: DFlash2, two lanes) at `T = 2` | each answer the same alone, repeated and beside another request |
-| the QAD shared expert's gate/up split (`infernix_qwen4_exp_loop_adapter_test`) and `rg16_linear` at [640, 2,560] and [2,560, 640] (`infernix_ops_projection_test rg16`) | split exact against an independent decode; projections against the exact oracle |
+| the QAD shared expert's gate/up split (`infernix_qwen4_exp_loop_adapter_test`) and `rg16_linear` at [640, 2,560] and [2,560, 640] (`infernix_ops_projection_test rg16_linear`) | split exact against an independent decode; projections equal to the exact oracle at 1 to 1,024 columns |
+| `--ablate` with the loop (Qwen4-35B-A3B NVFP4, its refusal sidecar, quick corpus, 2026-12-07) | depth 1 with the sidecar gives the sidecar alone's total to the last digit; at `T = 3` the sidecar changes the NLL (1.552423 → 1.545683) and a per-pass sidecar (`[alpha, 0, 0]` on the core) differently (1.545017); the per-pass sidecar without the loop is refused |
+| `--dynamic-ablation on` with the loop (served, `--reproducible`, `T = 3`, two lanes) | requests the gate leaves uncut answer exactly as the loop alone does; a refusal probe is gated (0.603 against a threshold of 0.211) and answers differently, but still refuses, as the same probe does with the sidecar and no loop on that artifact build: whether the cut keeps its effect under the loop is not measured |
 
 **Speed**, one run each, beside an unrelated CPU build: Dense8 served with DFlash2 decoded 119-141 tok/s at
 `T = 2` against 218-231 without the adapter (different texts; 0.61 times, below the 0.75 of the visit count, 64 against
