@@ -144,6 +144,8 @@ public:
 
     // Device bytes besides the frames: the frame tables and the route log.
     [[nodiscard]] static std::uint64_t table_bytes(const ExpertLayout& layout, std::int32_t max_columns) noexcept;
+    // Of table_bytes, the route log's: an allocation of its own (the tables beside it are each under 2 MiB).
+    [[nodiscard]] static std::uint64_t route_bytes(const ExpertLayout& layout, std::int32_t max_columns) noexcept;
     // Frames the cache uses at most: every routed expert but one.
     [[nodiscard]] static std::uint32_t max_frames(const ExpertLayout& layout) noexcept;
     // The average frame's bytes for these strides (the sizing unit of frames(), resize() and the

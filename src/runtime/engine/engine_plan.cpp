@@ -56,6 +56,15 @@ std::uint64_t planned_start_device_bytes(std::span<const std::uint64_t> allocati
     return bytes;
 }
 
+std::uint64_t planned_offload_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept {
+    constexpr std::uint64_t kPage = 2ULL << 20;
+    std::uint64_t bytes           = 2 * kPage; // the kernel images' block and the small allocations' chunk
+    for (const std::uint64_t allocation : allocations) {
+        if (allocation >= kPage) { bytes += (allocation + kPage - 1) / kPage * kPage; }
+    }
+    return bytes;
+}
+
 std::uint64_t planned_start_device_bytes(std::uint64_t weights_bytes, std::uint64_t screen_bytes,
                                          std::uint64_t dspine_bytes, std::uint64_t adapter_bytes) noexcept {
     const std::uint64_t allocations[] = {weights_bytes, screen_bytes, dspine_bytes, adapter_bytes};

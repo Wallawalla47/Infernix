@@ -7688,10 +7688,14 @@ measured results are under "Status" at the end of this section.
   max(256 MiB, 128 MiB + g × min(graph bound, 32)) for the elastic pool (no cap in warning-only
   mode), g = 4 MiB per graph executable until RM0d calibrates it; R_used tracks Infernix's growth after
   sizing, so a runtime grow never spends the reserve.
-- **Fail fast.** `construct_qwen4_exp` evaluates the function with the dense arena and
-  `ProgramImpl::device_plan(options).fixed_bytes` (the single place that computes the constructor's
-  sizes) before `plan_load` reads 64 GiB; a negative result fails with the ledger and the largest
-  contributors, fewer than 2,048 frames warns. Today's silent `frames = 0` goes away.
+- **Fail fast.** `construct_qwen4_exp` evaluates the function with the start's allocations before
+  `plan_load` reads 64 GiB: the dense arena and the Program's sizes from
+  `ProgramImpl::device_plan(options)` (the single place that computes the constructor's sizes; the
+  constructor carves them all from one block, `ProgramDevicePlan::block`), counted as the driver takes
+  them (`planned_offload_start_device_bytes`: whole 2 MiB pages for each allocation of 2 MiB or
+  more, one shared 2 MiB chunk for the smaller ones, 2 MiB for the kernel images); a negative result
+  fails with the ledger and the largest contributors, fewer than 2,048 frames warns. Today's silent
+  `frames = 0` goes away.
 - **Spill guard.** Every startup device allocation step (dense arena, each `device_plan`
   allocation, each frame chunk) must lower device free by at least its size − 32 MiB (and raise
   LOCAL usage, if RM0a shows it counts CUDA). A spill fails startup with the ledger and the

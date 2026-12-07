@@ -1012,27 +1012,42 @@ public:
         d.staging       = static_cast<std::size_t>(d.staging_slots) * d.record_stride;
 
         auto& b     = d.bytes;
+        // Each of the constructor's allocate() calls, once: its bytes, and their place in the block (the constructor
+        // carves them in its own order; the sum does not depend on it).
+        std::uint64_t block = 0;
+        const auto part     = [&block](std::uint64_t bytes) {
+            block += (bytes + kProgramBlockAlignment - 1) / kProgramBlockAlignment * kProgramBlockAlignment;
+            return bytes;
+        };
         b.kv_pages  = d.kv_pages;
-        b.kv        = d.kv_elastic ? kv_mapped_bytes(d, d.kv_base_pages) : d.kv;
+        b.kv_mapped = d.kv_elastic ? kv_mapped_bytes(d, d.kv_base_pages) : 0;
+        b.kv        = d.kv_elastic ? b.kv_mapped : part(d.kv);
         b.kv_max    = d.kv;
-        b.workspace = d.work;
-        b.staging   = d.staging;
-        const std::uint64_t drafter_state = (d.mtp ? d.mtp_column_bytes * lanes * (W + 2) + 2ULL * di * W * lanes : 0) +
-                                            d.dflash_features + d.dflash_ring + d.drafter_pool;
-        b.state   = d.gdn_bytes + d.ple + d.tails + d.window + d.records_bytes + d.ple_records + d.qsa_records + drafter_state;
-        b.drafter = drafter_state + d.mtp_ones + 4ULL * d.mtp_io.words + 4ULL * d.dflash_io.words;
-        b.io = d.io.bytes + d.pair_io + d.logits32 + d.logits16 + 4ULL * d.tree_io.words + 4ULL * lanes + 4ULL * lanes +
-               sizeof(ops::SamplingConfig) * lanes + d.token_counts + 4ULL * d.spec.words + d.mtp_ones +
-               4ULL * d.mtp_io.words + 4ULL * d.dflash_io.words + kGateStatsBytes * lanes +
-               (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
-               (o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) + constraint_bytes(lanes, W) +
-               grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_logits16 +
-               d.score_io + d.score_hidden + d.gate_probe + d.gate_lanes;
-        // A resident residency holds only its tables (no route log or landing frames).
+        b.workspace = part(d.work);
+        b.staging   = part(d.staging);
+        const std::uint64_t mtp_column = d.mtp ? d.mtp_column_bytes * lanes : 0;
+        const std::uint64_t drafter_state =
+            (d.mtp ? part(mtp_column * W) + part(mtp_column) + part(mtp_column) + part(2ULL * di * W * lanes) : 0) +
+            part(d.dflash_features) + part(d.dflash_ring) + part(d.drafter_pool);
+        const std::uint64_t drafter_io = part(d.mtp_ones) + part(4ULL * d.mtp_io.words) + part(4ULL * d.dflash_io.words);
+        b.state   = part(d.gdn_bytes) + part(d.ple) + part(d.tails) + part(d.window) + part(d.records_bytes) +
+                    part(d.ple_records) + part(d.qsa_records) + drafter_state;
+        b.drafter = drafter_state + drafter_io;
+        b.io = part(d.io.bytes) + part(d.pair_io) + part(d.logits32) + part(d.logits16) + part(4ULL * d.tree_io.words) +
+               part(4ULL * lanes) + part(4ULL * lanes) + part(sizeof(ops::SamplingConfig) * lanes) + part(d.token_counts) +
+               part(4ULL * d.spec.words) + drafter_io + part(kGateStatsBytes * lanes) +
+               part(o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
+               part(o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) +
+               part(constraint_bytes(lanes, W)) + part(grammar_mask_bytes(d.token_domain, lanes, W)) +
+               part(d.score_residuals) + part(d.score_logits) + part(d.score_logits16) + part(d.score_io) +
+               part(d.score_hidden) + part(d.gate_probe) + part(d.gate_lanes);
+        // A resident residency holds only its tables (no route log or landing frames); they are its own allocations.
         b.residency            = o.resident_experts ? 4ULL * c.stored_layers() * c.moe.experts
                                                     : ExpertResidency::table_bytes(expert_layout(c), d.columns);
+        b.residency_route      = o.resident_experts ? 0U : ExpertResidency::route_bytes(expert_layout(c), d.columns);
         // The resident mode's Vision encode window (design §15B): an offloaded Program lends its frames instead.
-        b.vision_window        = o.resident_experts ? o.resident_vision_window_bytes : 0U;
+        b.vision_window        = part(o.resident_experts ? o.resident_vision_window_bytes : 0U);
+        b.block                = block;
         b.expert_record_stride = d.record_stride;
         b.expert_tier_list_slots =
             tier_ring_slots(o, d.staging_slots) + HostExpertTier::Options{}.prefetch + HostExpertTier::Options{}.demotion;
@@ -1219,8 +1234,19 @@ public:
         }
     }
 
-    static void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
-        buffer = DeviceBuffer(bytes);
+    // The next `bytes` of the block (a view; the block is freed with the Program); none for 0 bytes, as DeviceBuffer(0).
+    DeviceSpan carve(std::size_t bytes) {
+        if (bytes == 0) { return {}; }
+        const std::uint64_t taken = (bytes + kProgramBlockAlignment - 1) / kProgramBlockAlignment * kProgramBlockAlignment;
+        if (block_carved_ + taken > block_.bytes) {
+            throw std::logic_error("Qwen4Exp: the Program's allocations exceed its device block");
+        }
+        const DeviceSpan span{static_cast<std::byte*>(block_.p) + block_carved_, bytes};
+        block_carved_ += taken;
+        return span;
+    }
+    void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
+        buffer = DeviceBuffer::borrowed(carve(bytes));
         tally += bytes;
     }
 
@@ -1282,6 +1308,7 @@ public:
         SpillGuard guard(*vram_);
         guard.begin();
         std::uint64_t allocated = 0;
+        block_ = DeviceBuffer(plan_.bytes.block);
         // What the step page-locks beside its device allocations (the io images and the expert cache's host tables),
         // which the guard takes off the shared system memory use it reads (SpillGuard::end).
         const std::uint64_t pinned_before = pinned_buffer_bytes();
@@ -1422,7 +1449,7 @@ public:
         if (plan_.drafter_pool > 0) { create_drafter_pool(experts, allocated); }
         work_capacity_ = plan_.work;
         wide_work_     = plan_.wide_work;
-        work_          = std::make_unique<WorkspaceArena>(work_capacity_);
+        work_          = std::make_unique<WorkspaceArena>(carve(work_capacity_));
         allocated += work_capacity_;
         // The wide arena's planner (candidates QG-01), from the parameters alone: the load-time chunk fits below run
         // before the Forward exists. The lossless route keeps its workspace formula.
@@ -1498,7 +1525,7 @@ public:
             if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
         }
         allocated += plan_.bytes.residency;
-        if (allocated != plan_.bytes.fixed_bytes()) {
+        if (allocated != plan_.bytes.fixed_bytes() || block_carved_ != plan_.bytes.block) {
             throw std::logic_error("Qwen4Exp: the Program's device allocations differ from its device plan");
         }
         // The Program's own pinned buffers as they grew in the step, and the residency's (built in it). The drafter
@@ -7640,6 +7667,10 @@ private:
     NgramVolume volume_;
     NgramHash hash_;
     DeviceLayout plan_;
+    // The one device block every allocate() call carves from (ProgramDevicePlan::block), and how much of it is carved;
+    // declared before the buffers and pools that view it, so it is freed after them.
+    DeviceBuffer block_;
+    std::uint64_t block_carved_ = 0;
     std::unique_ptr<VramBudgetSource> vram_;
     VramSizing sizing_;
     std::mutex vram_mutex_; // the control law, the waker and the cache size the monitor reads

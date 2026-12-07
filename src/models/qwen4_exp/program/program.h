@@ -362,11 +362,22 @@ struct ProgramDevicePlan {
     std::uint64_t expert_frame_bytes   = 0; // one average expert frame (the cache's sizing unit)
     std::uint32_t max_frames           = 0; // the most frames the expert cache uses
     std::uint32_t graph_bound          = 0; // CUDA graph executables the Program may instantiate
+    // Where the driver places them: every allocation above but the expert cache's tables and an elastic KV pool is
+    // carved from one block, each at kProgramBlockAlignment (one cudaMalloc, so its 2 MiB pages round them once);
+    // an elastic pool maps `kv_mapped` bytes of whole pages; the expert cache's route log is an allocation of its own
+    // (ExpertResidency::route_bytes; 0 for resident experts) and its other tables are under 2 MiB.
+    std::uint64_t block           = 0;
+    std::uint64_t kv_mapped       = 0;
+    std::uint64_t residency_route = 0;
 
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
         return kv + workspace + staging + state + io + residency + vision_window;
     }
 };
+
+// The alignment of each allocation in a Program's block (ProgramDevicePlan::block): a page, at least what cudaMalloc
+// gives a buffer of its own.
+inline constexpr std::uint64_t kProgramBlockAlignment = 4096;
 
 // N-gram trees: the most root-to-leaf paths (verification rows) one tree round verifies (ProgramOptions::ngram_tree_paths).
 inline constexpr std::uint32_t kNgramTreeMaximumPaths = 3;

@@ -37,10 +37,12 @@
 #include <cstdio>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace infernix::runtime {
 namespace {
@@ -137,30 +139,42 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
             .loop_fixed_depth         = !options.loop_adapter_path.empty()};
 }
 
+std::uint64_t resident_vision_window(const models::qwen4_exp::LoadPlan& plan, std::uint32_t max_context);
+
+// What a start's allocations take of free VRAM before the expert frames (planned_offload_start_device_bytes): those it
+// makes apart before its Program (`beside`: the weights', the 8-bit prompt copies, the adapters'), the Program's block
+// and its expert cache's route log, and an elastic KV pool's mapped pages. Engine::plan, the start's checks and
+// --max-context auto take this, and the start compares it with its own reading.
+std::uint64_t start_device_bytes(std::span<const std::uint64_t> beside, const models::qwen4_exp::ProgramDevicePlan& program) {
+    std::vector<std::uint64_t> allocations(beside.begin(), beside.end());
+    allocations.push_back(program.block);
+    allocations.push_back(program.residency_route);
+    return planned_offload_start_device_bytes(allocations) + program.kv_mapped;
+}
+
 // Engine::plan: the device plan and the VRAM check a start makes before it reads the weights
 // (check_expert_vram), into plan.vram, with the frames the Program sizes from that check less its
 // pools' chunk slack, and the largest --max-context whose device plan still leaves the expert cache
 // room (the check passes) with the other options as given. An explicit KV capacity equal to
-// --max-context (infernix-serve's default without the prefix cache) follows the context. `adapter` is the device
-// memory beside the dense weights (an --ablate sidecar's direction, a --loop-adapter's operands), counted as a start
-// counts it. `elastic`: the expert cache's pool is elastic, so the reserve and headroom are an elastic pool's, as the
-// start's check and the Program's frames take them. Resident experts have no expert cache: the plan reports none
-// (null), as the start sizes none.
-std::uint64_t resident_vision_window(const models::qwen4_exp::LoadPlan& plan, std::uint32_t max_context);
-
+// --max-context (infernix-serve's default without the prefix cache) follows the context. `dense` and `adapter` are
+// the bytes of the dense weights and of what the adapters put beside them (an --ablate sidecar's direction, a
+// --loop-adapter's operands) for the report; `beside` lists those allocations as a start makes them
+// (start_device_bytes). `elastic`: the expert cache's pool is elastic, so the reserve and headroom are an elastic
+// pool's, as the start's check and the Program's frames take them. Resident experts have no expert cache: the plan
+// reports none (null), as the start sizes none.
 void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
                         const models::qwen4_exp::ProgramOptions& program_options, const models::qwen4_exp::LoadPlan& load,
-                        std::uint64_t dense, std::uint64_t adapter, bool elastic, const VramSnapshot& before,
-                        const std::string& label) {
+                        std::uint64_t dense, std::uint64_t adapter, std::span<const std::uint64_t> beside, bool elastic,
+                        const VramSnapshot& before, const std::string& label) {
     const models::qwen4_exp::Config& config = load.config();
     const std::uint32_t public_tokens       = load.public_token_count();
     const auto device_plan = models::qwen4_exp::Program::plan_device(program_options, config, public_tokens);
     const ExpertVramCheck check =
-        size_expert_vram(options, label, before, dense + adapter + device_plan.fixed_bytes(),
+        size_expert_vram(options, label, before, start_device_bytes(beside, device_plan),
                          device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames, elastic,
                          device_contributors(dense, device_plan));
     const std::uint32_t slack = expert_offload::pool_slack_frames(
-        config.text.expert_frame_pools, expert_offload::ExpertResidency::kChunkBytes, device_plan.expert_frame_bytes);
+        config.text.expert_pool_layers.size(), expert_offload::ExpertResidency::kChunkBytes, device_plan.expert_frame_bytes);
     EnginePlanVram& vram           = plan.vram;
     vram.weights_bytes             = dense;
     // The KV at --max-context (an elastic pool starts at device_plan.kv and grows from the expert cache).
@@ -173,12 +187,14 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     vram.headroom_bytes            = check.sizing.headroom;
     std::uint64_t expert_cache     = 0;
     if (!program_options.resident_experts) {
-        vram.expert_frames      = check.sizing.frames > slack ? check.sizing.frames - slack : 0U;
+        // The frames its pools back of the sized less the slack (several pools back a multiple of the layers).
+        vram.expert_frames      = expert_offload::backed_pool_frames(check.sizing.frames > slack ? check.sizing.frames - slack : 0U,
+                                                                     config.text.expert_pool_layers, config.text.moe.experts);
         expert_cache            = static_cast<std::uint64_t>(*vram.expert_frames) * device_plan.expert_frame_bytes;
         vram.expert_cache_bytes = expert_cache;
     }
     if (adapter != 0) { vram.adapter_bytes = adapter; }
-    vram.planned_bytes             = dense + adapter + device_plan.fixed_bytes() + expert_cache;
+    vram.planned_bytes             = start_device_bytes(beside, device_plan) + expert_cache;
     const std::uint64_t used       = vram.planned_bytes + check.sizing.headroom + check.sizing.reserve;
     vram.left_bytes                = before.device_free > used ? before.device_free - used : 0;
     if (!check.refusal.empty()) { plan_refuse(plan, check.refusal); }
@@ -192,7 +208,7 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
         // A resident Program's vision window grows with the context below 32,768 tokens, as the start sizes it.
         if (program_options.resident_experts) { trial.resident_vision_window_bytes = resident_vision_window(load, context); }
         const auto trial_plan = models::qwen4_exp::Program::plan_device(trial, config, public_tokens);
-        return size_expert_vram(options, label, before, dense + adapter + trial_plan.fixed_bytes(),
+        return size_expert_vram(options, label, before, start_device_bytes(beside, trial_plan),
                                 trial_plan.graph_bound, trial_plan.expert_frame_bytes, trial_plan.max_frames, elastic, {})
             .refusal.empty();
     });
@@ -643,6 +659,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
     // Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
                                   (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
+    // The same as the load and the Parameters allocate them, each apart (start_device_bytes): the weights' arena, packed
+    // block and companion arena, the prompt copies, the sidecar's direction, the loop's operands and its shared expert's
+    // planes.
+    std::vector<std::uint64_t> beside = plan.device_allocations();
+    beside.push_back(prompt_q8);
+    if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
+    if (const auto* loop = plan.loop()) {
+        beside.push_back(loop->device_bytes() - loop->shared_split_bytes);
+        beside.push_back(loop->shared_split_bytes);
+    }
     // An offloaded start's expert cache is elastic on a VMM-capable device with the VRAM monitor on (ExpertResidency's
     // arena; the Program's expert_frame_demand): its frames take the elastic pool's graph reserve and display headroom,
     // and the exclusive layout's estimate, the VRAM check and the plan take the same.
@@ -668,15 +694,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         frames_demand.headroom    = options.vram_headroom_bytes;
         frames_demand.elastic     = elastic_frames;
         frames_demand.graphs      = estimate.graph_bound;
-        frames_demand.fixed       = dense + adapter + estimate.fixed_bytes();
+        frames_demand.fixed       = start_device_bytes(beside, estimate);
         frames_demand.frame_bytes = estimate.expert_frame_bytes;
         frames_demand.max_frames  = estimate.max_frames;
         const auto sizing           = expert_offload::size_expert_frames(vram->query(), frames_demand);
-        // The Program's frames: the sizing less its pools' chunk slack.
-        const std::uint32_t slack   = expert_offload::pool_slack_frames(plan.config().text.expert_frame_pools,
-                                                                      expert_offload::ExpertResidency::kChunkBytes,
+        // The Program's frames: the sizing less its pools' chunk slack, as its pools back them.
+        const auto& pools           = plan.config().text.expert_pool_layers;
+        const std::uint32_t slack   = expert_offload::pool_slack_frames(pools.size(), expert_offload::ExpertResidency::kChunkBytes,
                                                                       estimate.expert_frame_bytes);
-        const std::uint64_t frames  = sizing.frames > slack ? sizing.frames - slack : 0U;
+        const std::uint64_t frames  = expert_offload::backed_pool_frames(sizing.frames > slack ? sizing.frames - slack : 0U,
+                                                                         pools, plan.config().text.moe.experts);
         const std::uint64_t keys    = static_cast<std::uint64_t>(plan.config().text.stored_layers()) * plan.config().text.moe.experts;
         // A quarter of the frames is the loan; the shadows also cover the copies decode's swaps hold at that moment
         // (a quarter alone left IQ3_S ~570 loan victims a request without a copy: 2026-10-27, x2_iq3_dec8k), so 5/16.
@@ -905,7 +932,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
             trial.kv_capacity_tokens                = explicit_kv ? options.kv_capacity.explicit_tokens : context;
             trial.resident_vision_window_bytes      = resident_vision_window(plan, context);
             const auto trial_plan = models::qwen4_exp::Program::plan_device(trial, plan.config(), plan.public_token_count());
-            return size_expert_vram(options, label, reading, dense + adapter + trial_plan.fixed_bytes(),
+            return size_expert_vram(options, label, reading, start_device_bytes(beside, trial_plan),
                                     trial_plan.graph_bound, 0, 0, false, device_contributors(dense, trial_plan))
                 .refusal.empty();
         };
@@ -944,7 +971,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
                                                    : models::qwen4_exp::NgramVolume::cache_bytes(table);
         planned_ram.ngram_residency = ngram_in_ram ? NgramResidency::Ram : NgramResidency::Volume;
         plan_ram_totals(*planned, ram.ledger.planned + ram.ledger.expert_ram);
-        plan_device_memory(*planned, options, program_options, plan, dense, adapter, elastic_frames, before, label);
+        plan_device_memory(*planned, options, program_options, plan, dense, adapter, beside, elastic_frames, before, label);
         // A start meets the pinned block's check in the load, after the VRAM check.
         if (std::string shortfall = artifact::pinned_shortfall(plan.materialization(), available_host_memory_bytes());
             !shortfall.empty()) {
@@ -959,13 +986,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         // Resident experts have no frames to size: the check only refuses a card the weights (the banks among them),
         // the Program's allocations, the graph reserve and the headroom do not fit.
         if (ExpertVramCheck check = size_expert_vram(options, label, before,
-                                                     dense + adapter + device_plan.fixed_bytes(), device_plan.graph_bound,
+                                                     start_device_bytes(beside, device_plan), device_plan.graph_bound,
                                                      0, 0, false, device_contributors(dense, device_plan));
             !check.refusal.empty()) {
             throw std::runtime_error(std::move(check.refusal));
         }
     } else {
-        (void)check_expert_vram(options, label, before, dense + adapter + device_plan.fixed_bytes(),
+        (void)check_expert_vram(options, label, before, start_device_bytes(beside, device_plan),
                                 device_plan.graph_bound, device_plan.expert_frame_bytes, device_plan.max_frames,
                                 elastic_frames, device_contributors(dense, device_plan));
     }
@@ -1139,6 +1166,22 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         static_cast<std::uint64_t>(sizing.frames) * device_plan.expert_frame_bytes;
     const VramSnapshot after          = vram->query();
     const std::uint64_t after_startup = after.device_free;
+    {
+        // The forecast Engine::plan and the checks above made (start_device_bytes, from the free VRAM before loading)
+        // against the reading the Program sized its expert frames from (resident experts: the reading now with what
+        // the startup capture of its CUDA graphs took, which the graph allowance counts): a difference is device memory
+        // the forecast does not count, or another program's that came or went.
+        const std::uint64_t used     = start_device_bytes(beside, device_plan);
+        const std::uint64_t forecast = before.device_free > used ? before.device_free - used : 0;
+        const std::uint64_t reading =
+            resident_experts ? after.device_free + instance->program->memory_summary().cuda_graph_measured_bytes
+                             : sizing.snapshot.device_free;
+        report(options, DiagnosticLevel::Debug,
+               "VRAM forecast: " + std::to_string(forecast) + " bytes free once the Program's allocations are made, " +
+                   std::to_string(reading) + " read (" +
+                   (reading >= forecast ? "+" + std::to_string(reading - forecast) : "-" + std::to_string(forecast - reading)) +
+                   ")");
+    }
     {
         const char* display = before.display == DisplayState::Headless   ? "no display"
                               : before.display == DisplayState::Attached ? "display attached"

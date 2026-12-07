@@ -194,10 +194,40 @@ VramSizing size_expert_frames(const VramSnapshot& snapshot, const VramDemand& de
     return out;
 }
 
-std::size_t frame_pools(std::span<const std::uint64_t> strides) {
-    std::vector<std::uint64_t> distinct(strides.begin(), strides.end());
-    std::sort(distinct.begin(), distinct.end());
-    return static_cast<std::size_t>(std::unique(distinct.begin(), distinct.end()) - distinct.begin());
+std::vector<std::uint32_t> frame_pool_layers(std::span<const std::uint64_t> strides) {
+    std::map<std::uint64_t, std::uint32_t> layers_of; // stride -> its layers, as ExpertResidency groups them
+    for (const std::uint64_t stride : strides) { ++layers_of[stride]; }
+    std::vector<std::uint32_t> out;
+    out.reserve(layers_of.size());
+    for (const auto& [stride, layers] : layers_of) { out.push_back(layers); }
+    return out;
+}
+
+std::vector<std::uint32_t> split_pool_frames(std::uint32_t frames, std::span<const std::uint32_t> pool_layers,
+                                             std::span<const std::uint32_t> limits) {
+    if (pool_layers.size() != limits.size()) { throw std::invalid_argument("expert pools: one limit per pool"); }
+    std::vector<std::uint32_t> out(pool_layers.size());
+    if (pool_layers.size() == 1) {
+        out[0] = std::min(frames, limits[0]);
+        return out;
+    }
+    // Every layer the same count: frames / layers average frames (the pools' bytes then sum to about frames x the
+    // average frame).
+    std::uint64_t layers = 0;
+    for (const std::uint32_t n : pool_layers) { layers += n; }
+    const std::uint64_t per_layer = layers != 0 ? frames / layers : 0;
+    for (std::size_t p = 0; p < pool_layers.size(); ++p) {
+        out[p] = static_cast<std::uint32_t>(std::min<std::uint64_t>(per_layer * pool_layers[p], limits[p]));
+    }
+    return out;
+}
+
+std::uint32_t backed_pool_frames(std::uint32_t frames, std::span<const std::uint32_t> pool_layers, std::uint32_t experts) {
+    std::vector<std::uint32_t> limits(pool_layers.size());
+    for (std::size_t p = 0; p < pool_layers.size(); ++p) { limits[p] = pool_layers[p] * experts - 1; }
+    std::uint64_t backed = 0;
+    for (const std::uint32_t n : split_pool_frames(frames, pool_layers, limits)) { backed += n; }
+    return static_cast<std::uint32_t>(backed);
 }
 
 std::uint32_t pool_slack_frames(std::size_t pools, std::uint64_t chunk_bytes, std::uint64_t frame_bytes) noexcept {

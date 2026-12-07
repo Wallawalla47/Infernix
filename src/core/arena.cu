@@ -62,22 +62,35 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     p = ptr;
 }
 
-DeviceBuffer::~DeviceBuffer() { free_device(p); }
+DeviceBuffer::~DeviceBuffer() {
+    if (owns_) { free_device(p); }
+}
 
-DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept : p(other.p), bytes(other.bytes) {
+DeviceBuffer DeviceBuffer::borrowed(DeviceSpan span) noexcept {
+    DeviceBuffer view;
+    view.p     = span.data;
+    view.bytes = span.bytes;
+    view.owns_ = false;
+    return view;
+}
+
+DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept : p(other.p), bytes(other.bytes), owns_(other.owns_) {
     other.p     = nullptr;
     other.bytes = 0;
+    other.owns_ = true;
 }
 
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this == &other) { return *this; }
 
-    free_device(p);
+    if (owns_) { free_device(p); }
     p     = other.p;
     bytes = other.bytes;
+    owns_ = other.owns_;
 
     other.p     = nullptr;
     other.bytes = 0;
+    other.owns_ = true;
     return *this;
 }
 

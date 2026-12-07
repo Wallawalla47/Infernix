@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace infernix::artifact {
 class Reader;
@@ -31,6 +32,9 @@ public:
     [[nodiscard]] std::uint64_t pinned_other_bytes() const;
     // Device bytes of the dense weights, and the tokenizer's public token count.
     [[nodiscard]] std::uint64_t device_bytes() const;
+    // The same bytes as the load allocates them, each apart: the artifact's device arena, the packed bf16_p12 block
+    // (an upper bound: its escapes depend on the weights) and the DFlash2 companion's arena (absent ones omitted).
+    [[nodiscard]] std::vector<std::uint64_t> device_allocations() const;
     // Device bytes of the attention parents' 8-bit prompt copies the load makes beside the weights (LoadOptions::
     // prompt_q8 on an artifact with Q8 GDN projections: execution::Parameters' prompt_q8), so a plan counts them.
     [[nodiscard]] std::uint64_t prompt_q8_bytes() const;
