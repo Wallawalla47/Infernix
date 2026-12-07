@@ -1323,6 +1323,24 @@ void run_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf
         prologue_check(odd, call, flagged, "full bf16p: a key row with no packed form (emulation)");
     }
     fu.exact(one_fused.vring.data(), got.vring.data(), got.vring.size());
+    // Fused groups of 6, 7 and 8 columns (8 is the fused kernel's widest group: a unit's 3 heads x 8 columns = 24 rows),
+    // lane 1's first columns alone: the same bits as the prologue kernel.
+    for (const int n : {6, 7, 8}) {
+        std::vector<int> group;
+        for (int t = 0; t < T && static_cast<int>(group.size()) < n; ++t) {
+            if (call.lane[t] == 1) { group.push_back(t); }
+        }
+        reset_state(p, d);
+        const Outputs plain_n = run(p, call, group, d);
+        reset_state(p, d);
+        const Outputs fused_n = run(p, call, group, d, true);
+        fu.exact(fused_n.out.data(), plain_n.out.data(), plain_n.out.size());
+        fu.exact(fused_n.q.data(), plain_n.q.data(), plain_n.q.size());
+        fu.exact(fused_n.r.data(), plain_n.r.data(), plain_n.r.size());
+        same_pools(fu, fused_n, plain_n);
+        fu.exact(fused_n.kring.data(), plain_n.kring.data(), plain_n.kring.size());
+        fu.exact(fused_n.vring.data(), plain_n.vring.data(), plain_n.vring.size());
+    }
     fu.report();
 
     for (void* x : {static_cast<void*>(d.q), static_cast<void*>(d.r), static_cast<void*>(d.k), static_cast<void*>(d.v),

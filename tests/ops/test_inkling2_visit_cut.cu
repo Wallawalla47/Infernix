@@ -449,7 +449,7 @@ void lane_case(bool boundary, std::uint32_t seed, int per_lane = 3) {
 
 INFERNIX_OP_TEST(inkling2_visit_cut) {
     std::uint32_t seed = 20261124;
-    for (const int T : {1, 3, 17, 300}) { // 300: the lean wide kernels (kNarrowColumns is 256)
+    for (const int T : {1, 3, 17, 256, 257, 300}) { // 257 and 300: the lean wide kernels (kNarrowColumns is 256)
         mlp_case(T, true, seed++);
         mlp_case(T, false, seed++);
         tail_case(T, seed++);

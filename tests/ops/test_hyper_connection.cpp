@@ -949,7 +949,9 @@ void combine_mix_identity(cudaStream_t stream) {
         if (form == PrefillForm::Q8) { route_sets.push_back(infernix::ops::LinearRoutes::Q8Int8); }
         constexpr auto policy        = infernix::ops::LinearPolicy::A16Only;
         const infernix::Weight* rows = q.split && inject ? &q.rows->weight : nullptr;
-        for (const int T : {2, 37, 97, 300, 4096}) {
+        // 9-17: the decode-sized calls either side of the fused mix route's 16 columns keep the separate Ops; 96 / 97:
+        // the fold's own boundary.
+        for (const int T : {2, 9, 13, 16, 17, 37, 96, 97, 300, 4096}) {
             const std::string name = std::string(form == PrefillForm::Q8 ? "q8" : form == PrefillForm::Bf16 ? "bf16" : "split") +
                                      " T=" + std::to_string(T);
             const bool served = infernix::ops::hyper_connection_combine_mix_supported(q.p.down_w, rows, q.p.up_w, policy, kS,

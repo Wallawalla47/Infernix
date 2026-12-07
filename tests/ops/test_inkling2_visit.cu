@@ -1192,6 +1192,12 @@ INFERNIX_OP_TEST(inkling2_visit) {
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 300 columns", 52, false, false, 300, true);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16 from scales, 300 columns", 53, true, false, 300, true);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8 from scales, 300 columns", 54, false, true, 300, true);
+    // Either side of the split: 256 columns is the widest call the narrow forms take, 257 the narrowest wide call.
+    mlp_case({"mlp_entry NVFP4, 2 blocks, 256 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 38, 256);
+    mlp_case({"mlp_entry NVFP4, 2 blocks, 257 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 39, 257);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 256 columns", 55, false, false, 256);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 257 columns", 56, false, false, 257);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 257 columns", 57, false, false, 257, true);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16", 45, true);
     mlp_case({"mlp_entry NVFP4 A8, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix, false, true}, 35);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8", 46, false, true);
