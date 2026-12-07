@@ -30,4 +30,13 @@ namespace infernix::ops {
  */
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream, DeviceFault fault = {});
 
+/**
+ * embedding() of a BF16_P12 P12Rows table on at most `ctas` CTAs (each looping over tokens), for a gather enqueued
+ * beside other work (a prompt's next call embedded on a side stream while the current call runs): from a table in
+ * pinned host memory it holds a few SMs on PCIe reads instead of the whole GPU. The same output bits as embedding();
+ * `ids` may be in pinned host memory. `ctas` >= 1.
+ */
+void embedding_beside(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream, std::int32_t ctas,
+                      DeviceFault fault = {});
+
 } // namespace infernix::ops

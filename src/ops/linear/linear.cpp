@@ -260,18 +260,32 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
     dispatch_linear(x, w, out, policy, routes, &workspace, stream);
 }
 
-bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, LinearPolicy policy) noexcept {
+namespace {
+
+// [9856,2048] on linear()'s q8-dual-int8 / Q8 int8 route (dispatch_linear's condition, a workspace given).
+bool qsa_group_9856_dual(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept {
+    const int limbs = detail::q8_dual_int8_limbs(routes);
+    return w.qtype == QType::Q8_G32_FP16 && w.n == 9856 && w.k == 2048 && limbs != 0 && !column_invariant(policy) &&
+           detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs);
+}
+
+} // namespace
+
+bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, LinearPolicy policy,
+                                LinearRoutes routes) noexcept {
     const bool q8    = w.qtype == QType::Q8_G32_FP16;
     const bool mxfp8 = w.qtype == QType::FP8_E4M3FN_G32_E8M0;
+    const bool wide  = w.n == 13952 && w.k == 2560;
     // Q8 under A16ColumnInvariant takes its own SIMT route in linear(), which has no segmented form.
-    if (w.n != 13952 || w.k != 2560 || !(q8 || mxfp8) || (q8 && column_invariant(policy)) ||
-        !valid_linear_policy(policy) || parts == nullptr) {
+    if (!(wide || qsa_group_9856_dual(w, policy, routes)) || !(q8 || mxfp8) || (q8 && column_invariant(policy)) ||
+        !valid_linear_policy(policy) || !valid_linear_routes(routes) || parts == nullptr) {
         return false;
     }
+    const std::int32_t* rows = wide ? detail::kQsaGroupRows : detail::kQsaGroupRows9856;
     for (std::int32_t i = 0; i < kQsaGroupSegments; ++i) {
         const Tensor* part = parts[i];
         if (part == nullptr || part->dtype != DType::BF16 || part->data == nullptr || !part->is_contiguous() ||
-            part->ne[0] != detail::kQsaGroupRows[i] || part->ne[1] != parts[0]->ne[1] || part->ne[2] != 1 ||
+            part->ne[0] != rows[i] || part->ne[1] != parts[0]->ne[1] || part->ne[2] != 1 ||
             part->ne[3] != 1 ||
             reinterpret_cast<std::uintptr_t>(part->data) % 16 != 0) {
             return false;
@@ -282,7 +296,7 @@ bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, Lin
 
 void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, LinearPolicy policy,
                       WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes) {
-    if (!linear_qsa_group_supported(w, parts, policy) || !valid_linear_routes(routes) || x.dtype != DType::BF16 ||
+    if (!linear_qsa_group_supported(w, parts, policy, routes) || x.dtype != DType::BF16 ||
         !x.is_contiguous() || x.ne[0] != w.k || x.ne[1] != parts[0]->ne[1] || x.ne[1] <= 0 || x.ne[2] != 1 ||
         x.ne[3] != 1 || !aligned_to(x.data, 16)) {
         throw std::invalid_argument("linear_qsa_group: unsupported weight, segments or input");
@@ -297,7 +311,11 @@ void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, Li
     }
     detail::QsaGroupParts out{};
     for (std::int32_t i = 0; i < kQsaGroupSegments; ++i) { out.data[i] = static_cast<__nv_bfloat16*>(parts[i]->data); }
-    if (w.qtype == QType::Q8_G32_FP16) {
+    if (w.n == 9856) {
+        // linear()'s q8-dual-int8 / Q8 int8 route into the six segments (the output map changes only where a value
+        // is stored).
+        detail::q8_dual_int8_qsa_group(x, w, out, detail::q8_dual_int8_limbs(routes), workspace, stream);
+    } else if (w.qtype == QType::Q8_G32_FP16) {
         detail::q8_qsa_group(x, w, out, stream);
     } else {
         (void)detail::validate_mxfp8_weight(w, "linear_qsa_group");

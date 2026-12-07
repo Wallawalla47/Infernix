@@ -328,16 +328,18 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
 /**
- * The QSA group projection of Qwen3.8-Flash-Next, `[13952,2560]` (query 6,144, gate 6,144, key 512,
- * value 512, index query 512 and index key 128 rows), with each row segment written to its own
- * contiguous BF16 `[rows, T]` tensor: the bits linear() writes to those rows under the same policy and
- * routes. Registered for Q8_G32_FP16 (Dense8) and FP8_E4M3FN_G32_E8M0 (FP4-Local) weights;
- * linear_qsa_group_supported() says whether a weight and segment layout has it (else a caller splits
- * linear()'s output). Its workspace is linear_workspace_capacity_bytes() of `[13952,2560]`.
+ * The QSA group projection, with each row segment (query, gate, key, value, index query, index key) written to its
+ * own contiguous BF16 `[rows, T]` tensor: the bits linear() writes to those rows under the same policy and routes.
+ * Registered for Qwen3.8-Flash-Next's `[13952,2560]` (6,144, 6,144, 512, 512, 512 and 128 rows) on Q8_G32_FP16
+ * (Dense8) and FP8_E4M3FN_G32_E8M0 (FP4-Local) weights, and for Qwen4-35B-A3B's `[9856,2048]` (4,096, 4,096, 512,
+ * 512, 512 and 128 rows) on Q8_G32_FP16 where `routes` takes linear()'s q8-dual-int8 / Q8 int8 route (its prompt
+ * copy under the 8-bit dense route). linear_qsa_group_supported() says whether a weight, segment layout, policy and
+ * routes have it (else a caller splits linear()'s output). Its workspace is linear_workspace_capacity_bytes() of the
+ * parent problem.
  */
 inline constexpr std::int32_t kQsaGroupSegments = 6;
-[[nodiscard]] bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts,
-                                              LinearPolicy policy) noexcept;
+[[nodiscard]] bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, LinearPolicy policy,
+                                              LinearRoutes routes = LinearRoutes::Exact) noexcept;
 void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, LinearPolicy policy,
                       WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 

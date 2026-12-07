@@ -64,6 +64,15 @@ void plan_refuse(EnginePlan& plan, std::string refusal);
 // start (LoadPlan::device_allocations; its adapters come later, with the Parameters, and both sides subtract their
 // bytes) took 6,192,664 bytes more than its weights' bytes on the RTX 5090 (2026-12-07), which this counts.
 [[nodiscard]] std::uint64_t planned_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept;
+// Qwen4Exp: the device memory a start has taken when its Program sizes the expert frames (or, with resident experts,
+// once its Program is built), from the allocations it made apart (the weights' arena, packed block and companion
+// arena, the 8-bit prompt copies, the adapters' storage, the Program's block, the expert cache's route log). The
+// driver's rule (measured on the RTX 5090 under Windows and WSL2 Linux, 2026-12-07, every allocation of six starts:
+// FP8 Qwen4-35B-A3B with and without --ablate, three Flash-Next artifacts, 2 and 8 lanes): one of 2 MiB or more takes
+// whole 2 MiB pages; smaller ones share 2 MiB chunks, one chunk for all of a start's (its expert scale tables, the
+// expert cache's tables, a sidecar's direction, the CPU service's counters: under 1 MiB together), counted whether
+// `allocations` lists any or not; the kernel images take one 2 MiB block more.
+[[nodiscard]] std::uint64_t planned_offload_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept;
 
 // The device memory beside the weights' arena a plan counts in planned_bytes: the draft screen and the adapter
 // (EnginePlanVram::draft_screen_bytes, adapter_bytes).

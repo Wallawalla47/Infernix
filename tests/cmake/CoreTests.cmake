@@ -157,7 +157,8 @@ add_test(NAME infernix_cuda_stack_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_stack.py)
 # Register spills and local arrays: no kernel of the server may use more per-thread stack or local
 # memory, or hold more local stores and loads (SASS STL, LDL) in its code, than
-# tools/cuda_stack/cuda_stack_allowlist.json records.
+# the platform's list records (tools/cuda_stack/cuda_stack_allowlist.json on Windows,
+# tools/cuda_stack/cuda_stack_allowlist_linux.json on Linux).
 if(TARGET infernix-serve)
   add_test(NAME infernix_cuda_stack_check
     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_cuda_stack.py check

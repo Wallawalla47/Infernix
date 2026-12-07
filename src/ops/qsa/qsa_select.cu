@@ -8,6 +8,7 @@
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/pdl.cuh"
+#include "ops/common/mma.cuh"
 #include "ops/common/score_id_order.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -263,102 +264,67 @@ __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
     pdl::trigger_dependents();
 }
 
-// --------------------------------------------------------------------------- wide-row scoring
+// --------------------------------------------------------------------------- wide rows: the screen
+//
+// Prompt rows (width >= kWideMinWidth) score every block on the tensor cores, A(t, b) = scale * sum_h relu(acc_h),
+// acc_h the BF16 m16n8k16 MMA dot of index_q_h(t) and block b's pooled key accumulated in FP32 (any order), and the
+// selection decides by the exact FP32 scores S of the blocks A cannot place (select_screened): the ids and counts are
+// the exact selection's, bit for bit. (infernix_qsa_attention_bench --select-only, W 4,096, RTX 5090, 2026-12-07: a
+// call at 32K / 64K / 128K context 983 / 2,141 / 4,341 us with the FP32 register-tiled exact scores it replaced, 482 /
+// 850 / 1,516 us screened; 8K equal. Qwen4-35B-A3B ~120K-token prompts +7.3 % prefill.)
+//
+// The bound |A - S| <= e(t) = kScreenError * scale * Q(t) * K + kScreenFloor, Q(t) = sum_h |q_h(t)|_2, K the largest
+// |k_b|_2 the row's columns see (qsa_key_norm_kernel). Both dots sum the same products, each exact in FP32 (BF16 x
+// BF16). S's chain (4 terms a lane, then the 5-level butterfly) errs by at most gamma_9 sum|p| (u = 2^-24); the MMA's
+// 8 k-steps each add 16 products to its accumulator, a step erring by at most 17 x 2^-23 of its operands' magnitude
+// sum (at most sum|p|) if the tensor core keeps at least 24 significant bits when it aligns them: 136 x 2^-23 sum|p|
+// < 2^-15.9 sum|p| in all, and sum|p| <= |q_h| |k| (Cauchy-Schwarz). ReLU is 1-Lipschitz; the head sums and the
+// scale multiply round in both (at most 5 u each of at most scale sum_h |q_h| |k|): |A - S| < 2^-15.5 scale Q K.
+// kScreenError = 2^-12 keeps 11x of that; kScreenFloor covers subnormal products flushed (at most 128 x 2^-126 a dot).
+constexpr int kWideMinWidth    = 2 * kScoreTileColumns; // rows this narrow keep qsa_score_kernel
+constexpr int kScreenPairs     = 2;   // tiles a CTA: each key tile read once for 128 query rows (as NInfer's indexer)
+constexpr int kScreenThreads   = 128 * kScreenPairs; // warps 4g .. 4g + 3 score tile g, warp w columns 4w .. 4w + 3
+constexpr int kScreenKeys      = 64;  // blocks per key tile
+constexpr int kScreenRows      = kScoreTileColumns * kScoreHeadSlots; // 64 query rows (column, head) a tile
+constexpr int kScreenStages    = 2;
+constexpr int kScreenCtasPerSm = 2;
+// The tiles' queries, whose space the key stages reuse once the A fragments are in registers (32 KiB).
+constexpr std::size_t kScreenSharedBytes =
+    sizeof(bf16) * kIndexDim *
+    static_cast<std::size_t>(std::max(kScreenPairs * kScreenRows, kScreenStages * kScreenKeys));
+// (One tile a CTA, 48 KiB with the stages beside the queries, measured 1,921 us at 128K against 1,554 for two.)
+constexpr int kScreenNormSlices = 128;      // qsa_key_norm_kernel CTAs a row
+constexpr float kScreenError    = 0x1p-12F;
+constexpr float kScreenFloor    = 0x1p-96F;
+static_assert(kScreenThreads / 32 * 4 == kScoreTileColumns * kScreenPairs, "four warps a tile, four columns a warp");
 
-// Prompt rows (width >= kWideMinWidth): the same scores as qsa_score_kernel, register-tiled for
-// the FP32 pipes instead of shuffles. A thread owns one column's four head dots against two
-// blocks (8 dots). It forms each dot's 32 lane partials itself, the chain over j from 0 exactly as
-// lane l would, and adds them in the butterfly's tree: the partial of lane l pairs with lane
-// l ^ 16 first, then the pairs at offset 8, 4, 2 and 1. Taking the leaves in bit-reversed lane
-// order turns that tree into a binary counter, so a six-entry stack per dot holds every open
-// subtree. FP32 addition is commutative, so each sum is bitwise the butterfly's.
-// A CTA scores a 16-column row tile against key tiles of 32 blocks; the next key tile travels in
-// registers while the current one is scored. Queries are staged as FP32 (rows of 32 float4 lanes plus
-// one pad), keys as BF16 in the same lane order (rows of 32 four-element lanes plus one pad), widened
-// to FP32 where they are used (exactly the values the FP32 staging held). Two CTAs fit an SM (42 KiB
-// of shared memory and at most 128 registers per thread each): the kernel is latency-bound on its
-// dependent adds, and 16 warps per SM hide twice what 8 did.
-constexpr int kWideThreads      = 256;
-constexpr int kWideCtasPerSm    = 2;
-constexpr int kWideBlocks       = 32;                    // blocks per key tile
-constexpr int kWideLaneBlocks   = 8;                     // consecutive blocks across a warp's lanes
-constexpr int kWideThreadBlocks = 2;                     // a thread's blocks: g + 8 i, i = 0..1
-constexpr int kWideRow          = 32 + 1;                // lanes per staged row (one pad)
-constexpr int kWideMinWidth     = 2 * kScoreTileColumns; // rows this narrow keep qsa_score_kernel
-constexpr int kWideStack        = 6;                     // open subtrees per dot, plus the new leaf
-constexpr std::size_t kWideQueryFloat4 = static_cast<std::size_t>(kScoreHeadSlots) * kScoreTileColumns * kWideRow;
-constexpr std::size_t kWideKeyLanes    = static_cast<std::size_t>(kWideBlocks) * kWideRow; // uint2: 4 BF16 each
-constexpr std::size_t kWideSharedBytes = sizeof(float4) * kWideQueryFloat4 + sizeof(uint2) * kWideKeyLanes;
-static_assert(kWideThreads == kScoreTileColumns * kWideBlocks / kWideThreadBlocks, "one thread per 2 blocks");
-static_assert(kWideThreads * 16 == kWideBlocks * kIndexDim, "a thread loads 16 BF16 of one block's key");
+__device__ __forceinline__ int screen_swizzle(int row, int d) { return d ^ ((row & 7) << 3); }
 
-__host__ __device__ constexpr int bit_reverse5(int i) {
-    return ((i & 1) << 4) | ((i & 2) << 2) | (i & 4) | ((i & 8) >> 2) | ((i & 16) >> 4);
-}
-__host__ __device__ constexpr int popcount5(int i) {
-    return (i & 1) + ((i >> 1) & 1) + ((i >> 2) & 1) + ((i >> 3) & 1) + ((i >> 4) & 1);
-}
-__host__ __device__ constexpr int trailing_zeros(int n) {
-    int count = 0;
-    while (count < 6 && (n & 1) == 0) {
-        n >>= 1;
-        ++count;
-    }
-    return count;
-}
+// Element i (0 or the last) of a one- or two-element array, without a dynamic index (which puts it in local memory).
+template <int N>
+__device__ __forceinline__ int pick(const int (&a)[N], int i) { return N == 1 || i == 0 ? a[0] : a[N - 1]; }
 
-using WideStacks = float[kScoreHeadSlots][kWideThreadBlocks][kWideStack];
-
-// Four BF16 (lane l's elements l + 32 j, j = 0..3) as FP32, exactly.
-__device__ __forceinline__ float4 widen_lane(uint2 raw) {
-    return make_float4(__uint_as_float(raw.x << 16), __uint_as_float(raw.x & 0xFFFF0000U), __uint_as_float(raw.y << 16),
-                       __uint_as_float(raw.y & 0xFFFF0000U));
+// Block b's pooled key: 128 contiguous BF16 (its R tokens share a page: the wide route's condition).
+__device__ __forceinline__ const bf16* screen_key(const bf16* pooled, const QsaPageSpaces& spaces,
+                                                  const std::int32_t* table, int ratio, int b) {
+    const int slot_width = kIndexDim / ratio;
+    int local;
+    const bf16* plane = qsa_pooled_plane(spaces, pooled, table[(ratio * b) >> kPagedKVPageShift], local);
+    return plane + static_cast<std::int64_t>(slot_width) * kPagedKVPageSize * local +
+           static_cast<std::int64_t>(slot_width) * ((ratio * b) & kPagedKVPageMask);
 }
 
-// Leaf I (in bit-reversed order: lane l = bit_reverse5(I)) of all 8 dots, pushed and folded.
-template <int I>
-__device__ __forceinline__ void wide_leaves(const float4* __restrict__ query, const uint2* __restrict__ key,
-                                            WideStacks& stack) {
-    if constexpr (I < 32) {
-        constexpr int l      = bit_reverse5(I);
-        constexpr int depth  = popcount5(I);         // open subtrees before this leaf
-        constexpr int merges = trailing_zeros(I + 1); // subtrees this leaf completes
-        float4 q[kScoreHeadSlots], k[kWideThreadBlocks];
-#pragma unroll
-        for (int h = 0; h < kScoreHeadSlots; ++h) { q[h] = query[h * kScoreTileColumns * kWideRow + l]; }
-#pragma unroll
-        for (int i = 0; i < kWideThreadBlocks; ++i) { k[i] = widen_lane(key[i * kWideLaneBlocks * kWideRow + l]); }
-#pragma unroll
-        for (int h = 0; h < kScoreHeadSlots; ++h) {
-#pragma unroll
-            for (int i = 0; i < kWideThreadBlocks; ++i) {
-                // Lane l's partial, as qsa_score_kernel forms it.
-                float dot = 0.0F;
-                dot += q[h].x * k[i].x;
-                dot += q[h].y * k[i].y;
-                dot += q[h].z * k[i].z;
-                dot += q[h].w * k[i].w;
-                stack[h][i][depth] = dot;
-#pragma unroll
-                for (int m = 0; m < merges; ++m) {
-                    stack[h][i][depth - 1 - m] = stack[h][i][depth - 1 - m] + stack[h][i][depth - m];
-                }
-            }
-        }
-        wide_leaves<I + 1>(query, key, stack);
-    }
-}
-
-// Grid (CTAs per tile, tiles), kWideThreads threads, kWideSharedBytes of dynamic shared memory.
-// Warp w scores columns 4 (w % 4) .. + 3 (lane / 8) against blocks 16 (w / 4) + lane % 8 + 8 i of
-// each key tile. Arguments as qsa_score_kernel's.
-__global__ void __launch_bounds__(kWideThreads, kWideCtasPerSm)
-    qsa_score_wide_kernel(const bf16* __restrict__ index_q, int index_heads, const bf16* __restrict__ pooled,
-                          const std::int32_t* __restrict__ tables, int table_stride,
-                          const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
-                          int width, int ratio, int top_blocks, int group_begin, const ScoreTiles tiles,
-                          float* __restrict__ scores, int score_stride, std::uint32_t* __restrict__ clear,
-                          int clear_words, QsaPageSpaces spaces) {
+// Grid (CTAs per tile pair, ceil(tiles / kScreenPairs)), kScreenThreads threads, kScreenSharedBytes. Warps
+// 4g .. 4g + 3 score tile kScreenPairs y + g, reading each key tile once for both tiles; two tiles of different rows
+// take one pass each over their own keys. `clear` / `clear_words`: the group's selection state, zeroed across the grid.
+__global__ void __launch_bounds__(kScreenThreads, kScreenCtasPerSm)
+    qsa_screen_kernel(const bf16* __restrict__ index_q, int index_heads, const bf16* __restrict__ pooled,
+                      const std::int32_t* __restrict__ tables, int table_stride,
+                      const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
+                      int width, int ratio, int top_blocks, int group_begin, const ScoreTiles tiles,
+                      float* __restrict__ scores, int score_stride, std::uint32_t* __restrict__ clear,
+                      int clear_words, QsaPageSpaces spaces) {
+    constexpr int kRows = kScreenRows * kScreenPairs;
     pdl::enter_streaming();
     const int tid = static_cast<int>(threadIdx.x);
     if (clear != nullptr) {
@@ -366,103 +332,204 @@ __global__ void __launch_bounds__(kWideThreads, kWideCtasPerSm)
         const std::int64_t cta  = static_cast<std::int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
         const int begin         = static_cast<int>(clear_words * cta / ctas);
         const int end           = static_cast<int>(clear_words * (cta + 1) / ctas);
-        for (int i = begin + tid; i < end; i += kWideThreads) { clear[i] = 0; }
+        for (int i = begin + tid; i < end; i += kScreenThreads) { clear[i] = 0; }
     }
-    extern __shared__ float4 wide_shared[];
-    float4* qs = wide_shared;                                   // [head][column][kWideRow]: lane l = q[l + 32 j], j = 0..3
-    uint2* ks  = reinterpret_cast<uint2*>(wide_shared + kWideQueryFloat4); // [block][kWideRow]: BF16 k[l + 32 j]
-    __shared__ int column_blocks[kScoreTileColumns];
+    extern __shared__ __align__(16) unsigned char screen_shared[];
+    bf16* qs = reinterpret_cast<bf16*>(screen_shared);         // [kRows][128], swizzled
+    bf16* ks = qs; // [stage][kScreenKeys][128], swizzled: the queries' space, once A is in registers
+    __shared__ int column_blocks[kScoreTileColumns * kScreenPairs];
 
-    const int tile = static_cast<int>(blockIdx.y);
-    const int c0 = tiles.first[tile], nc = tiles.columns[tile];
-    const int t0 = group_begin + c0;
-    int tile_blocks = 0;
-    for (int c = 0; c < nc; ++c) { tile_blocks = max(tile_blocks, (positions[t0 + c] + 1) / ratio); }
-    const int key_tiles = (tile_blocks + kWideBlocks - 1) / kWideBlocks;
-    if (tile_blocks <= top_blocks || static_cast<int>(blockIdx.x) >= key_tiles) {
-        pdl::trigger_dependents();
-        return; // every column of the tile is dense, or this CTA has no key tile
-    }
-    if (tid < kScoreTileColumns) { column_blocks[tid] = tid < nc ? (positions[t0 + tid] + 1) / ratio : 0; }
-    for (int i = tid; i < kScoreTileColumns * kScoreHeadSlots * kIndexDim; i += kWideThreads) {
-        const int c = i / (kScoreHeadSlots * kIndexDim), h = (i / kIndexDim) % kScoreHeadSlots, d = i % kIndexDim;
-        const float value =
-            c < nc && h < index_heads
-                ? __bfloat162float(index_q[(static_cast<std::size_t>(t0 + c) * index_heads + h) * kIndexDim + d])
-                : 0.0F;
-        reinterpret_cast<float*>(&qs[(h * kScoreTileColumns + c) * kWideRow + d % 32])[d / 32] = value;
-    }
-
-    // Key staging: thread t carries elements 16 (t % 8) .. + 15 of block t / 8 of a tile (two
-    // 16-byte loads; a block's key is 128 contiguous BF16 because its tokens share a page). Element e
-    // goes to lane e % 32 of the block's row, BF16 e / 32 of the lane, as the FP32 rows ordered it.
-    const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[t0 / width]) * table_stride;
-    const int slot_width = kIndexDim / ratio;
-    const int load_block = tid / 8, load_part = tid % 8;
-    auto load_tile = [&](int key_tile, uint4 (&raw)[2]) {
-        const int b = key_tile * kWideBlocks + load_block;
-        if (b < tile_blocks) {
-            int local;
-            const bf16* plane = qsa_pooled_plane(spaces, pooled, table[(ratio * b) >> kPagedKVPageShift], local);
-            const auto* src   = reinterpret_cast<const uint4*>(
-                plane + static_cast<std::int64_t>(slot_width) * kPagedKVPageSize * local +
-                static_cast<std::int64_t>(slot_width) * ((ratio * b) & kPagedKVPageMask) + 16 * load_part);
-            raw[0] = src[0];
-            raw[1] = src[1];
-        } else {
-            raw[0] = raw[1] = make_uint4(0U, 0U, 0U, 0U);
+    int c0[kScreenPairs], nc[kScreenPairs], row_of[kScreenPairs], blocks_of[kScreenPairs];
+    int cta_blocks = 0;
+#pragma unroll
+    for (int g = 0; g < kScreenPairs; ++g) {
+        const int tile = static_cast<int>(blockIdx.y) * kScreenPairs + g;
+        c0[g]          = tile < tiles.count ? tiles.first[tile] : 0;
+        nc[g]          = tile < tiles.count ? tiles.columns[tile] : 0;
+        row_of[g]      = (group_begin + c0[g]) / width;
+        blocks_of[g]   = 0;
+        for (int c = 0; c < nc[g]; ++c) {
+            blocks_of[g] = max(blocks_of[g], (positions[group_begin + c0[g] + c] + 1) / ratio);
         }
-    };
-    auto store_tile = [&](const uint4 (&raw)[2], uint2* buffer) {
-        auto* row          = reinterpret_cast<std::uint16_t*>(buffer + load_block * kWideRow);
-        const auto* half   = reinterpret_cast<const std::uint16_t*>(raw);
-        const int lane0    = 16 * (load_part % 2), j = load_part / 2;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) { row[(lane0 + k) * 4 + j] = half[k]; }
-    };
-
-    const int warp = tid / 32, lane = tid % 32;
-    const int column     = 4 * (warp % 4) + lane / kWideLaneBlocks;
-    const int warp_first = 16 * (warp / 4);                       // first block of the warp in a tile
-    const int first      = warp_first + lane % kWideLaneBlocks;    // this thread's first block in a tile
-    const float scale    = rsqrtf(static_cast<float>(kIndexDim));
-
-    uint4 raw[2];
-    int key_tile = static_cast<int>(blockIdx.x);
-    load_tile(key_tile, raw);
-    store_tile(raw, ks);
+        cta_blocks = max(cta_blocks, blocks_of[g]);
+    }
+    if (cta_blocks <= top_blocks || static_cast<int>(blockIdx.x) >= (cta_blocks + kScreenKeys - 1) / kScreenKeys) {
+        pdl::trigger_dependents();
+        return; // every column is dense, or this CTA has no key tile
+    }
+    // One pass over the keys when the tiles share a row, else one a tile.
+    const bool joint = nc[kScreenPairs - 1] == 0 || row_of[0] == row_of[kScreenPairs - 1];
+    if (tid < kScoreTileColumns * kScreenPairs) {
+        const int g = tid / kScoreTileColumns, c = tid % kScoreTileColumns;
+        column_blocks[tid] = c < pick(nc, g) ? (positions[group_begin + pick(c0, g) + c] + 1) / ratio : 0;
+    }
+    for (int i = tid; i < kRows * 16; i += kScreenThreads) {
+        const int row = i / 16, d = (i % 16) * 8, g = row / kScreenRows;
+        const int c = (row % kScreenRows) / kScoreHeadSlots, h = row % kScoreHeadSlots;
+        bf16* dst = qs + row * kIndexDim + screen_swizzle(row, d);
+        if (c < pick(nc, g) && h < index_heads) {
+            cp_async<16, Cache::cg>(
+                dst, index_q + (static_cast<std::size_t>(group_begin + pick(c0, g) + c) * index_heads + h) * kIndexDim + d);
+        } else {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0U, 0U, 0U, 0U);
+        }
+    }
+    const int warp = tid / 32, lane = tid % 32, group = warp / 4, wg = warp % 4;
+    const int my_c0 = pick(c0, group), my_nc = pick(nc, group);
+    const float scale = rsqrtf(static_cast<float>(kIndexDim));
+    // The warp's A fragments (16 rows x 128) stay in registers for every key tile; they are read before the key
+    // stages overwrite the queries.
+    unsigned af[8][4];
+    cp_commit();
+    cp_wait<0>();
     __syncthreads();
-    int warp_blocks = 0; // the most blocks a column of the warp sees
-    for (int c = 0; c < 4; ++c) { warp_blocks = max(warp_blocks, column_blocks[4 * (warp % 4) + c]); }
-    const int blocks = column_blocks[column];
-    const float4* query = qs + column * kWideRow;
-    for (; key_tile < key_tiles; key_tile += static_cast<int>(gridDim.x)) {
-        const int next = key_tile + static_cast<int>(gridDim.x);
-        if (next < key_tiles) { load_tile(next, raw); }
-        const int b0 = key_tile * kWideBlocks;
-        if (b0 + warp_first < warp_blocks) { // warp-uniform: some column of the warp sees a block
-            WideStacks stack;
-            wide_leaves<0>(query, ks + first * kWideRow, stack);
+    {
+        const int row = warp * 16 + (lane & 15), offset = (lane >> 4) * 8;
 #pragma unroll
-            for (int i = 0; i < kWideThreadBlocks; ++i) {
-                const int b = b0 + first + kWideLaneBlocks * i;
-                if (b < blocks) {
-                    float score = 0.0F;
-                    score += fmaxf(stack[0][i][0], 0.0F);
-                    if (index_heads > 1) { score += fmaxf(stack[1][i][0], 0.0F); }
-                    if (index_heads > 2) { score += fmaxf(stack[2][i][0], 0.0F); }
-                    if (index_heads > 3) { score += fmaxf(stack[3][i][0], 0.0F); }
-                    scores[static_cast<std::size_t>(c0 + column) * score_stride + b] = score * scale;
+        for (int s = 0; s < 8; ++s) {
+            ldmatrix_x4(af[s][0], af[s][1], af[s][2], af[s][3],
+                        smem_addr(qs + row * kIndexDim + screen_swizzle(row, s * 16 + offset)));
+        }
+    }
+    __syncthreads();
+    const int passes = joint ? 1 : kScreenPairs;
+    for (int pass = 0; pass < passes; ++pass) {
+        const int tile_blocks = joint ? cta_blocks : pick(blocks_of, pass);
+        const int key_tiles   = (tile_blocks + kScreenKeys - 1) / kScreenKeys;
+        if (tile_blocks <= top_blocks || static_cast<int>(blockIdx.x) >= key_tiles) { continue; } // CTA-uniform
+        const bool active = joint || group == pass;                                                // warp-uniform
+        const std::int32_t* table =
+            tables + static_cast<std::int64_t>(table_rows[joint ? row_of[0] : pick(row_of, pass)]) * table_stride;
+        auto load_keys = [&](int key_tile, int stage) {
+            bf16* base = ks + stage * kScreenKeys * kIndexDim;
+            for (int i = tid; i < kScreenKeys * 16; i += kScreenThreads) {
+                const int row = i / 16, d = (i % 16) * 8, b = key_tile * kScreenKeys + row;
+                bf16* dst = base + row * kIndexDim + screen_swizzle(row, d);
+                if (b < tile_blocks) {
+                    cp_async<16, Cache::cg>(dst, screen_key(pooled, spaces, table, ratio, b) + d);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0U, 0U, 0U, 0U);
                 }
             }
-        }
-        if (next < key_tiles) {
-            __syncthreads(); // every warp is done with this tile's keys
-            store_tile(raw, ks);
+        };
+        int key_tile = static_cast<int>(blockIdx.x);
+        load_keys(key_tile, 0);
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+        for (int iteration = 0; key_tile < key_tiles; key_tile += static_cast<int>(gridDim.x), ++iteration) {
+            const int stage = iteration & 1;
+            const int next  = key_tile + static_cast<int>(gridDim.x);
+            if (next < key_tiles) { load_keys(next, stage ^ 1); }
+            cp_commit();
+            const bf16* kb = ks + stage * kScreenKeys * kIndexDim;
+            if (active) {
+                float acc[8][4];
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) { acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0F; }
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const int row = nt * 8 + (lane & 7);
+                        unsigned b0, b1;
+                        ldmatrix_x2(b0, b1,
+                                    smem_addr(kb + row * kIndexDim + screen_swizzle(row, s * 16 + ((lane >> 3) & 1) * 8)));
+                        mma_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], af[s][0], af[s][1], af[s][2],
+                                 af[s][3], b0, b1);
+                    }
+                }
+                // Row r = lane / 4 (+ 8 for j >= 2) of the warp's 16: column r / 4, head r % 4; lanes 4 and 8 apart
+                // hold one column's heads.
+                const int b_tile = key_tile * kScreenKeys;
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        float v[2];
+#pragma unroll
+                        for (int k = 0; k < 2; ++k) {
+                            v[k] = fmaxf(acc[nt][2 * half + k], 0.0F);
+                            v[k] += __shfl_xor_sync(kFullMask, v[k], 4);
+                            v[k] += __shfl_xor_sync(kFullMask, v[k], 8);
+                            v[k] *= scale;
+                        }
+                        const int col = 4 * wg + (lane >> 4) + 2 * half;
+                        const int kb0 = nt * 8 + 2 * (lane & 3);
+                        const int b   = b_tile + kb0;
+                        if ((lane & 12) == 0 && col < my_nc) {
+                            const int blocks = column_blocks[group * kScoreTileColumns + col];
+                            float* out       = scores + static_cast<std::size_t>(my_c0 + col) * score_stride + b;
+                            if (b + 1 < blocks) {
+                                *reinterpret_cast<float2*>(out) = make_float2(v[0], v[1]);
+                            } else if (b < blocks) {
+                                out[0] = v[0];
+                            }
+                        }
+                    }
+                }
+            }
+            cp_wait<0>();
             __syncthreads();
         }
     }
     pdl::trigger_dependents();
+}
+
+// Grid (kScreenNormSlices, rows of the call), 256 threads: partial (row r, slice s) = the largest |k_b|_2 (rounded
+// up; +inf for a non-finite key) over slice s of the blocks row r's columns see, or 0 for a row with no screened
+// column. The screened selection's bound takes the row's largest.
+__global__ void __launch_bounds__(256)
+    qsa_key_norm_kernel(const bf16* __restrict__ pooled, const std::int32_t* __restrict__ tables, int table_stride,
+                        const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
+                        int width, int ratio, int top_blocks, QsaPageSpaces spaces, float* __restrict__ partials) {
+    pdl::enter();
+    __shared__ int row_blocks;
+    __shared__ float best_of[8];
+    const int tid = static_cast<int>(threadIdx.x), lane = tid % 32, warp = tid / 32;
+    const int r = static_cast<int>(blockIdx.y), s = static_cast<int>(blockIdx.x);
+    if (tid == 0) { row_blocks = 0; }
+    __syncthreads();
+    int n = 0;
+    for (int i = tid; i < width; i += 256) { n = max(n, (positions[static_cast<std::size_t>(r) * width + i] + 1) / ratio); }
+    atomicMax(&row_blocks, n);
+    __syncthreads();
+    n = row_blocks;
+    float best = 0.0F;
+    if (n > top_blocks) {
+        const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[r]) * table_stride;
+        const int begin = static_cast<int>(static_cast<std::int64_t>(n) * s / kScreenNormSlices);
+        const int end   = static_cast<int>(static_cast<std::int64_t>(n) * (s + 1) / kScreenNormSlices);
+        // Four blocks a warp in flight (the table read, then the key's, are dependent loads).
+        constexpr int kUnroll = 4;
+        for (int first = begin + warp; first < end; first += 8 * kUnroll) {
+            uint2 raw[kUnroll];
+#pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                const int b = first + 8 * u;
+                raw[u]      = b < end ? *reinterpret_cast<const uint2*>(screen_key(pooled, spaces, table, ratio, b) + 4 * lane)
+                                      : make_uint2(0U, 0U);
+            }
+#pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                const float v0 = __uint_as_float(raw[u].x << 16), v1 = __uint_as_float(raw[u].x & 0xFFFF0000U);
+                const float v2 = __uint_as_float(raw[u].y << 16), v3 = __uint_as_float(raw[u].y & 0xFFFF0000U);
+                float sum = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+                for (int o = 16; o > 0; o >>= 1) { sum += __shfl_xor_sync(kFullMask, sum, o); }
+                float norm = __fsqrt_ru(sum);
+                if (!isfinite(norm)) { norm = INFINITY; }
+                best = fmaxf(best, norm);
+            }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) { best = fmaxf(best, __shfl_xor_sync(kFullMask, best, o)); }
+    if (lane == 0) { best_of[warp] = best; }
+    __syncthreads();
+    if (tid == 0) {
+        float m = 0.0F;
+        for (int w = 0; w < 8; ++w) { m = fmaxf(m, best_of[w]); }
+        partials[static_cast<std::size_t>(r) * kScreenNormSlices + s] = m;
+    }
 }
 
 // ----------------------------------------------------------------------------------- selection
@@ -476,6 +543,9 @@ struct SelectShared {
     unsigned candidates;                    // keys appended to this CTA's candidate buffer
     unsigned long long and_key, or_key;     // over this CTA's share of the bin's keys
     int last;                               // this CTA arrived last at its column
+    int sure, band, band_sure;              // select_screened: selected by A alone, the band, its candidates past it
+    unsigned long long top_key;             // select_screened: the top-th highest A's key
+    float key_max_of[kSelectWarps];         // select_screened: each warp's share of the row's largest key norm
 };
 
 // Scores are non-negative (a sum of ReLUs times a positive scale), so the ordered bits' top bit is
@@ -770,17 +840,307 @@ __device__ void select_from_histogram(const float* column, int n, int top_blocks
     compact_words(bitmap, (n + 31) / 32, 0, out, sh);
 }
 
+// ---- the screened selection (QX1)
+
+// What the screened selection reads besides the scores: the exact arithmetic's operands and the bound's key norms.
+struct ScreenArgs {
+    const bf16* index_q        = nullptr;
+    int index_heads            = 0;
+    const bf16* pooled         = nullptr;
+    const std::int32_t* tables = nullptr;
+    int table_stride           = 0;
+    const std::int32_t* table_rows = nullptr;
+    int width                  = 0;
+    QsaPageSpaces spaces;
+    const float* norms         = nullptr; // [rows][kScreenNormSlices], qsa_key_norm_kernel
+};
+
+// Block b's exact score for the column whose FP32 queries are q ([heads][128]): one warp, every lane gets it. The
+// arithmetic of the one-CTA-per-column kernel the selection replaced (and qsa_score_kernel's, bitwise): lane l
+// accumulates q[h][l + 32 j] * k[l + 32 j] over j = 0..3 from 0, the warp's xor butterfly (16, 8, 4, 2, 1) adds the
+// lanes, the heads' ReLUs add in head order to 0 and the sum is multiplied by rsqrtf(Di).
+__device__ __forceinline__ float exact_score(const ScreenArgs& a, const float* q, const std::int32_t* table, int ratio,
+                                             int b) {
+    const int lane = static_cast<int>(threadIdx.x) % 32, slot_width = kIndexDim / ratio;
+    float key[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = lane + 32 * j;
+        key[j] = __bfloat162float(*pooled_element(a.pooled, a.spaces, table, ratio * b + d / slot_width, slot_width,
+                                                  d % slot_width));
+    }
+    float score = 0.0F;
+    for (int h = 0; h < a.index_heads; ++h) {
+        float dot = 0.0F;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { dot += q[h * kIndexDim + lane + 32 * j] * key[j]; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { dot += __shfl_xor_sync(kFullMask, dot, o); }
+        score += fmaxf(dot, 0.0F);
+    }
+    return score * rsqrtf(static_cast<float>(kIndexDim));
+}
+
+// Rescoring the whole column in place with the exact arithmetic, then the exact selection (a non-finite bound, or a
+// band past the candidate buffer). Block-wide.
+__device__ void select_exact_column(float* column, int n, int top_blocks, unsigned char* dynamic_smem, std::int32_t* out,
+                                    SelectShared& sh, const ScreenArgs& a, const float* q, const std::int32_t* table,
+                                    int ratio) {
+    const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
+    for (int b = warp; b < n; b += kSelectWarps) {
+        const float s = exact_score(a, q, table, ratio, b);
+        if (lane == 0) { column[b] = s; }
+    }
+    auto* hist = reinterpret_cast<unsigned*>(dynamic_smem);
+    __syncthreads();
+    for (int i = static_cast<int>(threadIdx.x); i < kScoreBins; i += kSelectThreads) { hist[i] = 0; }
+    __syncthreads();
+    score_histogram(column, 0, n, hist);
+    __syncthreads();
+    select_from_histogram(column, n, top_blocks, dynamic_smem, out, sh);
+}
+
+// Screen scores in [lo, hi) of a column, as order keys (when the candidates exceed the buffer).
+struct RangeKeys {
+    const float* column;
+    int n;
+    float lo, hi;
+    template <class F>
+    __device__ __forceinline__ void for_each(F&& f) const {
+        walk_scores(column, 0, n, [&](int, int base, float4 v, unsigned ok) {
+            const float s[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (((ok >> k) & 1U) && s[k] >= lo && s[k] < hi) { f(score_id_order_key(s[k], base + k)); }
+            }
+        });
+    }
+};
+
+// The screened selection of column t (n blocks) from its complete histogram of screen scores A, |A - S| <= e. Let
+// T be the top-th highest A (by key). A block with A > T + 2e is in the exact top: S > T + e, and a block ranking
+// above it has S' > T + e, so A' > T, which fewer than `top` blocks have. A block with A < T - 2e is not: S < T - e
+// and the `top` blocks with A >= T have S >= T - e. The rest, the band, is rescored exactly and the remaining
+// places go to its highest exact keys, so the ids equal select_from_histogram's on the exact scores. T is found as
+// the exact route finds its threshold, over the candidates [bin_lo - 2e, bin_hi + 2e) of the bin holding it (every
+// block at or past the upper edge is above T + 2e, none below the lower edge reaches T - 2e). T is a candidate and
+// in the band, so the band holds at least the remaining places (at least one).
+// dynamic_smem: the histogram, then the candidates, then the band (in their buffer); the bitmap: select_from_histogram's
+// layout and size. q, head_norms: [kScoreHeadSlots * kIndexDim] and [kScoreHeadSlots] floats of shared memory.
+__device__ void select_screened(float* column, int n, int top_blocks, unsigned char* dynamic_smem, std::int32_t* out,
+                                SelectShared& sh, const ScreenArgs& a, int t, int ratio, float* q, float* head_norms) {
+    const int tid = static_cast<int>(threadIdx.x), lane = tid % 32, warp = tid / 32;
+    const int row = t / a.width;
+    const std::int32_t* table = a.tables + static_cast<std::int64_t>(a.table_rows[row]) * a.table_stride;
+    // The column's FP32 queries and their norms; the row's largest key norm.
+    for (int i = tid; i < kScoreHeadSlots * kIndexDim; i += kSelectThreads) {
+        const int h = i / kIndexDim;
+        q[i] = h < a.index_heads ? __bfloat162float(a.index_q[static_cast<std::size_t>(t) * a.index_heads * kIndexDim + i])
+                                 : 0.0F;
+    }
+    __syncthreads();
+    if (warp < kScoreHeadSlots) {
+        float sum = 0.0F;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v = q[warp * kIndexDim + lane + 32 * j];
+            sum = fmaf(v, v, sum);
+        }
+        for (int o = 16; o > 0; o >>= 1) { sum += __shfl_xor_sync(kFullMask, sum, o); }
+        if (lane == 0) { head_norms[warp] = __fsqrt_ru(sum); }
+    }
+    {
+        float m = 0.0F;
+        for (int s = tid; s < kScreenNormSlices; s += kSelectThreads) {
+            m = fmaxf(m, a.norms[static_cast<std::size_t>(row) * kScreenNormSlices + s]);
+        }
+        for (int o = 16; o > 0; o >>= 1) { m = fmaxf(m, __shfl_xor_sync(kFullMask, m, o)); }
+        if (lane == 0) { sh.key_max_of[warp] = m; }
+    }
+    __syncthreads();
+    float key_max = 0.0F;
+    for (int w = 0; w < kSelectWarps; ++w) { key_max = fmaxf(key_max, sh.key_max_of[w]); }
+    float qn = 0.0F;
+    for (int h = 0; h < kScoreHeadSlots; ++h) { qn = __fadd_ru(qn, head_norms[h]); }
+    const float scale = rsqrtf(static_cast<float>(kIndexDim));
+    const float e     = __fadd_ru(__fmul_ru(__fmul_ru(__fmul_ru(kScreenError, scale), qn), key_max), kScreenFloor);
+    const float e2    = __fmul_ru(2.0F, e);
+    if (!isfinite(e2) || !isfinite(qn)) {
+        select_exact_column(column, n, top_blocks, dynamic_smem, out, sh, a, q, table, ratio);
+        return;
+    }
+
+    const auto* hist = reinterpret_cast<const unsigned*>(dynamic_smem);
+    if (tid == 0) {
+        sh.candidates = 0;
+        sh.and_key    = ~0ULL;
+        sh.or_key     = 0;
+        sh.sure       = 0;
+    }
+    __syncthreads();
+    find_score_bin(hist, top_blocks, sh);
+    const int bin      = sh.bin;
+    const float bin_lo = __uint_as_float(static_cast<unsigned>(bin) << kBinShift);
+    const float bin_hi = bin + 1 < kScoreBins ? __uint_as_float(static_cast<unsigned>(bin + 1) << kBinShift) : INFINITY;
+    const float lo     = __fsub_rd(bin_lo, e2), hi = __fadd_ru(bin_hi, e2);
+    auto* candidates   = reinterpret_cast<std::uint64_t*>(dynamic_smem); // the histogram is read (find_score_bin's barrier)
+    auto* band         = candidates;
+    auto* bitmap       = reinterpret_cast<unsigned*>(dynamic_smem + kCandidateBytes);
+    // Pass 1: blocks at or past `hi` are selected; [lo, hi) are the candidates.
+    {
+        unsigned long long and_key = ~0ULL, or_key = 0;
+        int above_count = 0;
+        walk_scores(column, 0, n, [&](int chunk, int base, float4 v, unsigned ok) {
+            const float s[4] = {v.x, v.y, v.z, v.w};
+            unsigned above = 0, inside = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if ((ok >> k) & 1U) {
+                    above |= static_cast<unsigned>(s[k] >= hi) << k;
+                    inside |= static_cast<unsigned>(s[k] >= lo && s[k] < hi) << k;
+                }
+            }
+            above_count += __popc(above);
+            const unsigned word = chunk_word(above, lane);
+            if ((lane & 7) == 0) { bitmap[chunk * 4 + lane / 8] = word; }
+            const int mine = __popc(inside);
+            if (__any_sync(kFullMask, mine != 0)) {
+                int inclusive = mine;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int other = __shfl_up_sync(kFullMask, inclusive, o);
+                    if (lane >= o) { inclusive += other; }
+                }
+                unsigned start = 0;
+                if (lane == 31) { start = atomicAdd(&sh.candidates, static_cast<unsigned>(inclusive)); }
+                start    = __shfl_sync(kFullMask, start, 31);
+                int slot = static_cast<int>(start) + inclusive - mine;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    if ((inside >> k) & 1U) {
+                        const std::uint64_t key = score_id_order_key(s[k], base + k);
+                        if (slot < kCandidateCapacity) { candidates[slot] = key; }
+                        ++slot;
+                        and_key &= key;
+                        or_key |= key;
+                    }
+                }
+            }
+        });
+        for (int o = 16; o > 0; o >>= 1) { above_count += __shfl_xor_sync(kFullMask, above_count, o); }
+        const unsigned and_hi = __reduce_and_sync(kFullMask, static_cast<unsigned>(and_key >> 32));
+        const unsigned and_lo = __reduce_and_sync(kFullMask, static_cast<unsigned>(and_key));
+        const unsigned or_hi  = __reduce_or_sync(kFullMask, static_cast<unsigned>(or_key >> 32));
+        const unsigned or_lo  = __reduce_or_sync(kFullMask, static_cast<unsigned>(or_key));
+        if (lane == 0) {
+            atomicAdd(&sh.sure, above_count);
+            atomicAnd(&sh.and_key, (static_cast<unsigned long long>(and_hi) << 32) | and_lo);
+            atomicOr(&sh.or_key, (static_cast<unsigned long long>(or_hi) << 32) | or_lo);
+        }
+    }
+    __syncthreads();
+    const int count    = static_cast<int>(sh.candidates);
+    const int needed   = top_blocks - sh.sure;
+    const bool buffered = count <= kCandidateCapacity;
+    const std::uint64_t and_key = sh.and_key, or_key = sh.or_key;
+    const std::uint64_t threshold = buffered ? radix_threshold(CandidateKeys{candidates, count}, needed, and_key, or_key, sh)
+                                             : radix_threshold(RangeKeys{column, n, lo, hi}, needed, and_key, or_key, sh);
+    // The threshold is a prefix (its bits below the last digit taken are zero), not a key: T is the smallest of the
+    // `needed` candidate keys at or above it, the top-th highest A itself.
+    if (tid == 0) { sh.top_key = ~0ULL; }
+    __syncthreads();
+    auto take_min = [&](std::uint64_t key) {
+        if (key >= threshold) { atomicMin(&sh.top_key, static_cast<unsigned long long>(key)); }
+    };
+    if (buffered) {
+        CandidateKeys{candidates, count}.for_each(take_min);
+    } else {
+        RangeKeys{column, n, lo, hi}.for_each(take_min);
+    }
+    __syncthreads();
+    const float T       = score_from_order_key(sh.top_key);
+    const float band_lo = __fsub_rd(T, e2), band_hi = __fadd_ru(T, e2);
+    // Pass 2 over the candidates: past band_hi selected, [band_lo, band_hi] into the band (ids for now). The band
+    // fills the candidate buffer from its start: in rounds of kSelectThreads candidates, each read before the round
+    // writes, a slot is below the candidates classified so far.
+    if (tid == 0) {
+        sh.band      = 0;
+        sh.band_sure = 0;
+    }
+    __syncthreads();
+    auto classify = [&](std::uint64_t key) {
+        const float s = score_from_order_key(key);
+        const int id  = id_from_order_key(key);
+        if (s > band_hi) {
+            atomicOr(bitmap + id / 32, 1U << (id % 32));
+            atomicAdd(&sh.band_sure, 1);
+        } else if (s >= band_lo) {
+            const int slot = atomicAdd(&sh.band, 1);
+            if (slot < kCandidateCapacity) { band[slot] = static_cast<std::uint64_t>(id); }
+        }
+    };
+    if (buffered) {
+        for (int first = 0; first < count; first += kSelectThreads) { // block-uniform
+            const int i             = first + tid;
+            const std::uint64_t key = i < count ? candidates[i] : 0;
+            __syncthreads();
+            if (i < count) { classify(key); }
+        }
+    } else {
+        RangeKeys{column, n, lo, hi}.for_each(classify);
+    }
+    __syncthreads();
+    const int m = sh.band, needed2 = needed - sh.band_sure;
+    if (m > kCandidateCapacity) {
+        __syncthreads();
+        select_exact_column(column, n, top_blocks, dynamic_smem, out, sh, a, q, table, ratio);
+        return;
+    }
+    // The band's exact keys.
+    if (tid == 0) {
+        sh.and_key = ~0ULL;
+        sh.or_key  = 0;
+    }
+    __syncthreads();
+    for (int i = warp; i < m; i += kSelectWarps) {
+        const int id   = static_cast<int>(band[i]);
+        const float s  = exact_score(a, q, table, ratio, id);
+        if (lane == 0) {
+            const std::uint64_t key = score_id_order_key(s, id);
+            band[i]                 = key;
+            atomicAnd(&sh.and_key, key);
+            atomicOr(&sh.or_key, key);
+        }
+    }
+    __syncthreads();
+    const std::uint64_t threshold2 = radix_threshold(CandidateKeys{band, m}, needed2, sh.and_key, sh.or_key, sh);
+    for (int i = tid; i < m; i += kSelectThreads) {
+        const std::uint64_t key = band[i];
+        if (key >= threshold2) {
+            const int id = id_from_order_key(key);
+            atomicOr(bitmap + id / 32, 1U << (id % 32));
+        }
+    }
+    __syncthreads();
+    compact_words(bitmap, (n + 31) / 32, 0, out, sh);
+}
+
 // Grid (slices, columns of the group). Each CTA adds the histogram of its slice of the column into
 // the column's global histogram (zeroed by the score kernel); the last CTA to arrive selects the
-// column from it.
+// column from it. Screened (wide rows): `scores` holds qsa_screen_kernel's A and the selection is select_screened's
+// (which may rescore a column in place).
+template <bool Screened>
 __global__ void __launch_bounds__(kSelectThreads)
     qsa_select_global_kernel(const std::int32_t* __restrict__ positions, int ratio, int top_blocks,
-                             int group_begin, const float* __restrict__ scores, int score_stride,
+                             int group_begin, float* __restrict__ scores, int score_stride,
                              unsigned* __restrict__ histograms, unsigned* __restrict__ arrivals,
-                             std::int32_t* __restrict__ selected, std::int32_t* __restrict__ counts) {
+                             std::int32_t* __restrict__ selected, std::int32_t* __restrict__ counts,
+                             const ScreenArgs screen) {
     pdl::enter();
     extern __shared__ __align__(16) unsigned char dynamic_smem[];
     __shared__ SelectShared sh;
+    __shared__ float screen_q[Screened ? kScoreHeadSlots * kIndexDim : 1];
+    __shared__ float screen_norms[kScoreHeadSlots];
     const int c = static_cast<int>(blockIdx.y), t = group_begin + c;
     const int slice = static_cast<int>(blockIdx.x), slices = static_cast<int>(gridDim.x);
     const int n = (positions[t] + 1) / ratio;
@@ -788,15 +1148,23 @@ __global__ void __launch_bounds__(kSelectThreads)
         if (slice == 0 && threadIdx.x == 0) { counts[t] = -1; }
         return;
     }
-    const float* column = scores + static_cast<std::size_t>(c) * score_stride;
-    auto* hist          = reinterpret_cast<unsigned*>(dynamic_smem); // [kScoreBins], then candidates
+    float* column = scores + static_cast<std::size_t>(c) * score_stride;
+    auto* hist    = reinterpret_cast<unsigned*>(dynamic_smem); // [kScoreBins], then candidates
+    std::int32_t* out = selected + static_cast<std::size_t>(t) * top_blocks;
+    auto select = [&] {
+        if constexpr (Screened) {
+            select_screened(column, n, top_blocks, dynamic_smem, out, sh, screen, t, ratio, screen_q, screen_norms);
+        } else {
+            select_from_histogram(column, n, top_blocks, dynamic_smem, out, sh);
+        }
+        if (threadIdx.x == 0) { counts[t] = top_blocks; }
+    };
     for (int i = static_cast<int>(threadIdx.x); i < kScoreBins; i += kSelectThreads) { hist[i] = 0; }
     __syncthreads();
     score_histogram(column, slice_begin(n, slice, slices), slice_begin(n, slice + 1, slices), hist);
     __syncthreads();
     if (slices == 1) { // the CTA's histogram is the column's: no global histogram, arrival or clear
-        select_from_histogram(column, n, top_blocks, dynamic_smem, selected + static_cast<std::size_t>(t) * top_blocks, sh);
-        if (threadIdx.x == 0) { counts[t] = top_blocks; }
+        select();
         return;
     }
     unsigned* column_hist = histograms + static_cast<std::size_t>(c) * kScoreBins;
@@ -811,8 +1179,7 @@ __global__ void __launch_bounds__(kSelectThreads)
     __threadfence();
 
     for (int i = static_cast<int>(threadIdx.x); i < kScoreBins; i += kSelectThreads) { hist[i] = __ldcg(column_hist + i); }
-    select_from_histogram(column, n, top_blocks, dynamic_smem, selected + static_cast<std::size_t>(t) * top_blocks, sh);
-    if (threadIdx.x == 0) { counts[t] = top_blocks; }
+    select();
 }
 
 // ------------------------------------------------------------------------------------------ host
@@ -835,16 +1202,36 @@ int multiprocessors() {
     return count;
 }
 
+// The screen's CTAs a tile pair: those that minimize waves x key tiles a CTA (whole waves of the SMs' slots; fewer
+// CTAs on a tie). Splitting for about 8 waves with at least 8 key tiles a CTA left each group's grid at ~1.5 waves
+// (~512 CTAs on 340 slots at the scores budget); this rule measured 6-15 % faster at 4,096 columns (8K-128K) and
+// 3-40 % at 64 and 512 (bench/ops/qsa_attention_bench.cu --select-only, RTX 5090, 2026-12-07), but only +0.13 % end
+// to end on ~120K prompts (default route, 2 of 3). Same bits.
+int screen_ctas_a_pair(int pairs, int key_tiles, int sms) {
+    const std::int64_t slots = std::int64_t{kScreenCtasPerSm} * sms;
+    int ctas                 = 1;
+    for (std::int64_t c = 1, best = -1; c <= key_tiles; ++c) {
+        const std::int64_t cost = std::int64_t{ceil_div(std::int64_t{pairs} * c, slots)} * ceil_div(key_tiles, c);
+        if (best < 0 || cost < best) {
+            best = cost;
+            ctas = static_cast<int>(c);
+        }
+    }
+    return ctas;
+}
+
 // Scratch: the FP32 scores of a group of columns (one row of `stride` floats each) and the selection state of
 // the groups that split a column across CTAs (at most kQsaSelectGroupColumns columns, see qsa_select).
 // The scores region holds the larger of kQsaSelectGroupColumns columns and kScoreBudgetBytes of rows at
 // max_context's stride: a call whose positions are bounded (QsaBatch::context_bound) has a shorter stride and so
-// a larger group in the same region.
+// a larger group in the same region. 64 MiB with a 512-column state (larger groups, sliced selection) measured 2-7 %
+// faster than 32 MiB at 64K-128K (6 % at 8K, 2 % slower at 32K; 4,096 columns) in the selection alone but -0.05 % end
+// to end on ~120K prompts (default route, 1 of 3 faster, 2026-12-07): not worth 32 MiB more workspace a lane.
 constexpr std::size_t kScoreBudgetBytes = std::size_t{32} << 20;
 
 struct Layout {
     std::int32_t state_columns = 0; // columns the state covers
-    std::size_t scores = 0, state = 0, total = 0;
+    std::size_t scores = 0, state = 0, norms = 0, total = 0;
 };
 
 std::int32_t score_stride(const QsaGeometry& g, std::int32_t context) {
@@ -859,7 +1246,9 @@ Layout layout(const QsaGeometry& g, std::int32_t columns, std::int32_t max_conte
                                  std::min(row * static_cast<std::size_t>(columns), kScoreBudgetBytes)));
     // One arrival counter per column, then kScoreBins histogram words per column.
     l.state = align256(sizeof(std::uint32_t) * static_cast<std::size_t>(l.state_columns) * (1 + kScoreBins));
-    l.total = l.scores + l.state;
+    // The screened route's key-norm partials: kScreenNormSlices a row, rows of at least kWideMinWidth columns.
+    l.norms = align256(sizeof(float) * kScreenNormSlices * static_cast<std::size_t>(ceil_div(columns, kWideMinWidth)));
+    l.total = l.scores + l.state + l.norms;
     return l;
 }
 
@@ -918,7 +1307,8 @@ void reserve_shared(Kernel kernel, std::size_t bytes, std::atomic<std::size_t>& 
 }
 
 std::atomic<std::size_t> g_global_reserved{0};
-std::atomic<std::size_t> g_wide_reserved{0};
+std::atomic<std::size_t> g_screened_reserved{0};
+std::atomic<std::size_t> g_screen_reserved{0};
 
 } // namespace
 
@@ -976,7 +1366,7 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
 
     // Dynamic shared memory: candidates (aliasing the histogram) and the column bitmap.
     const std::size_t smem = kCandidateBytes + sizeof(unsigned) * 4 * static_cast<std::size_t>(ceil_div(max_blocks + 1, 128));
-    reserve_shared(qsa_select_global_kernel, smem, g_global_reserved);
+    reserve_shared(qsa_select_global_kernel<false>, smem, g_global_reserved);
 
     const auto* index      = static_cast<const bf16*>(index_q.data);
     const auto* pooled     = static_cast<const bf16*>(pooled_pages.data);
@@ -988,42 +1378,65 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
     // The most steps a row takes: narrow steps up to kScoreNarrowMaxBlocks blocks, wide ones past them.
     const int max_steps = std::max(ceil_div(std::min(max_blocks + 1, kScoreNarrowMaxBlocks), kScoreNarrowStepBlocks),
                                    ceil_div(max_blocks + 1, kScoreStepBlocks));
-    // Wide rows take the register-tiled kernel when a block's key is 16-byte aligned in one page.
-    const bool wide = batch.width >= kWideMinWidth && geometry.ratio <= kPagedKVPageSize &&
-                      (kIndexDim / geometry.ratio) % 8 == 0;
-    if (wide) { reserve_shared(qsa_score_wide_kernel, kWideSharedBytes, g_wide_reserved); }
+    // Wide rows are screened on the tensor cores (select_screened) when a block's key is 16-byte aligned in one page.
+    const bool screened = batch.width >= kWideMinWidth && geometry.ratio <= kPagedKVPageSize &&
+                          (kIndexDim / geometry.ratio) % 8 == 0;
+    ScreenArgs screen;
+    if (screened) {
+        reserve_shared(qsa_screen_kernel, kScreenSharedBytes, g_screen_reserved);
+        reserve_shared(qsa_select_global_kernel<true>, smem, g_screened_reserved);
+        screen = {index,  geometry.index_heads, pooled, tables, table_stride, rows, batch.width, spaces,
+                  reinterpret_cast<const float*>(base + l.scores + l.state)};
+        CUDA_CHECK(pdl::launch_consumer({dim3(kScreenNormSlices, static_cast<unsigned>(batch.batch)), dim3(256), 0, stream},
+                                        qsa_key_norm_kernel, pooled, tables, table_stride, rows, positions, batch.width,
+                                        geometry.ratio, top_blocks, spaces,
+                                        reinterpret_cast<float*>(base + l.scores + l.state)));
+    }
     // Groups of plan.capacity columns (fewer where a tile limit ends one): bit-identical for every grouping, since a
     // column's scores and selection depend on nothing else. A group of at most kQsaSelectGroupColumns columns may
     // split each column across CTAs (the state holds that many); a larger one gives each column a CTA.
+    int screen_pairs = -1, screen_ctas = 1;
     for (std::int32_t begin = 0, n = 0; begin < columns; begin += n) {
         const ScoreTiles tiles = score_tiles(begin, std::min(plan.capacity, columns - begin), batch.width, n);
+        // Fixed 2 or 4 slices a column (measured with a 512-column state, 2026-12-07) were slower than this rule at 512
+        // columns (8K: +10 / +18 %) and mixed at 4,096 (128K: -3 / +2 %).
         const int slices =
-            n > l.state_columns ? 1
-                                : std::clamp(std::min(ceil_div(max_blocks, kSliceBlocks), ceil_div(std::int64_t{4} * sms, n)),
-                                             1, kMaxSlices);
+            n > l.state_columns
+                ? 1
+                : std::clamp(std::min(ceil_div(max_blocks, kSliceBlocks), ceil_div(std::int64_t{4} * sms, n)), 1, kMaxSlices);
         std::uint32_t* clear = slices > 1 ? state : nullptr;
-        if (wide) {
-            const int ctas = std::clamp(ceil_div(std::int64_t{kWideCtasPerSm} * sms, tiles.count), 1,
-                                        std::max(1, ceil_div(max_blocks + 1, kWideBlocks)));
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(static_cast<unsigned>(ctas), static_cast<unsigned>(tiles.count)), dim3(kWideThreads),
-                 kWideSharedBytes, stream},
-                qsa_score_wide_kernel, index, geometry.index_heads, pooled, tables, table_stride, rows, positions,
-                batch.width, geometry.ratio, top_blocks, begin, tiles, scores, plan.stride, clear, clear_words, spaces));
-        } else {
-            const int ctas = std::clamp(ceil_div(std::int64_t{kScoreCtasPerSm} * sms, tiles.count), 1,
-                                        std::max(1, ceil_div(max_steps, kScoreWarps)));
-            CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(ctas), static_cast<unsigned>(tiles.count)),
-                                             dim3(kScoreThreads), 0, stream},
-                                            qsa_score_kernel, index, geometry.index_heads, pooled, tables,
+        const dim3 select_grid(static_cast<unsigned>(slices), static_cast<unsigned>(n));
+        if (screened) {
+            const int pairs     = ceil_div(tiles.count, kScreenPairs);
+            const int key_tiles = ceil_div(max_blocks + 1, kScreenKeys);
+            // key_tiles is the call's; groups past the first repeat their pair count but for the last.
+            if (pairs != screen_pairs) {
+                screen_pairs = pairs;
+                screen_ctas  = screen_ctas_a_pair(pairs, key_tiles, sms);
+            }
+            const int ctas = screen_ctas;
+            CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(ctas), static_cast<unsigned>(pairs)),
+                                             dim3(kScreenThreads), kScreenSharedBytes, stream},
+                                            qsa_screen_kernel, index, geometry.index_heads, pooled, tables,
                                             table_stride, rows, positions, batch.width, geometry.ratio, top_blocks,
                                             begin, tiles, scores, plan.stride, clear, clear_words, spaces));
+            CUDA_CHECK(pdl::launch_consumer({select_grid, dim3(kSelectThreads), smem, stream},
+                                            qsa_select_global_kernel<true>, positions, geometry.ratio, top_blocks,
+                                            begin, scores, plan.stride, histograms, arrivals, output.selected,
+                                            output.counts, screen));
+            continue;
         }
-        CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(slices), static_cast<unsigned>(n)),
-                                         dim3(kSelectThreads), smem, stream},
-                                        qsa_select_global_kernel, positions, geometry.ratio, top_blocks, begin,
-                                        static_cast<const float*>(scores), plan.stride, histograms, arrivals,
-                                        output.selected, output.counts));
+        const int ctas = std::clamp(ceil_div(std::int64_t{kScoreCtasPerSm} * sms, tiles.count), 1,
+                                    std::max(1, ceil_div(max_steps, kScoreWarps)));
+        CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(ctas), static_cast<unsigned>(tiles.count)),
+                                         dim3(kScoreThreads), 0, stream},
+                                        qsa_score_kernel, index, geometry.index_heads, pooled, tables, table_stride,
+                                        rows, positions, batch.width, geometry.ratio, top_blocks, begin, tiles, scores,
+                                        plan.stride, clear, clear_words, spaces));
+        CUDA_CHECK(pdl::launch_consumer({select_grid, dim3(kSelectThreads), smem, stream},
+                                        qsa_select_global_kernel<false>, positions, geometry.ratio, top_blocks, begin,
+                                        scores, plan.stride, histograms, arrivals, output.selected, output.counts,
+                                        ScreenArgs{}));
     }
 }
 

@@ -40,7 +40,9 @@
 //   W  (Qwen4-35B-A3B, shared-scale bank, calls of more than eight columns) the FP4 narrow entries equal, bit for bit,
 //      the same call's outputs with every job on the wide grouped GEMM (MoeDispatch::route_offsets giving every
 //      expert a reference count above kMaxColumns): an expert's bits do not follow its column count.
-// The shared expert's entries are sampled apart (kSharedSamples), so the shared job is checked at every width.
+// The shared expert's entries are sampled apart (kSharedSamples), so the shared job is checked at every width. The
+// 35B layer-scale bank also runs its wide widths without a shared job (the engine's calls: the shared expert is dense
+// beside the call), where every narrow job joins the wide tiles and no narrow kernel runs (N, G, D, E, R and W hold).
 
 #include "ops/op_family.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -325,11 +327,11 @@ void free_bank(Bank& b) {
 }
 
 template <class G>
-void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry) {
+void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry, bool shared_job = true) {
     constexpr moe::ExpertShape kShape = moe::kShapeOf<G>;
     constexpr int H = G::kHidden;
     const std::string where = geometry + (bank.split ? " split-scale bank" : "") + (bank.layer ? " layer-scale bank" : "") +
-                              " T " + std::to_string(columns);
+                              (shared_job ? "" : " no shared job") + " T " + std::to_string(columns);
     std::printf("== %s\n", where.c_str());
     const bool nonfinite = columns == 3 || columns == 160;
     const auto logits    = routing_logits(rng, columns);
@@ -349,11 +351,11 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
                                       Tensor(d_weights, DType::FP32, {kTopK, columns}), Tensor(d_gate, DType::FP32, {columns})};
     infernix::ops::moe_route(Tensor(d_logits, DType::FP32, {kExperts + 1, columns}), kTopK, routing, nullptr,
                              infernix::ops::RouterLogits::kBf16);
-    const int entries = (kTopK + 1) * columns;
+    const int entries = (kTopK + (shared_job ? 1 : 0)) * columns;
     void* d_dispatch  = nullptr;
     cuda_check(cudaMalloc(&d_dispatch, infernix::ops::moe_dispatch_bytes(kExperts + 1, entries)), "cudaMalloc");
     auto dispatch = infernix::ops::carve_moe_dispatch(d_dispatch, kExperts + 1, entries);
-    infernix::ops::moe_dispatch(routing, kExperts, dispatch, nullptr, nullptr, /*shared_job=*/true);
+    infernix::ops::moe_dispatch(routing, kExperts, dispatch, nullptr, nullptr, shared_job);
     cuda_check(cudaDeviceSynchronize(), "dispatch");
     const auto ids       = host_copy(d_ids, static_cast<std::size_t>(kTopK) * columns);
     const auto offsets   = host_copy(dispatch.offsets, static_cast<std::size_t>(kExperts) + 2);
@@ -375,7 +377,7 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
     const bool fp4_narrow = kShape == moe::kQwen4_35BShape && !bank.split;
     const auto wide_arithmetic = [&](int expert) { return is_wide(expert) || fp4_narrow; };
 
-    const int max_jobs = std::min(kExperts, kTopK * columns) + 1;
+    const int max_jobs = std::min(kExperts, kTopK * columns) + (shared_job ? 1 : 0);
     const std::size_t workspace_bytes =
         infernix::ops::moe_experts_workspace_bytes(kShape, max_jobs, entries, columns, moe::ExpertActivation::kA4);
     void* d_workspace = nullptr;
@@ -414,8 +416,8 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         source.shape           = kShape;
         source.a4_shared_input = !bank.split;
         source.a4_layer_input  = bank.layer;
-        source.shared_expert   = kExperts;
-        source.shared_record   = bank.d_shared_record;
+        source.shared_expert   = shared_job ? kExperts : -1;
+        source.shared_record   = shared_job ? bank.d_shared_record : nullptr;
         Tensor tx(d_x, DType::BF16, {H, columns});
         Tensor out(d_out, DType::BF16, {H, entries});
         infernix::ops::moe_experts(tx, dispatch, source, kTopK, max_jobs, d_workspace, out, nullptr);
@@ -540,7 +542,7 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         check(static_cast<double>(clean) >= 0.9 * static_cast<double>(control_clean),
               where + ": E clean wide entries no fewer than 0.9 x the canonical arithmetic's");
     }
-    check(columns <= moe::kMaxColumns || bank.split || !wide_shared.empty(),
+    check(columns <= moe::kMaxColumns || bank.split || !shared_job || !wide_shared.empty(),
           where + ": a wide call has wide shared entries to check");
 
     // W: the same call with every job on the wide route (reference counts above kMaxColumns), against the FP4 narrow
@@ -559,8 +561,8 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         source.shape           = kShape;
         source.a4_shared_input = true;
         source.a4_layer_input  = bank.layer;
-        source.shared_expert   = kExperts;
-        source.shared_record   = bank.d_shared_record;
+        source.shared_expert   = shared_job ? kExperts : -1;
+        source.shared_record   = shared_job ? bank.d_shared_record : nullptr;
         Tensor tx(d_x, DType::BF16, {H, columns});
         Tensor out(d_out, DType::BF16, {H, entries});
         infernix::ops::moe_experts(tx, forced, source, kTopK, max_jobs, d_workspace, out, nullptr);
@@ -603,6 +605,9 @@ void run_geometry(const char* name, std::uint32_t seed, std::initializer_list<in
     if (layer_widths.size() != 0) {
         Bank layer = make_bank(rng, kShape, false, true);
         for (const int columns : layer_widths) { run<G>(layer, columns, rng, name); }
+        for (const int columns : layer_widths) {
+            if (columns > moe::kMaxColumns) { run<G>(layer, columns, rng, name, false); }
+        }
         free_bank(layer);
     }
 }

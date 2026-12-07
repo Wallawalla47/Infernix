@@ -17,6 +17,7 @@
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/projection_fp32.h"
+#include "infernix/ops/q8_encode.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/top_logprobs.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_request.h"
@@ -46,6 +47,14 @@ namespace infernix::models::qwen4_exp::execution {
 namespace {
 
 std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
+
+// Submits the launches queued on the stream (WDDM batches them), unless the stream is being captured (a query there
+// would end the capture).
+void flush_eager(DeviceContext& device) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(device.stream, &capture));
+    if (capture == cudaStreamCaptureStatusNone) { device.flush(); }
+}
 
 // The widest decode or verification call whose columns must keep one arithmetic at every width: eight rows of a decode
 // round or a row's eight verified columns, two rows of up to eight in a pair round.
@@ -996,11 +1005,19 @@ void Forward::embed_impl(A& a, const ForwardBatch* batch, Tensor& residual) {
     Tensor x0  = a.alloc(DType::BF16, {H, T});
     if constexpr (kRuns<A>) {
         const cudaStream_t s = device_.stream;
-        embed_tokens(batch->ids, parameters_.token_embedding, x0, s, experts_.error);
+        if (batch->embedded.data != nullptr) {
+            if (batch->embedded.ne[0] != H || batch->embedded.ne[1] != T) {
+                throw std::logic_error("Qwen4Exp forward: the gathered embeddings do not match the call");
+            }
+            x0 = batch->embedded;
+        } else {
+            embed_tokens(batch->ids, parameters_.token_embedding, x0, s, experts_.error);
+        }
         if (batch->vision != nullptr && batch->vision->columns.data != nullptr) {
             ops::scatter(batch->vision->embeddings, batch->vision->columns, x0, s);
         }
         ops::hyper_connection_expand(x0, dim(config_.hc.streams), residual, s);
+        if (batch->embedded_consumed != nullptr) { batch->embedded_consumed->record(s); }
     } else {
         (void)batch;
     }
@@ -1642,6 +1659,7 @@ Tensor Forward::ple_embedding_impl(A& a, const PleParameters& p, const ForwardBa
                 throw std::invalid_argument("Qwen4Exp forward: BF16 n-gram rows must be 2 x head width bytes");
             }
             if (const NgramRowGate* gate = batch->ngram_gate) {
+                flush_eager(device_); // the layers before ple.layer run during the host's read (WDDM batches launches)
                 const DeviceFault fault{.word = experts_.error, .value = config_.ple.layer << 16U | kErrorRowGateTimeout};
                 upload_pinned_when(batch->ngram_rows.data, gate->pinned_rows, batch->ngram_rows.bytes(), gate->ready,
                                    gate->expected, gate->wait_stats, gate->wait_row, fault, device_.stream);
@@ -1660,7 +1678,9 @@ Tensor Forward::ple_embedding_impl(A& a, const PleParameters& p, const ForwardBa
         const ForwardBatch& b = *batch;
         if (const NgramRowGate* gate = b.ngram_gate) {
             // ple_embed is a plain launch (no PDL), so stream order holds it behind the copy. A host that
-            // never publishes fails the round through the error word, and the stream drains.
+            // never publishes fails the round through the error word, and the stream drains. The flush submits the
+            // layers before ple.layer, so they run during the host's read (WDDM batches launches).
+            flush_eager(device_);
             const DeviceFault fault{.word = experts_.error, .value = config_.ple.layer << 16U | kErrorRowGateTimeout};
             upload_pinned_when(b.ngram_rows.data, gate->pinned_rows, b.ngram_rows.bytes(), gate->ready, gate->expected,
                                gate->wait_stats, gate->wait_row, fault, s);
@@ -1747,8 +1767,14 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     const LoopVisitUpdates* const updates = updates_;
     const bool fused_conv = fast_.gdn_conv_fused && decode && p.projection.weight.qtype == QType::Q8_G32_FP16 &&
                             !(updates != nullptr && updates->gdn_input());
+    // A prompt call under q8-dual-int8 / a8-activations runs the convolution in the projection's epilogue (the same bits
+    // as the composed projection and causal_conv1d_silu_split below, without the BF16 qkv between them).
+    const bool prefill_conv = !fused_conv && !shape.verify && shape.width > 1 && eager_chunk_ &&
+                              !p.projection.is_ggml() && !(updates != nullptr && updates->gdn_input()) &&
+                              ops::gdn_input_proj_conv_prefill_supported(p.projection.weight.qtype, p.projection.weight.n,
+                                                                         p.projection.weight.k, T, dense_routes());
     Tensor qkv;
-    if (!fused_conv) { qkv = shape.verify ? records.conv.view({C, T}) : a.alloc(DType::BF16, {C, T}); }
+    if (!fused_conv && !prefill_conv) { qkv = shape.verify ? records.conv.view({C, T}) : a.alloc(DType::BF16, {C, T}); }
     Tensor z  = a.alloc(DType::BF16, {VW, T});
     Tensor ab = a.alloc(DType::BF16, {2 * NV, T}); // the control projection: a's rows, then b's
     Tensor q, k, v;
@@ -1783,6 +1809,22 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                                               batch->slots, q_rows, k_rows, v_rows, z_rows, dense_routes(), s);
         }
         if (!control_side) { project(x, p.control, ab, a, s); }
+    } else if (prefill_conv) {
+        q = a.alloc(DType::BF16, {KW, T});
+        k = a.alloc(DType::BF16, {KW, T});
+        v = a.alloc(DType::BF16, {VW, T});
+        if constexpr (kRuns<A>) {
+            if (batch->batch != 1) { throw std::invalid_argument("Qwen4Exp GDN: multi-position calls hold one sequence"); }
+            if (batch->host_slots.empty()) { throw std::invalid_argument("Qwen4Exp GDN: missing host slot"); }
+            Tensor conv_state = state_.gdn->conv_slot(index, batch->host_slots[0]);
+            ops::gdn_input_proj_conv_prefill(x, p.projection.weight, p.convolution, conv_state, conv_state, q, k, v, z,
+                                             dense_routes(), a, s);
+        } else {
+            plan_scratch(a, ops::gdn_input_proj_conv_prefill_workspace_capacity_bytes(
+                                p.projection.weight.qtype, p.projection.weight.n, p.projection.weight.k, T,
+                                dense_routes()));
+        }
+        project(x, p.control, ab, a, s);
     } else if (ggml && p.control.is_ggml() && p.control.input_perm == nullptr) {
         // A GGUF import's two projections of x in one call (one encoding of x), each part written to
         // its own tensor.
@@ -1880,7 +1922,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
         }
     }
 
-    if (!fused_conv && !replay_conv) {
+    if (!fused_conv && !prefill_conv && !replay_conv) {
         q = a.alloc(DType::BF16, {KW, T});
         k = a.alloc(DType::BF16, {KW, T});
         v = a.alloc(DType::BF16, {VW, T});
@@ -1916,7 +1958,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
         if (batch->host_slots.empty()) { throw std::invalid_argument("Qwen4Exp GDN: missing host slot"); }
         const std::int32_t slot = batch->host_slots[0];
         Tensor conv_state = state_.gdn->conv_slot(index, slot);
-        ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state, conv_state, q, k, v, s);
+        if (!prefill_conv) { ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state, conv_state, q, k, v, s); }
         Tensor state = state_.gdn->recurrent_slot(index, slot);
         ops::gated_delta_net(q.view({DK, NK, T}), k.view({DK, NK, T}), v.view({DV, NV, T}), gate, beta, scale,
                              /*normalize_qk=*/true, a, state, state, o, device_.execution_view(),
@@ -1968,6 +2010,19 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                                             p.output.perm_block, encoded, s);
             Tensor* const outs[] = {&y};
             ops::ggml_linear_encoded(encoded, p.output.ggml, outs, s);
+        }
+        return y;
+    }
+    if (!output_update && !(scan_ != nullptr && eager_chunk_) && !p.output.is_ggml() && DV == 128 &&
+        ops::linear_q8_encoded_supported(p.output.weight, p.output.policy, dense_routes())) {
+        // The q8-dual-int8 routes (Dense8 prompt calls): the gated norm writes the output projection's int8 planes (no
+        // BF16 output, no encoding launch; the same planes, so the same bits).
+        Tensor encoded = a.alloc(DType::I32, {static_cast<std::int32_t>(
+                                                  ops::linear_q8_encoded_bytes(p.output.weight, T, dense_routes()) / 4)});
+        if constexpr (kRuns<A>) {
+            ops::gated_rmsnorm_q8_encoded(rows, p.norm, gates, gate_kind, config_.rms_norm_eps, p.output.weight,
+                                          dense_routes(), encoded, s);
+            ops::linear_q8_encoded(encoded, p.output.weight, y, dense_routes(), s);
         }
         return y;
     }
@@ -2050,9 +2105,10 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
                                                                             &group_parts[2], &group_parts[3],
                                                                             &group_parts[4], &group_parts[5]}
                                                    .data(),
-                                               parent.policy)) {
-        // The [13952,2560] parent writes its six parts directly (linear's bits), with no [13952,T] intermediate
-        // and no split_rows copy (candidates §7 D7: FP4-Local pp32768 / pp65536 +0.7 / +0.6 %, Dense8 flat, 2026-10-28).
+                                               parent.policy, dense_routes())) {
+        // The parent writes its six parts directly (linear's bits), with no [rows,T] intermediate and no split_rows
+        // copy: Flash-Next's [13952,2560] (candidates §7 D7: FP4-Local pp32768 / pp65536 +0.7 / +0.6 %, Dense8 flat,
+        // 2026-10-28) and Qwen4-35B-A3B's [9856,2048] prompt copy on the 8-bit dense route.
         if constexpr (kRuns<A>) {
             Tensor* parts[] = {&qf, &gate, &kf, &vf, &iqf, &ik};
             ops::linear_qsa_group(x, parent.weight, parts, parent.policy, ws, s, dense_routes());
@@ -2192,6 +2248,18 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
             ops::sigmoid_mul_ggml_encoded(gate, gated, p.output.input_perm, p.output.perm_block, encoded, s);
             Tensor* const outs[] = {&y};
             ops::ggml_linear_encoded(encoded, p.output.ggml, outs, s);
+        }
+        return y;
+    }
+    if (!output_update && !(scan_ != nullptr && eager_chunk_) && !p.output.is_ggml() &&
+        ops::linear_q8_encoded_supported(p.output.weight, p.output.policy, dense_routes())) {
+        // The q8-dual-int8 routes (Dense8 prompt calls): the gate writes the output projection's int8 planes (no gated
+        // BF16 output, no encoding launch; the same planes, so the same bits).
+        Tensor encoded = ws.alloc(DType::I32, {static_cast<std::int32_t>(
+                                                   ops::linear_q8_encoded_bytes(p.output.weight, T, dense_routes()) / 4)});
+        if constexpr (kRuns<A>) {
+            ops::sigmoid_mul_q8_encoded(gate, gated, p.output.weight, dense_routes(), encoded, s);
+            ops::linear_q8_encoded(encoded, p.output.weight, y, dense_routes(), s);
         }
         return y;
     }
@@ -2458,14 +2526,38 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     }
     // The dense shared expert's product and output (over its input), and the trailing T columns the combine reads; a
     // shared job's output is the call's last T columns.
-    Tensor product    = shared_job ? Tensor{} : a.alloc(DType::BF16, {I, SW});
-    Tensor shared_all = shared_job ? Tensor{} : carried && SW == T ? carry_.shared : a.alloc(DType::BF16, {H, SW});
-    Tensor shared     = shared_job ? outputs.slice(1, K * T, T) : shared_all.slice(1, SW - T, T);
-    // Each call of the dense shared expert as that call alone runs it: every gate/up projection, then every down.
     // A loop visit's low-rank updates of the shared expert: its gate and up project to BF16, take their updates, then
     // SiLU(gate) * up; its down takes its own after the projection.
     const bool shared_updates = updates != nullptr && updates->shared();
+    // Under the 8-bit dense prompt route (Q8Int8) the Q8 gate/up projects to BF16 (shared_swiglu) and SiLU(gate) * up
+    // writes the down projection's int8 planes (no BF16 product, no encoding launch; the same planes, so the same bits).
+    const bool shared_encoded = !shared_job && !shared_updates && !(scan_ != nullptr && eager_chunk_) &&
+                                !p.shared_gate_up.is_ggml() && !p.shared_down.is_ggml() &&
+                                p.shared_gate_up.weight.qtype == QType::Q8_G32_FP16 &&
+                                ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8) && I % 256 == 0 &&
+                                ops::linear_q8_encoded_supported(p.shared_down.weight, p.shared_down.policy, dense_routes());
+    Tensor product    = shared_job || shared_encoded ? Tensor{} : a.alloc(DType::BF16, {I, SW});
+    Tensor shared_all = shared_job ? Tensor{} : carried && SW == T ? carry_.shared : a.alloc(DType::BF16, {H, SW});
+    Tensor shared     = shared_job ? outputs.slice(1, K * T, T) : shared_all.slice(1, SW - T, T);
+    // Each call of the dense shared expert as that call alone runs it: every gate/up projection, then every down.
     const auto run_shared = [&](cudaStream_t stream) {
+        if (shared_encoded) {
+            for (const auto [from, n] : shared_chunks) {
+                auto scope       = a.scope();
+                Tensor projected = a.alloc(DType::BF16, {2 * I, n});
+                project(sx.slice(1, from, n), p.shared_gate_up, projected, a, stream, dense_routes());
+                Tensor encoded = a.alloc(DType::I32, {static_cast<std::int32_t>(
+                                                          ops::linear_q8_encoded_bytes(p.shared_down.weight, n,
+                                                                                       dense_routes()) / 4)});
+                Tensor shared_chunk = shared_all.slice(1, from, n);
+                if constexpr (kRuns<A>) {
+                    ops::silu_mul_q8_encoded(projected.slice(0, 0, I), projected.slice(0, I, I), p.shared_down.weight,
+                                             dense_routes(), encoded, stream);
+                    ops::linear_q8_encoded(encoded, p.shared_down.weight, shared_chunk, dense_routes(), stream);
+                }
+            }
+            return;
+        }
         for (const auto [from, n] : shared_chunks) {
             Tensor product_chunk = product.slice(1, from, n);
             if (shared_updates && p.shared_up) {

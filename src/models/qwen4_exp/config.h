@@ -253,10 +253,11 @@ struct TextConfig {
     // stream-ring and RAM slots take it), set by the loader from the stored banks; 0 means the NVFP4
     // record's. expert_frame_bytes: the mean stride, rounded up (the expert cache's sizing unit: its
     // pools give every layer the same frame count; ExpertResidency::average_frame_bytes).
-    // expert_frame_pools: the cache's pools, one per distinct stride (runtime::expert_offload::frame_pools).
+    // expert_pool_layers: the cache's pools, one per distinct stride, each its layer count
+    // (runtime::expert_offload::frame_pool_layers), set by the loader.
     std::uint64_t expert_frame_stride = 0;
     std::uint64_t expert_frame_bytes  = 0;
-    std::uint32_t expert_frame_pools  = 1;
+    std::vector<std::uint32_t> expert_pool_layers;
     // What the fast-path selection and --a8-activations' routes read of the weights (program/fast_paths.h),
     // set by the loader from their stored formats, so a start decides before it reads them and Engine::plan
     // as it does: the GDN q/k/v/z projection's format (one dense kernel family serves every layer; a BF16

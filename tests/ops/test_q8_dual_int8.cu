@@ -22,7 +22,8 @@
 //      hyper-connection down projection's kernel), which X samples only;
 //   S  (Windows) the same full call with every TMA launch reading its staged descriptors (the fallback for a misaligned
 //      parameter block) gives the same bits;
-//   G  [12288, 2048]: the GDN input projection's split output (qkv rows, z rows) holds the full call's bits, both forms;
+//   G  [12288, 2048]: the GDN input projection's split output (qkv rows, z rows), and [9856, 2048]: the QSA group's six
+//      segments (linear_qsa_group), hold the full call's bits, both forms;
 //   adversarial x: a 1000x outlier group, an all-zero group, a group of values near 1e-35 (the exponent clamp at -94), and a
 //   token whose values span 2^-20 .. 2^4 inside its groups.
 // --bench: CUDA-event timings (warm, 20 calls) of the ring, the linear route at both forms (with and without the dual
@@ -359,6 +360,27 @@ void verify_shape(int n, int k, int t, std::uint32_t seed) {
                 }
             check(same, tag + " G: the split output differs from the full output" + form);
             cudaFree(qkv), cudaFree(z);
+        }
+        // G: the QSA group projection's six segments ([9856, 2048]: query, gate, key, value, index query, index key;
+        // linear_qsa_group's route), the full call's bits.
+        if (n == 9856) {
+            constexpr int rows[6] = {4096, 4096, 512, 512, 512, 128};
+            __nv_bfloat16* seg[6];
+            for (int i = 0; i < 6; ++i) CUDA_CHECK(cudaMalloc(&seg[i], static_cast<std::size_t>(t) * rows[i] * 2));
+            run_route(p, limbs, 0, t,
+                      LinearBf16SegmentedOutput<4096, 4096, 512, 512, 512, 128>{{seg[0], seg[1], seg[2], seg[3], seg[4], seg[5]}},
+                      planes, s);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            bool same = true;
+            for (int i = 0, begin = 0; i < 6; begin += rows[i], ++i) {
+                const auto h = download(seg[i], static_cast<std::size_t>(t) * rows[i]);
+                for (int tok = 0; tok < t && same; ++tok)
+                    for (int r = 0; r < rows[i]; ++r)
+                        same = same && same_bits(h[static_cast<std::size_t>(tok) * rows[i] + r],
+                                                 full[static_cast<std::size_t>(tok) * n + begin + r]);
+            }
+            check(same, tag + " G: the QSA group's segments differ from the full output" + form);
+            for (auto* d : seg) cudaFree(d);
         }
     }
 

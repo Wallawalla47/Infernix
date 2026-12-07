@@ -129,6 +129,9 @@ struct HcNormOperands {
     float* inverses;         // [T][S]
     bf16* normalized;        // [T][W]: the BF16 operand
     Q8DualInt8Planes planes; // the int8 operand
+    // [T]: the int8 up GEMM operand's flags, which the down GEMM's epilogue sets (HcMixCodes): zeroed here, so no
+    // memset sits between the norm and the down GEMM. Null on the BF16 route (read only by the int8 one).
+    std::uint8_t* clear_bad;
 };
 
 constexpr int kNormThreads = 256; // thread x: features [8x, 8x + 8) of every stream
@@ -331,7 +334,12 @@ __global__ __launch_bounds__(kNormThreads, kNormMinBlocks<Limbs>) void hc_prefil
             }
         }
         const int any_bad = __syncthreads_or(all_finite ? 0 : 1);
-        if (x == 0) { o.planes.bad[t] = static_cast<std::uint8_t>(any_bad); }
+        if (x == 0) {
+            o.planes.bad[t] = static_cast<std::uint8_t>(any_bad);
+            // Set on every int8 operand (the one-limb route allocates the up operand's codes). Here, with no null test,
+            // it spills as without it; at the kernel's start, or tested, one more STL/LDL each variant (SASS, 12-07).
+            o.clear_bad[t] = 0;
+        }
     }
 }
 
@@ -742,6 +750,56 @@ struct HcEncodeMixEpilogue {
             }
         }
     }
+
+    // The same encode on the tokens-as-A kernel's warp tile (q8_int8_tma.cuh): a warp's 32 rows are one group, and a
+    // token's 32 values of it sit in the 4 lanes of its quad (8 each: rows mr * 8 + 2 lid + {0, 1}).
+    template <class T, bool Full>
+    __device__ __forceinline__ void finish_tma(const HcMixCodes& out, const float (&acc)[T::kMmaTokens][T::kMmaRows][4],
+                                               int row0, int token0, int token_end, int gid, int lid) const {
+        static_assert(T::kWarpRows == 32 && T::kMmaRows == 4, "a warp holds exactly one 32-row group");
+        const int group = row0 / 32;
+#pragma unroll
+        for (int mt = 0; mt < T::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int t = token0 + mt * 16 + gid + 8 * h;
+                float m[8];
+                float amax  = 0.0F;
+                bool finite = true;
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    m[v]   = hc_gate(acc[mt][v >> 1][2 * h + (v & 1)]);
+                    amax   = fmaxf(amax, fabsf(m[v]));
+                    finite = finite && isfinite(m[v]);
+                }
+#pragma unroll
+                for (int offset = 1; offset < 4; offset <<= 1) {
+                    amax            = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, offset));
+                    const int other = __shfl_xor_sync(0xFFFFFFFFU, finite ? 1 : 0, offset);
+                    finite          = finite && other != 0;
+                }
+                if (!Full && t >= token_end) { continue; }
+                int E = 0;
+                if (finite && amax > 0.0F) { E = max(-94, ((__float_as_int(amax) >> 23) & 0xFF) - 126); }
+#pragma unroll
+                for (int mr = 0; mr < 4; ++mr) {
+                    const int q0 = finite ? max(-128, min(127, __float2int_rn(ldexpf(m[2 * mr], 7 - E)))) : 0;
+                    const int q1 = finite ? max(-128, min(127, __float2int_rn(ldexpf(m[2 * mr + 1], 7 - E)))) : 0;
+                    const auto pair = static_cast<unsigned short>((q0 & 0xFF) | ((q1 & 0xFF) << 8));
+                    *reinterpret_cast<unsigned short*>(out.planes.hi + static_cast<std::size_t>(t) * kRank + row0 + mr * 8 +
+                                                       2 * lid) = pair;
+                }
+                if (lid == 0) {
+                    const std::int32_t bias = ((143 - kQ8DualInt8Shift + E) << 23) | 0x400000;
+                    const std::size_t pair =
+                        static_cast<std::size_t>(group) * out.planes.exp_stride * 2 + (t >> 1) * 4 + (t & 1);
+                    out.planes.hi_bias[pair]     = bias;
+                    out.planes.hi_bias[pair + 2] = bias;
+                    if (!finite) { out.planes.bad[t] = 1; }
+                }
+            }
+        }
+    }
 };
 
 // The int8 up GEMM's schedule names for HcCollapseEpilogue: a 64-row tile of the 4 streams' 16 features, one warp row.
@@ -945,10 +1003,17 @@ void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Te
         o.planes              = carve_q8_dual_int8_planes(span.data, kWidth, T, limbs);
     }
     auto* mix = limbs == 1 ? nullptr : static_cast<bf16*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * kRank * 2).data);
+    // --a8-activations: m as one-limb codes for the int8 up GEMM. The up GEMM reads the flags of columns below T only.
+    Q8DualInt8Planes codes{};
+    if (limbs == 1) {
+        const DeviceSpan span = workspace.alloc_bytes(q8_dual_int8_planes_bytes(kRank, T, 1));
+        codes                 = carve_q8_dual_int8_planes(span.data, kRank, T, 1);
+        o.clear_bad           = codes.bad;
+    }
     fp32_norm ? launch_norm<float>(o, kind, limbs, T, stream) : launch_norm<bf16>(o, kind, limbs, T, stream);
     // Tiles by width (bench/ops/hyper_connection_bench.cu, RTX 5090, 2026-12-05; every tile gives the same bits): the
     // BF16 down GEMM 64 x 64 (3 stages, 2 CTAs an SM) to 2,048 columns, then 64 x 128 (measured against 128 x 64,
-    // 128 x 128 and 64 x 96); the int8 one 128 x 64 (64 x 128 alike); the up GEMMs below.
+    // 128 x 128 and 64 x 96); the int8 one below; the up GEMMs below.
     if (limbs == 0) {
         if (T <= 2048) {
             launch_down_bf16<Bf16A16TmaMmaSchedule<64, 64, 64, 32, 32, 3, 2>>(down_bf16, o.normalized, T, mix, stream);
@@ -957,15 +1022,14 @@ void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Te
         }
     }
     if (limbs == 1) {
-        // --a8-activations: m as one-limb codes for the int8 up GEMM.
-        const DeviceSpan span = workspace.alloc_bytes(q8_dual_int8_planes_bytes(kRank, T, 1));
-        const Q8DualInt8Planes codes = carve_q8_dual_int8_planes(span.data, kRank, T, 1);
-        CUDA_CHECK(cudaMemsetAsync(codes.bad, 0, static_cast<std::size_t>(codes.exp_stride), stream));
         const Q8LinearOperands operands{nullptr, static_cast<const std::uint8_t*>(down.qdata),
                                         static_cast<const std::uint8_t*>(down.scales), kRank, kWidth, T,
                                         down.padded_shape[1]};
-        launch_q8_dual_int8_tiles<GemmCfg<128, 64, 64, 64, 16, 2, 1, false, true, false>, 1>(
-            operands, o.planes.view(), HcMixCodes{codes}, HcEncodeMixEpilogue{}, 0, T, stream);
+        // The tokens-as-A TMA kernel, 64 weight rows x 128 tokens a CTA (hyper_connection_bench, RTX 5090, 2026-12-07,
+        // the whole mix: 4,096 columns 245.6 -> 227.7 us against the cp.async ring of 128 x 64 tiles, 128 x 64 TMA
+        // 229.3; 1,024: 104.8 -> 84.5; 8,192: 509 -> 474; the same bits).
+        launch_q8_int8_tma<Q8Int8TmaTileT<2, 4, 32, 32>>(operands, o.planes.view(), HcMixCodes{codes},
+                                                          HcEncodeMixEpilogue{}, 0, T, stream);
         if (fp32_norm) {
             launch_up_int8(up, codes, T, HcCollapseEpilogue<float>{nullptr, o.residual, o.inverses,
                                                                    static_cast<const float*>(norm_weight.data),

@@ -11,6 +11,14 @@ reviewed change. Kernels are keyed by their mangled names, so a renamed or re-te
 new entry. Names of internal linkage (anonymous namespaces, file statics) carry a per-file id that
 changes with the file and the headers it includes; keys replace it with the file's name.
 
+Each host ABI has its own reviewed list, `cuda_stack_allowlist.json` on Windows and
+`cuda_stack_allowlist_linux.json` on Linux, and `check` and `update` use the running platform's by
+default. The two name some kernels differently: GCC builds pass TMA descriptors by value where MSVC
+builds take a `std::conditional` pointer parameter, nvcc prefixes more internal-linkage kernels with
+their file under Linux, and int64_t mangles as `l` or `x`. MSVC builds also instantiate both
+descriptor-passing variants, and a few kernels spill less under GCC. A reviewed spill is recorded
+from a build on each platform.
+
 The server's SASS listing is some 7 GB of text, nearly all of it one 2 GB device-linked cubin:
 `cuobjdump -sass` takes 19 minutes over it here, and `nvdisasm` holds the whole cubin in private
 memory per process. The stores and loads are counted in the code instead: the cubins are extracted
@@ -33,7 +41,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-DEFAULT_ALLOWLIST = Path(__file__).with_name("cuda_stack_allowlist.json")
+DEFAULT_ALLOWLIST = Path(__file__).with_name("cuda_stack_allowlist.json" if sys.platform == "win32"
+                                             else "cuda_stack_allowlist_linux.json")
 FUNCTION = re.compile(r"^\s*Function\s+(\S+):\s*$")
 USAGE = re.compile(r"\b(STACK|LOCAL):(\d+)\b")
 # An sm_120 instruction is 16 little-endian bytes whose low 12 bits are its opcode (the guard predicate follows in bits

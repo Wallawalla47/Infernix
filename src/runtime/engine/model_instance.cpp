@@ -435,9 +435,12 @@ OffloadedFrames estimate_offloaded_frames(const models::qwen3_5::Model& model, c
     demand.max_frames  = expert_offload::ExpertResidency::max_frames(layout);
     demand.fixed       = not_uploaded + (reservation - sequence.graph_allowance_bytes()) + out.beside;
     const expert_offload::VramSizing sizing = expert_offload::size_expert_frames(snapshot, demand);
-    const std::uint32_t slack = expert_offload::pool_slack_frames(
-        expert_offload::frame_pools(out.strides), expert_offload::ExpertResidency::kChunkBytes, demand.frame_bytes);
-    out.frames      = sizing.frames > slack ? sizing.frames - slack : 0U;
+    const std::vector<std::uint32_t> pools = expert_offload::frame_pool_layers(out.strides);
+    const std::uint32_t slack =
+        expert_offload::pool_slack_frames(pools.size(), expert_offload::ExpertResidency::kChunkBytes, demand.frame_bytes);
+    // As its pools back them (several pools back a multiple of the layers).
+    out.frames      = expert_offload::backed_pool_frames(sizing.frames > slack ? sizing.frames - slack : 0U, pools,
+                                                         static_cast<std::uint32_t>(moe.num_experts));
     out.frame_bytes = demand.frame_bytes;
     out.headroom    = sizing.headroom;
     return out;

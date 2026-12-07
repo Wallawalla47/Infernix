@@ -42,11 +42,14 @@ std::uint8_t* ExpertResidency::Pool::base() const noexcept {
 }
 
 std::uint64_t ExpertResidency::table_bytes(const ExpertLayout& layout, std::int32_t max_columns) noexcept {
-    const std::uint64_t keys = static_cast<std::uint64_t>(layout.layers) * layout.experts;
-    const std::uint64_t route =
-        static_cast<std::uint64_t>(layout.top_k) * static_cast<std::uint64_t>(max_columns) * layout.layers;
+    const std::uint64_t keys    = static_cast<std::uint64_t>(layout.layers) * layout.experts;
     const std::uint64_t landing = 2ULL * layout.layers * kLandingSlots; // table + landed log
-    return (keys + route + landing) * sizeof(std::int32_t);
+    return (keys + landing) * sizeof(std::int32_t) + route_bytes(layout, max_columns);
+}
+
+std::uint64_t ExpertResidency::route_bytes(const ExpertLayout& layout, std::int32_t max_columns) noexcept {
+    return static_cast<std::uint64_t>(layout.top_k) * static_cast<std::uint64_t>(max_columns) * layout.layers *
+           sizeof(std::int32_t);
 }
 
 std::uint32_t ExpertResidency::max_frames(const ExpertLayout& layout) noexcept {
@@ -229,18 +232,12 @@ std::uint64_t ExpertResidency::pool_bytes() const noexcept {
 }
 
 std::vector<std::uint32_t> ExpertResidency::split_frames(std::uint32_t frames) const {
-    std::vector<std::uint32_t> out(pools_.size());
-    if (pools_.size() == 1) {
-        out[0] = std::min(frames, pools_[0].limit);
-        return out;
-    }
-    // Every layer the same count: frames / layers average frames (the pools' bytes then sum to
-    // about frames * frame_bytes()).
-    const std::uint32_t per_layer = frames / layers_;
+    std::vector<std::uint32_t> layers(pools_.size()), limits(pools_.size());
     for (std::size_t p = 0; p < pools_.size(); ++p) {
-        out[p] = std::min(per_layer * static_cast<std::uint32_t>(pools_[p].layers.size()), pools_[p].limit);
+        layers[p] = static_cast<std::uint32_t>(pools_[p].layers.size());
+        limits[p] = pools_[p].limit;
     }
-    return out;
+    return split_pool_frames(frames, layers, limits);
 }
 
 ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram,

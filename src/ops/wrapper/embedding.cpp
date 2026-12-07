@@ -250,4 +250,28 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
     }
 }
 
+void embedding_beside(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream, std::int32_t ctas,
+                      DeviceFault fault) {
+    if (table.qtype != QType::BF16_P12 || table.layout != QuantLayout::P12Rows) {
+        throw std::invalid_argument("embedding_beside: the table must be BF16_P12 P12Rows");
+    }
+    if (ctas < 1) { throw std::invalid_argument("embedding_beside: ctas must be at least 1"); }
+    if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding_beside: ids must be I32"); }
+    if (out.dtype != DType::BF16) { throw std::invalid_argument("embedding_beside: out must be BF16"); }
+    (void)numel_allow_zero(ids, "ids");
+    (void)numel_allow_zero(out, "out");
+    require_ids_shape(ids);
+    require_out_shape(ids, out);
+    require_weight_2d(table);
+    if (table.shape[1] != out.ne[0] || table.shape[1] % 8 != 0) {
+        throw std::invalid_argument("embedding_beside: bf16_p12 table d must match out.ne[0] and be a multiple of 8");
+    }
+    if (table.qdata == nullptr || table.qhigh == nullptr || table.scales == nullptr || table.escapes == nullptr) {
+        throw std::invalid_argument("embedding_beside: bf16_p12 planes must be non-null");
+    }
+    if (is_empty_T(ids, out)) { return; }
+    require_non_empty_tensors(ids, out);
+    detail::embed_gather_p12_launch(ids, table, out, stream, fault, ctas);
+}
+
 } // namespace infernix::ops

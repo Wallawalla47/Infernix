@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -594,6 +595,8 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 
 bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_head_screen.valid(); }
 
+bool LoadPlan::packed_embedding() const { return !impl_->packed_host_objects.empty(); }
+
 const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*impl_->ablate : nullptr; }
 
 const LoopAdapter* LoadPlan::loop() const { return impl_->loop ? &*impl_->loop : nullptr; }
@@ -634,8 +637,15 @@ std::uint64_t LoadPlan::vision_staging_bytes() const {
 }
 
 std::uint64_t LoadPlan::device_bytes() const {
-    return impl_->materialization.device_capacity_bytes + impl_->packed_bytes +
-           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
+    const std::vector<std::uint64_t> allocations = device_allocations();
+    return std::accumulate(allocations.begin(), allocations.end(), std::uint64_t{0});
+}
+
+std::vector<std::uint64_t> LoadPlan::device_allocations() const {
+    std::vector<std::uint64_t> out{impl_->materialization.device_capacity_bytes};
+    if (impl_->packed_bytes != 0) { out.push_back(impl_->packed_bytes); }
+    if (impl_->draft_materialization) { out.push_back(impl_->draft_materialization->device_capacity_bytes); }
+    return out;
 }
 
 std::uint32_t LoadPlan::public_token_count() const {
@@ -926,7 +936,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             const std::uint64_t layers = out->weights.layers.size();
             out->config.text.expert_frame_bytes = (stride_sum + layers - 1) / layers;
         }
-        out->config.text.expert_frame_pools = static_cast<std::uint32_t>(runtime::expert_offload::frame_pools(strides));
+        out->config.text.expert_pool_layers = runtime::expert_offload::frame_pool_layers(strides);
         if (out->config.text.exact_experts && (!out->config.text.moe.a16_experts || out->config.text.moe.a4_prompts)) {
             throw ArtifactError("Qwen4Exp: exact expert banks are A16 only (no activation scales)");
         }

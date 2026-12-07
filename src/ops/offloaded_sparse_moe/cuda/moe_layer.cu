@@ -3681,8 +3681,15 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     }
     if (use_wide) {
         // The tensor-core narrow kernels' prepare (prepare_x) encoded every token's x limbs already.
+        // Qwen4-35B-A3B's W4A4 call with one A4(x) a column, from kAllJobsMinColumns columns: its narrow jobs join the
+        // wide tiles (the FP4 narrow kernels compute the wide route's bits, a4_nmma_call), so no narrow kernel runs.
+        // Below that a call's experts are mostly narrow and the narrow kernels are the faster pass.
+        const bool all_jobs = !cpu && fetch == nullptr && source.a4_layer_input &&
+                              source.shape == moe::kQwen4_35BShape && dispatch.shared_first == 0x7FFFFFFF &&
+                              route_columns >= moe::wide::kAllJobsMinColumns &&
+                              a4_nmma_call(source, static_cast<int>(x.ne[1]), layout);
         wide = moe::wide::prepare(x, dispatch, source, top_k, max_jobs, pass_jobs, layout, outputs, stream,
-                                  a16_nmma_call(source, static_cast<int>(x.ne[1]), layout));
+                                  a16_nmma_call(source, static_cast<int>(x.ne[1]), layout), all_jobs);
         layout.x_entries_encoded = wide->x_all_entries; // the narrow passes then skip their x encode
     }
     MoeExpertSource unlanded = source; // landing is for forked calls only
@@ -3705,9 +3712,11 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                                             stage_kernel, dispatch, unlanded, base, jobs, flags, job_records, fetch,
                                             StageBytes{}));
         }
-        launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base, jobs,
-                    layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream,
-                    in_place ? in_place_phase : PassPhase::All);
+        if (!wide || !wide->all_jobs) {
+            launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base,
+                        jobs, layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream,
+                        in_place ? in_place_phase : PassPhase::All);
+        }
         if (wide) { moe::wide::run_pass(*wide, base / pass_jobs, stream); }
     }
     if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }

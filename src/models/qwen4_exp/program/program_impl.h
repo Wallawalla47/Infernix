@@ -50,6 +50,7 @@
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/cast.h"
+#include "infernix/ops/embedding.h"
 #include "infernix/ops/gdn_replay.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/qsa.h"
@@ -409,6 +410,10 @@ struct DeviceLayout {
     std::size_t logits32 = 0, logits16 = 0, token_counts = 0, work = 0, staging = 0;
     // A pair call's tail chunk: its staged inputs' own image (the io prefix of kPairTailColumns columns).
     std::size_t pair_io = 0;
+    // A prompt call's token embeddings gathered beside the call before it (ProgramImpl::gather_beside): a chunk's
+    // BF16 columns; 0 unless experts are resident (prefill's overlap_next) and the embedding is packed (the gather
+    // reads bf16_p12 rows only).
+    std::size_t embed_rows = 0;
     std::int32_t staging_slots = 0; // misses staged per pass of a layer's experts
     // Offloaded experts whose staging covers the widest decode call's jobs (no SSD tier, or the exclusive layout's:
     // plan_device): the widest call the fork route takes, the bank's widest narrow call (ops::moe_narrow_call_columns);
@@ -805,6 +810,9 @@ public:
             throw std::logic_error("Qwen4Exp: decode io must precede the n-gram rows");
         }
         d.pair_io = align(d.io.ngram + row_bytes * heads * static_cast<std::size_t>(kPairTailColumns));
+        d.embed_rows = o.resident_experts && o.packed_embedding && !o.causal_scoring
+                           ? align(2ULL * c.hidden_size * static_cast<std::size_t>(d.chunk))
+                           : 0;
         // The head's FP32 logits, which the sampler, verification, constraints and the prompt readout read; with
         // BF16 logits their BF16 rounding beside them (the lossless head writes only that).
         const bool bf16_head = o.bf16_logits && c.lossless;
@@ -1012,27 +1020,42 @@ public:
         d.staging       = static_cast<std::size_t>(d.staging_slots) * d.record_stride;
 
         auto& b     = d.bytes;
+        // Each of the constructor's allocate() calls, once: its bytes, and their place in the block (the constructor
+        // carves them in its own order; the sum does not depend on it).
+        std::uint64_t block = 0;
+        const auto part     = [&block](std::uint64_t bytes) {
+            block += (bytes + kProgramBlockAlignment - 1) / kProgramBlockAlignment * kProgramBlockAlignment;
+            return bytes;
+        };
         b.kv_pages  = d.kv_pages;
-        b.kv        = d.kv_elastic ? kv_mapped_bytes(d, d.kv_base_pages) : d.kv;
+        b.kv_mapped = d.kv_elastic ? kv_mapped_bytes(d, d.kv_base_pages) : 0;
+        b.kv        = d.kv_elastic ? b.kv_mapped : part(d.kv);
         b.kv_max    = d.kv;
-        b.workspace = d.work;
-        b.staging   = d.staging;
-        const std::uint64_t drafter_state = (d.mtp ? d.mtp_column_bytes * lanes * (W + 2) + 2ULL * di * W * lanes : 0) +
-                                            d.dflash_features + d.dflash_ring + d.drafter_pool;
-        b.state   = d.gdn_bytes + d.ple + d.tails + d.window + d.records_bytes + d.ple_records + d.qsa_records + drafter_state;
-        b.drafter = drafter_state + d.mtp_ones + 4ULL * d.mtp_io.words + 4ULL * d.dflash_io.words;
-        b.io = d.io.bytes + d.pair_io + d.logits32 + d.logits16 + 4ULL * d.tree_io.words + 4ULL * lanes + 4ULL * lanes +
-               sizeof(ops::SamplingConfig) * lanes + d.token_counts + 4ULL * d.spec.words + d.mtp_ones +
-               4ULL * d.mtp_io.words + 4ULL * d.dflash_io.words + kGateStatsBytes * lanes +
-               (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
-               (o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) + constraint_bytes(lanes, W) +
-               grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_logits16 +
-               d.score_io + d.score_hidden + d.gate_probe + d.gate_lanes;
-        // A resident residency holds only its tables (no route log or landing frames).
+        b.workspace = part(d.work);
+        b.staging   = part(d.staging);
+        const std::uint64_t mtp_column = d.mtp ? d.mtp_column_bytes * lanes : 0;
+        const std::uint64_t drafter_state =
+            (d.mtp ? part(mtp_column * W) + part(mtp_column) + part(mtp_column) + part(2ULL * di * W * lanes) : 0) +
+            part(d.dflash_features) + part(d.dflash_ring) + part(d.drafter_pool);
+        const std::uint64_t drafter_io = part(d.mtp_ones) + part(4ULL * d.mtp_io.words) + part(4ULL * d.dflash_io.words);
+        b.state   = part(d.gdn_bytes) + part(d.ple) + part(d.tails) + part(d.window) + part(d.records_bytes) +
+                    part(d.ple_records) + part(d.qsa_records) + drafter_state;
+        b.drafter = drafter_state + drafter_io;
+        b.io = part(d.io.bytes) + part(d.pair_io) + part(d.embed_rows) + part(d.logits32) + part(d.logits16) + part(4ULL * d.tree_io.words) +
+               part(4ULL * lanes) + part(4ULL * lanes) + part(sizeof(ops::SamplingConfig) * lanes) + part(d.token_counts) +
+               part(4ULL * d.spec.words) + drafter_io + part(kGateStatsBytes * lanes) +
+               part(o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
+               part(o.ngram_table && o.ngram_table->nvfp4_scale ? sizeof(std::uint32_t) : 0) +
+               part(constraint_bytes(lanes, W)) + part(grammar_mask_bytes(d.token_domain, lanes, W)) +
+               part(d.score_residuals) + part(d.score_logits) + part(d.score_logits16) + part(d.score_io) +
+               part(d.score_hidden) + part(d.gate_probe) + part(d.gate_lanes);
+        // A resident residency holds only its tables (no route log or landing frames); they are its own allocations.
         b.residency            = o.resident_experts ? 4ULL * c.stored_layers() * c.moe.experts
                                                     : ExpertResidency::table_bytes(expert_layout(c), d.columns);
+        b.residency_route      = o.resident_experts ? 0U : ExpertResidency::route_bytes(expert_layout(c), d.columns);
         // The resident mode's Vision encode window (design §15B): an offloaded Program lends its frames instead.
-        b.vision_window        = o.resident_experts ? o.resident_vision_window_bytes : 0U;
+        b.vision_window        = part(o.resident_experts ? o.resident_vision_window_bytes : 0U);
+        b.block                = block;
         b.expert_record_stride = d.record_stride;
         b.expert_tier_list_slots =
             tier_ring_slots(o, d.staging_slots) + HostExpertTier::Options{}.prefetch + HostExpertTier::Options{}.demotion;
@@ -1219,8 +1242,19 @@ public:
         }
     }
 
-    static void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
-        buffer = DeviceBuffer(bytes);
+    // The next `bytes` of the block (a view; the block is freed with the Program); none for 0 bytes, as DeviceBuffer(0).
+    DeviceSpan carve(std::size_t bytes) {
+        if (bytes == 0) { return {}; }
+        const std::uint64_t taken = (bytes + kProgramBlockAlignment - 1) / kProgramBlockAlignment * kProgramBlockAlignment;
+        if (block_carved_ + taken > block_.bytes) {
+            throw std::logic_error("Qwen4Exp: the Program's allocations exceed its device block");
+        }
+        const DeviceSpan span{static_cast<std::byte*>(block_.p) + block_carved_, bytes};
+        block_carved_ += taken;
+        return span;
+    }
+    void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally) {
+        buffer = DeviceBuffer::borrowed(carve(bytes));
         tally += bytes;
     }
 
@@ -1282,6 +1316,7 @@ public:
         SpillGuard guard(*vram_);
         guard.begin();
         std::uint64_t allocated = 0;
+        block_ = DeviceBuffer(plan_.bytes.block);
         // What the step page-locks beside its device allocations (the io images and the expert cache's host tables),
         // which the guard takes off the shared system memory use it reads (SpillGuard::end).
         const std::uint64_t pinned_before = pinned_buffer_bytes();
@@ -1330,6 +1365,14 @@ public:
         io_host_ = PinnedHostBuffer(io_layout_.bytes);
         allocate(pair_io_, plan_.pair_io, allocated);
         pair_host_ = PinnedHostBuffer(plan_.pair_io);
+        if (plan_.embed_rows != 0) {
+            allocate(embed_rows_, plan_.embed_rows, allocated);
+            embed_ids_host_ = PinnedHostBuffer(4ULL * static_cast<std::size_t>(plan_.chunk));
+            // The least priority: the call it runs beside keeps its SMs first.
+            int least_priority = 0, greatest_priority = 0;
+            CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority));
+            CUDA_CHECK(cudaStreamCreateWithPriority(&overlap_.embed_stream, cudaStreamNonBlocking, least_priority));
+        }
         allocate(logits32_, plan_.logits32, allocated);
         allocate(logits16_, plan_.logits16, allocated);
         if (plan_.tree_paths != 0) {
@@ -1422,7 +1465,7 @@ public:
         if (plan_.drafter_pool > 0) { create_drafter_pool(experts, allocated); }
         work_capacity_ = plan_.work;
         wide_work_     = plan_.wide_work;
-        work_          = std::make_unique<WorkspaceArena>(work_capacity_);
+        work_          = std::make_unique<WorkspaceArena>(carve(work_capacity_));
         allocated += work_capacity_;
         // The wide arena's planner (candidates QG-01), from the parameters alone: the load-time chunk fits below run
         // before the Forward exists. The lossless route keeps its workspace formula.
@@ -1498,7 +1541,7 @@ public:
             if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
         }
         allocated += plan_.bytes.residency;
-        if (allocated != plan_.bytes.fixed_bytes()) {
+        if (allocated != plan_.bytes.fixed_bytes() || block_carved_ != plan_.bytes.block) {
             throw std::logic_error("Qwen4Exp: the Program's device allocations differ from its device plan");
         }
         // The Program's own pinned buffers as they grew in the step, and the residency's (built in it). The drafter
@@ -1754,6 +1797,12 @@ public:
                     .per_part = tier->stream_bounce_slots() / ExpertStream::kBounceParts});
             }
             experts.stream = expert_stream_.get();
+        }
+        // Without the expert stream, a prompt call enqueued on an idle device reads its n-gram rows behind the gate
+        // into a pinned image of its own (run_rows_behind): the io image's rows are restaged for the next call while
+        // this call's gated copy may still wait at ple.layer.
+        if (!expert_stream_ && io_layout_.mtp_ids > io_layout_.ngram) {
+            gate_rows_host_ = PinnedHostBuffer(io_layout_.mtp_ids - io_layout_.ngram);
         }
         // CPU-served misses for decode and verify calls, and for every call of at most
         // kMaxCpuColumns columns (short prompts, chunk remainders, forced tokens), whose experts are
@@ -2945,7 +2994,17 @@ public:
         // the others, and a call the stream turns down, read them first.
         // FP4-Local from a volume (2026-10-30, three interleaved runs): pp16413 6,829 -> 6,999 tok/s, pp4096
         // 2,727 -> 2,802 (every pair ahead).
-        const bool rows_behind = expert_stream_ && width >= stream_min_columns() && !walk_.active;
+        // Without the expert stream, a call enqueued while no prompt call runs (a prompt's first) reads its rows behind
+        // the gate into gate_rows_host_, so the GPU embeds and runs the layers before ple.layer meanwhile: it otherwise
+        // waited for the whole read (Qwen4-35B-A3B, 4,096-token calls from an n-gram volume: 2.7-6.8 ms before the
+        // first kernel, nsys 2026-12-06). A later call's rows are read while the call before it runs.
+        const bool rows_gated = !expert_stream_ && io_prefix(width) > io_layout_.ngram &&
+                                gate_rows_host_.size() >= io_prefix(width) - io_layout_.ngram &&
+                                width >= kStreamMinColumns && !walk_.active && prompt_call_done_.ready() &&
+                                gate_rows_done_.ready();
+        const bool rows_behind = (expert_stream_ && width >= stream_min_columns() && !walk_.active) || rows_gated;
+        // Before the host reads the call's n-gram rows, so the gather has that time beside the running call too.
+        const bool gathered = !rows_behind && gather_beside(lane.history, begin, width);
         {
             const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
                                                static_cast<std::uint64_t>(rows_behind ? 0 : width));
@@ -2960,15 +3019,25 @@ public:
         const bool streamed = !walk_.active && stream_chunk(width);
         score_column_       = begin;
         const execution::VisionInput* vision = stage_vision(lane, static_cast<std::uint32_t>(begin), width);
-        if (rows_behind && streamed) {
-            run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision);
+        if (rows_gated) {
+            run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, false,
+                            static_cast<std::byte*>(gate_rows_host_.data()), &gate_rows_done_);
+        } else if (rows_behind && streamed) {
+            run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, true, host_io() + io_layout_.ngram);
         } else {
             if (rows_behind) {
                 const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
                                                    static_cast<std::uint64_t>(width));
                 stage_ngram(lane, lane.history, begin, width, 0);
             }
-            run(1, width, 1, chunk ? &*chunk : nullptr, vision, streamed);
+            embed_gathered_ = gathered; // forward_call takes the rows (and clears it)
+            try {
+                run(1, width, 1, chunk ? &*chunk : nullptr, vision, streamed);
+            } catch (...) {
+                embed_gathered_ = false;
+                throw;
+            }
+            embed_gathered_ = false;
         }
         if (last && !prefilling_besides(index)) {
             return_stream_lease();
@@ -3866,7 +3935,7 @@ private:
         for (const PinnedHostBuffer* buffer :
              {&score_host_, &gate_probe_host_, &nonfinite_flags_, &unpackable_flags_, &grammar_host_, &io_host_, &host_sampled_, &host_configs_,
               &pair_host_, &penalty_host_, &constraint_pinned_, &tree_host_, &device_error_, &walk_host_, &mtp_host_,
-              &dflash_host_, &spec_host_, &gate_host_, &commit_gate_host_, &flush_host_}) {
+              &dflash_host_, &spec_host_, &gate_host_, &gate_rows_host_, &embed_ids_host_, &commit_gate_host_, &flush_host_}) {
             bytes += buffer->size();
         }
         return bytes;
@@ -5502,6 +5571,34 @@ private:
         residency_->enqueue_route_download(s, batch * width);
     }
 
+    // A prompt call enqueued while the call before it runs (prefill's overlap_next) gathers its token embeddings at
+    // once on overlap_.embed_stream, beside that call. The table is in pinned host memory, so the gather is PCIe reads
+    // (~1.3 ms for 4,096 columns, nsys 2026-12-06) that otherwise opened the call on its stream. It runs on
+    // kEmbedBesideCtas CTAs at the least priority (ops::embedding_beside: the same bits), so the running call
+    // keeps its SMs. An id outside the table leaves the call to embed in its stream, which reports it. Returns
+    // whether the call takes the rows (forward_call, through embed_gathered_).
+    bool gather_beside(const std::vector<std::int32_t>& history, std::int32_t begin, std::int32_t width) {
+        const Weight& table = parameters_.token_embedding;
+        if (embed_rows_.bytes == 0 || walk_.active || prompt_call_done_.ready() || table.qtype != QType::BF16_P12 ||
+            table.layout != QuantLayout::P12Rows || width <= 0 ||
+            4ULL * static_cast<std::size_t>(width) > embed_ids_host_.size() ||
+            2ULL * c_.hidden_size * static_cast<std::size_t>(width) > embed_rows_.bytes) {
+            return false;
+        }
+        const std::int32_t* ids = history.data() + begin;
+        for (std::int32_t i = 0; i < width; ++i) {
+            if (ids[i] < 0 || static_cast<std::int64_t>(ids[i]) >= static_cast<std::int64_t>(table.n)) { return false; }
+        }
+        embed_ready_.synchronize(); // the previous gather has read its ids (long done: it ran beside a call)
+        std::memcpy(embed_ids_host_.data(), ids, 4ULL * static_cast<std::size_t>(width));
+        embed_free_.wait(overlap_.embed_stream); // the call that took the previous rows has read them
+        const Tensor ids_view(embed_ids_host_.data(), DType::I32, {width});
+        Tensor rows(embed_rows_.p, DType::BF16, {dim(c_.hidden_size), width});
+        ops::embedding_beside(ids_view, table, rows, overlap_.embed_stream, kEmbedBesideCtas);
+        embed_ready_.record(overlap_.embed_stream);
+        return true;
+    }
+
     // run() for a streamed prefill call staged without its n-gram rows: a helper thread reads them into the io
     // layout and publishes the gate's word while this thread enqueues the call, so the GPU embeds and runs the
     // layers before ple.layer (its experts streaming) during the read, where it otherwise waited for the whole
@@ -5510,11 +5607,14 @@ private:
     // thread touches none of them meanwhile, and its own host waits (a split call's routing, the stream's
     // bounce) cannot block the helper's publish. A failed read publishes zero rows (the call's results are
     // discarded with its error). The same rows and the same arithmetic: no bit changes.
+    // `rows`: the pinned image the rows are read into and the gated copy reads (the io image's rows, or
+    // gate_rows_host_ for a call without the stream); `done`, when set, is recorded after the call is enqueued.
     void run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t width, const execution::MtpChunk* chunk,
-                         const execution::VisionInput* vision) {
+                         const execution::VisionInput* vision, bool streamed, std::byte* rows,
+                         CudaCompletionEvent* done = nullptr) {
         const std::uint32_t word = next_gate_word();
         const execution::NgramRowGate gate{
-            .pinned_rows = host_io() + io_layout_.ngram,
+            .pinned_rows = rows,
             .ready       = gate_ready(),
             .expected    = reinterpret_cast<const std::uint32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.gate)};
         std::exception_ptr failed;
@@ -5522,20 +5622,23 @@ private:
             try {
                 const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
                                                    static_cast<std::uint64_t>(width));
-                stage_ngram(lane, lane.history, begin, width, 0);
+                ngram_window(lane.history, begin, width);
+                read_ngram_to(lane, width, rows);
             } catch (...) {
                 failed = std::current_exception();
-                std::memset(host_io() + io_layout_.ngram, 0, io_prefix(width) - io_layout_.ngram);
+                std::memset(rows, 0, io_prefix(width) - io_layout_.ngram);
             }
             publish_pinned_word(gate_ready(), word);
         });
         try {
-            run(1, width, 1, chunk, vision, true, &gate);
+            run(1, width, 1, chunk, vision, streamed, &gate);
         } catch (...) {
             reader.join();
+            if (done != nullptr) { done->record(device_.stream); }
             throw;
         }
         reader.join();
+        if (done != nullptr) { done->record(device_.stream); }
         if (failed) { std::rethrow_exception(failed); }
     }
 
@@ -6336,6 +6439,16 @@ private:
                       bool streamed = false, bool decode_round = false, bool screened_head = false) {
         require_tier_round();
         execution::ForwardBatch fb = io_batch(static_cast<std::byte*>(io_device_.p), batch, width, logit_columns);
+        if (embed_gathered_) {
+            // A prompt call's embeddings gathered beside the call before it (gather_beside, the same columns).
+            embed_gathered_ = false;
+            if (batch != 1 || decode_round || verify != nullptr) {
+                throw std::logic_error("Qwen4Exp: gathered embeddings reached a call that is not their prompt call");
+            }
+            embed_ready_.wait(device_.stream);
+            fb.embedded          = Tensor(embed_rows_.p, DType::BF16, {dim(c_.hidden_size), width});
+            fb.embedded_consumed = &embed_free_;
+        }
         fb.decode_round  = decode_round;
         fb.screened_head = screened_head;
         fb.ngram_gate    = gate;
@@ -7640,6 +7753,10 @@ private:
     NgramVolume volume_;
     NgramHash hash_;
     DeviceLayout plan_;
+    // The one device block every allocate() call carves from (ProgramDevicePlan::block), and how much of it is carved;
+    // declared before the buffers and pools that view it, so it is freed after them.
+    DeviceBuffer block_;
+    std::uint64_t block_carved_ = 0;
     std::unique_ptr<VramBudgetSource> vram_;
     VramSizing sizing_;
     std::mutex vram_mutex_; // the control law, the waker and the cache size the monitor reads
@@ -8069,6 +8186,19 @@ private:
     // Recorded after each non-last prompt call that does not synchronize (resident experts): the next such call waits
     // for it, so at most two prompt calls are in flight (prefill's overlap_next).
     CudaCompletionEvent prompt_call_done_{device_};
+    // A prompt call's token embeddings gathered beside the call before it (gather_beside, DeviceLayout::embed_rows):
+    // the rows, the call's ids for the gather (pinned: io_device_ belongs to the call in flight), the gather's end
+    // (overlap_.embed_stream), the read of the rows by the call that took them, and whether the next forward_call
+    // takes them.
+    DeviceBuffer embed_rows_;
+    PinnedHostBuffer embed_ids_host_{1};
+    CudaCompletionEvent embed_ready_{device_};
+    CudaCompletionEvent embed_free_{device_};
+    bool embed_gathered_ = false;
+    // The gather's CTAs (Qwen4-35B-A3B Dense8 --expert-a4-activations, 8K prompts, 12 ABBA reps, RTX 5090,
+    // 2026-12-07: arm means +1.4 %, median +2.5 %, 8 of 12 faster; generated text identical; a --causal-scoring
+    // Program has no embed_rows, so it never gathers beside).
+    static constexpr std::int32_t kEmbedBesideCtas = 64;
     void kv_busy() noexcept { kv_busy_at_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
     bool kv_idle_due() const noexcept {
         return kv_grown_.load() && std::chrono::steady_clock::now().time_since_epoch().count() - kv_busy_at_.load() >=
@@ -8645,7 +8775,9 @@ private:
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
+            if (embed_stream != nullptr) { cudaStreamDestroy(embed_stream); }
         }
+        cudaStream_t embed_stream = nullptr; // prompt calls' embeddings gathered beside the call before (gather_beside)
         cudaStream_t stream = nullptr;
         std::array<cudaEvent_t, 5> events{};
         cudaStream_t shared_stream = nullptr;
@@ -9145,6 +9277,10 @@ private:
     PinnedHostBuffer gate_host_{64};
     std::uint32_t gate_sequence_ = 0;
     DeviceBuffer gate_stats_;
+    // A prompt call's rows read behind the gate without the expert stream (run_rows_behind), and the event recorded
+    // after that call: the next such call takes the image only once its copy has run.
+    PinnedHostBuffer gate_rows_host_{1};
+    CudaCompletionEvent gate_rows_done_{device_};
     // The commit gate (CommitGate): its pinned ready word and last published value (strictly increasing, never 0),
     // the verification results' event the host waits on instead of the stream, and the commit it holds.
     PinnedHostBuffer commit_gate_host_{64};

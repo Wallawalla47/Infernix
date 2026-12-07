@@ -7459,6 +7459,40 @@ baselines: tg512 88.7-90.0 plain and 133.5-138.7 MTP; serve warm 147.2 / 97.5; c
        pass and a filter pass over the scores, ~1.5 µs per prompt token at 110K) now dominates.
        Fusing the bin histogram into the score kernel would save one pass, but per-column
        histograms (16 × 2,048 bins) do not fit beside the staged tiles; not done.
+   - **Q4: prompt rows screened on the tensor cores (2026-12-07, the NInfer prefill gap's QX1).**
+     A 128K profile put `qsa_score_wide_kernel` at ~36 TFLOPS of FP32 (1.18 of 1.39 ms a call)
+     against NInfer's BF16 MMA indexer at ~156 TFLOPS. NInfer selects from the MMA scores
+     themselves; the screen keeps the exact ids. It replaces `qsa_score_wide_kernel` for rows of
+     at least 32 columns.
+     - `qsa_screen_kernel` scores two 16-column tiles (128 query rows) a CTA with BF16 m16n8k16
+       MMAs accumulating in FP32, keys read once for both tiles in double-buffered 64-block tiles,
+       giving A. The bound |A - S| ≤ e = 2^-12 · scale · Q(t) · max|k| + 2^-96 (S the exact score,
+       Q(t) = Σ_h |q_h|) has 11x slack over the derived 2^-15.5 (derivation in `qsa_select.cu`);
+       `qsa_key_norm_kernel` gives each row's largest key norm.
+     - `select_screened`: the radix pass runs on A over the candidates [bin_lo - 2e, bin_hi + 2e).
+       T is the top-th A (the least candidate key at or above the radix prefix). Blocks with
+       A > T + 2e are selected as they stand; the band [T - 2e, T + 2e] is rescored with the exact
+       arithmetic and radix-selected on its exact keys. A band past the 4,096-key candidate buffer
+       rescores the whole column. Ids and counts are the exact selection's bit for bit.
+     - Checks: `infernix_qsa_select_test` (ids and counts against the reference, every wide score
+       within its bound, a clustered case that takes the fallback, wide graph replay); on the real
+       model (Qwen4-35B-A3B Dense8), a diagnostic route that also ran the exact route found
+       0 mismatches over 1.81M screened columns (8K / 32K / 120K prompts and a repetitive 32K
+       filler; measured error at most 1.3e-7 of the bound's scale). Causal-scoring logprobs were
+       bit-identical at 120K, 40K and on the filler.
+     - Speed (`infernix_qsa_attention_bench --select-only`, W 4,096, cold L2, RTX 5090), a call at
+       8K / 32K / 64K / 128K: 214 / 982 / 2,140 / 4,339 → 214 / 489 / 864 / 1,516 µs (one tile a
+       CTA: 1,921 at 128K). Qwen4-35B-A3B ~120K-token prompts: +7.3 % prefill (ABBA, 3 of 3,
+       +6.97..+7.37 %).
+     - Grid: the screen's CTAs a tile pair minimize waves × key tiles a CTA (whole waves of the
+       340 CTA slots). Splitting for about 8 waves with at least 8 key tiles a CTA had left each
+       group's grid at ~1.5 waves. Same bits; the selection at 8K / 32K / 64K / 128K went
+       213 / 481 / 849 / 1,511 → 200 / 410 / 738 / 1,318 µs (W 4,096; W 64 and 512 3-40 %
+       faster), but end to end only +0.13 % on ~120K prompts (2 of 3, +0.00..+0.18 %). A 64 MiB
+       scores budget with a 512-column state (larger groups keeping the sliced selection) was
+       2-7 % faster again in the selection alone at 64K-128K (6 % at 8K, 2 % slower at 32K) but
+       -0.05 % end to end (1 of 3), so the 32 MiB budget stays (the larger one costs 32 MiB of
+       workspace a lane).
 3. **Warm start** (§19.3.5 S4b).
    - Save the LFRU state; at load, seed it and bulk-fill the frames (26.1 GB, ~0.95 s).
      `LfruPolicy::seed` has no caller today.
@@ -7688,10 +7722,14 @@ measured results are under "Status" at the end of this section.
   max(256 MiB, 128 MiB + g × min(graph bound, 32)) for the elastic pool (no cap in warning-only
   mode), g = 4 MiB per graph executable until RM0d calibrates it; R_used tracks Infernix's growth after
   sizing, so a runtime grow never spends the reserve.
-- **Fail fast.** `construct_qwen4_exp` evaluates the function with the dense arena and
-  `ProgramImpl::device_plan(options).fixed_bytes` (the single place that computes the constructor's
-  sizes) before `plan_load` reads 64 GiB; a negative result fails with the ledger and the largest
-  contributors, fewer than 2,048 frames warns. Today's silent `frames = 0` goes away.
+- **Fail fast.** `construct_qwen4_exp` evaluates the function with the start's allocations before
+  `plan_load` reads 64 GiB: the dense arena and the Program's sizes from
+  `ProgramImpl::device_plan(options)` (the single place that computes the constructor's sizes; the
+  constructor carves them all from one block, `ProgramDevicePlan::block`), counted as the driver takes
+  them (`planned_offload_start_device_bytes`: whole 2 MiB pages for each allocation of 2 MiB or
+  more, one shared 2 MiB chunk for the smaller ones, 2 MiB for the kernel images); a negative result
+  fails with the ledger and the largest contributors, fewer than 2,048 frames warns. Today's silent
+  `frames = 0` goes away.
 - **Spill guard.** Every startup device allocation step (dense arena, each `device_plan`
   allocation, each frame chunk) must lower device free by at least its size − 32 MiB (and raise
   LOCAL usage, if RM0a shows it counts CUDA). A spill fails startup with the ledger and the

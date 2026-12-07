@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace infernix::runtime::expert_offload {
 
@@ -192,9 +193,19 @@ struct GrowthLimit {
 [[nodiscard]] std::int64_t growth_room(const VramSnapshot& snapshot, const GrowthLimit& limit) noexcept;
 // The startup line for a grow growth_room stopped at `frames` of the `planned`.
 [[nodiscard]] std::string short_of_room_line(std::uint32_t frames, std::uint32_t planned);
-// The expert cache's pools for these per-layer record strides: one per distinct stride (the layers of
-// one stride share a pool, ExpertResidency), so an NVFP4 or block-FP8 artifact has one.
-[[nodiscard]] std::size_t frame_pools(std::span<const std::uint64_t> strides);
+// The expert cache's pools for these per-layer record strides: one per distinct stride, in increasing stride order,
+// each its layer count (the layers of one stride share a pool, ExpertResidency), so an NVFP4 or block-FP8 artifact has
+// one.
+[[nodiscard]] std::vector<std::uint32_t> frame_pool_layers(std::span<const std::uint64_t> strides);
+// The frames each pool backs of `frames` (ExpertResidency::resize): one pool takes them all, up to its limit; several
+// give every layer the same count, frames / layers, each up to its limit, so frames mod layers stay unbacked (IQ3_S
+// Flash-Next, three pools over 48 layers: 12,710 sized frames back 12,672). `limits`: each pool's most frames.
+[[nodiscard]] std::vector<std::uint32_t> split_pool_frames(std::uint32_t frames, std::span<const std::uint32_t> pool_layers,
+                                                           std::span<const std::uint32_t> limits);
+// The frames a start's expert cache backs of `frames` (split_pool_frames' sum, each pool's limit its layers x `experts`
+// less one, as ExpertResidency sets it), which Engine::plan reports.
+[[nodiscard]] std::uint32_t backed_pool_frames(std::uint32_t frames, std::span<const std::uint32_t> pool_layers,
+                                               std::uint32_t experts);
 // The frames a start keeps off size_expert_frames' count before it backs them: every pool maps whole
 // chunks of `chunk_bytes`, so one chunk per pool, in frames of `frame_bytes` (ExpertResidency::frame_bytes,
 // the average frame). Engine::plan takes the same off its frames. (Without the first pool's chunk the last

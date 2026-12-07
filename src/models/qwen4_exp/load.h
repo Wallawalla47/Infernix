@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace infernix::artifact {
 class Reader;
@@ -31,12 +32,18 @@ public:
     [[nodiscard]] std::uint64_t pinned_other_bytes() const;
     // Device bytes of the dense weights, and the tokenizer's public token count.
     [[nodiscard]] std::uint64_t device_bytes() const;
+    // The same bytes as the load allocates them, each apart: the artifact's device arena, the packed bf16_p12 block
+    // (an upper bound: its escapes depend on the weights) and the DFlash2 companion's arena (absent ones omitted).
+    [[nodiscard]] std::vector<std::uint64_t> device_allocations() const;
     // Device bytes of the attention parents' 8-bit prompt copies the load makes beside the weights (LoadOptions::
     // prompt_q8 on an artifact with Q8 GDN projections: execution::Parameters' prompt_q8), so a plan counts them.
     [[nodiscard]] std::uint64_t prompt_q8_bytes() const;
     [[nodiscard]] std::uint32_t public_token_count() const;
     // Whether the LM head's 2-bit screen is bound (LoadOptions::lm_head_screen, screened_lm_head).
     [[nodiscard]] bool has_output_head_screen() const;
+    // Whether the load packs the token embedding to bf16_p12 rows in pinned host memory (LoadOptions::pack_bf16 on a
+    // BF16 embedding; a GGUF import's or q8_g32_fp16 rows stay as stored).
+    [[nodiscard]] bool packed_embedding() const;
     // LoadOptions::ablate: the sidecar read at planning (null without --ablate), so a plan counts its direction.
     [[nodiscard]] const AblateSidecarBinding* ablate() const;
     // LoadOptions::loop_adapter: the adapter read at planning (null without --loop-adapter), so a plan counts its

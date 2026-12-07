@@ -9,6 +9,7 @@
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_snapshot_plan.h"
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_kernels.h"
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_plan.h"
+#include "ops/gdn_input_proj/q8/q8_gdn_conv_prefill.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_kernels.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_plan.h"
 #include "ops/linear/q8/q8_dual_int8_ops.h"
@@ -957,6 +958,61 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
     }
     dispatch_single_parent(x, query_key_value_z_weight, qkv, z, LinearPolicy::A16Only, routes, nullptr,
                            stream);
+}
+
+bool gdn_input_proj_conv_prefill_supported(QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows,
+                                           std::int32_t tokens, LinearRoutes routes) noexcept {
+    return parent_qtype == QType::Q8_G32_FP16 && detail::q8_gdn_conv_prefill_admits(parent_rows, input_rows, input_rows,
+                                                                                    tokens, routes);
+}
+
+std::size_t gdn_input_proj_conv_prefill_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
+                                                                 std::int32_t input_rows, std::int32_t max_tokens,
+                                                                 LinearRoutes routes) {
+    if (!gdn_input_proj_conv_prefill_supported(parent_qtype, parent_rows, input_rows, max_tokens, routes)) {
+        throw std::invalid_argument("gdn_input_proj_conv_prefill: the problem is not admitted");
+    }
+    return detail::q8_gdn_conv_prefill_workspace_bytes(parent_rows, input_rows, input_rows, max_tokens, routes);
+}
+
+void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_z_weight, const Tensor& conv_weight,
+                                 const Tensor& conv_state_in, Tensor& conv_state_out, Tensor& query, Tensor& key,
+                                 Tensor& value, Tensor& z, LinearRoutes routes, WorkspaceArena& workspace,
+                                 cudaStream_t stream) {
+    constexpr std::int32_t kHidden = 2048, kChannels = 8192, kZRows = 4096;
+    const std::int32_t cols = x.ne[1];
+    if (!valid_linear_routes(routes) ||
+        !gdn_input_proj_conv_prefill_supported(query_key_value_z_weight.qtype, query_key_value_z_weight.n,
+                                               query_key_value_z_weight.k, cols, routes)) {
+        throw std::invalid_argument("gdn_input_proj_conv_prefill: the problem is not admitted");
+    }
+    require_q8_rowsplit(query_key_value_z_weight, kChannels + kZRows, "query/key/value/z weight");
+    require_matrix(x, kHidden, cols, "x");
+    require_matrix(query, 2048, cols, "query");
+    require_matrix(key, 2048, cols, "key");
+    require_matrix(value, 4096, cols, "value");
+    require_matrix(z, kZRows, cols, "z");
+    const auto state_ok = [](const Tensor& t) {
+        return t.dtype == DType::BF16 && t.ne[0] == kChannels && t.ne[1] == 3 && t.ne[2] == 1 && t.ne[3] == 1 &&
+               t.is_contiguous() && aligned_to(t.data, 4);
+    };
+    if (!state_ok(conv_state_in) || !state_ok(conv_state_out) || conv_weight.dtype != DType::BF16 ||
+        conv_weight.ne[0] != kChannels || conv_weight.ne[1] != 4 || !conv_weight.is_contiguous() ||
+        !aligned_to(conv_weight.data, 4)) {
+        throw std::invalid_argument("gdn_input_proj_conv_prefill: invalid convolution weight or state");
+    }
+    if (conv_state_in.data != conv_state_out.data && overlaps(conv_state_in, conv_state_out)) {
+        throw std::invalid_argument("gdn_input_proj_conv_prefill: the states are disjoint or the same storage");
+    }
+    for (const Tensor* out : std::initializer_list<const Tensor*>{&query, &key, &value, &z}) {
+        for (const Tensor* other : std::initializer_list<const Tensor*>{&x, &conv_weight, &conv_state_in, &conv_state_out}) {
+            if (overlaps(*out, *other)) {
+                throw std::invalid_argument("gdn_input_proj_conv_prefill: operands and outputs must not overlap");
+            }
+        }
+    }
+    detail::q8_gdn_conv_prefill(x, query_key_value_z_weight, conv_weight, conv_state_in, conv_state_out, query, key, value,
+                                z, routes, workspace, stream);
 }
 
 std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(

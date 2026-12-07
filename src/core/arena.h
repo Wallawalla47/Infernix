@@ -14,13 +14,16 @@ struct DeviceSpan {
     std::size_t bytes = 0;
 };
 
-// Owning device allocation for long-lived buffers. DeviceArena remains the
-// suballocation primitive for workspaces; this type owns exactly one cudaMalloc.
+// Device allocation for long-lived buffers. DeviceArena remains the suballocation primitive for
+// workspaces; this type owns exactly one cudaMalloc, or none when borrowed.
 class DeviceBuffer {
 public:
     DeviceBuffer() noexcept = default;
     explicit DeviceBuffer(std::size_t size_bytes);
     ~DeviceBuffer();
+    // A view of `span`, a range of an allocation its owner keeps and frees (this frees nothing): the buffers a
+    // Program carves from its one device block, so the driver's 2 MiB pages round them once.
+    [[nodiscard]] static DeviceBuffer borrowed(DeviceSpan span) noexcept;
 
     DeviceBuffer(const DeviceBuffer&)            = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
@@ -39,6 +42,8 @@ public:
 
 private:
     void require_range(std::size_t byte_offset, std::size_t count, const char* operation) const;
+
+    bool owns_ = true;
 };
 
 class DeviceArena {

@@ -16,28 +16,31 @@ namespace {
 
 // bf16_p12 rows (BF16 packed at load, core/weight.h P12Rows): a CTA per token and a thread per 8-weight chunk, so a
 // table in pinned host memory costs one round trip of independent reads (the row's words, codes and nibbles; a chunk
-// with escapes then reads the row's escape list). Each chunk decodes to the stored BF16 words.
+// with escapes then reads the row's escape list). Each chunk decodes to the stored BF16 words. A grid of fewer CTAs
+// than tokens (ops::embedding_beside) loops over them.
 template <bool Vector>
 __global__ void embed_gather_p12_kernel(EmbedIds ids, const uint2* __restrict__ codes,
                                         const unsigned* __restrict__ nibbles, const unsigned* __restrict__ words,
                                         const unsigned* __restrict__ escapes, __nv_bfloat16* __restrict__ out,
-                                        std::int32_t d) {
-    const auto t              = static_cast<std::int32_t>(blockIdx.x);
-    const std::int32_t row    = ids.row(t);
+                                        std::int32_t d, std::int32_t tokens) {
     const std::int32_t chunks = d / 8;
-    __nv_bfloat16* column     = out + static_cast<std::int64_t>(t) * d;
-    const std::int64_t base   = static_cast<std::int64_t>(row < 0 ? 0 : row) * chunks;
-    const P12Row state        = row < 0 ? P12Row{} : p12_row(words, row);
-    for (auto c = static_cast<std::int32_t>(threadIdx.x); c < chunks; c += static_cast<std::int32_t>(blockDim.x)) {
-        const uint4 w = row < 0 ? make_uint4(0, 0, 0, 0) : p12_decode_chunk(codes[base + c], nibbles[base + c], state, c, escapes);
-        if constexpr (Vector) {
-            reinterpret_cast<uint4*>(column)[c] = w;
-        } else {
-            const unsigned parts[4] = {w.x, w.y, w.z, w.w};
+    for (auto t = static_cast<std::int32_t>(blockIdx.x); t < tokens; t += static_cast<std::int32_t>(gridDim.x)) {
+        const std::int32_t row  = ids.row(t);
+        __nv_bfloat16* column   = out + static_cast<std::int64_t>(t) * d;
+        const std::int64_t base = static_cast<std::int64_t>(row < 0 ? 0 : row) * chunks;
+        const P12Row state      = row < 0 ? P12Row{} : p12_row(words, row);
+        for (auto c = static_cast<std::int32_t>(threadIdx.x); c < chunks; c += static_cast<std::int32_t>(blockDim.x)) {
+            const uint4 w =
+                row < 0 ? make_uint4(0, 0, 0, 0) : p12_decode_chunk(codes[base + c], nibbles[base + c], state, c, escapes);
+            if constexpr (Vector) {
+                reinterpret_cast<uint4*>(column)[c] = w;
+            } else {
+                const unsigned parts[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                column[8 * c + 2 * i]     = __ushort_as_bfloat16(static_cast<unsigned short>(parts[i] & 0xFFFFU));
-                column[8 * c + 2 * i + 1] = __ushort_as_bfloat16(static_cast<unsigned short>(parts[i] >> 16));
+                for (int i = 0; i < 4; ++i) {
+                    column[8 * c + 2 * i]     = __ushort_as_bfloat16(static_cast<unsigned short>(parts[i] & 0xFFFFU));
+                    column[8 * c + 2 * i + 1] = __ushort_as_bfloat16(static_cast<unsigned short>(parts[i] >> 16));
+                }
             }
         }
     }
@@ -193,9 +196,11 @@ void embed_gather_q8_launch(const Tensor& ids, const Weight& table, Tensor& out,
 }
 
 void embed_gather_p12_launch(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream,
-                             DeviceFault fault) {
+                             DeviceFault fault, std::int32_t ctas) {
     const EmbedIds guard{static_cast<const std::int32_t*>(ids.data), table.n, fault};
     const std::int32_t d       = out.ne[0];
+    const std::int32_t tokens  = ids.ne[0];
+    const std::int32_t grid    = ctas > 0 ? std::min(ctas, tokens) : tokens;
     const std::int32_t threads = std::min(1024, static_cast<std::int32_t>(div_up(d / 8, 32)) * 32);
     const auto* codes          = static_cast<const uint2*>(table.qdata);
     const auto* nibbles        = static_cast<const unsigned*>(table.qhigh);
@@ -203,9 +208,9 @@ void embed_gather_p12_launch(const Tensor& ids, const Weight& table, Tensor& out
     const auto* escapes        = static_cast<const unsigned*>(table.escapes);
     auto* column               = static_cast<__nv_bfloat16*>(out.data);
     if (reinterpret_cast<std::uintptr_t>(out.data) % 16 == 0) {
-        embed_gather_p12_kernel<true><<<ids.ne[0], threads, 0, stream>>>(guard, codes, nibbles, words, escapes, column, d);
+        embed_gather_p12_kernel<true><<<grid, threads, 0, stream>>>(guard, codes, nibbles, words, escapes, column, d, tokens);
     } else {
-        embed_gather_p12_kernel<false><<<ids.ne[0], threads, 0, stream>>>(guard, codes, nibbles, words, escapes, column, d);
+        embed_gather_p12_kernel<false><<<grid, threads, 0, stream>>>(guard, codes, nibbles, words, escapes, column, d, tokens);
     }
     CUDA_CHECK(cudaGetLastError());
 }

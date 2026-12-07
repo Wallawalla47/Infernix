@@ -270,16 +270,18 @@ void launch_q8_dual_int8_tma_tiles(const Q8LinearOperands& weights, const Q8Dual
 
 // The linear route. weights: the Q8 operands (their x is not read); x: the call's encoded activations
 // (q8_dual_int8_encode over all `weights.tokens` tokens). A token slice's last tokens run on the tail tile where
-// q8_dual_int8_tail_tokens moves them (the tokens-as-A kernel's tiles have the ring's shapes).
+// q8_dual_int8_tail_tokens moves them (the tokens-as-A kernel's tiles have the ring's shapes). `forced_tail` >= 0
+// replaces the planner's tail (that many of a slice's last tokens run on the tail tile; a test's lever).
 template <int Limbs, class Output, class Epilogue>
 void launch_q8_dual_int8_linear(const Q8LinearOperands& weights, const Q8DualInt8X& x, Output output, Epilogue epilogue,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, int forced_tail = -1) {
     static_assert(Q8Int8TmaTile::BR == Q8DualInt8Tile::BM && Q8Int8TmaTile::BT == Q8DualInt8Tile::BN &&
                   Q8Int8TmaTailTile::BR == Q8DualInt8TailTile::BM && Q8Int8TmaTailTile::BT == Q8DualInt8TailTile::BN);
     if (weights.padded_k % 64 != 0) { throw std::invalid_argument("q8-dual-int8 needs whole 64-value K tiles"); }
     const bool token_tiles = Limbs == 1 && q8_int8_tma_admits(weights.rows, weights.padded_k);
     for_each_token_slice(weights.tokens, Q8DualInt8Tile::BN, [&](int offset, int count) {
-        const int tail  = q8_dual_int8_tail_tokens(weights.rows, count);
+        const int tail  = forced_tail >= 0 ? (forced_tail < count ? forced_tail : count)
+                                           : q8_dual_int8_tail_tokens(weights.rows, count);
         const int large = count - tail;
         if constexpr (Limbs == 1) {
             if (token_tiles) {

@@ -883,6 +883,23 @@ int test_p12() {
             cuda_check(cudaMemcpy(got.data(), result.data, got.size() * 2, cudaMemcpyDeviceToHost), "read");
             failures += verify_exact((label + (shift ? " shifted output" : "")).c_str(), got, expected);
             failures += output.verify_guards((label + " output").c_str());
+            // embedding_beside: fewer CTAs than tokens (each looping over them), the ids in mapped pinned host memory
+            // (a prompt call's gather beside the call before it): the same rows.
+            PinnedHostBuffer host_ids(ids.size() * sizeof(std::int32_t));
+            std::copy_n(ids.data(), ids.size(), static_cast<std::int32_t*>(host_ids.data()));
+            void* mapped_ids = nullptr;
+            cuda_check(cudaHostGetDevicePointer(&mapped_ids, host_ids.data(), 0), "mapped ids");
+            for (const std::int32_t ctas : {1, 3}) {
+                output.fill(0x7d);
+                const Tensor beside_ids(mapped_ids, DType::I32, {static_cast<std::int32_t>(ids.size())});
+                ops::embedding_beside(beside_ids, weight, result, nullptr, ctas);
+                cuda_synchronize();
+                cuda_check(cudaMemcpy(got.data(), result.data, got.size() * 2, cudaMemcpyDeviceToHost), "read");
+                const std::string beside = label + " beside on " + std::to_string(ctas) + " CTAs" +
+                                           (shift ? " shifted output" : "");
+                failures += verify_exact(beside.c_str(), got, expected);
+                failures += output.verify_guards((beside + " output").c_str());
+            }
         }
         failures += check_out_of_range_ids(label, weight, kD, ids);
     }
