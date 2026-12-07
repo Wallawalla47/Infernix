@@ -24,10 +24,12 @@ namespace infernix::product {
 }
 
 // Applies a --spec value: "auto" lets the Engine choose the drafter from the artifact (backend None
-// until it resolves it), "off" decodes plain, anything else names one.
+// until it resolves it), "off" decodes plain, anything else names one. --spec auto implies --draft-tokens
+// auto, the only length it takes: a fixed --draft-tokens, before or after it, still fails validation.
 inline void apply_speculative_backend(SpeculativeOptions& options, std::string_view value) {
     options.backend_auto = value == "auto";
     options.backend      = options.backend_auto ? SpeculativeBackend::None : parse_speculative_backend(value);
+    if (options.backend_auto && options.draft_tokens == 0) { options.draft_tokens_auto = true; }
 }
 
 // The CLI's and the server's speculation without --spec: as --spec auto --draft-tokens auto, the drafter
@@ -213,7 +215,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     // --spec auto chooses the drafter, so the draft length and the drafter's own cut follow it.
     if (options.backend_auto && !options.draft_tokens_auto) {
-        throw std::invalid_argument("--spec auto chooses the drafter: it takes --draft-tokens auto");
+        throw std::invalid_argument("--spec auto chooses the drafter and its draft length: it takes no fixed "
+                                    "--draft-tokens");
     }
     if (options.backend_auto && options.draft_min_p) {
         throw std::invalid_argument("--spec-min-p tunes one drafter's cut: --spec auto takes none");

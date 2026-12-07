@@ -91,7 +91,7 @@ int run_tests() {
                       "--spec-min-p accepted a value above 1");
     failures += check(infernix::cli::usage_text("infernix").find("--spec-min-p") != std::string::npos,
                       "CLI help omits --spec-min-p");
-    // --spec auto: the Engine chooses the drafter; it needs an automatic draft length.
+    // --spec auto: the Engine chooses the drafter and its draft length.
     const auto automatic = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "auto",
                                   "--draft-tokens", "auto", "--lm-head-draft"});
     failures += check(automatic.speculative.backend_auto &&
@@ -103,6 +103,15 @@ int run_tests() {
                                        "--draft-tokens", "3"});
                       }),
                       "--spec auto was accepted with a fixed draft length");
+    // --spec auto implies --draft-tokens auto; a fixed length given before it still fails.
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "auto"})
+                          .speculative.draft_tokens_auto,
+                      "--spec auto alone did not imply --draft-tokens auto");
+    failures += check(rejects([] {
+                          (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--draft-tokens", "3",
+                                       "--spec", "auto"});
+                      }),
+                      "--spec auto was accepted after a fixed draft length");
     // Without --spec the CLI speculates as --spec auto --draft-tokens auto; --spec off decodes plain, and a
     // setting of one drafter still needs its --spec.
     const auto unspecified = parse({"infernix", "model.ninfer", "--prompt", "hello", "--lm-head-draft"});

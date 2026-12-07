@@ -794,11 +794,15 @@ int main() {
         failures += check(parse_error({"infernix-serve", "model.ninfer", "--draft-tokens", "3"}).find("--spec") !=
                               std::string::npos,
                           "a fixed --draft-tokens without --spec was accepted");
+        // --spec auto implies --draft-tokens auto, its only length: a fixed one fails before or after it.
+        const ServeOptions implied = parse({"infernix-serve", "model.ninfer", "--spec", "auto"});
+        failures += check(implied.speculative.backend_auto && implied.speculative.draft_tokens_auto,
+                          "--spec auto alone did not imply --draft-tokens auto");
         failures += check(parse_error({"infernix-serve", "model.ninfer", "--spec", "auto", "--draft-tokens", "3"})
-                                  .find("--draft-tokens auto") != std::string::npos &&
-                              parse_error({"infernix-serve", "model.ninfer", "--spec", "auto"})
-                                  .find("--draft-tokens auto") != std::string::npos,
-                          "--spec auto was accepted without --draft-tokens auto");
+                                  .find("--draft-tokens") != std::string::npos &&
+                              parse_error({"infernix-serve", "model.ninfer", "--draft-tokens", "3", "--spec", "auto"})
+                                  .find("--draft-tokens") != std::string::npos,
+                          "--spec auto was accepted with a fixed --draft-tokens");
         failures += check(parse_error({"infernix-serve", "model.ninfer", "--spec", "auto", "--draft-tokens", "auto",
                                        "--spec-min-p", "0.5"})
                                   .find("--spec-min-p") != std::string::npos,
