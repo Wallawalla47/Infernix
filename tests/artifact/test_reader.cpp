@@ -1,4 +1,5 @@
 #include "artifact/binder.h"
+#include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "artifact/fixture.h"
 #include "core/weight_view.h"
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -277,6 +279,20 @@ void invalid_directories() {
 } // namespace
 
 int main(int argc, char** argv) {
+    // --ggml-expert-geometry LAYOUT FORMAT ...: the C++ geometry of a (2, 256, 256) bank for each pair, one line each
+    // ("LAYOUT FORMAT record_bytes record_stride", or "LAYOUT FORMAT refused"), for ggml_expert_interop.py to compare
+    // with tools/artifact/layouts.py.
+    if (argc >= 2 && std::string_view{argv[1]} == "--ggml-expert-geometry") {
+        for (int i = 2; i + 1 < argc; i += 2) {
+            std::cout << argv[i] << ' ' << argv[i + 1] << ' ';
+            try {
+                const auto geometry = weight_geometry(parse_format(argv[i + 1]), parse_layout(argv[i]),
+                                                      std::array<std::uint64_t, 3>{2, 256, 256});
+                std::cout << geometry.record_bytes << ' ' << geometry.record_stride << '\n';
+            } catch (const std::exception&) { std::cout << "refused\n"; }
+        }
+        return 0;
+    }
     try {
         file_set_and_bindings();
         geometry_and_views();
