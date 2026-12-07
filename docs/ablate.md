@@ -57,10 +57,11 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   output. Each is cut inside the kernel that writes it, in separate instances of `mlp_entry` and of the next visit's
   entry (`final_mix` for the last), unrounded into the residual's one BF16 rounding; the convolutions' rings keep the
   uncut inputs, because a convolution's history is the model's own. A cut therefore launches no extra kernel.
-- **Qwen4-35B-A3B and Qwen3.8-Flash-Next with a loop adapter** (`--loop-adapter`, [Looped Qwen](looped-qwen.md)) follow
+- **Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next with a loop adapter** (`--loop-adapter`,
+  [Looped Qwen](looped-qwen.md)), with or without a `--lora` adapter beside it on the 27B, follow
   the same rule: the sidecar's layers are the artifact's stored layers, and each pass of a core layer is its own visit,
   cut with the layer's alpha (or that pass's entry of a list of one alpha a pass) and the layer's direction row. The
-  refusal gate (`--dynamic-ablation on`) reads a core layer's output at its last pass, as the hidden states a loop
+  refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B) reads a core layer's output at its last pass, as the hidden states a loop
   publishes are. A sidecar fitted on the base model is applied as fitted: whether its direction still separates
   refusals on the looped model is not measured.
 

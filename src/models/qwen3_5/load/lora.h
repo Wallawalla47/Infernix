@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,18 @@ struct LoraLayer {
     }
 };
 
+// One adapter's factors inside a module that concatenates two (a loop adapter's update and a --lora module on the same
+// visit and projection, merge_lora): its A rows and B columns from rank `offset` (a multiple of 16, so each part's
+// rank steps stay their own), B's column j multiplied by b_rank_scale[j] (empty: 1) and by b_factor in FP32 before the
+// factors' BF16 rounding.
+struct LoraPart {
+    std::shared_ptr<const artifact::SafetensorsFile> file;
+    std::string a_tensor, b_tensor;
+    std::uint32_t rank = 0, offset = 0;
+    std::vector<float> b_rank_scale;
+    float b_factor = 1.0F;
+};
+
 // A LoRA adapter (`--lora`) bound to a Qwen3.5 text configuration: every module mapped to its layer and projection
 // and checked against the configuration's shapes. Refuses modules this route does not adapt (MoE experts, vision, MTP,
 // embeddings and heads), naming them.
@@ -44,6 +57,9 @@ struct LoraBinding {
     // Per module (empty, or one value per rank): B's column j multiplied by b_rank_scales[i][j] in FP32 before the
     // factors' BF16 rounding (a loop adapter's per-pass gate, folded into B). Empty for every --lora module.
     std::vector<std::vector<float>> b_rank_scales;
+    // Per module (empty, or the parts it concatenates): a merged module's factors come from its parts' files, and its
+    // rank covers them all (merge_lora). Empty for a module read from `file` alone.
+    std::vector<std::vector<LoraPart>> parts;
     std::vector<LoraLayer> layers; // one per text layer
     // Every module's rank rounded up to a multiple of 16 (ops::LoraAddend::rank): the largest.
     std::uint32_t padded_rank = 0;
@@ -52,12 +68,20 @@ struct LoraBinding {
     std::string dtype, base_model;
 
     [[nodiscard]] const artifact::PeftLoraModule& module(std::size_t index) const { return modules.at(index); }
-    [[nodiscard]] std::vector<float> read_a(std::size_t index) const { return file->read_f32(module(index).a_tensor); }
+    [[nodiscard]] std::vector<float> read_a(std::size_t index) const;
     [[nodiscard]] std::vector<float> read_b(std::size_t index) const;
     // A one-line description for the startup log.
     [[nodiscard]] std::string describe() const;
 };
 
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
+
+// A loop adapter's updates (`loop`, a binding over the visits or depth variants, load/loop.h) together with a --lora
+// adapter (`user`, bound to the stored layers): binding layer i takes stored layer layer_of[i]'s --lora modules beside
+// its own updates. A projection both adapt becomes one module whose rank holds the update first (its factors, scale and
+// bits as alone) and the --lora module from the next multiple of 16, its B multiplied by its scale over the update's;
+// a projection one adapts keeps that module. Refuses a merged rank above ops::kLoraMaxRank.
+[[nodiscard]] LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user,
+                                     std::span<const std::uint32_t> layer_of);
 
 } // namespace infernix::models::qwen3_5

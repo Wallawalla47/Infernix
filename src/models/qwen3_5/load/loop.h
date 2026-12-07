@@ -29,6 +29,9 @@ struct LoopAdapter {
     LoopConfig config;            // without visits (apply_loop adds them)
     // The depth variants' updates (bind_loop_depth_lora), bound at load after apply_loop; empty without a loop.
     LoraBinding depth_lora;
+    // A --lora adapter run beside the loop (bound to the stored layers; merge_lora put its modules into the Model's
+    // binding and depth_lora): kept for the startup log and summary.
+    std::optional<LoraBinding> user_lora;
 
     [[nodiscard]] std::vector<float> read(const std::string& name) const { return file->read_f32(name); }
     // A one-line description for the startup log.
