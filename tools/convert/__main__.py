@@ -15,6 +15,7 @@ from tools.artifact.reader import Artifact
 from .graft import Graft
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
+from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
 from . import dspine, inkling2_loop, qwen4_exp
 from .screen import add_screen_heads
@@ -145,6 +146,12 @@ def main(argv=None):
         "the same geometry instead of converting it (not also in --components)",
     )
     parser.add_argument(
+        "--refresh",
+        metavar="COMPONENTS=ARTIFACT",
+        help="convert only these components (comma-separated, e.g. mtp) again and copy every other object of "
+        "ARTIFACT byte for byte (tools/convert/refresh.py); give the recipe and options ARTIFACT was converted with",
+    )
+    parser.add_argument(
         "--resource",
         action="append",
         default=[],
@@ -224,6 +231,16 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     graft_paths = _pairs(args.graft, "graft")
+    refreshed = ()
+    if args.refresh is not None:
+        refreshed_names, separator, refresh_path = args.refresh.partition("=")
+        refreshed = tuple(refreshed_names.split(","))
+        if not separator or not refresh_path or not all(refreshed) or len(set(refreshed)) != len(refreshed):
+            raise ValueError("--refresh requires COMPONENT[,COMPONENT]=ARTIFACT")
+        if not set(refreshed) <= set(components):
+            raise ValueError("--refresh converts components that --components also names")
+        if graft_paths or args.ngram_out is not None:
+            raise ValueError("--refresh copies the artifact's grafts and n-gram binding; give no --graft or --ngram-out")
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         if inkling2_loop.is_inkling2_loop(base.config):
@@ -329,6 +346,9 @@ def main(argv=None):
                 volume_id = qwen4_exp.read_ngram_volume_id(table_of(), args.ngram_reuse, bf16=ngram_format == "bf16")
                 model.config["ngram_table"]["volume_id"] = volume_id.hex()
                 ngram_out = None
+            elif refreshed:
+                # The refreshed artifact keeps the existing components record, n-gram volume id included.
+                ngram_out = None
             else:
                 ngram_out = args.ngram_out or Path(str(args.out) + ".ngram")
                 if ngram_out.exists():
@@ -400,6 +420,23 @@ def main(argv=None):
             provenance["screen_heads"] = {"format": "q2_g64_fp16", "method": "grouped_mse_norm"}
         if grafts:
             provenance["grafts"] = {graft.component: graft.provenance() for graft in grafts}
+        if refreshed:
+            existing = stack.enter_context(Artifact(refresh_path))
+            report = refresh(
+                model,
+                recipe,
+                existing,
+                args.out,
+                components=refreshed,
+                sources=sources.provenance(),
+                device=args.device,
+                rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                progress=progress,
+            )
+            print(f"wrote {args.out}: {', '.join(refreshed)} refreshed from {refresh_path} "
+                  f"({len(report['refresh']['objects'])} objects), {report['refresh']['seconds']:.1f}s", flush=True)
+            return
         report = convert(
             model,
             recipe,

@@ -172,6 +172,68 @@ def test_cli_graft_copies_a_drafter_byte_for_byte(tmp_path):
     assert "a grafted drafter is not also converted" in result.stderr, result.stderr
 
 
+def _objects(artifact: Artifact, component: str) -> dict[str, bytes]:
+    """The bytes of every object a parameter of ``component`` binds, by object id."""
+    ids = set()
+    for name, binding in artifact.directory.bindings.items():
+        if name.startswith(component + "/"):
+            ids.update(obj for obj, _, _ in binding_parts(binding, artifact.by_id))
+    return {obj: artifact.read_object(obj) for obj in sorted(ids)}
+
+
+def test_cli_refresh_reconverts_one_component_and_copies_the_rest(tmp_path):
+    source = _tiny_qwen3_5_source(tmp_path)
+    (source / "chat_template.jinja").write_text("{{ messages }}")
+    draft = _tiny_dflash2_source(tmp_path)
+    before_recipe = tmp_path / "before.py"
+    before_recipe.write_text(_VALUES_RECIPE, encoding="utf-8")
+    # The updated checkpoint: every value moves, so a copied object is told apart from a converted one.
+    after_recipe = tmp_path / "after.py"
+    after_recipe.write_text(_VALUES_RECIPE.replace("% 97", "% 97 + 5"), encoding="utf-8")
+    common = ["--model", str(source), "--device", "cpu", "--components", "text,dflash2", "--source", f"dflash2={draft}"]
+    existing = tmp_path / "existing.infernix"
+    assert _convert([*common, "--recipe", str(before_recipe), "--out", str(existing)]).returncode == 0
+    full = tmp_path / "full.infernix"
+    assert _convert([*common, "--recipe", str(after_recipe), "--out", str(full)]).returncode == 0
+
+    refreshed = tmp_path / "refreshed.infernix"
+    result = _convert([*common, "--recipe", str(after_recipe), "--refresh", f"dflash2={existing}",
+                       "--out", str(refreshed)])
+    assert result.returncode == 0, result.stderr
+    with Artifact(existing) as old, Artifact(full) as oracle, Artifact(refreshed) as new:
+        # The refreshed component is what a full conversion of the updated source stores...
+        assert _objects(new, "dflash2") == _objects(oracle, "dflash2") != _objects(old, "dflash2")
+        # ...and every other object is the existing artifact's, byte for byte.
+        changed = set(_objects(new, "dflash2"))
+        kept = [obj.id for obj in old.objects if obj.id not in changed]
+        assert kept and all(new.read_object(obj) == old.read_object(obj) for obj in kept)
+        assert any(new.read_object(obj) != oracle.read_object(obj) for obj in kept)
+        assert new.directory.bindings == old.directory.bindings
+        assert list(new.directory.uses) == list(old.directory.uses)
+        assert new.directory.components == old.directory.components
+        assert new.artifact_id != old.artifact_id
+        (record,) = new.directory.provenance["refreshed"]
+        assert record["components"] == ["dflash2"] and set(record["objects"]) == changed
+        assert record["from_artifact"]["artifact_id"] == old.artifact_id.hex()
+    report = json.loads(Path(str(refreshed) + ".conversion.json").read_text(encoding="utf-8"))
+    assert report["artifact_id"] != json.loads(Path(str(existing) + ".conversion.json").read_text())["artifact_id"]
+    assert set(report["refresh"]["objects"]) == changed
+
+    # A recipe whose refreshed object no longer matches the artifact's is refused before anything is written.
+    widened = tmp_path / "widened.py"
+    widened.write_text(
+        _VALUES_RECIPE + "    for name in model.parameters:\n"
+        "        if name.startswith('dflash2/') and len(model.parameters[name].shape) == 1:\n"
+        "            recipe.assign(name, format='fp32')\n",
+        encoding="utf-8",
+    )
+    refused = tmp_path / "refused.infernix"
+    result = _convert([*common, "--recipe", str(widened), "--refresh", f"dflash2={existing}", "--out", str(refused)])
+    assert result.returncode != 0
+    assert "differs from the artifact" in result.stderr, result.stderr
+    assert not refused.exists()
+
+
 def _convert(arguments: list[str]) -> subprocess.CompletedProcess:
     root = Path(__file__).resolve().parents[2]
     return subprocess.run(

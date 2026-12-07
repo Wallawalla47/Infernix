@@ -130,6 +130,15 @@ geometry: `--graft dflash2=ARTIFACT` (or `dflash=`) keeps that artifact's stored
 and Uses, and the new artifact's own heads read the drafter's final hidden state, as a converted
 drafter's. The copy is refused unless its bindings and Uses are exactly those of a drafter of its
 config over the new target. A grafted drafter is not also named in `--components` or `--source`.
+
+When upstream republishes one component and keeps every other tensor (Qwen4-35B-A3B's MTP drafter on
+2026-12-07), `--refresh mtp=ARTIFACT` converts only that component's objects again and copies every
+other object of the existing artifact byte for byte. Give the recipe, components, sources and options
+the artifact was converted with (its `.conversion.json` records them): every refreshed object must
+keep its id, format, layout and shape, and each refreshed parameter its binding and Uses, or nothing
+is written. The new artifact keeps the existing directory, n-gram binding and grafts, records the
+refresh under `provenance.refreshed`, and gets its own `artifact_id`. Several components are named
+with commas (`--refresh mtp,dflash2=ARTIFACT`); each must also be in `--components`.
 For NVIDIA's QAD 27B, whose export keeps the MTP decoder layer but omits its stem (`mtp.fc` and the
 three MTP norms; the layer is byte for byte `nvidia/Qwen3.8-27B-NVFP4`'s), the stem comes from a
 Safetensors file holding those four tensors. Its bit-exact conversion:

@@ -1,0 +1,204 @@
+"""Refresh components of an existing v3 artifact from updated sources (``--refresh COMPONENTS=ARTIFACT``).
+
+Upstream sometimes republishes one part of a checkpoint (Qwen4-35B-A3B's MTP drafter on 2026-12-07) while every
+other tensor keeps its bytes. A refresh converts only the named components' objects with the recipe, exactly as a
+full conversion would, and copies every other object byte for byte from the existing artifact, so the rest of the
+artifact (and the qualification evidence that rests on its bytes) is unchanged.
+
+The existing artifact must be what this recipe and these options produce: every refreshed object keeps its id,
+format, layout and shape, and each refreshed parameter keeps its binding and Uses; anything else is refused rather
+than written. Only the refreshed objects' bytes change. The directory, components, bindings, Uses and metadata are
+the existing artifact's; the provenance gains a ``refreshed`` record and the writer gives the new artifact its own
+id (its bytes differ from the old one's).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import time
+from typing import Callable, Sequence
+
+import torch
+
+from tools.artifact.reader import Artifact
+from tools.artifact.schema import ResourceObject, ResourceSpec, TensorSpec
+from tools.artifact.tensor_output import TensorOutput
+from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
+
+from .model import Model
+from .recipe import Recipe, WeightJob
+
+
+def _json_default(value):
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"refresh report cannot serialize {type(value).__name__}")
+
+
+def _object_ids(binding: dict) -> list[str]:
+    if "object" in binding:
+        return [binding["object"]]
+    return [part["object"] for part in binding["parts"]]
+
+
+def _in(name: str, components: Sequence[str]) -> bool:
+    return any(name.startswith(component + "/") for component in components)
+
+
+def refresh(
+    model: Model,
+    recipe: Recipe,
+    existing: Artifact,
+    output: str | Path,
+    *,
+    components: Sequence[str],
+    sources: dict,
+    device: str = "cpu",
+    rows_per_chunk: int = 512,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    progress: Callable[[int, int, WeightJob], None] | None = None,
+) -> dict:
+    """Write ``output``: ``existing`` with ``components``' objects converted again by ``recipe``. ``sources`` is the
+    provenance record of the sources the recipe read (``{name: {"path": ...}}``)."""
+    path = Path(output)
+    report_path = Path(str(path) + ".conversion.json")
+    if path.exists() or report_path.exists():
+        raise FileExistsError(f"refresh output already exists: {path} or {report_path}")
+    if not components:
+        raise ValueError("--refresh names at least one component")
+    old = existing.directory
+    for component in components:
+        if component not in old.components or component not in model.components:
+            raise ValueError(f"--refresh {component}: the artifact and the model must both have this component")
+    start = time.perf_counter()
+    prepared = recipe.prepare(device=str(torch.device(device)), rows_per_chunk=rows_per_chunk)
+
+    # The refreshed objects: every job whose parameters are all refreshed, and every auxiliary a refreshed Use
+    # names. A job that mixes refreshed and kept parameters cannot be split.
+    jobs = []
+    for job in prepared.weights:
+        inside = [_in(name, components) for name in job.parameters]
+        if any(inside) and not all(inside):
+            raise ValueError(f"{job.spec.id} binds refreshed and kept parameters ({', '.join(job.parameters[:4])})")
+        if all(inside):
+            jobs.append(job)
+    if not jobs:
+        raise ValueError(f"the recipe converts no objects of {', '.join(components)}")
+    names = {name for name in model.parameters if _in(name, components)}
+    old_names = {name for name in old.bindings if _in(name, components)}
+    if names != old_names:
+        raise ValueError(f"refreshed parameters differ from the artifact's (missing {sorted(old_names - names)[:4]}, "
+                         f"extra {sorted(names - old_names)[:4]})")
+    for name in sorted(names):
+        if prepared.bindings.get(name) != old.bindings[name]:
+            raise ValueError(f"{name}: its binding differs from the artifact's")
+    new_uses = sorted((u for u in prepared.uses if _in(u["parameter"], components)), key=json.dumps)
+    old_uses = sorted((u for u in old.uses if _in(u["parameter"], components)), key=json.dumps)
+    if new_uses != old_uses:
+        raise ValueError("the refreshed parameters' Uses differ from the artifact's")
+    auxiliary_ids = {ref["object"] for use in new_uses for ref in (use.get("auxiliaries") or {}).values()}
+    auxiliaries = {spec.id: (spec, data) for spec, data in prepared.auxiliaries if spec.id in auxiliary_ids}
+    if set(auxiliaries) != auxiliary_ids:
+        raise ValueError("a refreshed Use names an auxiliary the recipe does not prepare")
+    refreshed = {job.spec.id: job for job in jobs}
+    for object_id, spec in [*((j.spec.id, j.spec) for j in jobs), *((i, s) for i, (s, _) in auxiliaries.items())]:
+        obj = existing.by_id.get(object_id)
+        if obj is None or isinstance(obj, ResourceObject) or \
+                (tuple(obj.shape), obj.format, obj.layout) != (tuple(spec.shape), spec.format, spec.layout):
+            raise ValueError(f"{object_id}: the recipe's {spec.format}/{spec.layout} {list(spec.shape)} differs from "
+                             "the artifact's object")
+    # Kept objects must not be shared with refreshed parameters (their bytes would mix both).
+    changed = set(refreshed) | set(auxiliaries)
+    for name, binding in old.bindings.items():
+        if name not in names and changed.intersection(_object_ids(binding)):
+            raise ValueError(f"{name}: shares a refreshed object but is not refreshed")
+    preparation_seconds = time.perf_counter() - start
+
+    specs = [
+        ResourceSpec(obj.id, obj.bytes, obj.encoding) if isinstance(obj, ResourceObject)
+        else TensorSpec(obj.id, tuple(obj.shape), obj.format, obj.layout)
+        for obj in old.objects
+    ]
+    record = {
+        "components": list(components),
+        "from_artifact": {"path": str(existing.path), "artifact_id": existing.artifact_id.hex()},
+        "sources": sources,
+        "objects": sorted(changed),
+        "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+    }
+    provenance = dict(old.provenance)
+    provenance["refreshed"] = [*provenance.get("refreshed", []), record]
+    with ArtifactWriter(
+        path,
+        specs,
+        components=old.components,
+        bindings=old.bindings,
+        uses=old.uses,
+        metadata=old.metadata,
+        provenance=provenance,
+        max_file_bytes=max_file_bytes,
+    ) as writer:
+        for obj in old.objects:
+            if writer.by_id[obj.id].offset != obj.offset:
+                raise ValueError(f"{obj.id}: planned offset differs from the artifact's")
+        done = 0
+        for obj in old.objects:
+            if obj.id in refreshed:
+                job = refreshed[obj.id]
+                if progress is not None:
+                    progress(done, len(refreshed), job)
+                done += 1
+                try:
+                    job.prepared.produce(TensorOutput(writer, obj.id))
+                except Exception as error:
+                    raise ValueError(f"{', '.join(job.parameters[:4])} [{job.method_name}/{job.spec.format}]: "
+                                     f"{error}") from error
+            elif obj.id in auxiliaries:
+                writer.write_object(obj.id, auxiliaries[obj.id][1])
+            else:
+                writer.write_object(obj.id, existing.iter_object(obj.id))
+        artifact_id = writer.artifact_id.hex()
+        files = [
+            {"path": str(path if i == 0 else path.parent / file.path), "payload_bytes": file.payload_bytes}
+            for i, file in enumerate(writer.directory.files)
+        ]
+        payload_bytes = writer.directory.payload_bytes
+
+    # The existing report, when present, carries the full conversion's record; the refresh adds its own.
+    old_report_path = Path(str(existing.path) + ".conversion.json")
+    report = json.loads(old_report_path.read_text(encoding="utf-8")) if old_report_path.exists() else {}
+    methods = {
+        job.spec.id: {
+            "object": job.spec.id,
+            "parameters": job.parameters,
+            "sources": job.sources,
+            "method": job.method_name,
+            "method_parameters": job.method_parameters,
+            "format": job.spec.format,
+            "layout": job.spec.layout,
+            "shape": job.spec.shape,
+        }
+        for job in jobs
+    }
+    if "methods" in report:
+        report["methods"] = [methods.get(m["object"], m) for m in report["methods"]]
+    report.update(
+        output=str(path),
+        provenance=provenance,
+        artifact_id=artifact_id,
+        files=files,
+        payload_bytes=payload_bytes,
+        refresh={**record, "device": str(device), "torch_version": torch.__version__,
+                 "preparation_seconds": preparation_seconds, "seconds": time.perf_counter() - start},
+    )
+    temporary = Path(str(report_path) + ".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, ensure_ascii=False, allow_nan=False, default=_json_default, indent=2)
+            stream.write("\n")
+        temporary.replace(report_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return report
