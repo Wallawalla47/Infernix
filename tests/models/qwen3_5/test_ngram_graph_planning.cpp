@@ -110,7 +110,8 @@ std::size_t expected_allowance(unsigned capacity, unsigned neural, unsigned ngra
         }
         executables += family_executables(capacity, ngram, neural);
     }
-    return (16ULL << 20) + 2 * executables * (2ULL << 20); // the planner's 16 MiB plus 2 MiB an executable
+    // the planner's 16 MiB plus 2 MiB and 64 KiB an executable (no adapter, no cut lanes: none of its terms apply)
+    return (16ULL << 20) + 2 * executables * ((2ULL << 20) + (64ULL << 10));
 }
 
 void verify_real_plan(const char* artifact) {
