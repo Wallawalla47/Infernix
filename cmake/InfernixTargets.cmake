@@ -7,9 +7,12 @@ function(infernix_internal_includes target)
 endfunction()
 
 function(infernix_cuda_archive target)
+  # The archive's device link (and its archive step) runs alone in the single-slot device-link pool (root
+  # CMakeLists.txt): nvlink needs several GiB for the Ops archive.
   set_target_properties(${target} PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
-    CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    JOB_POOL_LINK infernix_device_link)
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${INFERNIX_CUDA_LINEINFO_FLAG}>)
 endfunction()
 

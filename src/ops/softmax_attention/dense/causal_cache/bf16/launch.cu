@@ -1,49 +1,11 @@
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
+#include "ops/softmax_attention/dense/causal_cache/bf16/grouped_routes.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/template_launch.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/kv_cache/append/launch.h"
 
 namespace infernix::ops::detail {
 namespace {
-
-template <class G, Bf16KvInstance Instance, bool Writable, class Input>
-void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, Input input,
-             const Bf16KvCausalPlan& plan, CausalPartialView partial, cudaStream_t stream) {
-    using S           = typename Bf16KvInstanceTraits<Instance>::Schedule;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
-        launch_bf16_kv_grouped_mma<G, S, MultiBatch, Masked>(p, cache, input, plan.partition,
-                                                             partial, stream);
-        launch_bf16_kv_merge<G, Bf16KvMergeSchedule<256>, MultiBatch, Masked>(
-            p, cache, plan.partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
-}
-
-template <class G, bool Writable, class Input>
-void grouped_instance(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache,
-                      Input input, const Bf16KvCausalPlan& plan, CausalPartialView partial,
-                      cudaStream_t stream) {
-    switch (plan.instance) {
-    case Bf16KvInstance::GroupedDecode:
-        return grouped<G, Bf16KvInstance::GroupedDecode>(p, cache, input, plan, partial, stream);
-    case Bf16KvInstance::Grouped32:
-        return grouped<G, Bf16KvInstance::Grouped32>(p, cache, input, plan, partial, stream);
-    case Bf16KvInstance::Grouped64:
-        return grouped<G, Bf16KvInstance::Grouped64>(p, cache, input, plan, partial, stream);
-    default:
-        throw std::logic_error("BF16 grouped launch received a tiled plan");
-    }
-}
 
 void launch_tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvCausalPlan& plan,
                   CausalPartialView partial, cudaStream_t stream, Bf16KvSegment segment = {},
@@ -132,7 +94,7 @@ void execute_grouped(const Tensor& q, Input input, const Tensor& positions, floa
     view.tree_masks    = tree_masks;
     const auto partial = storage.view();
     with_causal_geometry(p.query_heads, [&]<class G>() {
-        grouped_instance<G>(p, view, input, plan, partial, stream);
+        bf16_kv_grouped_geometry<G>(p, view, input, plan, partial, stream);
     });
 }
 } // namespace

@@ -1,10 +1,11 @@
 #pragma once
 
 // VQ2 attention's route templates (the grouped decode/verification route and the prompt route), shared by
-// launch.cu and the four translation units that instantiate them, a route of a key codec each
-// (grouped_vq2.cu, grouped_q4.cu, prompt_vq2.cu, prompt_q4.cu): one launch.cu compiled about 550 kernels
-// (2 codecs x 3 head geometries x every width, batch, mask, tree and prompt shape) in one 619 s job, the
-// build's longest (Ninja, 2026-10-28); split, they compile in parallel. The same kernels either way.
+// launch.cu and the translation units that instantiate them: the grouped route of a key codec each (grouped_vq2.cu,
+// grouped_q4.cu) and the prompt route of a key codec and head geometry each (prompt_<codec>_<geometry>.cu). One
+// launch.cu compiled about 550 kernels (2 codecs x 3 head geometries x every width, batch, mask, tree and prompt
+// shape) in one 619 s job, the build's longest (Ninja, 2026-10-28); a prompt route per codec still took 405 s, the
+// longest jobs of a clean build (2026-12-07). Split, they compile in parallel. The same kernels either way.
 
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -266,16 +267,23 @@ void vq_prompt_attention(const CausalAttentionOperands& p, const VqKvCacheView& 
     });
 }
 
-// Instantiated in grouped_vq2.cu, grouped_q4.cu, prompt_vq2.cu and prompt_q4.cu.
+// Instantiated in grouped_vq2.cu and grouped_q4.cu.
 extern template void vq_grouped_attention<KVCacheVqKeyCodec::Vq2>(const CausalAttentionOperands&, const VqKvCacheView&,
                                                                   const VqKvCausalPlan&, CausalPartialView, cudaStream_t);
 extern template void vq_grouped_attention<KVCacheVqKeyCodec::Q4>(const CausalAttentionOperands&, const VqKvCacheView&,
                                                                  const VqKvCausalPlan&, CausalPartialView, cudaStream_t);
-extern template void vq_prompt_attention<KVCacheVqKeyCodec::Vq2>(const CausalAttentionOperands&, const VqKvCacheView&,
-                                                                 const VqKvCausalPlan&, const KVCacheVqStaging*,
-                                                                 WorkspaceArena&, cudaStream_t);
-extern template void vq_prompt_attention<KVCacheVqKeyCodec::Q4>(const CausalAttentionOperands&, const VqKvCacheView&,
-                                                                const VqKvCausalPlan&, const KVCacheVqStaging*,
-                                                                WorkspaceArena&, cudaStream_t);
+
+// Instantiated in prompt_<codec>_<geometry>.cu; vq_prompt_attention, their dispatch, is launch.cu's.
+#define INFERNIX_VQ_PROMPT_EXTERN(G, CODEC)                                                                            \
+    extern template void vq_routes::prompt<G, KVCacheVqKeyCodec::CODEC>(                                               \
+        const CausalAttentionOperands&, const VqKvCacheView&, const KVCacheVqStaging*, std::size_t, bool,              \
+        WorkspaceArena&, cudaStream_t)
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H24Kv4, Vq2);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H16Kv2, Vq2);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H32Kv2, Vq2);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H24Kv4, Q4);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H16Kv2, Q4);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H32Kv2, Q4);
+#undef INFERNIX_VQ_PROMPT_EXTERN
 
 } // namespace infernix::ops::detail

@@ -74,8 +74,21 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Ninja pools: the device links of the two RDC archives (infernix_core, infernix_ops; nvlink held 4.4 GiB for the Ops
+# one, 87 s) run one at a time in infernix_device_link (cmake/InfernixTargets.cmake). Host links and archives share
+# infernix_link: each executable that links the Ops archive writes ~340 MB, and one such link peaked at 2.3 GiB of
+# working set (2026-12-07), so the default allows one link per 8 GiB of RAM, at most 8. One at a time, the ~170 test
+# links after the Ops device link took 4 of a clean build's 16.5 minutes.
 if(CMAKE_GENERATOR MATCHES "Ninja")
-  set_property(GLOBAL PROPERTY JOB_POOLS infernix_link=1)
+  cmake_host_system_information(RESULT _infernix_ram_mib QUERY TOTAL_PHYSICAL_MEMORY)
+  math(EXPR _infernix_link_jobs "${_infernix_ram_mib} / 8192")
+  if(_infernix_link_jobs LESS 1)
+    set(_infernix_link_jobs 1)
+  elseif(_infernix_link_jobs GREATER 8)
+    set(_infernix_link_jobs 8)
+  endif()
+  set(INFERNIX_LINK_JOBS ${_infernix_link_jobs} CACHE STRING "Concurrent host links and archives under Ninja")
+  set_property(GLOBAL PROPERTY JOB_POOLS infernix_link=${INFERNIX_LINK_JOBS} infernix_device_link=1)
   set(CMAKE_JOB_POOL_LINK infernix_link)
 endif()
 

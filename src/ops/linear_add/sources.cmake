@@ -12,6 +12,8 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_add_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_add_a16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_add_a8.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_add_a8_k6144_bf16.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_add_a8_k6144_f32.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_add_n3072_k8192.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_add_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/q4/q4_linear_add.cu"

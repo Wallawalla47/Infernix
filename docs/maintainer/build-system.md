@@ -11,8 +11,11 @@ Product commands and prerequisites are in the
 The root `CMakeLists.txt` owns language/toolchain constraints, build options and top-level
 composition. Architecture selection and validation happen before `project()` detects CUDA; the
 toolkit-version check follows it.
-The default configuration is Release. Ninja links and archives share the single-slot
-`infernix_link` pool; compilation uses the build command's parallelism.
+The default configuration is Release. Under Ninja the device links of the two RDC archives run one
+at a time in the `infernix_device_link` pool (nvlink holds several GiB for the Ops archive), and
+host links and archives share the `infernix_link` pool, `INFERNIX_LINK_JOBS` deep (default: one
+per 8 GiB of RAM, 1 to 8; an executable linking the Ops archive peaked at 2.3 GiB). Compilation
+uses the build command's parallelism.
 
 | Cache option | Default | Scope |
 |---|---|---|
@@ -20,6 +23,7 @@ The default configuration is Release. Ninja links and archives share the single-
 | `BUILD_TESTING` | OFF | C++ tests and registered Python interoperability tests |
 | `INFERNIX_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
 | `PDFIUM_ROOT` | `$ENV{PDFIUM_ROOT}` | The unpacked PDFium tree for PDF documents; empty builds without it |
+| `INFERNIX_LINK_JOBS` | RAM / 8 GiB, 1 to 8 | Ninja only: concurrent host links and archives (`infernix_link` pool) |
 
 Apps or tests enable the internal product support components: media acquisition, prompt input,
 logging and serving. This is one derived condition, not a separate user option. FFmpeg and
@@ -155,6 +159,13 @@ Configure a profiling tree with the option on when Nsight Compute should attribu
 Source-list maintenance must preserve language, architecture, RDC mode, device-link ownership
 and numerical compiler options. Splitting a manifest does not reduce kernel instantiation work
 or justify combining shape translation units or enabling unity builds.
+
+A clean build is bounded by its slowest translation units, so a unit that instantiates a large finite
+set may be split into units that instantiate disjoint parts of it, each part in exactly one unit:
+the causal-attention families' grouped routes compile a head geometry per unit
+(`grouped_<geometry>.cu`), VQ2's prompt route a key codec and head geometry per unit, and FP8 A8
+LinearAdd a K and row-word type per unit. The kernels are the same; a kernel whose type is
+file-local carries its new unit's file name, so its `tools/cuda_stack` list entries move with it.
 
 ## Consumers and verification
 

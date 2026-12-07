@@ -1,5 +1,6 @@
 #include "ops/softmax_attention/dense/causal_cache/int8/launch.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/fast_tiled_launch.cuh"
+#include "ops/softmax_attention/dense/causal_cache/int8/grouped_routes.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/instances.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/template_launch.cuh"
@@ -7,57 +8,6 @@
 
 namespace infernix::ops::detail {
 namespace {
-
-template <class G, int Tokens, class Input, bool Writable>
-void grouped(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache, Input input,
-             CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
-    using Instance    = Int8KvGroupedInstance<G, Tokens>;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
-        if constexpr (Instance::kPipelined)
-            launch_int8_kv_grouped_pipelined<G, Tokens, MultiBatch, Masked>(
-                p, cache, input, partition, partial, stream);
-        else
-            launch_int8_kv_grouped_mma<G, typename Instance::Schedule, MultiBatch, Masked>(
-                p, cache, input, partition, partial, stream);
-        launch_causal_natural_merge<G, typename Instance::Merge, MultiBatch, Masked, false>(
-            p, cache.valid_columns, partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
-}
-
-template <class G, class Input, bool Writable>
-void grouped_instance(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache,
-                      Input input, CausalKvPartition partition, CausalPartialView partial,
-                      cudaStream_t stream) {
-    switch (p.width) {
-#define INFERNIX_INT8_GROUPED(T)                                                                     \
-    case T:                                                                                        \
-        if constexpr (T <= kCausalGroupedTokens<G>) {                                \
-            return grouped<G, T>(p, cache, input, partition, partial, stream);         \
-        }                                                                          \
-        break
-        INFERNIX_INT8_GROUPED(1);
-        INFERNIX_INT8_GROUPED(2);
-        INFERNIX_INT8_GROUPED(3);
-        INFERNIX_INT8_GROUPED(4);
-        INFERNIX_INT8_GROUPED(5);
-        INFERNIX_INT8_GROUPED(6);
-        INFERNIX_INT8_GROUPED(7);
-        INFERNIX_INT8_GROUPED(8);
-#undef INFERNIX_INT8_GROUPED
-    }
-    throw std::logic_error("INT8 grouped plan exceeds the selected token tile");
-}
 
 template <class Input>
 void execute_grouped(const Tensor& q, const Tensor& positions, float scale,
@@ -72,37 +22,8 @@ void execute_grouped(const Tensor& q, const Tensor& positions, float scale,
                                                   plan.partition.capacity, plan.batch);
     const auto p = make_causal_operands(q, positions, out, scale, plan.envelope.max_visible_keys);
     with_causal_geometry(plan.query_heads, [&]<class G>() {
-        grouped_instance<G>(p, view, input, plan.partition, partial.view(), stream);
+        int8_kv_grouped_geometry<G>(p, view, input, plan.partition, partial.view(), stream);
     });
-}
-
-template <class G, int Tokens>
-void parallel_grouped(const CausalAttentionOperands& p, Int8KvReadView cache,
-                      CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
-    using Instance    = Int8KvGroupedInstance<G, Tokens>;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
-        if constexpr (Instance::kPipelined)
-            launch_int8_kv_grouped_pipelined<G, Tokens, MultiBatch, Masked, false,
-                                             CausalCachedInput, true>(p, cache, {}, partition,
-                                                                      partial, stream);
-        else
-            launch_int8_kv_grouped_mma<G, typename Instance::Schedule, MultiBatch, Masked, false,
-                                       CausalCachedInput, true>(p, cache, {}, partition, partial,
-                                                                stream);
-        launch_causal_natural_merge<G, typename Instance::Merge, MultiBatch, Masked, false>(
-            p, cache.valid_columns, partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
 }
 
 void execute_parallel(const CausalAttentionOperands& p, Int8KvReadView cache,
@@ -112,8 +33,7 @@ void execute_parallel(const CausalAttentionOperands& p, Int8KvReadView cache,
     const auto partial = allocate_causal_partials(workspace, plan.query_heads, plan.width,
                                                   plan.partition.capacity, plan.batch);
     with_causal_geometry(plan.query_heads, [&]<class G>() {
-        parallel_grouped<G, kCausalGroupedTokens<G>>(p, cache, plan.partition, partial.view(),
-                                                      stream);
+        int8_kv_parallel_geometry<G>(p, cache, plan.partition, partial.view(), stream);
     });
 }
 
