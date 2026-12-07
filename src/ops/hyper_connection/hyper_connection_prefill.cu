@@ -806,7 +806,7 @@ struct HcEncodeMixEpilogue {
 template <class Tile>
 struct HcUpInt8Schedule {
     static constexpr int kBlockRows   = Tile::BM;
-    [[maybe_unused]] static constexpr int kBlockTokens = Tile::BN;
+    static constexpr int kBlockTokens = Tile::BN;
     static constexpr int kWarpRows    = Tile::WM;
     static constexpr int kWarpTokens  = Tile::WN;
     static constexpr int kWarpsTokens = Tile::WARPS_N;
@@ -817,6 +817,7 @@ struct HcUpInt8Schedule {
 // u = W_up m on int8 tensor cores (W_up's Q8 codes and FP16 scales as stored, m's one-limb codes), the tile's rows the
 // 4 streams of 16 features (the ring's striped rows), then the collapse in registers from the FP32 u.
 using HcUpInt8Tile = GemmCfg<64, 128, 64, 64, 16, 2, 1, false, true, false>;
+static_assert(HcUpInt8Schedule<HcUpInt8Tile>::kBlockTokens == HcUpInt8Tile::BN);
 using HcUpInt8Ring = Q8DualInt8Ring<HcUpInt8Tile, kQ8DualInt8Stages, kQ8DualInt8ProducerWarps, 1>;
 static_assert(kQ8DualInt8RegistersFit<HcUpInt8Ring>);
 
