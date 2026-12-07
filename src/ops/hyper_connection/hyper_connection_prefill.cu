@@ -806,7 +806,7 @@ struct HcEncodeMixEpilogue {
 template <class Tile>
 struct HcUpInt8Schedule {
     static constexpr int kBlockRows   = Tile::BM;
-    static constexpr int kBlockTokens = Tile::BN;
+    [[maybe_unused]] static constexpr int kBlockTokens = Tile::BN;
     static constexpr int kWarpRows    = Tile::WM;
     static constexpr int kWarpTokens  = Tile::WN;
     static constexpr int kWarpsTokens = Tile::WARPS_N;

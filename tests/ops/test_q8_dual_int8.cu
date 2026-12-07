@@ -65,7 +65,6 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-float bf16_round(float f) { return __bfloat162float(__float2bfloat16_rn(f)); }
 double bf16_ulp(double v) {
     const double a = std::fabs(v);
     if (a == 0.0) return std::ldexp(1.0, -133);

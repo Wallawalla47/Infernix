@@ -258,7 +258,7 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     } else {
         // W4A4 at a4_shape (shape_supported): an h block row and an A4(x) row per entry at the bank's geometry.
         o.h_blocks = take(e * static_cast<std::size_t>(shape.h_blocks()) * sizeof(canon::A4Block));
-        o.x_plane  = take(e * static_cast<std::size_t>(with_nmma_geometry(shape, []<class G>() {
+        o.x_plane  = take(e * static_cast<std::size_t>(with_nmma_geometry(shape, [&]<class G>() {
                                   return W4A4Planes<G>::kXRowBytes;
                               })));
         // The entry of each dispatched value, for the per-column A4(x) encode of a wide call (a4_layer_input: Qwen4-35B-A3B).
