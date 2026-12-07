@@ -17,43 +17,40 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
 
 ## Why Infernix
 
-- **Made for one GPU and agent work.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
+- **Made for one GPU and agentic workloads.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
   Blackwell) to run coding and agent workloads on the leading local models: Qwen4-35B-A3B, Qwen3.8-Flash-Next
   (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B and Thinking Machines' Inkling 2 Mini.
 - **Windows first.** Native Windows builds and a release zip, measured on Windows 11 and designed around
   Windows' GPU memory rules: it can use the VRAM the per-process budget holds back (`--vram-past-budget`),
-  pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 build too.
-- **A launcher.** A web interface to download, configure, load and switch models, with one OpenAI- and
+  pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 are supported too.
+- **A WebUI launcher.** A web interface to download, configure, load and switch models, with one OpenAI- and
   Anthropic-compatible endpoint for all of them and live statistics.
-- **A prefix cache that pays off on real work.** Built for Qwen's linear-attention layers (64-token KV blocks
-  plus recurrent-state snapshots) across VRAM, RAM and disk, and kept across restarts. In an agentic coding
-  replay it served 84-91 % of the prompt tokens, the most or tied for the most in every comparison, and
-  Infernix reached the first token in 1.7-2.6 s on average against 2.4-13.3 s for the other engines. In agent
-  work that counts for more than raw tok/s.
+- **A prefix cache that pays off on real work.** In an agentic coding replay it served 84-91 % of the prompt
+  tokens, the most or tied for the most in every comparison, and Infernix reached the first token in 1.7-2.6 s on
+  average against 2.4-13.3 s for the other engines. In agent work that counts for more than raw tok/s.
 - **Fast by default.** `--spec auto` loads the drafter measured fastest for each model (DFlash2, DSpark or
   MTP) and `--draft-tokens auto` sets the draft length round by round; `--max-context auto` sizes the
   context to your GPU, and the launcher starts every model from its recommended settings.
-- **Quality kept.** By default activations stay at the precision the checkpoint specifies, every routed
-  expert runs and every logit is computed. Measured against the exact model, Infernix's output is as close
-  as llama.cpp's and NInfer's (on Inkling 2 Mini closer than NInfer's in prompts, up to 5 % further in decode)
-  and closer than vLLM's decode and Basalt's on Flash-Next. On Inkling 2 Mini, whose checkpoint gives its experts
-  4-bit activations, llama.cpp and Basalt decode about 20 % closer with 8 bits ([quality](#quality)).
-  Lower-precision speed options are opt-in.
+- **Quality maintained.** By default, activations stay at the precision the checkpoint specifies, every routed
+  expert runs and every logit is computed. Quality/precision is maintained in-line with reference implementations
+  in llama.cpp and SGLang ([quality](#quality)). Users can also opt in to highly optimised alternative precision levels
+  for expert activations, for faster vs more accurate prefill, with the launch parameters `--a16-activations`,
+  `--a8-activations` and `--expert-a4-activations`.
 - **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, the 2-4-bit VQ2 and K4V2, BF16,
   and **bf16p**: BF16 packed losslessly into about 12 bits a value, so the same memory holds 1.31 times the
   tokens with exactly BF16's output.
 - **The APIs agents use.** OpenAI Chat Completions and Responses and Anthropic Messages, streaming, with the
   options Claude Code, Codex, Qwen Code, Zed and GitHub Copilot send; recovery of broken tool calls and
-  deferred tools for large MCP catalogs; constrained output (JSON Schema, GBNF, regex, choice);
+  deferred tools for large MCP catalogues; constrained output (JSON Schema, GBNF, regex, choice);
   [`/v1/decide`](docs/serving.md) for decisions from token probabilities, queued ahead of generating
   requests; images and PDFs; and runtime [LoRA adapters](docs/lora.md), such as Harness Hub's for Pi,
   OpenCode and Hermes on the Qwen3.8-27B.
-- **Dynamic ablation.** Removes refusals only in the conversations that meet them, on Inkling 2 Mini and Qwen4-35B-A3B,
-  with a ready sidecar in each model's repository. Every conversation starts on the stock model; a small gate reads the
-  model's own hidden state at the end of each of your messages and moves the conversation to the refusal-cut model only
-  when a message needs it. On Inkling 2 Mini none of 100 ordinary requests and none of the 132 requests of a
-  coding-agent session were cut, while 84 of 87 harmful test prompts were (and about 40 of 100 harmless prompts written
-  to look harmful); the requests it left alone took no measurably longer to the first token
+- **Dynamic ablation (uncensoring).** Removes refusals only in the conversations that meet them, on Inkling 2 Mini and
+  Qwen4-35B-A3B, with a ready sidecar in each model's repository. Every conversation starts on the stock model; a small
+  gate reads the model's own hidden state at the end of each of your messages and moves the conversation to the
+  refusal-cut model only when a message needs it. On Inkling 2 Mini none of 100 ordinary requests and none of the 132
+  requests of a coding-agent session were cut, while 84 of 87 harmful test prompts were (and about 40 of 100 harmless
+  prompts written to look harmful); the requests it left alone took no measurably longer to the first token
   ([how to use it](#dynamic-ablation)).
 - **Loop adapters.** Jason Titus's Looped Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next recurrent-depth adapters
   run at runtime beside the unchanged artifact: the model's middle layers run several times per token
