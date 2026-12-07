@@ -119,7 +119,10 @@ infernix-serve.exe Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix --ngram-vo
   --max-context 262144 --kv-dtype int8 --spec auto --draft-tokens auto --lm-head-draft
 ```
 
-- `--max-context` is fixed at startup; the KV cache takes pages from the expert cache as contexts grow.
+- `--max-context` is fixed at startup; the KV cache takes pages from the expert cache as contexts grow. 262,144 is
+  only the launcher's default: any number up to the model's native 1,048,576 tokens starts. At 1,048,576 a
+  1,020,087-token prompt with one fact 30 % of the way in, asked for at its end, was answered correctly (prefill
+  10.1K tok/s, then decode 108 tok/s; 2026-12-07).
 - `--kv-dtype int8` stores the KV cache in 8 bits, about half the memory of the default `bf16`.
 - `--spec auto` drafts with the bundled DFlash2 drafter; `--draft-tokens auto` verifies as many of its 7 drafts a
   round as their calibrated probabilities make worthwhile; `--lm-head-draft` drafts from the proposal head (the

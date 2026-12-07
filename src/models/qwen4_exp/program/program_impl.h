@@ -670,7 +670,8 @@ public:
         if (o.max_context > c.context_ceiling()) {
             throw std::invalid_argument("Qwen4Exp: max_context " + std::to_string(o.max_context) + " exceeds the " +
                                         std::to_string(c.context_ceiling()) +
-                                        " positions of the model (native positions x the YaRN factor)");
+                                        " positions of the model (native positions x the YaRN factor, at most "
+                                        "1,048,576)");
         }
         if (o.ngram_draft_tokens > 15 ||
             (o.ngram_draft_tokens > 0 && (o.ngram_min_match < 4 || o.ngram_min_match > 64))) {

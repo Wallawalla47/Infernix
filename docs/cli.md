@@ -456,7 +456,9 @@ it does not override individual CUDA event creation flags.
 
 ## Context and memory
 
-The official artifacts have a native context limit of 262,144 tokens. The practical allocation
+The Qwen3.6, Qwen3.8 and Qwen3.5-122B artifacts (Qwen3.8-Flash-Next's included) have a native context limit of
+262,144 tokens; Qwen4-35B-A3B (plain RoPE) and Inkling 2 Mini (no RoPE) reach 1,048,576 natively, the most the
+engine serves, which no YaRN factor raises. The practical allocation
 on one RTX 5090 depends on the selected artifact, media workload, output budget, and KV-cache type.
 The artifact describes its model configuration and weight representations;
 `--rope-yarn-factor F` opts into startup-fixed runtime YaRN with a finite factor in `[1,4]`

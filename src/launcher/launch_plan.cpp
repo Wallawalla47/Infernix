@@ -312,8 +312,12 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     if (!model.missing_files.empty()) {
         warnings.push_back("missing or incomplete parts: " + std::to_string(model.missing_files.size()));
     }
-    if (model.native_context != 0 && context_length(args) > model.native_context &&
-        !has_flag(args, "--rope-yarn-factor")) {
+    // infernix-serve serves at most 1,048,576 positions: a native context of that many (Qwen4-35B-A3B) leaves YaRN
+    // nothing to add.
+    if (model.native_context >= 1048576 && context_length(args) > 1048576) {
+        warnings.push_back("--max-context is beyond the 1,048,576 positions infernix-serve serves");
+    } else if (model.native_context != 0 && context_length(args) > model.native_context &&
+               !has_flag(args, "--rope-yarn-factor")) {
         warnings.push_back("--max-context is beyond the model's native " + std::to_string(model.native_context) +
                            " tokens: add --rope-yarn-factor");
     }

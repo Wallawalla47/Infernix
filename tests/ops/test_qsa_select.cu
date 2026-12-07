@@ -773,7 +773,7 @@ std::vector<Case> cases() {
     window->max_context = 518592;
     auto* far = add("beyond: 131K blocks", 1, 2, {524286});
     far->max_context = 524288 + 1024;
-    // Toward YaRN x4's 1M tokens: a ~970K-token prompt (242K blocks) and the last position.
+    // Toward Qwen4-35B-A3B's native 1M positions: a ~970K-token prompt (242K blocks) and the last position.
     auto* near_1m = add("beyond: 242K blocks", 1, 2, {970352});
     near_1m->max_context = 1048576 + 1024;
     auto* full_1m = add("beyond: 262K blocks", 1, 1, {1048575});

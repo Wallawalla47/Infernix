@@ -122,8 +122,8 @@ private:
     [[nodiscard]] EnvVars effective_env(const std::string& config_id) const;
     [[nodiscard]] Args model_default_args(const ScannedModel& model, const LibraryScan& scan) const;
     // The context a configuration serves: its --max-context, or with --max-context auto the context the
-    // loaded server resolved (its /metrics engine.max_context) and, before it loads, the model's own
-    // (at most 262,144 tokens, what auto reaches with enough VRAM).
+    // loaded server resolved (its /metrics engine.max_context) and, before it loads, the model's native context
+    // (what auto reaches with enough VRAM; 1,048,576 tokens for Qwen4-35B-A3B).
     [[nodiscard]] std::uint64_t advertised_context(const std::string& config_id, const ScannedModel& model,
                                                    const Args& args) const;
     // The configuration using this model id, if any.

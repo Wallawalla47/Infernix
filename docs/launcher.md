@@ -307,7 +307,7 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 | Qwen3.8-Flash-Next | `--max-context 262144 --lm-head-draft`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
 | Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below); `--lm-head-draft` except on the NVFP4 conversions, whose DFlash2 drafts from the screened full head |
 | Qwen3.6-27B, Qwen3.6-35B-A3B | `--lm-head-draft` where the artifact has a proposal head; the 27B's context as for Qwen3.8-27B |
-| Qwen4-35B-A3B | `--lm-head-draft` and the n-gram volume found (`--ngram-volume`, unless `<artifact>.ngram` exists); on the NVFP4 artifacts, whose routed experts stay in VRAM, `--max-context auto` as for Qwen3.8-27B; on the FP8 artifact, whose experts are offloaded, `--max-context 262144` |
+| Qwen4-35B-A3B | `--lm-head-draft` and the n-gram volume found (`--ngram-volume`, unless `<artifact>.ngram` exists); on the NVFP4 artifacts, whose routed experts stay in VRAM, `--max-context auto` as for Qwen3.8-27B; on the FP8 artifact, whose experts are offloaded, `--max-context 262144` (a default: **Context length** takes any number up to the model's 1,048,576) |
 | Qwen3.5-122B-A10B | `--max-context 262144` |
 | Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay); and, with the artifact's token ranking and a drafter (DSpark or the companion), `--lm-head-draft` |
 
@@ -318,8 +318,8 @@ A 27B keeps all of its KV cache on the GPU, so its context is what the GPU holds
 weights: the launcher sets `--max-context auto`, and the server sizes the context at startup to the
 largest its KV cache holds beside the weights and the automatic headroom (256 MiB when NVML reports no
 display on the GPU, else 1 GiB). Raise it with `--vram-headroom-mib 0` when nothing else uses the
-GPU. Before the model loads, the launcher reports the model's own context for such a configuration
-(at most 262,144 tokens); once it is loaded, the one the server resolved. **Context length**'s
+GPU. Before the model loads, the launcher reports the model's native context for such a configuration
+(1,048,576 tokens for Qwen4-35B-A3B); once it is loaded, the one the server resolved. **Context length**'s
 **Auto** sets it for any model whose experts stay in VRAM; the plan reports what it resolves to. On Qwen4-35B-A3B's
 NVFP4 artifacts an expert offload option (`--expert-ram-mib N`, `--expert-csf`, `--expert-stripe`,
 `--expert-tail-skip N`) keeps the routed experts offloaded, which share the VRAM with the KV cache, and the server

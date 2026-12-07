@@ -115,7 +115,8 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Infernix.infernix --ngram-volume <nvme di
   --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft
 ```
 
-- `--max-context auto` takes the largest context one request can hold in the free VRAM; the lanes share that pool.
+- `--max-context auto` takes the largest context one request can hold in the free VRAM, up to the model's native
+  1,048,576 tokens; the lanes share that pool.
 - `--kv-dtype int8` stores the KV cache in 8 bits, about half the memory of the default `bf16`.
 - `--spec dflash2` drafts with the bundled DFlash2 drafter (`--spec auto` picks it too); `--draft-tokens auto` verifies
   as many of its 7 drafts a round as their calibrated probabilities make worthwhile; `--lm-head-draft` drafts from the

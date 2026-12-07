@@ -1377,7 +1377,8 @@ and battery.
     the planner on the real numbers.
   - **Other storages:** ~600-700K with INT8, ~350K with BF16.
 - **Auto sizing.** The resident Program's `SequenceCapacityCurve` and a planner like `plan_qwen3_5_context` resolve
-  `--kv-capacity auto` and `--max-context auto`. The upper bound is 1,048,576 × `--rope-yarn-factor`. Capacity is
+  `--kv-capacity auto` and `--max-context auto`. The upper bound is the model's native 1,048,576 positions (plain
+  RoPE), which is also the engine's most: `--rope-yarn-factor` does not raise it. Capacity is
   fixed at startup and never shrinks. `--plan` and the launcher's "Will it fit?" use the same planner.
 - **Host-resident KV (P4 candidate, from Strata #7774).** Strata holds 1M context with most K/V in pinned host memory
   and a 20,480-cell resident window. It can, because QSA reads ≤ 2,051 keys a query. Its "3.09 GiB for 1M tokens"

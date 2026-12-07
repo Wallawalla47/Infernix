@@ -24,7 +24,7 @@ feature's status (§16).
 | Experts | 256 routed experts a layer of 512, 8 per token, and a shared expert of 512; NVFP4 with 16-bit activations by default, or Qwen's FP8 in RAM behind a VRAM expert cache ([the FP8 artifact](#experts-in-ram)) |
 | Residual | 4 hyper-connection streams of 2,048 (rank 256); per-layer n-gram embeddings (PLE) |
 | Hidden size, vocabulary | 2,048; 248,320 |
-| Context | 262,144 tokens natively |
+| Context | 1,048,576 tokens natively (`max_position_embeddings`, plain RoPE: no YaRN factor needed), as far as the KV cache holds them |
 | Drafters | MTP (bundled); RadixArk's DFlash2 (5 causal layers, blocks of 8: up to 7 drafts a round), bundled |
 | Input | text, images and video |
 | License | Apache 2.0 |
@@ -40,7 +40,8 @@ feature's status (§16).
   `--prefill-chunk 16384` leaves 384,384 tokens (bit-exact 225,920); `--a16-activations` leaves 779,584 (621,504). On
   Dense8, `--a8-activations` and `--expert-a4-activations` also take 205 MiB for 8-bit prompt copies (752,320 and
   760,640 tokens). `infernix-serve --plan` reports the same context without loading
-  ([Sizing a start without loading](serving.md#sizing-a-start-without-loading)).
+  ([Sizing a start without loading](serving.md#sizing-a-start-without-loading)). At that context a 740,951-token prompt
+  with one fact 30 % of the way in, asked for at its end, was answered correctly (prefill 14.0K tok/s, 2026-12-07).
 - **RAM (the FP8 artifact).** By default 26.0 GiB for the experts VRAM does not hold and 19.1 GiB for the FP8 n-gram
   table ([experts in RAM](#experts-in-ram)); less with `--expert-ram-mib` or `--ngram-residency volume`.
 - **Disk.** 24.0 GB for the Dense8 artifact (26.0 GB bit-exact, 40.1 GB FP8), and 20.5 GB for the FP8 n-gram volume
@@ -156,10 +157,14 @@ Every expert-offload option of the Flash-Next guide applies, with the same defau
   experts keep their planned RAM beside it.
 - `--vision-offload auto` is on: the tower stays in pinned RAM and the expert cache lends its encode window. With
   `--vision` that left the cache 8,695 frames against 8,412 with the tower in VRAM (0.84 GiB), and the answers matched.
-- `--max-context` is fixed at startup (the launcher's default 262,144, as Flash-Next's); `--kv-capacity auto` takes
-  all of it. The KV cache grows into the expert cache's frames as contexts need it: at 262,144 with `--spec auto`, a
-  short greedy request held 64 of the 4,096 KV pages beside 8,499 expert frames, and gave the same tokens as plain
-  decoding in a 4,096-token context.
+- `--max-context` is fixed at startup. The launcher's default is 262,144, as Flash-Next's; any number up to the
+  model's 1,048,576 starts (`--max-context auto` is refused: the KV cache would take the expert cache's VRAM).
+  `--kv-capacity auto` takes all of it. The KV cache grows into the expert cache's frames as contexts need it: at
+  262,144 with `--spec auto`, a short greedy request held 64 of the 4,096 KV pages beside 8,499 expert frames, and gave
+  the same tokens as plain decoding in a 4,096-token context. At 1,048,576 (two lanes, INT8 KV, 2026-12-07) the start
+  kept 8,256 expert frames (24.2 GiB) and a KV cache that grows to 21.9 GiB, and a prompt with one fact 30 % of the way
+  in, asked for at its end, was answered correctly at 440,162 tokens (prefill 13.3K tok/s, then decode 154 tok/s with
+  76 % of decode's experts in VRAM) and at 1,020,087 (prefill 10.1K tok/s, decode 108 tok/s, 59 %).
 - The engine saves the expert cache's state to `<artifact>.expert-state` and warm-starts from it. Without a saved
   state it fills VRAM in the 35B's built-in calibrated expert order. That order was ranked from the routes of 32
   requests, run plain, with MTP and with DFlash2: the 18 task fixtures and 14 agent turns of

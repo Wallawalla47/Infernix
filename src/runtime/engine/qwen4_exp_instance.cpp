@@ -886,7 +886,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
 
     // --max-context auto (resident experts only; design §16 row 2): the largest context whose KV pool, shared by the
     // lanes so one request may fill it, fits beside the weights, the Program's other allocations, the graph reserve and
-    // the headroom, up to the model's positions (more with --rope-yarn-factor) and an explicit --kv-capacity. Offloaded
+    // the headroom, up to the model's positions (context_ceiling) and an explicit --kv-capacity. Offloaded
     // experts size their cache from what the fixed allocations leave, so they keep refusing it.
     if (options.max_context_auto) {
         if (!resident_experts) {
@@ -915,13 +915,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         program_options.max_context                  = *found;
         program_options.kv_capacity_tokens           = explicit_kv ? options.kv_capacity.explicit_tokens : *found;
         program_options.resident_vision_window_bytes = resident_vision_window(plan, *found);
+        // At the ceiling: the native positions (Qwen4-35B-A3B's 1,048,576 already are the engine's most, which no
+        // YaRN factor raises) or the ones a YaRN factor adds to a shorter native context.
+        const auto& text       = plan.config().text;
+        const auto ceiling     = text.context_ceiling();
+        const char* at_ceiling = text.max_position_embeddings < ceiling ? "the positions --rope-yarn-factor allows"
+                                 : ceiling < 1048576 ? "the model's native context (more needs --rope-yarn-factor)"
+                                                     : "the model's native context";
         report(options, DiagnosticLevel::Info,
                "--max-context auto: " + std::to_string(*found) + " tokens, " +
-                   (*found == plan.config().text.context_ceiling()
-                        ? std::string(options.rope_yarn_factor > 1.0F ? "the positions --rope-yarn-factor allows"
-                                                                      : "the model's native context (more needs "
-                                                                        "--rope-yarn-factor)")
-                        : std::string("the largest context the KV cache holds here")));
+                   std::string(*found == ceiling ? at_ceiling : "the largest context the KV cache holds here"));
     }
     const auto device_plan =
         models::qwen4_exp::Program::plan_device(program_options, plan.config(), plan.public_token_count());
