@@ -7,7 +7,7 @@ Basalt's own quality gate (tools/ppl_gate.py, include/basalt/program/ppl_gate.hp
 chunk, the first n_ctx/2 + 1 tokens as a prompt (batched prefill), the rest teacher-forced through verify windows of
 --t tokens (its rows are byte-identical for T = 1, 3 and 7, docs/precision/features.md). This adapter runs that
 protocol with the engine's own defaults (only what the measurement needs: --ppl-base and --ppl-out, and the
-measurement's --spec 5 and --max-context 4096, as ppl_gate.py sets them; a build with an adaptive expert tier takes
+measurement's --spec 5 and --max-context 4096 ($BASALT_MAX_CONTEXT overrides it for longer chunks), as ppl_gate.py sets them; a build with an adaptive expert tier takes
 --adapt-swaps 0 --peer-adapt-swaps 0 among its engine arguments, as ppl_gate.py also sets, and v0.6.0 has none) and
 takes each
 scored row's logits from BASALT_PPL_ROWS (a build with that dump: int64 position, int64 vocabulary, binary32
@@ -48,7 +48,7 @@ def wsl_path(path: Path | str) -> str:
 
 
 def engine_command(engine: str, model: str, base: str, out: str, extra: list[str], wsl: bool, rows: str) -> list[str]:
-    args = ["--serve", "--model", model, "--spec", "5", "--max-context", "4096", "--ppl-base", base, "--ppl-out", out,
+    args = ["--serve", "--model", model, "--spec", "5", "--max-context", os.environ.get("BASALT_MAX_CONTEXT", "4096"), "--ppl-base", base, "--ppl-out", out,
             *extra]
     if wsl:
         return ["wsl.exe", "-e", "env", f"BASALT_PPL_ROWS={rows}", engine, *args]

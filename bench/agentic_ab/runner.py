@@ -103,10 +103,16 @@ ARM_ENV = {"treatment": _arm_env("AB_TREATMENT_ENV"), "alt": _arm_env("AB_ALT_EN
 # How the report names the alt arm.
 ALT_LABEL = os.environ.get("AB_ALT_LABEL", "")
 CONTROL_LABEL = os.environ.get("AB_CONTROL_LABEL", "")
-# AB_CONTROL_KIND=strata, basalt, ignis or llama runs the control arm as that engine's own server
+# AB_CONTROL_KIND=strata, basalt, ignis, llama or sglang runs the control arm as that engine's own server
 # (ExternalServe) instead of a serve build.
 CONTROL_KIND = os.environ.get("AB_CONTROL_KIND", "serve")
-EXTERNAL = CONTROL_KIND in ("strata", "basalt", "ignis", "llama")
+EXTERNAL = CONTROL_KIND in ("strata", "basalt", "ignis", "llama", "sglang")
+# SGLang (in WSL2): `AB_SGLANG_CMD`, the whole command line (whitespace-separated, e.g. `wsl -d Ubuntu -e bash
+# serve.sh sglang-replay`), whose server must listen on AB_PORT (SGLang's usage reports the cached prompt tokens
+# with --enable-cache-report). Stopping it runs `wsl -d Ubuntu -e pkill -TERM -f AB_SGLANG_STOP` (default
+# `sglang.launch_server`) first, as killing the wsl.exe client leaves the server running.
+SGLANG_CMD = os.environ.get("AB_SGLANG_CMD", "").split()
+SGLANG_STOP = os.environ.get("AB_SGLANG_STOP", "sglang.launch_server")
 # llama.cpp: `AB_LLAMA_EXE` (llama-server) with AB_LLAMA_ARGS (whitespace-separated flags) and `--host HOST --port PORT`.
 LLAMA_EXE = os.environ.get("AB_LLAMA_EXE")
 LLAMA_ARGS = os.environ.get("AB_LLAMA_ARGS", "").split()
@@ -426,6 +432,9 @@ class ExternalServe:
 
     def command(self):
         """The server's command line and working directory; records the engine settings in self.flags."""
+        if CONTROL_KIND == "sglang":
+            self.flags = [(a, None) for a in SGLANG_CMD[1:]]
+            return list(SGLANG_CMD), os.getcwd()
         if CONTROL_KIND == "llama":
             args = [LLAMA_EXE, *LLAMA_ARGS, "--host", HOST, "--port", str(PORT)]
             self.flags = [(a, None) for a in args[1:]]
@@ -489,6 +498,12 @@ class ExternalServe:
         raise RuntimeError("%s not ready within %ds; see %s" % (CONTROL_KIND, load_timeout, self.serve_log))
 
     def stop(self):
+        if CONTROL_KIND == "sglang":
+            subprocess.run(["wsl", "-d", "Ubuntu", "-e", "pkill", "-TERM", "-f", SGLANG_STOP], capture_output=True)
+            try:
+                self.proc.wait(timeout=90)
+            except Exception:
+                pass
         Serve.stop(self)
 
 
@@ -1039,7 +1054,7 @@ def run_arm(name, exe, model, flags, plan, run_dir, ctx):
     os.makedirs(arm_dir, exist_ok=True)
     external = name == "control" and EXTERNAL
     label = "%s %s" % (CONTROL_KIND, {"strata": STRATA_CONFIG, "ignis": IGNIS_EXE,
-                                      "llama": LLAMA_EXE}.get(CONTROL_KIND, BASALT_CONFIG))
+                                      "llama": LLAMA_EXE, "sglang": " ".join(SGLANG_CMD)}.get(CONTROL_KIND, BASALT_CONFIG))
     log("=== arm %s: %s" % (name, label if external else exe))
     if external:
         serve = ExternalServe(arm_dir).start()
@@ -1133,6 +1148,8 @@ def main():
         raise SystemExit("AB_CONTROL_KIND=ignis needs AB_IGNIS_EXE (and its flags in AB_IGNIS_ARGS)")
     if CONTROL_KIND == "llama" and "control" in arms and not LLAMA_EXE:
         raise SystemExit("AB_CONTROL_KIND=llama needs AB_LLAMA_EXE (llama-server, its flags in AB_LLAMA_ARGS)")
+    if CONTROL_KIND == "sglang" and "control" in arms and not SGLANG_CMD:
+        raise SystemExit("AB_CONTROL_KIND=sglang needs AB_SGLANG_CMD (the whole command line, listening on AB_PORT)")
 
     out_dir = args.out or os.path.join(OUT_ROOT, time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(out_dir, exist_ok=True)
@@ -1150,6 +1167,8 @@ def main():
         ctrl_flags, dropped = [], []
         if not args.ctx:
             raise SystemExit("AB_CONTROL_KIND=%s needs --ctx (no calibration against it)" % CONTROL_KIND)
+    elif "control" not in arms:  # a treatment-only run needs no control engine
+        ctrl_flags, dropped = [], []
     else:
         ctrl_supported = help_flags(CONTROL_EXE)
         ctrl_flags = apply_extras([f for f in base if f[0] in ctrl_supported], CONTROL_EXTRA_FLAGS)
@@ -1181,7 +1200,7 @@ def main():
     for exe in ([TREATMENT_EXE] if "treatment" in arms else []) + \
                ([ALT_EXE] if "alt" in arms else []) + \
                ({"strata": [STRATA_CONFIG, STRATA_PYTHON], "basalt": [BASALT_EXE, BASALT_CONFIG], "ignis": [IGNIS_EXE],
-                 "llama": [LLAMA_EXE]}.get(CONTROL_KIND, [CONTROL_EXE]) if "control" in arms else []):
+                 "llama": [LLAMA_EXE], "sglang": []}.get(CONTROL_KIND, [CONTROL_EXE]) if "control" in arms else []):
         if not os.path.exists(exe):
             raise SystemExit("missing serve executable or engine config: %s" % exe)
 
@@ -1208,6 +1227,7 @@ def main():
               "ignis_args": IGNIS_ARGS if CONTROL_KIND == "ignis" else None,
               "llama_exe": LLAMA_EXE if CONTROL_KIND == "llama" else None,
               "llama_args": LLAMA_ARGS if CONTROL_KIND == "llama" else None,
+              "sglang_cmd": SGLANG_CMD if CONTROL_KIND == "sglang" else None,
               # An external engine's TTFT can only come from the client clock, so every arm uses it.
               "request_timeout_s": REQUEST_TIMEOUT_S}
     flags = {"treatment": treat_flags, "alt": alt_flags, "control": ctrl_flags}

@@ -165,7 +165,7 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
 | `AB_ALT_EXE` | the treatment executable; another build puts a second Infernix build in the alt arm |
 | `AB_TREATMENT_ENV` / `AB_ALT_ENV` / `AB_CONTROL_ENV` | none; `NAME=VALUE ...` set for that arm's serve only (a temporary `INFERNIX_TMP_*` A/B switch). No serve inherits the runner's own `INFERNIX_TMP_*` variables |
 | `AB_CONTROL_LABEL` / `AB_TREATMENT_LABEL` / `AB_ALT_LABEL` | none (the report calls the arms "NInfer + Windows port", "Infernix" and "Infernix, alternative") |
-| `AB_CONTROL_KIND` | `serve`; `strata`, `basalt`, `ignis` or `llama` runs the control arm as that engine's own server (below) |
+| `AB_CONTROL_KIND` | `serve`; `strata`, `basalt`, `ignis`, `llama` or `sglang` runs the control arm as that engine's own server (below) |
 | `AB_STRATA_DIR` / `AB_STRATA_CONFIG` | none, required for a Strata control / its `strata-unsloth-ud-q4_k_xl.json` |
 | `AB_STRATA_PYTHON` | `.venv\Scripts\python.exe` in `AB_STRATA_DIR` (a release's bundled `python\python.exe` otherwise) |
 | `AB_STRATA_EXTRA_ARGS` | none (engine arguments added to the Strata config's) |
@@ -173,6 +173,7 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
 | `AB_IGNIS_EXE` / `AB_IGNIS_ARGS` | none, required for an Ignis control: its `ignis-server.exe` / its flags (whitespace-separated; the runner adds `--server-bind HOST:PORT`) |
 | `AB_IGNIS_LANES` | `2`: the client-side queue's places for an Ignis control (its lanes) |
 | `AB_LLAMA_EXE` / `AB_LLAMA_ARGS` | none, required for a llama.cpp control: `llama-server.exe` / its flags (whitespace-separated; the runner adds `--host` and `--port`) |
+| `AB_SGLANG_CMD` / `AB_SGLANG_STOP` | none, required for an SGLang control: its whole command line (whitespace-separated, e.g. `wsl -d Ubuntu -e bash serve.sh sglang-replay`), whose server listens on `AB_PORT` and reports cached prompt tokens (`--enable-cache-report`) / `sglang.launch_server`: the pattern `wsl -d Ubuntu -e pkill -TERM -f` stops it with, as killing the `wsl.exe` client leaves the server running |
 | `AB_REQUEST_TIMEOUT_S` | `1200` (per request; raise it for an engine that queues requests one at a time) |
 | `AB_TEMPERATURE` | `1.0`; `0` replays greedily (see Sampling) |
 | `AB_EXPERT_STATE_RESET` | `auto`: each serve starts from the expert cache state the run started with (Qwen3.8-Flash-Next's `<model>.expert-state`, or the arm's `--expert-state FILE`), kept in the run directory before the first serve and put back (or removed, when there was none) before every later one; `SAVED\|TARGET` copies `SAVED` over `TARGET` before every serve instead; `off` lets each arm start from what the arm before it saved |
@@ -194,7 +195,8 @@ config plus `AB_STRATA_EXTRA_ARGS`. `AB_CONTROL_KIND=basalt` starts
 `AB_BASALT_CONFIG` on the runner's host and port. `AB_CONTROL_KIND=llama` starts
 [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` with `AB_LLAMA_ARGS`, and
 `AB_CONTROL_KIND=ignis` [Ignis](https://github.com/gpillon/ignis)'s `ignis-server` with
-`AB_IGNIS_ARGS`. Either way the runner waits until the server answers a request for its served model
+`AB_IGNIS_ARGS`, and `AB_CONTROL_KIND=sglang` [SGLang](https://github.com/sgl-project/sglang)'s server started by
+`AB_SGLANG_CMD`. Either way the runner waits until the server answers a request for its served model
 (they return 503 while their engine starts), and needs `--ctx` (no calibration). The treatment's launch
 line comes from `AB_LAUNCH_BAT` as usual.
 
