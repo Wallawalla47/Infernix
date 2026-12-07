@@ -820,7 +820,7 @@ public:
             d.score_hidden    = align(2ULL * c.hidden_size * c.stored_layers()); // a loop's: a row a stored layer
         }
         if (o.ablation_gate != nullptr) {
-            d.gate_probe = o.causal_scoring ? 0 : align(2ULL * c.hidden_size * c.num_hidden_layers * kGateProbeColumns);
+            d.gate_probe = o.causal_scoring ? 0 : align(2ULL * c.hidden_size * c.stored_layers() * kGateProbeColumns); // a row a stored layer
             d.gate_lanes = align(static_cast<std::size_t>(lanes));
         }
 

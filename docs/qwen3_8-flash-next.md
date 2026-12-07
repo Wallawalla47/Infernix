@@ -829,7 +829,8 @@ to stop sending them. The classifier works with `--no-thinking`; give it a model
 `--loop-adapter` runs the Looped Qwen3.8-Flash-Next recurrent-depth adapter at runtime (sliderforthewin's merged
 release or alesha-pro's, MIT): layers 16-31 run `--loop-passes` times a token (2 by default) through its workspace
 entry and cross-pass mixers, with its rank-16 updates of the core's and coda's projections, routers and shared
-experts. The QAD artifacts, whose shared expert lives in the routed expert bank, refuse it for now. What it computes,
+experts. On the QAD artifacts, whose shared expert lives in the routed expert bank, the adapted visits run it as dense
+16-bit-activation projections of the same stored weights. What it computes,
 the checks and the measurements are in [Looped Qwen3.8-Flash-Next](looped-qwen.md#looped-qwen38-flash-next).
 
 ## Prefix cache

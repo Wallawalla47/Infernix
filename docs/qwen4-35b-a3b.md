@@ -521,10 +521,13 @@ reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-
 `--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (`direction_dim` 2,048)
 inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
 sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
-fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate,
-fitted on Dense8, is in each of the three Qwen4-35B-A3B repositories (`ablation/refusal-cut-v1-qwen4-35b-a3b/`; its
-fitting and measured refusals are on the model cards). Both run on the FP8 artifact's offloaded experts as on the
-resident ones: there (2026-12-05) a negligible cut
+fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate
+(gate layers 20-25), fitted on Dense8, is in each of the three Qwen4-35B-A3B repositories
+(`ablation/refusal-cut-v1-qwen4-35b-a3b/`; its fitting and measured refusals are on the model cards). Both also run
+with the [loop adapter](#loop-adapter): a sidecar names the 40 stored layers, a single alpha cuts every pass of a
+looped layer and a list gives one alpha a pass, and the gate reads its layers' last pass
+([Ablation sidecars](ablate.md)). Both run on the FP8 artifact's offloaded experts as on the resident ones: there
+(2026-12-05) a negligible cut
 kept the stock readouts' bits and 32 greedy tokens at 700-3,100-token prompts, a cut of one lane alone moved every
 first-token readout, a strong cut moved decode at least half as much as prefill and kept its bits across prefill-chunk
 splits; the gate cut requests at their user turn by probe and by its decision table, kept a stock request's bits

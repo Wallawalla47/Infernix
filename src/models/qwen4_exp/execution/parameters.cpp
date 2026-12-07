@@ -577,7 +577,15 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
             }
         }
     }
-    ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+    if (c.loops()) {
+        // With a loop adapter the forward's layers are the visits: each cuts with its stored layer's alpha for its pass.
+        std::vector<AblateVisit> visits;
+        visits.reserve(c.loop->visits.size());
+        for (const LoopVisit& visit : c.loop->visits) { visits.push_back({.layer = visit.layer, .pass = visit.pass}); }
+        ablate = prepare_ablate(source.ablate(), c.stored_layers(), c.hidden_size, visits); // nullopt without --ablate
+    } else {
+        ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
+    }
     // Last: every step above reads each stored layer once (the repacks rewrite weights in place).
     prepare_loop();
 }
@@ -709,6 +717,64 @@ void Parameters::prepare_loop() {
                                                     view(m("mix_b"), rm, W),
                                                     gate(m("delta_kappa"), m("dkappa_pass"), m("dkappa_rem"), pass),
                                                     gate(m("gamma"), m("gamma_pass"), m("gamma_rem"), pass)};
+        }
+    }
+    // A shared expert bank's layer whose shared expert takes updates (LoopAdapter::shared_split_layers): its adapted
+    // visits run the record as dense W4A16 projections, gate and up as planes of their own (each update adds to its
+    // own matrix's output before SiLU(gate) * up), down read in place in the record.
+    if (!adapter->shared_split_layers.empty()) {
+        const std::uint32_t I = c.moe.shared_intermediate, H = c.hidden_size;
+        const std::uint64_t plane = rg16_matrix_bytes(I, H), stride = (plane + 255) / 256 * 256;
+        if (adapter->shared_split_bytes != adapter->shared_split_layers.size() * 2 * stride) {
+            throw std::logic_error("--loop-adapter: the shared expert's split planes were counted for another shape");
+        }
+        loop_shared_ = DeviceBuffer(adapter->shared_split_bytes);
+        auto* planes = static_cast<std::uint8_t*>(loop_shared_.p);
+        std::vector<std::uint8_t> record(2 * plane), gate_plane(plane), up_plane(plane);
+        std::map<std::uint32_t, std::array<const void*, 2>> split; // stored layer -> its gate and up planes
+        for (std::size_t i = 0; i < adapter->shared_split_layers.size(); ++i) {
+            const std::uint32_t layer = adapter->shared_split_layers[i];
+            const ExpertBank* bank    = stored.at(layer).moe.shared_bank;
+            if (bank == nullptr || bank->planes.experts != 1 || bank->planes.intermediate != I ||
+                bank->planes.hidden != H || bank->planes.gate_up_bytes != 2 * plane || bank->planes.multipliers == nullptr) {
+                throw std::logic_error("--loop-adapter: a shared expert bank's layer has no record of the shared shape");
+            }
+            if (cudaMemcpy(record.data(), bank->planes.device_records, record.size(), cudaMemcpyDeviceToHost) !=
+                cudaSuccess) {
+                throw std::runtime_error("--loop-adapter: reading a shared expert record failed");
+            }
+            split_rg16_gate_up(record, I, H, gate_plane, up_plane);
+            std::uint8_t* gate_at = planes + 2 * i * stride;
+            loop_shared_.copy_from_host(gate_plane.data(), plane, 2 * i * stride);
+            loop_shared_.copy_from_host(up_plane.data(), plane, (2 * i + 1) * stride);
+            split[layer] = {gate_at, gate_at + stride};
+        }
+        const auto rg16 = [](const void* units, std::uint32_t rows, std::uint32_t k, float multiplier) {
+            LinearParameters p;
+            p.weight.qtype             = QType::NVFP4_MUL;
+            p.weight.layout            = QuantLayout::Rg16;
+            p.weight.n                 = static_cast<std::int32_t>(rows);
+            p.weight.k                 = static_cast<std::int32_t>(k);
+            p.weight.qdata             = units;
+            p.weight.payload           = units;
+            p.weight.payload_bytes     = rg16_matrix_bytes(rows, k);
+            p.weight.weight_multiplier = multiplier;
+            return p;
+        };
+        for (std::size_t v = 0; v < loop.visits.size(); ++v) {
+            const std::optional<LoopVisitUpdates>& updates = out.visits[v].updates;
+            MoeParameters& moe = layers[v].moe;
+            if (!updates || !updates->shared() || moe.shared_bank == nullptr) { continue; }
+            const auto found = split.find(loop.visits[v].layer);
+            if (found == split.end()) {
+                throw std::logic_error("--loop-adapter: a visit updates a shared expert whose layer was not split");
+            }
+            const float* multipliers = moe.shared_bank->planes.multipliers; // gate, up, down
+            const auto* record = reinterpret_cast<const std::uint8_t*>(moe.shared_bank->planes.device_records);
+            moe.shared_gate_up = rg16(found->second[0], I, H, multipliers[0]);
+            moe.shared_up      = rg16(found->second[1], I, H, multipliers[1]);
+            moe.shared_down    = rg16(record + 2 * plane, H, I, multipliers[2]);
+            moe.shared_bank    = nullptr;
         }
     }
     this->loop = std::move(out);

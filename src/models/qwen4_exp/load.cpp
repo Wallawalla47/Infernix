@@ -724,7 +724,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
-    if (!options.ablate.empty()) {
+    if (!options.ablate.empty() && options.loop_adapter.empty()) {
+        // With a loop adapter the sidecar is bound once the loop's passes are known (below).
         out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
     }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
@@ -1018,23 +1019,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         const auto refused = [&](const std::string& why) {
             throw ArtifactError("loop adapter " + options.loop_adapter.string() + " is refused: " + why);
         };
-        if (!options.ablate.empty()) { refused("--ablate and --loop-adapter cannot be combined"); }
         if (options.lossless || options.reference) { refused("the lossless and reference routes take no loop adapter"); }
         // Every expert placement serves the visits as it serves the stored layers: a core layer's visits read its banks
         // through the same tables (the Program's residency, tiers and CPU service index stored layers).
         LoopAdapter adapter = read_loop_adapter(options.loop_adapter, out->config.text, options.loop_passes,
                                                 options.loop_default_passes, options.loop_cd_omega);
         if (adapter.config.looping() && out->config.text.moe.shared_bank) {
-            // A shared expert bank runs inside the routed call, whose gate/up products a low-rank update cannot reach.
-            for (std::uint32_t layer = adapter.config.core_begin; layer < adapter.config.coda_end; ++layer) {
-                for (const LoopSite site : {LoopSite::SharedGate, LoopSite::SharedUp, LoopSite::SharedDown}) {
-                    if (adapter.update(layer, site) != nullptr) {
-                        refused("its low-rank updates of the shared expert are not implemented for an artifact that "
-                                "stores the shared expert in its expert bank (the NVIDIA NVFP4 QAD artifacts); use an "
-                                "artifact with a dense shared expert");
-                    }
-                }
-            }
+            // A shared expert bank runs inside the routed call, whose gate/up products a low-rank update cannot reach:
+            // an adapted visit runs that layer's shared expert as dense W4A16 projections of the same record (its
+            // gate and up split into planes of their own, Parameters::prepare_loop).
+            adapter.mark_shared_split(out->config.text.moe.shared_intermediate, out->config.text.hidden_size);
         }
         if (options.loop_prompt_split) {
             if (!adapter.config.looping()) { refused("--loop-prompt-split needs --loop-passes 2 or more"); }
@@ -1045,6 +1039,17 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             adapter.config.prompt_split = true;
         }
         apply_loop(out->config.text, adapter);
+        if (!options.ablate.empty()) {
+            // --ablate with the loop: the sidecar's layers are the stored layers, and with two or more passes a core
+            // layer runs once a pass, so its alphas may be one per pass (a number cuts every pass).
+            std::vector<std::uint32_t> passes;
+            if (out->config.text.loops()) {
+                passes.assign(out->config.text.stored_layers(), 0);
+                for (const LoopVisit& visit : out->config.text.loop->visits) { ++passes.at(visit.layer); }
+            }
+            out->ablate = bind_ablate(options.ablate, out->config.text.stored_layers(), out->config.text.hidden_size,
+                                      passes);
+        }
         out->loop = std::move(adapter);
     }
     out->info.name       = reader.directory().metadata.value(

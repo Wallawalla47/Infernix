@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -469,7 +470,18 @@ bool LoopAdapter::is_gain(const std::string& name) {
 std::uint64_t LoopAdapter::device_bytes() const {
     std::uint64_t bytes = 0;
     for (const std::string& name : tensor_names()) { bytes += (file->tensors().at(name).elements() * 4 + 255) / 256 * 256; }
-    return bytes;
+    return bytes + shared_split_bytes;
+}
+
+void LoopAdapter::mark_shared_split(std::uint32_t intermediate, std::uint32_t hidden) {
+    shared_split_layers.clear();
+    for (std::uint32_t layer = config.core_begin; layer < config.coda_end; ++layer) {
+        if (update(layer, LoopSite::SharedGate) != nullptr || update(layer, LoopSite::SharedUp) != nullptr ||
+            update(layer, LoopSite::SharedDown) != nullptr) {
+            shared_split_layers.push_back(layer);
+        }
+    }
+    shared_split_bytes = shared_split_layers.size() * 2 * ((rg16_matrix_bytes(intermediate, hidden) + 255) / 256 * 256);
 }
 
 std::string LoopAdapter::describe() const {
@@ -491,6 +503,44 @@ std::string LoopAdapter::describe() const {
                   mixers, config.mixer_rank, updates_text, config.version1 ? "version 1" : "version 3",
                   config.prompt_split ? ", prompt split (prompts run one pass)" : "");
     return line;
+}
+
+void split_rg16_gate_up(std::span<const std::uint8_t> gate_up, std::uint32_t intermediate, std::uint32_t hidden,
+                        std::span<std::uint8_t> gate, std::span<std::uint8_t> up) {
+    constexpr std::size_t kUnit = 144;
+    if (intermediate % 16 != 0 || hidden % 16 != 0) {
+        throw std::invalid_argument("split_rg16_gate_up: the matrices must hold whole row groups and blocks");
+    }
+    const std::size_t blocks = hidden / 16, groups = intermediate / 16, plane = groups * blocks * kUnit;
+    if (gate_up.size() < 2 * plane || gate.size() < plane || up.size() < plane) {
+        throw std::invalid_argument("split_rg16_gate_up: a buffer is smaller than its matrix");
+    }
+    // Unit byte 32 q + 4 j + t holds row j's code (low nibble) and row 8 + j's (high nibble) at k = 4 q + t; bytes
+    // 128 + r hold row r's E4M3 scale.
+    const auto code = [](const std::uint8_t* unit, std::uint32_t r, std::uint32_t k) -> std::uint8_t {
+        const std::uint8_t byte = unit[32 * (k / 4) + 4 * (r % 8) + k % 4];
+        return r < 8 ? byte & 0x0F : byte >> 4;
+    };
+    std::fill(gate.begin(), gate.begin() + static_cast<std::ptrdiff_t>(plane), std::uint8_t{0});
+    std::fill(up.begin(), up.begin() + static_cast<std::ptrdiff_t>(plane), std::uint8_t{0});
+    for (std::size_t g = 0; g < groups; ++g) {
+        for (std::size_t b = 0; b < blocks; ++b) {
+            for (std::uint32_t r = 0; r < 16; ++r) {
+                // Row 16 g + r of gate (up) is interleaved row 2 (16 g + r) (+ 1): group 2 g + r / 8, row 2 (r % 8) (+ 1).
+                const std::uint8_t* source = gate_up.data() + ((2 * g + r / 8) * blocks + b) * kUnit;
+                const std::uint32_t row    = 2 * (r % 8);
+                std::uint8_t* targets[]    = {gate.data() + (g * blocks + b) * kUnit, up.data() + (g * blocks + b) * kUnit};
+                for (std::uint32_t part = 0; part < 2; ++part) {
+                    std::uint8_t* target = targets[part];
+                    for (std::uint32_t k = 0; k < 16; ++k) {
+                        const std::uint8_t c = code(source, row + part, k);
+                        target[32 * (k / 4) + 4 * (r % 8) + k % 4] |= static_cast<std::uint8_t>(r < 8 ? c : c << 4);
+                    }
+                    target[128 + r] = source[128 + row + part];
+                }
+            }
+        }
+    }
 }
 
 } // namespace infernix::models::qwen4_exp

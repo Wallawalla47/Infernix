@@ -102,6 +102,10 @@ using VisionFc1 = Dense<4304, 1152>;   // Qwen3.8-Flash-Next FP4-Local's vision 
 using VisionFc2 = Dense<1152, 4304>;
 using MergerFc1 = Dense<4608, 4608>;   // and its merger
 using MergerFc2 = Dense<2560, 4608>;
+// Qwen3.8-Flash-Next NVFP4-QAD's shared expert, read as dense matrices on a loop adapter's visits: its gate and up
+// [640, 2560] (split from the record's interleaved gate/up rows at load) and its down [2560, 640] (in the record).
+using SharedGateUp = Dense<640, 2560>;
+using SharedDown   = Dense<2560, 640>;
 static_assert(Head::kNarrow == 8 && VisionFc1::kNarrow == 8 && VisionFc2::kNarrow == 4 && MergerFc1::kNarrow == 4);
 static_assert(Head::kRowBytes == wide::A16Planes<moe::Qwen3_5_122BExperts>::kXRowBytes);
 
@@ -113,8 +117,11 @@ decltype(auto) with_dense(std::int32_t rows, std::int32_t k, F&& f) {
     if (rows == VisionFc2::kRows && k == VisionFc2::kK) { return f.template operator()<VisionFc2>(); }
     if (rows == MergerFc1::kRows && k == MergerFc1::kK) { return f.template operator()<MergerFc1>(); }
     if (rows == MergerFc2::kRows && k == MergerFc2::kK) { return f.template operator()<MergerFc2>(); }
+    if (rows == SharedGateUp::kRows && k == SharedGateUp::kK) { return f.template operator()<SharedGateUp>(); }
+    if (rows == SharedDown::kRows && k == SharedDown::kK) { return f.template operator()<SharedDown>(); }
     throw std::invalid_argument("rg16_linear: unregistered [N, K] (the 122B head [248320, 3072], the FP4-Local vision "
-                                "MLP [4304, 1152], [1152, 4304] and merger [4608, 4608], [2560, 4608])");
+                                "MLP [4304, 1152], [1152, 4304] and merger [4608, 4608], [2560, 4608], the Flash-Next "
+                                "shared expert [640, 2560], [2560, 640])");
 }
 
 // Signed bytes of a times unsigned bytes of b, plus c (PTX dp4a.s32.u32).
