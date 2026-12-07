@@ -1341,6 +1341,12 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                            "loop adapter %s: %s; %s; %llu MiB of VRAM", loop->source.string().c_str(),
                            loop->describe().c_str(), instance->model->lora()->describe().c_str(),
                            static_cast<unsigned long long>((instance->parameters.adapter_bytes() + (1U << 20) - 1) >> 20));
+        // A --lora adapter beside it: its modules ride in the loop's binding (the VRAM above counts them).
+        if (loop->user_lora) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "LoRA adapter %s: %s; on every visit of its layers, beside the loop's updates",
+                               loop->user_lora->source.string().c_str(), loop->user_lora->describe().c_str());
+        }
     } else if (const auto* lora = instance->model->lora()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
                            lora->source.string().c_str(), lora->describe().c_str(),
@@ -1829,6 +1835,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     summary.model_name   = instance->model->info().name;
     if (const auto* loop = instance->model->loop()) {
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+        if (loop->user_lora) {
+            summary.lora_adapter = loop->user_lora->source.string() + ": " + loop->user_lora->describe();
+        }
     } else if (const auto* lora = instance->model->lora()) {
         summary.lora_adapter = lora->source.string() + ": " + lora->describe();
     }

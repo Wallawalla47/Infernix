@@ -25,9 +25,16 @@
 //    bits.
 // 6. With --lora (dense, INFERNIX_TEST_LORA names a PEFT adapter directory; skipped without it): a negligible cut
 //    keeps the adapter run's bits (readouts and greedy tokens), so a cut lane keeps the LoRA term.
+// 7. With a loop adapter (dense, INFERNIX_TEST_LOOP_ADAPTER names a Looped Qwen3.8-27B adapter's directory; skipped
+//    without it), at 3 passes: a negligible cut keeps the looped run's bits; a cut of the core layers moves its
+//    readouts, and one of their first pass alone (a per-pass list) moves them otherwise. With INFERNIX_TEST_LORA too: a
+//    zero-B copy of the adapter beside the loop keeps the looped run's bits (the adapter's terms merged into the loop's
+//    updates where both adapt a projection, alone elsewhere); the adapter moves the looped readouts away from both runs
+//    alone, a negligible cut keeps that run's bits, and one pass gives the adapter run's readouts.
 //
 //   INFERNIX_TEST_ARTIFACT=27b.ninfer infernix_qwen3_5_ablate_real_test dense mtp dflash2
 
+#include "artifact/safetensors_writer.h"
 #include "models/resume_cold_probe.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
@@ -93,8 +100,28 @@ struct SidecarDirs {
 
 // A sidecar in its own directory: a deterministic unit direction and alpha(layer, lane), lane 0 attn, 1 mlp, over
 // `layers` layers (more than the model's for check 0).
+// `entry(layer, lane)` gives a table entry's JSON value (a number, or a per-pass list on a looped layer), empty for none.
+std::filesystem::path write_sidecar_entries(const std::string& name,
+                                            const std::function<std::string(std::uint32_t, int)>& entry,
+                                            std::uint32_t layers = 0);
+
 std::filesystem::path write_sidecar(const std::string& name, const std::function<double(std::uint32_t, int)>& alpha,
                                     std::uint32_t layers = 0) {
+    return write_sidecar_entries(
+        name,
+        [&](std::uint32_t layer, int lane) {
+            const double a = alpha(layer, lane);
+            if (a == 0.0) { return std::string{}; }
+            char value[32];
+            std::snprintf(value, sizeof(value), "%.17g", a);
+            return std::string(value);
+        },
+        layers);
+}
+
+std::filesystem::path write_sidecar_entries(const std::string& name,
+                                            const std::function<std::string(std::uint32_t, int)>& entry,
+                                            std::uint32_t layers) {
     if (layers == 0) { layers = kind.layers; }
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("infernix_qwen3_5_ablate_real_" + name);
     std::filesystem::remove_all(dir);
@@ -116,11 +143,9 @@ std::filesystem::path write_sidecar(const std::string& name, const std::function
     std::string tables[2];
     for (int lane = 0; lane < 2; ++lane) {
         for (std::uint32_t layer = 0; layer < layers; ++layer) {
-            const double a = alpha(layer, lane);
-            if (a == 0.0) { continue; }
-            char entry[64];
-            std::snprintf(entry, sizeof(entry), "%s\"%u\":%.17g", tables[lane].empty() ? "" : ",", layer, a);
-            tables[lane] += entry;
+            const std::string value = entry(layer, lane);
+            if (value.empty()) { continue; }
+            tables[lane] += (tables[lane].empty() ? "\"" : ",\"") + std::to_string(layer) + "\":" + value;
         }
     }
     std::ofstream(dir / "sidecar.json")
@@ -130,9 +155,54 @@ std::filesystem::path write_sidecar(const std::string& name, const std::function
     return dir / "sidecar.json";
 }
 
+// A copy of the PEFT adapter at `source` with every lora_B zero: rank 16, its A a fixed pattern, the same modules but
+// the Gated DeltaNet input projections (in_proj_*), whose adapted sites run another route (ops/lora.h), so the copy
+// keeps every bit of a run without it. BF16 factors, alpha 16.
+std::filesystem::path write_zero_lora(const std::filesystem::path& source) {
+    namespace sw = infernix::test::safetensors_writer;
+    std::ifstream in(source / "adapter_model.safetensors", std::ios::binary);
+    std::uint64_t length = 0;
+    in.read(reinterpret_cast<char*>(&length), 8);
+    std::string header(length, '\0');
+    in.read(header.data(), static_cast<std::streamsize>(length));
+    const nlohmann::json tensors = nlohmann::json::parse(header);
+    std::vector<sw::TensorSpec> out;
+    constexpr std::uint64_t kRank = 16;
+    for (const auto& [name, info] : tensors.items()) {
+        if (name == "__metadata__" || name.find("linear_attn.in_proj") != std::string::npos) { continue; }
+        const auto shape = info.at("shape").get<std::vector<std::uint64_t>>();
+        if (name.find(".lora_A.") != std::string::npos) {
+            out.push_back({name, "BF16", {kRank, shape[1]}, sw::pattern(kRank * shape[1], static_cast<int>(out.size()) + 1)});
+        } else if (name.find(".lora_B.") != std::string::npos) {
+            out.push_back({name, "BF16", {shape[0], kRank}, std::vector<float>(shape[0] * kRank, 0.0F)});
+        }
+    }
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix_qwen3_5_ablate_real_zero_lora";
+    std::filesystem::remove_all(dir);
+    sidecar_dirs.dirs.push_back(dir);
+    std::filesystem::create_directories(dir);
+    sw::write(dir / "adapter_model.safetensors", out);
+    sw::write_json(dir / "adapter_config.json",
+                   {{"peft_type", "LORA"}, {"r", kRank}, {"lora_alpha", 16}, {"bias", "none"}});
+    return dir;
+}
+
+// A loop adapter's core layers [first, end) from its configuration (core_start, core_end).
+std::pair<std::uint32_t, std::uint32_t> loop_core(const std::filesystem::path& adapter) {
+    for (const auto& file : std::filesystem::directory_iterator(adapter)) {
+        if (file.path().extension() != ".json") { continue; }
+        const nlohmann::json config = nlohmann::json::parse(std::ifstream(file.path()));
+        const nlohmann::json& c     = config.contains("loop_config") ? config.at("loop_config") : config;
+        return {c.at("core_start").get<std::uint32_t>(), c.at("core_end").get<std::uint32_t>()};
+    }
+    throw std::runtime_error("the loop adapter has no configuration file");
+}
+
 struct Arm {
     std::filesystem::path sidecar;
     std::filesystem::path lora;
+    std::filesystem::path loop;   // --loop-adapter
+    std::uint32_t loop_passes = 0; // --loop-passes (0: the adapter's default)
     std::string drafter; // empty: none
     std::uint32_t lanes = 1;
     bool scoring        = false;
@@ -153,6 +223,8 @@ infernix::EngineOptions engine_options(const char* artifact, const Arm& arm) {
     options.fast_paths           = arm.fast_paths; // false: the reproducible route
     options.ablate_sidecar_path  = arm.sidecar;
     options.lora_path            = arm.lora;
+    options.loop_adapter_path    = arm.loop;
+    options.loop_passes          = arm.loop_passes;
     if (arm.scoring) { options.purpose = infernix::EnginePurpose::CausalScoring; }
     if (arm.drafter == "mtp") {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
@@ -447,6 +519,71 @@ int main(int argc, char** argv) {
             }
         } else if (name == "dense") {
             std::printf("  skip 6: INFERNIX_TEST_LORA is not set\n");
+        }
+
+        // 7.
+        if (const char* loop = std::getenv("INFERNIX_TEST_LOOP_ADAPTER"); name == "dense" && loop != nullptr && *loop != '\0') {
+            const auto [core_begin, core_end] = loop_core(loop);
+            constexpr std::uint32_t kPasses   = 3;
+            // The strong cut on the core's first pass only: a list on every core layer, the other layers uncut.
+            const auto first_pass = write_sidecar_entries("first_pass", [&](std::uint32_t l, int) {
+                return l >= core_begin && l < core_end ? std::string("[2,0,0]") : std::string{};
+            });
+            const auto core_strong = write_sidecar("core_strong", [&](std::uint32_t l, int) {
+                return l >= core_begin && l < core_end ? 2.0 : 0.0;
+            });
+            const Arm looped{.loop = loop, .loop_passes = kPasses};
+            const auto with = [&](Arm arm, const std::filesystem::path& sidecar, const std::filesystem::path& lora) {
+                arm.sidecar = sidecar;
+                arm.lora    = lora;
+                return arm;
+            };
+            (void)run("loop", looped, true);
+            (void)run("loop + tiny", with(looped, tiny, {}), true);
+            (void)run("loop + core strong", with(looped, core_strong, {}), false);
+            (void)run("loop + first pass", with(looped, first_pass, {}), false);
+            for (std::size_t p = 0; p < prompts.size(); ++p) {
+                check(!same_bits(reads["loop"][p], reads["plain"][p]), "7. the loop moves the readouts" + at(p));
+                check(same_bits(reads["loop + tiny"][p], reads["loop"][p]) &&
+                          decoded["loop + tiny"][p].tokens == decoded["loop"][p].tokens,
+                      "7. a negligible cut keeps the looped run's readouts and greedy tokens" + at(p));
+                check(!same_bits(reads["loop + core strong"][p], reads["loop"][p]),
+                      "7. a cut of the core moves the looped readouts" + at(p));
+                check(!same_bits(reads["loop + first pass"][p], reads["loop"][p]) &&
+                          !same_bits(reads["loop + first pass"][p], reads["loop + core strong"][p]),
+                      "7. a first-pass-only cut moves the readouts, but not as a cut of every pass does" + at(p));
+            }
+            if (const char* lora = std::getenv("INFERNIX_TEST_LORA"); lora != nullptr && *lora != '\0') {
+                // A zero-B copy of the adapter (its modules, rank 16): merged with the loop's updates where both adapt,
+                // alone elsewhere, it keeps every bit of the looped run.
+                {
+                    auto engine = run("loop + zero lora", with(looped, {}, write_zero_lora(lora)), true);
+                    check(!engine->load_summary().lora_adapter.empty() && !engine->load_summary().loop_adapter.empty(),
+                          "7. a start with both adapters names both");
+                }
+                for (std::size_t p = 0; p < prompts.size(); ++p) {
+                    check(same_bits(reads["loop + zero lora"][p], reads["loop"][p]) &&
+                              decoded["loop + zero lora"][p].tokens == decoded["loop"][p].tokens,
+                          "7. a zero-B adapter beside the loop keeps its readouts and greedy tokens" + at(p));
+                }
+                (void)run("loop + lora", with(looped, {}, lora), true);
+                (void)run("loop + lora + tiny", with(looped, tiny, lora), true);
+                Arm single  = with(looped, {}, lora);
+                single.loop_passes = 1;
+                (void)run("loop x1 + lora", single, false);
+                for (std::size_t p = 0; p < prompts.size(); ++p) {
+                    check(!same_bits(reads["loop + lora"][p], reads["loop"][p]) &&
+                              !same_bits(reads["loop + lora"][p], reads["lora"][p]),
+                          "7. the adapter beside the loop moves the readouts from either alone" + at(p));
+                    check(same_bits(reads["loop + lora + tiny"][p], reads["loop + lora"][p]) &&
+                              decoded["loop + lora + tiny"][p].tokens == decoded["loop + lora"][p].tokens,
+                          "7. a negligible cut keeps the looped adapter run's readouts and greedy tokens" + at(p));
+                    check(same_bits(reads["loop x1 + lora"][p], reads["lora"][p]),
+                          "7. one pass of the loop with the adapter gives the adapter run's readouts" + at(p));
+                }
+            }
+        } else if (name == "dense") {
+            std::printf("  skip 7: INFERNIX_TEST_LOOP_ADAPTER is not set\n");
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

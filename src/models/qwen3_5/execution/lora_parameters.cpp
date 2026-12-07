@@ -9,9 +9,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace infernix::models::qwen3_5::execution {
@@ -28,55 +31,97 @@ std::uint16_t bf16_rn(float value) {
     return static_cast<std::uint16_t>(bits >> 16);
 }
 
-// One site's factor regions in the device buffer, in elements from its start: A at `a`, B at `b`, the site's span
-// [a, end) (its A and B regions, reserved one after the other).
+// One site's factor regions in the device buffer, in elements: A at `a` ([a_rows, K]), B at `b` ([parent rows,
+// rank]); `rank` is the site's padded rank (the largest of its modules', rounded up to 16) and each stacked module's
+// U rows start at a multiple of it. A region marked fresh is the first of its contents: that site uploads it.
 struct SiteLayout {
-    std::uint64_t a = 0, b = 0, end = 0; // element offsets
-    std::int32_t a_rows = 0;
+    std::uint64_t a = 0, b = 0; // element offsets
+    std::int32_t a_rows = 0, rank = 0;
+    bool a_fresh = false, b_fresh = false;
 };
 
+// The factor buffer's layout. A region is reserved under a key naming what fills it (the site's form and rank, and
+// per stacked module the tensors its A or B is read from with B's folded scales), so equal factors share one region
+// and one upload: a loop visit's A on every pass and in the depth variants, and a site two bindings adapt alike.
 class Packer {
 public:
-    Packer(const LoraBinding& binding, const TextConfig& text) : binding_(binding), text_(text) {
-        r_ = binding.padded_rank;
-    }
+    struct Region {
+        std::uint64_t at = 0;
+        bool fresh       = false;
+    };
 
-    std::uint64_t reserve(std::uint64_t elements) {
-        const std::uint64_t at = size_;
-        size_ += (elements + 127) / 128 * 128; // keep every region 256-byte aligned
-        return at;
+    Region reserve(const std::string& key, std::uint64_t elements) {
+        const auto [it, inserted] = regions_.try_emplace(key, size_);
+        if (inserted) { size_ += (elements + 127) / 128 * 128; } // keep every region 256-byte aligned
+        return {it->second, inserted};
     }
 
     std::uint64_t size() const noexcept { return size_; }
-    std::uint32_t rank() const noexcept { return r_; }
-
-    // Writes rows [0, rank) of module `index`'s A ([rank, in]) as rows `row0 ..` of the [*, in] region at `region`,
-    // the padded rows staying zero.
-    void put_a(std::uint16_t* region, std::uint64_t row0, std::size_t index) const {
-        const auto& m              = binding_.module(index);
-        const std::vector<float> a = binding_.read_a(index);
-        std::uint16_t* out         = region + row0 * m.in;
-        for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(m.rank) * m.in; ++i) { out[i] = bf16_rn(a[i]); }
-    }
-
-    // Writes module `index`'s B ([out, rank]) rows: destination row dst(src) of the [*, r] region at `region` for
-    // each source row.
-    template <class Map>
-    void put_b(std::uint16_t* region, std::size_t index, Map dst) const {
-        const auto& m              = binding_.module(index);
-        const std::vector<float> b = binding_.read_b(index);
-        for (std::uint64_t row = 0; row < m.out; ++row) {
-            std::uint16_t* out = region + dst(row) * r_;
-            for (std::uint32_t j = 0; j < m.rank; ++j) { out[j] = bf16_rn(b[row * m.rank + j]); }
-        }
-    }
 
 private:
-    const LoraBinding& binding_;
-    const TextConfig& text_;
-    std::uint32_t r_    = 0;
+    std::map<std::string, std::uint64_t> regions_;
     std::uint64_t size_ = 0;
 };
+
+// Writes rows [0, rank) of `binding`'s module `index`'s A ([rank, in]) as rows `row0 ..` of the [*, in] region at
+// `region`, the padded rows staying zero.
+void put_a(std::uint16_t* region, std::uint64_t row0, const LoraBinding& binding, std::size_t index) {
+    const auto& m              = binding.module(index);
+    const std::vector<float> a = binding.read_a(index);
+    std::uint16_t* out         = region + row0 * m.in;
+    for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(m.rank) * m.in; ++i) { out[i] = bf16_rn(a[i]); }
+}
+
+// Writes `binding`'s module `index`'s B ([out, rank]) rows: destination row dst(src) of the [*, r] region at `region`
+// for each source row.
+template <class Map>
+void put_b(std::uint16_t* region, std::uint32_t r, const LoraBinding& binding, std::size_t index, Map dst) {
+    const auto& m              = binding.module(index);
+    const std::vector<float> b = binding.read_b(index);
+    for (std::uint64_t row = 0; row < m.out; ++row) {
+        std::uint16_t* out = region + dst(row) * r;
+        for (std::uint32_t j = 0; j < m.rank; ++j) { out[j] = bf16_rn(b[row * m.rank + j]); }
+    }
+}
+
+template <class T>
+void append_value(std::string& key, const T& value) {
+    key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+// What `binding`'s module `index`'s A (or B, with its folded scales) is read from, into a region key: per part its
+// file, tensor, rank and offset (a module read from the binding's file alone as one part), so a module of a merged
+// binding and the same module alone in another give the same key.
+void append_factor(std::string& key, const LoraBinding& binding, std::size_t index, bool b) {
+    const auto& m = binding.module(index);
+    append_value(key, m.rank);
+    append_value(key, m.in);
+    append_value(key, m.out);
+    const auto append_part = [&](const void* file, const std::string& a_tensor, const std::string& b_tensor,
+                                 std::uint32_t rank, std::uint32_t offset, const std::vector<float>& scales,
+                                 float factor) {
+        append_value(key, file);
+        key += b ? b_tensor : a_tensor;
+        key += '\0';
+        append_value(key, rank);
+        append_value(key, offset);
+        if (b) {
+            append_value(key, scales.size());
+            key.append(reinterpret_cast<const char*>(scales.data()), scales.size() * sizeof(float));
+            append_value(key, factor);
+        }
+    };
+    if (index < binding.parts.size() && !binding.parts[index].empty()) {
+        for (const LoraPart& part : binding.parts[index]) {
+            append_part(part.file.get(), part.a_tensor, part.b_tensor, part.rank, part.offset, part.b_rank_scale,
+                        part.b_factor);
+        }
+    } else {
+        static const std::vector<float> none;
+        append_part(binding.file.get(), m.a_tensor, m.b_tensor, m.rank, 0,
+                    index < binding.b_rank_scales.size() ? binding.b_rank_scales[index] : none, 1.0F);
+    }
+}
 
 ops::LoraSegment segment(std::int32_t end, std::int32_t u_offset, float scale) {
     return ops::LoraSegment{end, u_offset, u_offset >= 0 ? scale : 0.0F};
@@ -349,81 +394,96 @@ std::uint64_t prepare_lossless_lora(const Model& model, TextParameters& text, De
 
 namespace {
 
-// The factors of `bound`'s layers into `factors` and the sites of `blocks` (one per binding layer); a plan-only model
-// allocates nothing and returns the bytes.
-std::uint64_t prepare_lora_blocks(const Model& model, const LoraBinding& bound, std::vector<BlockParameters>& blocks,
-                                  DeviceBuffer& factors) {
-    const LoraBinding* binding = &bound;
-    const TextConfig& config   = model.config().text;
+// One binding whose layers' sites prepare_lora_blocks sets: Model::lora() over the text layers, a loop adapter's
+// depth variants (LoopAdapter::depth_lora) over TextParameters::loop_blocks.
+struct LoraTarget {
+    const LoraBinding* binding = nullptr;
+    std::vector<BlockParameters>* blocks = nullptr;
+};
+
+// The factors of every target's layers into `factors` (one allocation, equal regions shared across the targets) and
+// the sites of their blocks (one per binding layer); a plan-only model allocates nothing and returns the bytes.
+std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget> targets, DeviceBuffer& factors) {
+    const TextConfig& config = model.config().text;
     const auto h             = static_cast<std::int32_t>(config.hidden_size);
-    Packer packer(*binding, config);
-    const auto r = static_cast<std::int32_t>(packer.rank());
+    Packer packer;
 
     // Pass 1: the layout (offsets only), so the device buffer is one allocation.
     struct LayerLayout {
         SiteLayout input, output, gate_up, down, gdn_input, gdn_output;
         std::int32_t q = -1, k = -1, v = -1, gate = -1, up = -1; // U offsets of the stacked blocks
-        std::int32_t gqkv = -1, gz = -1, ga = -1, gb = -1;
+        std::int32_t gqkv = -1, gz = -1, ga = -1, gb = -1, unstacked = -1;
     };
     // The Gated DeltaNet input site's B: the projection parent's rows (q/k/value channels C, then z VW), then the
     // control's (a's Hv, then b's Hv).
     const std::int64_t gdn_c  = config.gdn ? static_cast<std::int64_t>(2 * config.gdn->key_width() + config.gdn->value_width()) : 0;
     const std::int64_t gdn_vw = config.gdn ? static_cast<std::int64_t>(config.gdn->value_width()) : 0;
     const std::int64_t gdn_hv = config.gdn ? static_cast<std::int64_t>(config.gdn->linear_num_value_heads) : 0;
-    std::vector<LayerLayout> layout(binding->layers.size());
-    for (std::size_t i = 0; i < binding->layers.size(); ++i) {
-        const LoraLayer& layer = binding->layers[i];
-        LayerLayout& l         = layout[i];
-        if (layer.gdn_input()) {
-            std::int32_t rows = 0;
-            if (layer.gdn_qkv) { l.gqkv = rows; rows += r; }
-            if (layer.gdn_z) { l.gz = rows; rows += r; }
-            if (layer.gdn_a) { l.ga = rows; rows += r; }
-            if (layer.gdn_b) { l.gb = rows; rows += r; }
-            l.gdn_input.a_rows = rows;
-            l.gdn_input.a      = packer.reserve(static_cast<std::uint64_t>(rows) * h);
-            l.gdn_input.b      = packer.reserve(static_cast<std::uint64_t>(gdn_c + gdn_vw + 2 * gdn_hv) * r);
-            l.gdn_input.end    = packer.size();
+    using Stacked = std::pair<const std::optional<std::size_t>*, std::int32_t*>;
+    // One site of `binding`: its modules stacked in U order (each present one's U offset set), over an input of `k`
+    // values into a parent of `parent_rows` rows, under the site form `kind`.
+    const auto plan_site = [&](const LoraBinding& binding, char kind, std::initializer_list<Stacked> stacked,
+                               std::uint64_t k, std::uint64_t parent_rows) {
+        std::uint32_t rank = 0;
+        for (const auto& [module, offset] : stacked) {
+            if (*module) { rank = std::max(rank, (binding.module(**module).rank + 15U) / 16U * 16U); }
         }
-        if (layer.gdn_output) {
-            l.gdn_output.a_rows = r;
-            l.gdn_output.a      = packer.reserve(static_cast<std::uint64_t>(r) * gdn_vw);
-            l.gdn_output.b      = packer.reserve(static_cast<std::uint64_t>(h) * r);
-            l.gdn_output.end    = packer.size();
+        std::string a_key{'A', kind}, b_key{'B', kind};
+        append_value(a_key, rank);
+        append_value(b_key, rank);
+        std::int32_t rows = 0;
+        char position     = '0';
+        for (const auto& [module, offset] : stacked) {
+            ++position;
+            if (!*module) { continue; }
+            *offset = rows;
+            rows += static_cast<std::int32_t>(rank);
+            a_key += position;
+            append_factor(a_key, binding, **module, false);
+            b_key += position;
+            append_factor(b_key, binding, **module, true);
         }
-        if (layer.attention_input()) {
-            const auto& a = *config.attention;
-            std::int32_t rows = 0;
-            if (layer.query) { l.q = rows; rows += r; }
-            if (layer.key) { l.k = rows; rows += r; }
-            if (layer.value) { l.v = rows; rows += r; }
-            l.input.a_rows = rows;
-            l.input.a      = packer.reserve(static_cast<std::uint64_t>(rows) * h);
-            l.input.b      = packer.reserve((2 * a.query_width() + 2 * a.key_width()) * r);
-            l.input.end    = packer.size();
-        }
-        if (layer.output) {
-            l.output.a_rows = r;
-            l.output.a      = packer.reserve(static_cast<std::uint64_t>(r) * config.attention->query_width());
-            l.output.b      = packer.reserve(static_cast<std::uint64_t>(h) * r);
-            l.output.end    = packer.size();
-        }
-        if (layer.mlp_input() || layer.down) {
-            const auto inter = std::get<DenseConfig>(config.ffn).intermediate_size;
-            if (layer.mlp_input()) {
-                std::int32_t rows = 0;
-                if (layer.gate) { l.gate = rows; rows += r; }
-                if (layer.up) { l.up = rows; rows += r; }
-                l.gate_up.a_rows = rows;
-                l.gate_up.a      = packer.reserve(static_cast<std::uint64_t>(rows) * h);
-                l.gate_up.b      = packer.reserve(2ULL * inter * r);
-                l.gate_up.end    = packer.size();
+        SiteLayout site;
+        site.rank                  = static_cast<std::int32_t>(rank);
+        site.a_rows                = rows;
+        const Packer::Region a     = packer.reserve(a_key, static_cast<std::uint64_t>(rows) * k);
+        const Packer::Region b     = packer.reserve(b_key, parent_rows * rank);
+        site.a                     = a.at;
+        site.a_fresh               = a.fresh;
+        site.b                     = b.at;
+        site.b_fresh               = b.fresh;
+        return site;
+    };
+    std::vector<std::vector<LayerLayout>> layouts(targets.size());
+    for (std::size_t t = 0; t < targets.size(); ++t) {
+        const LoraBinding& binding = *targets[t].binding;
+        layouts[t].resize(binding.layers.size());
+        for (std::size_t i = 0; i < binding.layers.size(); ++i) {
+            const LoraLayer& layer = binding.layers[i];
+            LayerLayout& l         = layouts[t][i];
+            if (layer.gdn_input()) {
+                l.gdn_input = plan_site(binding, 'G',
+                                        {{&layer.gdn_qkv, &l.gqkv}, {&layer.gdn_z, &l.gz}, {&layer.gdn_a, &l.ga},
+                                         {&layer.gdn_b, &l.gb}},
+                                        h, static_cast<std::uint64_t>(gdn_c + gdn_vw + 2 * gdn_hv));
             }
-            if (layer.down) {
-                l.down.a_rows = r;
-                l.down.a      = packer.reserve(static_cast<std::uint64_t>(r) * inter);
-                l.down.b      = packer.reserve(static_cast<std::uint64_t>(h) * r);
-                l.down.end    = packer.size();
+            if (layer.gdn_output) {
+                l.gdn_output = plan_site(binding, 'O', {{&layer.gdn_output, &l.unstacked}}, gdn_vw, h);
+            }
+            if (layer.attention_input()) {
+                const auto& a = *config.attention;
+                l.input = plan_site(binding, 'i', {{&layer.query, &l.q}, {&layer.key, &l.k}, {&layer.value, &l.v}}, h,
+                                    2 * a.query_width() + 2 * a.key_width());
+            }
+            if (layer.output) {
+                l.output = plan_site(binding, 'o', {{&layer.output, &l.unstacked}}, config.attention->query_width(), h);
+            }
+            if (layer.mlp_input() || layer.down) {
+                const std::uint64_t inter = std::get<DenseConfig>(config.ffn).intermediate_size;
+                if (layer.mlp_input()) {
+                    l.gate_up = plan_site(binding, 'g', {{&layer.gate, &l.gate}, {&layer.up, &l.up}}, h, 2 * inter);
+                }
+                if (layer.down) { l.down = plan_site(binding, 'd', {{&layer.down, &l.unstacked}}, inter, h); }
             }
         }
     }
@@ -432,9 +492,9 @@ std::uint64_t prepare_lora_blocks(const Model& model, const LoraBinding& bound, 
     // with null addresses.
     const bool resident = model.weights_resident();
 
-    // Pass 2: the factors, rounded to BF16, one site at a time: each site's span (its A and B regions) is staged in
-    // RAM and uploaded, so the load's RAM peak is one site's span (2.8 MB for the 27B's gate/up at rank 32) and one
-    // module's FP32 factor, not the whole buffer. The alignment gaps between spans are zeroed once on the device.
+    // Pass 2: the factors, rounded to BF16, one fresh region at a time: each is staged in RAM and uploaded, so the
+    // load's RAM peak is one region (7.8 MB for the 27B's gate/up B at rank 112) and one module's FP32 factor, not the
+    // whole buffer. A shared region is uploaded by its first site only.
     const std::uint16_t* base = nullptr;
     if (resident) {
         factors = DeviceBuffer(bytes);
@@ -442,242 +502,258 @@ std::uint64_t prepare_lora_blocks(const Model& model, const LoraBinding& bound, 
         base = static_cast<const std::uint16_t*>(factors.p);
     }
     std::vector<std::uint16_t> stage;
-    const auto upload = [&](const SiteLayout& site, const auto& fill) {
-        stage.assign(site.end - site.a, 0);
-        // region(offset): the staged element at the buffer's element `offset` (within the site's span).
-        fill([&](std::uint64_t offset) { return stage.data() + (offset - site.a); });
-        factors.copy_from_host(stage.data(), stage.size() * 2, site.a * 2);
+    const auto upload = [&](std::uint64_t at, std::uint64_t elements, const auto& fill) {
+        stage.assign(elements, 0);
+        fill(stage.data());
+        factors.copy_from_host(stage.data(), stage.size() * 2, at * 2);
     };
-    for (std::size_t i = 0; resident && i < binding->layers.size(); ++i) {
-        const LoraLayer& layer = binding->layers[i];
-        const LayerLayout& l   = layout[i];
-        if (layer.attention_input()) {
-            const auto& a        = *config.attention;
-            const std::uint64_t d = a.head_dim, qw = a.query_width(), kw = a.key_width();
-            // The single parent's rows: query [0, qw), key [qw, qw + kw), gate [qw + kw, 2 qw + kw), value after.
-            upload(l.input, [&](const auto& region) {
-                if (layer.query) {
-                    packer.put_a(region(l.input.a), l.q, *layer.query);
-                    // q_proj's rows are each head's query (d rows) then its output gate (d rows).
-                    packer.put_b(region(l.input.b), *layer.query, [&](std::uint64_t row) {
-                        const std::uint64_t head = row / (2 * d), within = row % (2 * d);
-                        return within < d ? head * d + within : qw + kw + head * d + (within - d);
-                    });
-                }
-                if (layer.key) {
-                    packer.put_a(region(l.input.a), l.k, *layer.key);
-                    packer.put_b(region(l.input.b), *layer.key, [&](std::uint64_t row) { return qw + row; });
-                }
-                if (layer.value) {
-                    packer.put_a(region(l.input.a), l.v, *layer.value);
-                    packer.put_b(region(l.input.b), *layer.value, [&](std::uint64_t row) { return 2 * qw + kw + row; });
-                }
-            });
-        }
-        if (layer.output) {
-            upload(l.output, [&](const auto& region) {
-                packer.put_a(region(l.output.a), 0, *layer.output);
-                packer.put_b(region(l.output.b), *layer.output, [](std::uint64_t row) { return row; });
-            });
-        }
-        if (layer.mlp_input()) {
-            const std::uint64_t inter = std::get<DenseConfig>(config.ffn).intermediate_size;
-            upload(l.gate_up, [&](const auto& region) {
-                if (layer.gate) {
-                    packer.put_a(region(l.gate_up.a), l.gate, *layer.gate);
-                    packer.put_b(region(l.gate_up.b), *layer.gate, [](std::uint64_t row) { return row; });
-                }
-                if (layer.up) {
-                    packer.put_a(region(l.gate_up.a), l.up, *layer.up);
-                    packer.put_b(region(l.gate_up.b), *layer.up, [&](std::uint64_t row) { return inter + row; });
-                }
-            });
-        }
-        if (layer.down) {
-            upload(l.down, [&](const auto& region) {
-                packer.put_a(region(l.down.a), 0, *layer.down);
-                packer.put_b(region(l.down.b), *layer.down, [](std::uint64_t row) { return row; });
-            });
-        }
-        if (layer.gdn_input()) {
-            // in_proj_qkv's rows are the projection parent's q/k/value channels in order, in_proj_z's its z rows;
-            // in_proj_a's and in_proj_b's the control's a and b rows.
-            const auto c = static_cast<std::uint64_t>(gdn_c), vw = static_cast<std::uint64_t>(gdn_vw),
-                       hv = static_cast<std::uint64_t>(gdn_hv);
-            upload(l.gdn_input, [&](const auto& region) {
-                if (layer.gdn_qkv) {
-                    packer.put_a(region(l.gdn_input.a), l.gqkv, *layer.gdn_qkv);
-                    packer.put_b(region(l.gdn_input.b), *layer.gdn_qkv, [](std::uint64_t row) { return row; });
-                }
-                if (layer.gdn_z) {
-                    packer.put_a(region(l.gdn_input.a), l.gz, *layer.gdn_z);
-                    packer.put_b(region(l.gdn_input.b), *layer.gdn_z, [&](std::uint64_t row) { return c + row; });
-                }
-                if (layer.gdn_a) {
-                    packer.put_a(region(l.gdn_input.a), l.ga, *layer.gdn_a);
-                    packer.put_b(region(l.gdn_input.b), *layer.gdn_a, [&](std::uint64_t row) { return c + vw + row; });
-                }
-                if (layer.gdn_b) {
-                    packer.put_a(region(l.gdn_input.a), l.gb, *layer.gdn_b);
-                    packer.put_b(region(l.gdn_input.b), *layer.gdn_b,
-                                 [&](std::uint64_t row) { return c + vw + hv + row; });
-                }
-            });
-        }
-        if (layer.gdn_output) {
-            upload(l.gdn_output, [&](const auto& region) {
-                packer.put_a(region(l.gdn_output.a), 0, *layer.gdn_output);
-                packer.put_b(region(l.gdn_output.b), *layer.gdn_output, [](std::uint64_t row) { return row; });
-            });
+    // A region of a site: its stacked modules' A rows, or their B rows in the parent's order (dst per module).
+    const auto upload_a = [&](const LoraBinding& binding, const SiteLayout& site, std::uint64_t k,
+                              std::initializer_list<std::pair<const std::optional<std::size_t>*, std::int32_t>> stacked) {
+        if (!site.a_fresh) { return; }
+        upload(site.a, static_cast<std::uint64_t>(site.a_rows) * k, [&](std::uint16_t* region) {
+            for (const auto& [module, offset] : stacked) {
+                if (*module) { put_a(region, static_cast<std::uint64_t>(offset), binding, **module); }
+            }
+        });
+    };
+    for (std::size_t t = 0; resident && t < targets.size(); ++t) {
+        const LoraBinding& binding = *targets[t].binding;
+        for (std::size_t i = 0; i < binding.layers.size(); ++i) {
+            const LoraLayer& layer = binding.layers[i];
+            const LayerLayout& l   = layouts[t][i];
+            const auto upload_b    = [&](const SiteLayout& site, std::uint64_t parent_rows, const auto& fill) {
+                if (!site.b_fresh) { return; }
+                upload(site.b, parent_rows * static_cast<std::uint64_t>(site.rank), fill);
+            };
+            if (layer.attention_input()) {
+                const auto& a        = *config.attention;
+                const std::uint64_t d = a.head_dim, qw = a.query_width(), kw = a.key_width();
+                const auto r          = static_cast<std::uint32_t>(l.input.rank);
+                upload_a(binding, l.input, h, {{&layer.query, l.q}, {&layer.key, l.k}, {&layer.value, l.v}});
+                // The single parent's rows: query [0, qw), key [qw, qw + kw), gate [qw + kw, 2 qw + kw), value after.
+                upload_b(l.input, 2 * qw + 2 * kw, [&](std::uint16_t* region) {
+                    if (layer.query) {
+                        // q_proj's rows are each head's query (d rows) then its output gate (d rows).
+                        put_b(region, r, binding, *layer.query, [&](std::uint64_t row) {
+                            const std::uint64_t head = row / (2 * d), within = row % (2 * d);
+                            return within < d ? head * d + within : qw + kw + head * d + (within - d);
+                        });
+                    }
+                    if (layer.key) { put_b(region, r, binding, *layer.key, [&](std::uint64_t row) { return qw + row; }); }
+                    if (layer.value) {
+                        put_b(region, r, binding, *layer.value, [&](std::uint64_t row) { return 2 * qw + kw + row; });
+                    }
+                });
+            }
+            if (layer.output) {
+                upload_a(binding, l.output, config.attention->query_width(), {{&layer.output, 0}});
+                upload_b(l.output, h, [&](std::uint16_t* region) {
+                    put_b(region, static_cast<std::uint32_t>(l.output.rank), binding, *layer.output,
+                          [](std::uint64_t row) { return row; });
+                });
+            }
+            if (layer.mlp_input()) {
+                const std::uint64_t inter = std::get<DenseConfig>(config.ffn).intermediate_size;
+                const auto r              = static_cast<std::uint32_t>(l.gate_up.rank);
+                upload_a(binding, l.gate_up, h, {{&layer.gate, l.gate}, {&layer.up, l.up}});
+                upload_b(l.gate_up, 2 * inter, [&](std::uint16_t* region) {
+                    if (layer.gate) { put_b(region, r, binding, *layer.gate, [](std::uint64_t row) { return row; }); }
+                    if (layer.up) {
+                        put_b(region, r, binding, *layer.up, [&](std::uint64_t row) { return inter + row; });
+                    }
+                });
+            }
+            if (layer.down) {
+                upload_a(binding, l.down, std::get<DenseConfig>(config.ffn).intermediate_size, {{&layer.down, 0}});
+                upload_b(l.down, h, [&](std::uint16_t* region) {
+                    put_b(region, static_cast<std::uint32_t>(l.down.rank), binding, *layer.down,
+                          [](std::uint64_t row) { return row; });
+                });
+            }
+            if (layer.gdn_input()) {
+                // in_proj_qkv's rows are the projection parent's q/k/value channels in order, in_proj_z's its z rows;
+                // in_proj_a's and in_proj_b's the control's a and b rows.
+                const auto c = static_cast<std::uint64_t>(gdn_c), vw = static_cast<std::uint64_t>(gdn_vw),
+                           hv = static_cast<std::uint64_t>(gdn_hv);
+                const auto r = static_cast<std::uint32_t>(l.gdn_input.rank);
+                upload_a(binding, l.gdn_input, h,
+                         {{&layer.gdn_qkv, l.gqkv}, {&layer.gdn_z, l.gz}, {&layer.gdn_a, l.ga}, {&layer.gdn_b, l.gb}});
+                upload_b(l.gdn_input, c + vw + 2 * hv, [&](std::uint16_t* region) {
+                    if (layer.gdn_qkv) { put_b(region, r, binding, *layer.gdn_qkv, [](std::uint64_t row) { return row; }); }
+                    if (layer.gdn_z) { put_b(region, r, binding, *layer.gdn_z, [&](std::uint64_t row) { return c + row; }); }
+                    if (layer.gdn_a) {
+                        put_b(region, r, binding, *layer.gdn_a, [&](std::uint64_t row) { return c + vw + row; });
+                    }
+                    if (layer.gdn_b) {
+                        put_b(region, r, binding, *layer.gdn_b, [&](std::uint64_t row) { return c + vw + hv + row; });
+                    }
+                });
+            }
+            if (layer.gdn_output) {
+                upload_a(binding, l.gdn_output, static_cast<std::uint64_t>(gdn_vw), {{&layer.gdn_output, 0}});
+                upload_b(l.gdn_output, h, [&](std::uint16_t* region) {
+                    put_b(region, static_cast<std::uint32_t>(l.gdn_output.rank), binding, *layer.gdn_output,
+                          [](std::uint64_t row) { return row; });
+                });
+            }
         }
     }
     stage = {};
     const auto at = [&](std::uint64_t offset) -> const void* { return base == nullptr ? nullptr : base + offset; };
 
     // Pass 3: the operands. Every adapted parent must have the term in its Op's kernels for its format.
-    const auto scale = [&](const std::optional<std::size_t>& m) {
-        return m ? binding->module(*m).scale : 0.0F;
-    };
     const auto refuse = [&](std::size_t layer, const char* role, const Weight& weight) {
         throw std::invalid_argument("--lora: text layer " + std::to_string(layer) + "'s " + role + " is stored as " +
                                     format_name(weight.qtype) + " [" + std::to_string(weight.n) + "," +
                                     std::to_string(weight.k) + "], whose projection takes no LoRA term yet");
     };
-    for (std::size_t i = 0; i < binding->layers.size(); ++i) {
-        const LoraLayer& layer = binding->layers[i];
-        const LayerLayout& l   = layout[i];
-        BlockParameters& block = blocks.at(i);
-        if (layer.attention_input() || layer.output) {
-            auto* attention = std::get_if<AttentionParameters>(&block.mixer);
-            if (attention == nullptr) { throw std::logic_error("--lora: attention modules on a non-attention layer"); }
-            const auto& a          = *config.attention;
-            const auto qw          = static_cast<std::int32_t>(a.query_width());
-            const auto kw          = static_cast<std::int32_t>(a.key_width());
-            if (layer.attention_input()) {
-                // The paired Q4/Q5 projection takes the same term: its parents' rows are the single parent's query/key
-                // and gate/value halves (attn_input_proj's paired form).
-                if (const auto* single = std::get_if<LinearParameters>(&attention->projection)) {
-                    if (!ops::attn_input_proj_lora_supported(single->weight.qtype, single->weight.n, single->weight.k)) {
-                        refuse(i, "attention input projection", single->weight);
-                    }
-                }
-                LoraSiteParameters site;
-                site.a               = {at(l.input.a), l.input.a_rows, h};
-                site.addend.b        = at(l.input.b);
-                site.addend.rank     = r;
-                site.addend.u_rows   = l.input.a_rows;
-                site.addend.segments = 4;
-                site.addend.segment  = {segment(qw, l.q, scale(layer.query)), segment(qw + kw, l.k, scale(layer.key)),
-                                        segment(2 * qw + kw, l.q, scale(layer.query)),
-                                        segment(2 * qw + 2 * kw, l.v, scale(layer.value))};
-                attention->lora_input = site;
-            }
-            if (layer.output) {
-                if (!ops::linear_add_lora_supported(attention->output.weight.qtype, attention->output.weight.n,
-                                                    attention->output.weight.k)) {
-                    refuse(i, "attention output projection", attention->output.weight);
-                }
-                LoraSiteParameters site;
-                site.a               = {at(l.output.a), r, qw};
-                site.addend.b        = at(l.output.b);
-                site.addend.rank     = r;
-                site.addend.u_rows   = r;
-                site.addend.segments = 1;
-                site.addend.segment  = {segment(h, 0, scale(layer.output)), {}, {}, {}};
-                attention->lora_output = site;
-            }
-        }
-        if (layer.mlp_input() || layer.down) {
-            auto* dense = std::get_if<DenseParameters>(&block.ffn);
-            if (dense == nullptr) { throw std::logic_error("--lora: MLP modules on a non-dense layer"); }
-            const auto inter = static_cast<std::int32_t>(std::get<DenseConfig>(config.ffn).intermediate_size);
-            if (layer.mlp_input()) {
-                if (!ops::linear_swiglu_lora_supported(dense->gate_up.weight.qtype, dense->gate_up.weight.n,
-                                                       dense->gate_up.weight.k, dense->gate_up.policy)) {
-                    refuse(i, "MLP gate/up projection", dense->gate_up.weight);
-                }
-                LoraSiteParameters site;
-                site.a               = {at(l.gate_up.a), l.gate_up.a_rows, h};
-                site.addend.b        = at(l.gate_up.b);
-                site.addend.rank     = r;
-                site.addend.u_rows   = l.gate_up.a_rows;
-                site.addend.segments = 2;
-                site.addend.segment  = {segment(inter, l.gate, scale(layer.gate)),
-                                        segment(2 * inter, l.up, scale(layer.up)), {}, {}};
-                dense->lora_gate_up = site;
-            }
-            if (layer.down) {
-                if (!ops::linear_add_lora_supported(dense->down.weight.qtype, dense->down.weight.n, dense->down.weight.k)) {
-                    refuse(i, "MLP down projection", dense->down.weight);
-                }
-                LoraSiteParameters site;
-                site.a               = {at(l.down.a), r, inter};
-                site.addend.b        = at(l.down.b);
-                site.addend.rank     = r;
-                site.addend.u_rows   = r;
-                site.addend.segments = 1;
-                site.addend.segment  = {segment(h, 0, scale(layer.down)), {}, {}, {}};
-                dense->lora_down = site;
-            }
-        }
-        if (layer.gdn_input() || layer.gdn_output) {
-            auto* gdn = std::get_if<GdnParameters>(&block.mixer);
-            if (gdn == nullptr) { throw std::logic_error("--lora: linear-attention modules on a non-linear-attention layer"); }
-            const auto c = static_cast<std::int32_t>(gdn_c), vw = static_cast<std::int32_t>(gdn_vw),
-                       hv = static_cast<std::int32_t>(gdn_hv);
-            if (layer.gdn_input()) {
-                if (layer.gdn_projection()) {
-                    if (const auto* single = std::get_if<LinearParameters>(&gdn->projection)) {
-                        if (!ops::gdn_input_proj_lora_supported(single->weight.qtype, single->weight.n,
-                                                                single->weight.k)) {
-                            refuse(i, "linear-attention input projection", single->weight);
+    for (std::size_t t = 0; t < targets.size(); ++t) {
+        const LoraBinding& binding = *targets[t].binding;
+        const auto scale           = [&](const std::optional<std::size_t>& m) {
+            return m ? binding.module(*m).scale : 0.0F;
+        };
+        for (std::size_t i = 0; i < binding.layers.size(); ++i) {
+            const LoraLayer& layer = binding.layers[i];
+            const LayerLayout& l   = layouts[t][i];
+            BlockParameters& block = targets[t].blocks->at(i);
+            if (layer.attention_input() || layer.output) {
+                auto* attention = std::get_if<AttentionParameters>(&block.mixer);
+                if (attention == nullptr) { throw std::logic_error("--lora: attention modules on a non-attention layer"); }
+                const auto& a = *config.attention;
+                const auto qw = static_cast<std::int32_t>(a.query_width());
+                const auto kw = static_cast<std::int32_t>(a.key_width());
+                if (layer.attention_input()) {
+                    // The paired Q4/Q5 projection takes the same term: its parents' rows are the single parent's
+                    // query/key and gate/value halves (attn_input_proj's paired form).
+                    if (const auto* single = std::get_if<LinearParameters>(&attention->projection)) {
+                        if (!ops::attn_input_proj_lora_supported(single->weight.qtype, single->weight.n,
+                                                                 single->weight.k)) {
+                            refuse(i, "attention input projection", single->weight);
                         }
                     }
+                    LoraSiteParameters site;
+                    site.a               = {at(l.input.a), l.input.a_rows, h};
+                    site.addend.b        = at(l.input.b);
+                    site.addend.rank     = l.input.rank;
+                    site.addend.u_rows   = l.input.a_rows;
+                    site.addend.segments = 4;
+                    site.addend.segment  = {segment(qw, l.q, scale(layer.query)), segment(qw + kw, l.k, scale(layer.key)),
+                                            segment(2 * qw + kw, l.q, scale(layer.query)),
+                                            segment(2 * qw + 2 * kw, l.v, scale(layer.value))};
+                    attention->lora_input = site;
                 }
-                if (layer.gdn_control()) {
-                    // gdn_gating_proj's LoRA form: the BF16 control of 48 heads over 5120 inputs.
-                    const auto* single = std::get_if<LinearParameters>(&gdn->control);
-                    const Weight& w    = single != nullptr ? single->weight
-                                                           : std::get<ops::PairedProjectionWeights>(gdn->control).first;
-                    if (w.qtype != QType::BF16 || w.k != 5120 || hv != 48 || w.n != (single != nullptr ? 2 * hv : hv)) {
-                        refuse(i, "linear-attention control projection", w);
+                if (layer.output) {
+                    if (!ops::linear_add_lora_supported(attention->output.weight.qtype, attention->output.weight.n,
+                                                        attention->output.weight.k)) {
+                        refuse(i, "attention output projection", attention->output.weight);
                     }
-                }
-                LoraSiteParameters site;
-                site.a = {at(l.gdn_input.a), l.gdn_input.a_rows, h};
-                if (layer.gdn_projection()) {
-                    site.addend.b        = at(l.gdn_input.b);
-                    site.addend.rank     = r;
-                    site.addend.u_rows   = l.gdn_input.a_rows;
-                    site.addend.segments = 2;
-                    site.addend.segment  = {segment(c, l.gqkv, scale(layer.gdn_qkv)),
-                                            segment(c + vw, l.gz, scale(layer.gdn_z)), {}, {}};
-                }
-                gdn->lora_input = site;
-                if (layer.gdn_control()) {
-                    ops::LoraAddend control;
-                    control.b        = at(l.gdn_input.b + static_cast<std::uint64_t>(c + vw) * r);
-                    control.rank     = r;
-                    control.u_rows   = l.gdn_input.a_rows;
-                    control.segments = 2;
-                    control.segment  = {segment(hv, l.ga, scale(layer.gdn_a)), segment(2 * hv, l.gb, scale(layer.gdn_b)),
-                                        {}, {}};
-                    gdn->lora_control = control;
+                    LoraSiteParameters site;
+                    site.a               = {at(l.output.a), l.output.rank, qw};
+                    site.addend.b        = at(l.output.b);
+                    site.addend.rank     = l.output.rank;
+                    site.addend.u_rows   = l.output.rank;
+                    site.addend.segments = 1;
+                    site.addend.segment  = {segment(h, 0, scale(layer.output)), {}, {}, {}};
+                    attention->lora_output = site;
                 }
             }
-            if (layer.gdn_output) {
-                if (!ops::linear_add_lora_supported(gdn->output.weight.qtype, gdn->output.weight.n,
-                                                    gdn->output.weight.k)) {
-                    refuse(i, "linear-attention output projection", gdn->output.weight);
+            if (layer.mlp_input() || layer.down) {
+                auto* dense = std::get_if<DenseParameters>(&block.ffn);
+                if (dense == nullptr) { throw std::logic_error("--lora: MLP modules on a non-dense layer"); }
+                const auto inter = static_cast<std::int32_t>(std::get<DenseConfig>(config.ffn).intermediate_size);
+                if (layer.mlp_input()) {
+                    if (!ops::linear_swiglu_lora_supported(dense->gate_up.weight.qtype, dense->gate_up.weight.n,
+                                                           dense->gate_up.weight.k, dense->gate_up.policy)) {
+                        refuse(i, "MLP gate/up projection", dense->gate_up.weight);
+                    }
+                    LoraSiteParameters site;
+                    site.a               = {at(l.gate_up.a), l.gate_up.a_rows, h};
+                    site.addend.b        = at(l.gate_up.b);
+                    site.addend.rank     = l.gate_up.rank;
+                    site.addend.u_rows   = l.gate_up.a_rows;
+                    site.addend.segments = 2;
+                    site.addend.segment  = {segment(inter, l.gate, scale(layer.gate)),
+                                            segment(2 * inter, l.up, scale(layer.up)), {}, {}};
+                    dense->lora_gate_up = site;
                 }
-                LoraSiteParameters site;
-                site.a               = {at(l.gdn_output.a), r, vw};
-                site.addend.b        = at(l.gdn_output.b);
-                site.addend.rank     = r;
-                site.addend.u_rows   = r;
-                site.addend.segments = 1;
-                site.addend.segment  = {segment(h, 0, scale(layer.gdn_output)), {}, {}, {}};
-                gdn->lora_output = site;
+                if (layer.down) {
+                    if (!ops::linear_add_lora_supported(dense->down.weight.qtype, dense->down.weight.n,
+                                                        dense->down.weight.k)) {
+                        refuse(i, "MLP down projection", dense->down.weight);
+                    }
+                    LoraSiteParameters site;
+                    site.a               = {at(l.down.a), l.down.rank, inter};
+                    site.addend.b        = at(l.down.b);
+                    site.addend.rank     = l.down.rank;
+                    site.addend.u_rows   = l.down.rank;
+                    site.addend.segments = 1;
+                    site.addend.segment  = {segment(h, 0, scale(layer.down)), {}, {}, {}};
+                    dense->lora_down = site;
+                }
+            }
+            if (layer.gdn_input() || layer.gdn_output) {
+                auto* gdn = std::get_if<GdnParameters>(&block.mixer);
+                if (gdn == nullptr) {
+                    throw std::logic_error("--lora: linear-attention modules on a non-linear-attention layer");
+                }
+                const auto c = static_cast<std::int32_t>(gdn_c), vw = static_cast<std::int32_t>(gdn_vw),
+                           hv = static_cast<std::int32_t>(gdn_hv);
+                if (layer.gdn_input()) {
+                    const std::int32_t r = l.gdn_input.rank;
+                    if (layer.gdn_projection()) {
+                        if (const auto* single = std::get_if<LinearParameters>(&gdn->projection)) {
+                            if (!ops::gdn_input_proj_lora_supported(single->weight.qtype, single->weight.n,
+                                                                    single->weight.k)) {
+                                refuse(i, "linear-attention input projection", single->weight);
+                            }
+                        }
+                    }
+                    if (layer.gdn_control()) {
+                        // gdn_gating_proj's LoRA form: the BF16 control of 48 heads over 5120 inputs.
+                        const auto* single = std::get_if<LinearParameters>(&gdn->control);
+                        const Weight& w    = single != nullptr ? single->weight
+                                                               : std::get<ops::PairedProjectionWeights>(gdn->control).first;
+                        if (w.qtype != QType::BF16 || w.k != 5120 || hv != 48 || w.n != (single != nullptr ? 2 * hv : hv)) {
+                            refuse(i, "linear-attention control projection", w);
+                        }
+                    }
+                    LoraSiteParameters site;
+                    site.a = {at(l.gdn_input.a), l.gdn_input.a_rows, h};
+                    if (layer.gdn_projection()) {
+                        site.addend.b        = at(l.gdn_input.b);
+                        site.addend.rank     = r;
+                        site.addend.u_rows   = l.gdn_input.a_rows;
+                        site.addend.segments = 2;
+                        site.addend.segment  = {segment(c, l.gqkv, scale(layer.gdn_qkv)),
+                                                segment(c + vw, l.gz, scale(layer.gdn_z)), {}, {}};
+                    }
+                    gdn->lora_input = site;
+                    if (layer.gdn_control()) {
+                        ops::LoraAddend control;
+                        control.b        = at(l.gdn_input.b + static_cast<std::uint64_t>(c + vw) * r);
+                        control.rank     = r;
+                        control.u_rows   = l.gdn_input.a_rows;
+                        control.segments = 2;
+                        control.segment  = {segment(hv, l.ga, scale(layer.gdn_a)),
+                                            segment(2 * hv, l.gb, scale(layer.gdn_b)), {}, {}};
+                        gdn->lora_control = control;
+                    }
+                }
+                if (layer.gdn_output) {
+                    if (!ops::linear_add_lora_supported(gdn->output.weight.qtype, gdn->output.weight.n,
+                                                        gdn->output.weight.k)) {
+                        refuse(i, "linear-attention output projection", gdn->output.weight);
+                    }
+                    LoraSiteParameters site;
+                    site.a               = {at(l.gdn_output.a), l.gdn_output.rank, vw};
+                    site.addend.b        = at(l.gdn_output.b);
+                    site.addend.rank     = l.gdn_output.rank;
+                    site.addend.u_rows   = l.gdn_output.rank;
+                    site.addend.segments = 1;
+                    site.addend.segment  = {segment(h, 0, scale(layer.gdn_output)), {}, {}, {}};
+                    gdn->lora_output = site;
+                }
             }
         }
     }
@@ -688,15 +764,17 @@ std::uint64_t prepare_lora_blocks(const Model& model, const LoraBinding& bound, 
 
 std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
     const LoraBinding* binding = model.lora();
-    if (binding == nullptr) { return 0; }
-    if (model.options().lossless) { return prepare_lossless_lora(model, text, factors); }
-    return prepare_lora_blocks(model, *binding, text.layers, factors);
-}
-
-std::uint64_t prepare_loop_depth_lora(const Model& model, TextParameters& text, DeviceBuffer& factors) {
+    if (binding != nullptr && model.options().lossless) { return prepare_lossless_lora(model, text, factors); }
+    std::vector<LoraTarget> targets;
+    if (binding != nullptr) { targets.push_back({binding, &text.layers}); }
+    // A loop's depth variants (requests shallower than the visits) in the same buffer: their sites share the visits'
+    // equal regions (A on every pass, sites without the loop's updates).
     const LoopAdapter* adapter = model.loop();
-    if (adapter == nullptr || text.loop_blocks.empty() || adapter->depth_lora.modules.empty()) { return 0; }
-    return prepare_lora_blocks(model, adapter->depth_lora, text.loop_blocks, factors);
+    if (adapter != nullptr && !text.loop_blocks.empty() && !adapter->depth_lora.modules.empty()) {
+        targets.push_back({&adapter->depth_lora, &text.loop_blocks});
+    }
+    if (targets.empty()) { return 0; }
+    return prepare_lora_blocks(model, targets, factors);
 }
 
 std::uint64_t prepare_loop(const Model& model, TextParameters& text, DeviceBuffer& storage) {

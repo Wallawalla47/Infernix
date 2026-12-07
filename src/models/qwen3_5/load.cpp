@@ -266,6 +266,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->vision_overlay =
             compute_vision_overlay_layout(out->weights, out->pending, out->materialization);
     }
+    // A LoRA adapter adapts a dense model's text projections, alone or beside a loop adapter.
+    if (!options.lora.empty() && !std::holds_alternative<DenseConfig>(out->config.text.ffn)) {
+        throw artifact::ArtifactError("LoRA adapter " + options.lora.string() +
+                                      " is refused: this artifact's MLPs are mixtures of experts, and Infernix "
+                                      "applies LoRA adapters to the dense Qwen3.5-family models (the 27B) and "
+                                      "Inkling 2 only");
+    }
     if (!options.loop_adapter.empty()) {
         // The loop adapter (docs/looped-qwen.md): the layers above stay bound as stored; from here on the text
         // configuration's layers are the visits, each with its own KV or Gated DeltaNet state, and its low-rank
@@ -273,10 +280,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         const auto refused = [&](const std::string& why) {
             throw artifact::ArtifactError("loop adapter " + options.loop_adapter.string() + " is refused: " + why);
         };
-        if (!options.lora.empty()) { refused("--lora and --loop-adapter cannot be combined"); }
-        if (!options.ablate.empty()) { refused("--ablate and --loop-adapter cannot be combined"); }
         if (options.lossless || options.reference) { refused("the lossless and reference routes take no loop adapter"); }
         if (options.loop_prompt_split) { refused("--loop-prompt-split is implemented for Qwen4-35B-A3B only"); }
+        // A --lora adapter and an ablation sidecar name the stored layers: bound against them before the visits replace
+        // them, then spread over every visit of their layer (the adapter's modules merged with the loop's updates).
+        std::optional<LoraBinding> user;
+        if (!options.lora.empty()) { user = bind_lora(options.lora, out->config.text); }
+        const auto stored_layers = static_cast<std::uint32_t>(out->config.text.num_hidden_layers);
         LoopAdapter adapter = read_loop_adapter(options.loop_adapter, out->config.text, options.loop_passes,
                                                      options.loop_default_passes, options.loop_cd_omega);
         apply_loop(out->config.text, adapter);
@@ -284,22 +294,39 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         if (out->config.draft) {
             for (std::uint32_t& tap : out->config.draft->target_layer_ids) { tap = out->config.text.visit_of(tap); }
         }
-        out->lora          = bind_loop_lora(adapter, out->config.text);
-        adapter.depth_lora = bind_loop_depth_lora(adapter, out->config.text);
+        const LoopConfig& loop = *out->config.text.loop;
+        out->lora              = bind_loop_lora(adapter, out->config.text);
+        adapter.depth_lora     = bind_loop_depth_lora(adapter, out->config.text);
+        if (user) {
+            // Binding layer -> stored layer: the visits' (or, at one pass, the stored layers themselves) and the depth
+            // variants'. Every visit and variant takes its layer's --lora modules, those the loop leaves unadapted too.
+            std::vector<std::uint32_t> visit_layers(out->lora->layers.size());
+            for (std::size_t v = 0; v < visit_layers.size(); ++v) {
+                visit_layers[v] = loop.looping() ? loop.visits.at(v).layer : static_cast<std::uint32_t>(v);
+            }
+            std::vector<std::uint32_t> variant_layers;
+            for (const LoopVariant& variant : loop.variants()) { variant_layers.push_back(variant.layer); }
+            out->lora          = merge_lora(*out->lora, *user, visit_layers);
+            adapter.depth_lora = merge_lora(adapter.depth_lora, *user, variant_layers);
+            adapter.user_lora  = std::move(user);
+        }
+        if (!options.ablate.empty()) {
+            // A number cuts every pass of a looped layer, a list gives each pass its alpha (models/ablate/binding.h).
+            std::vector<std::uint32_t> passes;
+            if (loop.looping()) {
+                passes.assign(stored_layers, 0U);
+                for (const LoopVisit& visit : loop.visits) { ++passes.at(visit.layer); }
+            }
+            out->ablate = bind_ablate(options.ablate, stored_layers,
+                                      static_cast<std::uint32_t>(out->config.text.hidden_size), passes);
+        }
         out->loop = std::move(adapter);
-    }
-    if (!options.lora.empty()) {
+    } else if (!options.lora.empty()) {
         // The adapter adapts a dense model's text projections on every route (the lossless route in PEFT's FP32
         // arithmetic, lossless-route.md §2).
-        if (!std::holds_alternative<DenseConfig>(out->config.text.ffn)) {
-            throw artifact::ArtifactError("LoRA adapter " + options.lora.string() +
-                                          " is refused: this artifact's MLPs are mixtures of experts, and Infernix "
-                                          "applies LoRA adapters to the dense Qwen3.5-family models (the 27B) and "
-                                          "Inkling 2 only");
-        }
         out->lora = bind_lora(options.lora, out->config.text);
     }
-    if (!options.ablate.empty()) {
+    if (!options.ablate.empty() && options.loop_adapter.empty()) {
         out->ablate = bind_ablate(options.ablate, static_cast<std::uint32_t>(out->config.text.num_hidden_layers),
                                   static_cast<std::uint32_t>(out->config.text.hidden_size));
     }

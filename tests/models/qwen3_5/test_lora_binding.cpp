@@ -68,10 +68,11 @@ struct Module {
 };
 
 // Writes an adapter of these modules (F32 factors) with r = 8 and rank_pattern for the others.
-void write_adapter(const std::filesystem::path& dir, const std::vector<Module>& modules) {
+void write_adapter(const std::filesystem::path& dir, const std::vector<Module>& modules, int alpha = 16,
+                   int first_seed = 1) {
     std::vector<sw::TensorSpec> tensors;
     Json ranks = Json::object();
-    int seed   = 1;
+    int seed   = first_seed;
     for (const Module& m : modules) {
         tensors.push_back({"base_model.model." + m.path + ".lora_A.weight", "F32", {m.rank, m.in},
                            sw::pattern(m.rank * m.in, seed++)});
@@ -81,7 +82,7 @@ void write_adapter(const std::filesystem::path& dir, const std::vector<Module>& 
     }
     sw::write(dir / "adapter_model.safetensors", tensors);
     sw::write_json(dir / "adapter_config.json",
-                   {{"peft_type", "LORA"}, {"r", 8}, {"lora_alpha", 16}, {"rank_pattern", ranks}, {"bias", "none"}});
+                   {{"peft_type", "LORA"}, {"r", 8}, {"lora_alpha", alpha}, {"rank_pattern", ranks}, {"bias", "none"}});
 }
 
 const std::string kL3 = "model.language_model.layers.3.";
@@ -191,6 +192,77 @@ void refuses() {
     }
 }
 
+// merge_lora (a loop adapter's updates with a --lora adapter): here the "updates" are a second PEFT binding spread over
+// six visits (layers 0-2, then layer 3 three times), with per-rank gates on one module as a loop core's carry.
+void merges_with_loop_updates() {
+    const TextConfig text = small_text();
+    sw::TempDir loop_dir("lora_merge_loop"), user_dir("lora_merge_user");
+    // The updates: rank 8 (scale 16/8 = 2) on layer 3's o_proj and down_proj and layer 0's up_proj.
+    write_adapter(loop_dir.path, {{kL3 + "self_attn.o_proj", 1024, 1024}, {kL3 + "mlp.down_proj", 2048, 1024},
+                                  {kL0 + "mlp.up_proj", 1024, 2048}});
+    // The --lora adapter: rank 8 (scale 12/8 = 1.5) on layer 3's o_proj, rank 8 on layer 0's gate_proj.
+    write_adapter(user_dir.path, {{kL3 + "self_attn.o_proj", 1024, 1024}, {kL0 + "mlp.gate_proj", 1024, 2048}}, 12,
+                  101);
+    LoraBinding loop        = bind_lora(loop_dir.path, text);
+    const LoraBinding user  = bind_lora(user_dir.path, text);
+    const LoraLayer stored3 = loop.layers[3];
+    loop.layers.resize(6);
+    loop.layers[3] = LoraLayer{}; // pass 0 of layer 3: no update
+    loop.layers[4] = stored3;
+    loop.layers[5] = stored3;
+    loop.b_rank_scales.assign(loop.modules.size(), {});
+    const std::size_t gated = *stored3.output;
+    for (std::uint32_t j = 0; j < 8; ++j) { loop.b_rank_scales[gated].push_back(0.5F + 0.125F * static_cast<float>(j)); }
+    const std::vector<std::uint32_t> layer_of{0, 1, 2, 3, 3, 3};
+    const LoraBinding merged = merge_lora(loop, user, layer_of);
+
+    require(merged.layers.size() == 6, "one layer a visit");
+    // Layer 0: the update's up_proj alone (its own factors) and the adapter's gate_proj alone (its own scale).
+    const LoraLayer& v0 = merged.layers[0];
+    require(v0.up && v0.gate && !v0.down, "visit 0's projections");
+    require(merged.read_a(*v0.up) == loop.read_a(*loop.layers[0].up) &&
+                merged.read_b(*v0.up) == loop.read_b(*loop.layers[0].up),
+            "an update alone keeps its factors");
+    require(merged.module(*v0.gate).scale == user.module(*user.layers[0].gate).scale &&
+                merged.read_a(*v0.gate) == user.read_a(*user.layers[0].gate) &&
+                merged.read_b(*v0.gate) == user.read_b(*user.layers[0].gate),
+            "the adapter alone keeps its factors and scale");
+    // Visit 3 (layer 3's pass 0): the adapter's o_proj alone, no update.
+    require(merged.layers[3].output && !merged.layers[3].down &&
+                merged.read_b(*merged.layers[3].output) == user.read_b(*user.layers[3].output),
+            "pass 0 takes the adapter alone");
+    // Visits 4 and 5: o_proj merged (update rows 0-7, zeros 8-15, adapter rows 16-23; scale the update's 2, the
+    // adapter's B times 1.5 / 2), down_proj the update alone.
+    for (const std::size_t v : {std::size_t{4}, std::size_t{5}}) {
+        const LoraLayer& visit = merged.layers[v];
+        require(visit.output && visit.down, "visit " + std::to_string(v) + "'s projections");
+        const auto& m = merged.module(*visit.output);
+        require(m.rank == 24 && m.scale == 2.0F && m.in == 1024 && m.out == 1024, "merged o_proj geometry");
+        const std::vector<float> a = merged.read_a(*visit.output), b = merged.read_b(*visit.output);
+        const std::vector<float> la = loop.read_a(gated), lb = loop.read_b(gated);
+        const std::vector<float> ua = user.read_a(*user.layers[3].output), ub = user.read_b(*user.layers[3].output);
+        for (std::size_t i = 0; i < 8 * 1024; ++i) { require(a[i] == la[i], "merged A: the update's rows"); }
+        for (std::size_t i = 8 * 1024; i < 16 * 1024; ++i) { require(a[i] == 0.0F, "merged A: the padding rows"); }
+        for (std::size_t i = 0; i < 8 * 1024; ++i) { require(a[16 * 1024 + i] == ua[i], "merged A: the adapter's rows"); }
+        for (std::size_t row = 0; row < 1024; ++row) {
+            for (std::size_t j = 0; j < 8; ++j) {
+                require(b[row * 24 + j] == lb[row * 8 + j], "merged B: the update's gated columns, bit for bit");
+            }
+            for (std::size_t j = 8; j < 16; ++j) { require(b[row * 24 + j] == 0.0F, "merged B: the padding columns"); }
+            for (std::size_t j = 0; j < 8; ++j) {
+                require(b[row * 24 + 16 + j] == ub[row * 8 + j] * 0.75F, "merged B: the adapter's columns times 1.5/2");
+            }
+        }
+        require(merged.read_b(*visit.down) == loop.read_b(*stored3.down), "down_proj: the update alone");
+    }
+    require(merged.padded_rank == 32, "the merged rank (24) pads to 32");
+    // A merged rank past 128: the update's 16 plus an adapter of rank 120.
+    sw::TempDir wide_dir("lora_merge_wide");
+    write_adapter(wide_dir.path, {{kL3 + "self_attn.o_proj", 1024, 1024, 120}});
+    const LoraBinding wide = bind_lora(wide_dir.path, text);
+    rejects([&] { (void)merge_lora(loop, wide, layer_of); }, "takes rank 136", "merged rank above 128");
+}
+
 } // namespace
 
 int main() {
@@ -199,6 +271,7 @@ int main() {
         binds_gdn_projections();
         refuses();
         binds_wide_ranks();
+        merges_with_loop_updates();
     } catch (const std::exception& error) {
         std::cerr << "lora binding test: " << error.what() << '\n';
         return 1;

@@ -150,7 +150,7 @@ store, the prefix cache and Replay work per visit unchanged. The per-pass low-ra
 the visits, with each pass's gates folded into `B` before the BF16 rounding. The workspace entry, cross-pass mixers and
 LoopCD-Hidden are Ops (`include/infernix/ops/loop.h`). Parameters own the entry and mixer operands, a depth schedule
 for each request depth, and the depth variants' own sites (`execution/lora_parameters.h`: `prepare_loop`,
-`prepare_loop_depth_lora`). A request runs one depth (its `loop_passes`). A forward's rows must share it
+`prepare_lora`, which shares equal factor regions between visits and variants). A request runs one depth (its `loop_passes`). A forward's rows must share it
 (`ProgramImpl::select_loop_depth`), so the Engine groups each decode and control round's rows by
 `Program::round_group`. The groups take turns, so no group waits more than one round per other group. CUDA Graphs
 replay only at the depth they were captured at (the default depth); other depths run eagerly. Prefix-cache keys mark

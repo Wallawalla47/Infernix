@@ -4,7 +4,9 @@
 //  2. The adapted reproducible route is request-invariant in the chunking (chunks of 16 and of 100 give the same bits).
 //  3. A sidecar cutting both lanes of every layer at alpha 1e-30 leaves the logits' bits on the default route; at
 //     alpha 1 it changes them, finite. Per-pass alphas on the looped core: a list of one alpha on every pass is the
-//     number's cut, bit for bit, and each pass cuts its own visit (the hidden rows before it are unchanged).
+//     number's cut, bit for bit, and each pass cuts its own visit (the hidden rows before it are unchanged). Together
+//     with an adapter (default and reproducible routes): a zero adapter beside the 1e-30 cut leaves the bits, the
+//     adapter beside it leaves the adapter run's, the alpha-1 cut moves them.
 //  4. prompt_hidden_states: 24 rows of 2304 at the last prompt token; the same rows at any prefill chunk; the logits
 //     unchanged by the capture.
 //  5. --ablate with --lossless is refused; --lora with --lossless runs.
@@ -17,7 +19,8 @@
 //     always-on one's with and without the prefix cache; a tool turn takes its user turn's decision (the decision
 //     table warm or empty); a multi-layer gate's score is its weighted sum; each thinking form takes its own threshold;
 //     templated /v1/score windows gated, ungated, raw ones stock; a conversation stays cut from the first user turn
-//     that fires (table empty or warm); refusals by name.
+//     that fires (table empty or warm); refusals by name. With the nonzero adapter beside the sidecar, an ungated reply
+//     is the adapter run's and a gated one the adapter's with the always-on cut.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
@@ -489,6 +492,25 @@ int main() {
             std::cout << name << ": --ablate ok\n";
         }
 
+        // 3a. --lora and --ablate together (default and reproducible routes): a zero adapter beside a negligible cut
+        // keeps the plain bits, the adapter beside a negligible cut the adapter's, and the full cut moves the adapter's.
+        for (const bool reproducible : {false, true}) {
+            infernix::EngineOptions o = scoring(artifact);
+            o.fast_paths              = !reproducible;
+            const std::vector<float> base = logits(o);
+            o.lora_path                   = zero;
+            o.ablate_sidecar_path         = tiny_cut;
+            require(same_bits(logits(o), base), "a zero adapter beside a negligible cut moved a logit");
+            o.lora_path           = adapter;
+            o.ablate_sidecar_path = std::filesystem::path{};
+            const std::vector<float> adapted = logits(o);
+            o.ablate_sidecar_path            = tiny_cut;
+            require(same_bits(logits(o), adapted), "a negligible cut moved the adapter run's logits");
+            o.ablate_sidecar_path = full_cut;
+            require(!same_bits(logits(o), adapted), "the cut beside the adapter changed nothing");
+            std::cout << (reproducible ? "--reproducible" : "default") << ": --lora with --ablate ok\n";
+        }
+
         // 3b. Per-pass alphas on the looped core (default route). A list of the same alpha on every pass is the
         // number's cut, bit for bit. Each pass cuts its own visit: the captured rows are each layer's last visit (the
         // core's third pass) at the last prompt token, and a visit's output reaches only the visits after it. So an
@@ -663,6 +685,31 @@ int main() {
                         "dynamic: a gated " + r + " reports another decision or score");
             }
             std::cout << "dynamic: ungated = no --ablate, gated = always on\n";
+            // With the nonzero adapter beside the sidecar: an ungated reply is the adapter run's, a gated one the
+            // adapter's with the always-on cut.
+            {
+                const auto with_adapter = [&](infernix::EngineOptions o) {
+                    o.lora_path = adapter;
+                    infernix::Engine engine(o);
+                    return reply_results(engine);
+                };
+                infernix::EngineOptions cut = reproducible(1);
+                cut.ablate_sidecar_path     = full_cut;
+                const auto adapted = with_adapter(reproducible(1)), adapted_cut = with_adapter(cut);
+                const auto adapted_never = with_adapter(dynamic(1, 1e30, "lora_never"));
+                const auto adapted_every = with_adapter(dynamic(1, -1e30, "lora_every"));
+                for (std::size_t i = 0; i < stock.size(); ++i) {
+                    const std::string r = "reply " + std::to_string(i);
+                    require(adapted[i].generated_token_ids != stock[i].generated_token_ids &&
+                                adapted_cut[i].generated_token_ids != adapted[i].generated_token_ids,
+                            "dynamic --lora: the adapter or the cut beside it changed " + r + " not at all (dead case)");
+                    require(adapted_never[i].generated_token_ids == adapted[i].generated_token_ids,
+                            "dynamic --lora: an ungated " + r + " differs from the adapter run's");
+                    require(adapted_every[i].generated_token_ids == adapted_cut[i].generated_token_ids,
+                            "dynamic --lora: a gated " + r + " differs from the adapter's always-on cut");
+                }
+                std::cout << "dynamic --lora: ungated = the adapter alone, gated = the adapter with the cut\n";
+            }
             // Sidecars of other shapes with the same gate: a per-layer stack cutting the MLP lane of layers 8-17 only,
             // and a per-pass sidecar (one shared direction, one alpha a pass on the core). The gate reads the stock
             // model whatever the sidecar cuts, so its scores are the full cut's gate's, an ungated reply the stock one

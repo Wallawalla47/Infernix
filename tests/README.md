@@ -117,7 +117,9 @@ no-term call plus the FP64 term at every route and policy, a zero `B`'s bits, `A
 the snapshot and record forms bit for bit against the projection with the term and the convolution over it. On the
 host, `infernix_artifact_peft_lora_test` covers the safetensors reader and PEFT configuration handling (patterns,
 rsLoRA, every refusal) and `infernix_qwen3_5_lora_binding_test` the module binding (the Gated DeltaNet modules
-included), ranks to 128 and its refusals (a rank above 128 by its wording). On Inkling 2,
+included), ranks to 128, its refusals (a rank above 128 by its wording) and the merge with a loop adapter's updates
+(the update's factors bit for bit, the adapter's from the next multiple of 16 with its scale folded, a merged rank
+above 128 refused). On Inkling 2,
 `infernix_inkling2_lora_test` checks the term Op (`lora_term_add`) against an FP64 oracle at the model's output shapes
 (K2's, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink) at ranks 16, 64
 and 128: a zero `B` keeps `y`'s bits, rows outside a target stay, and a column equals the column computed alone;
@@ -163,7 +165,11 @@ the 35B-A3B and the 122B-A10B, the reproducible route) checks the sidecar's laye
 every lane keeps the plain run's bits (readouts and greedy tokens), that single-lane cuts of the last and first layers
 move the readouts, the decode path's cut, that a strong cut keeps its bits across repeats, on two lanes and under each
 drafter (with drafts accepted), CausalScoring with a sidecar, and (with `INFERNIX_TEST_LORA` on the 27B) that a
-negligible cut keeps an adapter run's bits. `infernix_http_scoring_routes_test` covers a `--causal-scoring`
+negligible cut keeps an adapter run's bits; with `INFERNIX_TEST_LOOP_ADAPTER` too, the loop adapter beside a sidecar
+(a negligible cut keeps the looped run's bits, a per-pass list cuts only its pass) and beside the adapter (a zero-B copy
+keeps the looped run's bits, one pass gives the adapter run's readouts). `infernix_qwen3_5_invariance_real_test` takes
+`INFERNIX_TEST_LORA` and `INFERNIX_TEST_ABLATE` (a sidecar) beside `INFERNIX_TEST_LOOP_ADAPTER`, alone or together.
+`infernix_http_scoring_routes_test` covers a `--causal-scoring`
 server's routes over loopback HTTP (generation refused, `/v1/score` answered) and `infernix_score_schema_test` the
 `/v1/score` request and response.
 

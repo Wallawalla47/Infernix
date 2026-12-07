@@ -4,6 +4,7 @@
 #include "infernix/ops/lora.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <regex>
 #include <stdexcept>
@@ -168,7 +169,40 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
     return binding;
 }
 
+std::vector<float> LoraBinding::read_a(std::size_t index) const {
+    if (index >= parts.size() || parts[index].empty()) { return file->read_f32(module(index).a_tensor); }
+    const artifact::PeftLoraModule& m = module(index);
+    std::vector<float> a(static_cast<std::size_t>(m.rank) * m.in, 0.0F);
+    for (const LoraPart& part : parts[index]) {
+        const std::vector<float> rows = part.file->read_f32(part.a_tensor);
+        if (rows.size() != static_cast<std::size_t>(part.rank) * m.in || part.offset + part.rank > m.rank) {
+            throw std::logic_error("LoRA binding: a part's lora_A does not fit module " + m.module);
+        }
+        std::copy(rows.begin(), rows.end(), a.begin() + static_cast<std::ptrdiff_t>(part.offset * m.in));
+    }
+    return a;
+}
+
 std::vector<float> LoraBinding::read_b(std::size_t index) const {
+    if (index < parts.size() && !parts[index].empty()) {
+        const artifact::PeftLoraModule& m = module(index);
+        std::vector<float> b(m.out * m.rank, 0.0F);
+        for (const LoraPart& part : parts[index]) {
+            const std::vector<float> columns = part.file->read_f32(part.b_tensor);
+            if (columns.size() != m.out * part.rank || part.offset + part.rank > m.rank ||
+                (!part.b_rank_scale.empty() && part.b_rank_scale.size() != part.rank)) {
+                throw std::logic_error("LoRA binding: a part's lora_B does not fit module " + m.module);
+            }
+            for (std::uint64_t row = 0; row < m.out; ++row) {
+                for (std::uint32_t j = 0; j < part.rank; ++j) {
+                    float value = columns[row * part.rank + j];
+                    if (!part.b_rank_scale.empty()) { value *= part.b_rank_scale[j]; }
+                    b[row * m.rank + part.offset + j] = value * part.b_factor;
+                }
+            }
+        }
+        return b;
+    }
     std::vector<float> b = file->read_f32(module(index).b_tensor);
     if (index < b_rank_scales.size() && !b_rank_scales[index].empty()) {
         const std::vector<float>& scales = b_rank_scales[index];
@@ -179,6 +213,82 @@ std::vector<float> LoraBinding::read_b(std::size_t index) const {
         for (std::size_t i = 0; i < b.size(); ++i) { b[i] *= scales[i % rank]; }
     }
     return b;
+}
+
+LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user, std::span<const std::uint32_t> layer_of) {
+    if (layer_of.size() != loop.layers.size()) {
+        throw std::logic_error("merge_lora: one stored layer per binding layer is needed");
+    }
+    static constexpr std::array<std::optional<std::size_t> LoraLayer::*, 12> kSlots{
+        &LoraLayer::query,   &LoraLayer::key,   &LoraLayer::value, &LoraLayer::output, &LoraLayer::gate,
+        &LoraLayer::up,      &LoraLayer::down,  &LoraLayer::gdn_qkv, &LoraLayer::gdn_z, &LoraLayer::gdn_a,
+        &LoraLayer::gdn_b,   &LoraLayer::gdn_output};
+    LoraBinding out;
+    out.file       = loop.file;
+    out.source     = loop.source;
+    out.dtype      = loop.dtype;
+    out.base_model = loop.base_model;
+    out.layers.resize(loop.layers.size());
+    std::uint32_t max_rank = 0;
+    std::string max_rank_module;
+    const auto add = [&](artifact::PeftLoraModule m, std::vector<float> scales, std::vector<LoraPart> parts) {
+        if (m.rank > max_rank) {
+            max_rank        = m.rank;
+            max_rank_module = m.module;
+        }
+        out.modules.push_back(std::move(m));
+        out.b_rank_scales.push_back(std::move(scales));
+        out.parts.push_back(std::move(parts));
+        return out.modules.size() - 1;
+    };
+    const auto user_part = [&](std::size_t index, std::uint32_t offset, float factor) {
+        const artifact::PeftLoraModule& m = user.module(index);
+        return LoraPart{user.file, m.a_tensor, m.b_tensor, m.rank, offset, {}, factor};
+    };
+    for (std::size_t i = 0; i < loop.layers.size(); ++i) {
+        const LoraLayer& own   = loop.layers[i];
+        const LoraLayer& extra = user.layers.at(layer_of[i]);
+        for (const auto slot : kSlots) {
+            const std::optional<std::size_t>& u = own.*slot;
+            const std::optional<std::size_t>& x = extra.*slot;
+            if (!u && !x) { continue; }
+            if (u && !x) {
+                // The update alone, read from the loop adapter's file as before.
+                out.layers[i].*slot = add(loop.module(*u),
+                                          *u < loop.b_rank_scales.size() ? loop.b_rank_scales[*u] : std::vector<float>{},
+                                          {});
+                continue;
+            }
+            if (!u) {
+                // The --lora module alone, with its own scale.
+                artifact::PeftLoraModule m = user.module(*x);
+                out.layers[i].*slot      = add(m, {}, {user_part(*x, 0, 1.0F)});
+                continue;
+            }
+            const artifact::PeftLoraModule& update = loop.module(*u);
+            const artifact::PeftLoraModule& lora   = user.module(*x);
+            if (update.in != lora.in || update.out != lora.out) {
+                throw std::logic_error("merge_lora: module " + lora.module + " differs in shape from the update");
+            }
+            const std::uint32_t offset = round_up16(update.rank);
+            LoraPart first{loop.file, update.a_tensor, update.b_tensor, update.rank, 0,
+                           *u < loop.b_rank_scales.size() ? loop.b_rank_scales[*u] : std::vector<float>{}, 1.0F};
+            artifact::PeftLoraModule m = update;
+            m.module                   = update.module + "+" + lora.module;
+            m.rank                     = offset + lora.rank;
+            m.alpha                    = update.scale * static_cast<float>(m.rank);
+            out.layers[i].*slot = add(std::move(m), {}, {std::move(first), user_part(*x, offset, lora.scale / update.scale)});
+        }
+    }
+    out.padded_rank = std::max({round_up16(max_rank), loop.padded_rank, user.padded_rank});
+    if (out.padded_rank > static_cast<std::uint32_t>(ops::kLoraMaxRank)) {
+        throw artifact::ArtifactError("LoRA adapter " + user.source.string() + " is refused beside the loop adapter: " +
+                                      "together with the loop's updates its module '" + max_rank_module +
+                                      "' takes rank " + std::to_string(max_rank) + ", and Infernix supports up to " +
+                                      std::to_string(ops::kLoraMaxRank) + " (the loop's rank, padded to 16, plus the "
+                                      "adapter's)");
+    }
+    return out;
 }
 
 std::string LoraBinding::describe() const {

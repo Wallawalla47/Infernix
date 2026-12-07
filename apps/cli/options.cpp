@@ -394,7 +394,7 @@ std::string usage_text(const char* argv0) {
            "\n"
            "SPECULATIVE DECODING (auto by default)\n"
            "  --spec auto|off|mtp|dflash|dflash2|dspark|dspine\n"
-           "                           speculative backend. auto (the default, with\n"
+           "                           speculative backend. auto (the default; it implies\n"
            "                           --draft-tokens auto): the drafter measured fastest for\n"
            "                           the artifact: Inkling 2 dspark (faster in agentic\n"
            "                           use), dflash2 with --draft-model (faster on short\n"

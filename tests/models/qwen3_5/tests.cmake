@@ -169,7 +169,7 @@ set_tests_properties(infernix_qwen3_5_memory_exhausted_real_test
 # drafters each holds; INFERNIX_TEST_LORA adds the dense entry's --lora check.
 infernix_add_test(infernix_qwen3_5_ablate_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_ablate_real.cpp"
-  LIBRARIES infernix_engine
+  LIBRARIES infernix_engine infernix::json
   ARGS dense mtp dflash2)
 add_test(NAME infernix_qwen3_5_ablate_moe_real_test COMMAND infernix_qwen3_5_ablate_real_test moe mtp dflash)
 add_test(NAME infernix_qwen3_5_ablate_offloaded_real_test COMMAND infernix_qwen3_5_ablate_real_test offloaded mtp dflash2)

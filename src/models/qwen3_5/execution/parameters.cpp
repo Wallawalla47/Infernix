@@ -466,14 +466,21 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
     }
     // --loop-adapter: the layers become the visits, before the LoRA sites (the adapter's updates, per visit) are set.
     planned_loop_bytes = prepare_loop(model, text, loop_storage);
-    // --lora: the adapter's factors beside the text layers' projections, before the copies below take them.
+    // --lora: the adapter's factors beside the text layers' projections (and the loop's depth variants', requests
+    // shallower than the visits), before the copies below take them.
     planned_lora_bytes = prepare_lora(model, text, lora_factors);
-    // The loop's depth variants' factors (requests shallower than the visits).
-    planned_lora_bytes += prepare_loop_depth_lora(model, text, loop_depth_factors);
     // --ablate: the sidecar's direction and each layer's cuts (a plan-only model allocates nothing and counts them).
     if (const models::AblateSidecarBinding* binding = model.ablate()) {
         const auto& config = model.config().text;
-        if (model.weights_resident()) {
+        if (model.weights_resident() && config.loop && config.loop->looping()) {
+            // A loop's visits: the sidecar names the stored layers, each visit takes its layer's alpha for its pass.
+            std::vector<models::AblateVisit> visits;
+            visits.reserve(config.loop->visits.size());
+            for (const LoopVisit& visit : config.loop->visits) {
+                visits.push_back({.layer = visit.layer, .pass = visit.pass});
+            }
+            ablate = models::prepare_ablate(binding, config.loop->stored_layers, config.hidden_size, visits);
+        } else if (model.weights_resident()) {
             ablate = models::prepare_ablate(binding, config.num_hidden_layers, config.hidden_size);
         } else {
             planned_ablate_bytes = binding->device_bytes();

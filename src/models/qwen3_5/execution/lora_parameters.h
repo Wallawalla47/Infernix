@@ -10,16 +10,15 @@ namespace infernix::models::qwen3_5::execution {
 // --lora: reads the adapter's factors (Model::lora) from its file, rounds them to BF16 and uploads them into one
 // allocation (`factors`) laid out for the kernels:
 // - per input site, A stacked over the adapters that read it (attention input: q_proj, k_proj, v_proj; MLP input:
-//   gate_proj, up_proj), each padded to LoraBinding::padded_rank rows;
-// - per parent, B [parent rows, padded rank] in the parent's physical row order: the attention input's single-parent
+//   gate_proj, up_proj), each padded to the site's rank (the largest of its modules' ranks, rounded up to 16);
+// - per parent, B [parent rows, site rank] in the parent's physical row order: the attention input's single-parent
 //   order query, key, gate, value (q_proj's rows split per head into query and gate), gate/up's gate then up.
-// It sets the text layers' LoraSiteParameters. A plan-only model (Engine::plan) reads and allocates nothing: the
-// return value is then the bytes a start would allocate (0 otherwise).
+// --loop-adapter: the same for the visits' updates (with a --lora adapter, merged into them) and the depth variants'
+// (LoopAdapter::depth_lora, the sites of text.loop_blocks). A region equal to one already laid out (a visit's A on
+// every pass and in the variants, a site the variants adapt like a visit) is shared, not copied.
+// It sets the LoraSiteParameters. A plan-only model (Engine::plan) reads and allocates nothing: the return value is
+// then the bytes a start would allocate (0 otherwise).
 [[nodiscard]] std::uint64_t prepare_lora(const Model& model, TextParameters& text, DeviceBuffer& factors);
-
-// --loop-adapter: the depth variants' factors (LoopAdapter::depth_lora) into `factors` and the sites of
-// text.loop_blocks; nothing without variants. A plan-only model returns the bytes.
-[[nodiscard]] std::uint64_t prepare_loop_depth_lora(const Model& model, TextParameters& text, DeviceBuffer& factors);
 
 // --loop-adapter: turns `text.layers` (the stored layers) into one copy per visit and uploads the workspace entry and
 // mixers' FP32 parameters into `storage`, setting text.loop. Without a looping adapter it does nothing. A plan-only

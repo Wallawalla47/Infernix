@@ -26,7 +26,8 @@
 // comparison with the adapter at its own depth: its loop kernels change their order past 64 columns, so
 // the warm prefix (3), which resumes a ~3,000-token prompt, checks that the exact route's resume gives
 // the cold prompt's arithmetic (it never Replays a prompt at another width: held_extent reserves the
-// whole extent).
+// whole extent). INFERNIX_TEST_LORA (a PEFT adapter's directory, --lora) and INFERNIX_TEST_ABLATE (an ablation
+// sidecar, --ablate) add those, alone or beside the loop adapter.
 namespace {
 
 constexpr std::uint32_t kOutputTokens = 256;
@@ -84,6 +85,12 @@ infernix::EngineOptions exact_options(const std::filesystem::path& artifact,
     if (prefix_cache) { options.context_cache.host_capacity_bytes = std::size_t{1} << 30U; }
     if (const char* loop = std::getenv("INFERNIX_TEST_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
         options.loop_adapter_path = loop;
+    }
+    if (const char* lora = std::getenv("INFERNIX_TEST_LORA"); lora != nullptr && *lora != '\0') {
+        options.lora_path = lora;
+    }
+    if (const char* sidecar = std::getenv("INFERNIX_TEST_ABLATE"); sidecar != nullptr && *sidecar != '\0') {
+        options.ablate_sidecar_path = sidecar;
     }
     return options;
 }

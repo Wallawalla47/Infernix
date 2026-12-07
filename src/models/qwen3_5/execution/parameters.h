@@ -397,12 +397,9 @@ public:
     DeviceBuffer draft_screen;
     std::optional<Weight> draft_head_screen;
     // --lora: every adapted layer's factors in their device layout (prepare_lora: BF16, or on the lossless route A's
-    // BF16 planes and FP32 B); the text layers' sites point into it. A plan-only model allocates nothing and counts
-    // the bytes in planned_lora_bytes.
+    // BF16 planes and FP32 B); the text layers' and the loop's depth variants' sites point into it. A plan-only model
+    // allocates nothing and counts the bytes in planned_lora_bytes.
     DeviceBuffer lora_factors;
-    // --loop-adapter: the depth variants' factors (TextParameters::loop_blocks' sites point into it), counted with the
-    // LoRA bytes.
-    DeviceBuffer loop_depth_factors;
     // --loop-adapter: the entry and mixers' FP32 parameters (TextParameters::loop points into it). A plan-only model
     // allocates nothing and counts the bytes in planned_loop_bytes.
     DeviceBuffer loop_storage;
@@ -422,7 +419,7 @@ public:
         return draft_screen.bytes + planned_draft_screen_bytes;
     }
     [[nodiscard]] std::uint64_t lora_bytes() const noexcept {
-        return lora_factors.bytes + loop_depth_factors.bytes + planned_lora_bytes;
+        return lora_factors.bytes + planned_lora_bytes;
     }
     // --spec dspine: the head-write table, allocated or (a plan-only model) planned.
     std::uint64_t planned_dspine_head_write_bytes = 0;
@@ -442,7 +439,7 @@ public:
         return lora_bytes() + ablate_bytes() + loop_storage.bytes + planned_loop_bytes;
     }
     [[nodiscard]] std::uint64_t allocated_adapter_bytes() const noexcept {
-        return lora_factors.bytes + loop_depth_factors.bytes + (ablate ? ablate->direction.bytes : 0) +
+        return lora_factors.bytes + (ablate ? ablate->direction.bytes : 0) +
                loop_storage.bytes;
     }
     // A layer's lane cut: inactive without --ablate or where the sidecar leaves the lane uncut.

@@ -143,7 +143,8 @@ persisted prefix cache's fingerprint. The reference is always the previous pass 
 
 ## Not supported yet
 
-- `--lora`, `--ablate` and `--lossless` / `--reference` together with `--loop-adapter` are refused.
+- `--lossless` / `--reference` together with `--loop-adapter` are refused (`--lora` and `--ablate` run beside it:
+  [LoRA adapters](lora.md), [Ablation sidecars](ablate.md)).
 - Prefill groups (`--fast-path prefill-groups`, a candidate on the Qwen3.8-27B, not registered by default) do not
   apply with two or more passes: naming the path is refused.
 - The release's recalibrated MTP head (`model-mtp.safetensors`, which reads the residual before the final norm) is not

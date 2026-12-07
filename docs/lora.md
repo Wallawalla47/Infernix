@@ -34,7 +34,15 @@ LoRA adapter C:\adapters\my-adapter: 64 attention and 192 MLP projections in 64 
 ```
 
 A recurrent-depth loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](looped-qwen.md)) uses the same machinery for
-its per-pass updates; the two options cannot be combined.
+its per-pass updates, and the two run together on the Qwen3.8-27B: every visit of a stored layer (each pass of a core
+layer, the prelude and coda) takes that layer's adapter terms, and a projection both adapt runs one term whose rank holds
+the loop's update and then, from the next multiple of 16, the adapter's (its `B` multiplied by its scale over the loop's,
+in FP32 before the factors' BF16 rounding), so the loop's arithmetic stays its own. The two ranks together, the loop's
+padded to 16, must fit 128 (the Looped Qwen3.8-27B's rank 16 leaves 112 for the adapter). The startup log then has a
+line for each, and the loop adapter's VRAM counts both. Each projection's factors are padded to its own rank (16 where
+only the loop adapts it, 16 plus the adapter's where both do), and a visit's `A` is stored once for all passes and
+depth variants. `B` is stored once per visit, because each pass gates the loop's update differently. With three passes,
+the rank-96 adapter and an ablation sidecar the loop adapter's VRAM is 1,826 MiB (the adapter alone takes 912 MiB).
 
 ## What an adapter may adapt
 
