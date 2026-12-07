@@ -980,7 +980,7 @@ const LOOP: FormSection = {
       kind: "text",
       flag: "--loop-adapter",
       label: "Loop adapter folder",
-      help: "The Looped Qwen adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (on Qwen4-35B-A3B and Qwen3.8-Flash-Next every request runs at this depth); not with a LoRA adapter or an ablation sidecar.",
+      help: "The Looped Qwen adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (on Qwen4-35B-A3B and Qwen3.8-Flash-Next every request runs at this depth); not with a LoRA adapter, and with an ablation sidecar on Qwen4-35B-A3B and Qwen3.8-Flash-Next only.",
       placeholder: "none",
       mono: true,
       path: "folder",
