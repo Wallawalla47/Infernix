@@ -164,19 +164,23 @@ What is exact and what is estimated (`estimated` is always `true`):
   companion's arena, the 8-bit prompt copies, an adapter's operands, the Program's buffers, which it
   carves from one block, and the expert cache's route log), one 2 MiB chunk for the smaller ones
   together, and one 2 MiB block for the kernel images the first launches load. On the RTX 5090
-  (2026-12-07, ten offloaded starts of the FP8 Qwen4-35B-A3B and five Flash-Next artifacts, with
-  `--ablate`, a loop adapter, `--a8-activations` and 8 lanes) that is the free VRAM the start sized
-  its frames from, to the byte, and `expert_frames` are the start's. The one exception is a load
-  that packs BF16 weights on the device: their packed size depends on the data, so the plan counts
-  its upper bound, and where the packed weights take fewer pages than the bound (the IQ3_S, FP8 and
-  FP4-Local Flash-Next imports: up to 12 MiB) a start gets up to 2 frames more. With resident experts (the Qwen4-35B-A3B Dense8 artifact)
-  the same count gives the start's automatic context.
-  Both families'
-  `expert_frames` leave off the 64 MiB chunk per record-size pool a start keeps free (a GGUF import's
-  layers have up to seven), and with several pools count the frames they back: every layer the same
-  number, so frames beyond a multiple of the layers stay unused. A start reads the CUDA kernel images (about 1.5 GiB of RAM) on a thread of
-  its own beside its weight read, after its RAM ledger, which counts them as process growth, as the
-  plan does (it launches no kernel).
+  (2026-12-07: 22 offloaded starts of the FP8 Qwen4-35B-A3B and five Flash-Next artifacts under
+  Windows, with MTP, DFlash2, the LM-head drafter or none, `--ablate`, a loop adapter,
+  `--a8-activations`, `--reproducible`, vision, BF16 KV, 8 lanes, a 1,024-token prefill chunk and
+  the 1,048,576-token context; the FP8 Qwen4-35B-A3B and two Flash-Next artifacts alike under WSL2
+  Linux) that is the free VRAM the start sized its frames from, to the byte, and `expert_frames`
+  are the start's. The one exception is a load that packs
+  BF16 weights on the device: their packed size depends on the data, so the plan counts its upper
+  bound, and where the packed weights take fewer pages than the bound (the IQ3_S, FP8 and FP4-Local
+  Flash-Next imports, and the FP8 Qwen4-35B-A3B with BF16 KV or `--reproducible`, which pack more
+  of its weights: up to 12 MiB) a start gets up to 2 frames more; the lossless route read 2 MiB
+  more than the forecast, with the same frames. With resident experts (the
+  Qwen4-35B-A3B Dense8 artifact) the same count gives the start's automatic context.
+  Both families' `expert_frames` leave off the 64 MiB chunk per record-size pool a start keeps free
+  (a GGUF import's layers have up to seven), and with several pools count the frames they back:
+  every layer the same number, so frames beyond a multiple of the layers stay unused. A start reads
+  the CUDA kernel images (about 1.5 GiB of RAM) on a thread of its own beside its weight read, after
+  its RAM ledger, which counts them as process growth, as the plan does (it launches no kernel).
 - The Qwen3.5 family's capacity is resolved against the free VRAM read where a start reads it
   (under Windows with a DXGI budget, at most the budget less the process's usage, which can be GiBs
   below the driver's free figure; a KV sized past it would be demoted to system memory), less
