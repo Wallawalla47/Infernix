@@ -27,8 +27,9 @@ void embed_gather_q8_launch(const Tensor& ids, const Weight& table, Tensor& out,
                             cudaStream_t stream, DeviceFault fault);
 void embed_gather_fp8_launch(const Tensor& ids, const Weight& table, Tensor& out,
                              cudaStream_t stream, DeviceFault fault);
+// `ctas` > 0: at most that many CTAs, each looping over tokens (ops::embedding_beside); 0: one CTA a token.
 void embed_gather_p12_launch(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream,
-                             DeviceFault fault);
+                             DeviceFault fault, std::int32_t ctas = 0);
 void embed_gather_q8_2048_launch(const Tensor& ids, const Weight& table, Tensor& out,
                                  Q8EmbedRoute route, cudaStream_t stream, DeviceFault fault = {});
 const char* q8_embed_route_name(Q8EmbedRoute route);

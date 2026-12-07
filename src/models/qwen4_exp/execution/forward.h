@@ -208,6 +208,11 @@ struct NgramRowGate {
 
 struct ForwardBatch {
     Tensor ids;        // I32 [T]
+    // When set: BF16 [H, T], the columns' token embeddings already gathered (a prompt call's, on a side stream the
+    // call's stream waits for, while the call before it ran); the call embeds nothing and records
+    // `embedded_consumed` on its stream once it has read them.
+    Tensor embedded;
+    CudaCompletionEvent* embedded_consumed = nullptr;
     Tensor positions;  // I32 [T]: KV position of each column
     Tensor rope_positions;   // I32 [T, 3] axis-major: RoPE position of each column
     Tensor block_start_rope; // I32 [batch, 3] axis-major: RoPE position of each sequence's first

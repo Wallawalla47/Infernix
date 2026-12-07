@@ -74,6 +74,11 @@ INFERNIX_WIDE_HD int route_width(const MoeExpertSource& source, int columns) {
 namespace wide {
 
 inline constexpr int kTileColumns = 64; // columns (routed entries of one expert) per work tile
+// The narrowest Qwen4-35B-A3B W4A4 call whose narrow jobs run in the wide tiles (moe_experts, prepare's all_jobs). The
+// expert bench at the 35B geometry (a4, resident, graph; RTX 5090, 2026-12-07): 16 columns, every expert narrow, the
+// narrow kernels 123.6 against 128.4-142.7 us; 24 columns (one wide expert) 152.4 -> 149.4; 4,096 columns
+// 544.5 -> 533.2.
+inline constexpr int kAllJobsMinColumns = 24;
 inline constexpr int kXCodeBytes  = kHidden / 2;  // 1,280 code bytes of one entry's A4(x)
 inline constexpr int kXScaleBytes = kHidden / 16; //   160 scale bytes
 inline constexpr int kXRowBytes   = kXCodeBytes + kXScaleBytes;
@@ -402,6 +407,8 @@ struct Call {
     // W4A4: prepare wrote every dispatched entry's A4(x) row (narrow entries' too: MoeExpertSource::a4_layer_input), so
     // the FP4 narrow kernels need no encode of their own in this call.
     bool x_all_entries                        = false;
+    // Every job takes the wide route (prepare's all_jobs): the call's narrow kernels have nothing to compute.
+    bool all_jobs                             = false;
     bool a16                                  = false;
     // W4A16 (wide_expert_a16.cuh)
     const std::uint8_t* x_limbs = nullptr; // [T][kA16XRowBytes]
@@ -428,11 +435,12 @@ struct Call {
 // Plans the call's wide work tiles in passes of `pass_jobs` jobs (the passes moe_experts stages),
 // quantizes x for every wide entry and stages the TMA descriptors (W4A4), or encodes every token's
 // x limbs (W4A16; `x_limbs_encoded`: the tensor-core narrow kernels' prepare already did, in the same
-// encoding). Enqueued on `stream`.
+// encoding). `all_jobs` (Qwen4-35B-A3B's W4A4 calls with a4_layer_input, whose FP4 narrow kernels compute the wide
+// route's bits): every job's tiles, whatever its column count, so the call runs no narrow kernel. Enqueued on `stream`.
 [[nodiscard]] Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                            std::int32_t top_k, std::int32_t max_jobs, std::int32_t pass_jobs,
                            const ExpertsWorkspace& workspace, Tensor& outputs, cudaStream_t stream,
-                           bool x_limbs_encoded = false);
+                           bool x_limbs_encoded = false, bool all_jobs = false);
 
 // Computes the wide experts among the jobs of `pass`, whose records job_records holds by then:
 // the gate/up GEMM with SwiGLU and the encoding of h (A4, or the W4A16 limbs), then the down GEMM

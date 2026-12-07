@@ -166,6 +166,19 @@ infernix_add_family_op_test(infernix_q8_dual_int8_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_dual_int8.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_q8_dual_int8_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The GDN causal convolution fused into that GEMM's epilogue at the Q8 [12288,2048] parent: q, k, v, z and the conv state bit for
+# bit the composed route's (the production GEMM, then causal_conv1d_silu_split) at widths 1-4,096 and on forced tail tilings, and the
+# convolution against an FP64 evaluation; --bench times the composed route against the fused one.
+infernix_add_family_op_test(infernix_q8_gdn_conv_prefill_test FAMILY projection
+  SOURCES ${CMAKE_CURRENT_LIST_DIR}/test_q8_gdn_conv_prefill.cu
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_gdn_conv_prefill_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The producers of the q8-dual-int8 route's activations (gated_rmsnorm, sigmoid_mul writing the planes) against the Op
+# then linear(): the planes and the GEMM's outputs bit for bit, both forms, widths 1-4,096; --bench times them.
+infernix_add_family_op_test(infernix_q8_encoded_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_encoded.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_encoded_test PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 # GGUF block projections against an independent exact oracle (every ggml format, K, width).
 infernix_add_family_op_test(infernix_ggml_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear.cpp"

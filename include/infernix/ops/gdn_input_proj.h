@@ -145,6 +145,33 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
                     cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 
 /**
+ * Op: gdn_input_proj_conv_prefill
+ *
+ * The q8-dual-int8 / a8-activations projection of the Q8_G32_FP16 RowSplit [12288,2048] parent
+ * (Qwen4-35B-A3B; LinearRoutes::Q8DualInt8 or Q8Int8) with the causal convolution in its epilogue, for
+ * one sequence's prompt call of T >= 1 columns: x [2048,T], conv_weight [8192,4], conv_state_in and
+ * conv_state_out [8192,3] (disjoint or the same storage), query/key [2048,T], value/z [4096,T], all BF16
+ * and contiguous. It writes exactly what gdn_input_proj under the same routes followed by
+ * causal_conv1d_silu_split over its qkv writes, bit for bit (z, the convolution of the BF16 projected qkv
+ * with its SiLU, and the new state), without writing qkv. Operands, outputs and the live workspace must not
+ * overlap, except for the state alias. T is at most gdn_input_proj_conv_prefill's launch limit (8,388,480);
+ * the query returns 0 and `_supported` false where the problem is not admitted.
+ */
+[[nodiscard]] bool gdn_input_proj_conv_prefill_supported(QType parent_qtype, std::int32_t parent_rows,
+                                                         std::int32_t input_rows, std::int32_t tokens,
+                                                         LinearRoutes routes) noexcept;
+
+[[nodiscard]] std::size_t gdn_input_proj_conv_prefill_workspace_capacity_bytes(
+    QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows, std::int32_t max_tokens,
+    LinearRoutes routes);
+
+void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_z_weight,
+                                 const Tensor& conv_weight, const Tensor& conv_state_in,
+                                 Tensor& conv_state_out, Tensor& query, Tensor& key, Tensor& value,
+                                 Tensor& z, LinearRoutes routes, WorkspaceArena& workspace,
+                                 cudaStream_t stream);
+
+/**
  * Returns the transient capacity required by the registered two-parent Q4/Q5 or single-parent Q8
  * snapshot profile. `batch_size` is exact and the query covers every W in the inclusive width
  * interval. B=1 preserves the format-specific fused/composed resolver. B=2..8 uses aggregate

@@ -227,6 +227,7 @@ enum class Keys {
     ZeroHeavy,    // `extra` blocks score > 0, every other block exactly 0 (all heads' dots < 0)
     Concentrated, // one key plus 2 % noise: the threshold bin holds (nearly) every block
     NearTies,     // block 2i+1 repeats block 2i with one element one BF16 ulp up
+    Clustered,    // one key plus 0.6 % noise: a score spread under the screen's band (its whole-column fallback)
 };
 
 struct Case {
@@ -238,6 +239,7 @@ struct Case {
     int extra        = 0;   // Ties: period; ZeroHeavy: positive blocks per row
     int max_context  = 262144 + 1024;
     std::uint32_t seed = 1;
+    bool screen_falls_back = false; // the screened route rescores every column whole: the reference's score bits
 };
 
 QsaGeometry geometry_of(const Case& c) {
@@ -258,6 +260,7 @@ struct Fixture {
     std::vector<std::int32_t> positions, table_rows, tables, tail_slots;
     DeviceBuffer d_q, d_pooled, d_positions, d_table_rows, d_tables, d_tail_slots;
     int context_bound = 0; // QsaBatch::context_bound of the production runs
+    bool screen_falls_back = false;
 
     QsaBatch batch_view() const {
         return {.block_tables  = Tensor(d_tables.p, DType::I32, {pages_per_row, batch}),
@@ -300,6 +303,7 @@ Fixture build(const Case& c, const std::vector<int>& key_first) {
     f.columns     = c.batch * c.width;
     f.max_context = c.max_context;
     f.top         = c.budget / c.ratio;
+    f.screen_falls_back = c.screen_falls_back;
     std::mt19937 rng(c.seed);
     // Queries; ZeroHeavy aligns every head with one direction u.
     const std::vector<float> u = random_vector(rng, kDi, 0, nullptr, 0);
@@ -338,6 +342,7 @@ Fixture build(const Case& c, const std::vector<int>& key_first) {
             case Keys::Ties: v = period_keys[blk % c.extra]; break;
             case Keys::ZeroHeavy: v = random_vector(rng, kDi, positive[blk] ? 1.0F : -1.0F, &u, 0.3F); break;
             case Keys::Concentrated: v = random_vector(rng, kDi, 1.0F, &base, 0.02F); break;
+            case Keys::Clustered: v = random_vector(rng, kDi, 1.0F, &base, 0.006F); break;
             case Keys::NearTies:
                 if (blk % 2 == 0) {
                     v = random_vector(rng, kDi, 0, nullptr, 0);
@@ -401,6 +406,47 @@ Fixture build(const Case& c, const std::vector<int>& key_first) {
 }
 
 int blocks_of(const Fixture& f, int t) { return (f.positions[t] + 1) / f.g.ratio; }
+
+// Wide rows (at least 32 columns, a block's key in one page and 16-byte aligned) take the tensor-core screen: ids and
+// counts stay the reference's bit for bit, while the scratch scores of a wide column are the screen's A, each within
+// its bound of the exact score S: |A - S| <= 2^-12 (1/sqrt(Di)) Q |k_b| + 2^-96, Q = sum_h |q_h|_2 (the kernel's
+// bound uses the row's largest |k|, so this is the stricter check).
+// Wide columns whose screen scores differ from the reference's (the screen engaged), and the largest |A - S| over its
+// bound seen (the derivation's 2^-15.5 is 0.088 of the 2^-12 bound).
+long long g_screen_differs = 0;
+double g_screen_worst      = 0;
+bool screened(const Fixture& f) {
+    return f.width >= 32 && f.g.ratio <= kPagedKVPageSize && (kDi / f.g.ratio) % 8 == 0;
+}
+
+void check_screen_bound(const Fixture& f, int t, const float* screen, const float* exact, const std::string& where) {
+    const int n = blocks_of(f, t), H = f.g.index_heads, row = t / f.width;
+    const float* q = f.q.data() + static_cast<std::size_t>(t) * H * kDi;
+    double qn      = 0;
+    for (int h = 0; h < H; ++h) {
+        double s = 0;
+        for (int d = 0; d < kDi; ++d) { s += static_cast<double>(q[h * kDi + d]) * q[h * kDi + d]; }
+        qn += std::sqrt(s);
+    }
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kDi));
+    int worst          = -1;
+    double worst_ratio = 0;
+    for (int b = 0; b < n; ++b) {
+        const float* k = f.keys[row].data() + static_cast<std::size_t>(b) * kDi;
+        double kn      = 0;
+        for (int d = 0; d < kDi; ++d) { kn += static_cast<double>(k[d]) * k[d]; }
+        const double bound = std::ldexp(scale * qn * std::sqrt(kn), -12) + std::ldexp(1.0, -96);
+        const double ratio = std::fabs(static_cast<double>(screen[b]) - exact[b]) / bound;
+        if (ratio > worst_ratio) {
+            worst_ratio = ratio;
+            worst       = b;
+        }
+    }
+    check(worst_ratio <= 1.0, where + ": screen score of block " + std::to_string(worst) + " off by " +
+                                  std::to_string(worst_ratio) + " x its bound");
+    g_screen_worst = std::max(g_screen_worst, worst_ratio);
+    if (std::memcmp(screen, exact, sizeof(float) * static_cast<std::size_t>(n)) != 0) { ++g_screen_differs; }
+}
 
 // ---------------------------------------------------------------------------------------- oracle
 
@@ -530,9 +576,13 @@ void compare(const Fixture& f, const Selection& ref, const Selection& got, const
                                  ", reference " + std::to_string(a[i]));
             }
         }
-        // Scores bitwise against the reference where both kept them.
+        // Scores bitwise against the reference where both kept them (the screen's: within its bound).
         const float* rs = column_scores(ref, t);
         const float* gs = column_scores(got, t);
+        if (screened(f) && !f.screen_falls_back) {
+            if (rs != nullptr && gs != nullptr) { check_screen_bound(f, t, gs, rs, where); }
+            continue;
+        }
         if (rs != nullptr && gs != nullptr && std::memcmp(rs, gs, sizeof(float) * n) != 0) {
             int i = 0;
             while (std::memcmp(rs + i, gs + i, 4) == 0) { ++i; }
@@ -576,7 +626,7 @@ void check_fp64(const Fixture& f, const Selection& got, int t, const Fp64Scores&
     const int n = blocks_of(f, t);
     const std::string where = tag + " column " + std::to_string(t) + " FP64";
     if (got.counts[t] < 0) { return; }
-    if (const float* gs = column_scores(got, t)) {
+    if (const float* gs = screened(f) && !f.screen_falls_back ? nullptr : column_scores(got, t)) {
         int worst = -1;
         double worst_ratio = 0;
         for (int b = 0; b < n; ++b) {
@@ -645,16 +695,8 @@ void run_case(const Case& c) {
 }
 
 // One capture, replayed with new positions over garbage scratch and outputs.
-void run_graph_case() {
-    Case c;
-    c.name  = "graph B=2 W=5";
-    c.batch = 2;
-    c.width = 5;
-    c.first = {100, 200};
-    c.seed  = 77;
-    const std::vector<std::vector<int>> replays = {
-        {100, 200}, {2045, 9000}, {40000, 2047}, {130000, 60000}, {2051, 2046}, {9000, 130000}};
-    Fixture f = build(c, {130000, 130000});
+void run_graph_case(const Case& c, const std::vector<std::vector<int>>& replays, const std::vector<int>& key_first) {
+    Fixture f = build(c, key_first);
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "graph stream");
     ProductionBuffers buffers(f);
@@ -686,6 +728,24 @@ void run_graph_case() {
     cuda_check(cudaGraphDestroy(graph), "destroy graph");
     cuda_check(cudaStreamDestroy(stream), "destroy graph stream");
     std::printf("  %-44s %zu replays\n", c.name.c_str(), replays.size());
+}
+
+void run_graph_cases() {
+    Case c;
+    c.name  = "graph B=2 W=5";
+    c.batch = 2;
+    c.width = 5;
+    c.first = {100, 200};
+    c.seed  = 77;
+    run_graph_case(c, {{100, 200}, {2045, 9000}, {40000, 2047}, {130000, 60000}, {2051, 2046}, {9000, 130000}},
+                   {130000, 130000});
+    // A wide row (the screen).
+    Case w;
+    w.name  = "graph B=1 W=40";
+    w.width = 40;
+    w.first = {9000};
+    w.seed  = 78;
+    run_graph_case(w, {{9000}, {60000}, {2030}, {130000}, {2100}}, {130000});
 }
 
 std::vector<Case> cases() {
@@ -725,7 +785,7 @@ std::vector<Case> cases() {
     add("prefill W=1024 across the budget", 1, 1024, {1500});
     add("prefill W=300 at 3K blocks", 1, 300, {12000});
     add("prefill W=200 at 30K blocks", 1, 200, {120000});
-    // Wide rows (the register-tiled scoring): partial tiles, two rows, the edge key families,
+    // Wide rows (the screen): partial tiles, two rows, the edge key families,
     // fewer index heads, ratio 8, and a full serving chunk deep in the context.
     add("prefill W=33 partial tiles", 1, 33, {9000});
     add("prefill B=2 W=40 two rows", 2, 40, {20000, 6000});
@@ -741,6 +801,13 @@ std::vector<Case> cases() {
     wide_r8->ratio  = 8;
     wide_r8->budget = 512;
     add("prefill W=4096 at 27K blocks", 1, 4096, {110000});
+    // Wide rows whose scores cluster (one key plus noise, a spread of ~2 %): the threshold bin passes the candidate
+    // buffer and the screen's band holds hundreds to thousands of blocks; all-zero scores, whose band is the column.
+    add("prefill W=40 concentrated, 6K blocks", 1, 40, {24000}, Keys::Concentrated);
+    add("prefill W=40 concentrated, 30K blocks", 1, 40, {120000}, Keys::Concentrated);
+    add("prefill B=2 W=32 near ties", 2, 32, {30000, 9000}, Keys::NearTies);
+    add("prefill W=32 ties period 5", 1, 32, {9000}, Keys::Ties, 5);
+    add("prefill W=40 clustered, 7.5K blocks", 1, 40, {30000}, Keys::Clustered)->screen_falls_back = true;
     // Prompt chunks of the serving shape (Qwen4-35B-A3B: ratio 4, top 512) near the start and deep in a context,
     // whose bounded calls run few large groups: the chunk whose columns pass the budget (position 2048) at 0, the
     // chunks at ~60K, a chunk narrower than the 4,096 one, and a small max_context where the unbounded group is wide.
@@ -805,7 +872,11 @@ INFERNIX_OP_TEST(qsa_select) {
     }
     try {
         for (const Case& c : cases()) { run_case(c); }
-        run_graph_case();
+        run_graph_cases();
+        std::printf("screen: %lld wide columns differ from the reference's scores; worst |A - S| = %.4f of the 2^-12 "
+                    "bound (the derivation: 0.088)\n",
+                    g_screen_differs, g_screen_worst);
+        check(g_screen_differs > 0, "the screen engaged (some wide score differs)");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

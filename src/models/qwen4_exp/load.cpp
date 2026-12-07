@@ -595,6 +595,8 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 
 bool LoadPlan::has_output_head_screen() const { return impl_->weights.output_head_screen.valid(); }
 
+bool LoadPlan::packed_embedding() const { return !impl_->packed_host_objects.empty(); }
+
 const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*impl_->ablate : nullptr; }
 
 const LoopAdapter* LoadPlan::loop() const { return impl_->loop ? &*impl_->loop : nullptr; }

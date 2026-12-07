@@ -49,4 +49,5 @@ target_sources(infernix_ops PRIVATE
 # only without RDC (under RDC it dropped the instruction and the consumers spilled: Dense8 pp4096 22.8K -> 13.7K tok/s).
 target_sources(infernix_nvfp4_non_rdc PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8_dual_int8_ops.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q8_dual_int8_encoded.cu"
 )

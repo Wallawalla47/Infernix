@@ -435,6 +435,9 @@ struct ProgramOptions {
     // every routed expert is read in place from its device-resident bank. No expert frames, staging, CPU engine, SSD
     // tier, prefill stream or VRAM monitor; KV is allocated whole and the prefill arena is part of the workspace.
     bool resident_experts = false;
+    // The token embedding is packed to bf16_p12 at load (LoadPlan::packed_embedding): with resident experts the device
+    // plan then holds the rows a prompt call gathers beside the running call (DeviceLayout::embed_rows).
+    bool packed_embedding = false;
     // The resident mode's Vision encode window (design §15B; the Engine sizes it from the load plan's vision
     // geometry: the aggregate handoff, the largest item's pass and an offloaded tower's staging). Its media bindings
     // lend from it, one lane at a time, as an offloaded Program's lend expert-cache frames. 0: no window (no

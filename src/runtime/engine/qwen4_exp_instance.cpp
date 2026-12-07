@@ -524,6 +524,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& requested, DeviceCo
         program_options.prefill_cpu_split = false;
         program_options.cpu_expert_jobs   = 0;
         program_options.cpu_assist_jobs   = 0;
+        program_options.packed_embedding  = plan.packed_embedding();
         program_options.resident_vision_window_bytes = resident_vision_window(plan, options.max_context);
     }
     // The speculative rounds of several rows size the verification buffers (verify_rows, verify_columns), so the

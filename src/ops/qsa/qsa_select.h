@@ -13,16 +13,22 @@
 // written in ascending block order, count = top. The FP32 arithmetic of each score is fixed:
 // lane l (of 32) accumulates q[h][l + 32 j] * k[l + 32 j] over j = 0..3 in order from 0, the 32
 // lane partials are summed in warp_sum's xor-butterfly order (offsets 16, 8, 4, 2, 1), the heads'
-// ReLUs are added in head order to 0 and the sum is multiplied by rsqrtf(Di). Scores, ids and
-// counts are therefore bitwise equal to the original one-CTA-per-column kernel's.
+// ReLUs are added in head order to 0 and the sum is multiplied by rsqrtf(Di). Ids and counts are
+// therefore bitwise equal to the original one-CTA-per-column kernel's; so are the scratch scores of
+// unscreened rows (screened rows' scratch holds the tensor-core estimates, step 1).
 //
 // Execution, per group of columns (as many as the scores scratch holds; see kQsaSelectGroupColumns):
 //   1. qsa_score_kernel: CTAs split each row's blocks; a warp reads 8 pooled keys once and scores
 //      them for every column of its row tile (up to 16), reduce-scattering the 32 (block, head)
 //      lane partials of a column in the butterfly's pairing. FP32 scores go to scratch. Rows of at
-//      least 32 columns (prompt chunks) take qsa_score_wide_kernel instead: register-tiled on the
-//      FP32 pipes, a thread forms all 32 lane partials of its 16 dots and adds them in the
-//      butterfly's tree (leaves in bit-reversed lane order), so its scores are the same bits.
+//      least 32 columns (prompt chunks; a block's key 16-byte aligned in one page) are screened
+//      instead: qsa_screen_kernel scores two 16-column tiles a CTA on the tensor cores (BF16
+//      m16n8k16 dots accumulated in FP32), A, within a proven bound e of the exact score
+//      (e = 2^-12 scale Q(t) max|k| + 2^-96, 11x the derived error), and qsa_key_norm_kernel
+//      gives each row's largest key norm. The selection takes the blocks A places beyond the
+//      threshold T +- 2e as they stand and rescores the band between with the exact arithmetic
+//      above (a band past the candidate buffer rescores the whole column), so ids and counts are
+//      the exact selection's bit for bit.
 //   2. the selection, an exact radix select over the 64-bit (score, lower-id-first) order key
 //      (ops/common/score_id_order.cuh): a 2048-bin histogram of the scores' bits [30:20] finds the
 //      bin holding the top-th score; scores above it are selected, the bin's blocks are
@@ -70,6 +76,8 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
 
 /// After qsa_select, the FP32 scores of its last group: column c of the group (c counted from
 /// `first_column`, the group's first column) holds block b at scores[c * stride + b] for b < its block count.
+/// A screened (wide-row) column holds the screen's A, within the bound of the exact score, unless the band
+/// fallback rescored the column whole.
 struct QsaSelectScores {
     const float* scores       = nullptr;
     std::int32_t stride       = 0;

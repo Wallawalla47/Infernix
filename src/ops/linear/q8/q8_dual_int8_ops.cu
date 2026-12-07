@@ -11,14 +11,18 @@
 namespace infernix::ops::detail {
 namespace {
 
-template <class Output>
-void run(const Tensor& x, const Weight& weight, Output output, int limbs, WorkspaceArena& workspace, cudaStream_t stream) {
+void validate_problem(const Q8LinearOperands& operands, int limbs) {
     if (limbs != 1 && limbs != 2) { throw std::invalid_argument("q8-dual-int8: limbs must be 1 or 2"); }
-    const Q8LinearOperands operands = q8_linear_operands(x, weight);
     validate_q8_operands(operands);
     if (!q8_dual_int8_admits(operands.rows, operands.k, operands.padded_k, limbs)) {
         throw std::invalid_argument("q8-dual-int8: the problem is not admitted");
     }
+}
+
+template <class Output>
+void run(const Tensor& x, const Weight& weight, Output output, int limbs, WorkspaceArena& workspace, cudaStream_t stream) {
+    const Q8LinearOperands operands = q8_linear_operands(x, weight);
+    validate_problem(operands, limbs);
     auto scope = workspace.scope();
     const DeviceSpan span = workspace.alloc_bytes(q8_dual_int8_planes_bytes(operands.padded_k, operands.tokens, limbs));
     const Q8DualInt8Planes planes = carve_q8_dual_int8_planes(span.data, operands.padded_k, operands.tokens, limbs);
@@ -47,6 +51,30 @@ void q8_dual_int8_linear(const Tensor& x, const Weight& weight, Tensor& out, int
     run(x, weight, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), weight.n}, limbs, workspace, stream);
 }
 
+void q8_dual_int8_linear_encoded(const void* planes_base, std::int32_t tokens, const Weight& weight, Tensor& out,
+                                 int limbs, cudaStream_t stream) {
+    // The operands' x is never read (the planes are the activations); the planes' base stands in for its checks.
+    const Q8LinearOperands operands{static_cast<const __nv_bfloat16*>(planes_base),
+                                    static_cast<const std::uint8_t*>(weight.qdata),
+                                    static_cast<const std::uint8_t*>(weight.scales),
+                                    weight.n,
+                                    weight.k,
+                                    tokens,
+                                    weight.padded_shape[1]};
+    validate_problem(operands, limbs);
+    if (reinterpret_cast<std::uintptr_t>(planes_base) % 256 != 0) {
+        throw std::invalid_argument("q8-dual-int8: the encoded planes must be 256-byte aligned");
+    }
+    const Q8DualInt8Planes planes =
+        carve_q8_dual_int8_planes(const_cast<void*>(planes_base), operands.padded_k, tokens, limbs);
+    const LinearBf16Output output{static_cast<__nv_bfloat16*>(out.data), weight.n};
+    if (limbs == 2) {
+        launch_q8_dual_int8_linear<2>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
+    } else {
+        launch_q8_dual_int8_linear<1>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
+    }
+}
+
 void q8_dual_int8_gdn_input(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, int limbs,
                             WorkspaceArena& workspace, cudaStream_t stream) {
     if (weight.n != 12288 || qkv.ne[0] != 8192 || z.ne[0] != 4096) {
@@ -55,6 +83,18 @@ void q8_dual_int8_gdn_input(const Tensor& x, const Weight& weight, Tensor& qkv, 
     using Output = LinearBf16SegmentedOutput<8192, 4096>;
     run(x, weight, Output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}, limbs, workspace,
         stream);
+}
+
+void q8_dual_int8_qsa_group(const Tensor& x, const Weight& weight, const QsaGroupParts& parts, int limbs,
+                            WorkspaceArena& workspace, cudaStream_t stream) {
+    if (weight.n != 9856 || weight.k != 2048) {
+        throw std::invalid_argument("q8-dual-int8 QSA group: the [9856, 2048] parent");
+    }
+    using Output = LinearBf16SegmentedOutput<kQsaGroupRows9856[0], kQsaGroupRows9856[1], kQsaGroupRows9856[2],
+                                             kQsaGroupRows9856[3], kQsaGroupRows9856[4], kQsaGroupRows9856[5]>;
+    run(x, weight,
+        Output{{parts.data[0], parts.data[1], parts.data[2], parts.data[3], parts.data[4], parts.data[5]}}, limbs,
+        workspace, stream);
 }
 
 } // namespace infernix::ops::detail

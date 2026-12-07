@@ -227,25 +227,56 @@ __global__ __launch_bounds__(T::kThreads, 1) void q8_int8_tma_kernel(
     }
 
     constexpr float kUnshift = static_cast<float>(1 << kQ8DualInt8Shift);
+    constexpr bool kTileEpilogue = requires {
+        epilogue.template finish_tma_tile<T, Full>(output, acc, static_cast<unsigned char*>(nullptr), 0, 0, 0, 0, 0, 0, 0, 0);
+    };
+    if constexpr (kTileEpilogue || requires { epilogue.template finish_tma<T, Full>(output, acc, 0, 0, 0, 0, 0); }) {
+        // A warp-tile or CTA-tile epilogue: every output unshifted (NaN for a non-finite token), then the epilogue over
+        // the warp's kWarpTokens x kWarpRows tile, element e of acc[mt][mr] being token mt * 16 + 8 (e >> 1) + gid and
+        // row mr * 8 + 2 lid + (e & 1) of it (a CTA-tile epilogue: with the stages as its scratch once every consumer
+        // is done with them; the producer warp's loads all landed on the full barriers the consumers waited on).
 #pragma unroll
-    for (int mt = 0; mt < T::kMmaTokens; ++mt) {
+        for (int mt = 0; mt < T::kMmaTokens; ++mt) {
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int t = token_begin + warp_token * T::kWarpTokens + mt * 16 + gid + 8 * h;
-            if (Full || t < token_end) {
-                const bool bad = x.bad[t] != 0;
+            for (int h = 0; h < 2; ++h) {
+                const int t   = token_begin + warp_token * T::kWarpTokens + mt * 16 + gid + 8 * h;
+                const bool bad = (Full || t < token_end) && x.bad[t] != 0;
 #pragma unroll
                 for (int mr = 0; mr < T::kMmaRows; ++mr) {
-                    // Rows row and row + 1 of token t, in q8_dual_int8_finish's order (the unshift, NaN for a non-finite
-                    // token, the epilogue); one paired store where the output offers it.
-                    const int row  = row_begin + warp_row * T::kWarpRows + mr * 8 + 2 * lid;
-                    const float v0 = epilogue.apply(row, t, bad ? __int_as_float(0x7FC00000) : acc[mt][mr][2 * h] * kUnshift);
-                    const float v1 = epilogue.apply(row + 1, t, bad ? __int_as_float(0x7FC00000) : acc[mt][mr][2 * h + 1] * kUnshift);
-                    if constexpr (requires { output.store_row_pair(row, t, v0, v1); }) {
-                        output.store_row_pair(row, t, v0, v1);
-                    } else {
-                        output.store(row, t, v0);
-                        output.store(row + 1, t, v1);
+                    acc[mt][mr][2 * h]     = bad ? __int_as_float(0x7FC00000) : acc[mt][mr][2 * h] * kUnshift;
+                    acc[mt][mr][2 * h + 1] = bad ? __int_as_float(0x7FC00000) : acc[mt][mr][2 * h + 1] * kUnshift;
+                }
+            }
+        }
+        if constexpr (kTileEpilogue) {
+            asm volatile("bar.sync 1, %0;\n" : : "n"(T::kConsumerThreads) : "memory");
+            epilogue.template finish_tma_tile<T, Full>(output, acc, q8_int8_tma_shared, row_begin, token_begin, token_end,
+                                                       warp_row, warp_token, gid, lid, tid);
+        } else {
+            epilogue.template finish_tma<T, Full>(output, acc, row_begin + warp_row * T::kWarpRows,
+                                                  token_begin + warp_token * T::kWarpTokens, token_end, gid, lid);
+        }
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < T::kMmaTokens; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int t = token_begin + warp_token * T::kWarpTokens + mt * 16 + gid + 8 * h;
+                if (Full || t < token_end) {
+                    const bool bad = x.bad[t] != 0;
+#pragma unroll
+                    for (int mr = 0; mr < T::kMmaRows; ++mr) {
+                        // Rows row and row + 1 of token t, in q8_dual_int8_finish's order (the unshift, NaN for a
+                        // non-finite token, the epilogue); one paired store where the output offers it.
+                        const int row  = row_begin + warp_row * T::kWarpRows + mr * 8 + 2 * lid;
+                        const float v0 = epilogue.apply(row, t, bad ? __int_as_float(0x7FC00000) : acc[mt][mr][2 * h] * kUnshift);
+                        const float v1 = epilogue.apply(row + 1, t, bad ? __int_as_float(0x7FC00000) : acc[mt][mr][2 * h + 1] * kUnshift);
+                        if constexpr (requires { output.store_row_pair(row, t, v0, v1); }) {
+                            output.store_row_pair(row, t, v0, v1);
+                        } else {
+                            output.store(row, t, v0);
+                            output.store(row + 1, t, v1);
+                        }
                     }
                 }
             }
