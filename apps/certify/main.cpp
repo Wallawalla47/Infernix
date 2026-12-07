@@ -972,6 +972,28 @@ std::vector<std::uint32_t> llama_positions(const llama::BaseHeader& header) {
     return out;
 }
 
+// score_tokens returns at most kMaximumScoreLogitPositions whole logits vectors a request: a chunk with more scored
+// positions (a context above 512) is scored again, the same tokens, once per group of positions.
+infernix::ScoreResult score_llama_chunk(infernix::Engine& engine, const std::span<const TokenId> chunk,
+                                        const std::vector<std::uint32_t>& positions) {
+    const std::size_t group = infernix::kMaximumScoreLogitPositions;
+    infernix::ScoreResult all;
+    for (std::size_t first = 0; first < positions.size(); first += group) {
+        const std::size_t count = std::min(group, positions.size() - first);
+        infernix::ScoreResult part = engine.score_tokens(
+            std::vector<TokenId>(chunk.begin(), chunk.end()), 1,
+            infernix::ScoreOptions{.logits_positions = std::vector<std::uint32_t>(
+                                       positions.begin() + static_cast<std::ptrdiff_t>(first),
+                                       positions.begin() + static_cast<std::ptrdiff_t>(first + count))});
+        if (first == 0) {
+            all = std::move(part);
+        } else {
+            all.logits.insert(all.logits.end(), part.logits.begin(), part.logits.end());
+        }
+    }
+    return all;
+}
+
 // An arm's outputs: PREFIX.positions.csv (written as it goes), PREFIX.summary.txt (llama.cpp's summary, also
 // printed) and PREFIX.json.
 void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows) {
@@ -1034,8 +1056,7 @@ int run_llama_reference(const Options& options) {
     std::optional<llama::BaseWriter> writer;
     for (std::int32_t c = 0; c < header.chunks; ++c) {
         const std::span<const TokenId> chunk = header.chunk(static_cast<std::size_t>(c));
-        const infernix::ScoreResult scored =
-            engine.score_tokens(std::vector<TokenId>(chunk.begin(), chunk.end()), 1, infernix::ScoreOptions{.logits_positions = positions});
+        const infernix::ScoreResult scored = score_llama_chunk(engine, chunk, positions);
         const std::size_t vocab = scored.logits.size() / positions.size();
         if (!writer) {
             if (header.vocab != 0 && static_cast<std::size_t>(header.vocab) != vocab) {
@@ -1121,8 +1142,7 @@ int run_llama_prefill(const Options& options) {
     for (std::int32_t c = 0; c < chunks; ++c) {
         const std::vector<std::uint16_t> base_rows = base.next_chunk();
         const std::span<const TokenId> chunk       = header.chunk(static_cast<std::size_t>(c));
-        infernix::ScoreResult scored =
-            engine.score_tokens(std::vector<TokenId>(chunk.begin(), chunk.end()), 1, infernix::ScoreOptions{.logits_positions = positions});
+        infernix::ScoreResult scored = score_llama_chunk(engine, chunk, positions);
         if (scored.logits.size() != positions.size() * static_cast<std::size_t>(header.vocab)) {
             throw std::runtime_error("the artifact's vocabulary differs from the base file's " + std::to_string(header.vocab));
         }
