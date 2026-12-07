@@ -2145,6 +2145,12 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
     // Wide calls (more than kMaxColumns columns, moe::route_width; a block-FP8 bank's fp8_wide_call) were planned by
     // moe_experts.
     const bool wide = moe::route_width(source, columns) > moe::kMaxColumns;
+    // An in-place pass ran no stage kernel, so job_records holds no record (moe_experts' in_place): only the NVFP4
+    // narrow kernels resolve each record themselves, through pass_record. The block-FP8, GGUF and wide kernels read
+    // job_records[job] directly, and would read whatever an earlier call left there.
+    require((phase != PassPhase::InPlace && phase != PassPhase::InPlaceFrameless) ||
+                (!wide && !ggml_bank(source) && source.ggml.gate_up_format == QType::NVFP4_MUL),
+            "an in-place pass reached a route whose kernels read staged records");
     if (source.ggml.gate_up_format == QType::FP8_E4M3FN_B128) {
         launch_expert_pass_fp8(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase,
                                fp8_wide_call(source, columns) ? columns_out : 0, part);
