@@ -246,6 +246,15 @@ only when the installed `infernix-serve` lists its option.
 [`tests/test_launcher_option_coverage.py`](../tests/test_launcher_option_coverage.py) fails when an
 option of the server has no control.
 
+**Help text.** Each control's **?** tooltip says what the option does and what it changes (its default
+included), then, under **When to use:**, how and when to use it: when to turn it on or change it, the
+trade-off, the recommended setting, or that it is for debugging or qualification runs and should stay
+unset. The fields the page draws itself (**Context length**, **Concurrent requests**, the drafter,
+n-gram volume, adapter and sidecar pickers) show the same two parts under their label. The texts are
+`help` and `usage` in `apps/launcher/web/src/pages/configure/options.ts`, taken from
+`infernix-serve --help` and these documents; the reference drawer, **All options**, shows the server's
+own text.
+
 **⋮** beside **All options** and **Duplicate** holds the rest: a new configuration, import and
 export of a launch script, copying the command line, **Restore defaults** and deleting a named
 configuration.

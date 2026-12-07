@@ -14,8 +14,10 @@ export function EnvEditor({ env, onChange }: { env: EnvVar[]; onChange: (env: En
     <div className="flex flex-col gap-2 py-2.5">
       {env.length === 0 ? (
         <div className="text-sm text-muted-foreground">
-          None. Add a variable such as <code className="font-mono text-xs">CUDA_VISIBLE_DEVICES</code> for this
-          configuration only.
+          None. Use variables for switches the form has no option for, for this configuration only: for example{" "}
+          <code className="font-mono text-xs">CUDA_VISIBLE_DEVICES</code> to choose the GPU, or{" "}
+          <code className="font-mono text-xs">INFERNIX_CUDA_SYNC</code> (spin, yield or blocking) to trade CPU use
+          while waiting for the GPU against latency.
         </div>
       ) : (
         <ul className="flex flex-col gap-2">

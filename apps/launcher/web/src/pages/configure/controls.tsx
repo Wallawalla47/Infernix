@@ -18,7 +18,11 @@ export const UNSET = "__unset__";
 interface Base {
   flag: string;
   label: string;
+  /** What the option does and what it changes (its default included): 1-3 short sentences. */
   help: string;
+  /** How and when to use it: when to turn it on or change it, the trade-off, the recommended value, or that it is
+   * for debugging or qualification and should stay unset. Shown under `help` in the tooltip. */
+  usage?: string;
   /** A less common option: listed under the section's "More options" (open while one is set). */
   more?: boolean;
 }
@@ -44,12 +48,14 @@ export interface FormContext {
 function Row({
   label,
   help,
+  usage,
   flag,
   children,
   wide = false,
 }: {
   label: string;
   help: string;
+  usage?: string;
   flag: string;
   children: ReactNode;
   wide?: boolean;
@@ -59,8 +65,23 @@ function Row({
       <div className="min-w-0 sm:max-w-[58%]">
         <div className="flex items-center gap-1.5 text-sm font-medium">
           {label}
-          <Hint label={<span className="block max-w-xs leading-relaxed">{help}</span>}>
-            <CircleHelp className="size-3.5 cursor-help text-muted-foreground/70" aria-label={help} />
+          <Hint
+            label={
+              <span className="block max-w-sm leading-relaxed">
+                {help}
+                {usage ? (
+                  <span className="mt-1.5 block text-muted-foreground">
+                    <span className="font-medium text-foreground">When to use: </span>
+                    {usage}
+                  </span>
+                ) : null}
+              </span>
+            }
+          >
+            <CircleHelp
+              className="size-3.5 cursor-help text-muted-foreground/70"
+              aria-label={usage ? `${help} When to use: ${usage}` : help}
+            />
           </Hint>
         </div>
         <code className="mt-0.5 block font-mono text-[11px] text-muted-foreground">{flag}</code>
@@ -168,7 +189,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
   switch (control.kind) {
     case "switch":
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <div className="flex sm:justify-end">
             <Switch checked={current !== undefined} onCheckedChange={(checked) => set(checked)} aria-label={control.label} />
           </div>
@@ -176,7 +197,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       );
     case "number":
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <CommitInput
             type="number"
             value={typeof current === "string" ? current : ""}
@@ -202,7 +223,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
         />
       );
       return (
-        <Row label={control.label} help={control.help} flag={control.flag} wide={control.wide}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} wide={control.wide}>
           {control.path ? (
             <div className="flex gap-2">
               {box}
@@ -223,7 +244,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       const value = typeof current === "string" ? current : UNSET;
       const known = control.options.some((option) => option.value === value);
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <Select value={value} onValueChange={(next) => set(next === UNSET ? null : next)}>
             <SelectTrigger aria-label={control.label}>
               <SelectValue />
@@ -244,7 +265,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
     case "list": {
       const values = getFlagValues(args, control.flag, takesValue);
       return (
-        <Row label={control.label} help={control.help} flag={control.flag} wide>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} wide>
           <CommitInput
             value={values.join(" ")}
             placeholder={control.placeholder ?? "none"}
@@ -261,7 +282,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       const text = typeof current === "string" ? current : "";
       const isAuto = text === "auto";
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <div className="flex items-center gap-2">
             <CommitInput
               value={isAuto ? "" : text}
