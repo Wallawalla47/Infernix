@@ -15,6 +15,8 @@
 //    NVFP4 post kernels for one row under a policy that is not column-invariant, the generic projected convolution
 //    otherwise). The call's workspace is the lora=true capacity query's for exactly its B and W.
 // 5. Other parents refuse a term, and the capacity queries refuse lora=true for them.
+// 6. The term's B held as two parts (a two-part B, split at 16) gives the one-array term's bits at every width and
+//    policy of every parent, narrow and wide, and the snapshot and record forms with it pass check 4 (narrow).
 
 #include "ops/host_parallel.h"
 #include "ops/op_family.h"
@@ -204,6 +206,7 @@ constexpr std::int32_t kValueSegmentEnd = kChannels - 48;
 
 struct Term {
     std::int32_t rank = 32, u_rows = 0;
+    std::vector<std::uint16_t> b; // host copy of B
     std::unique_ptr<test::GuardedDeviceBuffer> b_d, u_d;
     ops::LoraAddend addend;
     // The FP64 term of every row and token (column-major), 0 on the unadapted rows; empty for a zero B.
@@ -223,6 +226,7 @@ Term make_term(std::int32_t rank, std::uint32_t seed, bool zero_b) {
     const auto b = zero_b ? std::vector<std::uint16_t>(static_cast<std::size_t>(kRows) * rank, 0)
                           : random_bf16(static_cast<std::size_t>(kRows) * rank, seed, -0.1F, 0.1F);
     const auto u = random_bf16(static_cast<std::size_t>(term.u_rows) * kMaxWidth, seed + 1, -3.0F, 3.0F);
+    term.b       = b;
     term.b_d     = device_copy(b.data(), b.size() * 2);
     term.u_d     = device_copy(u.data(), u.size() * 2);
     term.addend.b        = term.b_d->data();
@@ -713,6 +717,46 @@ int check_refusals(const Term& term) {
     return failures;
 }
 
+// Check 6: the term's B held as two parts (ops::LoraAddend::split: columns [0, split) in b, [split, rank) in b2) gives
+// the one-array term's bits at every width and policy, and the snapshot and record forms with it pass check 4. The
+// split instances run every padded rank, so the narrow term runs them too.
+int check_split(const ParentWeights& w, const std::vector<P>& policies, const std::vector<P>& conv_policies,
+                const Term& term, std::int32_t split) {
+    const std::int32_t second = term.rank - split;
+    std::vector<std::uint16_t> b1(static_cast<std::size_t>(kRows) * split), b2(static_cast<std::size_t>(kRows) * second);
+    for (std::size_t row = 0; row < static_cast<std::size_t>(kRows); ++row) {
+        const std::uint16_t* src = &term.b[row * term.rank];
+        std::copy(src, src + split, &b1[row * split]);
+        std::copy(src + split, src + term.rank, &b2[row * second]);
+    }
+    const auto b1_d        = device_copy(b1.data(), b1.size() * 2);
+    const auto b2_d        = device_copy(b2.data(), b2.size() * 2);
+    ops::LoraAddend addend = term.addend;
+    addend.b               = b1_d->data();
+    addend.b2              = b2_d->data();
+    addend.split           = split;
+    int failures           = 0;
+    auto buffers           = make_projection_buffers();
+    for (const P policy : policies) {
+        WorkspaceArena workspace(std::max<std::size_t>(projection_capacity(w, policy, 1, kMaxWidth), 256));
+        for (const std::int32_t t : kWidths) {
+            const std::string label = std::string("gdn_input_proj split ") + parent_name(w.parent) + " " +
+                                      policy_name(policy) + " r=" + std::to_string(term.rank) +
+                                      " T=" + std::to_string(t);
+            const Outputs one = run_projection(w, buffers, t, policy, workspace, &term.addend);
+            const Outputs two = run_projection(w, buffers, t, policy, workspace, &addend);
+            failures += compare_bits(label + " qkv", two.qkv, one.qkv);
+            failures += compare_bits(label + " z", two.z, one.z);
+        }
+    }
+    Term two_part;
+    two_part.rank   = term.rank;
+    two_part.u_rows = term.u_rows;
+    two_part.addend = addend;
+    failures += check_conv_forms(w, conv_policies, two_part);
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(lora_gdn) {
@@ -767,6 +811,8 @@ INFERNIX_OP_TEST(lora_gdn) {
         run(name + " invariance r32", [&] { return check_invariance(weights, narrow); });
         run(name + " invariance r128", [&] { return check_invariance(weights, wide); });
         run(name + " conv forms", [&] { return check_conv_forms(weights, parent.conv_policies, narrow); });
+        run(name + " split r32", [&] { return check_split(weights, parent.policies, parent.conv_policies, narrow, 16); });
+        run(name + " split r128", [&] { return check_split(weights, parent.policies, {}, wide, 16); });
     }
     return failures == 0 ? 0 : 1;
 }

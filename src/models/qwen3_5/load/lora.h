@@ -44,6 +44,10 @@ struct LoraPart {
     std::uint32_t rank = 0, offset = 0;
     std::vector<float> b_rank_scale;
     float b_factor = 1.0F;
+    // The --lora adapter's part (the loop update's otherwise): its B columns are the same on every visit of its stored
+    // layer, so a site that holds both kinds keeps them in a B of their own, shared by those visits
+    // (ops::LoraAddend::split, execution/lora_parameters.h).
+    bool lora = false;
 };
 
 // A LoRA adapter (`--lora`) bound to a Qwen3.5 text configuration: every module mapped to its layer and projection

@@ -243,7 +243,7 @@ LoraBinding merge_lora(const LoraBinding& loop, const LoraBinding& user, std::sp
     };
     const auto user_part = [&](std::size_t index, std::uint32_t offset, float factor) {
         const artifact::PeftLoraModule& m = user.module(index);
-        return LoraPart{user.file, m.a_tensor, m.b_tensor, m.rank, offset, {}, factor};
+        return LoraPart{user.file, m.a_tensor, m.b_tensor, m.rank, offset, {}, factor, true};
     };
     for (std::size_t i = 0; i < loop.layers.size(); ++i) {
         const LoraLayer& own   = loop.layers[i];

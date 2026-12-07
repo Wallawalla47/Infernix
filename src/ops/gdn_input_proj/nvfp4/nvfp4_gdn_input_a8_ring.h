@@ -23,5 +23,8 @@ void launch_nvfp4_a8_ring(const Nvfp4A8Operands& p, Nvfp4GdnInputOutput output,
 void launch_nvfp4_a8_ring(const Nvfp4A8Operands& p, Nvfp4GdnInputOutput output,
                           const LoraEpilogueWide<LinearIdentityEpilogue>& epilogue, Nvfp4IdentityRows rows,
                           cudaStream_t stream);
+void launch_nvfp4_a8_ring(const Nvfp4A8Operands& p, Nvfp4GdnInputOutput output,
+                          const LoraEpilogueSplit<LinearIdentityEpilogue>& epilogue, Nvfp4IdentityRows rows,
+                          cudaStream_t stream);
 
 } // namespace infernix::ops::detail

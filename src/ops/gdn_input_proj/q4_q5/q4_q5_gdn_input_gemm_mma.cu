@@ -59,7 +59,9 @@ void with_grouped_lora(const LoraAddend* lora, std::int32_t begin, std::initiali
         for (const std::int32_t base : bases) { term.row_base[j++] = base; }
         launch(term);
     };
-    if (lora_narrow(*lora)) {
+    if (lora_split(*lora)) {
+        with_class.template operator()<RowSplitGroupedLoraSplit, LoraDeviceAddendSplit>();
+    } else if (lora_narrow(*lora)) {
         with_class.template operator()<RowSplitGroupedLora, LoraDeviceAddend>();
     } else {
         with_class.template operator()<RowSplitGroupedLoraWide, LoraDeviceAddendWide>();

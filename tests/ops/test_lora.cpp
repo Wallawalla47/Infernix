@@ -8,6 +8,8 @@
 //    attention split. An unadapted segment (u_offset < 0) must stay exactly zero.
 // 3. With non-zero base weights under LinearPolicy::A16ColumnInvariant, a column's output bits do not depend on the
 //    call's width (the term keeps the routes' request invariance).
+// 4. The wide and two-part B (LoraAddend::split) instances against the narrow / one-array ones: the same term gives
+//    the same bits.
 
 #include "ops/host_parallel.h"
 #include "ops/op_family.h"
@@ -266,6 +268,23 @@ int check_gating_terms(std::int32_t rank, bool adapt_b) {
     });
     const auto softplus = [](double v) { return std::max(v, 0.0) + std::log1p(std::exp(-std::fabs(v))); };
     const auto sigmoid  = [](double v) { return 1.0 / (1.0 + std::exp(-v)); };
+    // The same B held as two parts (split at 16, the Gated DeltaNet input site's when a loop update shares it): every
+    // width's g and beta must be the one-array term's bits.
+    constexpr std::int32_t split = 16;
+    const std::int32_t rest      = rank - split;
+    std::vector<std::uint16_t> first(static_cast<std::size_t>(rows) * split), second(static_cast<std::size_t>(rows) * rest);
+    for (std::int32_t row = 0; row < rows; ++row) {
+        std::copy_n(&term.b[static_cast<std::size_t>(row) * rank], split, &first[static_cast<std::size_t>(row) * split]);
+        std::copy_n(&term.b[static_cast<std::size_t>(row) * rank + split], rest,
+                    &second[static_cast<std::size_t>(row) * rest]);
+    }
+    test::GuardedDeviceBuffer first_d(first.size() * 2), second_d(second.size() * 2);
+    first_d.copy_from_host(first.data(), first.size() * 2);
+    second_d.copy_from_host(second.data(), second.size() * 2);
+    ops::LoraAddend two_part = term.addend;
+    two_part.b               = first_d.data();
+    two_part.b2              = second_d.data();
+    two_part.split           = split;
     std::vector<float> widest_g, widest_beta;
     for (const std::int32_t t : {kMax, 1, 2, 7, 8, 9, 32, 33, 64, 100}) {
         Tensor ht(h_d.data(), DType::BF16, {k, t});
@@ -278,6 +297,18 @@ int check_gating_terms(std::int32_t rank, bool adapt_b) {
         g_d.copy_to_host(g.data(), g.size() * 4);
         beta_d.copy_to_host(beta.data(), beta.size() * 4);
         const std::string label = "gdn gating lora r" + std::to_string(rank) + (adapt_b ? "" : " a only") + " T=" + std::to_string(t);
+        {
+            ops::gdn_gating_proj(ht, ab, a_log_t, dt_t, two_part, gt, bt, nullptr);
+            test::cuda_synchronize();
+            std::vector<float> split_g(g.size()), split_beta(g.size());
+            g_d.copy_to_host(split_g.data(), split_g.size() * 4);
+            beta_d.copy_to_host(split_beta.data(), split_beta.size() * 4);
+            if (std::memcmp(g.data(), split_g.data(), g.size() * 4) != 0 ||
+                std::memcmp(beta.data(), split_beta.data(), beta.size() * 4) != 0) {
+                std::cerr << label << ": the two-part B's bits differ from the one array's\n";
+                ++failures;
+            }
+        }
         if (t == kMax) {
             // The oracle (every column of the widest call): the gates' slopes bound the FP32 projection's error.
             std::vector<double> got_g(g.size()), ref_g(g.size()), got_b(g.size()), ref_b(g.size()), slack_g(g.size()),
@@ -794,6 +825,103 @@ int check_padded_term_identity(TermOp op, QType qtype, std::int32_t n, std::int3
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The two-part B against one array: a term of rank `rank` (random B and U) and the same term with B's columns
+// [0, split) in one array and [split, rank) in another (LoraAddend::split) run the narrow or wide instances and the split
+// ones of every route; the chain reads the same values in the same order, so both must give the same bits, on non-zero
+// weights, at every width.
+int check_split_term_identity(TermOp op, QType qtype, std::int32_t n, std::int32_t k,
+                              qw::PatternedWeightOptions options, std::initializer_list<ops::LinearPolicy> policies,
+                              ops::LinearRoutes routes, std::int32_t rank, std::int32_t split) {
+    int failures      = 0;
+    const auto packed = qw::make_patterned_weight(qtype, n, k, 81U, options);
+    test::GuardedDeviceBuffer w_d(packed.payload.size());
+    w_d.copy_from_host(packed.payload.data(), packed.payload.size());
+    const Weight weight = packed.device_weight(w_d.data());
+    std::vector<std::pair<std::int32_t, std::int32_t>> segments; // (row_end, u_offset in ranks)
+    float scales[4] = {2.0F, 2.0F, 2.0F, 1.5F};
+    if (op == TermOp::Attention) {
+        segments = {{6144, 0}, {7168, -1}, {13312, 0}, {14336, 1}};
+    } else if (op == TermOp::SwiGlu) {
+        segments = {{n / 2, 0}, {n, 1}};
+        scales[1] = 0.5F;
+    } else {
+        segments = {{n, 0}};
+    }
+    const std::int32_t slots = op == TermOp::LinearAdd ? 1 : 2;
+    const std::int32_t rest  = rank - split;
+    const auto b = random_bf16(static_cast<std::size_t>(n) * rank, 611U, -0.05F, 0.05F);
+    const auto u = random_bf16(static_cast<std::size_t>(slots * rank) * kMaxWidth, 613U, -3.0F, 3.0F);
+    std::vector<std::uint16_t> first(static_cast<std::size_t>(n) * split), second(static_cast<std::size_t>(n) * rest);
+    for (std::int32_t row = 0; row < n; ++row) {
+        std::copy_n(&b[static_cast<std::size_t>(row) * rank], split, &first[static_cast<std::size_t>(row) * split]);
+        std::copy_n(&b[static_cast<std::size_t>(row) * rank + split], rest, &second[static_cast<std::size_t>(row) * rest]);
+    }
+    test::GuardedDeviceBuffer b_d(b.size() * 2), u_d(u.size() * 2), first_d(first.size() * 2), second_d(second.size() * 2);
+    b_d.copy_from_host(b.data(), b.size() * 2);
+    u_d.copy_from_host(u.data(), u.size() * 2);
+    first_d.copy_from_host(first.data(), first.size() * 2);
+    second_d.copy_from_host(second.data(), second.size() * 2);
+    ops::LoraAddend whole;
+    whole.b      = b_d.data();
+    whole.rank   = rank;
+    whole.u      = u_d.data();
+    whole.u_rows = slots * rank;
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        const auto [row_end, slot] = segments[s];
+        whole.segment[s] = ops::LoraSegment{row_end, slot < 0 ? -1 : slot * rank, slot < 0 ? 0.0F : scales[s]};
+    }
+    whole.segments       = static_cast<std::int32_t>(segments.size());
+    ops::LoraAddend parts = whole;
+    parts.b               = first_d.data();
+    parts.b2              = second_d.data();
+    parts.split           = split;
+    const auto x        = random_bf16(static_cast<std::size_t>(k) * kMaxWidth, 615U, -1.0F, 1.0F);
+    const auto residual = random_bf16(static_cast<std::size_t>(5120) * kMaxWidth, 617U, -2.0F, 2.0F);
+    const std::int32_t out_rows = op == TermOp::SwiGlu ? n / 2 : n;
+    test::GuardedDeviceBuffer x_d(x.size() * 2), y_d(static_cast<std::size_t>(out_rows) * kMaxWidth * 2);
+    x_d.copy_from_host(x.data(), x.size() * 2);
+    for (const ops::LinearPolicy policy : policies) {
+        const std::size_t capacity =
+            op == TermOp::LinearAdd ? ops::linear_add_workspace_capacity_bytes(qtype, n, k, policy, 1, kMaxWidth)
+            : op == TermOp::SwiGlu  ? ops::linear_swiglu_workspace_capacity_bytes(qtype, n, k, policy, 1, kMaxWidth, routes)
+                                    : ops::attn_input_proj_workspace_capacity_bytes(qtype, n, k, policy, 1, kMaxWidth);
+        WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+        for (const std::int32_t t : kWidths) {
+            std::vector<std::uint16_t> outputs[2];
+            for (int with = 0; with < 2; ++with) {
+                const ops::LoraAddend* term = with != 0 ? &parts : &whole;
+                Tensor xt(x_d.data(), DType::BF16, {k, t});
+                if (op == TermOp::LinearAdd) {
+                    y_d.copy_from_host(residual.data(), static_cast<std::size_t>(n) * t * 2);
+                    Tensor yt(y_d.data(), DType::BF16, {n, t});
+                    ops::linear_add(xt, weight, yt, policy, workspace, nullptr, routes, term);
+                } else if (op == TermOp::SwiGlu) {
+                    Tensor yt(y_d.data(), DType::BF16, {out_rows, t});
+                    ops::linear_swiglu(xt, weight, yt, policy, workspace, nullptr, routes, term);
+                } else {
+                    auto* base = static_cast<std::uint16_t*>(y_d.data());
+                    Tensor q(base, DType::BF16, {6144, t}), g(base + 6144 * t, DType::BF16, {6144, t});
+                    Tensor kk(base + 12288 * t, DType::BF16, {1024, t}), v(base + 13312 * t, DType::BF16, {1024, t});
+                    ops::attn_input_proj(xt, weight, q, g, kk, v, policy, workspace, nullptr, term);
+                }
+                test::cuda_synchronize();
+                outputs[with].resize(static_cast<std::size_t>(out_rows) * t);
+                y_d.copy_to_host(outputs[with].data(), outputs[with].size() * 2);
+            }
+            failures += compare_bits(std::string(op == TermOp::LinearAdd ? "linear_add" : op == TermOp::SwiGlu
+                                                                                ? "linear_swiglu"
+                                                                                : "attn_input_proj") +
+                                         " rank " + std::to_string(rank) + " split at " + std::to_string(split) +
+                                         " (two-part B = one array) " + policy_name(policy) + " qtype=" +
+                                         std::to_string(static_cast<int>(qtype)) + " K=" + std::to_string(k) +
+                                         " T=" + std::to_string(t),
+                                     outputs[1].data(), outputs[0].data(), outputs[0].size());
+        }
+    }
+    return failures;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Non-zero weights under A16ColumnInvariant: every column's output bits are the same in every call width (a
 // request's column sits at any batch position). The widest call runs first; each narrower call's columns are compared
 // with the same columns of it. Each output is column-major (column c's rows at c * rows), so a call of t columns is
@@ -1189,5 +1317,44 @@ INFERNIX_OP_TEST(lora) {
     padded("padded down q5", TermOp::LinearAdd, QType::Q5_G64_FP16, 5120, 17408, {}, {P::A16Only, P::A16ColumnInvariant});
     padded("padded down q5 ksplit", TermOp::LinearAdd, QType::Q5_G64_FP16, 5120, 17408, {}, {P::A16Only},
            ops::LinearRoutes::Q5KSplit);
+    // The split instances on a two-part B give the one-array instances' bits: rank 48 (against the narrow class) and
+    // 112 (against the wide one), split at 16 (a loop adapter's rank beside a LoRA adapter's), every Op, format and
+    // route.
+    const auto split = [&](const char* name, TermOp op, QType qtype, std::int32_t n, std::int32_t k,
+                           qw::PatternedWeightOptions options, std::initializer_list<ops::LinearPolicy> policies,
+                           ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
+        for (const std::int32_t rank : {48, 112}) {
+            run((std::string(name) + " r" + std::to_string(rank)).c_str(),
+                [&] { return check_split_term_identity(op, qtype, n, k, options, policies, routes, rank, 16); });
+        }
+    };
+    split("split down nvfp4", TermOp::LinearAdd, QType::NVFP4, 5120, 17408, nvfp4,
+          {P::A16Only, P::AllowA4, P::AllowA4Residual, P::A8Only, P::A16ColumnInvariant});
+    split("split down nvfp4 wide tile", TermOp::LinearAdd, QType::NVFP4, 5120, 17408, nvfp4, {P::AllowA4},
+          ops::LinearRoutes::WideDownTile);
+    split("split o_proj nvfp4", TermOp::LinearAdd, QType::NVFP4, 5120, 6144, nvfp4,
+          {P::A16Only, P::AllowA4, P::AllowA4Residual, P::A8Only, P::A16ColumnInvariant});
+    split("split o_proj fp8 bf16", TermOp::LinearAdd, QType::FP8_E4M3FN_ROW_BF16, 5120, 6144, {},
+          {P::A16Only, P::AllowA8, P::AllowA8Residual, P::A8Only, P::A16ColumnInvariant});
+    split("split o_proj fp8 f32", TermOp::LinearAdd, QType::FP8_E4M3FN_ROW_F32, 5120, 6144, fp8_static,
+          {P::A16Only, P::AllowA8, P::A8Only, P::A16ColumnInvariant});
+    split("split swiglu nvfp4", TermOp::SwiGlu, QType::NVFP4, 34816, 5120, nvfp4,
+          {P::A16Only, P::AllowA4, P::AllowA4Residual, P::A8Only, P::A16ColumnInvariant});
+    split("split swiglu nvfp4 mul", TermOp::SwiGlu, QType::NVFP4, 34816, 5120, nvfp4_mul,
+          {P::A16Only, P::AllowA4, P::AllowA4Residual, P::A16ColumnInvariant});
+    split("split swiglu fp8", TermOp::SwiGlu, QType::FP8_E4M3FN_ROW_BF16, 34816, 5120, {},
+          {P::A16Only, P::AllowA8, P::AllowA8Residual, P::A8Only, P::A16ColumnInvariant});
+    split("split attn nvfp4", TermOp::Attention, QType::NVFP4, 14336, 5120, nvfp4,
+          {P::A16Only, P::AllowA4, P::A8Only, P::A16ColumnInvariant});
+    split("split attn fp8 f32", TermOp::Attention, QType::FP8_E4M3FN_ROW_F32, 14336, 5120, fp8_static,
+          {P::A16Only, P::AllowA8, P::A8Only, P::A16ColumnInvariant});
+    split("split attn fp8 bf16", TermOp::Attention, QType::FP8_E4M3FN_ROW_BF16, 14336, 5120, {},
+          {P::A16Only, P::AllowA8, P::AllowA8Residual, P::A8Only, P::A16ColumnInvariant});
+    split("split swiglu q4", TermOp::SwiGlu, QType::Q4_G64_FP16, 34816, 5120, {}, {P::A16Only, P::A16ColumnInvariant});
+    split("split swiglu q4 w4a8", TermOp::SwiGlu, QType::Q4_G64_FP16, 34816, 5120, {}, {P::A16Only},
+          ops::LinearRoutes::Q4W4A8);
+    split("split down q5", TermOp::LinearAdd, QType::Q5_G64_FP16, 5120, 17408, {}, {P::A16Only, P::A16ColumnInvariant});
+    split("split down q5 ksplit", TermOp::LinearAdd, QType::Q5_G64_FP16, 5120, 17408, {}, {P::A16Only},
+          ops::LinearRoutes::Q5KSplit);
     return failures == 0 ? 0 : 1;
 }

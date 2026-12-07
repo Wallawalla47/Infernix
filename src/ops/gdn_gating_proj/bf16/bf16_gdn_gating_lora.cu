@@ -7,7 +7,9 @@
 // are added in order. A warp then adds its fragment's term (the chain over the rank, B's rows as the A operand and U's
 // column as the B operand, as every projection kernel runs it) and applies the gates: g = -exp(A_log) softplus(a +
 // dt_bias), beta = sigmoid(b). Prompts take a CTA a tile over 64 columns, its eight warps the eighths (shared memory);
-// decode and short verification a CTA an eighth, a tile's eighths one cluster (distributed shared memory).
+// decode and short verification a CTA an eighth, a tile's eighths one cluster (distributed shared memory). A two-part B
+// (LoraAddend::split, the Gated DeltaNet input site's when a loop update and a --lora adapter share it) runs its own
+// instances, the same chain over B's columns read from its two arrays.
 
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h"
 
@@ -35,10 +37,10 @@ constexpr int kSlice    = kHidden / kWarps; // 640 values a warp
 constexpr int kSteps    = kSlice / 16;      // 40 k-steps
 static_assert(kHeads % 16 == 0 && kHidden % (kWarps * 16) == 0);
 
-template <int Columns>
+template <int Columns, class P>
 __global__ __launch_bounds__(kWarps * 32) void bf16_gdn_gating_lora_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
-    const __nv_bfloat16* __restrict__ b_weight, const LoraDeviceAddend lora, const float* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ b_weight, const P lora, const float* __restrict__ A_log,
     const float* __restrict__ dt_bias, float* __restrict__ g, float* __restrict__ beta, int tokens) {
     constexpr int kTiles = Columns / 8; // n8 column tiles
     __shared__ float part[kWarps][16][Columns];
@@ -95,15 +97,31 @@ __global__ __launch_bounds__(kWarps * 32) void bf16_gdn_gating_lora_kernel(
     if (u_offset >= 0) {
         const int column           = t0 + warp * 8 + gi;
         const bool live            = column < tokens;
-        const __nv_bfloat16* b_lo  = lora.b + static_cast<std::int64_t>(n0 + gi) * lora.rank + 2 * q;
-        const __nv_bfloat16* b_hi  = b_lo + static_cast<std::int64_t>(8) * lora.rank;
-        const __nv_bfloat16* u_col = lora.u + static_cast<std::int64_t>(live ? column : 0) * lora.u_rows + u_offset + 2 * q;
-        for (int ks = 0; ks < lora.rank / 16; ++ks) {
-            const unsigned a0 = lora_load_pair(b_lo + ks * 16), a1 = lora_load_pair(b_hi + ks * 16);
-            const unsigned a2 = lora_load_pair(b_lo + ks * 16 + 8), a3 = lora_load_pair(b_hi + ks * 16 + 8);
-            const unsigned b0 = live ? lora_load_pair(u_col + ks * 16) : 0U;
-            const unsigned b1 = live ? lora_load_pair(u_col + ks * 16 + 8) : 0U;
-            mma_bf16(term[0], term[1], term[2], term[3], a0, a1, a2, a3, b0, b1);
+        if constexpr (kLoraSplit<P>) {
+            const LoraBRow<P> b_lo = lora_b_row(lora, n0 + gi), b_hi = lora_b_row(lora, n0 + gi + 8);
+            const __nv_bfloat16* u_col =
+                lora.u + static_cast<std::int64_t>(live ? column : 0) * lora.u_rows + u_offset + 2 * q;
+            for (int ks = 0; ks < lora.rank / 16; ++ks) {
+                const unsigned a0 = lora_load_pair(b_lo.at(ks * 16) + 2 * q);
+                const unsigned a1 = lora_load_pair(b_hi.at(ks * 16) + 2 * q);
+                const unsigned a2 = lora_load_pair(b_lo.at(ks * 16) + 8 + 2 * q);
+                const unsigned a3 = lora_load_pair(b_hi.at(ks * 16) + 8 + 2 * q);
+                const unsigned b0 = live ? lora_load_pair(u_col + ks * 16) : 0U;
+                const unsigned b1 = live ? lora_load_pair(u_col + ks * 16 + 8) : 0U;
+                mma_bf16(term[0], term[1], term[2], term[3], a0, a1, a2, a3, b0, b1);
+            }
+        } else {
+            const __nv_bfloat16* b_lo = lora.b + static_cast<std::int64_t>(n0 + gi) * lora.rank + 2 * q;
+            const __nv_bfloat16* b_hi = b_lo + static_cast<std::int64_t>(8) * lora.rank;
+            const __nv_bfloat16* u_col =
+                lora.u + static_cast<std::int64_t>(live ? column : 0) * lora.u_rows + u_offset + 2 * q;
+            for (int ks = 0; ks < lora.rank / 16; ++ks) {
+                const unsigned a0 = lora_load_pair(b_lo + ks * 16), a1 = lora_load_pair(b_hi + ks * 16);
+                const unsigned a2 = lora_load_pair(b_lo + ks * 16 + 8), a3 = lora_load_pair(b_hi + ks * 16 + 8);
+                const unsigned b0 = live ? lora_load_pair(u_col + ks * 16) : 0U;
+                const unsigned b1 = live ? lora_load_pair(u_col + ks * 16 + 8) : 0U;
+                mma_bf16(term[0], term[1], term[2], term[3], a0, a1, a2, a3, b0, b1);
+            }
         }
     }
 #pragma unroll
@@ -133,9 +151,10 @@ __global__ __launch_bounds__(kWarps * 32) void bf16_gdn_gating_lora_kernel(
 // register-loaded form waited on 40 dependent rounds of global loads: 6 us a call at decode).
 constexpr int kSliceStride = kSlice + 8;          // BF16 a staged row: 1,296 bytes (eight rows, eight distinct banks)
 constexpr int kTermStride  = kLoraMaxRank + 8;    // B's rows / U's columns of the term, up to the wide rank
+template <class P>
 __global__ __launch_bounds__(32) void bf16_gdn_gating_lora_split_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
-    const __nv_bfloat16* __restrict__ b_weight, const LoraDeviceAddend lora, const float* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ b_weight, const P lora, const float* __restrict__ A_log,
     const float* __restrict__ dt_bias, float* __restrict__ g, float* __restrict__ beta, int tokens) {
     constexpr int Columns = 8;
     __shared__ float part[16][Columns];
@@ -163,7 +182,7 @@ __global__ __launch_bounds__(32) void bf16_gdn_gating_lora_split_kernel(
     if (eighth == 0 && u_offset >= 0) {
         for (int i = lane; i < 16 * term_pieces; i += 32) {
             const int r = i / term_pieces, piece = i % term_pieces;
-            cp_async<16>(&b_s[r][piece * 8], lora.b + static_cast<std::int64_t>(n0 + r) * lora.rank + piece * 8);
+            cp_async<16>(&b_s[r][piece * 8], lora_b_row(lora, n0 + r).at(piece * 8));
         }
     }
     pdl::enter();
@@ -244,9 +263,10 @@ __global__ __launch_bounds__(32) void bf16_gdn_gating_lora_split_kernel(
     cluster.sync(); // no rank leaves while rank 0 reads its partial sums
 }
 
+template <class P>
 void launch_split(const Tensor& x, const Weight& a_weight, const Weight& b_weight, const LoraAddend& lora,
                   const Tensor& A_log, const Tensor& dt_bias, Tensor& g, Tensor& beta, cudaStream_t stream) {
-    constexpr auto kernel = bf16_gdn_gating_lora_split_kernel;
+    constexpr auto kernel = bf16_gdn_gating_lora_split_kernel<P>;
     const int tokens      = x.ne[1];
     cudaLaunchAttribute attributes[2]{};
     attributes[0].id               = cudaLaunchAttributeClusterDimension;
@@ -268,21 +288,21 @@ void launch_split(const Tensor& x, const Weight& a_weight, const Weight& b_weigh
     CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, static_cast<const __nv_bfloat16*>(x.data),
                                   static_cast<const __nv_bfloat16*>(a_weight.qdata),
                                   static_cast<const __nv_bfloat16*>(b_weight.qdata),
-                                  lora_device_addend<LoraDeviceAddend>(lora), static_cast<const float*>(A_log.data),
+                                  lora_device_addend<P>(lora), static_cast<const float*>(A_log.data),
                                   static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data),
                                   static_cast<float*>(beta.data), tokens));
 }
 
-template <int Columns>
+template <int Columns, class P>
 void launch_as(const Tensor& x, const Weight& a_weight, const Weight& b_weight, const LoraAddend& lora,
                const Tensor& A_log, const Tensor& dt_bias, Tensor& g, Tensor& beta, cudaStream_t stream) {
     const int tokens = x.ne[1];
     const dim3 grid(static_cast<unsigned>((tokens + Columns - 1) / Columns), static_cast<unsigned>(kRows / 16));
-    CUDA_CHECK(pdl::launch_consumer({grid, dim3(kWarps * 32), 0, stream}, bf16_gdn_gating_lora_kernel<Columns>,
+    CUDA_CHECK(pdl::launch_consumer({grid, dim3(kWarps * 32), 0, stream}, bf16_gdn_gating_lora_kernel<Columns, P>,
                                     static_cast<const __nv_bfloat16*>(x.data),
                                     static_cast<const __nv_bfloat16*>(a_weight.qdata),
                                     static_cast<const __nv_bfloat16*>(b_weight.qdata),
-                                    lora_device_addend<LoraDeviceAddend>(lora), static_cast<const float*>(A_log.data),
+                                    lora_device_addend<P>(lora), static_cast<const float*>(A_log.data),
                                     static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data),
                                     static_cast<float*>(beta.data), tokens));
 }
@@ -293,11 +313,18 @@ void bf16_gdn_gating_lora_launch(const Tensor& x, const Weight& a_weight, const 
                                  const LoraAddend& lora, const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
                                  Tensor& beta, cudaStream_t stream) {
     // A cluster a row tile's eighths of K for decode and short verification (48 CTAs a column tile), 64 columns a CTA
-    // for prompts (W read once per 64): the same arithmetic.
-    if (x.ne[1] <= 32) {
-        launch_split(x, a_weight, b_weight, lora, A_log, dt_bias, g, beta, stream);
+    // for prompts (W read once per 64): the same arithmetic. A two-part B runs its own instances.
+    const auto launch = [&]<class P>() {
+        if (x.ne[1] <= 32) {
+            launch_split<P>(x, a_weight, b_weight, lora, A_log, dt_bias, g, beta, stream);
+        } else {
+            launch_as<64, P>(x, a_weight, b_weight, lora, A_log, dt_bias, g, beta, stream);
+        }
+    };
+    if (lora_split(lora)) {
+        launch.template operator()<LoraDeviceAddendSplit>();
     } else {
-        launch_as<64>(x, a_weight, b_weight, lora, A_log, dt_bias, g, beta, stream);
+        launch.template operator()<LoraDeviceAddend>();
     }
 }
 

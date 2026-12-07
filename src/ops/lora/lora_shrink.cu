@@ -1322,7 +1322,13 @@ void lora_shrink(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStre
 
 LoraAddend lora_row_range(const LoraAddend& addend, std::int32_t first_row, std::int32_t rows) {
     LoraAddend out = addend;
-    out.b          = static_cast<const std::uint16_t*>(addend.b) + static_cast<std::int64_t>(first_row) * addend.rank;
+    if (addend.split > 0) {
+        out.b  = static_cast<const std::uint16_t*>(addend.b) + static_cast<std::int64_t>(first_row) * addend.split;
+        out.b2 = static_cast<const std::uint16_t*>(addend.b2) +
+                 static_cast<std::int64_t>(first_row) * (addend.rank - addend.split);
+    } else {
+        out.b = static_cast<const std::uint16_t*>(addend.b) + static_cast<std::int64_t>(first_row) * addend.rank;
+    }
     out.segments   = 0;
     out.segment    = {};
     for (int s = 0; s < addend.segments; ++s) {
@@ -1344,6 +1350,14 @@ void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, st
     }
     if (addend.rank <= 0 || addend.rank % 16 != 0 || addend.rank > kLoraMaxRank) {
         fail("the padded rank must be a positive multiple of 16 up to " + std::to_string(kLoraMaxRank));
+    }
+    if (addend.split != 0) {
+        if (addend.split < 0 || addend.split % 16 != 0 || addend.split >= addend.rank) {
+            fail("a two-part B's split must be a positive multiple of 16 below the padded rank");
+        }
+        if (addend.b2 == nullptr || reinterpret_cast<std::uintptr_t>(addend.b2) % 16 != 0) {
+            fail("a two-part B's second array must be given and 16-byte aligned");
+        }
     }
     if (addend.u_rows <= 0 || addend.u_rows % 8 != 0) { fail("U's rows must be a positive multiple of 8"); }
     if (tokens <= 0) { fail("no columns"); }

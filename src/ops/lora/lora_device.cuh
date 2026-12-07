@@ -60,6 +60,44 @@ struct LoraDeviceAddendWide : LoraDeviceAddend {
     static constexpr int kMaxRank = kLoraMaxRank;
 };
 
+// A two-part B (LoraAddend::split > 0, any padded rank up to kLoraMaxRank): B's columns [0, split) are b's rows of split
+// values, [split, rank) b2's rows of rank - split values. Its own instances, so the narrow and wide ones keep their code.
+// Every helper that reads B takes the class as a template parameter and reads B through lora_b_row.
+struct LoraDeviceAddendSplit : LoraDeviceAddendWide {
+    const __nv_bfloat16* b2 = nullptr; // [rows][rank - split]
+    std::int32_t split      = 0;       // multiple of 16
+};
+
+template <class P>
+inline constexpr bool kLoraSplit = std::is_same_v<P, LoraDeviceAddendSplit>;
+
+// One parent row of B, from which a helper reads the values at rank position k and the positions after it within k's
+// 16-value k-step (at(k) + j, the single-array instances' pointer arithmetic as it was): b's row of a single-array
+// class, b's and b2's rows of a split one.
+template <class P>
+struct LoraBRow {
+    const __nv_bfloat16* row;
+    __device__ __forceinline__ const __nv_bfloat16* at(int k) const { return row + k; }
+};
+template <>
+struct LoraBRow<LoraDeviceAddendSplit> {
+    const __nv_bfloat16* first;
+    const __nv_bfloat16* second;
+    int split;
+    __device__ __forceinline__ const __nv_bfloat16* at(int k) const {
+        return k < split ? first + k : second + (k - split);
+    }
+};
+template <class P>
+__device__ __forceinline__ LoraBRow<P> lora_b_row(const P& p, int row) {
+    if constexpr (kLoraSplit<P>) {
+        return {p.b + static_cast<std::int64_t>(row) * p.split, p.b2 + static_cast<std::int64_t>(row) * (p.rank - p.split),
+                p.split};
+    } else {
+        return {p.b + static_cast<std::int64_t>(row) * p.rank};
+    }
+}
+
 // The k-steps (16 values of the rank each) an instance's term operands hold.
 template <class P>
 inline constexpr int kLoraSteps = P::kMaxRank / 16;
@@ -82,7 +120,8 @@ __device__ __forceinline__ void with_lora_step_count(int steps, Body&& body) {
 template <class P, class Body>
 __device__ __forceinline__ void with_lora_steps(int steps, Body&& body) {
     constexpr int kMax = kLoraSteps<P>;
-    constexpr int kMin = kMax > kLoraNarrowRank / 16 ? kLoraNarrowRank / 16 + 1 : 1;
+    // A split class covers every padded rank: 1 .. kMax steps.
+    constexpr int kMin = kMax > kLoraNarrowRank / 16 && !kLoraSplit<P> ? kLoraNarrowRank / 16 + 1 : 1;
     with_lora_step_count<kMin, kMax>(steps, body);
 }
 
@@ -99,26 +138,34 @@ template <class P = LoraDeviceAddend>
         d.u_offset[i] = addend.segment[i].u_offset;
         d.scale[i]    = addend.segment[i].scale;
     }
+    if constexpr (kLoraSplit<P>) {
+        d.b2    = static_cast<const __nv_bfloat16*>(addend.b2);
+        d.split = addend.split;
+    }
     return d;
 }
 
 // Marks a projection kernel instantiated with the addend; kernels without it keep their code unchanged.
 struct LoraNone {};
 
-// Kernels that take their term as a parameter of their own (no epilogue type) take LoraNone, LoraDeviceAddend or
-// LoraDeviceAddendWide.
+// Kernels that take their term as a parameter of their own (no epilogue type) take LoraNone, LoraDeviceAddend,
+// LoraDeviceAddendWide or LoraDeviceAddendSplit.
 template <class L>
-inline constexpr bool kLoraTerm = std::is_same_v<L, LoraDeviceAddend> || std::is_same_v<L, LoraDeviceAddendWide>;
+inline constexpr bool kLoraTerm = std::is_same_v<L, LoraDeviceAddend> || std::is_same_v<L, LoraDeviceAddendWide> ||
+                                  std::is_same_v<L, LoraDeviceAddendSplit>;
 
-// Whether a term of this padded rank runs the narrow instances.
+// Whether a term runs the split instances (a two-part B), else whether its padded rank runs the narrow ones.
+[[nodiscard]] inline bool lora_split(const LoraAddend& addend) { return addend.split > 0; }
 [[nodiscard]] inline bool lora_narrow(const LoraAddend& addend) { return addend.rank <= kLoraNarrowRank; }
 
 // Calls launch(term) with LoraNone, or with the device form of `lora` (from column `first_column`: a token slice's)
-// of its rank's class.
+// of its class.
 template <class Launch>
 void with_lora_term(const LoraAddend* lora, std::int32_t first_column, Launch&& launch) {
     if (lora == nullptr || !lora->present()) {
         launch(LoraNone{});
+    } else if (lora_split(*lora)) {
+        launch(lora_device_addend<LoraDeviceAddendSplit>(lora_columns_from(*lora, first_column)));
     } else if (lora_narrow(*lora)) {
         launch(lora_device_addend<LoraDeviceAddend>(lora_columns_from(*lora, first_column)));
     } else {
@@ -240,8 +287,7 @@ __device__ __forceinline__ void lora_stage_warp_b(const P& p, const int (&rows)[
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
         if (lane < pieces && rows[r] >= 0) {
-            cp_async<16>(&stage.b[0][0] + r * stride + lane * 16,
-                         p.b + static_cast<std::int64_t>(rows[r]) * p.rank + lane * 8);
+            cp_async<16>(&stage.b[0][0] + r * stride + lane * 16, lora_b_row(p, rows[r]).at(lane * 8));
         }
     }
     cp_commit();
@@ -385,17 +431,41 @@ __device__ __forceinline__ void lora_add_rows_tile(const P& p, float (&acc)[MM][
             const int uo  = p.offset_of(seg);
             if (uo < 0) { continue; }
             const bool use_lo = half == 0, use_hi = half == 1 || shared;
-            const __nv_bfloat16* b_lo = p.b + static_cast<std::int64_t>(row_lo) * p.rank;
-            const __nv_bfloat16* b_hi = p.b + static_cast<std::int64_t>(row_hi) * p.rank;
             unsigned a[kLoraMaxSteps][4];
+            if constexpr (kLoraSplit<P>) {
+                // Two sweeps, b's k-steps and then b2's, so one part's row pointers are live at a time (as many
+                // registers as the wide instance's single array, and so its occupancy).
+                const int first_steps = p.split >> 4;
+                const auto sweep      = [&](const __nv_bfloat16* lo, const __nv_bfloat16* hi, int from, int to,
+                                       int column0) {
 #pragma unroll
-            for (int ks = 0; ks < kLoraMaxSteps; ++ks) {
-                if (ks < steps) {
-                    const int k = ks * 16 + 2 * q;
-                    a[ks][0]    = use_lo ? lora_load_pair(b_lo + k) : 0U;
-                    a[ks][1]    = use_hi ? lora_load_pair(b_hi + k) : 0U;
-                    a[ks][2]    = use_lo ? lora_load_pair(b_lo + k + 8) : 0U;
-                    a[ks][3]    = use_hi ? lora_load_pair(b_hi + k + 8) : 0U;
+                    for (int ks = 0; ks < kLoraMaxSteps; ++ks) {
+                        if (ks >= from && ks < to) {
+                            const int k = ks * 16 - column0;
+                            a[ks][0]    = use_lo ? lora_load_pair(lo + k) : 0U;
+                            a[ks][1]    = use_hi ? lora_load_pair(hi + k) : 0U;
+                            a[ks][2]    = use_lo ? lora_load_pair(lo + k + 8) : 0U;
+                            a[ks][3]    = use_hi ? lora_load_pair(hi + k + 8) : 0U;
+                        }
+                    }
+                };
+                sweep(p.b + static_cast<std::int64_t>(row_lo) * p.split + 2 * q,
+                      p.b + static_cast<std::int64_t>(row_hi) * p.split + 2 * q, 0, first_steps, 0);
+                const int second = p.rank - p.split;
+                sweep(p.b2 + static_cast<std::int64_t>(row_lo) * second + 2 * q,
+                      p.b2 + static_cast<std::int64_t>(row_hi) * second + 2 * q, first_steps, steps, p.split);
+            } else {
+                const LoraBRow<P> b_lo = lora_b_row(p, row_lo);
+                const LoraBRow<P> b_hi = lora_b_row(p, row_hi);
+#pragma unroll
+                for (int ks = 0; ks < kLoraMaxSteps; ++ks) {
+                    if (ks < steps) {
+                        const int k = ks * 16 + 2 * q;
+                        a[ks][0]    = use_lo ? lora_load_pair(b_lo.at(k)) : 0U;
+                        a[ks][1]    = use_hi ? lora_load_pair(b_hi.at(k)) : 0U;
+                        a[ks][2]    = use_lo ? lora_load_pair(b_lo.at(k) + 8) : 0U;
+                        a[ks][3]    = use_hi ? lora_load_pair(b_hi.at(k) + 8) : 0U;
+                    }
                 }
             }
             const float scale = p.scale_of(seg);
@@ -445,13 +515,13 @@ __device__ __forceinline__ LoraTokensColumn<P> lora_tokens_column(const P& p, in
     const int seg = p.segment_of(row0);
     column.uo     = p.offset_of(seg);
     if (column.uo < 0) { return column; }
-    column.scale             = p.scale_of(seg);
-    const __nv_bfloat16* b_g = p.b + static_cast<std::int64_t>(row_g) * p.rank;
+    column.scale          = p.scale_of(seg);
+    const LoraBRow<P> b_g = lora_b_row(p, row_g);
 #pragma unroll
     for (int ks = 0; ks < kLoraMaxSteps; ++ks) {
         if (ks < steps) {
-            column.b[ks][0] = lora_load_pair(b_g + ks * 16 + 2 * q);
-            column.b[ks][1] = lora_load_pair(b_g + ks * 16 + 8 + 2 * q);
+            column.b[ks][0] = lora_load_pair(b_g.at(ks * 16) + 2 * q);
+            column.b[ks][1] = lora_load_pair(b_g.at(ks * 16) + 8 + 2 * q);
         }
     }
     return column;
@@ -496,13 +566,13 @@ __device__ __forceinline__ void lora_add_tokens_tile(const P& p, float (&acc)[MT
         const int uo  = p.offset_of(seg);
         if (uo < 0) { continue; }
         const float scale         = p.scale_of(seg);
-        const __nv_bfloat16* b_g = p.b + static_cast<std::int64_t>(row_of(mr, g)) * p.rank;
+        const LoraBRow<P> b_g     = lora_b_row(p, row_of(mr, g));
         unsigned b[kLoraMaxSteps][2];
 #pragma unroll
         for (int ks = 0; ks < kLoraMaxSteps; ++ks) {
             if (ks < steps) {
-                b[ks][0] = lora_load_pair(b_g + ks * 16 + 2 * q);
-                b[ks][1] = lora_load_pair(b_g + ks * 16 + 8 + 2 * q);
+                b[ks][0] = lora_load_pair(b_g.at(ks * 16) + 2 * q);
+                b[ks][1] = lora_load_pair(b_g.at(ks * 16) + 8 + 2 * q);
             }
         }
 #pragma unroll
@@ -568,7 +638,7 @@ __device__ __forceinline__ void lora_add_rows_tile_staged(const P& p, float (&ac
     for (int i = thread; i < BlockRows * kPieces; i += threads) {
         const int row = i >> kPieceBits, piece = i & (kPieces - 1);
         if (piece < pieces) {
-            cp_async<16>(b_s + row * stride + piece * 16, p.b + static_cast<std::int64_t>(cta_row(row)) * p.rank + piece * 8);
+            cp_async<16>(b_s + row * stride + piece * 16, lora_b_row(p, cta_row(row)).at(piece * 8));
         }
     }
     // ldmatrix lane roles: B's rows (the A operand) x4 = rows 0-7 / 8-15 at piece 2ks, then at 2ks + 1; U's tokens (the
@@ -691,7 +761,7 @@ __device__ __forceinline__ void lora_add_tokens_tile_group_staged(const P& p, fl
     for (int i = thread; i < BlockRows * kPieces; i += kThreads) {
         const int row = i >> kPieceBits, piece = i & (kPieces - 1);
         if (piece < pieces) {
-            cp_async<16>(b_s + row * stride + piece * 16, p.b + static_cast<std::int64_t>(cta_row(row)) * p.rank + piece * 8);
+            cp_async<16>(b_s + row * stride + piece * 16, lora_b_row(p, cta_row(row)).at(piece * 8));
         }
     }
     // The segments the group's row fragments touch (every warp of a token group has the same row-fragment segments:
@@ -978,7 +1048,7 @@ __device__ __forceinline__ void lora_add_tokens_tile_staged_halves(const P& p, f
         const int row = i >> kPieceBits, piece = i & (kPieces - 1);
         if (piece < pieces) {
             cp_async<16>(b_s + row * stride + piece * 16,
-                         p.b + static_cast<std::int64_t>(cta_row(row)) * p.rank + piece * 8);
+                         lora_b_row(p, cta_row(row)).at(piece * 8));
         }
     }
     bool first = true;
@@ -1063,7 +1133,7 @@ __device__ __forceinline__ void lora_add_tokens_tile_staged_swizzled(const P& p,
         const int row = i >> kPieceBits, piece = i & (kPieces - 1);
         if (piece < pieces) {
             cp_async<16>(b_s + row * kRowBytes + (piece ^ (row & 7)) * 16,
-                         p.b + static_cast<std::int64_t>(cta_row(row)) * p.rank + piece * 8);
+                         lora_b_row(p, cta_row(row)).at(piece * 8));
         }
     }
     bool first = true;
@@ -1162,7 +1232,7 @@ __device__ __forceinline__ void lora_add_tokens_tile_staged(const P& p, float (&
         const int row = i >> kPieceBits, piece = i & (kPieces - 1);
         if (piece < pieces) {
             cp_async<16>(b_s + row * stride + piece * 16,
-                         p.b + static_cast<std::int64_t>(cta_row(row)) * p.rank + piece * 8);
+                         lora_b_row(p, cta_row(row)).at(piece * 8));
         }
     }
     // ldmatrix lane roles: U (the A operand) x4 = rows 0-7 / 8-15 at piece 2ks, then at 2ks + 1; B x4 = two k-steps
@@ -1322,14 +1392,17 @@ __device__ __forceinline__ void lora_finish_store_rows_tile(const Epilogue& epil
 
 // L2 prefetch of a warp's B rows rows[0..Rows) (lane i takes row i) and of U's columns [token0, token0 + tokens):
 // issued before a streaming main loop, so the term's loads after it hit L2.
-template <int Rows>
-__device__ __forceinline__ void lora_prefetch_warp(const LoraDeviceAddend& p, const int (&rows)[Rows], int token0,
+template <int Rows, class P>
+__device__ __forceinline__ void lora_prefetch_warp(const P& p, const int (&rows)[Rows], int token0,
                                                    int tokens) {
     const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
         if (lane == r % 32 && rows[r] >= 0) {
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p.b + static_cast<std::int64_t>(rows[r]) * p.rank));
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(lora_b_row(p, rows[r]).at(0)));
+            if constexpr (kLoraSplit<P>) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(lora_b_row(p, rows[r]).at(p.split)));
+            }
         }
     }
     const std::int64_t bytes = static_cast<std::int64_t>(tokens) * p.u_rows * 2;
@@ -1341,11 +1414,14 @@ __device__ __forceinline__ void lora_prefetch_warp(const LoraDeviceAddend& p, co
 
 // L2 prefetch, by `threads` threads from `thread`, of the B rows row_of(i) for i < count and of U's columns
 // [token0, token0 + tokens): a tile kernel's term, issued before its main loop.
-template <class RowOf>
-__device__ __forceinline__ void lora_prefetch_tile(const LoraDeviceAddend& p, int count, RowOf row_of, int token0,
+template <class P, class RowOf>
+__device__ __forceinline__ void lora_prefetch_tile(const P& p, int count, RowOf row_of, int token0,
                                                    int tokens, int thread, int threads) {
     for (int i = thread; i < count; i += threads) {
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(p.b + static_cast<std::int64_t>(row_of(i)) * p.rank));
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(lora_b_row(p, row_of(i)).at(0)));
+        if constexpr (kLoraSplit<P>) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(lora_b_row(p, row_of(i)).at(p.split)));
+        }
     }
     if (tokens <= 0) { return; }
     const std::int64_t bytes = static_cast<std::int64_t>(tokens) * p.u_rows * 2;
@@ -1362,7 +1438,8 @@ __device__ __forceinline__ void lora_prefetch_tile(const LoraDeviceAddend& p, in
 // exactly rounded value (an accumulator, an explicitly rounded product), or to the epilogue's result where the
 // kernel hands it a product the residual's add may fuse (lora_finish_rows_tile, lora_epilogue_apply), so that the
 // adapter instance's arithmetic is the kernel's own. Every other instantiation is the kernel as it was. A narrow
-// adapter's (LoraEpilogue) and a wide one's (LoraEpilogueWide) are separate instances.
+// adapter's (LoraEpilogue), a wide one's (LoraEpilogueWide) and a two-part B's (LoraEpilogueSplit) are separate
+// instances.
 template <class Inner>
 struct LoraEpilogue : Inner {
     LoraDeviceAddend lora;
@@ -1371,6 +1448,10 @@ template <class Inner>
 struct LoraEpilogueWide : Inner {
     LoraDeviceAddendWide lora;
 };
+template <class Inner>
+struct LoraEpilogueSplit : Inner {
+    LoraDeviceAddendSplit lora;
+};
 
 template <class E>
 inline constexpr bool kLoraEpilogue = false;
@@ -1378,6 +1459,8 @@ template <class Inner>
 inline constexpr bool kLoraEpilogue<LoraEpilogue<Inner>> = true;
 template <class Inner>
 inline constexpr bool kLoraEpilogue<LoraEpilogueWide<Inner>> = true;
+template <class Inner>
+inline constexpr bool kLoraEpilogue<LoraEpilogueSplit<Inner>> = true;
 
 // The rank an instance's staged term operands are sized for (LoraWarpStage): its addend class's, for an epilogue or a
 // term type (kLoraNarrowRank for every other instance, whose stage is never used).
@@ -1387,6 +1470,10 @@ template <class Inner>
 inline constexpr int kLoraStageRank<LoraEpilogueWide<Inner>> = kLoraMaxRank;
 template <>
 inline constexpr int kLoraStageRank<LoraDeviceAddendWide> = kLoraMaxRank;
+template <class Inner>
+inline constexpr int kLoraStageRank<LoraEpilogueSplit<Inner>> = kLoraMaxRank;
+template <>
+inline constexpr int kLoraStageRank<LoraDeviceAddendSplit> = kLoraMaxRank;
 
 // The blocks-per-SM bound of a register-capped kernel's adapter instance: the largest bound at most `blocks` whose
 // register cap (65,536 registers an SM, allocated by 8) is at least `extra` above `blocks`' own (the term's operands
@@ -1410,6 +1497,8 @@ template <class Inner, class Launch>
 void with_lora_epilogue(const LoraAddend* lora, const Inner& inner, Launch&& launch) {
     if (lora == nullptr || !lora->present()) {
         launch(inner);
+    } else if (lora_split(*lora)) {
+        launch(LoraEpilogueSplit<Inner>{inner, lora_device_addend<LoraDeviceAddendSplit>(*lora)});
     } else if (lora_narrow(*lora)) {
         launch(LoraEpilogue<Inner>{inner, lora_device_addend<LoraDeviceAddend>(*lora)});
     } else {

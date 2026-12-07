@@ -5,8 +5,9 @@
 // that launch the same tiles without an adapter, so those units' kernels compile as they did before the adapter
 // existed: beside their adapter instances the K=6144 output projection's tile and two 5,120-input tiles compiled to
 // other schedules (2026-11-21, SASS against the same sources without the adapter). nvfp4_a16_mma_lora.cu holds the
-// narrow adapters' instances (LoraEpilogue), nvfp4_a16_mma_lora_wide.cu the wide ones' (LoraEpilogueWide); each tile a
-// projection launches is instantiated in both, and a missing one fails at link time.
+// narrow adapters' instances (LoraEpilogue), nvfp4_a16_mma_lora_wide.cu the wide ones' (LoraEpilogueWide),
+// nvfp4_a16_mma_lora_split.cu the two-part B ones' (LoraEpilogueSplit); each tile a projection launches is
+// instantiated in all three, and a missing one fails at link time.
 
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_output.cuh"
 #include "ops/linear/common/epilogue.cuh"

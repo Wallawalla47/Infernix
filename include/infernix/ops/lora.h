@@ -70,6 +70,11 @@ struct LoraSegment {
  * The low-rank term of one adapted parent weight. B is BF16 [parent rows, rank] row-major (rank fastest), in the
  * parent's physical row order; U is the lora_shrink output of the parent's input (BF16 [u rows, T], the Op's T).
  * Segments cover the parent's rows in order, at most four; every segment boundary is a multiple of 16.
+ *
+ * A two-part B (split > 0, a multiple of 16 below rank) holds B's columns [0, split) in `b` ([parent rows, split]) and
+ * [split, rank) in `b2` ([parent rows, rank - split]), so one part can be shared by several terms (a loop adapter's
+ * per-visit updates beside a LoRA adapter's columns, the same on every visit). The term is the same chain over the same
+ * values: the same bits as B in one array. It runs instances of its own; split 0 runs the others unchanged.
  */
 struct LoraAddend {
     const void* b      = nullptr;
@@ -78,6 +83,8 @@ struct LoraAddend {
     std::int32_t u_rows = 0; // U's rows (its column stride)
     std::int32_t segments = 0;
     std::array<LoraSegment, 4> segment{};
+    const void* b2     = nullptr;
+    std::int32_t split = 0;
 
     [[nodiscard]] bool present() const noexcept { return b != nullptr; }
 };
@@ -101,7 +108,7 @@ void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, st
 }
 
 // The term of a parent made of `addend`'s rows [first_row, first_row + rows) (each part of a two-parent projection):
-// B starts at first_row and the segments are clipped to the range and shifted.
+// B (both parts of a two-part B) starts at first_row and the segments are clipped to the range and shifted.
 [[nodiscard]] LoraAddend lora_row_range(const LoraAddend& addend, std::int32_t first_row, std::int32_t rows);
 
 } // namespace infernix::ops

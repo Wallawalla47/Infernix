@@ -36,7 +36,11 @@ void q4_lora_dispatch_as(const Tensor& x, const Weight& w, Tensor& out, const Ep
 } // namespace
 
 void q4_lora_dispatch(const Tensor& x, const Weight& w, Tensor& out, const LoraAddend& lora, cudaStream_t stream) {
-    if (lora_narrow(lora)) {
+    if (lora_split(lora)) {
+        q4_lora_dispatch_as(
+            x, w, out, LoraEpilogueSplit<LinearIdentityEpilogue>{{}, lora_device_addend<LoraDeviceAddendSplit>(lora)},
+            stream);
+    } else if (lora_narrow(lora)) {
         q4_lora_dispatch_as(x, w, out,
                             LoraEpilogue<LinearIdentityEpilogue>{{}, lora_device_addend<LoraDeviceAddend>(lora)}, stream);
     } else {

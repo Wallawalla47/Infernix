@@ -34,10 +34,14 @@ std::uint16_t bf16_rn(float value) {
 // One site's factor regions in the device buffer, in elements: A at `a` ([a_rows, K]), B at `b` ([parent rows,
 // rank]); `rank` is the site's padded rank (the largest of its modules', rounded up to 16) and each stacked module's
 // U rows start at a multiple of it. A region marked fresh is the first of its contents: that site uploads it.
+// A site whose modules hold both a loop update's and a --lora adapter's parts has a two-part B
+// (ops::LoraAddend::split): the update's columns [0, split) at `b` ([parent rows, split]), the adapter's at `b2`
+// ([parent rows, rank - split]), which the visits of one stored layer share (the adapter's A rows from row `split` of
+// each module's block).
 struct SiteLayout {
-    std::uint64_t a = 0, b = 0; // element offsets
-    std::int32_t a_rows = 0, rank = 0;
-    bool a_fresh = false, b_fresh = false;
+    std::uint64_t a = 0, b = 0, b2 = 0; // element offsets
+    std::int32_t a_rows = 0, rank = 0, split = 0;
+    bool a_fresh = false, b_fresh = false, b2_fresh = false;
 };
 
 // The factor buffer's layout. A region is reserved under a key naming what fills it (the site's form and rank, and
@@ -63,24 +67,94 @@ private:
     std::uint64_t size_ = 0;
 };
 
-// Writes rows [0, rank) of `binding`'s module `index`'s A ([rank, in]) as rows `row0 ..` of the [*, in] region at
-// `region`, the padded rows staying zero.
-void put_a(std::uint16_t* region, std::uint64_t row0, const LoraBinding& binding, std::size_t index) {
-    const auto& m              = binding.module(index);
-    const std::vector<float> a = binding.read_a(index);
-    std::uint16_t* out         = region + row0 * m.in;
-    for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(m.rank) * m.in; ++i) { out[i] = bf16_rn(a[i]); }
+// One part of a module's factors (LoraPart): a module read from its binding's file alone is one part, the loop
+// update's (lora false) with the binding's rank scales.
+struct FactorPart {
+    const artifact::SafetensorsFile* file = nullptr;
+    const std::string* a_tensor           = nullptr;
+    const std::string* b_tensor           = nullptr;
+    std::uint32_t rank = 0, offset = 0;
+    const std::vector<float>* scales = nullptr;
+    float factor                     = 1.0F;
+    bool lora                        = false;
+};
+
+std::vector<FactorPart> parts_of(const LoraBinding& binding, std::size_t index) {
+    static const std::vector<float> none;
+    std::vector<FactorPart> out;
+    if (index < binding.parts.size() && !binding.parts[index].empty()) {
+        for (const LoraPart& part : binding.parts[index]) {
+            out.push_back({part.file.get(), &part.a_tensor, &part.b_tensor, part.rank, part.offset, &part.b_rank_scale,
+                           part.b_factor, part.lora});
+        }
+    } else {
+        const auto& m = binding.module(index);
+        out.push_back({binding.file.get(), &m.a_tensor, &m.b_tensor, m.rank, 0,
+                       index < binding.b_rank_scales.size() ? &binding.b_rank_scales[index] : &none, 1.0F, false});
+    }
+    return out;
 }
 
-// Writes `binding`'s module `index`'s B ([out, rank]) rows: destination row dst(src) of the [*, r] region at `region`
-// for each source row.
+// The rank positions a region holds: B in one array (every part at its offset), or a two-part B's first array (the
+// loop update's parts) or second (the --lora adapter's), each part from position 0 of its array.
+enum class Parts { All, Loop, Lora };
+
+[[nodiscard]] bool holds(Parts which, const FactorPart& part) {
+    return which == Parts::All || (which == Parts::Lora) == part.lora;
+}
+
+// Writes `binding`'s module `index`'s A ([rank, in]) as rows `row0 ..` of the [*, in] region at `region`, the padded
+// rows staying zero: its rows [0, rank) (split 0), or in a two-part B's site the loop update's part from row0 and the
+// --lora adapter's from row0 + split.
+void put_a(std::uint16_t* region, std::uint64_t row0, const LoraBinding& binding, std::size_t index,
+           std::uint32_t split = 0) {
+    const auto& m = binding.module(index);
+    if (split == 0) {
+        const std::vector<float> a = binding.read_a(index);
+        std::uint16_t* out         = region + row0 * m.in;
+        for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(m.rank) * m.in; ++i) { out[i] = bf16_rn(a[i]); }
+        return;
+    }
+    for (const FactorPart& part : parts_of(binding, index)) {
+        const std::vector<float> rows = part.file->read_f32(*part.a_tensor);
+        if (rows.size() != static_cast<std::size_t>(part.rank) * m.in) {
+            throw std::logic_error("--lora: a part's lora_A does not fit module " + m.module);
+        }
+        std::uint16_t* out = region + (row0 + (part.lora ? split : 0)) * m.in;
+        for (std::size_t i = 0; i < rows.size(); ++i) { out[i] = bf16_rn(rows[i]); }
+    }
+}
+
+// Writes `binding`'s module `index`'s B rows: destination row dst(src) of the [*, r] region at `region` for each source
+// row, with the rank positions `which` names (a part's B column j multiplied by its scale j and its factor in FP32
+// before the BF16 rounding, as LoraBinding::read_b).
 template <class Map>
-void put_b(std::uint16_t* region, std::uint32_t r, const LoraBinding& binding, std::size_t index, Map dst) {
-    const auto& m              = binding.module(index);
-    const std::vector<float> b = binding.read_b(index);
-    for (std::uint64_t row = 0; row < m.out; ++row) {
-        std::uint16_t* out = region + dst(row) * r;
-        for (std::uint32_t j = 0; j < m.rank; ++j) { out[j] = bf16_rn(b[row * m.rank + j]); }
+void put_b(std::uint16_t* region, std::uint32_t r, Parts which, const LoraBinding& binding, std::size_t index,
+           Map dst) {
+    const auto& m = binding.module(index);
+    if (which == Parts::All) {
+        const std::vector<float> b = binding.read_b(index);
+        for (std::uint64_t row = 0; row < m.out; ++row) {
+            std::uint16_t* out = region + dst(row) * r;
+            for (std::uint32_t j = 0; j < m.rank; ++j) { out[j] = bf16_rn(b[row * m.rank + j]); }
+        }
+        return;
+    }
+    for (const FactorPart& part : parts_of(binding, index)) {
+        if (!holds(which, part)) { continue; }
+        const std::vector<float> columns = part.file->read_f32(*part.b_tensor);
+        const std::vector<float>& scales = *part.scales;
+        if (columns.size() != m.out * part.rank || (!scales.empty() && scales.size() != part.rank)) {
+            throw std::logic_error("--lora: a part's lora_B does not fit module " + m.module);
+        }
+        for (std::uint64_t row = 0; row < m.out; ++row) {
+            std::uint16_t* out = region + dst(row) * r;
+            for (std::uint32_t j = 0; j < part.rank; ++j) {
+                float value = columns[row * part.rank + j];
+                if (!scales.empty()) { value *= scales[j]; }
+                out[j] = bf16_rn(value * part.factor);
+            }
+        }
     }
 }
 
@@ -89,37 +163,35 @@ void append_value(std::string& key, const T& value) {
     key.append(reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-// What `binding`'s module `index`'s A (or B, with its folded scales) is read from, into a region key: per part its
-// file, tensor, rank and offset (a module read from the binding's file alone as one part), so a module of a merged
-// binding and the same module alone in another give the same key.
-void append_factor(std::string& key, const LoraBinding& binding, std::size_t index, bool b) {
+// A part's source into a region key: its file, tensor, rank and offset, and for B its folded scales.
+void append_part(std::string& key, const FactorPart& part, std::uint32_t offset, bool b) {
+    append_value(key, static_cast<const void*>(part.file));
+    key += b ? *part.b_tensor : *part.a_tensor;
+    key += '\0';
+    append_value(key, part.rank);
+    append_value(key, offset);
+    if (b) {
+        append_value(key, part.scales->size());
+        key.append(reinterpret_cast<const char*>(part.scales->data()), part.scales->size() * sizeof(float));
+        append_value(key, part.factor);
+    }
+}
+
+// What `binding`'s module `index`'s A (or B, with its folded scales) holds, into a region key: its rank and shape,
+// then per part (those `which` names) its source. A module of a merged binding and the same module alone in another
+// give the same key, and so does a two-part B's --lora array and the adapter's module alone (each part from offset 0).
+void append_factor(std::string& key, const LoraBinding& binding, std::size_t index, bool b, Parts which = Parts::All) {
     const auto& m = binding.module(index);
-    append_value(key, m.rank);
+    const std::vector<FactorPart> parts = parts_of(binding, index);
+    std::uint32_t rank = which == Parts::All ? m.rank : 0;
+    for (const FactorPart& part : parts) {
+        if (which != Parts::All && holds(which, part)) { rank = std::max(rank, part.rank); }
+    }
+    append_value(key, rank);
     append_value(key, m.in);
     append_value(key, m.out);
-    const auto append_part = [&](const void* file, const std::string& a_tensor, const std::string& b_tensor,
-                                 std::uint32_t rank, std::uint32_t offset, const std::vector<float>& scales,
-                                 float factor) {
-        append_value(key, file);
-        key += b ? b_tensor : a_tensor;
-        key += '\0';
-        append_value(key, rank);
-        append_value(key, offset);
-        if (b) {
-            append_value(key, scales.size());
-            key.append(reinterpret_cast<const char*>(scales.data()), scales.size() * sizeof(float));
-            append_value(key, factor);
-        }
-    };
-    if (index < binding.parts.size() && !binding.parts[index].empty()) {
-        for (const LoraPart& part : binding.parts[index]) {
-            append_part(part.file.get(), part.a_tensor, part.b_tensor, part.rank, part.offset, part.b_rank_scale,
-                        part.b_factor);
-        }
-    } else {
-        static const std::vector<float> none;
-        append_part(binding.file.get(), m.a_tensor, m.b_tensor, m.rank, 0,
-                    index < binding.b_rank_scales.size() ? binding.b_rank_scales[index] : none, 1.0F);
+    for (const FactorPart& part : parts) {
+        if (holds(which, part)) { append_part(key, part, which == Parts::All ? part.offset : 0, b); }
     }
 }
 
@@ -421,16 +493,26 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
     const std::int64_t gdn_hv = config.gdn ? static_cast<std::int64_t>(config.gdn->linear_num_value_heads) : 0;
     using Stacked = std::pair<const std::optional<std::size_t>*, std::int32_t*>;
     // One site of `binding`: its modules stacked in U order (each present one's U offset set), over an input of `k`
-    // values into a parent of `parent_rows` rows, under the site form `kind`.
+    // values into a parent of `parent_rows` rows, under the site form `kind`. A site holding both a loop update's and a
+    // --lora adapter's parts has a two-part B: the update's columns padded to `split`, the adapter's after them.
     const auto plan_site = [&](const LoraBinding& binding, char kind, std::initializer_list<Stacked> stacked,
                                std::uint64_t k, std::uint64_t parent_rows) {
-        std::uint32_t rank = 0;
+        std::uint32_t rank = 0, loop_rank = 0, lora_rank = 0;
         for (const auto& [module, offset] : stacked) {
-            if (*module) { rank = std::max(rank, (binding.module(**module).rank + 15U) / 16U * 16U); }
+            if (!*module) { continue; }
+            rank = std::max(rank, (binding.module(**module).rank + 15U) / 16U * 16U);
+            for (const FactorPart& part : parts_of(binding, **module)) {
+                (part.lora ? lora_rank : loop_rank) = std::max(part.lora ? lora_rank : loop_rank, part.rank);
+            }
         }
-        std::string a_key{'A', kind}, b_key{'B', kind};
+        const bool two_part = loop_rank > 0 && lora_rank > 0;
+        const std::uint32_t split = two_part ? (loop_rank + 15U) / 16U * 16U : 0;
+        if (two_part) { rank = split + (lora_rank + 15U) / 16U * 16U; }
+        std::string a_key{'A', kind}, b_key{'B', kind}, b2_key{'B', kind};
         append_value(a_key, rank);
-        append_value(b_key, rank);
+        append_value(a_key, split);
+        append_value(b_key, two_part ? split : rank);
+        append_value(b2_key, rank - split);
         std::int32_t rows = 0;
         char position     = '0';
         for (const auto& [module, offset] : stacked) {
@@ -441,17 +523,25 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
             a_key += position;
             append_factor(a_key, binding, **module, false);
             b_key += position;
-            append_factor(b_key, binding, **module, true);
+            append_factor(b_key, binding, **module, true, two_part ? Parts::Loop : Parts::All);
+            b2_key += position;
+            append_factor(b2_key, binding, **module, true, Parts::Lora);
         }
         SiteLayout site;
-        site.rank                  = static_cast<std::int32_t>(rank);
-        site.a_rows                = rows;
-        const Packer::Region a     = packer.reserve(a_key, static_cast<std::uint64_t>(rows) * k);
-        const Packer::Region b     = packer.reserve(b_key, parent_rows * rank);
-        site.a                     = a.at;
-        site.a_fresh               = a.fresh;
-        site.b                     = b.at;
-        site.b_fresh               = b.fresh;
+        site.rank              = static_cast<std::int32_t>(rank);
+        site.split             = static_cast<std::int32_t>(split);
+        site.a_rows            = rows;
+        const Packer::Region a = packer.reserve(a_key, static_cast<std::uint64_t>(rows) * k);
+        const Packer::Region b = packer.reserve(b_key, parent_rows * (two_part ? split : rank));
+        site.a                 = a.at;
+        site.a_fresh           = a.fresh;
+        site.b                 = b.at;
+        site.b_fresh           = b.fresh;
+        if (two_part) {
+            const Packer::Region b2 = packer.reserve(b2_key, parent_rows * (rank - split));
+            site.b2                 = b2.at;
+            site.b2_fresh           = b2.fresh;
+        }
         return site;
     };
     std::vector<std::vector<LayerLayout>> layouts(targets.size());
@@ -513,7 +603,10 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
         if (!site.a_fresh) { return; }
         upload(site.a, static_cast<std::uint64_t>(site.a_rows) * k, [&](std::uint16_t* region) {
             for (const auto& [module, offset] : stacked) {
-                if (*module) { put_a(region, static_cast<std::uint64_t>(offset), binding, **module); }
+                if (*module) {
+                    put_a(region, static_cast<std::uint64_t>(offset), binding, **module,
+                          static_cast<std::uint32_t>(site.split));
+                }
             }
         });
     };
@@ -522,52 +615,66 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
         for (std::size_t i = 0; i < binding.layers.size(); ++i) {
             const LoraLayer& layer = binding.layers[i];
             const LayerLayout& l   = layouts[t][i];
-            const auto upload_b    = [&](const SiteLayout& site, std::uint64_t parent_rows, const auto& fill) {
-                if (!site.b_fresh) { return; }
-                upload(site.b, parent_rows * static_cast<std::uint64_t>(site.rank), fill);
+            // fill(region, r, which): the site's B rows of the positions `which` names into a [*, r] region; a
+            // two-part B fills its two arrays.
+            const auto upload_b = [&](const SiteLayout& site, std::uint64_t parent_rows, const auto& fill) {
+                const auto r     = static_cast<std::uint32_t>(site.rank);
+                const auto split = static_cast<std::uint32_t>(site.split);
+                if (site.b_fresh) {
+                    upload(site.b, parent_rows * (split > 0 ? split : r), [&](std::uint16_t* region) {
+                        fill(region, split > 0 ? split : r, split > 0 ? Parts::Loop : Parts::All);
+                    });
+                }
+                if (split > 0 && site.b2_fresh) {
+                    upload(site.b2, parent_rows * (r - split),
+                           [&](std::uint16_t* region) { fill(region, r - split, Parts::Lora); });
+                }
             };
             if (layer.attention_input()) {
                 const auto& a        = *config.attention;
                 const std::uint64_t d = a.head_dim, qw = a.query_width(), kw = a.key_width();
-                const auto r          = static_cast<std::uint32_t>(l.input.rank);
                 upload_a(binding, l.input, h, {{&layer.query, l.q}, {&layer.key, l.k}, {&layer.value, l.v}});
                 // The single parent's rows: query [0, qw), key [qw, qw + kw), gate [qw + kw, 2 qw + kw), value after.
-                upload_b(l.input, 2 * qw + 2 * kw, [&](std::uint16_t* region) {
+                upload_b(l.input, 2 * qw + 2 * kw, [&](std::uint16_t* region, std::uint32_t r, Parts which) {
                     if (layer.query) {
                         // q_proj's rows are each head's query (d rows) then its output gate (d rows).
-                        put_b(region, r, binding, *layer.query, [&](std::uint64_t row) {
+                        put_b(region, r, which, binding, *layer.query, [&](std::uint64_t row) {
                             const std::uint64_t head = row / (2 * d), within = row % (2 * d);
                             return within < d ? head * d + within : qw + kw + head * d + (within - d);
                         });
                     }
-                    if (layer.key) { put_b(region, r, binding, *layer.key, [&](std::uint64_t row) { return qw + row; }); }
+                    if (layer.key) {
+                        put_b(region, r, which, binding, *layer.key, [&](std::uint64_t row) { return qw + row; });
+                    }
                     if (layer.value) {
-                        put_b(region, r, binding, *layer.value, [&](std::uint64_t row) { return 2 * qw + kw + row; });
+                        put_b(region, r, which, binding, *layer.value,
+                              [&](std::uint64_t row) { return 2 * qw + kw + row; });
                     }
                 });
             }
             if (layer.output) {
                 upload_a(binding, l.output, config.attention->query_width(), {{&layer.output, 0}});
-                upload_b(l.output, h, [&](std::uint16_t* region) {
-                    put_b(region, static_cast<std::uint32_t>(l.output.rank), binding, *layer.output,
+                upload_b(l.output, h, [&](std::uint16_t* region, std::uint32_t r, Parts which) {
+                    put_b(region, r, which, binding, *layer.output,
                           [](std::uint64_t row) { return row; });
                 });
             }
             if (layer.mlp_input()) {
                 const std::uint64_t inter = std::get<DenseConfig>(config.ffn).intermediate_size;
-                const auto r              = static_cast<std::uint32_t>(l.gate_up.rank);
                 upload_a(binding, l.gate_up, h, {{&layer.gate, l.gate}, {&layer.up, l.up}});
-                upload_b(l.gate_up, 2 * inter, [&](std::uint16_t* region) {
-                    if (layer.gate) { put_b(region, r, binding, *layer.gate, [](std::uint64_t row) { return row; }); }
+                upload_b(l.gate_up, 2 * inter, [&](std::uint16_t* region, std::uint32_t r, Parts which) {
+                    if (layer.gate) {
+                        put_b(region, r, which, binding, *layer.gate, [](std::uint64_t row) { return row; });
+                    }
                     if (layer.up) {
-                        put_b(region, r, binding, *layer.up, [&](std::uint64_t row) { return inter + row; });
+                        put_b(region, r, which, binding, *layer.up, [&](std::uint64_t row) { return inter + row; });
                     }
                 });
             }
             if (layer.down) {
                 upload_a(binding, l.down, std::get<DenseConfig>(config.ffn).intermediate_size, {{&layer.down, 0}});
-                upload_b(l.down, h, [&](std::uint16_t* region) {
-                    put_b(region, static_cast<std::uint32_t>(l.down.rank), binding, *layer.down,
+                upload_b(l.down, h, [&](std::uint16_t* region, std::uint32_t r, Parts which) {
+                    put_b(region, r, which, binding, *layer.down,
                           [](std::uint64_t row) { return row; });
                 });
             }
@@ -576,24 +683,29 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                 // in_proj_a's and in_proj_b's the control's a and b rows.
                 const auto c = static_cast<std::uint64_t>(gdn_c), vw = static_cast<std::uint64_t>(gdn_vw),
                            hv = static_cast<std::uint64_t>(gdn_hv);
-                const auto r = static_cast<std::uint32_t>(l.gdn_input.rank);
                 upload_a(binding, l.gdn_input, h,
                          {{&layer.gdn_qkv, l.gqkv}, {&layer.gdn_z, l.gz}, {&layer.gdn_a, l.ga}, {&layer.gdn_b, l.gb}});
-                upload_b(l.gdn_input, c + vw + 2 * hv, [&](std::uint16_t* region) {
-                    if (layer.gdn_qkv) { put_b(region, r, binding, *layer.gdn_qkv, [](std::uint64_t row) { return row; }); }
-                    if (layer.gdn_z) { put_b(region, r, binding, *layer.gdn_z, [&](std::uint64_t row) { return c + row; }); }
+                upload_b(l.gdn_input, c + vw + 2 * hv, [&](std::uint16_t* region, std::uint32_t r, Parts which) {
+                    if (layer.gdn_qkv) {
+                        put_b(region, r, which, binding, *layer.gdn_qkv, [](std::uint64_t row) { return row; });
+                    }
+                    if (layer.gdn_z) {
+                        put_b(region, r, which, binding, *layer.gdn_z, [&](std::uint64_t row) { return c + row; });
+                    }
                     if (layer.gdn_a) {
-                        put_b(region, r, binding, *layer.gdn_a, [&](std::uint64_t row) { return c + vw + row; });
+                        put_b(region, r, which, binding, *layer.gdn_a,
+                              [&](std::uint64_t row) { return c + vw + row; });
                     }
                     if (layer.gdn_b) {
-                        put_b(region, r, binding, *layer.gdn_b, [&](std::uint64_t row) { return c + vw + hv + row; });
+                        put_b(region, r, which, binding, *layer.gdn_b,
+                              [&](std::uint64_t row) { return c + vw + hv + row; });
                     }
                 });
             }
             if (layer.gdn_output) {
                 upload_a(binding, l.gdn_output, static_cast<std::uint64_t>(gdn_vw), {{&layer.gdn_output, 0}});
-                upload_b(l.gdn_output, h, [&](std::uint16_t* region) {
-                    put_b(region, static_cast<std::uint32_t>(l.gdn_output.rank), binding, *layer.gdn_output,
+                upload_b(l.gdn_output, h, [&](std::uint16_t* region, std::uint32_t r, Parts which) {
+                    put_b(region, r, which, binding, *layer.gdn_output,
                           [](std::uint64_t row) { return row; });
                 });
             }
@@ -601,6 +713,12 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
     }
     stage = {};
     const auto at = [&](std::uint64_t offset) -> const void* { return base == nullptr ? nullptr : base + offset; };
+    // A two-part B's second array.
+    const auto second_part = [&](ops::LoraAddend& addend, const SiteLayout& site) {
+        if (site.split == 0) { return; }
+        addend.b2    = at(site.b2);
+        addend.split = site.split;
+    };
 
     // Pass 3: the operands. Every adapted parent must have the term in its Op's kernels for its format.
     const auto refuse = [&](std::size_t layer, const char* role, const Weight& weight) {
@@ -635,6 +753,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     LoraSiteParameters site;
                     site.a               = {at(l.input.a), l.input.a_rows, h};
                     site.addend.b        = at(l.input.b);
+                    second_part(site.addend, l.input);
                     site.addend.rank     = l.input.rank;
                     site.addend.u_rows   = l.input.a_rows;
                     site.addend.segments = 4;
@@ -651,6 +770,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     LoraSiteParameters site;
                     site.a               = {at(l.output.a), l.output.rank, qw};
                     site.addend.b        = at(l.output.b);
+                    second_part(site.addend, l.output);
                     site.addend.rank     = l.output.rank;
                     site.addend.u_rows   = l.output.rank;
                     site.addend.segments = 1;
@@ -670,6 +790,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     LoraSiteParameters site;
                     site.a               = {at(l.gate_up.a), l.gate_up.a_rows, h};
                     site.addend.b        = at(l.gate_up.b);
+                    second_part(site.addend, l.gate_up);
                     site.addend.rank     = l.gate_up.rank;
                     site.addend.u_rows   = l.gate_up.a_rows;
                     site.addend.segments = 2;
@@ -685,6 +806,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     LoraSiteParameters site;
                     site.a               = {at(l.down.a), l.down.rank, inter};
                     site.addend.b        = at(l.down.b);
+                    second_part(site.addend, l.down);
                     site.addend.rank     = l.down.rank;
                     site.addend.u_rows   = l.down.rank;
                     site.addend.segments = 1;
@@ -722,6 +844,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     site.a = {at(l.gdn_input.a), l.gdn_input.a_rows, h};
                     if (layer.gdn_projection()) {
                         site.addend.b        = at(l.gdn_input.b);
+                        second_part(site.addend, l.gdn_input);
                         site.addend.rank     = r;
                         site.addend.u_rows   = l.gdn_input.a_rows;
                         site.addend.segments = 2;
@@ -730,8 +853,14 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                     gdn->lora_input = site;
                     if (layer.gdn_control()) {
+                        // The control's rows follow the projection's in each part of B.
+                        const SiteLayout& s = l.gdn_input;
                         ops::LoraAddend control;
-                        control.b        = at(l.gdn_input.b + static_cast<std::uint64_t>(c + vw) * r);
+                        control.b = at(s.b + static_cast<std::uint64_t>(c + vw) * (s.split > 0 ? s.split : r));
+                        if (s.split > 0) {
+                            control.b2    = at(s.b2 + static_cast<std::uint64_t>(c + vw) * (r - s.split));
+                            control.split = s.split;
+                        }
                         control.rank     = r;
                         control.u_rows   = l.gdn_input.a_rows;
                         control.segments = 2;
@@ -748,6 +877,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     LoraSiteParameters site;
                     site.a               = {at(l.gdn_output.a), l.gdn_output.rank, vw};
                     site.addend.b        = at(l.gdn_output.b);
+                    second_part(site.addend, l.gdn_output);
                     site.addend.rank     = l.gdn_output.rank;
                     site.addend.u_rows   = l.gdn_output.rank;
                     site.addend.segments = 1;
