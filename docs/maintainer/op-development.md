@@ -712,9 +712,13 @@ rewritten:
    end-to-end claim; a kernel whose per-thread stack or local memory grows (a register spill or a
    local array), or whose SASS gains local stores or loads (STL, LDL), fails
    `infernix_cuda_stack_check`, which compares `cuobjdump`'s resource usage and the STL and LDL in the
-   code of `infernix-serve` with `tools/cuda_stack/cuda_stack_allowlist.json` (resource usage alone has
-   reported no spill for a kernel spilling inside its key-tile loop); fix the spill, or after review
-   record it with `python tools/cuda_stack/check_cuda_stack.py update BINARY`; a programmatic
+   code of `infernix-serve` with the platform's reviewed list,
+   `tools/cuda_stack/cuda_stack_allowlist.json` on Windows and
+   `tools/cuda_stack/cuda_stack_allowlist_linux.json` on Linux (resource usage alone has reported no
+   spill for a kernel spilling inside its key-tile loop); fix the spill, or after review record it
+   with `python tools/cuda_stack/check_cuda_stack.py update BINARY` on each platform (the host ABIs
+   name some kernels differently, as for the PDL lists; on Windows the Linux list comes from a WSL
+   build of `infernix-serve`); a programmatic
    dependent's load before its PDL wait from a parameter not yet reviewed fails
    `infernix_pdl_wait_check` (see the PDL rules above);
 9. integrate models only through semantic contract headers and explicit operands;
