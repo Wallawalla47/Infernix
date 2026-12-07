@@ -278,6 +278,34 @@ int test_anthropic(ScriptedBackend& backend, const test::LoopbackServer& server)
                           "anthropic: time per output token across a search " + row.dump() + " " +
                               answer["timings"].dump());
     }
+    // A one-token generation has no interval: a search of one token, then three tokens 40 ms apart end to end, are
+    // two intervals of 20 ms, not the three that the response's four tokens less one would make.
+    backend.script([](int n) {
+        GenerationOutcome outcome = n == 0 ? generation({kAnthropicSearch}) : generation({}, "Sunny.");
+        outcome.completion_tokens               = n == 0 ? 1 : 3;
+        outcome.timings.generation_wall_seconds = n == 0 ? 0.0 : 0.040;
+        outcome.timings.max_output_gap_seconds  = n == 0 ? 0.0 : 0.020;
+        outcome.timings.decode_share_seconds    = n == 0 ? 0.0 : 0.040;
+        return outcome;
+    });
+    answer = request("one_token_search_then_answer_timed", anthropic_body());
+    {
+        httplib::Client client("127.0.0.1", server.port());
+        const httplib::Result metrics = client.Get("/metrics?format=json");
+        const Json body = metrics ? Json::parse(metrics->body, nullptr, false) : Json();
+        const Json row  = body.is_object() && body.contains("requests") && !body["requests"].empty()
+                              ? body["requests"].back()
+                              : Json();
+        const auto close_to = [](const Json& value, double expected) {
+            return value.is_number() && std::abs(value.get<double>() - expected) < 1e-6;
+        };
+        failures += check(backend.runs() == 2 && row.is_object() && row.value("output_tokens", 0) == 4 &&
+                              close_to(row["tpot_ms"], 20.0) && row.value("decode_tokens", 0) == 2 &&
+                              close_to(row["decode_tok_s"], 50.0) &&
+                              close_to(answer["timings"]["predicted_per_token_ms"], 20.0),
+                          "anthropic: a one-token generation adds no interval " + row.dump() + " " +
+                              answer["timings"].dump());
+    }
 
     // A search beside a client call: the search runs, the turn ends at the client's call.
     backend.script([](int) { return generation({kAnthropicSearch, kAnthropicClient}); });
