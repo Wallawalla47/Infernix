@@ -25,18 +25,29 @@ def listing(functions: dict[str, list[str]]) -> list[str]:
     return lines
 
 
-def cubin(sections: dict[str, list[tuple[int, str, int, int]]]) -> bytes:
+def info(parameters: list[tuple[int, int, int]]) -> bytes:
+    """A `.nv.info.<kernel>` section's attributes as nvcc writes them: EIATTR_KPARAM_INFO per (ordinal, offset,
+    size), last parameter first, between 16-bit-valued attributes (EIATTR_MAXREG_COUNT, EIATTR_CBANK_PARAM_SIZE)."""
+    records = struct.pack("<BBH", 3, 0x1B, 0xFF)  # EIFMT_HVAL EIATTR_MAXREG_COUNT
+    for ordinal, offset, size in reversed(parameters):
+        records += struct.pack("<BBHIHHI", 4, 0x17, 12, 0, ordinal, offset, size << 18 | 0x1F000)
+    end = max((offset + size for _, offset, size in parameters), default=0)
+    return records + struct.pack("<BBH", 3, 0x19, end)  # EIFMT_HVAL EIATTR_CBANK_PARAM_SIZE
+
+
+def cubin(sections: dict[str, list[tuple[int, str, int, int]]], infos: dict[str, bytes] | None = None) -> bytes:
     """A minimal ELF64 CUDA image: a symbol table and one RELA section per name, each entry (address, symbol,
-    relocation type number, addend)."""
+    relocation type number, addend), then the given `.nv.info.<kernel>` sections."""
+    infos = infos or {}
     symbols = sorted({symbol for entries in sections.values() for _, symbol, _, _ in entries})
     strtab = b"\0" + b"".join(s.encode() + b"\0" for s in symbols)
     symtab = bytes(24) + b"".join(struct.pack("<IBBHQQ", strtab.index(s.encode() + b"\0"), 0x12, 0, 0, 0, 0)
                                   for s in symbols)
-    names = [".shstrtab", ".strtab", ".symtab", *sections]
+    names = [".shstrtab", ".strtab", ".symtab", *sections, *(f".nv.info.{kernel}" for kernel in infos)]
     shstrtab = b"\0" + b"".join(n.encode() + b"\0" for n in names)
     bodies = [shstrtab, strtab, symtab] + [
         b"".join(struct.pack("<QQq", address, (symbols.index(symbol) + 1) << 32 | kind, addend)
-                 for address, symbol, kind, addend in entries) for entries in sections.values()]
+                 for address, symbol, kind, addend in entries) for entries in sections.values()] + list(infos.values())
     data, offsets = bytearray(64), []
     for body in bodies:
         offsets.append(len(data))
@@ -44,7 +55,8 @@ def cubin(sections: dict[str, list[tuple[int, str, int, int]]]) -> bytes:
     header_offset = len(data)
     headers = [bytes(64)]
     for index, (name, body) in enumerate(zip(names, bodies)):
-        kind, link, entry = {0: (3, 0, 0), 1: (3, 0, 0), 2: (2, 2, 24)}.get(index, (4, 3, 24))
+        kind, link, entry = {0: (3, 0, 0), 1: (3, 0, 0), 2: (2, 2, 24)}.get(
+            index, (0x70000000, 0, 0) if name.startswith(".nv.info.") else (4, 3, 24))
         headers.append(struct.pack("<IIQQQQIIQQ", shstrtab.index(name.encode() + b"\0"), kind, 0, 0, offsets[index],
                                    len(body), link, 0, 8, entry))
     data += b"".join(headers)
@@ -70,6 +82,17 @@ def main() -> int:
             0x10: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_LO_32", 0),
             0x20: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_HI_32", 0), 0x30: ("helper", "R_CUDA_ABS55_16_34", 0),
             0x40: ("arena", "R_CUDA_ABS32_32", -8), 0x50: ("x", "R_CUDA_99", 0), 0x60: ("", "", -1)}}
+
+        # A kernel's parameter layout is read from its .nv.info attributes, in parameter order (nvcc writes the last
+        # parameter first); a by-value struct is one parameter of its whole size; a kernel without any is `none`.
+        image.write_bytes(cubin({}, {"kernel": info([(0, 0x0, 8), (1, 0x8, 24), (2, 0x20, 4)]), "bare": info([])}))
+        assert tool.image_parameter_layouts(str(image)) == {"kernel": "0x0:8 0x8:24 0x20:4", "bare": "none"}
+        image.write_bytes(cubin({}, {"kernel": info([(0, 0x0, 8)])[:-2]}))
+        try:
+            tool.image_parameter_layouts(str(image))
+            raise AssertionError("attributes that overrun their section must fail")
+        except SystemExit as stop:
+            assert "overrun" in str(stop.code), stop.code
 
     kernels = tool.parse_listing(listing({
         # The hoist 0e1c221d fixed: a parameter's non-coherent load above the wait (parameters start at 0x380).
@@ -133,7 +156,8 @@ def main() -> int:
                         "split_merge": {"p+0x0", "p+0x8"}, "partial_merge": {"p+0x0", "?"}, "spilled": {"?"},
                         "index_only": {"p+0x0"}, "loop": {"p+0x0"}, "indirect": {"?control"}, "bad_target": {"?control"}}, branches
 
-    assert tool.check({"partial_merge": branches["partial_merge"]}, {"partial_merge": ["p+0x0"]})
+    assert tool.check({"partial_merge": tool.Kernel(sorted(branches["partial_merge"]), "0x0:8")},
+                      {"partial_merge": {"parameters": "0x0:8", "origins": ["p+0x0"]}})
 
     # CUDA 13.4 emits a placeholder call operand and writes the two return-address halves
     # separately. The writes may be scheduled before argument moves, in either order.
@@ -213,16 +237,32 @@ def main() -> int:
     finally:
         tool.dump_listing, tool.subprocess.run = original_dump, original_run
 
-    found = {name: sorted(origins) for name, origins in kernels.items()}
-    allowed = {"hoisted": ["p+0x18"], "indexed": ["p+0x0"], "copied": ["p+0x20"], "addend": ["*p+0x10", "p+0x10"],
-               "untraced": ["?", "p+0x8"]}
+    layout = "0x0:8 0x8:8 0x10:8 0x18:8 0x20:8 0x28:4"
+    found = {name: tool.Kernel(sorted(origins), layout) for name, origins in kernels.items()}
+    allowed = {name: {"parameters": layout, "origins": origins} for name, origins in {
+        "hoisted": ["p+0x18"], "indexed": ["p+0x0"], "copied": ["p+0x20"], "addend": ["*p+0x10", "p+0x10"],
+        "untraced": ["?", "p+0x8"]}.items()}
     assert tool.check(found, allowed) == [], "reviewed origins must pass"
-    assert len(tool.check(dict(found, hoisted=["p+0x10", "p+0x18"]), allowed)) == 1, "a new origin must fail"
-    assert len(tool.check(dict(found, fresh=["p+0x0"]), allowed)) == 1, "an unlisted kernel's load must fail"
-    assert tool.check(dict(found, fresh=[]), allowed) == [], "an unlisted kernel without loads before its wait passes"
-    assert len(tool.check({"indirect": ["?control"]}, {"indirect": ["?control"]})) == 1, \
+    assert len(tool.check(dict(found, hoisted=tool.Kernel(["p+0x10", "p+0x18"], layout)), allowed)) == 1, \
+        "a new origin must fail"
+    assert len(tool.check(dict(found, fresh=tool.Kernel(["p+0x0"], layout)), allowed)) == 1, \
+        "an unlisted kernel's load must fail"
+    assert tool.check(dict(found, fresh=tool.Kernel([], layout)), allowed) == [], \
+        "an unlisted kernel without loads before its wait passes"
+    assert len(tool.check({"indirect": tool.Kernel(["?control"], layout)},
+                          {"indirect": {"parameters": layout, "origins": ["?control"]}})) == 1, \
         "unresolved control flow must fail even when it appears in the allow-list"
+    # A struct parameter that grew moves the operands after it: the reviewed p+0x18 may now be another operand.
+    moved = "0x0:8 0x8:24 0x20:8 0x28:8 0x30:8 0x38:4"
+    failures = tool.check(dict(found, hoisted=tool.Kernel(["p+0x18"], moved)), allowed)
+    assert len(failures) == 1 and "moved" in failures[0] and moved in failures[0], failures
+    failures = tool.check(dict(found, hoisted=tool.Kernel(["p+0x18"], None)), allowed)
+    assert len(failures) == 1 and "not found" in failures[0], "a kernel whose layout went unread must fail"
+    assert tool.check(dict(found, fresh=tool.Kernel([], moved)), allowed) == [], \
+        "a kernel without loads before its wait passes whatever its layout"
     assert json.loads(tool.format_allowlist(allowed)) == allowed, "the allow-list must round-trip"
+    assert tool.allowlist_entries(dict(found, fresh=tool.Kernel([], layout))) == {
+        name: {"parameters": layout, "origins": kernel.origins} for name, kernel in found.items() if kernel.origins}
     # Kernels are keyed by stable names: nvcc's per-file id in an internal-linkage name does not reach the key.
     static = "__nv_static_46__6fa03c6b_24_ggml_encode_producers_cu_9cd89126__ZN8infernix3ops4kernEv"
     assert list(tool.parse_listing(listing({static: ["ACQBULK"]}))) == [tool.stable_name(static)]
@@ -230,7 +270,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as scratch:
         file = Path(scratch) / "allow.json"
         file.write_text("{}\n", encoding="utf-8")
-        tool.kernel_loads = lambda objects, cuobjdump, jobs: {"indirect": ["?control"]}
+        tool.kernel_loads = lambda objects, cuobjdump, jobs: {"indirect": tool.Kernel(["?control"], "0x0:8")}
         sys.argv = ["check_pdl_wait.py", "update", "ops.cu.obj", "--allowlist", str(file)]
         try:
             tool.main()

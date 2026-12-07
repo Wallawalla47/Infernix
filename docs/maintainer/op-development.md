@@ -324,6 +324,10 @@ the same section uses the encoded target and return address. The checker traces 
 continues in the caller after a verified return. An unresolved control transfer is reported as
 `?control` and always fails. Other origins fail when the platform's reviewed list does not record them:
 `tools/cuda_stack/pdl_wait_allowlist.json` on Windows, `tools/cuda_stack/pdl_wait_allowlist_linux.json` on Linux.
+Each entry also records the kernel's parameter layout at its review (every parameter's offset and size, read
+from the image's `.nv.info.<kernel>` attributes): an origin names an offset, so when a struct parameter grows or
+a parameter is inserted (`2f20eed9a` shifted reviewed offsets by 0x10 when `MoeExpertSource` grew 16 bytes) the
+kernel fails until its origins are reviewed again, as a reviewed offset may now hold a producer's output.
 The lists differ because the host ABIs do: MSVC builds pass TMA descriptors through a pointer and GCC builds by
 value, so later parameters sit at other offsets, and the two mangle some kernel names differently (`int64_t`,
 dependent parameter types, internal linkage). A change reviewed on one platform is checked on the other too (on
@@ -333,9 +337,9 @@ review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <bu
 (Release, or the build type a single-configuration tree uses), which writes the running platform's list;
 one that a producer writes is a race, fixed by reading it after the wait and dropping its `__restrict__`
 (`0e1c221d`, `0a2e3de5`). The check sees one kernel at a time: whether an allowed origin's writer is safely
-upstream still needs the chain review above, and an untraced load (`?`, in 576 of the 1,688 kernels
-with loads before their wait at 2026-12-06, 273 of them VQ grouped attention kernels, which build addresses
-from values in shared memory) is allowed as a whole.
+upstream still needs the chain review above, and an untraced load (`?`, alone or under a dereference, in 576 of the
+1,712 Windows kernels with loads before their wait at 2026-12-07, 273 of them VQ grouped attention kernels, which build addresses
+from values in shared memory and lane shuffles) is allowed as a whole.
 
 Placing a read after the wait in the source does not keep it there: ptxas moved a non-coherent load
 (`const __restrict__`, `LDG.E.CONSTANT`) of the Flash-Next conv snapshot kernel's slot index above

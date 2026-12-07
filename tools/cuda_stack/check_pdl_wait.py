@@ -20,7 +20,10 @@ to a producer's output: thread and block indices, immediates and 32-bit scalar p
 address and are no origin of it. A load whose address has no origin at all is `?`. It compares them with the
 allow-list of reviewed origins per kernel; a kernel missing from it may have no load before its wait. A
 new origin fails until it is reviewed: an immutable operand is added with `update`; a producer-written
-one is a race, fixed by loading it after the wait (or dropping its `__restrict__`).
+one is a race, fixed by loading it after the wait (or dropping its `__restrict__`). Each entry also keeps
+the kernel's parameter layout at review (each parameter's offset and size, from the image's
+`.nv.info.<kernel>` attributes): when a struct parameter grows or a parameter is inserted, a reviewed
+offset may hold another operand, so the kernel fails until its origins are reviewed again.
 
 Absolute device calls and __device__ variables' addresses (an immediate 0x0 in an object's listing) use
 CUDA image relocations. In-section relative calls use their encoded target.
@@ -77,6 +80,10 @@ SHT_RELA = 4
 RELOCATION_KINDS = {55: "R_CUDA_ABS32_32", 56: "R_CUDA_ABS32_LO_32", 57: "R_CUDA_ABS32_HI_32",
                     75: "R_CUDA_ABS55_16_34"}
 BRACKET = re.compile(r"\[([^\[\]]*)\]")
+# .nv.info attribute records: EIFMT_SVAL carries a length and bytes; EIATTR_KPARAM_INFO one kernel parameter's
+# ordinal, offset and (in its flags' top 14 bits) size.
+EIFMT_SVAL = 4
+EIATTR_KPARAM_INFO = 0x17
 
 
 class Instruction:
@@ -135,21 +142,65 @@ class Instruction:
         return registers, constants
 
 
-def image_relocations(path: str) -> dict[str, dict[int, tuple[str, str, int]]]:
-    """Read the code relocations of a single CUDA image (an ELF64 cubin), keyed by raw function name and instruction
-    address. Read from the file directly: `cuobjdump -elf` takes some 40 s to print a large image's every section."""
+class Image(NamedTuple):
+    data: bytes
+    # Each: name, type, flags, address, offset, size, link, info, alignment, entry size.
+    sections: list[tuple[int, int, int, int, int, int, int, int, int, int]]
+    names: int  # the section-name table's index
+
+    def string(self, table: int, offset: int) -> str:
+        start = self.sections[table][4] + offset
+        return self.data[start:self.data.index(b"\0", start)].decode()
+
+
+def read_image(path: str) -> Image:
+    """A single CUDA image (an ELF64 cubin), read from the file directly: `cuobjdump -elf` takes over a minute to print
+    a large image's every section."""
     data = Path(path).read_bytes()
     if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise SystemExit(f"{path} is not a little-endian ELF64 CUDA image")
     header_offset, = struct.unpack_from("<Q", data, 0x28)
     header_size, count, names = struct.unpack_from("<HHH", data, 0x3A)
-    # Each: name, type, flags, address, offset, size, link, info, alignment, entry size.
-    sections = [struct.unpack_from("<IIQQQQIIQQ", data, header_offset + i * header_size) for i in range(count)]
+    return Image(data, [struct.unpack_from("<IIQQQQIIQQ", data, header_offset + i * header_size) for i in range(count)],
+                 names)
 
-    def string(table: int, offset: int) -> str:
-        start = sections[table][4] + offset
-        return data[start:data.index(b"\0", start)].decode()
 
+def image_parameter_layouts(path: str) -> dict[str, str]:
+    """Raw kernel name -> its parameter block's layout, each parameter's offset and size in order (`0x0:8 0x8:8
+    0x10:4`; `none` without parameters), from the image's `.nv.info.<kernel>` attributes. A reviewed origin names an
+    offset; the layout tells whether that offset still holds the operand that was reviewed."""
+    image = read_image(path)
+    layouts: dict[str, str] = {}
+    for name, _, _, _, offset, size, *_ in image.sections:
+        section = image.string(image.names, name)
+        if not section.startswith(".nv.info."):
+            continue
+        parameters, position, end = [], offset, offset + size
+        # Each attribute: a format byte, an attribute byte, then a 16-bit value, or for EIFMT_SVAL a 16-bit length and
+        # that many bytes.
+        while position + 4 <= end:
+            form, attribute, value = image.data[position], image.data[position + 1], \
+                struct.unpack_from("<H", image.data, position + 2)[0]
+            position += 4
+            if form != EIFMT_SVAL:
+                continue
+            if attribute == EIATTR_KPARAM_INFO:
+                if value < 12 or position + 12 > end:
+                    raise SystemExit(f"{path}: a malformed parameter record in {section}")
+                _, ordinal, parameter_offset, flags = struct.unpack_from("<IHHI", image.data, position)
+                parameters.append((ordinal, parameter_offset, flags >> 18))
+            position += value
+        if position != end:
+            raise SystemExit(f"{path}: {section}'s attributes overrun the section")
+        layouts[section[len(".nv.info."):]] = " ".join(f"{parameter_offset:#x}:{parameter_size}" for _, parameter_offset,
+                                                       parameter_size in sorted(parameters)) or "none"
+    return layouts
+
+
+def image_relocations(path: str) -> dict[str, dict[int, tuple[str, str, int]]]:
+    """Read the code relocations of a single CUDA image, keyed by raw function name and instruction address."""
+    image = read_image(path)
+    data, sections, names, string = image.data, image.sections, image.names, image.string
     relocations: dict[str, dict[int, tuple[str, str, int]]] = {}
     for name, kind, _, _, offset, size, link, _, _, entry in sections:
         section_name = string(names, name)
@@ -507,70 +558,102 @@ def parse_entries(lines) -> set[str] | None:
     return entries or None
 
 
-def object_loads(job: tuple[str, str]) -> dict[str, list[str]]:
+class Kernel(NamedTuple):
+    origins: list[str]  # the pre-wait loads' origins
+    parameters: str | None  # image_parameter_layouts' layout (`a | b` when objects disagree); None when unread
+
+
+def object_loads(job: tuple[str, str]) -> dict[str, Kernel]:
     cuobjdump, path = job
     waiting_helpers = set()
     kernels = dump_listing(cuobjdump, "-sass", path,
                            lambda lines: parse_listing(lines, waiting_helpers=waiting_helpers))
-    if waiting_helpers or any("?control" in origins or "?absolute" in origins for origins in kernels.values()):
-        # Match relocations and disassembly within each image, even when a host object embeds several.
-        with tempfile.TemporaryDirectory() as directory:
-            executable = shutil.which(cuobjdump) or cuobjdump
-            if Path(executable).exists():
-                executable = str(Path(executable).resolve())
-            subprocess.run([executable, "-xelf", "all", str(Path(path).resolve())], cwd=directory,
-                           stdout=subprocess.DEVNULL, check=True)
-            images = sorted(Path(directory).glob("*.cubin"))
-            if images:
-                resolved = {}
-                for image in images:
-                    relocations = image_relocations(str(image))
-                    entries = None
-                    if waiting_helpers:
-                        entries = dump_listing(cuobjdump, "-symbols", str(image), parse_entries)
-                    image_kernels = dump_listing(cuobjdump, "-sass", str(image),
-                                                 lambda lines: parse_listing(lines, relocations, entries))
-                    for name, origins in image_kernels.items():
-                        resolved.setdefault(name, set()).update(origins)
-                if kernels.keys() - waiting_helpers <= resolved.keys():
-                    kernels = resolved
-                    waiting_helpers = set()
-        if waiting_helpers:
-            # The kernels that wait only through a helper have no wait of their own, so only the images' pass finds
-            # them: without it they would go unchecked, and the check pass having checked nothing of them.
-            raise SystemExit(f"{path}: {', '.join(sorted(waiting_helpers))} wait for a PDL dependency inside a device "
-                             "function, and its kernels' relocatable images could not be read (cuobjdump -xelf): the "
-                             "kernels that call it are unchecked")
+    layouts: dict[str, set[str]] = {}
+    # The images give every kernel's parameter layout, and relocations and disassembly matched within each image,
+    # even when a host object embeds several.
+    with tempfile.TemporaryDirectory() as directory:
+        executable = shutil.which(cuobjdump) or cuobjdump
+        if Path(executable).exists():
+            executable = str(Path(executable).resolve())
+        subprocess.run([executable, "-xelf", "all", str(Path(path).resolve())], cwd=directory,
+                       stdout=subprocess.DEVNULL, check=True)
+        images = sorted(Path(directory).glob("*.cubin"))
+        for image in images:
+            for name, layout in image_parameter_layouts(str(image)).items():
+                layouts.setdefault(stable_name(name), set()).add(layout)
+        if images and (waiting_helpers or any("?control" in origins or "?absolute" in origins
+                                              for origins in kernels.values())):
+            resolved = {}
+            for image in images:
+                relocations = image_relocations(str(image))
+                entries = None
+                if waiting_helpers:
+                    entries = dump_listing(cuobjdump, "-symbols", str(image), parse_entries)
+                image_kernels = dump_listing(cuobjdump, "-sass", str(image),
+                                             lambda lines: parse_listing(lines, relocations, entries))
+                for name, origins in image_kernels.items():
+                    resolved.setdefault(name, set()).update(origins)
+            if kernels.keys() - waiting_helpers <= resolved.keys():
+                kernels = resolved
+                waiting_helpers = set()
+    if waiting_helpers:
+        # The kernels that wait only through a helper have no wait of their own, so only the images' pass finds
+        # them: without it they would go unchecked, and the check pass having checked nothing of them.
+        raise SystemExit(f"{path}: {', '.join(sorted(waiting_helpers))} wait for a PDL dependency inside a device "
+                         "function, and its kernels' relocatable images could not be read (cuobjdump -xelf): the "
+                         "kernels that call it are unchecked")
     # An immediate the images did not resolve is still an address the trace cannot name.
-    return {name: sorted({"?" if origin == "?absolute" else origin for origin in found})
+    return {name: Kernel(sorted({"?" if origin == "?absolute" else origin for origin in found}),
+                         " | ".join(sorted(layouts[name])) if name in layouts else None)
             for name, found in kernels.items()}
 
 
-def kernel_loads(objects: list[Path], cuobjdump: str, jobs: int) -> dict[str, list[str]]:
-    """Kernel name -> its pre-wait load origins over every object (a header kernel may be compiled in several)."""
-    merged: dict[str, set[str]] = {}
+def kernel_loads(objects: list[Path], cuobjdump: str, jobs: int) -> dict[str, Kernel]:
+    """Kernel name -> its pre-wait load origins and parameter layout over every object (a header kernel may be
+    compiled in several)."""
+    origins: dict[str, set[str]] = {}
+    layouts: dict[str, set[str]] = {}
     # Largest first, so the few objects that take a minute do not start last and leave the other workers idle.
     objects = sorted(objects, key=lambda path: path.stat().st_size, reverse=True)
     with ProcessPoolExecutor(max_workers=jobs) as pool:
         for kernels in pool.map(object_loads, [(cuobjdump, str(path)) for path in objects]):
-            for name, found in kernels.items():
-                merged.setdefault(name, set()).update(found)
-    return {name: sorted(found) for name, found in sorted(merged.items())}
+            for name, kernel in kernels.items():
+                origins.setdefault(name, set()).update(kernel.origins)
+                layouts.setdefault(name, set()).update([kernel.parameters] if kernel.parameters is not None else [])
+    return {name: Kernel(sorted(found), " | ".join(sorted(layouts[name])) or None)
+            for name, found in sorted(origins.items())}
 
 
-def format_allowlist(listed: dict[str, list[str]]) -> str:
+def allowlist_entries(kernels: dict[str, Kernel]) -> dict[str, dict]:
+    """The allow-list's form of the kernels with loads before their wait."""
+    return {name: {"parameters": kernel.parameters, "origins": kernel.origins}
+            for name, kernel in kernels.items() if kernel.origins}
+
+
+def format_allowlist(listed: dict[str, dict]) -> str:
     """One kernel per line, so a reviewed change shows as a one-line diff."""
-    lines = [f"  {json.dumps(name)}: {json.dumps(found)}" for name, found in sorted(listed.items())]
+    lines = [f"  {json.dumps(name)}: {json.dumps(entry)}" for name, entry in sorted(listed.items())]
     return "{\n" + ",\n".join(lines) + "\n}\n"
 
 
-def check(kernels: dict[str, list[str]], allowed: dict[str, list[str]]) -> list[str]:
+def check(kernels: dict[str, Kernel], allowed: dict[str, dict]) -> list[str]:
     failures = []
-    for name, found in sorted(kernels.items()):
-        new = sorted((set(found) - set(allowed.get(name, []))) | (set(found) & {"?control"}))
+    for name, kernel in sorted(kernels.items()):
+        entry = allowed.get(name, {})
+        reviewed = entry.get("origins", [])
+        new = sorted((set(kernel.origins) - set(reviewed)) | (set(kernel.origins) & {"?control"}))
         if new:
             failures.append(f"{name}: loads before its PDL wait from {', '.join(new)} (allowed: "
-                            f"{', '.join(allowed.get(name, [])) or 'none'})")
+                            f"{', '.join(reviewed) or 'none'})")
+        elif kernel.origins and kernel.parameters is None:
+            failures.append(f"{name}: loads before its PDL wait, and its parameter layout was not found in its "
+                            "objects' images, so its reviewed origins cannot be matched to operands")
+        elif kernel.origins and entry.get("parameters") != kernel.parameters:
+            # A struct parameter that grew or a parameter inserted moves operands: a reviewed offset may now hold a
+            # producer's output (2f20eed9a shifted reviewed offsets by 0x10 when MoeExpertSource grew 16 bytes).
+            failures.append(f"{name}: its parameters moved since its loads before the PDL wait were reviewed "
+                            f"(reviewed {entry.get('parameters')}, now {kernel.parameters}): review its origins "
+                            f"{', '.join(kernel.origins)} again")
     return failures
 
 
@@ -596,10 +679,12 @@ def main() -> int:
         # (another toolchain's SASS), and the check would pass having checked nothing.
         raise SystemExit(f"no kernel in {len(objects)} objects waits on a PDL dependency: the wait was not "
                          "recognised, so nothing was checked")
-    listed = {name: found for name, found in kernels.items() if found}
+    listed = allowlist_entries(kernels)
     if args.command == "update":
-        if any("?control" in found for found in kernels.values()):
+        if any("?control" in kernel.origins for kernel in kernels.values()):
             raise SystemExit("unresolved pre-wait control flow: cannot safely update the allow-list")
+        if unread := sorted(name for name, entry in listed.items() if entry["parameters"] is None):
+            raise SystemExit(f"no parameter layout found for {', '.join(unread)}: cannot record what their origins name")
         args.allowlist.write_text(format_allowlist(listed), encoding="utf-8")
         print(f"{len(listed)} of {len(kernels)} waiting kernels load before their wait; wrote {args.allowlist}")
         return 0
@@ -610,12 +695,12 @@ def main() -> int:
     print(f"{len(kernels)} waiting kernels in {len(objects)} objects checked, {len(listed)} load before their wait, "
           f"{len(failures)} from an origin not reviewed")
     if failures:
-        if any("?control" in found for found in kernels.values()):
+        if any("?control" in kernel.origins for kernel in kernels.values()):
             print("An unresolved control transfer prevents auditing all pre-wait paths; inspect it before updating "
                   "the allow-list.", file=sys.stderr)
-        print("A load before a PDL wait reads a new parameter: if it is a producer's output, load it after the wait "
-              "(and drop its __restrict__); if it is immutable, after review run "
-              "`python tools/cuda_stack/check_pdl_wait.py update ...`.", file=sys.stderr)
+        print("A load before a PDL wait reads a new parameter, or one at an offset whose parameter moved: if it is a "
+              "producer's output, load it after the wait (and drop its __restrict__); if it is immutable, after review "
+              "run `python tools/cuda_stack/check_pdl_wait.py update ...`.", file=sys.stderr)
     return 1 if failures else 0
 
 
