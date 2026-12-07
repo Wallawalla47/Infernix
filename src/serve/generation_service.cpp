@@ -59,7 +59,7 @@ struct ScoreQueue {
 
 std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept {
     if (outcome.merged_output_intervals) { return *outcome.merged_output_intervals; }
-    return outcome.completion_tokens > 1 ? static_cast<std::uint32_t>(outcome.completion_tokens - 1) : 0;
+    return token_intervals(static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens)));
 }
 
 std::optional<double> time_per_output_token(const GenerationOutcome& outcome) noexcept {

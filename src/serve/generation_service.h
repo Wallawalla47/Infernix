@@ -119,9 +119,15 @@ request_error_to_api_error(const infernix::RequestError& exception,
                            std::span<const std::string> tool_schema_params = {},
                            std::uint32_t retry_after_seconds               = 0);
 
+// The intervals between one generation's `tokens` successive output tokens, which its generation time spans (from
+// the first token to the last): one fewer than the tokens.
+[[nodiscard]] constexpr std::uint32_t token_intervals(std::uint32_t tokens) noexcept {
+    return tokens > 0 ? tokens - 1 : 0;
+}
+
 // The intervals between the outcome's successive output tokens that its generation wall
-// (GenerationTimings::generation_wall_seconds) spans: completion tokens minus one, or for a response that continued
-// after server-side tools the sum inside its generations (GenerationOutcome::merged_output_intervals).
+// (GenerationTimings::generation_wall_seconds) spans: token_intervals of its completion tokens, or for a response
+// that continued after server-side tools the sum inside its generations (GenerationOutcome::merged_output_intervals).
 [[nodiscard]] std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept;
 
 // The outcome's time per output token: the wall time from its first output token to its last

@@ -30,8 +30,7 @@ inline CompletionTimings observation_timings(std::uint32_t prompt_tokens, std::u
                                       const infernix::GenerationTimingObservation& observation) {
     constexpr double kNanosecondsToMilliseconds = 1.0e-6;
     return make_completion_timings(
-        prompt_tokens, cached_tokens, observation.generated_tokens,
-        observation.generated_tokens > 0 ? observation.generated_tokens - 1 : 0,
+        prompt_tokens, cached_tokens, observation.generated_tokens, token_intervals(observation.generated_tokens),
         static_cast<double>(observation.prompt_elapsed_ns) * kNanosecondsToMilliseconds,
         static_cast<double>(observation.generation_elapsed_ns) * kNanosecondsToMilliseconds);
 }
