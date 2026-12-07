@@ -30,6 +30,9 @@ tags:
 > card were made with AI (mostly Claude Opus 5.5). It is hobby work and is likely to be neither
 > complete nor entirely accurate.
 
+> [!IMPORTANT]
+> **Updated 2026-12-07 with Qwen's new MTP drafting heads.** On 2026-12-07 Qwen republished Qwen4-35B-A3B's MTP (multi-token prediction) module, which it says improves generation speed, and kept every other weight. This artifact now carries the new MTP drafter from [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (commit `aeea6b313e`, "Update MTP weights and model card (1207)"), stored in the same formats as before (projections 8-bit `q8_g32_fp16`, routed experts 4-bit `q4_g64_fp16`). Every other object - the text model, the vision tower, the DFlash2 drafter, the proposal head and the head screens - is byte for byte the previous upload, so the model's output is unchanged and only MTP drafting (`--spec mtp`) behaves differently. Its draft acceptance and speed on Infernix have not been measured yet. MTP speeds quoted further down were measured with the previous MTP drafter (DFlash2 and plain figures are unaffected). If you downloaded this artifact before 2026-12-07, download it again to get the new drafter (its `artifact_id` is now `5acdac87027a475f833e65df64723959`).
+
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) from commit
 > [`f07ff163c`](https://github.com/Wallawalla47/Infernix/commit/f07ff163c) (2026-12-05) or later, which added its FP8
@@ -362,8 +365,7 @@ and RadixArk's drafter (2026-12-05):
 
 Converted with `tools.convert` (recipe `qwen4_35b_a3b_fp8`, `--components text,vision,mtp,dflash2`,
 `--proposal --screen-heads`) from Qwen's revision `4d35041fcd017a5608bd83bb65388757919d029c` (FP8) and RadixArk's
-revision `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` (DFlash2). The `artifact_id` is
-`20c7cba3dafb44fab0f4fb5cc245c14e`; the FP8 n-gram volume's id is `763d4998a911c477dd2683131a643986`. The conversion
+revision `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` (DFlash2). The MTP drafter was refreshed on 2026-12-07 from [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (commit `aeea6b313e`, "Update MTP weights and model card (1207)") with `tools.convert --refresh mtp=` (the drafter's 24 objects converted again in the same formats, every other object copied from the previous artifact `20c7cba3dafb44fab0f4fb5cc245c14e`). The `artifact_id` is `5acdac87027a475f833e65df64723959`; the FP8 n-gram volume's id is `763d4998a911c477dd2683131a643986`. The conversion
 report and the artifact's own provenance record the paths of the machine that converted it.
 
 ## License

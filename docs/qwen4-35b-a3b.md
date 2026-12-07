@@ -67,6 +67,11 @@ py -3.11 -m tools.convert --model RadixArk-Qwen4-35B-A3B-NVFP4 --recipe qwen4_35
 - `--proposal` adds the proposal head (`--lm-head-draft`) and `--screen-heads` the 2-bit copies of the LM head and the
   proposal head (143 MB and 75 MB, after every other tensor), which only the screened heads read.
 - The first conversion also writes the FP8 n-gram volume (`.ngram`); later ones reuse it (`--ngram-reuse`).
+- Qwen republished the MTP drafter on 2026-12-07 (`Update MTP weights (1207)`; every other tensor kept its bytes) and
+  RadixArk synced it the same day. Rather than converting again, an artifact converted before then takes the new
+  drafter with `--refresh mtp=OLD.infernix` added to its original command (no `--ngram-out`): the MTP drafter's 24
+  objects are converted from the updated checkpoint in the same formats and every other object is copied
+  ([Weight conversion](weight-conversion.md)). The three published artifacts were refreshed this way.
 
 ### The FP8 artifact (Qwen's official FP8 checkpoint)
 

@@ -29,6 +29,9 @@ tags:
 > card were made with AI (mostly Claude Opus 5.5). It is hobby work and is likely to be neither
 > complete nor entirely accurate.
 
+> [!IMPORTANT]
+> **Updated 2026-12-07 with Qwen's new MTP drafting heads.** On 2026-12-07 Qwen republished Qwen4-35B-A3B's MTP (multi-token prediction) module, which it says improves generation speed, and kept every other weight. This artifact now carries the new MTP drafter from [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (commit `b5e5f103d0`, which synced Qwen's BF16 MTP tensors bit for bit from Qwen/Qwen4-35B-A3B commit `e45bb9529f`), stored in the same formats as before (projections 8-bit `q8_g32_fp16`, routed experts 4-bit `q4_g64_fp16`). Every other object - the text model, the vision tower, the DFlash2 drafter, the proposal head and the head screens - is byte for byte the previous upload, so the model's output is unchanged and only MTP drafting (`--spec mtp`) behaves differently. Its draft acceptance and speed on Infernix have not been measured yet. MTP speeds quoted further down were measured with the previous MTP drafter (DFlash2 and plain figures are unaffected). If you downloaded this artifact before 2026-12-07, download it again to get the new drafter (its `artifact_id` is now `72a2ef967fdd4b38949b9355a78418b9`).
+
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from
 > GitHub `main` at commit `d592f0fab` or later. No Windows release runs it yet. Older builds refuse it at startup
@@ -350,7 +353,7 @@ checkpoint and drafter (2026-12-04):
 
 Converted with `tools.convert` (recipe `qwen4_35b_a3b_nvfp4_dense8`, `--components text,vision,mtp,dflash2`,
 `--proposal --screen-heads`) from RadixArk's revisions `7d83fac3c8f038eebf69d6373e332853fb5001a7` (NVFP4) and
-`cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` (DFlash2). The `artifact_id` is `ad00e148e6074467973006b2f8b00442`. The
+`cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7` (DFlash2). The MTP drafter was refreshed on 2026-12-07 from [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (commit `b5e5f103d0`, which synced Qwen's BF16 MTP tensors bit for bit from Qwen/Qwen4-35B-A3B commit `e45bb9529f`) with `tools.convert --refresh mtp=` (the drafter's 24 objects converted again in the same formats, every other object copied from the previous artifact `ad00e148e6074467973006b2f8b00442`). The `artifact_id` is `72a2ef967fdd4b38949b9355a78418b9`. The
 conversion report and the artifact's own provenance record the paths of the machine that converted it.
 
 ## License
