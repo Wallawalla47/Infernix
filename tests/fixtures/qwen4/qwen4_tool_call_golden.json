@@ -299,6 +299,46 @@
    ]
   },
   {
+   "name": "two calls joined directly",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Oslo"
+     }
+    },
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Rome"
+     }
+    }
+   ]
+  },
+  {
+   "name": "two calls on separate lines",
+   "text": "<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>",
+   "content": "",
+   "streamed_content": "",
+   "calls": [
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Oslo"
+     }
+    },
+    {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Rome"
+     }
+    }
+   ]
+  },
+  {
    "name": "crlf framing",
    "text": "<tool_call>\r\n<function=get_weather>\r\n<parameter=city>\r\nNew\r\nYork\r\n</parameter>\r\n<parameter=days>\r\n1\r\n</parameter>\r\n</function>\r\n</tool_call>",
    "content": "",

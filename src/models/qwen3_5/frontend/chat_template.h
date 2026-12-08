@@ -150,6 +150,14 @@ public:
     // rather than rejected. A template that renders no System turn anywhere keeps its own rule:
     // see ChatTemplateRoleSupport in the public types.
     [[nodiscard]] ChatTemplateRoleSupport role_support() const noexcept { return role_support_; }
+    // How this template frames a turn's reasoning, measured by rendering one assistant turn while the template loads
+    // (ReasoningFormat). The output reads and constrains the close it generates by it, so a prompt that re-renders
+    // the turn repeats the generated tokens and the prefix cache resumes from the reply's end.
+    [[nodiscard]] const ReasoningFormat& reasoning_format() const noexcept { return reasoning_format_; }
+    // Whether this template joins a turn's consecutive tool calls directly (`</tool_call><tool_call>`, Qwen4's) rather
+    // than with a `\n` (Qwen3.5's, Qwen3.6's and Qwen3.8's), measured by rendering one two-call turn while the template
+    // loads. The constrained route's call framing reads the next call by it (CallFraming's `joined`).
+    [[nodiscard]] bool calls_joined() const noexcept { return calls_joined_; }
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
@@ -164,6 +172,10 @@ private:
     std::uint8_t accepted_efforts_ = 0x7f;
     // Measured by rendering each instruction position once at resolve; see role_support().
     ChatTemplateRoleSupport role_support_;
+    // Measured by rendering one assistant turn at resolve; see reasoning_format().
+    ReasoningFormat reasoning_format_;
+    // Measured by rendering one two-call turn at resolve; see calls_joined().
+    bool calls_joined_ = false;
 };
 
 // Rewrites the instruction roles the active template cannot render where they arrived: a leading

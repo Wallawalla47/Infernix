@@ -399,6 +399,25 @@ int main() {
     selection.paths = {FastPath::DFlash2Pairs};
     failures += check(!selection.request_invariant(), "dflash2-pairs couples the rows of a two-row round");
     failures += check(infernix::parse_fast_path("dflash2-pairs") == FastPath::DFlash2Pairs, "dflash2-pairs parses");
+    // mtp-rows is the several-row rounds' entry for the MTP drafter: it applies with MTP and two or more lanes only
+    // (dflash2-rows is DFlash2's), and it couples the rows of its rounds.
+    {
+        infernix::EngineOptions mtp_lanes   = mtp;
+        mtp_lanes.max_concurrency           = 4;
+        infernix::EngineOptions mtp_one     = mtp;
+        mtp_one.max_concurrency             = 1;
+        infernix::EngineOptions dflash2_lanes = dflash2;
+        dflash2_lanes.max_concurrency       = 4;
+        failures += check(q::fast_path_applies(FastPath::MtpRows, dense8, mtp_lanes) &&
+                              !q::fast_path_applies(FastPath::MtpRows, dense8, mtp_one) &&
+                              !q::fast_path_applies(FastPath::MtpRows, dense8, dflash2_lanes),
+                          "mtp-rows applies with the MTP drafter and several lanes only");
+        failures += check(!q::fast_path_applies(FastPath::DFlash2Rows, dense8, mtp_lanes),
+                          "dflash2-rows does not apply with the MTP drafter");
+        selection.paths = {FastPath::MtpRows};
+        failures += check(!selection.request_invariant(), "mtp-rows couples the rows of its rounds");
+        failures += check(infernix::parse_fast_path("mtp-rows") == FastPath::MtpRows, "mtp-rows parses");
+    }
     // prefill-groups acts with several lanes only (a group is two or more prompts) and couples a grouped prompt's
     // expert jobs to the other prompts'.
     infernix::EngineOptions lanes = options;
@@ -666,6 +685,8 @@ int main() {
                                       with_dflash2.selected(FastPath::Preemption) &&
                                       with_mtp.selected(FastPath::AdaptiveSpeculation) &&
                                       !with_mtp.selected(FastPath::DFlash2Rows) &&
+                                      with_mtp.selected(FastPath::MtpRows) &&
+                                      !with_dflash2.selected(FastPath::MtpRows) &&
                                       !with_dflash2.selected(FastPath::ExpertA4Residual) &&
                                       !with_mtp.selected(FastPath::ExpertA4Residual) &&
                                       with_dflash2.selected(FastPath::ExpertA4Residual3) &&
@@ -676,9 +697,9 @@ int main() {
                                       !with_dflash2.selected(FastPath::GdnF16Accumulate) &&
                                       with_dflash2.selected(FastPath::Q8DualInt8) == dense8 &&
                                       with_dflash2.selected(FastPath::ScreenedLmHead) &&
-                                      with_mtp.paths.size() == 6 + dense8_paths &&
+                                      with_mtp.paths.size() == 7 + dense8_paths &&
                                       with_dflash2.paths.size() == 7 + dense8_paths,
-                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2) and the "
+                                  "Qwen4-35B-A3B selects the request-coupling paths (dflash2-rows with DFlash2, mtp-rows with MTP) and the "
                                   "kernel paths screened-lm-head, q8-dual-int8 (Dense8), expert-a4-residual-3, "
                                   "router-mma and qsa-prepare-fused");
                 // Without the bound screen (an artifact converted without --screen-heads) the head stays exact.
@@ -768,6 +789,13 @@ int main() {
             const q::FastPathSelection flash      = q::select_fast_paths(flash_dense8, true, flash_dflash2);
             failures += check(flash.selected(FastPath::DFlash2Pairs) && !flash.selected(FastPath::DFlash2Rows),
                               "Flash-Next keeps dflash2-pairs and does not select dflash2-rows");
+            // mtp-rows, unlike dflash2-rows, is registered on Flash-Next (owner, 2026-12-08) beside adaptive-speculation.
+            infernix::EngineOptions flash_mtp = served;
+            flash_mtp.speculative.backend     = infernix::SpeculativeBackend::Mtp;
+            const q::FastPathSelection flash_with_mtp = q::select_fast_paths(flash_dense8, true, flash_mtp);
+            failures += check(flash_with_mtp.selected(FastPath::AdaptiveSpeculation) &&
+                                  flash_with_mtp.selected(FastPath::MtpRows),
+                              "Flash-Next selects mtp-rows with MTP");
         }
         // Qwen4-35B-A3B Dense8 with --expert-a4-activations: W4A4 prompt calls on 16-bit banks (MoeConfig::a4_prompts),
         // whose decode and verification are the 16-bit configuration's, so it selects that configuration's paths but

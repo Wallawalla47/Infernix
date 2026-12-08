@@ -61,7 +61,8 @@ void clear(std::span<std::uint32_t> mask, std::int32_t token) noexcept {
     mask[static_cast<std::size_t>(token) / 32] &= ~(1U << (static_cast<std::uint32_t>(token) % 32));
 }
 
-// The masks the tool route starts from, one set per vocabulary (and call token, close token and turn's end), shared by
+// The masks the tool route starts from, one set per vocabulary (and call token, close token, the template's separator
+// after it and turn's end), shared by
 // every request: the output's free text and the calls' base (every token with bytes, the `<tool_call>` token among
 // them, and the turn's end tokens; the other tokens without bytes are never written), the reasoning (every token with
 // bytes and the close token, but the withheld `<tool_call>` token; the turn cannot end there), and from each byte of
@@ -75,7 +76,8 @@ struct ToolMasks {
 };
 
 std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>& vocabulary, std::int32_t tool_call,
-                                                 std::optional<std::int32_t> close, const std::vector<std::int32_t>& eos) {
+                                                 std::optional<std::int32_t> close, std::string_view separator,
+                                                 const std::vector<std::int32_t>& eos) {
     auto masks         = std::make_shared<ToolMasks>();
     const std::size_t words = (vocabulary.size() + 31) / 32;
     masks->text.assign(words, 0U);
@@ -91,10 +93,10 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
         clear(masks->reasoning, tool_call);
         // The separator's tokens: from `matched` bytes on, a token spelling a prefix of its rest, or its whole rest and
         // the answer's first bytes.
-        masks->separator.resize(kReasoningCloseSeparator.size());
-        masks->crossing.resize(kReasoningCloseSeparator.size());
-        for (std::size_t matched = 0; matched < kReasoningCloseSeparator.size(); ++matched) {
-            const std::string_view rest = kReasoningCloseSeparator.substr(matched);
+        masks->separator.resize(separator.size());
+        masks->crossing.resize(separator.size());
+        for (std::size_t matched = 0; matched < separator.size(); ++matched) {
+            const std::string_view rest = separator.substr(matched);
             for (std::size_t id = 0; id < vocabulary.size(); ++id) {
                 const std::string_view bytes = vocabulary[id];
                 if (bytes.empty()) { continue; }
@@ -135,20 +137,22 @@ class ToolCallRules final : public text::GrammarStateConstraint {
 public:
     ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::shared_ptr<const ToolMasks> masks,
                   std::int32_t tool_call, const text::ReasoningFraming& reasoning, bool combined, bool required,
-                  bool parallel, bool quotes, std::shared_ptr<const CallShapes> shapes,
+                  bool parallel, bool joined, bool quotes, std::shared_ptr<const CallShapes> shapes,
                   std::vector<std::int32_t> eos, std::shared_ptr<text::GrammarPart> values,
                   std::shared_ptr<text::GrammarPart> body)
         : table_(std::move(table)), masks_(std::move(masks)), tool_call_(tool_call),
-          reasoning_close_(reasoning.close_token),
+          reasoning_close_(reasoning.close_token), separator_size_(reasoning.separator.size()),
           body_phase_(required ? Phase::Opening : combined ? Phase::Branch : Phase::Text), parallel_(parallel),
-          quotes_rule_(quotes), shapes_(std::move(shapes)), eos_(std::move(eos)),
+          joined_(joined), quotes_rule_(quotes), shapes_(std::move(shapes)), eos_(std::move(eos)),
           values_(std::move(values)), body_(std::move(body)) {
-        if (reasoning_close_ && reasoning.separator != kReasoningCloseSeparator) {
-            throw std::invalid_argument("the tool grammar's reasoning separator is not Qwen's");
+        if (reasoning_close_ && masks_->separator.size() != separator_size_) {
+            throw std::logic_error("the tool masks were built for another reasoning separator");
         }
         if (combined && !body_) { throw std::logic_error("a JSON answer beside the calls needs its grammar"); }
-        cursor_.phase     = reasoning_close_ ? Phase::Reasoning : body_phase_;
-        cursor_.reasoning = ReasoningCursor(reasoning_close_.has_value());
+        cursor_.phase = reasoning_close_ ? Phase::Reasoning : body_phase_;
+        // The rules never read whether the framing is canonical, so the close's line break is the default's.
+        cursor_.reasoning = ReasoningCursor(reasoning_close_.has_value(), reasoning.separator, true);
+        cursor_.call      = CallFraming(joined_);
         committed_        = {cursor_, names_};
         starts_.resize(shapes_->size());
         for (std::size_t at = 0; at < shapes_->size(); ++at) {
@@ -670,6 +674,8 @@ private:
                 // the reasoning never runs); the turn cannot end here. Only the close token's identity ends it.
                 if (token == tool_call_ || (bytes.empty() && token != *reasoning_close_)) { return false; }
                 (void)cursor.reasoning.step(token == *reasoning_close_, {});
+                // A template without a separator (Qwen4's) starts the answer right after the close token.
+                if (cursor.reasoning.answering()) { cursor.phase = body_phase_; }
                 return true;
             }
             // Exactly the separator's bytes; the answer begins after them, in this token when its bytes go on.
@@ -698,12 +704,12 @@ private:
         }
         if (token == tool_call_ && cursor.phase != Phase::Body) {
             // The token opens a call from free text, a required or combined grammar's first token, or after a call's
-            // closing lines and their `\n`; anywhere else in a call the decoder reads its bytes (a value holds its
-            // spelling, and after a quoted call's closing lines and their `\n` it opens another quoted call), as the
-            // JSON answer's grammar does (its strings may hold them).
+            // closing lines and the template's join (their `\n`, or none); anywhere else in a call the decoder reads its
+            // bytes (a value holds its spelling, and after a quoted call's closing lines and that join it opens another
+            // quoted call), as the JSON answer's grammar does (its strings may hold them).
             if (cursor.phase == Phase::Text || cursor.phase == Phase::Opening || cursor.phase == Phase::Branch) {
                 cursor.phase = Phase::Call;
-                cursor.call  = {};
+                cursor.call  = CallFraming(joined_);
                 cursor.shape = nullptr;
                 names.clear();
                 return read_call(cursor, names, kToolCallOpen, true, feed);
@@ -757,7 +763,7 @@ private:
         case Phase::Text: return true;
         case Phase::Branch: {
             const std::string_view answer = std::string_view(table_->vocabulary()[static_cast<std::size_t>(token)])
-                                                .substr(kReasoningCloseSeparator.size() - matched);
+                                                .substr(separator_size_ - matched);
             if (!body_matcher().accept(answer)) { return false; }
             if (feed != nullptr) {
                 feed->log->push_back({body_slot_, 1, false});
@@ -803,8 +809,10 @@ private:
     std::shared_ptr<const ToolMasks> masks_;
     std::int32_t tool_call_;
     std::optional<std::int32_t> reasoning_close_;
+    std::size_t separator_size_; // the template's separator after the close token
     Phase body_phase_;
     bool parallel_;
+    bool joined_; // the template joins calls directly (CallFraming's `joined`)
     bool quotes_rule_;
     std::shared_ptr<const CallShapes> shapes_;
     std::vector<std::int32_t> eos_;
@@ -867,17 +875,20 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
         return std::make_shared<const CallFramingTable>(compiler.vocabulary(), tool_call_token);
     });
     const std::string close = reasoning.close_token ? std::to_string(*reasoning.close_token) : std::string("-");
-    auto masks = compiler.derived<ToolMasks>("qwen3_5.tool_masks." + std::to_string(tool_call_token) + "." + close,
-                                             [&] {
-                                                 return make_tool_masks(*compiler.vocabulary(), tool_call_token,
-                                                                        reasoning.close_token, compiler.eos());
-                                             });
+    // The separator's bytes are white space (ReasoningFormat::read), so they end the key unambiguously.
+    auto masks = compiler.derived<ToolMasks>(
+        "qwen3_5.tool_masks." + std::to_string(tool_call_token) + "." + close + "." + std::string(reasoning.separator),
+        [&] {
+            return make_tool_masks(*compiler.vocabulary(), tool_call_token, reasoning.close_token,
+                                   reasoning.separator, compiler.eos());
+        });
     // A JSON answer is read beside the calls only where calls are not required (otherwise the answer's grammar goes
     // unused); only a grammar with free text before its calls (an auto choice without a JSON answer) needs quotes.
     const bool combined = answer && !contract.required;
     const bool quotes   = !contract.required && !answer;
     return std::make_unique<ToolCallRules>(std::move(table), std::move(masks), tool_call_token, reasoning, combined,
-                                           contract.required, contract.parallel, quotes, std::move(shapes),
+                                           contract.required, contract.parallel, contract.joined_calls, quotes,
+                                           std::move(shapes),
                                            compiler.eos(), std::move(values),
                                            combined ? std::move(answer) : std::shared_ptr<text::GrammarPart>());
 }

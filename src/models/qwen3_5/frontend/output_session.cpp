@@ -49,11 +49,13 @@ struct DecoderState {
     std::array<std::uint64_t, 2> channel_bytes{};
     bool in_reasoning            = false;
     bool strip_content_leading   = false;
-    // The constrained route's framing, which the grammar makes exact: the line break before the close token and the
-    // separator after it are framing, not text. Otherwise the answer's leading white space is stripped.
+    // The constrained route's framing, which the grammar makes exact: the template's line break before the close
+    // token and its separator after it are framing, not text. Otherwise the answer's leading white space is stripped.
     bool exact_reasoning_framing = false;
-    // Exact framing: a line break the reasoning ended on, held until the next token shows whether
-    // it frames the close token.
+    // The template's close begins with a line break (ReasoningFormat::line_break).
+    bool reasoning_line_break = true;
+    // Exact framing with that line break: a line break the reasoning ended on, held until the next token shows
+    // whether it frames the close token.
     bool reasoning_line_break_held = false;
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
@@ -280,7 +282,7 @@ void feed_reasoning(DecoderState& state, std::string_view text, const StopPolicy
                     PublishedOutput& emitted, std::uint32_t committed_tokens,
                     StopMatch* best_match) {
     if (text.empty()) { return; }
-    if (!state.exact_reasoning_framing ||
+    if (!state.exact_reasoning_framing || !state.reasoning_line_break ||
         (!state.reasoning_line_break_held && text.back() != '\n')) {
         feed_channel(state, OutputChannel::Reasoning, text, policy, emitted, committed_tokens,
                      best_match);
@@ -377,7 +379,8 @@ DecoderState terminal_state(DecoderState state) {
 class OutputSession::Impl {
 public:
     Impl(std::shared_ptr<const text::Tokenizer> tokenizer_, fi::OutputMarkerTokens markers_,
-         StopPolicy policy_, OutputOptions output, bool starts_in_reasoning,
+         const fi::ReasoningFormat& reasoning_format, StopPolicy policy_, OutputOptions output,
+         bool starts_in_reasoning,
          ThinkingControlOptions thinking,
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
@@ -399,6 +402,7 @@ public:
         }
         state.in_reasoning            = split_reasoning;
         state.exact_reasoning_framing = grammar != nullptr && split_reasoning;
+        state.reasoning_line_break    = reasoning_format.line_break();
         if (!policy.strings.empty()) { state.calls = tool_call_output.call_markers(); }
         semantic.budget      = thinking.budget;
         semantic.loop        = thinking.loop;
@@ -407,7 +411,7 @@ public:
         // reports the model's own thinking tokens (model_thinking_tokens), so they are counted without a
         // budget too (NInfer Neroued/ninfer#373; the count used to stay 0 unless a budget was set). The
         // budget caps it and the loop guard reads it.
-        framing = fi::ReasoningCursor(starts_in_reasoning);
+        framing = fi::ReasoningCursor(starts_in_reasoning, reasoning_format);
         if (!continuation.empty()) {
             saw_content = true;
             // The client's prefix: a `<tool_call>` it spells is the opener it continues.
@@ -569,12 +573,13 @@ OutputSession& OutputSession::operator=(OutputSession&&) noexcept = default;
 
 OutputSession::OutputSession(
     std::shared_ptr<const text::Tokenizer> tokenizer, frontend::OutputMarkerTokens markers,
-    StopPolicy policy, OutputOptions output, bool starts_in_reasoning,
+    const frontend::ReasoningFormat& reasoning_format, StopPolicy policy, OutputOptions output,
+    bool starts_in_reasoning,
     ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
     std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined)
-    : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, std::move(policy), output,
+    : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, reasoning_format, std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
                                    std::move(grammar), continuation, combined)) {}

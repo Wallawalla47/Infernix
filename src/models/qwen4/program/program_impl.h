@@ -484,7 +484,7 @@ inline ops::SamplingConfig translate(const ResolvedSamplingParameters& s) {
 
 // The cumulative cut of an argmax MTP chain (candidates §7 D8; Basalt draft_cum.hpp): the chain keeps
 // draft j while the product over i <= j of the observed acceptance rate of draft i's probability bin
-// stays at or above the request's threshold. The bins are Basalt's, as log-probability edges (the
+// stays at or above the request's threshold. The bins' edges are Basalt's, as log-probability edges (the
 // drafter's stored values, compared without exp, so host and device classify alike:
 // core/decode_graph.h). The threshold starts at kMtpCumulativeBase and falls toward 0.25 as the
 // request's drafts are accepted more often than the table predicts (observed / expected accepted,
@@ -492,9 +492,14 @@ inline ops::SamplingConfig translate(const ResolvedSamplingParameters& s) {
 // unchanged. It is the cut of `--draft-tokens auto` (Dense8 MTP auto, ABBA x5: conv 1.0529x, 5/5, worst 1.0296;
 // struct 1.0009x); a fixed draft length keeps the --spec-min-p cut (MTP-3 under this cut: conv 1.0423x, struct
 // 0.9919x, worse in every pair; 2026-10-28).
+// The rates are the acceptance of Qwen4-35B-A3B's verified argmax drafts per bin with the cut off (Qwen's 2026-12-07
+// MTP heads, Dense8, greedy, 16 segments of 512 + 256 tokens, ~3,500 drafts, 2026-12-08); Qwen3.8-Flash-Next's heads
+// measured alike (0.29..0.99 over 2,962 drafts). Against Basalt's rates (0.12..0.96), MTP auto at one lane on text
+// the table was not fitted on: Qwen4-35B-A3B greedy +1.4 % (Dense8) and +2.0 % (FP8), sampled -0.7 % and -0.4 %,
+// all within run spread; Qwen3.8-Flash-Next (QAD Dense8) greedy +2.9 %, clear of it (qwen4_35b_a3b-design.md §12.1).
 inline constexpr GraphGateBins kMtpCumulativeBins{
     {-1.20397280F, -0.693147181F, -0.356674944F, -0.223143551F, -0.105360516F, -0.0512932944F, -0.0100503359F},
-    {0.12F, 0.26F, 0.43F, 0.51F, 0.59F, 0.66F, 0.79F, 0.96F}};
+    {0.258F, 0.437F, 0.544F, 0.615F, 0.779F, 0.836F, 0.888F, 0.984F}};
 inline constexpr float kMtpCumulativeBase = 0.35F;
 
 struct MtpCumulative {
@@ -1147,10 +1152,10 @@ public:
     static bool pair_rounds(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         return d.max_width > 1 && o.pair_speculation && lanes >= 2 && (d.mtp || d.dflash2);
     }
-    // dflash2-rows (row_speculation, DFlash2): rounds of two to rows_max_rows() rows within rows_columns() columns, in
-    // place of pair rounds.
+    // dflash2-rows and mtp-rows (row_speculation, the bound neural drafter): rounds of two to rows_max_rows() rows within
+    // rows_columns() columns, in place of pair rounds.
     static bool row_rounds(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
-        return d.max_width > 1 && o.row_speculation && d.dflash2 && lanes >= 2;
+        return d.max_width > 1 && o.row_speculation && (d.dflash2 || d.mtp) && lanes >= 2;
     }
     static std::int32_t verify_rows(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         if (d.max_width <= 1) { return 0; }
@@ -1269,7 +1274,8 @@ public:
     }
 
     ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options)
-        : parameters_(parameters), device_(device), c_(parameters.model.config().text), options_(std::move(options)),
+        : parameters_(parameters), device_(device), c_(parameters.model.config().text),
+          options_(std::move(options)),
           volume_(options_.ngram_volume, ngram_table(), options_.ngram_in_ram), hash_(c_.ple.ngram, 0),
           plan_(plan_device(options_, parameters.model.config(), dim(parameters.model.resources().public_token_count))) {
         const auto& head = parameters_.draft_head;
@@ -3267,15 +3273,20 @@ public:
         //   pair round's output differed from the rows alone in 1-4 of 96 segments (2026-10-14);
         //   with DFlash2 (dflash2-pairs) both rows take the proposal's first drafts and, with
         //   --draft-tokens auto, the round's one width is chosen after it (dflash2_pair_width);
-        // - otherwise two or more rows decode plain (one draft each measured slower at four rows).
+        // - otherwise two or more rows decode plain (one MTP draft each measured slower at four rows on
+        //   Qwen3.8-Flash-Next, 197 against 155 tok/s, 2026-10; design 19.3.5), but with dflash2-rows or mtp-rows.
         // A plain round's W = 1 catch-up keeps each drafter current.
         // DFlash2 rounds of three or four rows at one shared length lost on offloaded experts (4 rows 0.78x, removed
         // 2026-10-28). dflash2-rows takes rounds of two to rows_max_rows() rows (rows_ceiling, rows_width): a round of
         // at most rows_columns() columns, its drafts per row chosen after the proposal, and a plain round without a
-        // proposal where the rows' recent rounds expect drafting not to pay (rows_propose).
+        // proposal where the rows' recent rounds expect drafting not to pay (rows_propose). mtp-rows takes the same
+        // rounds with MTP, whose draft steps cost by their count: one chain length for every row, chosen before
+        // drafting (mtp_rows_length), 0 a plain round.
         const bool rows_round = row_speculation_ && batch >= 2 && batch <= plan_.verify_rows;
         const bool pair_round = !rows_round && options_.pair_speculation && batch == 2 && (mtp_ || dflash2_);
-        const std::int32_t pair_k = rows_round   ? (rows_propose(batch) ? rows_ceiling(batch) : 0)
+        const std::span<const std::uint32_t> round_rows(lanes.data(), static_cast<std::size_t>(batch));
+        const std::int32_t pair_k = rows_round   ? (mtp_ ? mtp_rows_length(round_rows)
+                                                         : (rows_propose(batch) ? rows_ceiling(batch) : 0))
                                     : pair_round ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
                                                  : 0;
         const bool speculate = batch == 1 || pair_k > 0;
@@ -3349,8 +3360,8 @@ public:
             }
             // A one-row round verifies only its confident drafts: those its cumulative cut keeps
             // (read_mtp_drafts; every draft of a sampled row with sampled-mtp-drafts). Its width may
-            // still shrink, as the drafter staged only column 0's n-gram rows; a pair round's
-            // columns are staged at their offsets, so it keeps its length.
+            // still shrink, as the drafter staged only column 0's n-gram rows; a pair or mtp-rows round's
+            // columns are staged at their offsets, so it keeps its length (and its measured cycle its width's).
             if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
                 extents[0] = std::min(extents[0], mtp_confident_[0]);
                 drafts_[0].resize(static_cast<std::size_t>(extents[0]));
@@ -7980,11 +7991,12 @@ private:
     // i9-13900K at 6 workers on NVFP4 records).
     double cpu_expert_rate_ = 0.0; // 0 until measured
     double cpu_column_rate_ = 0.0;
-    // What an EngineHost's pool files this artifact's records and measurements under: "qwen4:" and the artifact
-    // id in hex.
+    // What an EngineHost's pool files this artifact's records and measurements under: "qwen4_exp:" and the artifact
+    // id in hex. The prefix keeps the family's name before the rename to `qwen4`: it is part of the key saved in the
+    // `.cpu-rates` file beside the expert state, which a changed prefix would no longer match.
     [[nodiscard]] std::string pool_identity() const {
         static constexpr char kHex[] = "0123456789abcdef";
-        std::string identity = "qwen4:";
+        std::string identity = "qwen4_exp:";
         for (const std::byte b : parameters_.model.info().artifact_id) {
             identity += kHex[std::to_integer<unsigned>(b) >> 4U];
             identity += kHex[std::to_integer<unsigned>(b) & 15U];
@@ -9236,6 +9248,55 @@ private:
         if (c.rounds % kRowsReport == 0) { report_rows(rows); }
         return best;
     }
+    // An mtp-rows round's chain length, before drafting (MTP's draft steps cost by their count, so unlike a DFlash2
+    // proposal they are not spent before the choice): rows_ceiling with a fixed --draft-tokens; with auto the K in
+    // [0, rows_ceiling] that maximizes the rows' expected tokens (a live drafter row's 1 + the products of its
+    // per-position acceptance, mtp_accept; any other row's 1) over rows_cost(rows, 1 + K), K = 0 a plain round. One
+    // draft more every kProbeInterval rounds keeps the next width measured.
+    std::int32_t mtp_rows_length(std::span<const std::uint32_t> lanes) {
+        const auto rows        = static_cast<std::int32_t>(lanes.size());
+        const std::int32_t cap = rows_ceiling(rows);
+        bool live              = false;
+        for (const std::uint32_t lane : lanes) { live = live || drafter_live(lanes_[lane]); }
+        if (!live || cap <= 0) { return 0; }
+        if (!options_.auto_draft_length) { return cap; }
+        // Until this row count has kTimeSamples plain cycles, every kRowsProbe-th round stays plain to measure one:
+        // a plain cycle is recorded only on a round that drafted nothing, and the prior (DFlash2's, with its
+        // proposal, or the 0.45-a-column guess where it has none) would otherwise price drafting for good.
+        RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        if (c.samples[1] < kTimeSamples && ++c.gated % kRowsProbe == 0) {
+            ++c.plain;
+            ++c.widths[1];
+            return 0;
+        }
+        std::array<double, kRowsColumnLimit> reach{};
+        reach.fill(1.0);
+        double tokens = static_cast<double>(rows), best_score = tokens, best_drafting = 0.0;
+        std::int32_t best = 0;
+        for (std::int32_t k = 1; k <= cap; ++k) {
+            for (std::int32_t b = 0; b < rows; ++b) {
+                const Lane& lane = lanes_[lanes[static_cast<std::size_t>(b)]];
+                if (!drafter_live(lane)) { continue; }
+                auto& r = reach[static_cast<std::size_t>(b)];
+                r *= lane.mtp_accept[static_cast<std::size_t>(k - 1)];
+                tokens += r;
+            }
+            const double score = tokens / rows_cost(rows, 1 + k);
+            best_drafting      = std::max(best_drafting, score);
+            if (score > best_score) {
+                best_score = score;
+                best       = k;
+            }
+        }
+        const double gain   = best_drafting / static_cast<double>(rows);
+        const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
+        c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+        if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, cap); }
+        if (best == 0) { ++c.plain; }
+        ++c.widths[static_cast<std::size_t>(1 + best)];
+        if (c.rounds % kRowsReport == 0) { report_rows(rows); }
+        return best;
+    }
     // A row count's Debug report every kRowsReport drafted rounds: the widths chosen, the rounds the gate left plain,
     // the measured cycles and the expected speed-up.
     void report_rows(std::int32_t rows) {
@@ -9252,9 +9313,10 @@ private:
         }
         char text[512];
         std::snprintf(text, sizeof(text),
-                      "dflash2-rows, rounds of %d rows: widths%s; %llu rounds plain by the gate; cycles%s; expected "
+                      "%s, rounds of %d rows: widths%s; %llu rounds plain by the gate; cycles%s; expected "
                       "speed-up of drafting %.2f",
-                      rows, widths.c_str(), static_cast<unsigned long long>(c.plain), cycles.c_str(), c.gain);
+                      mtp_ ? "mtp-rows" : "dflash2-rows", rows, widths.c_str(), static_cast<unsigned long long>(c.plain),
+                      cycles.c_str(), c.gain);
         diagnostic(text, DiagnosticLevel::Debug);
         c.widths = {};
         c.plain  = 0;

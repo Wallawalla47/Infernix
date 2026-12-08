@@ -352,11 +352,13 @@ after a 16K prompt +0.7 % and +1.9 %, the default route's struct fixture +2.5 % 
 (Dense8's struct fixture +4.3 %)
 ([design §19.3.47](maintainer/qwen3_8-flash-next-design.md#19347-fp4-locals-4-bit-route-wide-call-split-vector-cpu-kernels-2026-11-02-same-bits-default)).
 
-Its qualified fast paths (2026-10-21; on by default, `--reproducible` turns them off) are
-the request-coupling paths (two-row MTP rounds: two concurrent requests decode 84 -> 126 tok/s with
-16-bit and 125 -> 162 with 4-bit expert activations; free cache resume; preemption), sampled MTP
-drafts, and `expert-a4-residual` for long prefills with 16-bit expert activations, on every KV
-format ([model quality §6.7](maintainer/model-quality.md#67-fast-path-registry)).
+Its qualified fast paths (2026-10-21; on by default, `--reproducible` turns them off) are the
+request-coupling paths (two-row MTP rounds: two concurrent requests decode 84 -> 126 tok/s with
+16-bit and 125 -> 162 with 4-bit expert activations; since 2026-12-08 `mtp-rows`, MTP rounds of two
+or more requests, +8-12 % at four on the QAD Dense8 artifact, level at six, at eight 3 % slower
+greedy and 3 % faster sampled; free cache resume; preemption), sampled MTP drafts, and
+`expert-a4-residual` for long prefills with 16-bit expert activations, on every KV format ([model
+quality §6.7](maintainer/model-quality.md#67-fast-path-registry)).
 `--fast-path expert-a4-residual-decode` (a candidate, not qualified; timed slower than the default route:
 FP4-Local decode -10.8 % in the 2026-10-25 fast-path pass, Dense8 -9 to -10 % in an earlier run) takes the same two
 NVFP4 terms in decode and verification calls with 16-bit expert activations, on the GPU and for

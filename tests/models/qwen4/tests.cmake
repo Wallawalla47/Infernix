@@ -14,6 +14,14 @@ infernix_add_test(infernix_qwen4_chat_golden_real_test
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_qwen4_chat_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Qwen4's replies (reasoning, text, calls joined directly, a thinking budget's control) through the real Frontend's
+# output session and back into the next request's history as the same ids, so the prefix cache resumes from a reply's
+# end; skips without INFERNIX_TEST_QWEN4_TOKENIZER_DIR. CPU only.
+infernix_add_test(infernix_qwen4_reply_echo_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_reply_echo_real.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+set_tests_properties(infernix_qwen4_reply_echo_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Infernix's tool-call parser (strict and tolerant) against Qwen4-35B-A3B's release parser, qwen4_detector.py
 # (generate_qwen4_tool_call_golden.py), fed whole and in pieces, on the unconstrained and constrained routes, with its
 # differences listed. CPU only.

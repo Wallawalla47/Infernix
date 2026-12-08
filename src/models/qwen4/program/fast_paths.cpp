@@ -685,6 +685,106 @@ constexpr std::array kQualified{
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::DFlash2Rows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen4-35B-A3B's MTP rounds of two or more rows (mtp-rows: one verify call for every row's MTP chain, the drafts
+    // per row chosen each round from the cut's calibrated acceptance against the measured round costs, a plain round
+    // where drafting does not pay; the rows caps of dflash2-rows above), in place of pair rounds and plain rounds of
+    // three or more rows. Measured (RTX 5090, 2026-12-08; infernix_decode_quality_gen, INT8 KV, 16 segments of 512 +
+    // 256 tokens, --spec mtp with --draft-tokens auto, generated tok/s without it -> with it, two runs each,
+    // alternating arms). Dense8: greedy two lanes 729-734 -> 792-804, three 623-628 -> 841, four 756-759 -> 958, six
+    // 870-872 -> 937-939, eight 1,076-1,093 -> 1,075-1,076 (level; rounds of eight rows are plain at the resident
+    // 8-column cap); sampled at temperature 1 two 627 -> 654-669, three 592-604 -> 767-770, four 715-717 -> 873-882,
+    // six 839-840 -> 906-909, eight 1,042-1,046 -> 1,048-1,062. The bit-exact artifact: greedy two 623 -> 677-683, four
+    // 633-636 -> 843, eight 936-946 -> 926-935 (-1.1 %, the ranges apart; its rounds there all but 16 of ~4,060 plain;
+    // level in a rerun the same day, 922-926 -> 924-925); sampled two 511-513 -> 534-538, four 575-584 -> 739-740,
+    // eight 878-882 -> 877-879. The FP8 artifact (offloaded experts, rounds of up to eight rows): greedy two 370-371 ->
+    // 389, four 361-363 -> 438-440, eight 419-421 -> 482; sampled two 313-314 -> 324-328, four 343 -> 409-415, eight
+    // 409-411 -> 461. Greedy tokens against decoding without it (16 segments): Dense8 14, 14, 15, 16 and 16 equal at
+    // two, three, four, six and eight lanes, the bit-exact artifact 12, 15 and 16 at two, four and eight, FP8 15, 15
+    // and 2 at two, four and eight (dflash2-rows also 2: rounds past 8 columns verify on other kernels), first apart
+    // between the 11th and 192nd token. Of the 12 segments parting at two to four lanes, 7 give one-lane decoding's
+    // tokens (decoding without the path parted from it there) and 5 their own, coherent near-tie choices. Registered by
+    // the owner's rule for request-coupling paths (2026-12-04).
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen3.8-Flash-Next's MTP rounds of two or more rows (mtp-rows), on every configuration adaptive-speculation (its
+    // two-row MTP rounds) is registered on, by the owner's decision (2026-12-08). Measured on the QAD Dense8 artifact
+    // (RTX 5090, 2026-12-08; infernix_decode_quality_gen, INT8 KV, 16 segments of 512 + 256 tokens, MTP auto, generated
+    // tok/s without it -> with it): two lanes greedy 171-174 -> 174-175, sampled 164-167 -> 165-166; four greedy 153-154
+    // -> 165-167, sampled 142-144 -> 158-160; six greedy 143.7-147.6 -> 143.2-146.8, sampled 139.4-141.2 ->
+    // 140.7-142.5; eight greedy 140.5-140.9 -> 136.0-137.1 (-3.0 %, in two sessions), sampled 130.9-131.0 ->
+    // 134.1-134.6. At eight lanes its fixed parts (36 more startup graphs, 23 of 8,859 expert-cache frames) left the
+    // expert cache's hit rate and the tokens as they were where its rounds were kept from drafting (61.3-61.4 % against
+    // 61.4 %); drafting gave other greedy tokens on 13-14 of 16 segments, whose text hit the cache 60.6-60.7 %: the
+    // greedy loss comes with that text (qwen4_35b_a3b-design.md §12.1). Greedy output depends on the requests beside a
+    // row (rounds of five to seven rows verify past 8 columns on other kernels).
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value}},
     // Qwen4-35B-A3B's NVFP4 prompt experts on three A4 terms (expert-a4-residual-3: the wide prompt calls' x and h as
     // three NVFP4 terms each on the FP4 tensor cores; decode and verification calls keep the exact route,
     // Forward::expert_wide_a16), in place of the 16-bit prompt class (every prompt expert on BF16 tensor cores with FP32
@@ -887,6 +987,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // with offloaded ones): several lanes.
     case FastPath::DFlash2Rows:
         return options.speculative.backend == SpeculativeBackend::DFlash2 && options.max_concurrency > 1;
+    // The same rounds of several rows with the MTP drafter (row_speculation with MTP bound): its own entry, as
+    // adaptive-speculation is MTP's and dflash2-rows DFlash2's.
+    case FastPath::MtpRows:
+        return options.speculative.backend == SpeculativeBackend::Mtp && options.max_concurrency > 1;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
     // Prefill groups across width-routed expert jobs: several prompts at once.
@@ -1033,6 +1137,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // grid, and the chunked GDN gives the same bits for calls cut there (64-token multiples) as for one call, in
         // either arithmetic (test_gated_delta_net split_bits_case, the Flash-Next and 27B geometries).
         return path == FastPath::AdaptiveSpeculation || path == FastPath::DFlash2Pairs || path == FastPath::DFlash2Rows ||
+               path == FastPath::MtpRows ||
                path == FastPath::FreeCacheResume || path == FastPath::Preemption || path == FastPath::Q8SlicedK ||
                path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
                path == FastPath::ExpertA4Residual3H2 || path == FastPath::ExpertA4ResidualDecode ||

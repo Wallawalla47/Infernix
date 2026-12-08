@@ -204,6 +204,12 @@ enum class FastPath : std::uint8_t {
     // measured cost of such rounds (none, a plain round, where drafting does not pay). It takes over two-row rounds
     // from dflash2-pairs. The shared width couples the rows. Without it rounds of three or more rows decode plain.
     DFlash2Rows,
+    // The qwen4 family with its MTP drafter (--spec mtp): rounds of two or more decoding rows speculate within
+    // dflash2-rows' row and column bounds, every row drafting one chain length chosen before drafting from the rows'
+    // per-position acceptance against the measured cost of such rounds (none, a plain round, where drafting does not
+    // pay); greedy rows keep their cumulative cut. It takes over two-row rounds from adaptive-speculation. The shared
+    // length couples the rows. Without it rounds of three or more rows decode plain.
+    MtpRows,
     // The prefix cache resumes from any tap or endpoint and splits prefill at taps and sibling
     // boundaries. Without it prefill splits and the cache publishes and resumes only on the
     // prefill chunk grid, and decode-computed endpoints are not published.
@@ -316,7 +322,7 @@ enum class FastPath : std::uint8_t {
     ExpertFp8Pair,
 };
 
-inline constexpr std::array<FastPath, 46> kFastPaths{
+inline constexpr std::array<FastPath, 47> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -333,6 +339,7 @@ inline constexpr std::array<FastPath, 46> kFastPaths{
     FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
     FastPath::AdaptiveMtp,         FastPath::AdaptiveDFlash,
     FastPath::DFlash2Pairs,        FastPath::DFlash2Rows,
+    FastPath::MtpRows,
     FastPath::FreeCacheResume,
     FastPath::Preemption,          FastPath::IdleWidePrefill,
     FastPath::GgmlBf16Prefill,     FastPath::F16AccumulatePrefill,
@@ -364,6 +371,7 @@ inline constexpr std::array<FastPath, 46> kFastPaths{
     case FastPath::AdaptiveDFlash: return "adaptive-dflash";
     case FastPath::DFlash2Pairs: return "dflash2-pairs";
     case FastPath::DFlash2Rows: return "dflash2-rows";
+    case FastPath::MtpRows: return "mtp-rows";
     case FastPath::FreeCacheResume: return "free-cache-resume";
     case FastPath::Preemption: return "preemption";
     case FastPath::Q8SlicedK: return "q8-sliced-k";
@@ -816,9 +824,9 @@ struct EngineOptions {
     // offloaded experts ignore it.
     std::filesystem::path route_trace_path;
     std::size_t grammar_cache_bytes    = 256ULL * 1024 * 1024;
-    // Message the model receives when it hits its thinking budget, before the canonical
-    // </think> close the frontend appends when the message lacks it. Empty preserves the
-    // model's built-in end-of-thinking control suffix.
+    // Message the model receives when it hits its thinking budget, closed as the chat template
+    // closes thinking (a close the message already ends with gives way to the template's).
+    // Empty preserves the model's built-in end-of-thinking control suffix.
     std::string thinking_budget_message;
     EnginePurpose purpose              = EnginePurpose::Generation;
     int device                         = 0;

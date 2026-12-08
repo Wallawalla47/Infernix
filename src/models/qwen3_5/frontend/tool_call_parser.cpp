@@ -1569,7 +1569,8 @@ class ConstrainedToolStream {
 public:
     enum class Status { Complete, Incomplete, Invalid };
 
-    explicit ConstrainedToolStream(const Contract& contract) : contract_(contract) {}
+    explicit ConstrainedToolStream(const Contract& contract)
+        : contract_(contract), framing_(contract.joined_calls) {}
 
     // The next region bytes; the region starts at its first `<tool_call>` token, and `tokens` are the
     // offsets in `bytes` at which a `<tool_call>` token starts.

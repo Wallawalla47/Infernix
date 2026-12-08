@@ -426,8 +426,9 @@ companion (`text::GrammarStateConstraint`, the Qwen frontend's `ToolCallRules` i
 reads the whole output and fills every mask (`fill`), and its own reading decides the turn's end
 (`terminated`) and where the output may end (`complete`). Outside the calls it reads the reasoning (any
 token with bytes and the close token, never the `<tool_call>` token and never the turn's end), then
-exactly the separator's bytes (a token that spells the separator's rest and goes on begins the answer
-when the answer reads its remaining bytes), free text (any token with bytes, or the turn's end; the
+exactly the separator's bytes (the template's, below; a token that spells the separator's rest and goes
+on begins the answer when the answer reads its remaining bytes; an empty separator goes straight to the
+answer), free text (any token with bytes, or the turn's end; the
 `<tool_call>` token opens the calls), a required call's opening token, and a JSON answer beside the
 calls, which its own compiled grammar reads (`compile_tool_answer`; the companion holds its matcher, and
 the `<tool_call>` token opens the calls only as the output's first token, while in the answer's strings
@@ -542,7 +543,12 @@ document quoting them; candidates SY-04, Strata #4701). Only a free-text value (
 pattern, length bound or members; every non-strict value) goes on there: the end of the output or `\n`
 and the next call's `<tool_call>` token closes the call, other text continues the value. The
 `<tool_call>` token is the next call's opener only after that `\n` (and only when calls are parallel;
-candidates QA-02). The companion and `ConstrainedToolStream` read the framing with the same
+candidates QA-02), or also straight after the closing lines where the chat template joins a turn's calls
+directly (`CompiledChatTemplate::calls_joined`, read from a two-call turn it renders; Qwen4's
+`</tool_call><tool_call>`, the contract's `joined_calls`, `CallFraming`'s `joined`). Such a template's
+calls are generable in its own join, and the `\n` join stays legal. Until 2026-12-08 Qwen4 could join
+calls only by `\n`, so the constrained route rarely generated a second call and could read one the model
+wrote as the first call's value. The companion and `ConstrainedToolStream` read the framing with the same
 `CallFraming`, so they apply one rule; the stream holds the call's last fragment until then. A
 free-text value may also quote whole calls (`CallFraming`'s class comment, candidates H1/H2 on the
 constrained route, 2026-12-05): the model's `<tool_call>` token and `\n<function=` open a quoted call,
@@ -640,11 +646,20 @@ For constrained Chat:
 
 The reasoning ends at the model's `</think>` token, recognized by its id, never by its spelling. The
 grammar's reasoning branch is token-level: any token except `</think>` (`ExcludeToken`), then the
-`</think>` token (`Token`) and exactly the separator `\n\n`. The close token and the separator are
-model framing, not user content; grammar and decoder both recognize them by the same rule, and the
-content bytes after the separator publish as generated, with no unbounded trimming of leading
-whitespace. A line break directly before the close token is framing too (the canonical serialization
-is `\n</think>\n\n`) and is not published as reasoning.
+`</think>` token (`Token`) and exactly the separator the chat template writes after it. The close
+token and the separator are model framing, not user content; grammar and decoder both recognize them
+by the same rule, and the content bytes after the separator publish as generated, with no unbounded
+trimming of leading whitespace. The framing is read from the template while it loads
+(`ReasoningFormat`, `CompiledChatTemplate::reasoning_format`, from one assistant turn it renders):
+Qwen3.5, Qwen3.6 and Qwen3.8 write `<think>\n` ... `\n</think>\n\n`, so the separator is `\n\n` and a
+line break directly before the close token is framing too, not published as reasoning; Qwen4 writes
+`<think>` ... `</think>` with the answer or the first call straight after it, so the separator is empty
+and a line break before the close is reasoning. A template whose turn cannot be read keeps Qwen3.5's
+framing. The thinking budget's control closes with the same close. The model generates what the next
+request's history renders (the template re-renders the turn from its reasoning and answer), so the
+prefix cache resumes from the reply's end; until 2026-12-08 the grammar required Qwen3.5's `\n\n` after
+Qwen4's close too, and every continuing turn prefilled the previous reply again
+(`test_qwen4_reply_echo_real.cpp`).
 
 A Qwen tool grammar also withholds the `<tool_call>` token from the reasoning branch
 (`ReasoningFraming::withheld_token`): a call written there would never run, and since EOS is refused

@@ -767,6 +767,15 @@ and Qwen3.6 templates, a reply whose reasoning is empty or was not sent back ren
 reply with reasoning (opening with a letter, digit, quote, CJK, emoji or punctuation) and a thinking-off answer render
 as generated, so their endpoints serve the next turn; and each history has one reply frontier a reply, the reply's
 start or, for a merged start, the first token boundary past it.
+`infernix_qwen4_reply_echo_real_test` (CPU only; `INFERNIX_TEST_QWEN4_TOKENIZER_DIR`, a Qwen4-35B-A3B artifact's
+tokenizer files as the converter normalized them, which `generate_qwen4_tokenizer_golden.py` writes from an artifact,
+and its compat `chat_template.jinja`; the release's raw files keep `</think>` special, which the frontend refuses)
+checks that Qwen4's replies come back as generated: the template
+is read as `<think>` ... `</think>` with calls joined directly; a reply of reasoning and two joined calls, of reasoning,
+text and a call, of reasoning and an answer (unconstrained), and of a call with thinking off, taken as the next
+request's history holds it, is allowed id by id by the constrained route's masks, read by the output session as that
+reply, and rebuilt from what it published into the same history ids (the reply frontier is the generation prompt's
+end); and a thinking budget's control ends with a bare `</think>` that a call follows directly.
 
 The agent entry checks multi-turn continuation and branching. The preemption entry exercises
 Replay recovery and cancellation while paused or replaying; `INFERNIX_PREEMPTION_REAL_SCENARIO`

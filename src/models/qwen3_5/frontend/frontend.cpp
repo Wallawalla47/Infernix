@@ -43,10 +43,10 @@ using Json   = nlohmann::json;
 using Clock  = std::chrono::steady_clock;
 namespace fi = frontend;
 
+// The canonical thinking control's text, which the template's reasoning close (ReasoningFormat::close) ends.
 constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
-    "thinking directly now.\n</think>\n\n";
-static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
+    "thinking directly now.";
 
 // The output phases are marked by the identity of these added tokens, so the tokenizer must hold
 // each as an ordinary (non-special) added token: generation and constraints read them as text.
@@ -722,14 +722,23 @@ public:
         for (std::size_t i = 0; i < markers.turn_ends.size() && i < defaults.token_ids.size(); ++i) {
             markers.turn_ends[i] = defaults.token_ids[i];
         }
-        std::string control_suffix(kThinkingControl);
+        // The control closes the thinking as the template does (its reasoning close), so a re-rendered turn
+        // repeats it.
+        const fi::ReasoningFormat& reasoning = chat_template.reasoning_format();
+        std::string control_suffix = std::string(kThinkingControl) + reasoning.close;
         const char* control_name = "canonical thinking control suffix";
         if (!options.thinking_budget_message.empty()) {
             control_name = "thinking budget message";
             control_suffix = options.thinking_budget_message;
-            if (!control_suffix.ends_with(fi::kCanonicalReasoningCloseSerialization)) {
-                control_suffix += fi::kCanonicalReasoningCloseSerialization;
+            // A message that already ends with a close, in any template's spelling (Qwen3.5's "\n</think>\n\n" given
+            // to Qwen4, which closes with a bare `</think>`), ends with this template's instead.
+            const std::size_t last = control_suffix.rfind(fi::kReasoningCloseMarker);
+            if (last != std::string::npos &&
+                control_suffix.find_first_not_of(" \t\r\n", last + fi::kReasoningCloseMarker.size()) ==
+                    std::string::npos) {
+                control_suffix.resize(last > 0 && control_suffix[last - 1] == '\n' ? last - 1 : last);
             }
+            control_suffix += reasoning.close;
         }
         std::vector<TokenId> encoded = tokenizer->encode(control_suffix);
         if (encoded.empty()) {
@@ -747,7 +756,7 @@ public:
         }
         if (std::find(close + 1, encoded.end(), markers.reasoning_close) != encoded.end() ||
             tokenizer->decode(std::span<const int>(close + 1, encoded.end())) !=
-                fi::kReasoningCloseSeparator) {
+                reasoning.separator()) {
             throw std::invalid_argument(std::string(control_name) +
                                         " may contain </think> only as its final close");
         }
@@ -973,7 +982,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     const auto tool_call_output =
         fi::build_tool_call_output_contract(options.tool_jsons, options.deferred_tool_jsons, options.open_tool_names,
-                                            options.declared_parameter_names, options.withdrawn_tool_names);
+                                            options.declared_parameter_names, options.withdrawn_tool_names,
+                                            impl_->chat_template.calls_joined());
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
     std::optional<std::size_t> engine_tool_marker_index;
     if (cache_hints.allow_engine_automatic_shared_prefixes && !options.tool_jsons.empty()) {
@@ -1363,7 +1373,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                 .close_token = prompt.data_->starts_in_reasoning
                                    ? std::optional<std::int32_t>(impl_->markers.reasoning_close)
                                    : std::nullopt,
-                .separator   = fi::kReasoningCloseSeparator};
+                .separator   = impl_->chat_template.reasoning_format().separator()};
             // A new grammar's token-mask compile runs beside the prefill; its errors of
             // validation and conversion are still raised here (GrammarCompiler::Compile).
             constexpr auto deferred = text::GrammarCompiler::Compile::Deferred;
@@ -1393,8 +1403,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                error.what());
         }
     }
-    return OutputSession(impl_->tokenizer, impl_->markers, std::move(policy), output,
-                         prompt.data_->starts_in_reasoning, thinking,
+    return OutputSession(impl_->tokenizer, impl_->markers, impl_->chat_template.reasoning_format(),
+                         std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, std::move(tool_contract),
                          std::move(matcher), prompt.data_->continuation_content, combined);
 }

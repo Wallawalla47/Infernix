@@ -19,6 +19,7 @@ class Tokenizer;
 namespace infernix::models::qwen3_5 {
 namespace frontend {
 struct ToolCallOutputContract;
+struct ReasoningFormat;
 
 // The added tokens whose identity marks a turn's phases: `</think>` ends the reasoning and
 // `<tool_call>` opens a call. The same spellings from ordinary text tokens are text.
@@ -128,7 +129,8 @@ public:
 private:
     class Impl;
     OutputSession(std::shared_ptr<const text::Tokenizer> tokenizer,
-                  frontend::OutputMarkerTokens markers, StopPolicy policy, OutputOptions output,
+                  frontend::OutputMarkerTokens markers, const frontend::ReasoningFormat& reasoning_format,
+                  StopPolicy policy, OutputOptions output,
                   bool starts_in_reasoning, ThinkingControlOptions thinking,
                   std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,

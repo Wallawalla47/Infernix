@@ -88,6 +88,10 @@ CASES = [
     ("two calls with text between and after",
      "Two lookups.\n" + call("get_weather", [("city", "Oslo")]) + "\nand then\n" +
      call("get_weather", [("city", "Rome"), ("days", "2")]) + "\nDone."),
+    # Qwen4's template joins a turn's calls directly; Qwen3.5's puts a line break between them.
+    ("two calls joined directly", call("get_weather", [("city", "Oslo")]) + call("get_weather", [("city", "Rome")])),
+    ("two calls on separate lines",
+     call("get_weather", [("city", "Oslo")]) + "\n" + call("get_weather", [("city", "Rome")])),
     ("crlf framing", call("get_weather", [("city", "New\r\nYork"), ("days", "1")], crlf=True)),
     ("missing line break after the opener", "x <tool_call><function=get_weather>\n<parameter=city>\nA\n</parameter>\n"
                                             "</function>\n</tool_call>"),
