@@ -112,8 +112,7 @@ chat, token usage by model and client, a watchdog and an Ablation page. Everythi
 `infernix-serve.exe`, in the same folder, runs one model and serves the same APIs on `http://127.0.0.1:8080`
 (`/v1` for OpenAI clients). Download the model's files from its repository ([Models](#models)), then:
 
-**Qwen4-35B-A3B** (every expert resident in 32 GB of VRAM; with the FP8 n-gram volume, on an NVMe drive; needs a
-build from `main` until the next release):
+**Qwen4-35B-A3B** (every expert resident in 32 GB of VRAM; with the FP8 n-gram volume, on an NVMe drive):
 
 ```bat
 infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft
@@ -161,8 +160,8 @@ and the [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_
 
 ## Models
 
-Every model below runs on the latest release except Qwen4-35B-A3B, which needs a build from `main` until the next
-one. Each repository's model card gives its files, requirements, quality and speed. To convert your own
+Every model below runs on the latest release. Each repository's model card gives its files, requirements, quality and
+speed. To convert your own
 checkpoints: `python -m tools.convert` ([weight conversion](docs/weight-conversion.md)).
 
 ### Qwen4-35B-A3B
@@ -312,9 +311,8 @@ infernix-serve.exe <Qwen3.8-27B artifact> <your usual options> --loop-adapter Lo
 
 `--loop-passes N` (1-8, 1 being the base model) sets the depth, by default the adapter's own (3; 2 on Flash-Next); each
 pass costs KV memory and decode speed. On the 27B a request may ask for a shallower depth with `loop_passes`; elsewhere
-every request runs the server's. Loop adapters do not combine with `--lora` or `--ablate`, Flash-Next's NVIDIA QAD
-artifacts refuse its adapter for now, and all of them need a build from `main` until the next release. In the
-launcher: **Configure → Loop adapter folder** ([Looped Qwen](docs/looped-qwen.md)).
+every request runs the server's. `--lora` and `--ablate` run beside a loop adapter; `--lossless` and `--reference`
+refuse it. In the launcher: **Configure → Loop adapter folder** ([Looped Qwen](docs/looped-qwen.md)).
 
 #### LoRA adapters
 
