@@ -403,8 +403,8 @@ against the engine before 2026-12-06 was not measured.
   `dflash2-rows`: rounds of five to eight requests verify past 8 columns on other kernels). Of the 12 segments parting
   at two to four lanes, 7 give one-lane decoding's tokens (MTP's batched rounds without the path were the ones apart)
   and 5 their own, all coherent near-tie word choices. `--reproducible` keeps a request's output independent of the
-  others. Qwen3.8-Flash-Next does not take it (+8-12 % at four lanes there, level at six, and at eight 3 % slower
-  greedy, 3 % faster sampled).
+  others. Qwen3.8-Flash-Next takes it too since 2026-12-08 (+8-12 % at four lanes there, level at six, and at eight 3 %
+  slower greedy, 3 % faster sampled; the owner's decision).
 - Three kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
   2.5-2.7 % faster). `qsa-prepare-fused`: the QSA decode prepare in one kernel (BF16, INT8, FP8, NVFP4 and K8V4 KV;
   plain decode 1.9 % faster). `q8-dual-int8` (Dense8): the wide Q8 dense projections of prompt calls (the GDN input

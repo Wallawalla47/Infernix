@@ -789,13 +789,13 @@ int main() {
             const q::FastPathSelection flash      = q::select_fast_paths(flash_dense8, true, flash_dflash2);
             failures += check(flash.selected(FastPath::DFlash2Pairs) && !flash.selected(FastPath::DFlash2Rows),
                               "Flash-Next keeps dflash2-pairs and does not select dflash2-rows");
-            // mtp-rows likewise: Flash-Next's MTP keeps adaptive-speculation's pair rounds.
+            // mtp-rows, unlike dflash2-rows, is registered on Flash-Next (owner, 2026-12-08) beside adaptive-speculation.
             infernix::EngineOptions flash_mtp = served;
             flash_mtp.speculative.backend     = infernix::SpeculativeBackend::Mtp;
             const q::FastPathSelection flash_with_mtp = q::select_fast_paths(flash_dense8, true, flash_mtp);
             failures += check(flash_with_mtp.selected(FastPath::AdaptiveSpeculation) &&
-                                  !flash_with_mtp.selected(FastPath::MtpRows),
-                              "Flash-Next does not select mtp-rows");
+                                  flash_with_mtp.selected(FastPath::MtpRows),
+                              "Flash-Next selects mtp-rows with MTP");
         }
         // Qwen4-35B-A3B Dense8 with --expert-a4-activations: W4A4 prompt calls on 16-bit banks (MoeConfig::a4_prompts),
         // whose decode and verification are the 16-bit configuration's, so it selects that configuration's paths but

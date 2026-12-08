@@ -1422,21 +1422,22 @@ and battery.
     between the 11th and 175th token; MTP auto's own two runs parted on one segment at C = 2, and DFlash2 parted from
     MTP auto at C = 4 on the same segment and token as `mtp-rows`. Qwen3.8-Flash-Next (QAD Dense8, its n-gram table):
     C = 2 +1.4 % / level, C = 4 +8.0 / +11.5 %, C = 8 -3.0 % greedy (102 of ~4,000 rounds drafted) and +2.1 % sampled;
-    C = 6 level (three runs each), C = 8 greedy -3.0 % again (three runs each) and sampled +2.7 %: not registered
-    there. On Flash-Next at C = 2 (pair rounds, greedy, held-out text) the refitted rates were level with Basalt's
-    (196.6 against 196.6-197.8 tok/s). `--reproducible` (Dense8, MTP auto) gave the same tokens at C = 1, 4 and 8
-    greedy and C = 1 and 4 sampled. Where Flash-Next's C = 8 greedy loss comes from (2026-12-08 17:56-18:10, two runs
-    an arm, timing not resolved: the runs drifted 130 -> 138 tok/s): with `mtp-rows`' rounds kept from drafting (its
-    114 startup graphs against 78, 8,836 expert-cache frames against 8,859) the tokens equalled decoding without it on
-    16 of 16 segments and the cache hit 61.3-61.4 % of routed experts against 61.4 %; with its rounds drafting (~110
-    rounds, ~90 drafts accepted) the tokens differed on 13-14 of 16 and the cache hit 60.6-60.7 %, with ~1-2 % more
-    misses served on the CPU. The path's fixed parts leave the cache as it was; the loss comes with the drafted rounds
-    and the text they lead to (sampled, where both arms' text is random, +2.7 %). **`--spec auto` stays DFlash2 at
-    every lane count (owner, 2026-12-08), though the drafters now cross:** MTP with `mtp-rows` is 2-6 % faster greedy
-    at C = 2-4 on the NVFP4 artifacts and 1-2 % faster sampled at C = 3-4 on Dense8; DFlash2 is 3-6 % faster sampled
-    at C = 2, 4-5 % faster sampled at one lane on the NVFP4 artifacts (3 % slower on FP8) and 1.5-2.3 times as fast on
-    the CLI's chat prompts at one lane (chat prompts at C >= 2 not measured); the cells left are within 2 %. The owner
-    kept one drafter on general experience rather than give MTP a lane-count range of its own at C = 3-4.
+    C = 6 level (three runs each), C = 8 greedy -3.0 % again (three runs each) and sampled +2.7 %: registered there
+    all the same by the owner's decision (2026-12-08), with these results in front of them. On Flash-Next at C = 2
+    (pair rounds, greedy, held-out text) the refitted rates were level with Basalt's (196.6 against 196.6-197.8
+    tok/s). `--reproducible` (Dense8, MTP auto) gave the same tokens at C = 1, 4 and 8 greedy and C = 1 and 4 sampled.
+    Where Flash-Next's C = 8 greedy loss comes from (2026-12-08 17:56-18:10, two runs an arm, timing not resolved: the
+    runs drifted 130 -> 138 tok/s): with `mtp-rows`' rounds kept from drafting (its 114 startup graphs against 78,
+    8,836 expert-cache frames against 8,859) the tokens equalled decoding without it on 16 of 16 segments and the
+    cache hit 61.3-61.4 % of routed experts against 61.4 %; with its rounds drafting (~110 rounds, ~90 drafts
+    accepted) the tokens differed on 13-14 of 16 and the cache hit 60.6-60.7 %, with ~1-2 % more misses served on the
+    CPU. The path's fixed parts leave the cache as it was; the loss comes with the drafted rounds and the text they
+    lead to (sampled, where both arms' text is random, +2.7 %). **`--spec auto` stays DFlash2 at every lane count
+    (owner, 2026-12-08), though the drafters now cross:** MTP with `mtp-rows` is 2-6 % faster greedy at C = 2-4 on the
+    NVFP4 artifacts and 1-2 % faster sampled at C = 3-4 on Dense8; DFlash2 is 3-6 % faster sampled at C = 2, 4-5 %
+    faster sampled at one lane on the NVFP4 artifacts (3 % slower on FP8) and 1.5-2.3 times as fast on the CLI's chat
+    prompts at one lane (chat prompts at C >= 2 not measured); the cells left are within 2 %. The owner kept one
+    drafter on general experience rather than give MTP a lane-count range of its own at C = 3-4.
   - **Still owed:** the served corpus (B3); C = 5-8 once rounds of five to eight rows draft at resident experts
     (BQ-01).
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range

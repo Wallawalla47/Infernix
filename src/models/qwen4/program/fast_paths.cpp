@@ -718,6 +718,73 @@ constexpr std::array kQualified{
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value, kQwen4MoeHidden}},
+    // Qwen3.8-Flash-Next's MTP rounds of two or more rows (mtp-rows), on every configuration adaptive-speculation (its
+    // two-row MTP rounds) is registered on, by the owner's decision (2026-12-08). Measured on the QAD Dense8 artifact
+    // (RTX 5090, 2026-12-08; infernix_decode_quality_gen, INT8 KV, 16 segments of 512 + 256 tokens, MTP auto, generated
+    // tok/s without it -> with it): two lanes greedy 171-174 -> 174-175, sampled 164-167 -> 165-166; four greedy 153-154
+    // -> 165-167, sampled 142-144 -> 158-160; six greedy 143.7-147.6 -> 143.2-146.8, sampled 139.4-141.2 ->
+    // 140.7-142.5; eight greedy 140.5-140.9 -> 136.0-137.1 (-3.0 %, in two sessions), sampled 130.9-131.0 ->
+    // 134.1-134.6. At eight lanes its fixed parts (36 more startup graphs, 23 of 8,859 expert-cache frames) left the
+    // expert cache's hit rate and the tokens as they were where its rounds were kept from drafting (61.3-61.4 % against
+    // 61.4 %); drafting gave other greedy tokens on 13-14 of 16 segments, whose text hit the cache 60.6-60.7 %: the
+    // greedy loss comes with that text (qwen4_35b_a3b-design.md §12.1). Greedy output depends on the requests beside a
+    // row (rounds of five to seven rows verify past 8 columns on other kernels).
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Ggml, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Bf16, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Fp8Row, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, false, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Vq2}},
+    Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Q4KeyVq2Value}},
     // Qwen4-35B-A3B's NVFP4 prompt experts on three A4 terms (expert-a4-residual-3: the wide prompt calls' x and h as
     // three NVFP4 terms each on the FP4 tensor cores; decode and verification calls keep the exact route,
     // Forward::expert_wide_a16), in place of the 16-bit prompt class (every prompt expert on BF16 tensor cores with FP32
