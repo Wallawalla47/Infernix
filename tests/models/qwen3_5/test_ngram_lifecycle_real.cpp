@@ -1,3 +1,4 @@
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -58,7 +59,7 @@ struct Sink : infernix::OutputSink {
 };
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(ngram_lifecycle) {
     const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
     if (!artifact || !*artifact) { artifact = std::getenv("INFERNIX_QWEN3_8_27B_DFLASH2_WEIGHTS"); }
     if (!artifact || !*artifact) { return 77; }
@@ -455,4 +456,5 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << std::endl;
         return 1;
     }
+    return 0;
 }

@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -177,7 +179,7 @@ std::size_t max_token_run(const std::vector<infernix::TokenId>& ids) {
 }
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(ngram_concurrent) {
     const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
     if (!artifact || !*artifact) { artifact = std::getenv("INFERNIX_QWEN3_8_27B_DFLASH2_WEIGHTS"); }
     if (!artifact || !*artifact) { return 77; }
@@ -201,7 +203,7 @@ int main(int argc, char** argv) {
                     concurrency >= 2 && concurrency <= 8,
                 "concurrency must be an integer in 2..8");
 
-        infernix::Engine engine(options_for(artifact, backend, width, concurrency));
+        infernix::Engine engine = infernix::test::start_engine(options_for(artifact, backend, width, concurrency));
         const std::string source = make_source(0);
 
 

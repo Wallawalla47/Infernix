@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 
@@ -165,7 +167,7 @@ struct Decoded {
 };
 
 Decoded decode(const std::filesystem::path& artifact, std::string_view drafter, bool penalised) {
-    infernix::Engine engine(reproducible_options(artifact, drafter));
+    infernix::Engine engine = infernix::test::start_engine(reproducible_options(artifact, drafter));
     Decoded out;
     // Each request as its label and a call that submits it.
     std::vector<std::function<infernix::GenerationHandle()>> requests;
@@ -220,7 +222,7 @@ Decoded decode(const std::filesystem::path& artifact, std::string_view drafter, 
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(speculation_invariance) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: set INFERNIX_TEST_ARTIFACT to an explicit Qwen3.5 artifact\n";

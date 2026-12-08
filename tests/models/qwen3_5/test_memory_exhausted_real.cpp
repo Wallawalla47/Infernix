@@ -4,13 +4,14 @@
 //
 //   INFERNIX_TEST_ARTIFACT=out.infernix infernix_qwen3_5_memory_exhausted_real_test
 
+#include "real_family.h"
 #include "memory_exhausted_recovery.h"
 #include "real_test_artifact.h"
 
 #include <cstdio>
 #include <exception>
 
-int main() {
+INFERNIX_REAL_TEST(memory_exhausted) {
     const char* artifact = infernix::test::real_test_artifact(infernix::test::kDenseArtifactVariable);
     if (artifact == nullptr) { return 77; }
     int failures = 0;

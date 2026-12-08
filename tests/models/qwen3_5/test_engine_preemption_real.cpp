@@ -1,7 +1,9 @@
+#include "real_family.h"
 #include "models/qwen3_5/proposal_head.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "runtime/contract/execution.h"
+#include "scope_exit.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -353,10 +355,12 @@ void shutdown_paused(const std::filesystem::path& artifact, infernix::Speculativ
     // The handles keep the Engine alive (destroying it would wait for both requests to finish): stop() ends them
     // within one unit and runs the cleanup, whose hook returns once both clients have their answers (or after 5 s).
     infernix::runtime::testing::shutdown_cleanup_hook().store(&record_answered_at_cleanup);
-    engine->stop();
-    for (std::thread& client : clients) { client.join(); }
-    engine.reset();
-    infernix::runtime::testing::shutdown_cleanup_hook().store(nullptr);
+    {
+        const infernix::test::ScopeExit clear([] { infernix::runtime::testing::shutdown_cleanup_hook().store(nullptr); });
+        engine->stop();
+        for (std::thread& client : clients) { client.join(); }
+        engine.reset();
+    }
     std::cout << "client 0: " << outcomes[0] << "\nclient 1: " << outcomes[1] << '\n';
     require(paused, "no request was paused before the stop");
     const std::string answered = "an orderly stop answered " + std::to_string(g_answered_at_cleanup.load()) +
@@ -801,7 +805,7 @@ void conversations(const std::filesystem::path& artifact, infernix::SpeculativeB
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(preemption) {
     const auto configured_artifact = setting("INFERNIX_TEST_ARTIFACT", "");
     if (configured_artifact.empty()) {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";

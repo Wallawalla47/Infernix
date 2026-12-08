@@ -1,3 +1,4 @@
+#include "real_family.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "graph_prepare_probe.h"
@@ -389,8 +390,6 @@ int exercise_vision_dflash(const char* artifact, const std::vector<infernix::Tok
     return 0;
 }
 
-} // namespace
-
 int run(const char* artifact) {
     const std::vector<infernix::TokenId> prompt{
         248045, 846,    198, 109266, 3709,  96220, 117443, 97913,
@@ -453,7 +452,9 @@ int run(const char* artifact) {
     return 0;
 }
 
-int main() {
+} // namespace
+
+INFERNIX_REAL_TEST(dflash) {
     // DFlash's drafter lives in the MoE artifact (the 35B-A3B).
     const char* artifact = infernix::test::real_test_artifact(infernix::test::kMoeArtifactVariable);
     if (artifact == nullptr) { return 77; }

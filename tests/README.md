@@ -60,12 +60,15 @@ real artifact and holds most of the device and its pinned host memory) gets `RUN
 `gpu;real` labels and skip code 77, and every entry without its own `TIMEOUT` gets one (900 s, or
 3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run.
 `ctest -LE real` runs everything else. The real-artifact tests of a model family may link into one
-executable, `infernix_<family>_real_cases` (`tests/real_family.h`; the Flash-Next tests do), which runs
+executable, `infernix_<family>_real_cases` (`tests/real_family.h`; the Flash-Next and Qwen3.5 tests do), which runs
 one case or several in order in one process (`infernix_qwen4_real_cases prefix_cache + resume_cold mtp`;
 `--list` names the cases). Each case keeps its entry under its
 old name, labelled `real_case`, for a rerun of that case alone; the family's group entries (label `real`)
 run every case once, a few groups a family, so a Flash-Next case after a group's first starts its Engines
-on the warm EngineHost instead of paying a cold start (~25 s) in a process of its own. A group prints
+on the warm EngineHost instead of paying a cold start (~25 s) in a process of its own, and a Qwen3.5 case takes
+the model the case before it left (the Qwen3.5 groups are split by the artifact their cases read). A member
+runs once a process unless it is defined with `INFERNIX_REAL_TEST_REPEATABLE` (it keeps no state between
+runs), which a group may run once for each argument list. A group prints
 `-- case <name>: PASSED|FAILED|SKIPPED (<s> s)` per case and goes on after a failure; it fails if any case
 fails and skips (77) only if every case skips. Configuring fails if a case is in no group or in two. The
 whole real suite is `ctest -L real -LE real_case` (`-L real` alone runs the groups and every case again).
@@ -452,7 +455,8 @@ last Engine left in them, instead of page-locking 59 GiB and reading 51 GiB agai
 team's rates an earlier start of the same configuration settled (together about 22-26 s of a 30-34-s
 Dense8 start). Everything else in a start runs as without the host.
 `infernix_qwen4_engine_host_real_test` checks that Engines on a reused host give the
-reproducible-route tokens of an Engine without one, and keep most of the records the last left. The
+reproducible-route tokens of an Engine without one, keep most of the records the last left, and that a
+start of the last Engine's weights takes its model and sizes a fresh start's expert cache. The
 hand-run tools (forward, score, route trace) and that test's reference Engine start without a host.
 
 The Inkling 2 and Qwen3.5-family Engine tests start theirs on the same kind of host

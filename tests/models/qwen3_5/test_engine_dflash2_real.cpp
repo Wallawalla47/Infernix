@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 #include "speculative_page_boundary.h"
@@ -66,7 +68,7 @@ infernix::PromptInput media_prompt(infernix::MediaKind kind) {
 // supplies the actual weight representations. A tree table ("16" or "16,12,10", see
 // --draft-tree-nodes) runs every round family through DFlash2 tree verification; "auto" lets the
 // automatic widths choose.
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(dflash2) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";
@@ -115,7 +117,7 @@ int main(int argc, char** argv) {
         // fast paths; the exact route verifies fixed chains and resumes on the chunk grid.
         options.fast_path_candidates = {infernix::FastPath::AdaptiveSpeculation,
                                         infernix::FastPath::FreeCacheResume};
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         require(engine.memory_summary().kv_cache == options.kv_cache,
                 "Engine did not select the requested KV dtype");
         if (graph) {
@@ -287,4 +289,5 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         return 1;
     }
+    return 0;
 }

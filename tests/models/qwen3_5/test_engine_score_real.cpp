@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 #include "real_test_artifact.h"
 
@@ -14,7 +16,7 @@
 // Arguments: none (the dense artifact, INFERNIX_TEST_ARTIFACT) or `offloaded` (INFERNIX_TEST_OFFLOADED_ARTIFACT, the
 // 122B-A10B, whose experts are offloaded). Scoring keeps the model's own default prefill chunk: 1,024 on a dense
 // Qwen3.5 artifact, 16,384 with offloaded experts (model_instance.cpp).
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(score) {
     const bool offloaded = argc > 1 && std::string_view(argv[1]) == "offloaded";
     const char* artifact = infernix::test::real_test_artifact(
         offloaded ? infernix::test::kOffloadedArtifactVariable : infernix::test::kDenseArtifactVariable);
@@ -31,7 +33,7 @@ int main(int argc, char** argv) {
     // layer 3 to 0.4 relative L2 (another first target token, 2026-11-24; the same request repeated is bit-identical),
     // so the offloaded entry scores on the reproducible route, where those checks are bit-identical.
     options.fast_paths = !offloaded;
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const auto& effective = engine.options();
     if (effective.max_concurrency != 1 || effective.prefill_chunk != default_chunk ||
         effective.kv_capacity.mode != infernix::KvCapacityMode::Explicit ||

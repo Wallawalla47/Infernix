@@ -4,6 +4,8 @@
 // projections' 512-column chunks and the MLP/MoE 4,096-column passes are crossed); log-probabilities
 // are valid and a repeated text is predicted well.
 
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <cmath>
@@ -12,7 +14,7 @@
 #include <string>
 #include <vector>
 
-int main() {
+INFERNIX_REAL_TEST(lossless) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_TEST_ARTIFACT is not set\n";
@@ -27,7 +29,7 @@ int main() {
     options.kv_cache      = infernix::KvCacheStorage::BFloat16;
     options.fast_paths    = false;
     options.lossless      = true;
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
 
     const std::string paragraph =
         "The lossless route computes each operation of the model exactly and rounds it once, so a "

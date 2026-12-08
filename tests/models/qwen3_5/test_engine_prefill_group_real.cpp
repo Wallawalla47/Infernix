@@ -25,6 +25,7 @@
 //   INFERNIX_TEST_ARTIFACT=model.infernix [INFERNIX_PREFILL_GROUP_SPEC=dflash2] [INFERNIX_PREFILL_GROUPS_CANDIDATE=0]
 //   [INFERNIX_PREFILL_GROUPS_OFF=1] infernix_qwen3_5_prefill_group_real_test
 
+#include "real_family.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -331,7 +332,7 @@ void chat_scenario(const char* artifact) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(prefill_group) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = env("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr) {
