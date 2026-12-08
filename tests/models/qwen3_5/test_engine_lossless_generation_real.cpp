@@ -7,6 +7,7 @@
 //    and resumed from the prefix cache.
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -113,7 +114,7 @@ void diagnose(const char* artifact, const std::vector<infernix::TokenId>& prompt
     const auto first = static_cast<std::uint32_t>(prompt.size());
     constexpr std::uint32_t kTop = 5;
     for (const bool lossless : {true, false}) {
-        infernix::Engine engine(scoring_options(artifact, lossless));
+        infernix::Engine engine = infernix::test::start_engine(scoring_options(artifact, lossless));
         const infernix::ScoreResult score = engine.score_tokens(sequence, first, {.top_k = kTop});
         std::cout << (lossless ? "lossless" : "reproducible") << " scoring at output " << m << ":";
         for (std::uint32_t j = 0; j < kTop; ++j) {
@@ -121,7 +122,7 @@ void diagnose(const char* artifact, const std::vector<infernix::TokenId>& prompt
         }
         std::cout << "\n";
     }
-    infernix::Engine engine(generation_options(artifact, 512, 1, false));
+    infernix::Engine engine = infernix::test::start_engine(generation_options(artifact, 512, 1, false));
     std::vector<infernix::TokenId> through = prompt;
     through.insert(through.end(), greedy.begin(), greedy.begin() + static_cast<std::ptrdiff_t>(m));
     infernix::RequestOptions readout = request(true, 0);
@@ -157,7 +158,7 @@ int main() {
         std::vector<infernix::TokenId> greedy;
         std::vector<std::vector<infernix::TokenId>> solo;
         {
-            infernix::Engine engine(generation_options(artifact, 512, 4, true));
+            infernix::Engine engine = infernix::test::start_engine(generation_options(artifact, 512, 4, true));
             for (const std::string& text : prompts) { tokens.push_back(engine.tokenize_text(text)); }
             greedy = engine.generate(engine.prepare_tokens(tokens[0]), request(true, 0)).generated_token_ids;
             require(greedy.size() == kOutput, "the greedy request stopped early");
@@ -190,7 +191,7 @@ int main() {
         }
         {
             // Another prefill chunk and one lane.
-            infernix::Engine engine(generation_options(artifact, 1024, 1, false));
+            infernix::Engine engine = infernix::test::start_engine(generation_options(artifact, 1024, 1, false));
             // Sampled (temperature 1) shows any arithmetic difference greedy decoding would.
             require_same("prefill chunk 1024 (sampled)", solo[0],
                          engine.generate(engine.prepare_tokens(tokens[0]), request(false, 100)).generated_token_ids);
@@ -199,7 +200,7 @@ int main() {
         // generated position is the generated token.
         std::vector<infernix::TokenId> scored;
         {
-            infernix::Engine engine(scoring_options(artifact, true));
+            infernix::Engine engine = infernix::test::start_engine(scoring_options(artifact, true));
             std::vector<infernix::TokenId> sequence = tokens[0];
             sequence.insert(sequence.end(), greedy.begin(), greedy.end());
             const auto first = static_cast<std::uint32_t>(tokens[0].size());

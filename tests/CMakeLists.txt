@@ -10,6 +10,7 @@ include(models/inkling2/tests.cmake)
 include(models/qwen3_5/tests.cmake)
 include(models/qwen4/tests.cmake)
 include(ops/tests.cmake)
+infernix_finish_real_families()
 # Machine probes of the Qwen3.8-Flash-Next memory track, built beside the tests.
 include(${PROJECT_SOURCE_DIR}/tools/flash_next_probe/probes.cmake)
 
@@ -20,7 +21,10 @@ include(${PROJECT_SOURCE_DIR}/tools/flash_next_probe/probes.cmake)
 # - every entry has a timeout, so a hung wait fails its entry instead of stalling the run.
 get_property(infernix_registered_tests DIRECTORY PROPERTY TESTS)
 foreach(test_name IN LISTS infernix_registered_tests)
-  if(test_name MATCHES "_real")
+  get_test_property(${test_name} LABELS test_labels)
+  # A real family's single-case entries (label real_case) stay out of `-L real -LE real_case`: its groups run them;
+  # a further artifact's pass (label artifact_pass) runs with `-L artifact_pass` alone.
+  if(test_name MATCHES "_real" AND NOT "real_case" IN_LIST test_labels AND NOT "artifact_pass" IN_LIST test_labels)
     set_tests_properties(${test_name} PROPERTIES
       RUN_SERIAL TRUE LABELS "gpu;real" SKIP_RETURN_CODE 77)
   endif()

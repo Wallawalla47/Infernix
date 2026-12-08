@@ -20,17 +20,19 @@
 // each lane's positions after the call (a pair call's head, its tap's copy of the drafter group, then its tail). INFERNIX_QWEN4_REPRODUCIBLE=1 runs the reproducible route (no fast path: FP4-Local's
 // W4A16 experts then take their exact routes, and each prompt runs its cold calls, so the chat prompts' units are
 // single calls and no pair call is required; it publishes only on the prefill-chunk grid, so the next turns resume
-// nothing, alone or grouped). INFERNIX_QWEN4_GROUP_CANDIDATE=1 adds the prefill-groups fast path as a
+// nothing, alone or grouped). The `candidate` argument adds the prefill-groups fast path as a
 // candidate (as --fast-path does), for an artifact whose expert kernels go by the call's width (W4A4 Dense8, the
-// expert-a4-residual configurations), where no group forms without it. INFERNIX_QWEN4_PREFILL_GROUPS_OFF=1 runs with
+// expert-a4-residual configurations), where no group forms without it; it skips (77) where the probe Engine does not
+// select the path, since its Engines are then those of the case without it. INFERNIX_QWEN4_PREFILL_GROUPS_OFF=1 runs with
 // EngineOptions::prefill_groups off (--prefill-groups off): no group may form. Skips (77) without INFERNIX_QWEN4_ARTIFACT
 // (INFERNIX_QWEN4_NGRAM: its n-gram volume).
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] [INFERNIX_QWEN4_DFLASH2=drafter.infernix]
-//   [INFERNIX_QWEN4_REPRODUCIBLE=1] [INFERNIX_QWEN4_GROUP_CANDIDATE=1] infernix_qwen4_prefill_group_real_test
+//   [INFERNIX_QWEN4_REPRODUCIBLE=1] infernix_qwen4_real_cases prefill_group [candidate]
 
+#include "real_family.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -59,6 +61,11 @@ bool flag(const char* name) {
 }
 bool reproducible() { return flag("INFERNIX_QWEN4_REPRODUCIBLE"); }
 bool groups_off() { return flag("INFERNIX_QWEN4_PREFILL_GROUPS_OFF"); }
+// The `candidate` argument: the prefill-groups path as a candidate (as --fast-path adds one), for an artifact whose
+// expert kernels go by the call's width (W4A4, expert-a4-residual), where no group forms without it.
+bool group_candidate = false;
+// Whether the probe Engine (decode_exclusions) selected the prefill-groups fast path.
+bool prefill_groups_selected = false;
 
 // The Program's "prefill group:" lines (its units' widths, "head + tail" for a pair call), its latest startup line
 // "prefill groups: <mode> ...", and warnings to stderr.
@@ -93,12 +100,7 @@ infernix::EngineOptions base_options(const char* artifact, const char* drafter) 
     }
     options.fast_paths     = !reproducible();
     options.prefill_groups = !groups_off();
-    // INFERNIX_QWEN4_GROUP_CANDIDATE=1: the prefill-groups path as a candidate (as --fast-path adds one), for an artifact
-    // whose expert kernels go by the call's width (W4A4, expert-a4-residual), where no group forms without it.
-    if (const char* candidate = std::getenv("INFERNIX_QWEN4_GROUP_CANDIDATE");
-        candidate != nullptr && std::strcmp(candidate, "1") == 0) {
-        options.fast_path_candidates = {infernix::FastPath::PrefillGroups};
-    }
+    if (group_candidate) { options.fast_path_candidates = {infernix::FastPath::PrefillGroups}; }
     options.diagnostic_observer.callback = [](const infernix::Diagnostic& d) {
         if (d.message.rfind("prefill group:", 0) == 0) {
             const std::lock_guard<std::mutex> lock(group_mutex);
@@ -137,6 +139,9 @@ const std::vector<infernix::FastPath>& decode_exclusions(const char* artifact, c
         if (!reproducible()) {
             const infernix::Engine probe(base_options(artifact, drafter), infernix::test::engine_host());
             const infernix::LoadSummary summary = probe.load_summary();
+            prefill_groups_selected = std::find(summary.fast_paths.begin(), summary.fast_paths.end(),
+                                                infernix::fast_path_name(infernix::FastPath::PrefillGroups)) !=
+                                      summary.fast_paths.end();
             for (const infernix::FastPath path : kDecodeCoupling) {
                 if (std::find(summary.fast_paths.begin(), summary.fast_paths.end(), infernix::fast_path_name(path)) !=
                     summary.fast_paths.end()) {
@@ -403,14 +408,30 @@ void chat_scenario(const char* artifact, const char* drafter) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(prefill_group) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
         return 77;
     }
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "candidate") != 0) {
+            std::fprintf(stderr, "FAIL: usage: prefill_group [candidate]\n");
+            return 2;
+        }
+        group_candidate = true;
+    }
     try {
+        // With the candidate, an Engine that does not select the path runs the Engines of the case without it again.
+        if (group_candidate && !reproducible()) {
+            (void)decode_exclusions(artifact, nullptr);
+            if (!prefill_groups_selected) {
+                std::printf("SKIP: the prefill-groups candidate is not selected on this artifact (the case without it "
+                            "runs the same Engines)\n");
+                return 77;
+            }
+        }
         raw_scenario(artifact, nullptr);
         chat_scenario(artifact, nullptr);
         if (const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2"); drafter != nullptr && *drafter != '\0') {

@@ -98,6 +98,7 @@ public:
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&, const StartupObserver*);
+    friend void adopt_options(Model&, const LoadOptions&);
     Model(Config config, LoadOptions options, TextWeights weights, std::vector<BoundWeight> bound,
           FrontendResources resources, InstanceInfo info, artifact::MaterializedArtifact backing,
           std::optional<artifact::MaterializedArtifact> draft_backing, PackedWeights packed, Q8Weights q8,

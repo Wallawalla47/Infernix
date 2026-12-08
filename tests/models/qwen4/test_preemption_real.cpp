@@ -43,10 +43,11 @@
 //   infernix_qwen4_preemption_real_test [--mtp] [--plain] [--dflash2] [--penalties]
 //   (default: plain, penalties and MTP, and DFlash2 when INFERNIX_QWEN4_DFLASH2 is set)
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -371,7 +372,7 @@ int run_penalty_pause(const char* artifact, const char* ngram) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(preemption) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");

@@ -1008,9 +1008,14 @@ void ModelInstance::resize_context(const EngineOptions& options) {
     capacity = options.max_context;
 }
 
-ModelInstance::~ModelInstance() = default;
+ModelInstance::~ModelInstance() {
+    // The Program first (it reads the Model's weights until it ends), then the Model back to the host's shelf.
+    program.reset();
+    if (shelf && shelf_key && model) { shelf->keep(std::move(*shelf_key), std::move(model)); }
+}
 
-ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, EnginePlan* planned) {
+ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, EnginePlan* planned,
+                                 const std::shared_ptr<ModelShelf>& shelf) {
     // The artifact is opened once; an unreadable one is reported after the option checks.
     const bool plan_only = planned != nullptr;
     const auto start = Clock::now();
@@ -1028,6 +1033,26 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     const bool dense_a8      = options.a8_activations && options.fast_paths && !options.lossless &&
                           dense_a8_artifact(reader.directory());
     load.a8_dense = dense_a8;
+    // A start on an EngineHost takes the Model the host kept for these weights (model_shelf.h), before the free memory
+    // is read (a kept Model of other weights is freed there); the plan below is still made (its queries size the
+    // start), but the weights are not read or uploaded. A start that fails before its instance holds the Model gives
+    // it back.
+    std::optional<ModelKey> key;
+    std::unique_ptr<models::qwen3_5::Model> kept;
+    if (shelf && !plan_only) {
+        key  = model_key(models::Architecture::Qwen3_5, options, load);
+        kept = shelf->take_qwen3_5(*key);
+    }
+    struct GiveBack {
+        const std::shared_ptr<ModelShelf>& shelf;
+        std::optional<ModelKey>& key;
+        std::unique_ptr<models::qwen3_5::Model>& model;
+        ~GiveBack() {
+            if (model && shelf && key) { shelf->keep(*key, std::move(model)); }
+        }
+    } give_back{shelf, key, kept};
+    if (kept) { models::qwen3_5::adopt_options(*kept, load); }
+    const bool reused = kept != nullptr;
     auto plan     = models::qwen3_5::plan_load(reader, load);
     // --a16-activations on an artifact whose text projections permit 4- or 8-bit activations (NVIDIA's NVFP4 and FP8
     // 27B layers): they run 16-bit instead. The default follows the checkpoint's specification, so the launch says so.
@@ -1284,7 +1309,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     // tail mirror meanwhile (its staging slots are released again), which the guard takes off the shared system
     // memory use it reads.
     std::uint64_t pinned_in_load = 0;
-    if (!plan_only) {
+    if (!plan_only && !reused) {
         if (!spill_source) { spill_source = open_vram_budget_source(device.device, options.vram_past_budget); }
         dense_bytes    = plan.materialization().device_capacity_bytes + plan.draft_device_bytes();
         pinned_in_load = plan.materialization().pinned_capacity_bytes + tail_mirror;
@@ -1295,8 +1320,30 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     // The kernel images load beside the weights: the RAM plan above counted them as the process's growth.
     std::optional<ops::KernelImagesLoad> kernel_images;
     if (!plan_only) { kernel_images.emplace(device.device); }
-    auto model = plan_only ? models::qwen3_5::plan_model(std::move(plan))
+    // Kept on the host only where nothing of the Model changes while it runs: resident weights without the vision
+    // ladder (its tail is evicted and restored), a loop adapter or the MTP experts' device pool.
+    const bool keepable = key && !plan.offloaded_experts() && !ladder && load.loop_adapter.empty() && !load.mtp_expert_pool;
+    std::unique_ptr<models::qwen3_5::Model> model;
+    if (reused) {
+        model = std::move(kept);
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Debug,
+                           "weights kept on the EngineHost by an earlier Engine (%.1f GiB), not read again",
+                           static_cast<double>(model->storage_stats().device_capacity_bytes +
+                                               model->draft_artifact_device_bytes()) /
+                               (1024.0 * 1024.0 * 1024.0));
+    } else {
+        model = plan_only ? models::qwen3_5::plan_model(std::move(plan))
                           : models::qwen3_5::materialize_model(std::move(plan), device, &options.startup_observer);
+    }
+    struct GiveBackLoaded { // a keepable Model goes to the shelf too if the start fails from here
+        const std::shared_ptr<ModelShelf>& shelf;
+        std::optional<ModelKey>& key;
+        std::unique_ptr<models::qwen3_5::Model>& model;
+        bool keepable;
+        ~GiveBackLoaded() {
+            if (model && keepable) { shelf->keep(*key, std::move(model)); }
+        }
+    } give_back_loaded{shelf, key, model, keepable};
     device.synchronize();
     if (kernel_images) { report_kernel_images(options, kernel_images->finish()); }
     if (spill) {
@@ -1335,6 +1382,10 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     // fails the start by name instead of slowing every proposal round.
     if (spill) { spill->begin(); }
     auto instance = std::make_unique<ModelInstance>(std::move(model), options);
+    if (keepable) {
+        instance->shelf     = shelf;
+        instance->shelf_key = key;
+    }
     // The adapter's VRAM as allocated (or, for Engine::plan, as it would be): the lossless route's layout is larger.
     if (const auto* loop = instance->model->loop()) {
         // The loop adapter's updates are its LoRA binding: one line for both.
@@ -1880,10 +1931,12 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         if (fast.selected(FastPath::IdleWidePrefill)) { summary.idle_prefill_width = planned_idle_width; }
     }
     summary.load_seconds         = std::chrono::duration<double>(Clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    // A start that took a kept Model read and uploaded nothing.
+    summary.weights_reused       = reused;
+    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds;
+    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes;
+    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes;
+    summary.peak_staging_bytes   = reused ? 0U : stats.peak_staging_bytes;
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.context_cost         = std::move(context_cost.summary);

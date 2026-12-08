@@ -30,15 +30,17 @@
 //    the greedy and parsed replies at C = 2 give their plain tokens (auto, auto with a skewed deal and 7 drafts), and
 //    rounds of several rows drafted, auto's at unequal widths and the skewed deal's with rows verifying none and all of
 //    their drafts (also under each --kv-dtype, 8; under int8 also C = 8 with 7 drafts: 64 verify columns).
-// 8. --kv-dtype (the full visits' pools quantized): each format as a variant of 6 (accepted with --reproducible),
+// 8. --kv-dtype (the full visits' pools quantized): each format as a variant of 6 (accepted with --reproducible;
+//    its reference, graphs and C = 4: chunks of 7 and the long prompt's one call run for 6's weight and activation
+//    variants and prompt-pv16's, a format's long-prompt chunking is the 10,000-token pair below),
 //    DSpark (auto, graphs) giving its plain tokens, and a 10,000-token prompt's greedy continuation the same in chunks
 //    of 4,096 and 1,000; bf16p (lossless) gives bf16's tokens throughout, the others' agreement with BF16's is reported.
 //    8a. The prefill units at long context: a 25,400-token prompt at the default chunk (units cut by the prompt attention's
 //    waves, Program::wave_unit) continues as in chunks of 1,000.
 //    8b. --kv-window-dtype apart from the pools' format: bf16p windows over bf16 pools and bf16 windows over bf16p pools
 //    give bf16's tokens, bf16p and bf16 windows over int8 and vq2 pools each other's (the golden continuation, C = 4,
-//    a 160-token reply plain and under DSpark, the 10,000-token prompt in chunks of 4,096 and 1,000); int8 windows over
-//    bf16 pools run 6's checks.
+//    a 160-token reply plain and under DSpark, the 10,000-token prompt in chunks of 4,096); int8 windows over bf16
+//    pools run 6's checks (as a format) and the 10,000-token prompt in chunks of 1,000 too.
 // 9. A stalled MoE call (INFERNIX_INKLING2_STALL_ONLY runs it alone): the request fails with the stall, the next one
 //    gives its solo tokens.
 // Reported, not judged: a chat turn's channels, a turn whose thinking budget (6) injects the control (the mixed-width
@@ -49,6 +51,7 @@
 //   INFERNIX_INKLING2_PROMPT_LOGITS_GUARD  the forward test's prompt-route logits ([32][V] FP32), for 5
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "models/inkling2/program/test_taps.h"
 
 #include <nlohmann/json.hpp>
@@ -60,6 +63,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -192,7 +196,7 @@ std::vector<float> long_scores(const std::filesystem::path& artifact, std::uint3
                                const std::vector<std::uint32_t>& positions) {
     infernix::EngineOptions options = engine_options(artifact, chunk, false, 1, kLongContext);
     options.purpose                 = infernix::EnginePurpose::CausalScoring;
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     infernix::ScoreOptions score;
     score.logits_positions = positions;
     return engine.score_tokens(prompt, 1, score).logits;
@@ -221,7 +225,7 @@ void stalled_moe(const std::filesystem::path& artifact) {
     // Plain decoding: every decode call is one column, the one-column MoE (moe_single) whose counters a stall leaves.
     infernix::EngineOptions options = engine_options(artifact, 16, true, 1);
     options.speculative.backend     = infernix::SpeculativeBackend::None;
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const Tokens solo = engine.generate(engine.prepare(chat(texts()[1])), sampled(1)).generated_token_ids;
     inkling_testing::force_moe_stall(1);
     std::string error;
@@ -242,6 +246,8 @@ int main() {
     const char* artifact  = std::getenv("INFERNIX_INKLING2_ARTIFACT");
     const char* reference = std::getenv("INFERNIX_INKLING2_REFERENCE");
     const char* guard     = std::getenv("INFERNIX_INKLING2_PROMPT_LOGITS_GUARD");
+    // The default route's fast paths with bf16 pools (engine_options(artifact, 0, true, 1)), when 7 started that Engine.
+    std::optional<std::vector<std::string>> plain_paths;
     if (artifact == nullptr || reference == nullptr) {
         std::cout << "skip: set INFERNIX_INKLING2_ARTIFACT and INFERNIX_INKLING2_REFERENCE\n";
         return 77;
@@ -260,7 +266,7 @@ int main() {
         std::vector<Tokens> reference_tokens;
         {
             // The reference: no graphs, 16 columns a prefill call, one request at a time.
-            infernix::Engine engine(engine_options(artifact, 16, false, 1));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 16, false, 1));
             const auto first = engine.generate(engine.prepare_tokens(prompt), greedy(8));
             std::cout << "eager greedy: " << first.generated_token_ids.size() << " tokens, finish "
                       << static_cast<int>(first.finish_reason) << ", prompt " << first.prompt.prompt_tokens
@@ -274,7 +280,7 @@ int main() {
             reference_tokens = alone(engine);
         }
         {
-            infernix::Engine engine(engine_options(artifact, 16, true, 8));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 16, true, 8));
             require_same("graphs: greedy continuation of the golden prompt", continuation,
                          engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids);
             require_alone("graphs alone", engine, reference_tokens);
@@ -324,14 +330,14 @@ int main() {
                       << nlohmann::json(capped.content.substr(0, 160)).dump() << '\n';
         }
         {
-            infernix::Engine engine(engine_options(artifact, 7, true, 8));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 7, true, 8));
             require_alone("prefill chunks of 7", engine, reference_tokens);
         }
         {
             // 3b. Prefill groups at the default chunk: three chat prompts, prepared first and submitted right after a
             //     900-token prompt (whose unit runs while they queue), are admitted together and prefill in one prompt
             //     call. Judged: each gives its solo tokens, and at least one unit ran in another lane's call.
-            infernix::Engine engine(engine_options(artifact, 0, true, 4));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 0, true, 4));
             const Tokens blocker = long_prompt(engine, 900);
             std::vector<decltype(engine.prepare(chat(texts()[0])))> prompts;
             for (std::size_t i = 0; i < 3; ++i) { prompts.push_back(engine.prepare(chat(texts()[i]))); }
@@ -360,7 +366,8 @@ int main() {
             infernix::RequestOptions reasoning = greedy(160);
             reasoning.output.raw               = false;
             {
-                infernix::Engine engine(engine_options(artifact, 0, true, 1));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 0, true, 1));
+                plain_paths = engine.load_summary().fast_paths;
                 plain_long = engine.generate(engine.prepare(chat(texts()[1])), long_greedy).generated_token_ids;
                 plain_reasoning = engine.generate(engine.prepare(chat(texts()[0])), reasoning).generated_token_ids;
             }
@@ -371,7 +378,7 @@ int main() {
                     options.speculative.backend           = infernix::SpeculativeBackend::DSpark;
                     options.speculative.draft_tokens_auto = automatic;
                     options.speculative.draft_tokens      = 7;
-                    infernix::Engine engine(options);
+                    infernix::Engine engine = infernix::test::start_engine(options);
                     const std::string label = std::string("dspark (") + (automatic ? "auto" : "7 drafts") +
                                               (graphs ? ", graphs" : ", eager") + ")";
                     require_same(label + ": greedy continuation of the golden prompt", continuation,
@@ -413,7 +420,7 @@ int main() {
                 options.speculative.draft_tokens_auto = automatic;
                 options.speculative.draft_tokens      = 7;
                 infernix::models::inkling2::testing::set_skewed_dealing(skewed);
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const std::string label =
                     std::string("dspark rows (") + (skewed ? "auto, skewed deal" : automatic ? "auto" : "7 drafts") + ")";
                 const std::uint64_t together = infernix::models::inkling2::testing::rows_drafted_together();
@@ -466,7 +473,7 @@ int main() {
                 infernix::EngineOptions options = engine_options(artifact, 0, true, 4);
                 options.speculative.backend           = infernix::SpeculativeBackend::DSpark;
                 options.speculative.draft_tokens_auto = true;
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const Tokens blocker = long_prompt(engine, 900);
                 auto p0 = engine.prepare(chat(texts()[0])), p1 = engine.prepare(chat(texts()[1]));
                 auto p2 = engine.prepare(chat(texts()[0]));
@@ -495,7 +502,7 @@ int main() {
                 options.speculative.proposal_head     = infernix::ProposalHead::Optimized;
                 std::unique_ptr<infernix::Engine> shortlisted;
                 try {
-                    shortlisted = std::make_unique<infernix::Engine>(options);
+                    shortlisted = std::make_unique<infernix::Engine>(infernix::test::start_engine(options));
                 } catch (const std::exception& error) {
                     if (std::getenv("INFERNIX_INKLING2_RANKED") != nullptr ||
                         std::string(error.what()).find("no token ranking") == std::string::npos) {
@@ -528,14 +535,14 @@ int main() {
                 plain.expert_a16_activations  = true;
                 Tokens a16_long;
                 {
-                    infernix::Engine engine(plain);
+                    infernix::Engine engine = infernix::test::start_engine(plain);
                     a16_long = engine.generate(engine.prepare(chat(texts()[1])), long_greedy).generated_token_ids;
                 }
                 infernix::EngineOptions options       = plain;
                 options.speculative.backend           = infernix::SpeculativeBackend::DSpark;
                 options.speculative.draft_tokens_auto = true;
                 options.speculative.draft_tokens      = 7;
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const auto result = engine.generate(engine.prepare(chat(texts()[1])), long_greedy);
                 require_same("dspark (auto, graphs), a16: a 160-token greedy reply", a16_long, result.generated_token_ids);
                 const infernix::SpeculativeStats& s = result.speculative;
@@ -550,14 +557,14 @@ int main() {
                 plain.a8_activations          = true;
                 Tokens a8_long;
                 {
-                    infernix::Engine engine(plain);
+                    infernix::Engine engine = infernix::test::start_engine(plain);
                     a8_long = engine.generate(engine.prepare(chat(texts()[1])), long_greedy).generated_token_ids;
                 }
                 infernix::EngineOptions options       = plain;
                 options.speculative.backend           = infernix::SpeculativeBackend::DSpark;
                 options.speculative.draft_tokens_auto = true;
                 options.speculative.draft_tokens      = 7;
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const auto result = engine.generate(engine.prepare(chat(texts()[1])), long_greedy);
                 require_same("dspark (auto, graphs), a8: a 160-token greedy reply", a8_long, result.generated_token_ids);
                 const infernix::SpeculativeStats& s = result.speculative;
@@ -571,20 +578,20 @@ int main() {
             Tokens prompt;
             Tokens oracle_long, oracle_request;
             {
-                infernix::Engine engine(engine_options(artifact, 16, true, 1, kLongContext));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 16, true, 1, kLongContext));
                 prompt         = long_prompt(engine);
                 oracle_long    = engine.generate(engine.prepare_tokens(prompt), greedy(16)).generated_token_ids;
                 oracle_request = engine.generate(engine.prepare(chat(texts()[2])), sampled(2)).generated_token_ids;
             }
             for (const std::uint32_t chunk : {128U, 4096U}) { // 4096: the whole prompt in one call
-                infernix::Engine engine(engine_options(artifact, chunk, true, 1, kLongContext));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, chunk, true, 1, kLongContext));
                 require_same("prefill chunks of " + std::to_string(chunk) + ": the long prompt's greedy continuation",
                              oracle_long, engine.generate(engine.prepare_tokens(prompt), greedy(16)).generated_token_ids);
             }
             {
                 // Chunks of 100 while another request decodes: its prompt and decode rounds interleave with the wide
                 // prefill calls.
-                infernix::Engine engine(engine_options(artifact, 100, true, 2, kLongContext));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 100, true, 2, kLongContext));
                 auto other = engine.submit(engine.prepare(chat(texts()[2])), sampled(2));
                 auto mine  = engine.submit(engine.prepare_tokens(prompt), greedy(16));
                 require_same("prefill chunks of 100 beside a decoding request: the long prompt", oracle_long,
@@ -612,9 +619,12 @@ int main() {
             // 6. --q8-weights (8-bit weights: approximate) and --a16-activations (16-bit expert activations: another
             // arithmetic), each giving other tokens than the default's: the variant's own reference (no graphs, chunks of
             // 16, one request at a time) and every other configuration must agree, as above. --q8-weights is refused
-            // with --reproducible; --a16-activations is not, and gives its reference's tokens there.
+            // with --reproducible; --a16-activations is not, and gives its reference's tokens there. The prefill
+            // chunks of 7 and the long prompt's chunks of 4,096 run for the weight and activation variants (chunks);
+            // a KV format's long-prompt chunking is the 10,000-token prompt's pair in 8 (prompt-pv16, a candidate path
+            // only this variant runs, takes them too).
             const auto variant = [&](const std::string& name, const std::string& flag, bool reproducible,
-                                     const std::function<void(infernix::EngineOptions&)>& set) {
+                                     const std::function<void(infernix::EngineOptions&)>& set, bool chunks) {
                 const auto make = [&](std::uint32_t chunk, bool graphs, std::uint32_t concurrency,
                                       std::uint32_t context = kContext) {
                     infernix::EngineOptions options = engine_options(artifact, chunk, graphs, concurrency, context);
@@ -623,8 +633,13 @@ int main() {
                 };
                 std::vector<Tokens> reference;
                 Tokens greedy8;
+                std::vector<std::string> reference_paths;
                 {
-                    infernix::Engine engine(make(16, false, 1));
+                    infernix::Engine engine = infernix::test::start_engine(make(16, false, 1));
+                    reference_paths = engine.load_summary().fast_paths;
+                    // The host's model reuse (EngineHost): q8's weights are not the default's, so its reference loads.
+                    require(name != "q8" || infernix::test::fresh_starts() || !engine.load_summary().weights_reused,
+                            "q8: the reference took the default route's weights from the host");
                     greedy8 = engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids;
                     std::size_t same = 0;
                     while (same < greedy8.size() && same < continuation.size() && greedy8[same] == continuation[same]) {
@@ -647,10 +662,9 @@ int main() {
                     infernix::EngineOptions strict = make(16, false, 1);
                     strict.fast_paths              = false;
                     // The variant's registered paths (prompt-int8-scores with --kv-dtype int8, expert-a4-residual-3 with
-                    // --a16-activations) as candidates, so the arms compute alike.
+                    // --a16-activations) as candidates, so the arms compute alike: the reference Engine's (the same options).
                     if (strict.kv_cache == infernix::KvCacheStorage::Int8Group64 || strict.expert_a16_activations) {
-                        infernix::Engine probe(make(16, false, 1));
-                        for (const std::string& name : probe.load_summary().fast_paths) {
+                        for (const std::string& name : reference_paths) {
                             for (const infernix::FastPath path : infernix::kFastPaths) {
                                 if (name == infernix::fast_path_name(path) &&
                                     std::find(strict.fast_path_candidates.begin(), strict.fast_path_candidates.end(), path) ==
@@ -661,14 +675,14 @@ int main() {
                         }
                     }
                     if (reproducible) {
-                        infernix::Engine engine(strict);
+                        infernix::Engine engine = infernix::test::start_engine(strict);
                         require_same(name + ", --reproducible: greedy continuation", greedy8,
                                      engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids);
                         std::cout << flag << " with --reproducible: accepted\n";
                     } else {
                         bool threw = false;
                         try {
-                            infernix::Engine engine(strict);
+                            infernix::Engine engine = infernix::test::start_engine(strict);
                         } catch (const std::invalid_argument& e) {
                             threw = std::string(e.what()).find(flag) != std::string::npos;
                         }
@@ -677,7 +691,10 @@ int main() {
                     }
                 }
                 {
-                    infernix::Engine engine(make(16, true, 8));
+                    infernix::Engine engine = infernix::test::start_engine(make(16, true, 8));
+                    // The same weights as the reference's: taken from the host, not loaded again.
+                    require(infernix::test::fresh_starts() || engine.load_summary().weights_reused,
+                            name + ", graphs: the start loaded the weights the host kept for it again");
                     require_same(name + ", graphs: greedy continuation", greedy8,
                                  engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids);
                     require_alone(name + ", graphs alone", engine, reference);
@@ -691,24 +708,26 @@ int main() {
                                      handles[j].wait().generated_token_ids);
                     }
                 }
+                if (!chunks) { return; }
                 {
-                    infernix::Engine engine(make(7, true, 8));
+                    infernix::Engine engine = infernix::test::start_engine(make(7, true, 8));
                     require_alone(name + ", prefill chunks of 7", engine, reference);
                 }
                 Tokens long_ids, long_greedy;
                 {
-                    infernix::Engine engine(make(16, true, 1, kLongContext));
+                    infernix::Engine engine = infernix::test::start_engine(make(16, true, 1, kLongContext));
                     long_ids    = long_prompt(engine);
                     long_greedy = engine.generate(engine.prepare_tokens(long_ids), greedy(16)).generated_token_ids;
                 }
                 {
-                    infernix::Engine engine(make(4096, true, 1, kLongContext));
+                    infernix::Engine engine = infernix::test::start_engine(make(4096, true, 1, kLongContext));
                     require_same(name + ", prefill chunks of 4096: the long prompt's greedy continuation", long_greedy,
                                  engine.generate(engine.prepare_tokens(long_ids), greedy(16)).generated_token_ids);
                 }
             };
-            variant("q8", "--q8-weights", false, [](infernix::EngineOptions& o) { o.q8_weights = true; });
-            variant("a16", "--a16-activations", true, [](infernix::EngineOptions& o) { o.expert_a16_activations = true; });
+            variant("q8", "--q8-weights", false, [](infernix::EngineOptions& o) { o.q8_weights = true; }, true);
+            variant(
+                "a16", "--a16-activations", true, [](infernix::EngineOptions& o) { o.expert_a16_activations = true; }, true);
             // The prompt attention's candidate paths (--fast-path; accepted with --reproducible): INT8 scores over the INT8 KV pool, and
             // both at once.
             const auto candidate = [](std::initializer_list<infernix::FastPath> paths) {
@@ -717,16 +736,20 @@ int main() {
                     o.fast_path_candidates = paths;
                 };
             };
-            variant("prompt-int8-scores", "--fast-path", true, candidate({infernix::FastPath::PromptInt8Scores}));
+            variant("prompt-int8-scores", "--fast-path", true, candidate({infernix::FastPath::PromptInt8Scores}), false);
             variant("prompt-int8-scores + prompt-pv16", "--fast-path", true,
-                    candidate({infernix::FastPath::PromptInt8Scores, infernix::FastPath::PromptPv16}));
-            variant("q8 + a16", "--q8-weights", false, [](infernix::EngineOptions& o) {
-                o.q8_weights             = true;
-                o.expert_a16_activations = true;
-            });
+                    candidate({infernix::FastPath::PromptInt8Scores, infernix::FastPath::PromptPv16}),
+                    true); // prompt-pv16 runs in this variant alone: its chunk widths too
+            variant(
+                "q8 + a16", "--q8-weights", false,
+                [](infernix::EngineOptions& o) {
+                    o.q8_weights             = true;
+                    o.expert_a16_activations = true;
+                },
+                true);
             // --a8-activations (8-bit activations in prompt calls: the dense projections, the head and the NVFP4 experts;
             // implies --q8-weights): request-invariant like the others, refused with --reproducible.
-            variant("a8", "--a8-activations", false, [](infernix::EngineOptions& o) { o.a8_activations = true; });
+            variant("a8", "--a8-activations", false, [](infernix::EngineOptions& o) { o.a8_activations = true; }, true);
 
             // 8. --kv-dtype: the full visits' pools in a quantized format (the sliding windows INT8, bf16p's packed),
             // deterministic and request-invariant, so accepted with --reproducible: the variant's checks above; DSpark
@@ -736,7 +759,7 @@ int main() {
             constexpr std::uint32_t kTenThousandContext = 10240 + 256;
             Tokens ten_k, bf16_ten_k, bf16_long_reply;
             {
-                infernix::Engine engine(engine_options(artifact, 4096, true, 1, kTenThousandContext));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 4096, true, 1, kTenThousandContext));
                 ten_k      = long_prompt(engine, kTenThousand);
                 bf16_ten_k = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
                 bf16_long_reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
@@ -746,20 +769,22 @@ int main() {
             // 8c. prompt-int8-scores is registered for --kv-dtype int8 on the default route (LoadSummary::fast_paths), left out by
             // --reproducible and by --no-fast-path, and not registered for bf16 pools or with --a16-activations;
             // expert-a4-residual-3 is registered for --a16-activations alone, left out by --reproducible and by --no-fast-path.
+            // The default route's bf16 and int8 selections are read from Engines of those options the test starts anyway
+            // (bf16: 7's plain Engine; int8: the format loop's below).
+            const auto has_path = [](const std::vector<std::string>& paths, const char* path) {
+                return std::find(paths.begin(), paths.end(), path) != paths.end();
+            };
+            const auto has_int8_scores = [&](const std::vector<std::string>& paths) {
+                return has_path(paths, "prompt-int8-scores");
+            };
             {
                 const auto selected = [&](const std::function<void(infernix::EngineOptions&)>& set) {
                     infernix::EngineOptions o = engine_options(artifact, 0, true, 1);
                     set(o);
-                    const infernix::LoadSummary summary = infernix::Engine(o).load_summary();
-                    const auto has = [&](const char* name) {
-                        return std::find(summary.fast_paths.begin(), summary.fast_paths.end(), name) != summary.fast_paths.end();
-                    };
-                    return std::pair<bool, bool>{has("prompt-int8-scores"), has("expert-a4-residual-3")};
+                    const std::vector<std::string> paths = infernix::test::start_engine(o).load_summary().fast_paths;
+                    return std::pair<bool, bool>{has_int8_scores(paths), has_path(paths, "expert-a4-residual-3")};
                 };
                 const std::pair<bool, bool> none{false, false};
-                require(selected([](infernix::EngineOptions& o) { o.kv_cache = infernix::KvCacheStorage::Int8Group64; }) ==
-                            std::pair<bool, bool>{true, false},
-                        "--kv-dtype int8 on the default route does not select prompt-int8-scores alone");
                 require(selected([](infernix::EngineOptions& o) {
                             o.kv_cache   = infernix::KvCacheStorage::Int8Group64;
                             o.fast_paths = false;
@@ -770,7 +795,9 @@ int main() {
                             o.fast_path_exclusions = {infernix::FastPath::PromptInt8Scores};
                         }) == none,
                         "--no-fast-path prompt-int8-scores kept it");
-                require(selected([](infernix::EngineOptions&) {}) == none, "a fast path was selected with bf16 pools");
+                require(plain_paths ? !has_int8_scores(*plain_paths) && !has_path(*plain_paths, "expert-a4-residual-3")
+                                    : selected([](infernix::EngineOptions&) {}) == none,
+                        "a fast path was selected with bf16 pools");
                 require(selected([](infernix::EngineOptions& o) { o.expert_a16_activations = true; }) ==
                             std::pair<bool, bool>{false, true},
                         "--a16-activations does not select expert-a4-residual-3 alone");
@@ -784,19 +811,19 @@ int main() {
                             o.fast_path_exclusions   = {infernix::FastPath::ExpertA4Residual3};
                         }) == none,
                         "--no-fast-path expert-a4-residual-3 kept it");
-                std::cout << "prompt-int8-scores: registered for --kv-dtype int8; expert-a4-residual-3: for --a16-activations; "
-                             "both left out by --reproducible and --no-fast-path\n";
+                std::cout << "expert-a4-residual-3: registered for --a16-activations alone, left out by --reproducible and "
+                             "--no-fast-path\n";
             }
             {
                 constexpr std::size_t kUnitsPrompt     = 25400;
                 constexpr std::uint32_t kUnitsContext  = 25600 + 256;
                 Tokens units_prompt, units_default;
                 {
-                    infernix::Engine engine(engine_options(artifact, 0, true, 1, kUnitsContext));
+                    infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 0, true, 1, kUnitsContext));
                     units_prompt  = long_prompt(engine, kUnitsPrompt);
                     units_default = engine.generate(engine.prepare_tokens(units_prompt), greedy(16)).generated_token_ids;
                 }
-                infernix::Engine engine(engine_options(artifact, 1000, true, 1, kUnitsContext));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 1000, true, 1, kUnitsContext));
                 require_same("a 25,400-token prompt: the default prefill units = chunks of 1,000", units_default,
                              engine.generate(engine.prepare_tokens(units_prompt), greedy(16)).generated_token_ids);
             }
@@ -808,13 +835,19 @@ int main() {
                 const std::string name = std::string("kv ") + infernix::kv_cache_cli_name(storage);
                 const bool lossless    = storage == infernix::KvCacheStorage::Bf16Packed; // bf16's bits
                 const auto set = [storage](infernix::EngineOptions& o) { o.kv_cache = storage; };
-                variant(name, "--kv-dtype", true, set);
+                variant(name, "--kv-dtype", true, set, false);
                 infernix::EngineOptions plain = engine_options(artifact, 0, true, 1);
                 set(plain);
                 Tokens plain_reply;
                 std::vector<Tokens> plain_sampled;
                 {
-                    infernix::Engine engine(plain);
+                    infernix::Engine engine = infernix::test::start_engine(plain);
+                    if (storage == infernix::KvCacheStorage::Int8Group64) {
+                        require(has_int8_scores(engine.load_summary().fast_paths),
+                                "prompt-int8-scores is not selected on the default route with --kv-dtype int8");
+                        std::cout << "prompt-int8-scores: registered for --kv-dtype int8, left out by --reproducible and "
+                                     "--no-fast-path\n";
+                    }
                     plain_reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
                     plain_sampled = alone(engine);
                     if (lossless) {
@@ -829,12 +862,32 @@ int main() {
                     std::cout << name << ": a 160-token greedy reply agrees with BF16's for "
                               << agree(plain_reply, bf16_long_reply) << " tokens (reported)\n";
                 }
+                Tokens ten_k_reply;
+                for (const std::uint32_t chunk : {4096U, 1000U}) {
+                    infernix::EngineOptions options = engine_options(artifact, chunk, true, 1, kTenThousandContext);
+                    set(options);
+                    infernix::Engine engine = infernix::test::start_engine(options);
+                    const Tokens reply = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
+                    if (chunk == 4096U) {
+                        ten_k_reply = reply;
+                        if (lossless) {
+                            require_same(name + ": the 10,000-token prompt's greedy continuation = bf16's", bf16_ten_k, reply);
+                        } else {
+                            std::cout << name << ": the 10,000-token prompt's greedy continuation agrees with BF16's for "
+                                      << agree(reply, bf16_ten_k) << " of 32 tokens (reported)\n";
+                        }
+                    } else {
+                        require_same(name + ": the 10,000-token prompt in chunks of 1,000 = 4,096", ten_k_reply, reply);
+                    }
+                }
+                // The format's plain Engines first, then its drafting ones: the host's model reuse (EngineHost) loads
+                // the weights once for each.
                 infernix::EngineOptions spec          = plain;
                 spec.speculative.backend           = infernix::SpeculativeBackend::DSpark;
                 spec.speculative.draft_tokens_auto = true;
                 spec.speculative.draft_tokens      = 7;
                 {
-                    infernix::Engine engine(spec);
+                    infernix::Engine engine = infernix::test::start_engine(spec);
                     const auto result = engine.generate(engine.prepare(chat(texts()[1])), greedy(160));
                     require_same(name + ", dspark (auto, graphs): a 160-token greedy reply", plain_reply,
                                  result.generated_token_ids);
@@ -848,7 +901,7 @@ int main() {
                     infernix::EngineOptions rows = engine_options(artifact, 0, true, 4);
                     set(rows);
                     rows.speculative = spec.speculative;
-                    infernix::Engine engine(rows);
+                    infernix::Engine engine = infernix::test::start_engine(rows);
                     const std::uint64_t together = infernix::models::inkling2::testing::rows_drafted_together();
                     std::vector<infernix::GenerationHandle> handles;
                     for (std::size_t i = 0; i < texts().size(); ++i) {
@@ -868,7 +921,7 @@ int main() {
                     set(rows);
                     rows.speculative                   = spec.speculative;
                     rows.speculative.draft_tokens_auto = false;
-                    infernix::Engine engine(rows);
+                    infernix::Engine engine = infernix::test::start_engine(rows);
                     const std::uint64_t together = infernix::models::inkling2::testing::rows_drafted_together();
                     std::vector<infernix::GenerationHandle> handles;
                     for (int copy = 0; copy < 2; ++copy) {
@@ -886,30 +939,13 @@ int main() {
                     require(infernix::models::inkling2::testing::rows_drafted_together() > together,
                             name + ", dspark rows (7 drafts), C = 8: no round of several rows drafted");
                 }
-                Tokens ten_k_reply;
-                for (const std::uint32_t chunk : {4096U, 1000U}) {
-                    infernix::EngineOptions options = engine_options(artifact, chunk, true, 1, kTenThousandContext);
-                    set(options);
-                    infernix::Engine engine(options);
-                    const Tokens reply = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
-                    if (chunk == 4096U) {
-                        ten_k_reply = reply;
-                        if (lossless) {
-                            require_same(name + ": the 10,000-token prompt's greedy continuation = bf16's", bf16_ten_k, reply);
-                        } else {
-                            std::cout << name << ": the 10,000-token prompt's greedy continuation agrees with BF16's for "
-                                      << agree(reply, bf16_ten_k) << " of 32 tokens (reported)\n";
-                        }
-                    } else {
-                        require_same(name + ": the 10,000-token prompt in chunks of 1,000 = 4,096", ten_k_reply, reply);
-                    }
-                }
             }
 
             // 8b. --kv-window-dtype: the sliding windows' format apart from the pools'. A run gives the golden prompt's
             // continuation, the four sampled requests at once in reverse order (C = 4, graphs), a 160-token greedy reply
             // plain and under DSpark (auto, graphs: the same), and the 10,000-token prompt's greedy continuation in
-            // chunks of 4,096 and 1,000 (the same). bf16 and bf16p windows hold the same values, so the two over one
+            // chunks of 4,096 (and of 1,000, the same, for int8 windows over bf16 pools; every pool format runs that
+            // pair in 8). bf16 and bf16p windows hold the same values, so the two over one
             // pool give the same tokens: bf16's over bf16 and bf16p pools, each other's over int8 and vq2 pools. int8
             // windows over bf16 pools (other bits) run the variant's checks (6) and a run of their own.
             struct WindowRun {
@@ -918,7 +954,8 @@ int main() {
                 Tokens reply;
                 Tokens ten_k;
             };
-            const auto window_run = [&](infernix::KvCacheStorage pool, infernix::KvCacheStorage window) {
+            const auto window_run = [&](infernix::KvCacheStorage pool, infernix::KvCacheStorage window,
+                                        bool thousand) {
                 const std::string name = std::string("kv ") + infernix::kv_cache_cli_name(pool) + " with " +
                                          infernix::kv_cache_cli_name(window) + " windows";
                 const auto set = [&](infernix::EngineOptions& o) {
@@ -929,7 +966,7 @@ int main() {
                 infernix::EngineOptions plain = engine_options(artifact, 0, true, 4);
                 set(plain);
                 {
-                    infernix::Engine engine(plain);
+                    infernix::Engine engine = infernix::test::start_engine(plain);
                     out.golden = engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids;
                     std::vector<infernix::GenerationHandle> handles;
                     for (std::size_t i = texts().size(); i-- > 0;) {
@@ -941,29 +978,30 @@ int main() {
                     }
                     out.reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
                 }
-                infernix::EngineOptions spec          = engine_options(artifact, 0, true, 1);
-                set(spec);
-                spec.speculative.backend           = infernix::SpeculativeBackend::DSpark;
-                spec.speculative.draft_tokens_auto = true;
-                spec.speculative.draft_tokens      = 7;
-                {
-                    infernix::Engine engine(spec);
-                    const auto result = engine.generate(engine.prepare(chat(texts()[1])), greedy(160));
-                    require_same(name + ", dspark (auto, graphs): a 160-token greedy reply", out.reply,
-                                 result.generated_token_ids);
-                    std::cout << name << ", dspark (auto, graphs): " << result.speculative.accepted_tokens << " of "
-                              << result.speculative.drafted_tokens << " drafts accepted\n";
-                }
                 for (const std::uint32_t chunk : {4096U, 1000U}) {
+                    if (chunk == 1000U && !thousand) { break; }
                     infernix::EngineOptions options = engine_options(artifact, chunk, true, 1, kTenThousandContext);
                     set(options);
-                    infernix::Engine engine(options);
+                    infernix::Engine engine = infernix::test::start_engine(options);
                     const Tokens reply = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
                     if (chunk == 4096U) {
                         out.ten_k = reply;
                     } else {
                         require_same(name + ": the 10,000-token prompt in chunks of 1,000 = 4,096", out.ten_k, reply);
                     }
+                }
+                infernix::EngineOptions spec          = engine_options(artifact, 0, true, 1);
+                set(spec);
+                spec.speculative.backend           = infernix::SpeculativeBackend::DSpark;
+                spec.speculative.draft_tokens_auto = true;
+                spec.speculative.draft_tokens      = 7;
+                {
+                    infernix::Engine engine = infernix::test::start_engine(spec);
+                    const auto result = engine.generate(engine.prepare(chat(texts()[1])), greedy(160));
+                    require_same(name + ", dspark (auto, graphs): a 160-token greedy reply", out.reply,
+                                 result.generated_token_ids);
+                    std::cout << name << ", dspark (auto, graphs): " << result.speculative.accepted_tokens << " of "
+                              << result.speculative.drafted_tokens << " drafts accepted\n";
                 }
                 return out;
             };
@@ -977,18 +1015,19 @@ int main() {
             };
             using infernix::KvCacheStorage;
             const WindowRun bf16_run{continuation, reference_tokens, bf16_long_reply, bf16_ten_k};
-            same_run("kv bf16 with bf16p windows = bf16", window_run(KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed),
+            same_run("kv bf16 with bf16p windows = bf16", window_run(KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed, false),
                      bf16_run);
-            same_run("kv bf16p with bf16 windows = bf16", window_run(KvCacheStorage::Bf16Packed, KvCacheStorage::BFloat16),
+            same_run("kv bf16p with bf16 windows = bf16", window_run(KvCacheStorage::Bf16Packed, KvCacheStorage::BFloat16, false),
                      bf16_run);
             same_run("kv int8: bf16p windows = bf16 windows",
-                     window_run(KvCacheStorage::Int8Group64, KvCacheStorage::Bf16Packed),
-                     window_run(KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16));
-            same_run("kv vq2: bf16p windows = bf16 windows", window_run(KvCacheStorage::Vq2, KvCacheStorage::Bf16Packed),
-                     window_run(KvCacheStorage::Vq2, KvCacheStorage::BFloat16));
-            variant("kv bf16 with int8 windows", "--kv-window-dtype", true,
-                    [](infernix::EngineOptions& o) { o.kv_window_cache = infernix::KvCacheStorage::Int8Group64; });
-            const WindowRun int8_windows = window_run(KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64);
+                     window_run(KvCacheStorage::Int8Group64, KvCacheStorage::Bf16Packed, false),
+                     window_run(KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16, false));
+            same_run("kv vq2: bf16p windows = bf16 windows", window_run(KvCacheStorage::Vq2, KvCacheStorage::Bf16Packed, false),
+                     window_run(KvCacheStorage::Vq2, KvCacheStorage::BFloat16, false));
+            variant(
+                "kv bf16 with int8 windows", "--kv-window-dtype", true,
+                [](infernix::EngineOptions& o) { o.kv_window_cache = infernix::KvCacheStorage::Int8Group64; }, false);
+            const WindowRun int8_windows = window_run(KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, true);
             std::cout << "kv bf16 with int8 windows: a 160-token greedy reply agrees with BF16's for "
                       << agree(int8_windows.reply, bf16_long_reply) << " tokens (reported)\n";
         }
@@ -996,6 +1035,8 @@ int main() {
             // Engine::plan: the readings are filled, a start that fits says so with its VRAM left, and an explicit
             // configuration that cannot fit (a KV pool of eight 262,144-token contexts) is refused with an error.
             infernix::EngineOptions fits = engine_options(artifact, 16, false, 1);
+            // The model the host kept is freed first: Engine::plan reads the free memory as a start does.
+            infernix::test::engine_host().release();
             const infernix::EnginePlan plan = infernix::Engine::plan(fits);
             require(plan.fits && plan.error.empty() && !plan.gpu.name.empty() && plan.gpu.free_bytes != 0 &&
                         plan.ram.total_bytes != 0 && plan.vram.left_bytes != 0,
@@ -1020,12 +1061,29 @@ int main() {
             // ScoreOptions::argmax_only (the token-ranking tool's device argmax): each position's top_k = 1 token.
             infernix::EngineOptions options = engine_options(artifact, 16, false, 1);
             options.purpose                 = infernix::EnginePurpose::CausalScoring;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             infernix::ScoreOptions ranked, device;
             ranked.top_k       = 1;
             device.argmax_only = true;
             const Tokens by_host = engine.score_tokens(golden, 1, ranked).top_ids;
             require_same("scoring: argmax_only against top_k = 1", by_host, engine.score_tokens(golden, 1, device).top_ids);
+            if (guard != nullptr) {
+                infernix::ScoreOptions score;
+                for (std::uint32_t p = 0; p < 31; ++p) { score.logits_positions.push_back(p); }
+                const auto result = engine.score_tokens(golden, 1, score);
+                std::ifstream file(guard, std::ios::binary);
+                std::vector<float> want(result.logits.size());
+                file.read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(want.size() * 4));
+                require(static_cast<bool>(file), "the guard file is shorter than 31 logits rows");
+                std::size_t differ = 0;
+                for (std::size_t i = 0; i < want.size(); ++i) {
+                    differ += std::memcmp(&want[i], &result.logits[i], 4) != 0 ? 1 : 0;
+                }
+                require(differ == 0, "scoring: " + std::to_string(differ) + " logits differ from the forward test's");
+                std::cout << "scoring: 31 logits rows equal the forward test's prompt route byte for byte\n";
+            } else {
+                std::cout << "scoring skipped: INFERNIX_INKLING2_PROMPT_LOGITS_GUARD is not set\n";
+            }
             // A stalled MoE call fails the scores (the stall word is read after the window), and the next window
             // scores as before.
             namespace inkling_testing = infernix::models::inkling2::testing;
@@ -1039,24 +1097,6 @@ int main() {
                     "scoring: a stalled MoE call did not fail the scores");
             require_same("scoring: after the stall", by_host, engine.score_tokens(golden, 1, ranked).top_ids);
             std::cout << "scoring: a stalled MoE call fails the scores; the next window scores as before\n";
-        }
-        if (guard != nullptr) {
-            infernix::EngineOptions options = engine_options(artifact, 16, false, 1);
-            options.purpose                 = infernix::EnginePurpose::CausalScoring;
-            infernix::Engine engine(options);
-            infernix::ScoreOptions score;
-            for (std::uint32_t p = 0; p < 31; ++p) { score.logits_positions.push_back(p); }
-            const auto result = engine.score_tokens(golden, 1, score);
-            std::ifstream file(guard, std::ios::binary);
-            std::vector<float> want(result.logits.size());
-            file.read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(want.size() * 4));
-            require(static_cast<bool>(file), "the guard file is shorter than 31 logits rows");
-            std::size_t differ = 0;
-            for (std::size_t i = 0; i < want.size(); ++i) { differ += std::memcmp(&want[i], &result.logits[i], 4) != 0 ? 1 : 0; }
-            require(differ == 0, "scoring: " + std::to_string(differ) + " logits differ from the forward test's");
-            std::cout << "scoring: 31 logits rows equal the forward test's prompt route byte for byte\n";
-        } else {
-            std::cout << "scoring skipped: INFERNIX_INKLING2_PROMPT_LOGITS_GUARD is not set\n";
         }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

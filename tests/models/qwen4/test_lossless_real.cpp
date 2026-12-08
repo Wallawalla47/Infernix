@@ -5,7 +5,8 @@
 // expert staging passes nor the selection's presence changes an earlier position); log-probabilities are
 // valid and a repeated text is predicted well. Skips (77) without the artifact.
 
-#include "engine_host.h"
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <cmath>
@@ -14,7 +15,7 @@
 #include <string>
 #include <vector>
 
-int main() {
+INFERNIX_REAL_TEST(lossless) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n";

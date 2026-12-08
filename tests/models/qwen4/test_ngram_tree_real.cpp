@@ -24,10 +24,11 @@
 // Skips unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact; INFERNIX_QWEN4_NGRAM names its n-gram volume
 // (default <artifact>.ngram), INFERNIX_QWEN4_KV the KV storage (default int8).
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -327,7 +328,7 @@ int compare(const char* label, const Reference& reference, const std::vector<Tok
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(ngram_tree) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");

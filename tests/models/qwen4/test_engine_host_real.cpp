@@ -11,6 +11,7 @@
 // Between Engines the host keeps their slots (EngineHost::kept_bytes), none while an Engine runs, and release() frees
 // them. Each start's time and the records it read and kept are printed. Skips (77) without the artifact.
 
+#include "real_family.h"
 #include "infernix/engine.h"
 #include "resident_experts.h"
 
@@ -100,7 +101,7 @@ Start report(const char* name, const infernix::Engine& engine) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(engine_host) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");

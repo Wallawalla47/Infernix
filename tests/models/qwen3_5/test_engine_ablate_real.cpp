@@ -38,6 +38,7 @@
 #include "models/resume_cold_probe.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <algorithm>
 #include <bit>
@@ -345,7 +346,7 @@ int main(int argc, char** argv) {
         std::vector<std::vector<infernix::TokenId>> prompts; // one, two and four prefill calls at kChunk
         const auto start = [&](const std::string& label, const Arm& arm) {
             std::printf("engine: %s\n", label.c_str());
-            auto engine = std::make_unique<infernix::Engine>(engine_options(artifact, arm));
+            auto engine = std::make_unique<infernix::Engine>(infernix::test::start_engine(engine_options(artifact, arm)));
             if (text.empty()) {
                 text = engine->tokenize_text(infernix::test::resume_probe_text("tide pools and their inhabitants", 400));
                 for (const std::size_t length : {std::size_t{700}, std::size_t{1500}, std::size_t{3100}}) {
@@ -374,7 +375,7 @@ int main(int argc, char** argv) {
                                               kind.layers + 1);
             bool refused = false;
             try {
-                (void)infernix::Engine(engine_options(artifact, {.sidecar = beyond}));
+                (void)infernix::test::start_engine(engine_options(artifact, {.sidecar = beyond}));
             } catch (const std::exception& error) {
                 refused = std::string(error.what()).find("key outside 0.." + std::to_string(kind.layers - 1)) !=
                           std::string::npos;

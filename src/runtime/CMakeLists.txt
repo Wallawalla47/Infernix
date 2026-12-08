@@ -27,6 +27,7 @@ add_library(infernix_engine STATIC
   engine/model_instance.cpp
   engine/qwen4_instance.cpp
   engine/inkling2_instance.cpp
+  engine/model_shelf.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )

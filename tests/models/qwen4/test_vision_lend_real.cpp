@@ -23,8 +23,10 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_vision_lend_real_test
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "models/qwen4/program/vision_window.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <chrono>
@@ -130,7 +132,11 @@ bool refused(const Outcome& outcome) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(vision_lend) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        infernix::models::qwen4::testing::set_vision_lend_limit(0);
+    });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

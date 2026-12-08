@@ -11,9 +11,11 @@
 #include "models/inkling2/model.h"
 #include "models/inkling2/program/program.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/model_shelf.h"
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace infernix {
@@ -31,6 +33,10 @@ struct Inkling2Instance {
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;
     std::unique_ptr<models::inkling2::Program> program;
+    // A start on an EngineHost: the host's shelf, to which the instance gives its Model back when it ends (after its
+    // Program), and the Model's key there.
+    std::shared_ptr<ModelShelf> shelf;
+    std::optional<ModelKey> shelf_key;
 
     Inkling2Instance(std::unique_ptr<models::inkling2::Model> model, const EngineOptions& options);
     ~Inkling2Instance();
@@ -69,8 +75,11 @@ struct ConstructedInkling2 {
                                                        const std::vector<std::filesystem::path>& dflash2_companions = {});
 
 // With `plan` (Engine::plan) the construction stops before any weight is read: the device plan lands in *plan and the
-// result is empty.
+// result is empty. With `shelf` (a start on an EngineHost) the start takes the Model the shelf kept for its weights
+// instead of loading it (a kept Model of other weights is freed first), and its instance gives its Model back when it
+// ends.
 [[nodiscard]] ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceContext& device,
-                                                     EnginePlan* plan = nullptr);
+                                                     EnginePlan* plan                    = nullptr,
+                                                     const std::shared_ptr<ModelShelf>& shelf = nullptr);
 
 } // namespace infernix::runtime

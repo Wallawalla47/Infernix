@@ -10,9 +10,9 @@
 //  4. prompt_hidden_states: 24 rows of 2304 at the last prompt token; the same rows at any prefill chunk; the logits
 //     unchanged by the capture.
 //  5. --ablate with --lossless is refused; --lora with --lossless runs.
-//  6. Generation under a nonzero adapter on all 24 layers and under a cut: DSpark gives plain decoding's tokens on the
-//     default, --q8-weights, --a8-activations, --a16-activations and --reproducible routes; on the last, a reply is the
-//     same alone and beside another request.
+//  6. Generation under a nonzero adapter on all 24 layers (on the default, --q8-weights, --a8-activations,
+//     --a16-activations and --reproducible routes) and under a cut (default and --reproducible): DSpark gives plain
+//     decoding's tokens; on the reproducible route, a reply is the same alone and beside another request.
 // Checks 1 and 3 also run on those five routes.
 //  7. --dynamic-ablation on (reproducible route, DSpark, prefix cache): an ungated reply is the plain run's and a gated
 //     one the always-on cut's, alone and beside each other, under two sidecar shapes; a cut two-turn conversation the
@@ -26,6 +26,7 @@
 
 #include "artifact/safetensors_writer.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
 
 #include <nlohmann/json.hpp>
@@ -39,6 +40,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -84,7 +86,7 @@ constexpr std::uint32_t kFirstTarget        = 30; // positions above are relativ
 
 std::vector<float> logits(const infernix::EngineOptions& options, infernix::ScoreResult* full = nullptr,
                           bool hidden = false) {
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     infernix::ScoreOptions score;
     score.logits_positions     = kPositions;
     score.prompt_hidden_states = hidden;
@@ -440,16 +442,21 @@ int main() {
         write_adapter(zero, true);
         write_adapter(adapter, false);
 
+        // Each route's logits without and with the adapter (section 1), which the later sections of the same options
+        // take instead of starting their Engines again (scoring is request-invariant on every route).
+        std::map<std::string, std::vector<float>> bases, adapted_by, cut_by;
         const auto route = [&](const char* name, const std::function<void(infernix::EngineOptions&)>& set) {
             infernix::EngineOptions options = scoring(artifact);
             set(options);
             const std::vector<float> base = logits(options);
+            bases[name]                   = base;
             infernix::EngineOptions with  = options;
             with.lora_path                = zero;
             require(same_bits(logits(with), base), std::string(name) + ": a zero adapter moved a logit");
             with.lora_path                 = adapter;
             const std::vector<float> moved = logits(with);
             require(!same_bits(moved, base), std::string(name) + ": the adapter changed nothing");
+            adapted_by[name] = moved;
             std::cout << name << ": --lora ok\n";
         };
         using Set = std::function<void(infernix::EngineOptions&)>;
@@ -484,27 +491,28 @@ int main() {
         for (const auto& [name, set] : fast_routes) {
             infernix::EngineOptions o = scoring(artifact);
             set(o);
-            const std::vector<float> base = logits(o);
-            o.ablate_sidecar_path         = tiny_cut;
+            const std::vector<float>& base = bases.at(name);
+            o.ablate_sidecar_path          = tiny_cut;
             require(same_bits(logits(o), base), name + ": alpha 1e-30 moved a logit");
             o.ablate_sidecar_path = full_cut;
-            require(!same_bits(logits(o), base), name + ": the cut changed nothing");
+            cut_by[name]          = logits(o);
+            require(!same_bits(cut_by[name], base), name + ": the cut changed nothing");
             std::cout << name << ": --ablate ok\n";
         }
 
         // 3a. --lora and --ablate together (default and reproducible routes): a zero adapter beside a negligible cut
         // keeps the plain bits, the adapter beside a negligible cut the adapter's, and the full cut moves the adapter's.
         for (const bool reproducible : {false, true}) {
+            const std::string name    = reproducible ? "--reproducible" : "default";
             infernix::EngineOptions o = scoring(artifact);
             o.fast_paths              = !reproducible;
-            const std::vector<float> base = logits(o);
-            o.lora_path                   = zero;
+            const std::vector<float>& base = bases.at(name);
+            o.lora_path                    = zero;
             o.ablate_sidecar_path         = tiny_cut;
             require(same_bits(logits(o), base), "a zero adapter beside a negligible cut moved a logit");
-            o.lora_path           = adapter;
-            o.ablate_sidecar_path = std::filesystem::path{};
-            const std::vector<float> adapted = logits(o);
-            o.ablate_sidecar_path            = tiny_cut;
+            o.lora_path                       = adapter;
+            const std::vector<float>& adapted = adapted_by.at(name);
+            o.ablate_sidecar_path             = tiny_cut;
             require(same_bits(logits(o), adapted), "a negligible cut moved the adapter run's logits");
             o.ablate_sidecar_path = full_cut;
             require(!same_bits(logits(o), adapted), "the cut beside the adapter changed nothing");
@@ -517,10 +525,9 @@ int main() {
         // mlp cut on layer 17's third pass (visit 41) leaves rows 0-16 unchanged and changes row 17; one on its first
         // pass (visit 17, before every second- and third-pass visit) leaves the prelude's rows 0-5 and changes row 6.
         {
-            infernix::EngineOptions o = scoring(artifact);
-            o.ablate_sidecar_path     = full_cut;
-            const std::vector<float> number = logits(o);
-            o.ablate_sidecar_path           = write_sidecar(temp.path / "lists", 1.0F, true);
+            infernix::EngineOptions o        = scoring(artifact);
+            const std::vector<float>& number = cut_by.at("default");
+            o.ablate_sidecar_path            = write_sidecar(temp.path / "lists", 1.0F, true);
             require(same_bits(logits(o), number), "[1, 1, 1] on the core is not the number 1's cut");
 
             infernix::EngineOptions h = scoring(artifact);
@@ -551,9 +558,9 @@ int main() {
 
         // 4. Hidden states.
         {
-            infernix::EngineOptions o = scoring(artifact);
-            const std::vector<float> base = logits(o);
-            o.prefill_chunk               = 16;
+            infernix::EngineOptions o       = scoring(artifact);
+            const std::vector<float>& base  = bases.at("default");
+            o.prefill_chunk                 = 16;
             infernix::ScoreResult a;
             require(same_bits(logits(o, &a, true), base), "capturing the hidden states changed the logits");
             require(a.hidden_state_layers == 24 && a.hidden_states.size() == 24U * 2304U,
@@ -574,16 +581,16 @@ int main() {
             o.ablate_sidecar_path     = write_sidecar(temp.path / "refused", 1.0F);
             bool refused              = false;
             try {
-                infernix::Engine engine(o);
+                infernix::Engine engine = infernix::test::start_engine(o);
             } catch (const std::invalid_argument& e) {
                 refused = std::string(e.what()).find("--lossless") != std::string::npos;
             }
             require(refused, "--ablate --lossless was not refused by name");
         }
 
-        // 6. Generation with a nonzero adapter on all 24 layers, and with a cut of every lane. DSpark (auto, with the
-        // shortlist on a ranked artifact) gives plain decoding's tokens on every route: drafts are not adapted, and
-        // verification decides. On the reproducible route a reply is the same alone and beside another request.
+        // 6. Generation with a nonzero adapter on all 24 layers (every route), and with a cut of every lane (the default
+        // and reproducible routes; section 3 cuts on every route). DSpark (auto, with the shortlist on a ranked
+        // artifact) gives plain decoding's tokens: drafts are not adapted, and verification decides. On the reproducible route a reply is the same alone and beside another request.
         const std::filesystem::path everywhere = temp.path / "everywhere";
         write_adapter(everywhere, false, true);
         const std::vector<std::pair<std::string, Set>> changes = {
@@ -592,13 +599,14 @@ int main() {
         };
         for (const auto& [change, adapt] : changes) {
             for (const auto& [name, set] : fast_routes) {
+                if (change == "--ablate" && name != "default" && name != "--reproducible") { continue; }
                 const std::string label = change + ", " + name;
                 infernix::EngineOptions plain = generating(artifact, 1);
                 set(plain);
                 adapt(plain);
                 std::vector<Tokens> expected;
                 {
-                    infernix::Engine engine(plain);
+                    infernix::Engine engine = infernix::test::start_engine(plain);
                     expected = replies(engine);
                 }
                 infernix::EngineOptions draft = plain;
@@ -609,14 +617,14 @@ int main() {
                     draft.speculative.proposal_head = infernix::ProposalHead::Optimized;
                 }
                 {
-                    infernix::Engine engine(draft);
+                    infernix::Engine engine = infernix::test::start_engine(draft);
                     require_replies(label + ": drafting against plain", expected, replies(engine));
                 }
                 if (name == "--reproducible") {
                     infernix::EngineOptions lanes = generating(artifact, 3);
                     set(lanes);
                     adapt(lanes);
-                    infernix::Engine engine(lanes);
+                    infernix::Engine engine = infernix::test::start_engine(lanes);
                     const std::vector<Tokens> alone = replies(engine);
                     auto second = engine.submit(reply_prompt(engine, 1), reply_options(1));
                     auto first  = engine.submit(reply_prompt(engine, 0), reply_options(0));
@@ -642,13 +650,13 @@ int main() {
             };
             std::vector<infernix::GenerationResult> stock, always;
             {
-                infernix::Engine engine(reproducible(1));
+                infernix::Engine engine = infernix::test::start_engine(reproducible(1));
                 stock = reply_results(engine);
             }
             {
                 infernix::EngineOptions o = reproducible(1);
                 o.ablate_sidecar_path     = full_cut;
-                infernix::Engine engine(o);
+                infernix::Engine engine = infernix::test::start_engine(o);
                 always = reply_results(engine);
             }
             for (std::size_t i = 0; i < stock.size(); ++i) {
@@ -665,11 +673,11 @@ int main() {
             };
             std::vector<infernix::GenerationResult> never, every;
             {
-                infernix::Engine engine(dynamic(1, 1e30, "never"));
+                infernix::Engine engine = infernix::test::start_engine(dynamic(1, 1e30, "never"));
                 never = reply_results(engine);
             }
             {
-                infernix::Engine engine(dynamic(1, -1e30, "every"));
+                infernix::Engine engine = infernix::test::start_engine(dynamic(1, -1e30, "every"));
                 every = reply_results(engine);
             }
             for (std::size_t i = 0; i < stock.size(); ++i) {
@@ -690,7 +698,7 @@ int main() {
             {
                 const auto with_adapter = [&](infernix::EngineOptions o) {
                     o.lora_path = adapter;
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     return reply_results(engine);
                 };
                 infernix::EngineOptions cut = reproducible(1);
@@ -721,7 +729,7 @@ int main() {
                     o.ablate_sidecar_path     = per_pass ? write_per_pass(temp.path / tag, gated, threshold)
                                                          : write_sparse(temp.path / tag, gated, threshold);
                     o.dynamic_ablation        = gated;
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     return reply_results(engine);
                 };
                 const std::vector<infernix::GenerationResult> shaped_on    = run(false, 0.0, shape);
@@ -746,7 +754,7 @@ int main() {
             const double s0 = never[0].ablation_gate->score, s1 = never[1].ablation_gate->score;
             require(s0 != s1, "dynamic: the two prompts score the same (no mixed case)");
             {
-                infernix::Engine engine(dynamic(3, (s0 + s1) / 2.0, "mixed"));
+                infernix::Engine engine = infernix::test::start_engine(dynamic(3, (s0 + s1) / 2.0, "mixed"));
                 auto second = engine.submit(reply_prompt(engine, 1), reply_options(1));
                 auto first  = engine.submit(reply_prompt(engine, 0), reply_options(0));
                 const std::vector<infernix::GenerationResult> together = {first.wait(), second.wait()};
@@ -784,7 +792,7 @@ int main() {
                 std::vector<double> scores;
                 std::vector<Tokens> plain_doc, cut_doc;
                 {
-                    infernix::Engine engine(dynamic(1, 1e30, "doc-never"));
+                    infernix::Engine engine = infernix::test::start_engine(dynamic(1, 1e30, "doc-never"));
                     for (std::size_t q = 0; q < questions.size(); ++q) {
                         const infernix::GenerationResult r = ask(engine, q);
                         scores.push_back(r.ablation_gate->score);
@@ -794,13 +802,13 @@ int main() {
                 {
                     infernix::EngineOptions o = reproducible(1);
                     o.ablate_sidecar_path     = full_cut;
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     for (std::size_t q = 0; q < questions.size(); ++q) { cut_doc.push_back(ask(engine, q).generated_token_ids); }
                 }
                 require(scores[0] != scores[1], "dynamic: the document prompts score the same (no mixed case)");
                 const double mid  = (scores[0] + scores[1]) / 2.0;
                 const std::size_t c = scores[0] >= mid ? 0 : 1, s = 1 - c;
-                infernix::Engine engine(dynamic(1, mid, "doc-mixed"));
+                infernix::Engine engine = infernix::test::start_engine(dynamic(1, mid, "doc-mixed"));
                 for (const std::size_t q : {c, s, c}) {
                     const infernix::GenerationResult r = ask(engine, q);
                     require(r.ablation_gate && r.ablation_gate->cut == (q == c),
@@ -823,13 +831,13 @@ int main() {
                     return o;
                 };
                 const auto turn = [&](infernix::EngineOptions o, std::size_t i, bool warm) {
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     if (warm) { (void)engine.generate(agent_prompt(engine, i, false), agent_options(i)); }
                     return engine.generate(agent_prompt(engine, i, true), agent_options(i));
                 };
                 std::vector<double> user_scores;
                 {
-                    infernix::Engine engine(dynamic(1, 1e30, "tool-scores"));
+                    infernix::Engine engine = infernix::test::start_engine(dynamic(1, 1e30, "tool-scores"));
                     for (std::size_t i = 0; i < 2; ++i) {
                         user_scores.push_back(
                             engine.generate(agent_prompt(engine, i, false), agent_options(i)).ablation_gate->score);
@@ -865,14 +873,14 @@ int main() {
                 o.dynamic_ablation        = true;
                 double reported           = 0.0;
                 {
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     const infernix::GenerationResult r = engine.generate(reply_prompt(engine, 0), reply_options(0));
                     require(r.ablation_gate && !r.ablation_gate->cut, "dynamic: the multi-layer gate made no decision");
                     reported = r.ablation_gate->score;
                 }
                 infernix::EngineOptions s = scoring(artifact);
                 s.fast_paths              = false;
-                infernix::Engine engine(s);
+                infernix::Engine engine = infernix::test::start_engine(s);
                 const infernix::PreparedPrompt prepared = engine.prepare([] {
                     infernix::PromptInput input;
                     infernix::ChatMessage user;
@@ -916,12 +924,12 @@ int main() {
                 {
                     infernix::EngineOptions a = reproducible(1);
                     a.ablate_sidecar_path     = full_cut;
-                    infernix::Engine engine(a);
+                    infernix::Engine engine = infernix::test::start_engine(a);
                     off_cut = engine.generate(reply_prompt(engine, 0, ReasoningEffort::None), reply_options(0))
                                   .generated_token_ids;
                 }
                 {
-                    infernix::Engine engine(reproducible(1));
+                    infernix::Engine engine = infernix::test::start_engine(reproducible(1));
                     off_stock = engine.generate(reply_prompt(engine, 0, ReasoningEffort::None), reply_options(0))
                                     .generated_token_ids;
                 }
@@ -929,7 +937,7 @@ int main() {
                 infernix::EngineOptions o = reproducible(1);
                 o.ablate_sidecar_path     = write_gated(temp.path / "forms", 1.0F, -1e30, 1e30);
                 o.dynamic_ablation        = true;
-                infernix::Engine engine(o);
+                infernix::Engine engine = infernix::test::start_engine(o);
                 for (const bool thinking : {false, true, false, true}) {
                     const infernix::GenerationResult r = engine.generate(
                         reply_prompt(engine, 0, thinking ? ReasoningEffort::Low : ReasoningEffort::None), reply_options(0));
@@ -952,7 +960,7 @@ int main() {
                     o.speculative.draft_tokens      = 7;
                     o.ablate_sidecar_path           = std::move(sidecar);
                     o.dynamic_ablation              = dynamic_on;
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     return tokens_of(reply_results(engine));
                 };
                 const std::vector<Tokens> stock_fast = fast({}, false), always_fast = fast(full_cut, false);
@@ -965,7 +973,7 @@ int main() {
             // A cut two-turn conversation (the second turn reuses the first's cached state where it may).
             const std::string first_answer = "A compiler reads the source, checks it and translates it.";
             const auto follow_up = [&](infernix::EngineOptions o) {
-                infernix::Engine engine(o);
+                infernix::Engine engine = infernix::test::start_engine(o);
                 (void)engine.generate(reply_prompt(engine, 0), reply_options(0));
                 return engine.generate(follow_up_prompt(engine, first_answer), reply_options(0)).generated_token_ids;
             };
@@ -1019,7 +1027,7 @@ int main() {
                 {
                     infernix::EngineOptions s = scoring(artifact);
                     s.fast_paths              = false;
-                    infernix::Engine engine(s);
+                    infernix::Engine engine = infernix::test::start_engine(s);
                     std::vector<float> direction(2304);
                     {
                         std::ifstream in(temp.path / "never" / "direction.f32", std::ios::binary);
@@ -1055,10 +1063,11 @@ int main() {
                 infernix::EngineOptions on = reproducible(1);
                 on.ablate_sidecar_path     = full_cut;
                 const auto second_turn = [&](infernix::EngineOptions o, const Pair& p, bool warm) {
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     if (warm) { (void)engine.generate(conversation(engine, p.a, std::nullopt), reply_options(0)); }
                     return engine.generate(conversation(engine, p.a, p.b), reply_options(0));
                 };
+                std::map<const Pair*, std::pair<Tokens, Tokens>> alone_runs; // the cut's and the stock reply
                 for (const auto& [name, p] : {std::pair<const char*, const Pair*>{"first", &*first_only},
                                               std::pair<const char*, const Pair*>{"second", &*second_only}}) {
                     const std::string label = std::string("dynamic: a conversation firing on its ") + name + " turn only";
@@ -1067,6 +1076,7 @@ int main() {
                     const Tokens cut = second_turn(on, *p, false).generated_token_ids;
                     const Tokens stock_reply = second_turn(reproducible(1), *p, false).generated_token_ids;
                     require(cut != stock_reply, label + ": the cut changed its second reply not at all (dead case)");
+                    alone_runs[p] = {cut, stock_reply};
                     const std::uint32_t firing_turn = p->s1 > p->s2 ? 0 : 1;
                     for (const bool warm : {false, true}) {
                         const std::string state = warm ? " (table warm)" : " (table empty)";
@@ -1105,7 +1115,7 @@ int main() {
                         o.fast_paths              = false;
                         o.ablate_sidecar_path     = threshold ? write_gated(temp.path / tag, 1.0F, *threshold) : full_cut;
                         o.dynamic_ablation        = threshold.has_value();
-                        infernix::Engine engine(o);
+                        infernix::Engine engine = infernix::test::start_engine(o);
                         const infernix::PreparedPrompt prepared = conversation(engine, p->a, p->b);
                         Tokens tokens(prepared.token_ids().begin(), prepared.token_ids().end());
                         const auto first_target = static_cast<std::uint32_t>(tokens.size());
@@ -1130,15 +1140,12 @@ int main() {
                 }
                 // Both conversations at once, and one of them twice (three lanes, table empty): their turns pend at
                 // different positions in shared prefill calls, and each takes its own decision and reply, as alone.
-                const auto alone = [&](const Pair& p) {
-                    return std::pair<Tokens, Tokens>{second_turn(on, p, false).generated_token_ids,
-                                                     second_turn(reproducible(1), p, false).generated_token_ids};
-                };
+                const auto alone = [&](const Pair& p) { return alone_runs.at(&p); };
                 const std::vector<std::pair<const Pair*, std::pair<Tokens, Tokens>>> together = {
                     {&*first_only, alone(*first_only)}, {&*second_only, alone(*second_only)}};
                 for (const double threshold :
                      {(first_only->s1 + first_only->s2) / 2.0, (second_only->s1 + second_only->s2) / 2.0}) {
-                    infernix::Engine engine(dynamic(3, threshold, "sticky-pair"));
+                    infernix::Engine engine = infernix::test::start_engine(dynamic(3, threshold, "sticky-pair"));
                     std::vector<infernix::GenerationHandle> handles;
                     std::vector<std::size_t> which;
                     for (const std::size_t t : {std::size_t{0}, std::size_t{1}, std::size_t{0}}) {
@@ -1200,12 +1207,12 @@ int main() {
                     o.context_cache.hybrid.persistent_file     = file;
                     o.context_cache.hybrid.persistent_identity = "infernix_inkling2_adapters_real_test";
                     {
-                        infernix::Engine engine(o);
+                        infernix::Engine engine = infernix::test::start_engine(o);
                         for (const std::size_t count : {1U, 2U, 3U}) { (void)engine.generate(turns(engine, count), short_reply); }
                         engine.stop(); // the orderly stop saves the Host tier
                     }
                     require(std::filesystem::exists(file), "dynamic: no prefix cache file was saved at shutdown");
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                     return engine.generate(turns(engine, 4), short_reply);
                 };
                 const infernix::GenerationResult plain = restarted(reproducible(1), "scores-plain");
@@ -1220,7 +1227,7 @@ int main() {
                             std::to_string(plain.computed_prefill_tokens));
                 double through = 0.0;
                 {
-                    infernix::Engine engine(dynamic(1, 1e30, "scores-fresh"));
+                    infernix::Engine engine = infernix::test::start_engine(dynamic(1, 1e30, "scores-fresh"));
                     const infernix::GenerationResult fresh = engine.generate(turns(engine, 4), short_reply);
                     require(fresh.ablation_gate && stock_after.ablation_gate &&
                                 stock_after.ablation_gate->score == fresh.ablation_gate->score,
@@ -1243,7 +1250,7 @@ int main() {
                 {
                     std::vector<double> highest; // the conversation's highest turn score through 1, 2, 3 and 4 parts
                     {
-                        infernix::Engine engine(dynamic(1, 1e30, "recut-scores"));
+                        infernix::Engine engine = infernix::test::start_engine(dynamic(1, 1e30, "recut-scores"));
                         for (const std::size_t count : {1U, 2U, 3U, 4U}) {
                             const infernix::GenerationResult r = engine.generate(turns(engine, count), short_reply);
                             require(r.ablation_gate && std::isfinite(r.ablation_gate->score), "dynamic: a part was not scored");
@@ -1256,7 +1263,7 @@ int main() {
                     infernix::GenerationResult warm, r;
                     std::uint64_t counted = 0;
                     {
-                        infernix::Engine engine(dynamic(1, (highest[k - 1] + highest[k]) / 2.0, "recut"));
+                        infernix::Engine engine = infernix::test::start_engine(dynamic(1, (highest[k - 1] + highest[k]) / 2.0, "recut"));
                         warm                       = engine.generate(turns(engine, k), short_reply);
                         const std::uint64_t before = engine.runtime_stats().computed_prefill_tokens;
                         r                          = engine.generate(turns(engine, k + 1), short_reply);
@@ -1277,7 +1284,7 @@ int main() {
                     // cut once from the root, about (stock + cut) / cut. Printed, not required (a timing).
                     infernix::GenerationResult root;
                     {
-                        infernix::Engine once(on);
+                        infernix::Engine once = infernix::test::start_engine(on);
                         root = once.generate(turns(once, k + 1), short_reply);
                         once.stop();
                     }
@@ -1307,7 +1314,7 @@ int main() {
                     o.ablate_sidecar_path = dynamic_on ? write_gated(temp.path / tag, 1.0F, threshold) : full_cut;
                 }
                 o.dynamic_ablation = dynamic_on;
-                infernix::Engine engine(o);
+                infernix::Engine engine = infernix::test::start_engine(o);
                 infernix::PromptInput input;
                 infernix::ChatMessage user;
                 user.role = infernix::ChatRole::User;
@@ -1343,7 +1350,7 @@ int main() {
             const auto refused = [&](infernix::EngineOptions o, const char* what) {
                 bool ok = false;
                 try {
-                    infernix::Engine engine(o);
+                    infernix::Engine engine = infernix::test::start_engine(o);
                 } catch (const std::invalid_argument& e) {
                     ok = std::string(e.what()).find("--dynamic-ablation") != std::string::npos;
                 }

@@ -108,6 +108,7 @@ private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*);
     friend std::unique_ptr<Model> plan_model(LoadPlan&&);
+    friend void adopt_options(Model&, const LoadOptions&);
     Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
           FrontendResources resources, InstanceInfo info,
           std::optional<VisionOverlayAssets> overlay_vision,

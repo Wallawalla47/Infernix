@@ -16,6 +16,7 @@
 //   INFERNIX_INKLING2_VISION_ARTIFACT  the artifact converted with the vision component
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "media/decode/decode.h"
 
 #include <algorithm>
@@ -182,7 +183,7 @@ int main() {
         std::vector<Tokens> solo;
         Tokens disc_greedy, large_greedy;
         {
-            infernix::Engine engine(engine_options(artifact, 0, true, 1));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 0, true, 1));
             const auto answer = engine.generate(engine.prepare(prompts[0]), greedy(200));
             std::string lower = answer.content;
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -201,7 +202,7 @@ int main() {
             }
         }
         {
-            infernix::Engine engine(engine_options(artifact, 0, true, 3));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 0, true, 3));
             std::vector<infernix::GenerationHandle> handles;
             for (std::size_t i = prompts.size(); i-- > 0;) { handles.push_back(engine.submit(engine.prepare(prompts[i]), sampled(i))); }
             for (std::size_t j = 0; j < handles.size(); ++j) {
@@ -210,13 +211,13 @@ int main() {
             }
         }
         {
-            infernix::Engine narrow(engine_options(artifact, 512, true, 1));
+            infernix::Engine narrow = infernix::test::start_engine(engine_options(artifact, 512, true, 1));
             require_same("large image, chunks of 512", large_greedy,
                          narrow.generate(narrow.prepare(large), greedy(200)).generated_token_ids);
         }
         for (const bool graphs : {false, true}) {
             for (const std::uint32_t chunk : {16U, 4096U}) {
-                infernix::Engine engine(engine_options(artifact, chunk, graphs, 1));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, chunk, graphs, 1));
                 require_same(std::string(graphs ? "graphs" : "eager") + ", chunks of " + std::to_string(chunk), disc_greedy,
                              engine.generate(engine.prepare(prompts[0]), greedy(200)).generated_token_ids);
             }
@@ -227,14 +228,14 @@ int main() {
             options.speculative.backend_auto      = false;
             options.speculative.draft_tokens_auto = true;
             options.speculative.draft_tokens      = 7;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             const auto drafted = engine.generate(engine.prepare(prompts[0]), greedy(200));
             require_same("DSpark", disc_greedy, drafted.generated_token_ids);
         }
         {
             infernix::EngineOptions options = engine_options(artifact, 0, true, 1);
             options.vision_offload          = infernix::VisionOffload::On;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             require_same("--vision-offload on", disc_greedy,
                          engine.generate(engine.prepare(prompts[0]), greedy(200)).generated_token_ids);
             require_same("--vision-offload on, large image", large_greedy,
@@ -261,20 +262,20 @@ int main() {
             };
             double red_alone = 0.0, blue_alone = 0.0, red_text = 0.0;
             {
-                infernix::Engine engine(gated());
+                infernix::Engine engine = infernix::test::start_engine(gated());
                 red_alone = score(engine, red_disc());
             }
             {
-                infernix::Engine engine(gated());
+                infernix::Engine engine = infernix::test::start_engine(gated());
                 blue_alone = score(engine, blue_disc());
             }
             {
-                infernix::Engine engine(gated());
+                infernix::Engine engine = infernix::test::start_engine(gated());
                 red_text = engine.generate(engine.prepare(ask({}, question)), greedy(1)).ablation_gate->score;
             }
             require(red_alone != blue_alone && red_alone != red_text && blue_alone != red_text,
                     "dynamic: the pictures' gate scores coincide (no case)");
-            infernix::Engine engine(gated());
+            infernix::Engine engine = infernix::test::start_engine(gated());
             require(score(engine, red_disc()) == red_alone && score(engine, blue_disc()) == blue_alone &&
                         score(engine, red_disc()) == red_alone,
                     "dynamic: a picture's gate score depends on the picture asked before it");
@@ -282,7 +283,7 @@ int main() {
             std::cout << "dynamic: the gate's decision table tells the pictures apart\n";
         }
         {
-            infernix::Engine engine(engine_options(artifact, 0, true, 1, false));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, 0, true, 1, false));
             bool refused = false;
             try {
                 (void)engine.prepare(prompts[0]);

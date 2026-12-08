@@ -27,6 +27,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "infernix/ops/inkling2_visit.h"
 #include "models/inkling2/execution/dflash2.h"
 #include "models/inkling2/execution/forward.h"
@@ -787,7 +788,7 @@ int acceptance_gates(const std::filesystem::path& artifact, const std::filesyste
         }
     };
     {
-        infernix::Engine engine(drafting(artifact, companion, 4, true));
+        infernix::Engine engine = infernix::test::start_engine(drafting(artifact, companion, 4, true));
         const auto alone = engine.generate(engine.prepare(chat(texts()[0])), greedy(256));
         std::vector<infernix::GenerationHandle> handles;
         for (std::size_t i = 0; i < 4; ++i) { handles.push_back(engine.submit(engine.prepare(chat(texts()[i])), greedy(256))); }
@@ -804,7 +805,7 @@ int acceptance_gates(const std::filesystem::path& artifact, const std::filesyste
              "gate a: a request drafts differently beside other rows");
     }
     {
-        infernix::Engine engine(drafting(artifact, companion, 1, true));
+        infernix::Engine engine = infernix::test::start_engine(drafting(artifact, companion, 1, true));
         const Tokens prompt = engine.tokenize_text(
             "def merge_sorted(a, b):\n    \"\"\"Merge two sorted lists into one sorted list.\"\"\"\n");
         const auto reply = engine.generate(engine.prepare_tokens(prompt), greedy(320));
@@ -827,7 +828,7 @@ int acceptance_gates(const std::filesystem::path& artifact, const std::filesyste
     for (const std::size_t text : {std::size_t{0}, std::size_t{2}}) {
         double rates[2] = {};
         for (const bool dflash2 : {false, true}) {
-            infernix::Engine engine(drafting(artifact, companion, 1, dflash2));
+            infernix::Engine engine = infernix::test::start_engine(drafting(artifact, companion, 1, dflash2));
             const auto result = engine.generate(engine.prepare(chat(texts()[text])), greedy(320));
             rates[dflash2 ? 1 : 0] = per_round(result.speculative);
             std::printf("gate c, prompt %zu: %s accepts %.2f drafts a round; by position", text,
@@ -846,7 +847,7 @@ int acceptance_gates(const std::filesystem::path& artifact, const std::filesyste
 // plays no part), by position, for the default top 20 (greedy drafts) and the whole vocabulary (coupled drafts) at
 // temperature 1.
 void fixed_length_sampled(const std::filesystem::path& artifact, const std::filesystem::path& companion) {
-    infernix::Engine engine(drafting(artifact, companion, 1, true));
+    infernix::Engine engine = infernix::test::start_engine(drafting(artifact, companion, 1, true));
     for (const bool all : {false, true}) {
         infernix::SpeculativeStats total;
         std::vector<std::uint64_t> by_position(7, 0);
@@ -880,7 +881,7 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
     {
         infernix::EngineOptions options = engine_options(artifact, 1);
         options.speculative.backend     = infernix::SpeculativeBackend::None;
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         for (std::size_t i = 0; i < texts().size(); ++i) {
             for (const Sampling s : {kGreedy, kTop20, kWhole}) {
                 plain[s].push_back(engine.generate(engine.prepare(chat(texts()[i])), request(s, i)).generated_token_ids);
@@ -899,7 +900,7 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
                 options.speculative.draft_tokens      = 7;
                 options.speculative.proposal_head =
                     shortlist ? infernix::ProposalHead::Optimized : infernix::ProposalHead::Full;
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const std::string label = std::string("dflash2 (") + (shortlist ? "--lm-head-draft, " : "") + "C = " +
                                           std::to_string(concurrency) + (graphs ? ", graphs" : ", eager") + ")";
                 for (const Sampling s : {kGreedy, kTop20, kWhole}) {
@@ -940,7 +941,7 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
 // is the block's anchor.
 std::vector<RealContext> real_contexts(const std::filesystem::path& artifact, const std::filesystem::path& companion) {
     std::vector<RealContext> out;
-    infernix::Engine engine(drafting(artifact, companion, 1, true));
+    infernix::Engine engine = infernix::test::start_engine(drafting(artifact, companion, 1, true));
     const std::pair<int, const char*> documents[] = {{700, "docs/maintainer/engine-architecture.md"}, {2300, "README.md"}};
     for (const auto& [T, name] : documents) {
         std::ifstream file(std::filesystem::path(INFERNIX_SOURCE_DIR) / name, std::ios::binary);
@@ -992,6 +993,8 @@ int main() {
         int failures = 0;
         if (std::getenv("INFERNIX_INKLING2_DFLASH2_ENGINE_ONLY") == nullptr) {
             const std::vector<RealContext> contexts = real_contexts(artifact, companion); // its Engine released first
+            // The host keeps that Engine's model on the device: free it before this check loads its own.
+            infernix::test::engine_host().release();
             DeviceContext device(0);
             failures += check_drafter(device, artifact, companion, false, contexts);
             failures += check_drafter(device, artifact, companion, true, contexts);
