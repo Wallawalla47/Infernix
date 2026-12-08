@@ -198,8 +198,20 @@ workers, CPUs, arithmetic, records): a later start of the same configuration tak
 settling them again. Everything else (the Model, the RAM plan, the VRAM expert cache and its warm
 start, KV, prefix cache, the link and volume probes, graphs) is established per start as without
 the host. On Dense8 a start spends about 7 s page-locking those slots, 11 s reading 51 GiB of
-records and 4-8 s settling the CPU rates, of about 30-34 s. Qwen3.5-family artifacts start as
-without a host.
+records and 4-8 s settling the CPU rates, of about 30-34 s.
+For Inkling 2 and the Qwen3.5 family's resident models (no offloaded experts, vision ladder, loop
+adapter or MTP expert pool) the host keeps the last Engine's immutable Model, its weights in
+device memory (`runtime/engine/model_shelf.h`): the instance gives it back when it ends, after its
+Program, and the next start whose key matches (architecture, device, the artifact's and its
+companions' files by path, size and modification time, and the load options that change the device
+weights: `models::LoadOptions` without `--lora` and `--ablate`, and on Inkling without the purpose
+when no drafter is bound) takes it instead of reading and uploading the artifact (about 3 s of an
+18-21 GiB model). It reads its own adapter and sidecar into the Model (host data; their device
+factors are the Parameters' own) and builds its own Parameters, Program and frontend; its
+`LoadSummary` reports `weights_reused` and no bytes read or uploaded. Any start on the host whose
+key differs, or of another architecture, frees the kept Model before it reads the device's free
+memory, so the device holds one model; Engine::plan and an Engine not on the host read the free
+memory with a kept Model allocated (`EngineHost::release` first).
 
 Model code maintains the finite call forms, cross-Op fusion and phase relationships. For example, when
 Q/K are one Q4 parent and gate/V are one Q5 parent, the Attention projection uses two weight

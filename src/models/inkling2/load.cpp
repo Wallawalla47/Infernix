@@ -513,17 +513,32 @@ bool is_inkling2(const artifact::Reader& reader) {
     return config.contains("architectures") && config.at("architectures") == artifact::Json::array({"Inkling2LoopForCausalLM"});
 }
 
+namespace {
+
+// --lora and --ablate: read from their files against the text configuration (host data).
+void bind_adapters(const TextConfig& text, const LoadOptions& options, std::optional<LoraBinding>& lora,
+                   std::optional<AblateSidecarBinding>& ablate) {
+    lora.reset();
+    ablate.reset();
+    if (!options.lora.empty()) { lora = bind_lora(options.lora, text); }
+    if (!options.ablate.empty()) {
+        // The looped core's layers run once a pass: the sidecar may give each pass its own alpha.
+        ablate = bind_ablate(options.ablate, text.num_hidden_layers, text.hidden_size, text.layer_passes());
+    }
+}
+
+} // namespace
+
+void adopt_options(Model& model, const LoadOptions& options) {
+    bind_adapters(model.config_.text, options, model.lora_, model.ablate_);
+    model.options_ = options;
+}
+
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
-    if (!options.lora.empty()) { out->lora = bind_lora(options.lora, out->config.text); }
-    if (!options.ablate.empty()) {
-        // The looped core's layers run once a pass: the sidecar may give each pass its own alpha.
-        const std::vector<std::uint32_t> passes = out->config.text.layer_passes();
-        out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size,
-                                  passes);
-    }
+    bind_adapters(out->config.text, options, out->lora, out->ablate);
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config.text);
     Bindings bindings(binder);

@@ -8,9 +8,11 @@
 #include "models/registry.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/model_shelf.h"
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace infernix::runtime {
@@ -56,6 +58,10 @@ struct ModelInstance {
     KvCapacityResolution kv_capacity_resolution;
     std::uint32_t capacity;
     std::unique_ptr<models::qwen3_5::Program> program;
+    // A start of a resident model on an EngineHost: the host's shelf, to which the instance gives its Model back when
+    // it ends (after its Program), and the Model's key there.
+    std::shared_ptr<ModelShelf> shelf;
+    std::optional<ModelKey> shelf_key;
 
     ModelInstance(std::unique_ptr<models::qwen3_5::Model> model, const EngineOptions& options);
     // --max-context auto resolved its context at startup (before the Program exists): the frontend and the
@@ -81,8 +87,12 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
 // With `plan` (Engine::plan) the construction stops before the Program: the weights are bound
 // plan-only (models::qwen3_5::plan_model), the capacity curve is resolved against the free memory
 // less the weights, and the sizing lands in *plan; the result is then empty. A start's memory
-// refusals become EnginePlan::fits false; anything else throws as a start would.
+// refusals become EnginePlan::fits false; anything else throws as a start would. With `shelf` (a start on an
+// EngineHost) a resident model's start (no offloaded experts, vision ladder, loop adapter or MTP expert pool) takes the
+// Model the shelf kept for its weights instead of loading it, and its instance gives its Model back when it ends; any
+// start frees a kept Model of other weights before it reads the free memory.
 [[nodiscard]] ConstructedModel construct_model(EngineOptions& options, DeviceContext& device,
-                                               EnginePlan* plan = nullptr);
+                                               EnginePlan* plan                         = nullptr,
+                                               const std::shared_ptr<ModelShelf>& shelf = nullptr);
 
 } // namespace infernix::runtime
