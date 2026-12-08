@@ -70,7 +70,7 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
         return 0;
     }
     if (qtype == QType::BF16) {
-        // The register-streamed route of the Qwen4Exp shared experts (Qwen3.8-Flash-Next's, Qwen4-35B-A3B's), decode
+        // The register-streamed route of the Qwen4 shared experts (Qwen3.8-Flash-Next's, Qwen4-35B-A3B's), decode
         // widths only.
         const bool registered = (gate_up_rows == 1280 && input_rows == 2560) || (gate_up_rows == 1024 && input_rows == 2048);
         if (!registered || max_tokens > detail::kBf16LinearSwiGluStreamMaxColumns) {

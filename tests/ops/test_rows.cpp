@@ -79,7 +79,7 @@ INFERNIX_OP_TEST(rows) {
         return 77;
     }
     int failures = 0;
-    // Qwen4Exp's QSA projection split (q, gate, k, v, index q, index k) and GDN qkv/z split, at a
+    // Qwen4's QSA projection split (q, gate, k, v, index q, index k) and GDN qkv/z split, at a
     // decode width, a verification width and a prefill chunk; the 16-byte route.
     for (const std::int32_t tokens : {1, 5, 4096}) {
         failures += split_case({6144, 6144, 512, 512, 512, 128}, tokens, 0);

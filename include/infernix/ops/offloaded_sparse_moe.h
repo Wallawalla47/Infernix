@@ -188,7 +188,7 @@ struct MoeCpuChannel {
     std::int32_t wide_share_from        = 0;
     // One-column calls (plain decode) use this divisor instead (0: pcie_divisor). When
     // one_column_divisor_device is set, they read it there at execution instead (a device I32 the
-    // caller rewrites between rounds, so captured graphs follow it: Qwen4Exp's plain decode by
+    // caller rewrites between rounds, so captured graphs follow it: Qwen4's plain decode by
     // context; 0 or less: pcie_divisor).
     std::int32_t one_column_divisor     = 0;
     const std::int32_t* one_column_divisor_device = nullptr;

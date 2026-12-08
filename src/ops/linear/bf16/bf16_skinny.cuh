@@ -50,7 +50,7 @@ __device__ __forceinline__ void skinny_accumulate(const __nv_bfloat16* __restric
 //
 // Instances: the default (8 warps, 2 rows per warp) loads a chunk per loop iteration. The small-N
 // instance (2 warps, 1 row per warp, Preload = chunks per lane) serves weights of at most
-// kSkinnySmallNRows rows, such as the Qwen4Exp GDN control [96, 2560]: its grid spreads over N / 2
+// kSkinnySmallNRows rows, such as the Qwen4 GDN control [96, 2560]: its grid spreads over N / 2
 // CTAs instead of N / 16, and each lane issues all of its chunk loads before the first FMA.
 template <int Tokens, int Warps, int RowsPerWarp, int Preload, class Out>
 __global__ void __launch_bounds__(Warps * 32)

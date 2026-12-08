@@ -5,7 +5,7 @@ the expert-cache lines of an engine log. Python 3.11 + numpy.
 - Saved expert state (--expert-state FILE; src/runtime/expert_offload/expert_state.cpp, version 1):
   little-endian magic "NINFQ4ES", version, identity length and bytes, key count, every key's LFRU
   count (rounded), the ranked count and the resident keys highest score first, the magic again.
-- Calibrated order (src/models/qwen4_exp/program/calibrated_order.cpp): a C++ table compiled into the
+- Calibrated order (src/models/qwen4/program/calibrated_order.cpp): a C++ table compiled into the
   engine, read here from the literal in its source text, and turned into a saved state as
   calibrated_expert_order() does there.
 - Pools (ExpertResidency: one pool of frames, one LFRU and one halving period per record stride). An
@@ -85,7 +85,7 @@ def read_expert_state(path):
     return ExpertState(identity, counts, ranked)
 
 
-CALIBRATED_ORDER_SOURCE = REPOSITORY / 'src' / 'models' / 'qwen4_exp' / 'program' / 'calibrated_order.cpp'
+CALIBRATED_ORDER_SOURCE = REPOSITORY / 'src' / 'models' / 'qwen4' / 'program' / 'calibrated_order.cpp'
 CALIBRATED_SHAPE = (48, 512, 10)  # kCalibratedLayers, kCalibratedExperts and Flash-Next's top-k (has_calibrated_order)
 
 

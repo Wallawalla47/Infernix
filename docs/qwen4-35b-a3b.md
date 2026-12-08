@@ -6,7 +6,7 @@ routed expert resident in VRAM. It converts RadixArk's
 one `.infernix` file that holds the text model, its MTP drafter, RadixArk's DFlash2 drafter, the vision tower and the
 proposal head for `--lm-head-draft`; the n-gram table of the model's per-layer embeddings lives in its own volume
 beside it ([n-gram tables](#n-gram-tables)). The model is the same mathematics as [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) at other widths, so one
-implementation (model family `qwen4_exp`) runs both; the 35B's experts fit the card, so they are read in place instead
+implementation (model family `qwen4`) runs both; the 35B's experts fit the card, so they are read in place instead
 of through Flash-Next's expert cache.
 
 Generation works through `infernix` and `infernix-serve` with MTP or DFlash2 drafting, one to eight lanes and
@@ -19,7 +19,7 @@ feature's status (§16).
 
 | | |
 |---|---|
-| Architecture | `Qwen4MoeForConditionalGeneration` in the checkpoint; the artifact's text model is `Qwen4MoeForCausalLM` (`qwen4_moe_text`), run by the `qwen4_exp` family |
+| Architecture | `Qwen4MoeForConditionalGeneration` in the checkpoint; the artifact's text model is `Qwen4MoeForCausalLM` (`qwen4_moe_text`), run by the `qwen4` family |
 | Layers | 40: 30 Gated DeltaNet (16 key and 32 value heads) and 10 Qwen sparse attention (16 query and 2 KV heads of 256, an indexer selecting the attended blocks) |
 | Experts | 256 routed experts a layer of 512, 8 per token, and a shared expert of 512; NVFP4 with 16-bit activations by default, or Qwen's FP8 in RAM behind a VRAM expert cache ([the FP8 artifact](#experts-in-ram)) |
 | Residual | 4 hyper-connection streams of 2,048 (rank 256); per-layer n-gram embeddings (PLE) |

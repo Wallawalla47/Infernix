@@ -1,6 +1,6 @@
 #pragma once
 
-// The VRAM expert cache of the Qwen4Exp Program (docs/maintainer/qwen3_8-flash-next-design.md
+// The VRAM expert cache of the Qwen4 Program (docs/maintainer/qwen3_8-flash-next-design.md
 // §9): pools of device frames, each frame holding one routed expert's record, the per-layer frame
 // tables the MoE kernels read (frame or -1: read the pinned bank zero-copy), the route log of every
 // round, and the LFRU policy (expert_cache::CacheController) that decides promotions and evictions
@@ -124,7 +124,7 @@ public:
     ExpertResidency(const ExpertLayout& layout, std::vector<const std::uint8_t*> banks, std::uint64_t record_stride,
                     std::int32_t max_columns, int device, std::vector<std::uint64_t> host_strides = {},
                     VramPolicy policy = VramPolicy::Lfru);
-    // Resident mode (models::qwen4_exp's resident expert banks, LoadOptions::resident_experts): every routed expert is
+    // Resident mode (models::qwen4's resident expert banks, LoadOptions::resident_experts): every routed expert is
     // read in place from its device-resident bank, so the residency has no frames (frames() == 0: nothing to lend), no
     // route log and no landing frames; its tables say -1 for every expert and are never uploaded again, and every
     // per-round method (before_round, enqueue_route_download, after_round, after_parts, seed_prompt, tier_step,
@@ -360,7 +360,7 @@ public:
         std::size_t budget   = 0;
         std::int32_t lane    = 0;
     };
-    // after_round for a round that ran several prefill calls as one (Qwen4Exp's pair call and prefill group; no live
+    // after_round for a round that ran several prefill calls as one (Qwen4's pair call and prefill group; no live
     // flags, no landing frames): each part is a round of its own over its columns of the route log, in order, with
     // its own budget, counts, admissions, adaptive round and tier clock, so the cache keeps what it keeps after
     // those calls; the evictions and loads of all of them are issued once.

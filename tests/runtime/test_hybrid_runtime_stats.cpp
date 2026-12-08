@@ -2,7 +2,7 @@
 // retries a tap the Host tier refused for room (hybrid-prefix-cache-spec §7.4), so its taps_retried is published
 // although its cache keeps none of Qwen3.5's Device-slot counters (those stay 0). One gate on
 // `device_slot_refusals` for the whole group published Flash-Next's retried taps as 0.
-#include "models/qwen4_exp/program/program.h"
+#include "models/qwen4/program/program.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 
 #include <iostream>
@@ -10,8 +10,8 @@
 namespace {
 
 struct StubProgram {
-    infernix::models::qwen4_exp::HybridPrefixCacheStats stats;
-    [[nodiscard]] infernix::models::qwen4_exp::HybridPrefixCacheStats hybrid_stats() const { return stats; }
+    infernix::models::qwen4::HybridPrefixCacheStats stats;
+    [[nodiscard]] infernix::models::qwen4::HybridPrefixCacheStats hybrid_stats() const { return stats; }
 };
 
 struct StubModel {

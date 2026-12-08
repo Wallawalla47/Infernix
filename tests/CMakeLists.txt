@@ -8,7 +8,7 @@ include(cmake/ProductTests.cmake)
 include(cmake/BenchSupportTests.cmake)
 include(models/inkling2/tests.cmake)
 include(models/qwen3_5/tests.cmake)
-include(models/qwen4_exp/tests.cmake)
+include(models/qwen4/tests.cmake)
 include(ops/tests.cmake)
 # Machine probes of the Qwen3.8-Flash-Next memory track, built beside the tests.
 include(${PROJECT_SOURCE_DIR}/tools/flash_next_probe/probes.cmake)

@@ -75,8 +75,8 @@ def test_verify_artifact_fails_when_nothing_was_compared(monkeypatch: pytest.Mon
     model = type("Model", (), {"parameters": {}})()
     monkeypatch.setattr(verify_artifact, "SafetensorsSource", Opened)
     monkeypatch.setattr(verify_artifact, "Artifact", Opened)
-    monkeypatch.setattr(verify_artifact.qwen4_exp, "build_model", lambda *_, **__: model)
-    monkeypatch.setattr(verify_artifact.qwen4_exp, "ngram_table", lambda *_: None)
+    monkeypatch.setattr(verify_artifact.qwen4, "build_model", lambda *_, **__: model)
+    monkeypatch.setattr(verify_artifact.qwen4, "ngram_table", lambda *_: None)
 
     # No expert, no tensor, the volume skipped explicitly.
     monkeypatch.setattr(sys, "argv", ["verify_artifact", "--model", "m", "--artifact", "a", "--no-ngram"])

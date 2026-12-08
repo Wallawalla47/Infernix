@@ -254,7 +254,7 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
 
     cudaGraphExec_t exec = nullptr;
     // Node priorities: the stream priorities captured into the graph keep their order inside it (Flash-Next's
-    // staging, shared-expert and split streams, models/qwen4_exp/program/program_impl.h).
+    // staging, shared-expert and split streams, models/qwen4/program/program_impl.h).
     const cudaError_t err =
         cudaGraphInstantiate(&exec, definition.graph_, cudaGraphInstantiateFlagUseNodePriority);
     if (err != cudaSuccess) {

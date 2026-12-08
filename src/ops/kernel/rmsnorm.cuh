@@ -259,7 +259,7 @@ __launch_bounds__(512) __global__
 }
 
 // Rows the preloading instance of the generic kernel serves: wider than every fast route, at most
-// kRmsPreloadMaxD (the Qwen4Exp MTP hidden_norm, d = 10240).
+// kRmsPreloadMaxD (the Qwen4 MTP hidden_norm, d = 10240).
 inline constexpr std::int32_t kRmsPreloadMinD = 8192;
 inline constexpr std::int32_t kRmsPreloadMaxD = 16384;
 

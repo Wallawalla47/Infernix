@@ -1,5 +1,5 @@
 // resident_moe_experts (the MTP drafter's device-resident experts) against the FP64 formula over
-// the exactly decoded Q2_G64_FP16, Q4_G64_FP16 and Q8_G32_FP16 banks, at the Qwen4Exp drafter's shapes
+// the exactly decoded Q2_G64_FP16, Q4_G64_FP16 and Q8_G32_FP16 banks, at the Qwen4 drafter's shapes
 // (H = 2560, I = 640, top-10) and the Qwen3.5-122B-A10B drafter's (H = 3072, I = 1024, top-8). Criterion: the BF16 output rounding plus the FP32 accumulation of
 // both projections (h is FP32), sum |D h| * (I + H) * 2^-23 for the accumulation part.
 #include "infernix/ops/resident_moe.h"

@@ -1,0 +1,267 @@
+#pragma once
+
+// Native execution parameters of a loaded Qwen4 model: one Weight per fused projection (the
+// converter packs every projection group that shares an input into one parent), BF16 vectors for
+// norms and convolutions, and each MoE layer's expert source.
+
+#include "core/arena.h"
+#include "core/tensor.h"
+#include "models/qwen3_5/execution/parameters.h"
+#include "models/ablate/parameters.h"
+#include "models/qwen4/model.h"
+#include "infernix/ops/ggml_linear.h"
+#include "infernix/ops/offloaded_sparse_moe.h"
+#include "infernix/ops/loop.h"
+#include "infernix/ops/rope.h"
+#include "infernix/ops/weight_input.h"
+
+#include <memory>
+#include <optional>
+#include <variant>
+#include <vector>
+
+namespace infernix::models::qwen4::execution {
+
+// One projection: a native Weight, or (a GGUF import) the GGUF block segments of its rows in
+// order, run by ops::ggml_linear (then `weight` names the first segment's format and holds no data).
+struct LinearParameters {
+    Weight weight;
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    std::vector<ops::GgmlSegment> ggml;
+    const std::int32_t* input_perm = nullptr; // device: the input's block permutation (GDN output)
+    std::int32_t perm_block        = 0;
+    [[nodiscard]] bool is_ggml() const noexcept { return !ggml.empty(); }
+};
+
+struct HyperConnectionParameters {
+    Tensor norm;           // BF16 [S*H]
+    LinearParameters down; // [rank (+ S), S*H]: down rows, then the injection rows when combining
+    LinearParameters up;   // [S*H, rank]
+    bool combine = false;
+    // The injection rows [S, S*H] as their own projection, where they cannot run as rows of down (another format
+    // or parent: a GGUF import's plain inject beside its Q8_0 down); down then holds the rank rows only.
+    std::optional<LinearParameters> inject;
+};
+
+struct AttentionParameters {
+    // [q | gate | k | v | index q | index k, H] in one parent; or, when the converter stores the index
+    // projections in another format (the FP8 dense projections of recipe C beside its BF16 indexer),
+    // [q | gate | k | v, H] here and [index q | index k, H] in index_projection.
+    LinearParameters projection;
+    std::optional<LinearParameters> index_projection;
+    // A Q8 copy of a BF16 `projection` that the 8-bit dense prompt route reads (Parameters' prompt_q8): prompt calls
+    // under LinearRoutes::Q8Int8 only; every other call reads `projection`.
+    std::optional<LinearParameters> prompt_projection;
+    Tensor query_norm, key_norm, index_query_norm, index_key_norm;
+    LinearParameters output;
+};
+
+struct GdnParameters {
+    LinearParameters projection; // [q | k | v | z, H]
+    LinearParameters control;    // [a | b, H]
+    Tensor a_log, dt_bias;       // FP32 [value heads]
+    Tensor convolution;          // BF16 [C, K]
+    Tensor norm;                 // BF16 [value head dim]
+    LinearParameters output;
+};
+
+struct MoeParameters {
+    Tensor router;                   // BF16 [H, E]: one expert row per column (FP32 logits)
+    Tensor shared_score;             // BF16 [H, 1]: the shared-expert gate row
+    LinearParameters shared_gate_up; // [2 * I_shared, H]: gate rows, then up rows
+    LinearParameters shared_down;    // [H, I_shared]
+    // Or (MoeConfig::shared_bank) the shared expert as one device-resident record of the routed bank's layout and
+    // arithmetic, the routed call's last job; shared_gate_up and shared_down are then empty.
+    const ExpertBank* shared_bank = nullptr;
+    // A loop visit that updates a shared expert bank's layer (LoopAdapter::shared_split_layers): shared_bank is null,
+    // shared_gate_up holds the gate rows alone and shared_up the up rows ([I_shared, H] each, dense nvfp4_rg16_v1
+    // planes split from the record), shared_down the record's down matrix; each with its own multiplier.
+    std::optional<LinearParameters> shared_up;
+    const ExpertBank* bank = nullptr;
+    const ops::offloaded_moe::ExpertScales* device_scales = nullptr; // [E], or [E + 1] with shared_bank
+    // MoeConfig::a4_prompts: the W4A4 scalars a prompt call of the 16-bit bank reads (ExpertBank::prompt_scales,
+    // laid out as device_scales); null otherwise.
+    const ops::offloaded_moe::ExpertScales* prompt_scales = nullptr;
+    // The bank's W4A4 scalars (a W4A4 bank's, or its prompt calls') have equal gate and up input scales for every
+    // expert (MoeExpertSource::a4_shared_input).
+    bool a4_shared_input = false;
+    // With it, every routed expert's gate input scale is one value (MoeExpertSource::a4_layer_input).
+    bool a4_layer_input = false;
+    // The lossless route's (TextConfig::lossless): each NVFP4 matrix's weight multiplier in alpha_* (an
+    // A4 bank's alpha also folds in its input scale); [E], null without the route. The design reference
+    // (TextConfig::design_reference) adds a W4A4 bank's input scales in input_*. [E + 1] with shared_bank.
+    const ops::offloaded_moe::ExpertScales* lossless_scales = nullptr;
+    ops::offloaded_moe::LosslessExpertDesign lossless_design = ops::offloaded_moe::LosslessExpertDesign::kNone;
+};
+
+struct PleParameters {
+    LinearParameters projection; // [key (S*H) | value (H), embed]
+    Tensor key_norm, query_norm, conv_norm; // BF16 [S*H]
+    Tensor convolution;                     // BF16 [S*H, K]
+    Tensor ngram_scale; // BF16 [1] (FP8 tables) or FP32 [1] (NVFP4); empty for IQ4_NL and BF16 tables
+};
+
+// The MTP drafter (design §11.2).
+struct MtpParameters {
+    Tensor embedding_norm, hidden_norm; // BF16 [H], [S*H]
+    LinearParameters embedding_projection, hidden_projection;
+    HyperConnectionParameters attn_hc, mlp_hc, final_mixer;
+    AttentionParameters attention;
+    Tensor router, shared_score; // BF16, as MoeParameters
+    LinearParameters shared_gate_up, shared_down;
+    Weight experts_gate_up; // [E * 2I, H]: expert e's gate rows, then its up rows
+    Weight experts_down;    // [E * H, I]
+};
+
+// One DFlash2 layer (docs/maintainer/dflash.md "DFlash2 dynamic convolution").
+struct DFlash2LayerParameters {
+    Tensor input_norm, post_attention_norm; // BF16 [H]
+    Weight query_key_value;                 // Q8 [q | k | v, H] for ops::attn_input_proj
+    LinearParameters context_key, context_value; // [kv, H] (the K/V words, shared)
+    Tensor query_norm, key_norm;                 // BF16 [head_dim]
+    LinearParameters output;                     // [H, q]
+    LinearParameters gate_up, down;              // [2I, H], [H, I]
+    Tensor attention_base, mlp_base;             // BF16 [H, taps, sides]
+    LinearParameters attention_projection, mlp_projection; // BF16 [2 * taps * H / group, H]
+};
+
+// The DFlash2 drafter of a companion artifact (--draft-model).
+struct DFlash2Parameters {
+    ops::PreparedRope rope;              // full-head 1-D, the drafter's theta
+    LinearParameters feature_projection; // [H, taps * H]
+    Tensor context_norm, final_norm;     // BF16 [H]
+    std::vector<DFlash2LayerParameters> layers;
+    LinearParameters selector_hidden;                 // [rank, H]
+    Tensor predecessor_codebook, successor_codebook;  // BF16 [rank, vocab]
+};
+
+// The draft head: the text head, or the proposal head's rows and their token ids.
+struct DraftHeadParameters {
+    std::optional<LinearParameters> rows; // the proposal head (q4/q8 [rows, H]); empty = text head
+    Tensor token_ids;                     // I32 [rows]
+    // The rows' 2-bit screen (q2_g64_fp16 [rows, H]) when the artifact has one (--screen-heads) and the
+    // proposal head can be screened: the drafts then come from ops::screened_head_top.
+    std::optional<Weight> screen;
+};
+
+// --loop-adapter (docs/looped-qwen.md) over the hyper-connection stack: FP32 views of Parameters' loop storage, the
+// gate rows of the visit's pass selected, the norm gains as the stack Ops read them (LoopAdapter::gain).
+struct LoopStackEntryParameters {
+    Tensor state_norm, anchor_norm, down, up; // [W], [W], [2W, R_e], [R_e, W]
+    ops::LoopGateRow state_gate, mix_gate;
+};
+
+struct LoopStackMixerParameters {
+    ops::LoopMixDown down; // norm [W], down [W, R_m]
+    Tensor up;             // [R_m, W]
+    ops::LoopGateRow kappa, gamma;
+};
+
+// One low-rank update of a projection at a visit: down FP32 [K, R], up FP32 [R, N] (views of Parameters' loop storage)
+// and the visit's gate (a core visit's pass rows of its tables and the scale, a coda visit's scale alone).
+struct LoopLowRank {
+    Tensor down, up;
+    ops::LowRankGate gate;
+};
+
+// A visit's low-rank updates by site (LoopSite): a later pass's core visit or, with two or more passes, a coda visit.
+// `query` adds to the query parent's rows and `query_gate` to the gate parent's, from the same down (q_proj's update).
+struct LoopVisitUpdates {
+    std::optional<LoopLowRank> gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out;
+    std::optional<LoopLowRank> query, query_gate, key, value, output;
+    std::optional<LoopLowRank> router, shared_gate, shared_up, shared_down;
+
+    [[nodiscard]] bool gdn_input() const noexcept { return gdn_qkv || gdn_z || gdn_a || gdn_b; }
+    [[nodiscard]] bool shared() const noexcept { return shared_gate || shared_up || shared_down; }
+};
+
+// The loop's steps around one visit (Forward::loop_before), in order, before the visit's layer:
+// - `anchor` (pass 0's first core visit): the residual is kept as the anchor;
+// - `entry` (a later pass's first core visit): the residual, the previous pass's output, is kept as `previous` and
+//   replaced by the workspace entry of the anchor and it;
+// - `mixer` (a later pass's core visit with a cross-pass mixer): the mixer in place on the residual, reading
+//   `previous`.
+struct LoopVisitParameters {
+    bool anchor = false;
+    std::optional<LoopStackEntryParameters> entry;
+    std::optional<LoopStackMixerParameters> mixer;
+    // The visit's own layer's low-rank updates (Forward::updates_), none on pass 0 and at one pass.
+    std::optional<LoopVisitUpdates> updates;
+
+    [[nodiscard]] bool acts() const noexcept { return anchor || entry || mixer; }
+};
+
+struct LoopParameters {
+    ops::LoopStackForm form;
+    std::vector<LoopVisitParameters> visits; // one per visit (TextConfig::loop)
+};
+
+struct BlockParameters {
+    HyperConnectionParameters attn_hc, mlp_hc;
+    std::variant<AttentionParameters, GdnParameters> mixer;
+    MoeParameters moe;
+    std::optional<PleParameters> ple;
+};
+
+class Parameters {
+public:
+    // hc_q8 (--a8-activations, LOSSY, opt-in): on a GGUF import, every block's and the final mixer's BF16
+    // hyper-connection matrices are rewritten in their own bytes as Q8_G32_FP16 RowSplit
+    // (ops::hyper_connection_repack_q8), so each mix reads half the weight bytes; the MTP drafter keeps its own.
+    // Other artifacts keep theirs (the repack was measured faster on a GGUF import only). The Model's views of those matrices are not BF16
+    // afterwards: only these Parameters may read them.
+    // prompt_q8 (--a8-activations or --expert-a4-activations, LOSSY, opt-in): on an artifact with Q8 dense
+    // projections (Dense8), each attention block's BF16 parent projection also gets a Q8 copy (q8_g32.h) for prompt
+    // calls on the 8-bit dense route (AttentionParameters::prompt_projection); decode keeps the BF16 matrix.
+    explicit Parameters(const Model& model, bool hc_q8 = false, bool prompt_q8 = false);
+    ~Parameters();
+    Parameters(const Parameters&)            = delete;
+    Parameters& operator=(const Parameters&) = delete;
+
+    const Model& model;
+    Weight token_embedding; // BF16 (packed at load or not; or a GGUF import's IQ4_XS) rows in pinned host memory, read zero-copy
+    Tensor output_head; // BF16 [H, V]: one vocabulary row per column (FP32 logits)
+    // Recipe B's 8-bit head (q8_g32_fp16 [V, H], FP32 logits), a GGUF import's head (ggml blocks, FP32
+    // logits from ops::ggml_linear) or a BF16 head packed at load (bf16_p12 [V, H], FP32 logits from
+    // ops::projection_fp32); output_head is then empty.
+    std::optional<LinearParameters> output_head_weight;
+    // output_head's 2-bit screen (q2_g64_fp16 [V, H]) when bound (the screened-lm-head fast path).
+    std::optional<Weight> output_head_screen;
+    HyperConnectionParameters final_mixer;
+    std::vector<BlockParameters> layers;
+    std::optional<MtpParameters> mtp;
+    std::optional<DFlash2Parameters> dflash2;
+    DraftHeadParameters draft_head;
+    std::optional<qwen3_5::execution::VisionParameters> vision; // --vision (shared tower types)
+    std::uint32_t hc_q8_repacked = 0; // matrices the hc_q8 repack rewrote
+    std::uint32_t prompt_q8_copies = 0; // attention parents given a prompt_q8 copy
+    std::uint64_t prompt_q8_bytes  = 0; // their device bytes
+    // --ablate (docs/ablate.md): the direction's device copy and each layer's cuts; nullopt without a sidecar.
+    std::optional<AblateParameters> ablate;
+    // --loop-adapter with two or more passes: the loop's steps per visit (layers above then holds one entry per visit,
+    // a copy of its stored layer's operands); nullopt otherwise.
+    std::optional<LoopParameters> loop;
+
+    // A lane's cut at `layer`: inactive without --ablate or where the sidecar leaves the lane uncut.
+    [[nodiscard]] ops::DirectionCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane) const noexcept {
+        return ablate ? ablate->cut(layer, lane) : ops::DirectionCut{};
+    }
+    // The device bytes beside the weights' arena the sidecar's direction takes (MemorySummary::adapter_bytes).
+    [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->direction.bytes : 0; }
+
+private:
+    // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.
+    DeviceBuffer scales_;
+    DeviceBuffer prompt_scales_; // MoeConfig::a4_prompts: the W4A4 prompt calls' scalars, laid out as scales_
+    DeviceBuffer lossless_scales_;
+    // A GGUF import's GDN output permutation: input block j of the output projection is value head
+    // gdn_value_perm_[j] (ggml's tiled order).
+    DeviceBuffer gdn_value_perm_;
+    DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
+    DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
+    DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
+
+    void prepare_loop();
+};
+
+} // namespace infernix::models::qwen4::execution

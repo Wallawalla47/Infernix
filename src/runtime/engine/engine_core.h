@@ -205,7 +205,7 @@ public:
         if (constraint_warm_.joinable()) { constraint_warm_.join(); }
     }
 
-    // The Program resizes resources outside rounds (Qwen4Exp's expert cache, design §19.3.7; the RAM
+    // The Program resizes resources outside rounds (Qwen4's expert cache, design §19.3.7; the RAM
     // tiers under memory pressure, --ram-resize) by asking for maintenance through this waker; the
     // worker runs it under the execution lock, maintain() while idle and maintain_busy() before its
     // next round while requests run.
@@ -1712,7 +1712,7 @@ private:
             publish_prompt_progress(request);
             publish_progress_observation(request);
         }
-        // Between a long prompt's calls (Qwen4Exp: after each layer-walk span) the frames it borrows
+        // Between a long prompt's calls (Qwen4: after each layer-walk span) the frames it borrows
         // can be returned, so a request waiting for KV growth need not wait for the whole prompt
         // (GitHub #24: admitted after the first 65,536-token span instead of expiring in the queue).
         // A snapshot this unit published may be the one a queued request waits for (a sibling's tap where
@@ -1736,7 +1736,7 @@ private:
         phase.finish();
         commit_pending(std::move(*progress.pending), lanes, false, cancelled_at_unit_start);
         progress.pending.reset();
-        // A completed prompt returns what its prefill held (Qwen4Exp lends expert frames to a long
+        // A completed prompt returns what its prefill held (Qwen4 lends expert frames to a long
         // prompt), which a request waiting for KV growth may need.
         request_admission_check();
     }
@@ -2343,7 +2343,7 @@ private:
                     continue;
                 }
                 if (!reservation) {
-                    // A request no state of the Engine admits, with the Program's own error (Qwen4Exp:
+                    // A request no state of the Engine admits, with the Program's own error (Qwen4:
                     // a Vision window its expert cache cannot lend): it fails alone, now.
                     if (reservation.refusal) {
                         trace_admission(*request, decision, "refused by the Program");

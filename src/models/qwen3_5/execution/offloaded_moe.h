@@ -60,7 +60,7 @@ struct OffloadedExperts {
     cudaStream_t side_stream = nullptr;
     std::array<cudaEvent_t, 5> side_events{};
     // A dense shared expert's stream (null for shared expert banks) and its fork and join events: the
-    // shared expert runs there while the routed experts stage and compute (Qwen4Exp's pattern).
+    // shared expert runs there while the routed experts stage and compute (Qwen4's pattern).
     cudaStream_t shared_stream = nullptr;
     std::array<cudaEvent_t, 2> shared_events{};
     // A graphed round's staged misses compute on this stream while the side stream stages their down rows

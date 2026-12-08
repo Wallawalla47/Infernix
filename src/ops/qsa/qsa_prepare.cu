@@ -112,7 +112,7 @@ __device__ __forceinline__ void yarn_sincos(const PrepareArgs& a, int pair, int 
 }
 
 // The attention rotation's coefficients: ops::rope's (the generic kernel's frequency theta^(-2i/R) in
-// FP32 for the Qwen4Exp 24/2-head geometry), or YaRN's.
+// FP32 for the Qwen4 24/2-head geometry), or YaRN's.
 __device__ __forceinline__ void attention_sincos(const PrepareArgs& a, int pair, int position, float& c, float& s) {
     if (a.yarn) {
         yarn_sincos(a, pair, position, c, s);

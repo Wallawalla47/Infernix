@@ -1,6 +1,6 @@
 #pragma once
 
-// Routed experts whose banks live whole in device memory: the Qwen4Exp MTP drafter's 512 experts
+// Routed experts whose banks live whole in device memory: the Qwen4 MTP drafter's 512 experts
 // (design §11.2). Unlike offloaded_sparse_moe there is no residency, staging or host path, and
 // the banks use the row-split grouped-integer codecs.
 

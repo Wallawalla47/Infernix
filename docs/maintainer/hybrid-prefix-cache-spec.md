@@ -44,7 +44,7 @@ be positive, §17); every other value is derived from the rest of the configurat
 | area | state |
 |---|---|
 | §5 index, §9 eviction (device LRU, host superseded-first then GDSF, dead KV), §7.1 tap planner | implemented; host-only unit tests (`infernix_prefix_cache_index_test`) |
-| §9.3 supersession, Inkling 2's binding | implemented 2026-12-02 as Qwen4Exp's (§17: a request's first capture supersedes the snapshot it resumed from); before it the binding superseded nothing and a full Host tier evicted conversations' newest state ([Inkling design](inkling2_mini-design.md#74-prefix-cache) §7.4, measured there); `infernix_inkling2_prefix_cache_real_test` case 15 |
+| §9.3 supersession, Inkling 2's binding | implemented 2026-12-02 as Qwen4's (§17: a request's first capture supersedes the snapshot it resumed from); before it the binding superseded nothing and a full Host tier evicted conversations' newest state ([Inkling design](inkling2_mini-design.md#74-prefix-cache) §7.4, measured there); `infernix_inkling2_prefix_cache_real_test` case 15 |
 | §5.4 automatic Device sizing | implemented: with the cache enabled the Main pool is not clamped to `C·L`, and `infernix-serve` defaults `--kv-capacity` to `auto`, so free VRAM becomes Device block cache |
 | §5.4 unified Host slab pool | implemented: KV blocks, snapshot images (split over slabs) and snapshot tails share one pinned pool; GDSF and the dead-KV sweep decide the split at run time |
 | §6 admission as the Engine's binding transaction | implemented: staging reserves the first unit's Device pages and the state slot, Host restores run on a dedicated restore stream, and completion forks the lane at once; its Device work queues behind the copies it reads, layer by layer (§6.4, §6.5, §12.1). Later units reserve incrementally; preemption recovers by Replay (§9.5) |
@@ -57,9 +57,9 @@ be positive, §17); every other value is derived from the rest of the configurat
 | §7.9 next-turn prefill | implemented 2026-10-27 (`--cache-next-turn-ms`; default on for Qwen3.5 and, since 2026-11-26, Inkling 2 (every route: its prompt route's bits do not depend on where a call starts; `infernix_inkling2_prefix_cache_real_test` case 14), off for Qwen3.8-Flash-Next and refused on its reproducible route): host tests pass; real scenarios `next-turn` / `next-turn-reproducible` (27B) pass; Flash-Next's reproducible resume from the pass was not exact, and its reproducible route keeps no tap where a lane ends (§7.9); the agentic replay A/B is outstanding |
 | §6.2 cost model | implemented: the Engine's context-cost coefficients (prefill and Host-to-Device transfer) rank sources and value snapshots |
 | §5.5 persistence across restarts | implemented (opt-in `--prefix-cache-file`) |
-| §5.7 SSD tier | implemented 2026-11-06 (opt-in `--ssd-context-gib` with `--ssd-context-dir`), both bindings; the write policy 2026-11-07 (fate counters, Qwen4Exp's ring left out, the image codec, `--ssd-context-gib-per-hour`): host-only unit tests (index write-back, demotion, promotion, SSD eviction order, partial and packed copies, a randomized stress with invariant checks), `infernix_ssd_tier_test` (bytes through a real scratch file, the codec's exactness, packed and partial copies, the write budget), `infernix_direct_scratch_file_test`, real scenarios `ssd-restore`/`ssd-restore-mtp` (27B) and `--ssd` (Flash-Next, also with DFlash2), timing `--ssd-scale` (§16.9); Inkling 2's binding 2026-11-23 (`infernix_inkling2_prefix_cache_real_test`'s SSD case; not timed) |
+| §5.7 SSD tier | implemented 2026-11-06 (opt-in `--ssd-context-gib` with `--ssd-context-dir`), both bindings; the write policy 2026-11-07 (fate counters, Qwen4's ring left out, the image codec, `--ssd-context-gib-per-hour`): host-only unit tests (index write-back, demotion, promotion, SSD eviction order, partial and packed copies, a randomized stress with invariant checks), `infernix_ssd_tier_test` (bytes through a real scratch file, the codec's exactness, packed and partial copies, the write budget), `infernix_direct_scratch_file_test`, real scenarios `ssd-restore`/`ssd-restore-mtp` (27B) and `--ssd` (Flash-Next, also with DFlash2), timing `--ssd-scale` (§16.9); Inkling 2's binding 2026-11-23 (`infernix_inkling2_prefix_cache_real_test`'s SSD case; not timed) |
 | §12.2 in-flight prefix coalescing | implemented: requests sharing a new prefix with a lane still prefilling wait for its snapshot at the divergence instead of prefilling the prefix again |
-| §7.2–§7.3 zero-split GDN state tap and phase alignment | not implemented as specified: an exact tap costs one prefill split (about 15 ms per turn on 27B); flexible taps avoid it, and requests resuming from an endpoint skip the opener tap (§7.1). The generation opener's tap, in a prompt's last pass, is taken without the split: the Qwen3.5 binding's pair window (§7.10, 2026-11-17) and the Qwen4Exp binding's pair call (Flash-Next design §19.3.56) |
+| §7.2–§7.3 zero-split GDN state tap and phase alignment | not implemented as specified: an exact tap costs one prefill split (about 15 ms per turn on 27B); flexible taps avoid it, and requests resuming from an endpoint skip the opener tap (§7.1). The generation opener's tap, in a prompt's last pass, is taken without the split: the Qwen3.5 binding's pair window (§7.10, 2026-11-17) and the Qwen4 binding's pair call (Flash-Next design §19.3.56) |
 | §11.2 KV transfer Op | copy-engine path only: a restore enqueues one copy per block and plane as one `cudaMemcpyBatchAsync` per model layer; write-through moves runs of consecutive pages and slabs as one `cudaMemcpy2DAsync` per plane |
 | §6.3 persistent backfill proof | not issued: a blocked FIFO head is never overtaken (a proof with a growth reserve was tried and reverted, §16.3) |
 | §12 optional features other than 12.1 and 12.2, §13.2 Op qualification | not implemented |
@@ -571,7 +571,7 @@ Storage and transfers:
   POSIX unlinks it when created). Its content does not outlive the process, except with
   `--prefix-cache-file`, which keeps the file and names its content (§5.5).
 - The file is an array of SSD slabs of the Host slab size. A block bundle or a tail moves as a byte
-  copy of its Host slab; an image as its kept slabs (all of them, or Qwen4Exp's slabs before its
+  copy of its Host slab; an image as its kept slabs (all of them, or Qwen4's slabs before its
   DFlash2 ring, below), raw or as a lossless codec stream in fewer slabs (below). A restore through the
   SSD is therefore bit-exact for every KV storage and state form, the reproducible and lossless routes
   included. Each SSD slab id maps to one fixed offset; the
@@ -656,7 +656,7 @@ Write policy (2026-11-06/07, the owner's request to cut SSD writes; measurements
   them are read back, while about half are superseded first (their conversation continued from its
   Host or Device copy); taps are read back about once in fifty writes; shared-prefix boundaries most
   often.
-- Qwen4Exp's SSD copies leave out the DFlash2 ring (`PrefixIndexConfig::ssd_image_slabs`: the image
+- Qwen4's SSD copies leave out the DFlash2 ring (`PrefixIndexConfig::ssd_image_slabs`: the image
   slabs before the ring's first full slab, 136 of 184 on FP4-Local). The ring only steers drafts, so a
   promotion zero-fills those slabs (a zeroed ring is a fresh lane's: every value finite) and the
   restored lane drafts from a ring that refills as it prefills and decodes. On the exact route a draft
@@ -1257,11 +1257,11 @@ alone. The state that produced it may be non-finite as well, and the request has
 blocks and taps as it went (§7.4, §7.6): a resend, or any request sharing the prefix, would resume
 from them and fail again, and `--prefix-cache-file` would carry them across restarts. So the commit
 that releases the row marks its lane, and the release withdraws what the request published past its
-resume point (both families; Qwen3.5 `hybrid_withdraw`, Qwen4Exp `prefix_withdraw`):
+resume point (both families; Qwen3.5 `hybrid_withdraw`, Qwen4 `prefix_withdraw`):
 
 1. The lane keeps, while it runs, the nodes whose Device copy is its page (`InsertResult::
    device_attached`: inserted, or an existing node that adopted its page) and the snapshots it
-   created (Qwen4Exp: its capture ids, resolved once they land). A marked lane writes no blocks
+   created (Qwen4: its capture ids, resolved once they land). A marked lane writes no blocks
    through to the Host tier and publishes no endpoint.
 2. After the lane releases its pins, the cache's transfers land (a capture or Host write pins what
    it reads), then `PrefixCacheIndex::withdraw` removes each snapshot and each node with its whole
@@ -1279,7 +1279,7 @@ resume point (both families; Qwen3.5 `hybrid_withdraw`, Qwen4Exp `prefix_withdra
    since the request's admission, which may hold its entries, is deleted at once: a restart before
    the next save starts cold rather than from them.
 
-Qwen4Exp's release swallows exceptions; if a withdrawal throws, the whole cache is emptied once no
+Qwen4's release swallows exceptions; if a withdrawal throws, the whole cache is emptied once no
 lane maps it (the step a recoverable failure already uses). Qwen3.5's release terminates on an
 exception, as every release path there does.
 
@@ -1300,15 +1300,15 @@ continuing turns re-prefilling a mean 3,000 tokens; on the reproducible route ev
 re-prefills the reply (Flash-Next estimate: 0.21 s per turn). Not yet measured with the pass.
 
 Qwen3.8-Flash-Next: off by default and refused on its reproducible route. In
-`infernix_qwen4_exp_prefix_cache_real_test --next-turn` (2026-10-27, fast paths off, 512-token calls) turn 2 resumed
+`infernix_qwen4_prefix_cache_real_test --next-turn` (2026-10-27, fast paths off, 512-token calls) turn 2 resumed
 at the pass's grid tap 2192, inside the cold run's call [2048, 2215), and differed from an uncached run at its 16th
 token (the default route passed its checks). Its reproducible route then resumed on a 16-token grid, assuming every
 prefill route width-invariant, and several are not (model-quality.md §6.7: the 23 tokens after 2192 ran in a narrower
 call than the cold prefill's). It also left a tap where a lane ends (the pass's end, a cancelled prompt):
-`infernix_qwen4_exp_resume_cold_real_test` failed with such taps (mean |dlogprob| 0.0011 over its teacher-forced
+`infernix_qwen4_resume_cold_real_test` failed with such taps (mean |dlogprob| 0.0011 over its teacher-forced
 readouts, both drafters; 0 without them), each readout resuming at the previous one's end and prefilling one token. Both
 are fixed: no tap where a lane ends, and since 2026-10-27 Flash-Next's reproducible route taps and resumes only on the
-prefill-chunk grid, as Qwen3.5's does (`infernix_qwen4_exp_resume_width_real_test` resumes from taps placed off it).
+prefill-chunk grid, as Qwen3.5's does (`infernix_qwen4_resume_width_real_test` resumes from taps placed off it).
 
 - **Input.** After a reply that ended on its own, `infernix-serve` appends it to the request's lowered
   conversation as the client receives it (content, reasoning, tool calls) and calls
@@ -1334,8 +1334,8 @@ prefill-chunk grid, as Qwen3.5's does (`infernix_qwen4_exp_resume_width_real_tes
   resident request cancels a running pass, which ends at its next unit boundary as a cancellation
   does: a request waits at most one prefill unit. A consistent abort leaves the state reached: the
   endpoint at its frontier, or, without `free-cache-resume`, a tap there when the frontier is
-  prefill-computed state on the grid (Qwen3.5 `hybrid_publish_endpoint`, Qwen4Exp `prefix_finish`; the
-  same holds for a client's cancellation). Qwen4Exp abandons a layer-walk span it stops inside
+  prefill-computed state on the grid (Qwen3.5 `hybrid_publish_endpoint`, Qwen4 `prefix_finish`; the
+  same holds for a client's cancellation). Qwen4 abandons a layer-walk span it stops inside
   (§19.3.8), keeping only what was published before the span. Its expert-frame loans (stream lease,
   wide work) return with the lane as for any cancelled prompt.
 - **Cost.** GPU work when no next turn comes, Host slabs for its snapshot (ordinary eviction
@@ -2326,8 +2326,8 @@ Measured with the Qwen3.5 prefix real test on NInfer's official NVFP4 Qwen3.8-27
 
 | change | section | result | status |
 |---|---|---|---|
-| A lineage resuming from a non-Boundary snapshot supersedes the never-resumed endpoints below it that it goes past (passed endpoints) | §9.3 | `agent-continuation-device` (4 Device slots, no Host tier; 16 main turns that re-render the reply, one branch at turn 8): before, the endpoints of turns 3 and 6 and the one below the system-block boundary held three slots for good, the branch's endpoint took the slot of the tap the main conversation resumes from, and the main turn after the branch recomputed all 784 prompt tokens (reused 0, expected 720). After, that turn computes 64, and the trajectory's totals (11,148 tokens reused, 1,784 computed) equal those with a 2 GiB Host tier (`agent-continuation`). Every other prefix scenario, the hybrid prefix test and the Qwen4Exp prefix test (Uncensored and Dense8) pass | kept |
-| Qwen4Exp: a request's captures do not supersede its own earlier taps; only its first capture supersedes the resume snapshot (§17) | §9.3, §17 | Flash-Next Dense8 agentic replay (seeds 42-44, scale 0.5, two lanes, 8 GiB Host tier) against 6a99e33bc, whose in-prompt supersession took effect only when the previous tap had already published (rarely inside a long prefill). With in-walk taps resolving it always, each seed lost the main session's system-block boundary (8,343 tokens) before its history-edit turn and the 45K ladder tap of its first loop-detection call before the second: 82.9 % of prompt tokens from cache against 84.7 %. Without in-prompt supersession: 84.8 % (seed range −0.4 to +0.5 points), average TTFT −8.7 % (−12.1 to −5.9), continuing turns −13.2 %, wall time −7.4 %; median TTFT +11.9 % (seed 43 +34.7 %, the other two +1.7 and −0.6 %) | kept |
+| A lineage resuming from a non-Boundary snapshot supersedes the never-resumed endpoints below it that it goes past (passed endpoints) | §9.3 | `agent-continuation-device` (4 Device slots, no Host tier; 16 main turns that re-render the reply, one branch at turn 8): before, the endpoints of turns 3 and 6 and the one below the system-block boundary held three slots for good, the branch's endpoint took the slot of the tap the main conversation resumes from, and the main turn after the branch recomputed all 784 prompt tokens (reused 0, expected 720). After, that turn computes 64, and the trajectory's totals (11,148 tokens reused, 1,784 computed) equal those with a 2 GiB Host tier (`agent-continuation`). Every other prefix scenario, the hybrid prefix test and the Qwen4 prefix test (Uncensored and Dense8) pass | kept |
+| Qwen4: a request's captures do not supersede its own earlier taps; only its first capture supersedes the resume snapshot (§17) | §9.3, §17 | Flash-Next Dense8 agentic replay (seeds 42-44, scale 0.5, two lanes, 8 GiB Host tier) against 6a99e33bc, whose in-prompt supersession took effect only when the previous tap had already published (rarely inside a long prefill). With in-walk taps resolving it always, each seed lost the main session's system-block boundary (8,343 tokens) before its history-edit turn and the 45K ladder tap of its first loop-detection call before the second: 82.9 % of prompt tokens from cache against 84.7 %. Without in-prompt supersession: 84.8 % (seed range −0.4 to +0.5 points), average TTFT −8.7 % (−12.1 to −5.9), continuing turns −13.2 %, wall time −7.4 %; median TTFT +11.9 % (seed 43 +34.7 %, the other two +1.7 and −0.6 %) | kept |
 
 ### 16.8 Trial policies (2026-10-12 to 10-13)
 
@@ -2497,7 +2497,7 @@ Built for the FP4-Local agent log of 2026-11-02/03 (§5.7). Measured on the RTX 
 x8 GPU link, 96 GB RAM) with two drives: a Samsung 990 PRO 2 TB (PCIe 4.0 TLC, the regular SSD) and
 an Intel Optane P5800X 400 GB.
 
-- **A 100K-token conversation, like for like** (`infernix_qwen4_exp_prefix_cache_real_test
+- **A 100K-token conversation, like for like** (`infernix_qwen4_prefix_cache_real_test
   --ssd-scale`; FP4-Local, INT8 KV, default route, 16,384-token chunks, Host tier 4 GiB, SSD tier 16 GiB,
   no write budget; 2026-11-07): conversation A, B pushing its blocks off the Device, A plus 64 tokens
   (it resumes at A's last chunk-grid tap, 98,304, and leaves its own snapshot at 99,968), B2 pushing it
@@ -2990,19 +2990,19 @@ invariance tests; Flash-Next prefix-cache, preemption, resume-against-cold (MTP 
 122B offloaded and 35B MoE tests. Flash-Next's resume-against-cold test had been run without its drafter arguments
 in the checks of 16.12 and 16.13, so it checked nothing there.
 
-## 17. Qwen4Exp binding (Qwen3.8-Flash-Next)
+## 17. Qwen4 binding (Qwen3.8-Flash-Next)
 
 `Qwen4ExpForCausalLM` keeps every routed expert in pinned Host RAM and streams them into a Device
 expert cache, so VRAM and pinned RAM are budgeted against the experts. Its prefix cache reuses this
 design's index (`runtime/prefix_cache`: tree, snapshots, GDSF, superseding, `plan_taps`) and the
 frontend's keys and hints (`block_hashes`, `block_extras`, `tap_hints`) unchanged; the physical
-binding and its orchestration are its own (`src/models/qwen4_exp/program/prefix/`). The model-level
+binding and its orchestration are its own (`src/models/qwen4/program/prefix/`). The model-level
 rules, measurements and the build record are in the
 [Flash-Next design](qwen3_8-flash-next-design.md) §19.3.1; this section states the contract.
 
-| area | Qwen4Exp |
+| area | Qwen4 |
 |---|---|
-| Configuration | `normalize_engine_options` resolves the Host tier per architecture (default the common 8 GiB, `kDefaultHybridHostCacheBytes`; 0 is refused), no Device snapshot slots (`--device-snapshot-slots` is refused), the common tap budget (8, ladder max(4096, 2 x chunk), gap max(1024, chunk)). A Qwen4Exp Engine runs with the cache or with the context cache disabled |
+| Configuration | `normalize_engine_options` resolves the Host tier per architecture (default the common 8 GiB, `kDefaultHybridHostCacheBytes`; 0 is refused), no Device snapshot slots (`--device-snapshot-slots` is refused), the common tap budget (8, ladder max(4096, 2 x chunk), gap max(1024, chunk)). A Qwen4 Engine runs with the cache or with the context cache disabled |
 | Snapshots | Host-born only: a capture reserves Host slabs and copies the lane's state image (GDN recurrent and conv state, PLE state, QSA tails, the MTP drafter's saved residual) and its partial page, one decoder layer at a time on the transfer stream; the next call of the lane waits per layer, and a page that returns to the pool while a capture still reads it (the lane's release, a block's eviction) orders the compute stream after that copy. Restores are one batch per admission on the restore stream, waited on per layer by the first call; a resume whose cached state reaches its paused frontier decodes without a call, so its binding orders the compute stream after the whole restore |
 | MTP drafter | Cells and anchors follow rules MR1-MR6 (design §19.3.1): blocks record `mtp_next`, snapshots `mtp_written`/`mtp_next`; a resume whose continuation differs rewrites the anchor's last cell in a private copy |
 | Admission | Two sources per request: the affordable snapshot chosen without a lane, then the root. `start_binding` re-selects for the actual lane (crediting a lane-resident snapshot) and returns no reservation when the choice changed, so the Engine falls back to the root; otherwise it reserves the prompt's pages plus one round, and later rounds grow the lane (design §19.3.13). A prefetch landing over the prompt's path is waited for before matching, and pending Host writes are drained before a cached source is given up (as §6.6). The FIFO head's and the next queued request's Host-only blocks are prefetched into free and Host-backed Device pages (the second only from blocks no queue hold names), never growing the pool into the expert frames (`RuntimeStats::hybrid_prefetched_blocks`). A fresh request whose prompt shares a prefix (media agreeing, as §12.2) with a lane still prefilling waits for that lane's snapshot at the divergence when the predicted wait is within half the queue timeout: an exact tap is planned there (splitting the lane's pending call) and published as a Boundary. Shortages are reclaimed by evicting unpinned cached Device blocks |

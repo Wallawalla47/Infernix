@@ -2,7 +2,7 @@
 
     python -m tools.flash_next.compare_logits --reference ref.npz --position -1 --infernix logits.bin         [--residuals residuals.bin --routes routes.bin]
 
-The optional per-block taps of infernix_qwen4_exp_forward_real_test (BF16 [blocks, T, S*H] residuals
+The optional per-block taps of infernix_qwen4_forward_real_test (BF16 [blocks, T, S*H] residuals
 and I32 [blocks, T, top k] routed expert ids) are compared block by block: the relative residual
 error per position and the routed-set overlap show where any divergence starts.
 """

@@ -967,7 +967,7 @@ measured 16.9-18.1 (§4.3). With a 5 GB/s drive the model gives 14.7.
 |---|---|---:|
 | EXL3 codec and routes | The GLM design's E3A16 codec, narrow and wide routes and CPU kernel, built here for K = 2-6 (GLM reuses them), at H = 5,120 and I = 2,304 and GLM's geometry. One MoE call mixes widths, so the routes take K per job; MX8 → E3A16 chaining (§9.5); E3A16's exact oracle qualifies every K | ≈ 5-6k lines |
 | Records and volumes | `exl3_expert_v1` records in pages (§7.3); one bank per width (the volume header already holds several banks) and an expert → (bank, index) table | ≈ 0.5-1k |
-| **Page pool** (the largest new piece) | Frames, RAM slots, staging, landing and bounce slots all assume one record size in the shared offload component. Per-expert widths need **pages** of 4,456,448 B (1,088 × 4 KiB): a K2 record takes 2 pages, K3 3, K4 4 and K5 5, with < 0.6 % padding; records addressed through a per-record page list, so the pool never fragments; four 1.06 MiB stripe units per page; eviction by value per page. An artifact with one record size uses one page per record, which is today's frame pool, so Qwen4Exp's tests stay unchanged | ≈ 2.5-3.5k |
+| **Page pool** (the largest new piece) | Frames, RAM slots, staging, landing and bounce slots all assume one record size in the shared offload component. Per-expert widths need **pages** of 4,456,448 B (1,088 × 4 KiB): a K2 record takes 2 pages, K3 3, K4 4 and K5 5, with < 0.6 % padding; records addressed through a per-record page list, so the pool never fragments; four 1.06 MiB stripe units per page; eviction by value per page. An artifact with one record size uses one page per record, which is today's frame pool, so Qwen4's tests stay unchanged | ≈ 2.5-3.5k |
 | Policy | LFRU by value per byte, re-chosen by M1's trace replay | ≈ 0.3k and the replay |
 | Recipe and converter | Reads the plan and the pack's expert tensors (its dense weights are EXL3 K5; the official FP8 ones are used instead), range-reads the official dense tensors, copies the IQ4_NL table's rows into the Engram volume (an FP8 or MXFP4 volume from the official rows remains possible) | ≈ 1-1.5k |
 
@@ -1138,7 +1138,7 @@ processors (FN §6.2's principle):
 - **Stripe units**: four per page, 1,114,112 B (272 × 4 KiB) each, so a record is 8-20 units;
   gate/up units come first, and no tile crosses a unit boundary (≤ 159 B of padding per unit), so a
   landed unit is a whole set of work items.
-- An artifact with one record format, such as the deferred MXFP4 one or Qwen4Exp's, uses pages of
+- An artifact with one record format, such as the deferred MXFP4 one or Qwen4's, uses pages of
   its record size: one page per record, which is today's frame.
 
 **`mxfp4_expert_v1`** (the deferred MXFP4 artifact, M11; to be defined byte-exactly in
@@ -1330,7 +1330,7 @@ DeepSeek's reference code and DS4 are MIT-licensed; any code ported from them ke
 
 ### 8.2 Shared components
 
-Three explicit families now need host-offloaded experts: Qwen4Exp (built), GLM-5.3-Flash (designed)
+Three explicit families now need host-offloaded experts: Qwen4 (built), GLM-5.3-Flash (designed)
 and this one. **This track builds the shared pieces first and GLM reuses them** (owner, 2026-10-24):
 the offload extraction with its page pool, and the EXL3 codec with the expert routes, for K = 2-6
 so that GLM's 6-bit head and 5-bit projections are covered too. Expert volumes and the readers come
@@ -1340,11 +1340,11 @@ describes, there is no base class, virtual model interface or registry:
 - **`src/models/offload/`**: expert cache, residency controller, RAM tier with pinned and unpinned
   records, expert store, state file, ledger terms, route trace, VRAM monitor, parameterized by an
   `ExpertBankGeometry` (banks, experts per bank, record format, record and unit bytes, H, I).
-  Qwen4Exp keeps every decision bit for bit (M2's exit criterion, GLM §23).
+  Qwen4 keeps every decision bit for bit (M2's exit criterion, GLM §23).
 - **The page pool, built into that extraction from the start** (decision f): one page size per
   artifact; a record of any format takes ⌈bytes / page⌉ pages named by a page list; VRAM, pinned and
   unpinned RAM, staging, landing and bounce storage are all pages; eviction weighs value per page.
-  A single-format artifact (Qwen4Exp, GLM's EXL3 build, the MXFP4 artifact) chooses its record size
+  A single-format artifact (Qwen4, GLM's EXL3 build, the MXFP4 artifact) chooses its record size
   as the page size, one page per record, so its behaviour is today's frames and slots. GLM's EXL3
   records take the `exl3_expert_v1` layout (§7.3), its 36 KiB vectors leading the record in place of
   GLM §8.2's frame side entry, so one set of expert routes reads both models.
@@ -2245,7 +2245,7 @@ per block (890 B per token). A 32K conversation is 29 MB.
 
 ### 18.2 Snapshots
 
-At the hybrid prefix cache's tap points (spec §17's binding, as for Qwen4Exp):
+At the hybrid prefix cache's tap points (spec §17's binding, as for Qwen4):
 
 | Part | Size | Why |
 |---|---:|---|
@@ -2500,7 +2500,7 @@ or the TF32 mixes is not known (TileKernels ships backward kernels too).
   volumes; lookahead off and on; every CPU ISA; random unit landing order; CPU cap 0 and 16;
   shuffled and fragmented page assignments (the same expert in different pages across runs).
 - **Page pool**: under eviction pressure with all four widths no page is shared or leaked (an audit
-  after every round in the test build); a single-width artifact (Qwen4Exp) keeps every decision bit
+  after every round in the test build); a single-width artifact (Qwen4) keeps every decision bit
   for bit.
 - **Record formats (M11)**: an MXFP4 and an NVFP4 artifact of one checkpoint give identical ids.
 - **Prompt rules**: replay is identical across chunk sizes and prefix-cache states; the full rule
@@ -2727,7 +2727,7 @@ striped-read, Engram-read and CPU MX8 and E3A16 probes.
 |---|---|---|---|
 | **M0** | Facts | ~~September-vs-1017 comparison of tensors and Engram rows~~ (done 2026-10-24, §2.6); the EXL3 pack: revision, base revision, tensor names, `exl3_moe_plan.json` against the tensors, tile order, bit order and Hadamard scale against ExLlamaV3 at the producing version (GLM §9.5's list), sampled experts decoded by ExLlamaV3 and by an independent FP64 decoder; the IQ4_NL Engram table (§7.1's checks: ISTA's against Unsloth's row data, sampled rows against the official 1017 FP8 rows, the split between the two tables); Transformers 5.6 `deepseek_v41` against `model.py`; encoding fixtures and tokenizer files; DS4's suffix rule against `model.py`; C++ probes (`tools/deepseek_v41_probe/`): striped 1.06 MiB reads over three drives through IOCP, Engram 4 KiB reads under concurrent unit reads (≥ 0.8 M per second, §14.7), CPU E3A16 per width on P- and E-cores, CPU MX8 for the dense rows, the pin room with this plan's buffers | §2, §3, §5.7 inputs and §7.1's rules confirmed or revised; §5.7 re-run |
 | **M1** | Traces and policy | Route traces from M4's engine on NRS and a broad corpus (code, chat, CJK, tool use, long context); replay of the §10.2 and §10.4 candidates by value per page with the pack's widths; the union growth σ and lookahead recall | Policies chosen by the fixed rules; §5.2 replaced by measured hit rates |
-| **M2** | Shared components | `src/models/offload/` **with the page pool** (§8.2): pages, page lists, value-per-page eviction, paged staging, landing and bounce storage; expert volumes with width banks, the striped reader and the row-volume reader; built here, GLM reuses them (owner, 2026-10-24) | Qwen4Exp's tests unchanged (one page per record); greedy ids identical; tg512 within noise; the page audit of §20.5 |
+| **M2** | Shared components | `src/models/offload/` **with the page pool** (§8.2): pages, page lists, value-per-page eviction, paged staging, landing and bounce storage; expert volumes with width banks, the striped reader and the row-volume reader; built here, GLM reuses them (owner, 2026-10-24) | Qwen4's tests unchanged (one page per record); greedy ids identical; tg512 within noise; the page audit of §20.5 |
 | **M3** | Ops | MX8 codec; `fp8_e4m3fn_b32_e8m0` Linear; the EXL3 codec at K = 2-6 (built here, reused by GLM) and `offloaded_sparse_moe`'s `exl3_mul1` routes (narrow, wide, CPU) with mixed widths and page lists, also qualified at GLM's expert geometry; router; `csa_compressor`, `csa_indexer`, `csa_attention`; `mhc`; `engram`; DSpark Ops | Every §20.1 qualification passes; per-width kernel times recorded |
 | **M4** | Artifact and functional model | The EXL3 recipe, the streaming converter with its disk planner (run when the owner has freed the space), volumes, restripe, `verify_artifact`; Engine, CLI, bench and CausalScoring with one volume; both prompt rules; both reference forwards (artifact, official) | Every tensor round-trips; §20.2 checks; the execution gates for both rules; the §20.3 reports, the EXL3 artifact against the original model first; first end-to-end numbers |
 | **M5** | Tiers at scale | Three volumes, landing pages, partial records, M1's policies, promotion sweep, CPU sweep per width, unpinned pages, warm start, lookahead A/B | §20.5 invariance and fault tests; decode Must target; three volumes ≥ 1.6× one |

@@ -30,7 +30,7 @@ constexpr std::array kRules = {
     Rule{"--lora", kDense | kInkling},      // the Qwen MoE models refuse it (validate_engine_options, bind_lora)
     // The Looped Qwen adapters (Qwen3.8-27B, and Qwen4-35B-A3B's at a fixed depth without LoopCD-Hidden:
     // supports_option): the other models refuse them (validate_engine_options, Inkling 2's normalize,
-    // qwen4_exp::read_loop_adapter).
+    // qwen4::read_loop_adapter).
     Rule{"--loop-adapter", kDense | kFlash},
     Rule{"--loop-passes", kDense | kFlash},
     Rule{"--loop-prompt-split", kFlash},
@@ -158,10 +158,10 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
     // The refusal gate runs on Inkling 2 and Qwen4-35B-A3B; the other models refuse --dynamic-ablation on
-    // (model_instance.cpp, qwen4_exp_instance.cpp), and off is every model's default.
+    // (model_instance.cpp, qwen4_instance.cpp), and off is every model's default.
     if (flag == "--dynamic-ablation") { return kind == ModelKind::Inkling2 || model.model_type == "qwen4_moe_text"; }
-    // The Qwen4Exp family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
-    // low-rank updates are not implemented, are refused (qwen4_exp::read_loop_adapter).
+    // The Qwen4 family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
+    // low-rank updates are not implemented, are refused (qwen4::read_loop_adapter).
     if (kind == ModelKind::FlashNext &&
         (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-prompt-split")) {
         return model.model_type == "qwen4_moe_text";
@@ -191,7 +191,7 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
 }
 
 bool keeps_experts_offloaded(const Args& args) {
-    // As the Engine decides residency (qwen4_exp_instance.cpp resident_expert_banks): any of these asks for the
+    // As the Engine decides residency (qwen4_instance.cpp resident_expert_banks): any of these asks for the
     // offloaded mode; --expert-ram-mib auto and --expert-tail-skip 0 ask for nothing.
     const std::optional<std::string> ram  = flag_value(args, "--expert-ram-mib");
     const std::optional<std::string> skip = flag_value(args, "--expert-tail-skip");

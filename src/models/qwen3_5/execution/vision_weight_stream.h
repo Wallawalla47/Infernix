@@ -4,7 +4,7 @@
 // (docs/maintainer/qwen3_8-flash-next-design.md §19.3.2): a prelude region (patch and position
 // embedding), two layer slots refilled one layer ahead of compute, and a merger region. All
 // synchronization is device-side (events); the host never blocks between layers. Shared by
-// Qwen3.5's overlay window and Qwen4Exp's encode window; Program-free.
+// Qwen3.5's overlay window and Qwen4's encode window; Program-free.
 
 #include "core/device.h"
 #include "models/qwen3_5/execution/parameters.h"

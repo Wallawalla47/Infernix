@@ -1,5 +1,5 @@
 // Benchmark of resident_moe_experts, the MTP drafter's device-resident routed experts, at the
-// Qwen4Exp drafter's shapes: 512 experts, top-10, H = 2560, I = 640, row-split Q4_G64_FP16 (the
+// Qwen4 drafter's shapes: 512 experts, top-10, H = 2560, I = 640, row-split Q4_G64_FP16 (the
 // shipped bank) or Q8_G32_FP16. Each point routes T columns to distinct random experts and times one
 // call with the L2 flushed before it (a draft step finds the bank cold: the target model's layers run
 // between steps). The bandwidth figure counts the routed experts' codes and scales once per entry.

@@ -3,7 +3,7 @@
 // Which infernix-serve options each model type takes: the one owner of that question in the launcher. The Configure
 // form reads it through the library's `option_support`, and the default arguments, the launch, the preview and the fit
 // plan apply it, so they cannot disagree. The table follows what the Engine accepts, refuses or reads for each
-// architecture (normalize_inkling2_options, validate_engine_options, normalize_engine_options, the Qwen4Exp checks and
+// architecture (normalize_inkling2_options, validate_engine_options, normalize_engine_options, the Qwen4 checks and
 // which code reads each option); an option no entry names applies to every model. A model type the launcher does not
 // know is not restricted: infernix-serve is the one to say.
 
@@ -22,7 +22,7 @@ enum class ModelKind {
     Qwen35Dense,        // qwen3_5_text: the 27Bs
     Qwen35Moe,          // qwen3_5_moe_text with resident experts: the 35B-A3B
     Qwen35MoeOffloaded, // qwen3_5_moe_text with offloaded experts: the 122B-A10B
-    FlashNext,          // the Qwen4Exp implementation: qwen4_exp_text (Qwen3.8-Flash-Next, offloaded experts) and
+    FlashNext,          // the Qwen4 implementation: qwen4_exp_text (Qwen3.8-Flash-Next, offloaded experts) and
                         // qwen4_moe_text (Qwen4-35B-A3B, resident experts)
     Inkling2,           // inkling2_loop_text
     Unknown,

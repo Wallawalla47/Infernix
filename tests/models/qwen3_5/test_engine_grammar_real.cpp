@@ -13,7 +13,7 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
 }
 
-// Prepended to the test prompts on a Qwen4Exp artifact: its hybrid prefix cache keeps whole 64-token
+// Prepended to the test prompts on a Qwen4 artifact: its hybrid prefix cache keeps whole 64-token
 // blocks, so the prompts must span several for the reuse checks to see a cached prefix.
 std::string g_preamble;
 
@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
                           ": this line belongs to a fixed preamble that only makes the prompt long "
                           "enough for the prefix cache to keep.\n";
         }
-        // INFERNIX_TEST_NGRAM_VOLUME names a Qwen4Exp artifact's n-gram volume. That model keeps
+        // INFERNIX_TEST_NGRAM_VOLUME names a Qwen4 artifact's n-gram volume. That model keeps
         // its snapshots in its default Host tier and drafts adaptively: a one-row round verifies
         // only confident drafts, so a short sampled answer may take no round.
         const char* volume = std::getenv("INFERNIX_TEST_NGRAM_VOLUME");

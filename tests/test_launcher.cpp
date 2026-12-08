@@ -537,7 +537,7 @@ void test_library() {
             check(supports_option(bitexact, "--a8-activations"),
                   "the bit-exact 35B offers --a8-activations (its prompt experts on two A4 terms)");
             check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
-                  "the 35B takes the Qwen4Exp options");
+                  "the 35B takes the Qwen4 options");
             // An expert offload option keeps the resident 35B's experts offloaded, where the server refuses --max-context
             // auto: the launch drops it (the server's default context applies) instead of failing; the options that
             // ask for nothing keep it.

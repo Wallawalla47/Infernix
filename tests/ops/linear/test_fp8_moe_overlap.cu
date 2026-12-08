@@ -1,6 +1,6 @@
 // Qwen3.8-Flash-Next recipe C's shared expert (row-scaled FP8 [1280, 2560] gate/up and [2560, 640] down,
 // 16-bit activations) on its own stream while offloaded_sparse_moe's routed experts run beside it, as
-// the Qwen4Exp Forward overlaps them in decode: resident jobs on the compute stream, the misses staged
+// the Qwen4 Forward overlaps them in decode: resident jobs on the compute stream, the misses staged
 // and computed on the fork stream, the shared expert beside both passes. Every output must equal a
 // serialized run's bits, over many repeats, eager and graph-replayed, at decode widths 1-8 with W4A16
 // and W4A4 banks. With TMA staging and no proxy fence before its consumers released a stage, the FP8

@@ -970,10 +970,10 @@ This is an **explicit product change**: a new mathematical architecture
 
 ExLlamaV3 is MIT-licensed; any kernel code ported from it keeps its copyright notice.
 
-### 8.2 Shared offload components (extracted from Qwen4Exp)
+### 8.2 Shared offload components (extracted from Qwen4)
 
 Flash-Next built the expert cache, residency controller, RAM tier, expert store, state file, RAM
-ledger terms, route trace and VRAM monitor inside `src/models/qwen4_exp/program/` (~3.3k lines), as
+ledger terms, route trace and VRAM monitor inside `src/models/qwen4/program/` (~3.3k lines), as
 its design required while it was the only consumer (FN §1.4). A second explicit family now needs
 the same mechanisms, so they move to **`src/models/offload/`**: concrete components parameterized by
 an `ExpertBankGeometry` (banks, experts per bank, expert format and bits, record bytes, side-entry
@@ -981,12 +981,12 @@ bytes, H, I) and composed by each Program.
 
 - No base class, no virtual model interface, no registry: each Program owns its instances and calls
   them at its own round boundaries.
-- Qwen4Exp keeps every decision bit for bit. Its expert-cache, host-tier, memory-plan and real tests
+- Qwen4 keeps every decision bit for bit. Its expert-cache, host-tier, memory-plan and real tests
   run unchanged on the moved code before any GLM code uses it (M2 exit criterion).
 - The SSD tier changes from Flash-Next's "read the artifact in place" to "read the expert volumes",
   and Flash-Next's artifact gains volumes too (one volume reproduces today's behaviour; a second drive
   gives it the same striping). FN's planned "mirror split reads" (FN §19.3.7 R14) is superseded.
-- Frames gain an optional side entry (EXL3's 36 KiB vectors; zero bytes for Qwen4Exp).
+- Frames gain an optional side entry (EXL3's 36 KiB vectors; zero bytes for Qwen4).
 
 **Built by the DeepSeek-V4.1-Flash track first** (owner decision, 2026-10-24; DeepSeek design §8.2):
 this extraction, with a **page pool** in place of fixed frames and slots, and the EXL3 codec and
@@ -1002,7 +1002,7 @@ format for the dense classes, GLM routing and the other Ops of §8.3.
 | Op | Change |
 |---|---|
 | New `linear` format **`exl3`** | E3A16 (§9.5) for K ∈ {3, 4, 5, 6}: decode route (T ≤ 8, CUDA-core integer) and prompt route (int8 tensor cores), bit-identical to each other; transposed application for the absorbed MLA query (§13.1); variants in `linear_swiglu` (with the SwiGLU clamp) and `projection_fp32` (FP32 logits for the head) |
-| `offloaded_sparse_moe` | An **expert format** axis: `nvfp4_mul` (Qwen4Exp, its existing routes unchanged) and `exl3_mul1` (GLM, E3A16 on the GPU narrow and wide routes and in the CPU engine). Geometry from the bank (H, I, K) instead of compile-time constants. Routing function becomes a semantic input: `softmax_topk` (Qwen4Exp) or `sigmoid_bias_topk_scaled` (GLM: FP32 sigmoid, bias for selection only, normalized, × routed scale). Shared expert gated (Qwen4Exp) or ungated (GLM). SwiGLU clamp limit as a semantic input (none, or 10). Multi-depth prediction outputs (§9.4). Landing-aware jobs (§11.4). Frame side entries |
+| `offloaded_sparse_moe` | An **expert format** axis: `nvfp4_mul` (Qwen4, its existing routes unchanged) and `exl3_mul1` (GLM, E3A16 on the GPU narrow and wide routes and in the CPU engine). Geometry from the bank (H, I, K) instead of compile-time constants. Routing function becomes a semantic input: `softmax_topk` (Qwen4) or `sigmoid_bias_topk_scaled` (GLM: FP32 sigmoid, bias for selection only, normalized, × routed scale). Shared expert gated (Qwen4) or ungated (GLM). SwiGLU clamp limit as a semantic input (none, or 10). Multi-depth prediction outputs (§9.4). Landing-aware jobs (§11.4). Frame side entries |
 | `kimi_delta_attention` | Unchanged mathematics; the existing Op gets its first consumer. New companions: `kda_input_prep` (conv + SiLU on q, k, v with state update, L2 norm, gate and β from the projection outputs), `kda_replay_record` / fold for speculative commit, mirroring the GDN replay Ops |
 | New `mhc` | §15: the mixer (norm, 24 projections, gates, Sinkhorn, collapse) and the residual update, both fused with neighbours |
 | New `dsa_indexer` | §13.3: key preparation (LayerNorm), gated pooling with APE, scoring, top-512 selection with tail; shares the radix select with `qsa` (moved to `ops/common`) |
@@ -1873,7 +1873,7 @@ rate of §10.2 refills them with the hottest RAM experts.
 
 ## 18. Prefix cache
 
-The hybrid prefix cache binds as for Qwen4Exp ([spec §17](hybrid-prefix-cache-spec.md)):
+The hybrid prefix cache binds as for Qwen4 ([spec §17](hybrid-prefix-cache-spec.md)):
 
 - **KV blocks:** 64-token content-addressed blocks of MLA latents and their FP32 pooled keys. Pools
   start at the sequence start, so a block holds exactly 16 complete pools and is self-contained;
@@ -2080,7 +2080,7 @@ a8_dense,a8_experts` (records the gated permissions in the artifact); `--proposa
 |---|---|---|---|
 | **M0** | Facts | Both artifacts' config, tokenizer, template, generation config and safetensors headers (not gated; the weights are not needed yet); ExLlamaV3 at 1.4.4 and 1.4.6: tile weight order, stream bit order, Hadamard scale, `out_scales` semantics, MTP trellis shapes; vLLM/SGLang `glm5_next` MTP mathematics; C++ probes: pinning ceiling, striped 0.75 MiB reads with IOCP (`tools/glm5_next_probe/`), **CPU E3A16 at 9 MiB on P- and E-cores**, link | §2, §3, §9.5 and §19 confirmed or revised; open questions of §25.2 closed; §5.3 re-run with the measured CPU cost |
 | **M1** | Traces and policy | Route traces recorded by M4's engine on NRS and a broad corpus (code, chat, CJK, tool use, long context); two-level replay of the §10.2 and §10.4 candidates; lookahead recall by depth and width for SSD-tier experts | Policies chosen by the fixed rules; §5.2 replaced by measured hit rates |
-| **M2** | Shared offload components | Reused from the DeepSeek track's M2 (`src/models/offload/` with the page pool, expert volumes and the striped reader, built there first, 2026-10-24); GLM's bank geometry and record layout on it | GLM's records round-trip through the page pool; Qwen4Exp's and DeepSeek's tests unchanged |
+| **M2** | Shared offload components | Reused from the DeepSeek track's M2 (`src/models/offload/` with the page pool, expert volumes and the striped reader, built there first, 2026-10-24); GLM's bank geometry and record layout on it | GLM's records round-trip through the page pool; Qwen4's and DeepSeek's tests unchanged |
 | **M3** | Ops | EXL3 codec and `offloaded_sparse_moe` `exl3_mul1` on the GPU and the CPU (AVX-VNNI), reused from the DeepSeek track's M3 and qualified at GLM's geometry; `exl3` Linear (decode, prompt and transposed routes); GLM routing; `mhc`; `kda_input_prep` and replay; `dsa_indexer`; `mla_sparse_attention`; striped reader | Every §20.1 qualification passes |
 | **M4** | Artifacts and functional model | The recipe and both official entries, the supplement fetch, volumes, restripe, `verify_artifact`; Engine, CLI, bench, CausalScoring with one volume and the existing tiers; the two reference forwards | Every tensor round-trips bit-exactly; §20.2 checks; execution gate (§20.3); the quantization-quality report for both artifacts; first end-to-end numbers |
 | **M5** | Tiers at GLM scale | Striped reading on two volumes, landing ring, partial-record consumption, lookahead, M1's policies, promotion sweep, CPU worker and core-type sweep, warm start, prompt seeding, pageable fallback if needed | §20.4 invariance and fault tests; decode with two volumes ≥ 1.15× one; Must decode target |

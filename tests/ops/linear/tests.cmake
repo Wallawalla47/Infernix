@@ -82,12 +82,12 @@ infernix_add_family_op_test(infernix_linear_f16_accumulate_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 
 # FP4-Local's MXFP8 shared expert on its own stream beside the offloaded routed experts, as the
-# Qwen4Exp decode overlaps them: every output equals the serialized run's bits.
+# Qwen4 decode overlaps them: every output equals the serialized run's bits.
 infernix_add_family_op_test(infernix_mxfp8_moe_overlap_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_overlap.cu"
   LIBRARIES infernix_linear_test_support)
 
-# Recipe C's FP8 shared expert on its own stream beside the offloaded routed experts, as the Qwen4Exp
+# Recipe C's FP8 shared expert on its own stream beside the offloaded routed experts, as the Qwen4
 # decode overlaps them: every output equals the serialized run's bits.
 infernix_add_family_op_test(infernix_fp8_moe_overlap_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_moe_overlap.cu"

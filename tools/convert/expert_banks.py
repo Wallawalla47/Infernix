@@ -1,4 +1,4 @@
-"""Exact NVFP4 routed-expert banks shared by the Qwen3.5 and Qwen4Exp adapters.
+"""Exact NVFP4 routed-expert banks shared by the Qwen3.5 and Qwen4 adapters.
 
 A bank ``[experts, hidden, intermediate]`` imports each expert's gate, up and down NVFP4 matrices
 bit-exactly into ``nvfp4_expert_rg16_v1`` records (design docs/maintainer/qwen3_8-flash-next-design.md
@@ -62,7 +62,7 @@ def weight_only_bank(source) -> bool:
     return isinstance(source, ExpertBankSource) and source.packed
 
 
-_BANK_CHUNK = 32  # experts encoded per step; bounds conversion memory at ~0.4 GB (Qwen4Exp records)
+_BANK_CHUNK = 32  # experts encoded per step; bounds conversion memory at ~0.4 GB (Qwen4 records)
 
 
 def import_expert_bank(request: PrepareRequest) -> PreparedMethod:

@@ -14,7 +14,7 @@ namespace infernix::ops {
 /**
  * Recurrent-depth loop Ops: a loop adapter's workspace entry, its cross-pass mixers and
  * LoopCD-Hidden (docs/looped-qwen.md). The 27B adapter's per-pass low-rank updates of the core's
- * projections are LoRA sites (include/infernix/ops/lora.h); Qwen4Exp's (Flash-Next) are the
+ * projections are LoRA sites (include/infernix/ops/lora.h); Qwen4's (Flash-Next) are the
  * lowrank_project / lowrank_expand_add pair below, ported from NInfer-all's loop Ops.
  *
  * Shapes follow the Tensor convention (ne[0] fastest). Activations are contiguous BF16 [H, T]
@@ -157,7 +157,7 @@ void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& ome
                     cudaStream_t stream);
 
 /**
- * The same recurrent-depth steps over a hyper-connection stack (the qwen4_exp loop adapters of
+ * The same recurrent-depth steps over a hyper-connection stack (the qwen4 loop adapters of
  * Qwen3.8-Flash-Next and Qwen4-35B-A3B, docs/looped-qwen.md): each column t is one token's S
  * streams of H values, BF16 [W, T] contiguous with W = S * H and stream s at rows [s H, (s + 1) H),
  * the layout of the model's residual. Every norm and RMS reads one stream over its H values with

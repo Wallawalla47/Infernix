@@ -1,7 +1,7 @@
 """A calibrated expert order from route traces: each layer's routed experts ranked by how often a mixed task set
 routes to them, the expert cache's seed when no saved state exists (candidates §23 NU-43; the Qwen3.5-122B-A10B's
 table, src/models/qwen3_5/program/calibrated_order.inc, and Qwen4-35B-A3B's,
-src/models/qwen4_exp/program/calibrated_order_35b.inc, each declared by the calibrated_order.h beside it). Python
+src/models/qwen4/program/calibrated_order_35b.inc, each declared by the calibrated_order.h beside it). Python
 3.11 + numpy.
 
 The method is the one behind Qwen3.8-Flash-Next's built-in order (NInfer c996baa8 / f8a774f73, design §19.3.24):
@@ -327,7 +327,7 @@ def main(argv=None):
                     help='layers,experts,top_k the traces must have (the 122B: 48,256,8; Qwen4-35B-A3B: 40,256,8)')
     ap.add_argument('--out', required=True,
                     help='the table to write (src/models/qwen3_5/program/calibrated_order.inc, or '
-                         'src/models/qwen4_exp/program/calibrated_order_35b.inc)')
+                         'src/models/qwen4/program/calibrated_order_35b.inc)')
     ap.add_argument('--json', default=None, help='also write the order and scores as JSON')
     args = ap.parse_args(argv)
     weights = dict(zip(ARMS, (float(x) for x in args.weights.split(','))))

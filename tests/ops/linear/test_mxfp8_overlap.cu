@@ -1,6 +1,6 @@
 // NVIDIA FP4-Local's shared expert (MXFP8 [1280, 2560] gate/up and [2560, 640] down, 16-bit
 // activations) on its own stream while offloaded_sparse_moe's routed experts run beside it, as the
-// Qwen4Exp Forward overlaps them in decode: resident jobs on the compute stream, the misses staged and
+// Qwen4 Forward overlaps them in decode: resident jobs on the compute stream, the misses staged and
 // computed on the fork stream. Every output must equal a serialized run's bits, over many repeats,
 // eager and graph-replayed, at decode widths 1-8 with W4A16 and W4A4 banks, through the shapes'
 // selection and through a TMA-staged schedule (the producer of prefill widths). Without the proxy

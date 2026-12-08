@@ -25,9 +25,9 @@ struct LoadOptions {
     // K and V cross the KV format reference_kv's codec (bf16 without the reference).
     bool reference              = false;
     KvCacheStorage reference_kv = KvCacheStorage::BFloat16;
-    // Qwen4Exp: routed expert banks whose 4-bit activations are optional run them (W4A4).
+    // Qwen4: routed expert banks whose 4-bit activations are optional run them (W4A4).
     bool expert_a4_activations = false;
-    // Qwen4Exp: banks that are W4A4 by their checkpoint run 16-bit activations instead
+    // Qwen4: banks that are W4A4 by their checkpoint run 16-bit activations instead
     // (EngineOptions::expert_a16_activations, or a8_activations, whose 8-bit route runs on the 16-bit banks).
     bool expert_a16_activations = false;
     // Qwen3.5: every Use binds A16Only (EngineOptions::expert_a16_activations, --a16-activations): projections
@@ -37,18 +37,18 @@ struct LoadOptions {
     // (NVIDIA's NVFP4 artifacts; the Engine decides it from the directory): those Uses bind A8Only, 8-bit
     // activations at every width.
     bool a8_dense = false;
-    // Offloaded routed expert banks (Qwen4Exp, Qwen3.5 with offloaded experts) stay in the artifact
+    // Offloaded routed expert banks (Qwen4, Qwen3.5 with offloaded experts) stay in the artifact
     // and are read in place by the SSD expert tier (Flash-Next design §19.3.7) instead of being
     // pinned in host memory.
     bool stream_experts = false;
-    // Qwen4Exp whose routed expert banks fit the device beside everything else (Qwen4-35B-A3B; the Engine decides it):
+    // Qwen4 whose routed expert banks fit the device beside everything else (Qwen4-35B-A3B; the Engine decides it):
     // the banks are bound device-resident, every expert read in place from VRAM, with no expert cache, host bank, CPU
     // engine or SSD tier (the Program's resident expert mode).
     bool resident_experts = false;
     // EngineOptions::expert_csf: the pinned NVFP4 routed banks' records become CSF records at load
     // (runtime/expert_offload/expert_bank.h compress_banks); the SSD tier's slots likewise (its Program).
     bool expert_csf = false;
-    // Qwen4Exp DFlash2: the companion artifact of the drafter (SpeculativeOptions::draft_model).
+    // Qwen4 DFlash2: the companion artifact of the drafter (SpeculativeOptions::draft_model).
     std::filesystem::path draft_model;
     // Qwen3.5 dense and Inkling 2: the LoRA adapter applied at runtime (EngineOptions::lora_path), empty for none.
     std::filesystem::path lora;
@@ -61,9 +61,9 @@ struct LoadOptions {
     bool loop_prompt_split            = false; // EngineOptions::loop_prompt_split
     // Every model: the ablation sidecar applied at runtime (EngineOptions::ablate_sidecar_path), empty for none.
     std::filesystem::path ablate;
-    // Qwen4Exp: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
+    // Qwen4: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
     // artifact without them loads as before): the MTP drafter's proposal head (Generation with --spec mtp
-    // --lm-head-draft) and the LM head (Generation with fast paths, where screened-lm-head may be selected; the Qwen4Exp
+    // --lm-head-draft) and the LM head (Generation with fast paths, where screened-lm-head may be selected; the Qwen4
     // instance clears it with a KV format where the path is qualified in no configuration).
     // screened_lm_head (the fast path asked for as a candidate) needs the LM head's screen: an artifact
     // without it is refused.
@@ -75,17 +75,17 @@ struct LoadOptions {
     bool embedding_host = false;
     // --spec mtp generation off the lossless route (candidates §22 VM-01 variant B): the MTP drafter's routed experts
     // stay in pinned host memory and its draft steps route among the experts a pool of device slots holds
-    // (runtime/expert_offload/drafter_pool.h), where the model can pool them: Qwen4Exp, and Qwen3.5 with offloaded
+    // (runtime/expert_offload/drafter_pool.h), where the model can pool them: Qwen4, and Qwen3.5 with offloaded
     // experts, each with its measured slot count (Config::mtp_expert_slots). False: the bank is device-resident.
     bool mtp_expert_pool = false;
-    // Qwen4Exp and Inkling 2 off the lossless route: BF16 weights whose every reader takes bf16_p12 are packed
+    // Qwen4 and Inkling 2 off the lossless route: BF16 weights whose every reader takes bf16_p12 are packed
     // losslessly at load (core/weight.h), and their BF16 copies freed (Inkling 2: the head only, the set measured
     // faster; nothing under q8_weights).
     bool pack_bf16 = false;
-    // Qwen4Exp --a8-activations with fast paths: a GGUF import's hyper-connection matrices are repacked to Q8 at load
+    // Qwen4 --a8-activations with fast paths: a GGUF import's hyper-connection matrices are repacked to Q8 at load
     // (execution::Parameters' hc_q8), so its mixers stay BF16 for that repack; every other artifact's mixers pack.
     bool hc_q8_repack = false;
-    // Qwen4Exp --a8-activations or --expert-a4-activations with fast paths: the attention blocks' BF16 parents of an
+    // Qwen4 --a8-activations or --expert-a4-activations with fast paths: the attention blocks' BF16 parents of an
     // artifact with Q8 dense projections get a Q8 copy for the 8-bit dense prompt route (execution::Parameters' prompt_q8).
     bool prompt_q8 = false;
     // Inkling 2 --q8-weights (EngineOptions::q8_weights): the fused attention input projections and the head become
@@ -149,10 +149,10 @@ struct LoadOptions {
     return backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::DSpine;
 }
 
-// --vision-offload auto: on for Qwen4Exp, whose expert cache lends the encode window's device
+// --vision-offload auto: on for Qwen4, whose expert cache lends the encode window's device
 // memory (design §19.3.2); off for Qwen3.5, which borrows it from an evictable weight ladder.
 [[nodiscard]] constexpr bool resolve_vision_offload(VisionOffload mode, Architecture architecture) noexcept {
-    return mode == VisionOffload::On || (mode == VisionOffload::Auto && architecture == Architecture::Qwen4Exp);
+    return mode == VisionOffload::On || (mode == VisionOffload::Auto && architecture == Architecture::Qwen4);
 }
 
 [[nodiscard]] inline LoadOptions load_options(const EngineOptions& options, Architecture architecture) {
@@ -167,9 +167,9 @@ struct LoadOptions {
             .reference                = options.reference,
             .reference_kv             = options.reference ? options.kv_cache : KvCacheStorage::BFloat16,
             .expert_a4_activations    = options.expert_a4_activations,
-            .expert_a16_activations   = architecture == Architecture::Qwen4Exp &&
+            .expert_a16_activations   = architecture == Architecture::Qwen4 &&
                                       (options.expert_a16_activations || options.a8_activations),
-            .a16_activations          = architecture != Architecture::Qwen4Exp && options.expert_a16_activations,
+            .a16_activations          = architecture != Architecture::Qwen4 && options.expert_a16_activations,
             .expert_csf               = options.expert_csf,
             .draft_model              = options.speculative.draft_model,
             .lora                     = options.lora_path,
@@ -179,12 +179,12 @@ struct LoadOptions {
             .loop_default_passes      = options.loop_default_passes,
             .loop_prompt_split        = options.loop_prompt_split,
             .ablate                   = options.ablate_sidecar_path,
-            // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).
-            .proposal_head_screen     = architecture == Architecture::Qwen4Exp &&
+            // The screens are Qwen4's (a Qwen3.5 Program compares these options with its loaded ones).
+            .proposal_head_screen     = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation &&
                                     options.speculative.backend == SpeculativeBackend::Mtp &&
                                     options.speculative.proposal_head == ProposalHead::Optimized,
-            .lm_head_screen           = architecture == Architecture::Qwen4Exp &&
+            .lm_head_screen           = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation && options.fast_paths &&
                                     !options.lossless,
             .screened_lm_head         = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
@@ -195,11 +195,11 @@ struct LoadOptions {
             // width-invariant and sampling Gumbel-max). No speculation is lossless.
             .mtp_expert_pool = !options.lossless && options.purpose == EnginePurpose::Generation &&
                                options.speculative.backend == SpeculativeBackend::Mtp,
-            .pack_bf16 = (architecture == Architecture::Qwen4Exp || architecture == Architecture::Inkling2Loop) &&
+            .pack_bf16 = (architecture == Architecture::Qwen4 || architecture == Architecture::Inkling2Loop) &&
                          !options.lossless,
-            .hc_q8_repack    = architecture == Architecture::Qwen4Exp && options.a8_activations && !options.lossless &&
+            .hc_q8_repack    = architecture == Architecture::Qwen4 && options.a8_activations && !options.lossless &&
                             options.fast_paths,
-            .prompt_q8       = architecture == Architecture::Qwen4Exp &&
+            .prompt_q8       = architecture == Architecture::Qwen4 &&
                          (options.a8_activations || options.expert_a4_activations) && !options.lossless &&
                          options.fast_paths,
             .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&

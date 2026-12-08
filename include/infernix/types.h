@@ -777,7 +777,7 @@ struct EngineOptions {
     std::uint32_t loop_passes = 0;
     // Prompt split (--loop-prompt-split): prompt calls run the core once and give the later passes that pass's state;
     // decode and verification run every pass. Prompts then cost about the base model's; the output changes (an opt-in).
-    // Qwen4Exp loop adapters without low-rank updates (Qwen4-35B-A3B).
+    // Qwen4 loop adapters without low-rank updates (Qwen4-35B-A3B).
     bool loop_prompt_split = false;
     // LoopCD-Hidden (--loop-cd-omega): with a loop adapter of two or more passes, the last pass's output moves away from
     // the previous pass's by this weight (RMS-matched) for requests that think; 0 is off. The release uses 0.15.
@@ -906,7 +906,7 @@ struct EngineOptions {
     // applies to (default all) and its strength in (0, 1] (default full), both with a nonzero seed only.
     std::uint32_t lossless_noise_units = 0x1FFU; // every group (ops::kAllLosslessNoiseUnits)
     float lossless_noise_scale         = 1.0F;
-    // Qwen4Exp-family artifacts whose routed experts offer 4-bit activations as an option
+    // Qwen4-family artifacts whose routed experts offer 4-bit activations as an option
     // (nvidia/Qwen3.8-Flash-Next-FP4-Local, and Qwen4-35B-A3B on resident experts, both with calibrated static input
     // scales): run the routed experts W4A4 with their stored activation scales (--expert-a4-activations) instead of
     // the default 16-bit activations. Other artifacts refuse it, as does the lossless route without the

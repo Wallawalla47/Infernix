@@ -246,7 +246,7 @@ def _convert(arguments: list[str]) -> subprocess.CompletedProcess:
 
 
 def test_cli_ngram_reuse_refused_for_qwen3_5(tmp_path):
-    # --ngram-reuse binds a Qwen4Exp n-gram volume; a Qwen3.5 source refuses it, as it refuses --ngram-out,
+    # --ngram-reuse binds a Qwen4 n-gram volume; a Qwen3.5 source refuses it, as it refuses --ngram-out,
     # instead of converting without it.
     source = _tiny_qwen3_5_source(tmp_path)
     volume = tmp_path / "table.ngram"
@@ -266,7 +266,7 @@ def test_cli_ngram_reuse_refused_for_qwen3_5(tmp_path):
          "--ngram-reuse", str(volume)]
     )
     assert result.returncode != 0
-    assert "--ngram-reuse applies only to Qwen4Exp sources" in result.stderr, result.stderr
+    assert "--ngram-reuse applies only to Qwen4 sources" in result.stderr, result.stderr
     assert not output.exists()
 
 

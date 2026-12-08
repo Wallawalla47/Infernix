@@ -177,7 +177,7 @@ INFERNIX_OP_TEST(rmsnorm) {
             failures += run_case("rmsnorm QK scale/unaligned", {256, 4, 17}, offset, 2002U, scale,
                                  true, true);
         }
-    // Rows wider than every fast route take the preloaded route (8192 < d <= 16384): the Qwen4Exp
+    // Rows wider than every fast route take the preloaded route (8192 < d <= 16384): the Qwen4
     // MTP hidden_norm (d = 10240, offset) at its decode widths, then that route's edges and the
     // generic kernel just past it.
     for (int t = 1; t <= 5; ++t) {

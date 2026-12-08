@@ -106,7 +106,7 @@ BF16 = DirectFormat("bf16", 2)
 FP32 = DirectFormat("fp32", 4)
 INT32 = DirectFormat("int32", 4)
 
-# Two-bit codes {-2, -1, 0, 1}: draft-only weights (the Qwen4Exp MTP drafter's experts), whose
+# Two-bit codes {-2, -1, 0, 1}: draft-only weights (the Qwen4 MTP drafter's experts), whose
 # precision moves only the drafts' acceptance.
 Q2_G64_FP16 = QuantFormat("q2_g64_fp16", 2, 64, -2, 1)
 Q4_G64_FP16 = QuantFormat("q4_g64_fp16", 4, 64, -8, 7)

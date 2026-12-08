@@ -9,7 +9,7 @@
 // (the calls, the parse diagnostics, the constraint observation, the thinking stats). Used to compare readers of the
 // output protocol on a recorded corpus (two builds' outputs compared byte for byte), not as a registered test.
 //
-// usage: infernix_output_replay --resources DIR --architecture qwen3_5|qwen3_5_moe|qwen4_exp --cases FILE --out FILE
+// usage: infernix_output_replay --resources DIR --architecture qwen3_5|qwen3_5_moe|qwen4 --cases FILE --out FILE
 //                               [--partitions whole,single,rounds,discard,cuts]
 //                               [--routes recorded,constrained,free,tolerant]
 //                               [--masks]
@@ -151,8 +151,8 @@ q::Frontend make_frontend(const Resources& source, infernix::models::Architectur
     frontend.architecture       = architecture;
     frontend.vision_enabled     = false;
     frontend.max_context        = options.max_context;
-    // Only Flash-Next's instance passes the message (qwen4_exp_instance.cpp frontend_options).
-    if (architecture == infernix::models::Architecture::Qwen4Exp) {
+    // Only Flash-Next's instance passes the message (qwen4_instance.cpp frontend_options).
+    if (architecture == infernix::models::Architecture::Qwen4) {
         frontend.thinking_budget_message = options.thinking_budget_message;
     }
     return q::make_frontend(resources, frontend);
@@ -469,7 +469,7 @@ int replay(int argc, char** argv) {
         return 2;
     }
     const infernix::models::Architecture architecture =
-        architecture_name == "qwen4_exp"     ? infernix::models::Architecture::Qwen4Exp
+        architecture_name == "qwen4"     ? infernix::models::Architecture::Qwen4
         : architecture_name == "qwen3_5_moe" ? infernix::models::Architecture::Qwen3_5Moe
                                              : infernix::models::Architecture::Qwen3_5;
     std::vector<Partition> partitions;

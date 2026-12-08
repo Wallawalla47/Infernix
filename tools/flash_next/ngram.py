@@ -11,7 +11,7 @@ The multipliers come from splitmix64 of a per-layer seed, and the head sizes are
 after ``ngram_vocab_size_base - 1``, continued across PLE layers. This matches the published
 implementations (SGLang ``qwen4_exp.py``); here it is restated as a plain specification.
 
-    python3 -m tools.flash_next.ngram --fixture tests/fixtures/qwen4_exp/ngram_rows.txt
+    python3 -m tools.flash_next.ngram --fixture tests/fixtures/qwen4/ngram_rows.txt
 """
 
 from __future__ import annotations

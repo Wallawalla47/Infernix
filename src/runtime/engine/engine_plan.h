@@ -2,7 +2,7 @@
 
 // Engine::plan's shared steps (infernix::EnginePlan): the device and Host readings, the refusal a
 // start would give, the Qwen3.5 family's capacity resolution beside the weights, the RAM totals and
-// the largest --max-context. The architectures' constructions (construct_model, construct_qwen4_exp)
+// the largest --max-context. The architectures' constructions (construct_model, construct_qwen4)
 // run their own startup sequence up to the Program and fill the plan through these, so the sizing
 // formulas stay the start's own (resolve_kv_capacity, the RAM ledger, size_expert_frames).
 
@@ -64,7 +64,7 @@ void plan_refuse(EnginePlan& plan, std::string refusal);
 // start (LoadPlan::device_allocations; its adapters come later, with the Parameters, and both sides subtract their
 // bytes) took 6,192,664 bytes more than its weights' bytes on the RTX 5090 (2026-12-07), which this counts.
 [[nodiscard]] std::uint64_t planned_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept;
-// Qwen4Exp: the device memory a start has taken when its Program sizes the expert frames (or, with resident experts,
+// Qwen4: the device memory a start has taken when its Program sizes the expert frames (or, with resident experts,
 // once its Program is built), from the allocations it made apart (the weights' arena, packed block and companion
 // arena, the 8-bit prompt copies, the adapters' storage, the Program's block, the expert cache's route log). The
 // driver's rule (measured on the RTX 5090 under Windows and WSL2 Linux, 2026-12-07, every allocation of six starts:

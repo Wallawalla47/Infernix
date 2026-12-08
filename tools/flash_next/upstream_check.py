@@ -1,4 +1,4 @@
-"""Compare Infernix's Qwen4Exp op-chain error with upstream Transformers' on identical inputs.
+"""Compare Infernix's Qwen4 op-chain error with upstream Transformers' on identical inputs.
 
     python -m tools.flash_next.upstream_check --model CHECKPOINT --blocks blocks.bin \\
         --residuals residuals.bin [--layers 0,3,7]

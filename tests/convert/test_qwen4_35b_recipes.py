@@ -1,6 +1,6 @@
 """Qwen4-35B-A3B conversion (docs/maintainer/qwen4_35b_a3b-design.md §6): the two RadixArk recipes are Qwen3.8-Flash-Next's
 recipes A and B (the same mathematics at other widths) with 16-bit expert activations by default; Qwen4's
-`Qwen4MoeForConditionalGeneration` config becomes the `Qwen4MoeForCausalLM` artifact architecture (read by the Qwen4Exp
+`Qwen4MoeForConditionalGeneration` config becomes the `Qwen4MoeForCausalLM` artifact architecture (read by the Qwen4
 implementation); and Qwen4's official
 layout supplies the tokenizer resources from tokenizer-compat/."""
 from __future__ import annotations
@@ -20,7 +20,7 @@ from tools.convert.official_recipes import (
     qwen4_35b_a3b_nvfp4,
     qwen4_35b_a3b_nvfp4_dense8,
 )
-from tools.convert.qwen4_exp import (
+from tools.convert.qwen4 import (
     QWEN4_COMPAT_RESOURCES,
     Fp8ExpertBankSource,
     import_fp8_expert_bank,
@@ -226,15 +226,15 @@ def _radix_dflash2() -> dict:
     }
 
 
-def test_radix_dflash2_is_a_causal_qwen4_exp_drafter() -> None:
-    from tools.convert.qwen4_exp import dflash2_config
+def test_radix_dflash2_is_a_causal_qwen4_drafter() -> None:
+    from tools.convert.qwen4 import dflash2_config
 
     config = dflash2_config(_radix_dflash2(), _TARGET_35B)
     assert config["causal"] is True
     assert config["dflash_config"]["target_layer_ids"] == [19, 23, 27, 31, 35]
     assert (config["num_attention_heads"], config["num_key_value_heads"], config["intermediate_size"]) == (16, 2, 6144)
     # Its tap is the hyper-connection mix of the next layer (measured acceptance); Flash-Next's drafters keep the stream
-    # mean, so a Qwen4Exp target records none.
+    # mean, so a Qwen4 target records none.
     assert config["feature_tap"] == "mixer_input"
     assert "feature_tap" not in dflash2_config(_radix_dflash2(), _TARGET_35B | {"architectures": ["Qwen4ExpForCausalLM"]})
     # The bidirectional form (incoai's Flash-Next drafter) records nothing: its published companion has no key.
@@ -249,7 +249,7 @@ def test_radix_dflash2_is_a_causal_qwen4_exp_drafter() -> None:
      ("draft", "block_size", 16), ("raw", "is_causal", 1)],
 )
 def test_dflash2_options_the_drafter_does_not_implement_are_refused(scope, key, value) -> None:
-    from tools.convert.qwen4_exp import dflash2_config
+    from tools.convert.qwen4 import dflash2_config
 
     raw = _radix_dflash2()
     (raw if scope == "raw" else raw["dflash_config"])[key] = value

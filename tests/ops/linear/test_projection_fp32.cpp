@@ -476,7 +476,7 @@ INFERNIX_OP_TEST(projection_fp32) {
         return 77;
     }
     try {
-        bf16_case({512, 1}, 2560, 11); // router rows and the shared-expert gate, as Qwen4Exp concatenates them
+        bf16_case({512, 1}, 2560, 11); // router rows and the shared-expert gate, as Qwen4 concatenates them
         bf16_case({256, 1}, 2048, 16); // Qwen4-35B-A3B's
         bf16_case({1000, 37}, 2560, 13);
         bf16_case({129}, 2560, 14);           // one segment

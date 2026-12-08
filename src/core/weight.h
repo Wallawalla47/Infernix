@@ -33,7 +33,7 @@ enum class QType : std::uint16_t {
     // tile (docs/maintainer/tensor-formats.md; tools/artifact/codecs/fp8_b128.py).
     FP8_E4M3FN_B128 = 19,
     // Two-bit grouped codes {-2, -1, 0, 1}, one FP16 scale per 64 (row-split, four codes per byte):
-    // draft-only weights (the Qwen4Exp MTP drafter's experts; tensor-formats.md).
+    // draft-only weights (the Qwen4 MTP drafter's experts; tensor-formats.md).
     Q2_G64_FP16 = 20,
     // MXFP8 weights (ModelOpt's, NVIDIA Qwen3.8-Flash-Next-FP4-Local): E4M3FN codes with one UE8M0
     // power-of-two scale per 32 K elements of a row (tensor-formats.md; tools/artifact/codecs/fp8_g32.py).

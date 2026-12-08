@@ -5,7 +5,7 @@ target hidden features. The target verifies the proposal causally and remains th
 Infernix implements DFlash and DFlash2 as optional components of the
 [Qwen3.5 model](qwen3_5-model.md), and DFlash2 for Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`) and Inkling 2 Mini
 (`Inkling2LoopForCausalLM`) as a companion artifact loaded beside the main one
-([Qwen3.8-Flash-Next](#qwen38-flash-next), [Inkling 2 Mini](#inkling-2-mini)). A Qwen4Exp artifact may instead bundle
+([Qwen3.8-Flash-Next](#qwen38-flash-next), [Inkling 2 Mini](#inkling-2-mini)). A Qwen4 artifact may instead bundle
 its DFlash2 drafter as its own `dflash2` component (Qwen4-35B-A3B's, whose drafter is causal within its block and
 whose features may be the next layer's mixer inputs: [Qwen4-35B-A3B design](qwen4_35b_a3b-design.md#34-semantic-questions)). Their
 private config and bindings select the stored weights; startup chooses one backend, draft width
@@ -419,7 +419,7 @@ has the 27B drafter's mathematics at the geometry above; the fused Ops register 
   ([container §4.3](artifact-container.md#43-companion-artifacts)). `--spec dflash2 --draft-model
   FILE` loads it beside any Flash-Next artifact; the loader checks its `target_config`, binds its
   parameters after the main artifact's and materializes it in its own allocation
-  ([`load.cpp`](../../src/models/qwen4_exp/load.cpp)). The drafter embeds with the main artifact's
+  ([`load.cpp`](../../src/models/qwen4/load.cpp)). The drafter embeds with the main artifact's
   token embedding (BF16, or a GGUF import's IQ4_XS rows decoded exactly) and reads the text head
   (fused `linear_topk` for a Q8 head, else FP32 logits and `top_logprobs`) or, with
   `--lm-head-draft`, the proposal head (fused `linear_topk` for the 131,072-row Q4 head).
@@ -427,8 +427,8 @@ has the 27B drafter's mathematics at the geometry above; the fused Ops register 
   its completed residual (`ops::hyper_connection_stream_mean`), as the drafter was trained; the five
   taps form `s_t` (12,800 values). A decode or verification round captures every column, a prefill
   call or forced tokens their last S columns, and a layer walk its span's last S columns, layer by
-  layer ([`forward.cpp`](../../src/models/qwen4_exp/execution/forward.cpp),
-  [`prefill_walk.cpp`](../../src/models/qwen4_exp/program/prefill_walk.cpp)).
+  layer ([`forward.cpp`](../../src/models/qwen4/execution/forward.cpp),
+  [`prefill_walk.cpp`](../../src/models/qwen4/program/prefill_walk.cpp)).
 - **Context ring.** Each lane has five cyclic rings (BF16 K, FP16 V, 2,048 slots, 40 MiB). A prefill
   call, forced tokens or a walk span write their last window's context eagerly; a round's commit
   writes the committed columns' (one CUDA Graph per batch size and width). The ring is part of the
@@ -466,9 +466,9 @@ has the 27B drafter's mathematics at the geometry above; the fused Ops register 
   verifies by sparse rejection sampling with the selector's laws (one-hot for its greedy rows and
   at an n-gram row's copies); a round of greedy rows, whose drafts are deterministic, takes the
   greedy acceptance. Greedy output equals plain decoding either way.
-- **Implementation.** [`execution/dflash2.cpp`](../../src/models/qwen4_exp/execution/dflash2.cpp)
+- **Implementation.** [`execution/dflash2.cpp`](../../src/models/qwen4/execution/dflash2.cpp)
   (the drafter's Op sequence, no state) and
-  [`program/dflash2_program.cpp`](../../src/models/qwen4_exp/program/dflash2_program.cpp) (ring,
+  [`program/dflash2_program.cpp`](../../src/models/qwen4/program/dflash2_program.cpp) (ring,
   features, io, graphs).
 
 ## Inkling 2 Mini

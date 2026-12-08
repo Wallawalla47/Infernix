@@ -36,8 +36,8 @@ G: SGLang).
 
 | # | Decision | Why (short) | Alternatives rejected (§21) |
 |---|---|---|---|
-| D1 | The 35B joins the existing `qwen4_exp` model family: same mathematics as Qwen3.8-Flash-Next at other widths. The converter accepts `Qwen4MoeForConditionalGeneration` and writes Qwen4's official artifact architecture `Qwen4MoeForCausalLM` (`qwen4_moe_text`, vision `qwen4_moe_vision`; owner 2026-12-04, before publication), which the registry resolves to the same `qwen4_exp` implementation as Flash-Next's `Qwen4ExpForCausalLM`; the geometry comes from the config. Renaming the internal family to `qwen4` is deferred to its own commit | B2: Flash-Next's model code (config, hash, PLE, HC, QSA, GDN, MTP, vision, frontend) is width-generic; only Op registrations are keyed on Flash-Next widths | a new family or architecture name (duplicates the mathematics and frontend) |
-| D2 | An explicit **resident expert mode inside the existing `qwen4_exp` Program**, chosen by the bindings (routed banks bound `Residency::Device`). The offloaded mode is unchanged. Changed 2026-12-04 from the planned separate resident Program (§5.1 has the evidence) | The Program's offload machinery is entangled with its generic parts (156 `residency_->` lines in `program_impl.h`); a separate Program would duplicate ~5,500-6,500 lines, resident mode changes ~450 and moves ~400 | a separate resident Program; running the unchanged offload Program with an all-resident cache |
+| D1 | The 35B joins the existing `qwen4` model family: same mathematics as Qwen3.8-Flash-Next at other widths. The converter accepts `Qwen4MoeForConditionalGeneration` and writes Qwen4's official artifact architecture `Qwen4MoeForCausalLM` (`qwen4_moe_text`, vision `qwen4_moe_vision`; owner 2026-12-04, before publication), which the registry resolves to the same `qwen4` implementation as Flash-Next's `Qwen4ExpForCausalLM`; the geometry comes from the config. The internal family was renamed from `qwen4_exp` to `qwen4` on 2026-12-07, once Qwen4's architecture was final; the stored architecture names (`Qwen4ExpForCausalLM`, `qwen4_exp_text`, `qwen4_exp_vision`, `Qwen4ExpMTP`, GGUF `qwen4exp`) are read unchanged | B2: Flash-Next's model code (config, hash, PLE, HC, QSA, GDN, MTP, vision, frontend) is width-generic; only Op registrations are keyed on Flash-Next widths | a new family or architecture name (duplicates the mathematics and frontend) |
+| D2 | An explicit **resident expert mode inside the existing `qwen4` Program**, chosen by the bindings (routed banks bound `Residency::Device`). The offloaded mode is unchanged. Changed 2026-12-04 from the planned separate resident Program (§5.1 has the evidence) | The Program's offload machinery is entangled with its generic parts (156 `residency_->` lines in `program_impl.h`); a separate Program would duplicate ~5,500-6,500 lines, resident mode changes ~450 and moves ~400 | a separate resident Program; running the unchanged offload Program with an all-resident cache |
 | D3 | Experts use Flash-Next's NVFP4 `rg16` kernels (`offloaded_sparse_moe`), which are templated on `ExpertGeometry` and use ModelOpt static scales. They are instantiated at 2048/512 and bound resident; Inkling 2's `w4a4_sparse_moe` is the precedent for the resident contract and its prompt routes. **Activation default by the owner's rule, per route class (§9.4):** 8-bit only where appreciably faster than 16-bit. The prediction from Infernix's own Inkling 2 measurements was 8-bit-class two-term FP4 for prompt calls and exact A16 for decode and verify; the owner set A16 prompts on both artifacts (2026-12-05: BF16 tensor cores; Dense8's dense prompt projections on q8-dual-int8's 16-bit limbs); since 2026-12-06 both NVFP4 artifacts' prompt experts take three A4 terms (`expert-a4-residual-3`: about the 16-bit route's quality and faster, §9.4). `--reproducible` runs A16 too (exact limbs in decode and verification, BF16 tensor cores in prompts); `--lossless` its own correctly rounded kernels. Opt-ins: `--a8-activations` (two-term FP4 prompt experts, Dense8's dense Q8 prompts on one int8 limb) and `--expert-a4-activations` (canonical W4A4 on the checkpoint's static input scales) | the record format decides the kernel lineage: `sparse_moe` (Qwen3.6's) reads only row-split Q4/Q5/Q6/Q8 banks, so it would requantize the checkpoint | requantizing to `sparse_moe` banks (not RadixArk's bits) |
 | D4 | Two RadixArk recipes, built together (owner, 2026-12-04). **Dense8** is the primary implementation: 8-bit dense, HC and head, with the experts and n-gram table byte for byte. **Exact** is bit-exact to RadixArk's weights: BF16 dense, HC and head bound as `bf16_p12` at load. The activation choice (D3) applies to both. Dense8's KLD is reported; it is not a precondition | Dense8 is the Flash-Next precedent and like-for-like with Qwen3.6's Q8 dense; exact is the quality anchor | – |
 | D5 | Hyper-connections: fused two-kernel mixer templated on H, instantiated at H 2048, rank 256 (the Flash-Next fused route is 2560-only); combine fused into the next stage's norm and into the attention and expert epilogues | 81 mixers a token at Flash-Next's 8.5-10 µs each would be 0.7-0.8 ms of a ~3 ms token; this is the first rung of §8 | composed mixer route (three-plus kernels a mixer) |
@@ -120,7 +120,7 @@ Only widths and counts: H 2,560 → 2,048, 48 → 40 layers, 512/top-10 → 256/
 QSA 24Q/2KV → 16Q/2KV (group 12 → 8), hyper-connection rank 320 → 256, n-gram base 20M/divisor 128 → 10M/divisor 512,
 row width 160 → 128 values. The mathematics (GatedResidual mixing and injection, PLE gate and dilated conv, QSA
 indexer and selection, MTP stem) is the same code in Transformers (`qwen4_moe` subclasses `qwen4_exp`) and in SGLang
-(one `qwen4_exp.py` serves both).
+(one `qwen4.py` serves both).
 
 ### 3.3 Checkpoint facts verified 2026-12-04 (HTTP range reads of the RadixArk headers)
 
@@ -136,7 +136,7 @@ indexer and selection, MTP stem) is the same code in Transformers (`qwen4_moe` s
   example layer 0 expert 0 down = 0.007487). This is the per-expert form the converter's `ExpertBankSource` reads. By
   contrast, Qwen's BF16 repository fuses its experts.
 - **MTP experts** are fused BF16 tensors (`mtp.layers.0.mlp.experts.gate_up_proj`, `down_proj`). This is the form
-  `qwen4_exp.py:410-426` already handles.
+  `qwen4.py:410-426` already handles.
 - **Router.** The router is a BF16 `mlp.gate.weight`. Transformers computes `F.linear` in BF16, rounding the logits
   to BF16, then applies an FP32 softmax, top-k and renormalization. Infernix keeps FP32 logits (D12, Flash-Next
   §16.5).
@@ -203,7 +203,7 @@ changed since: each engine's state (§23.1), corrections applied here (§23.2), 
 | **llama.cpp** (#33626 and the ggml-org GGUFs) | The quality bar: its BF16 GGUF as the KLD reference source (cross-checked), its Q4_K_M / Q6_K / Q8_0 KLD on the same corpus, its 5090 speed as a comparator; GGUF bit-exact import through Flash-Next's importer (llama.cpp quality by construction) | Its kernels |
 | **Basalt** (D; #1242 merged 12-04: Qwen4 on its Flash-Next engine, tiny-model parity only) | Radix top-k select, an exact two-pass indexer scorer, fused QSA decode and int8 HC copies as ideas to compare against | Nothing measured at real weights yet |
 | **Strata PR #7774** (opened 2026-12-04 02:52Z, open; 3× V100, Unsloth Q4_K_M GGUF) | The GGUF facts for the importer: (1) Unsloth's file has `block_count` 41 with the MTP block in-file (`nextn_predict_layers` 1), so the trunk is `block_count − nextn_predict_layers`; (2) llama.cpp fuses `attn_qkv_gate` [2048, 12288], `ssm_beta_alpha` [2048, 64] and `hc_*_down_inject` [8192, 260], which match Infernix's QSA parent, GDN a/b and HC down\|inject parents; (3) the MTP GGUF sidecar uses `nextn.hc_head_down/up/norm`, not Flash-Next's `fc_*` layout; (4) tokenizer `pre = qwen4` is qwen35 + `ignore_merges`; (5) Unsloth's engram table is IQ4_NL (11.5 GB) in shard 2; (6) Strata had pinned the QSA group to 12, the same group-8 gap as §9.2. 1M context with KV mostly in pinned host memory (`--kv-resident 20480` cells in VRAM, 3.09 GiB pinned, not a per-token figure: §13): QSA's ≤ 2,051-key reads make host-resident KV viable (§13, P4 candidate). Its numbers: decode 100-104 tok/s, prefill 2.6K (4K) / 4.6K (16K) tok/s, a 1M-token prompt at 2,883 tok/s | MTP not yet ported; V100 numbers are not comparable to a 5090 |
-| **Basalt** #1257 (open 03:31Z) and #1242 | RadixArk's FP8 table scale is F32 [1], which stopped Basalt's converter. Infernix's `NgramTable.scale()` already accepts F32 or BF16 [1] and checks BF16 exactness (`tools/convert/qwen4_exp.py:619-626`). Basalt converts RadixArk (42.2 GiB, 120 s) and serves it on an RTX 5080 (16 GB) with correct greedy spot answers; no speed or quality numbers | – |
+| **Basalt** #1257 (open 03:31Z) and #1242 | RadixArk's FP8 table scale is F32 [1], which stopped Basalt's converter. Infernix's `NgramTable.scale()` already accepts F32 or BF16 [1] and checks BF16 exactness (`tools/convert/qwen4.py:619-626`). Basalt converts RadixArk (42.2 GiB, 120 s) and serves it on an RTX 5080 (16 GB) with correct greedy spot answers; no speed or quality numbers | – |
 | **NInfer** (checked 03:40 GMT; superseded by the survey, below) | At 03:40 nothing new. By ~19:00: `Neroued/ninfer` master carries Qwen4-35B-A3B (commits 04:14Z-18:48Z): NVFP4 experts with calibrated A4 allowed; projections, HC, shared expert, embedding and head in row-scaled FP8 with A8 allowed; the PLE table NF4 (10.7 GiB) in RAM; ~20.5 GiB resident, FP8 KV, MTP depth 3 with a full-vocabulary Q4 A16 proposal head, no DFlash2. No speed or quality numbers | A recipe comparator; nothing measured to compare |
 | **Local Inference Lab** `Qwen4-35B-A3B-NVFP4` (03:23Z, ModelOpt, post-training) | Third-party evidence: experts NVFP4, GDN/QSA projections MXFP8 (W8A8), the rest BF16, FP8 table, FP8 KV; 23.4 GiB of GPU weights. A possible later artifact (Infernix runs MXFP8 dense for FP4-Local) and a second source of post-training NVFP4 experts for the amalgam experiment | It does not change the dense-activation rule, which follows Qwen's own release |
 | **NInfer** (C; master 11-11) | The Qwen4-27B op preparations (HC H 5120, FP8 hc_mix at rank 640, 4-head QSA, partitioned top-512 indexer, compact sparse GQA, hc_combine_norm, ReplaySSM fold) are 27B-shaped: they inform §9's kernel structure, not its shapes | No NInfer Qwen4 model or 35B shapes exist |
@@ -264,7 +264,7 @@ Written ~04:00 GMT; the survey (§23.2) corrected the first three points the sam
 
 ### 5.1 Model family and Program (D1, D2)
 
-- **Model (`src/models/qwen4_exp/`, shared).**
+- **Model (`src/models/qwen4/`, shared).**
   - **Config.** `config.cpp` accepts `Qwen4MoeForCausalLM`. It takes every width from the config, with no
     Flash-Next constants, and drops today's "exactly Flash-Next" assumptions (B: `config.cpp:137-266`).
   - **Parameters and Forward.** Binding (`parameters.cpp`) and the `Forward` block functions (HC, PLE, QSA, GDN,
@@ -296,9 +296,9 @@ Written ~04:00 GMT; the survey (§23.2) corrected the first three points the sam
     resolver. It is measured, and resolved once at startup if it costs.
   - **Acceptance.** Flash-Next's real tests give identical output before and after the constructor move. The in-place
     expert path passes the op oracles.
-  - **New.** It publishes a `SequenceCapacityCurve` (§13); today `qwen4_exp` sizes KV as max context × lanes.
+  - **New.** It publishes a `SequenceCapacityCurve` (§13); today `qwen4` sizes KV as max context × lanes.
   - **Unaffected.** Flash-Next and any future offloaded 35B artifact (Qwen FP8 / BF16) keep the offloaded mode.
-- **Keyed by residency, not architecture.** Every default keyed on `Architecture::Qwen4Exp` becomes residency-keyed:
+- **Keyed by residency, not architecture.** Every default keyed on `Architecture::Qwen4` becomes residency-keyed:
   - the `--max-context auto` refusal (`model_instance.cpp:98-104`)
   - `--vision-offload auto` (`load_options.h:138-141`)
   - the a8 / hc-q8-repack rows (`load_options.h:179-181`)
@@ -308,7 +308,7 @@ Written ~04:00 GMT; the survey (§23.2) corrected the first three points the sam
   - the DFlash2 target-architecture check (`config.cpp:376-382`)
   - the n-gram `auto` residency rule (§7.4)
 - **Instance constants.**
-  - `call_route_fraction` becomes `top_k / experts` (8/256), not the 10/512 literal (`qwen4_exp_instance.cpp:420`).
+  - `call_route_fraction` becomes `top_k / experts` (8/256), not the 10/512 literal (`qwen4_instance.cpp:420`).
   - `screenable_proposal` accepts 2048.
   - The fast-path key gains geometry (§14.4).
 
@@ -413,7 +413,7 @@ Outside Phase A:
 - BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
   artifact would follow if NVIDIA publishes one.
 
-### 6.2 Converter work (`tools/convert/qwen4_exp.py`)
+### 6.2 Converter work (`tools/convert/qwen4.py`)
 
 - **Architecture.** `ARCHITECTURES` gains `Qwen4MoeForConditionalGeneration`. The text config maps `qwen4_moe_text`
   to the artifact's `qwen4_exp_text` with `architectures: [Qwen4MoeForCausalLM]`.
@@ -1583,7 +1583,7 @@ Follows `docs/maintainer/op-development.md`:
        `<|vision_end|>` stays around them; the Qwen3.5 family's processor (transformers up to 5.9) replaces the whole
        wrapper. The frontend keys this on the video config's `processor_class` (`Qwen4VLProcessor`:
        `ProcessorOptions::video_keeps_wrapper`), with a frontend test. The chat template itself: Python's Jinja renders
-       it as the reference encoder does in 11 cases; `infernix_qwen4_exp_chat_golden_real_test` checks the frontend's
+       it as the reference encoder does in 11 cases; `infernix_qwen4_chat_golden_real_test` checks the frontend's
        own renderer and encoding against the encoder's text and ids in 15.
     2. **Golden test `video_golden_real` on the 35B.** For fixed clips (short, long, odd sizes, variable fps), the
        token ids, grids, timestamps and 3-axis positions must equal `processing_qwen4.py`'s. The tower's merged
@@ -1650,7 +1650,7 @@ Follows `docs/maintainer/op-development.md`:
     line.
   - **Refusals:** without `--ablate`, with a sidecar that has no gate, and with `--lossless`. On the reproducible
     route the decision depends on the request alone.
-- **`tools/ablate` support.** `qwen4_exp` gains:
+- **`tools/ablate` support.** `qwen4` gains:
   - the direction fit at hidden 2,048 over 40 layers and two lanes
   - the gate fit, by the existing method (`docs/ablate-fitting.md`): harmful, harmless and 160 generic instructions,
     bare and under four agent contexts; layer weights from the inverse harmful-minus-harmless gap; thresholds per form
@@ -1665,7 +1665,7 @@ Follows `docs/maintainer/op-development.md`:
 
 ### 15A.3 Status (2026-12-05)
 
-- **Built** (engine `models/qwen4_exp/program/dynamic_ablation.cpp`, shared gate code `models/ablate/gate`):
+- **Built** (engine `models/qwen4/program/dynamic_ablation.cpp`, shared gate code `models/ablate/gate`):
   - The probe reads the turn ends inside the prompt calls that hold them (`ForwardBatch::hidden_columns`), so a stock
     request runs the calls it runs without the option. Exceptions: a call holding more than 64 unread turn ends ends
     after the 64th; an undecided request joins no prefill group or layer walk, and runs a pair call apart only when a
@@ -1682,8 +1682,8 @@ Follows `docs/maintainer/op-development.md`:
   - `tools/ablate` fits the gate for `qwen4_moe_text`: default rows 15-35, not measured.
   - Refused on Flash-Next (its template puts tool results in user messages), with `--lossless`, without `--ablate` and
     without a gate.
-- **Tests**: `infernix_qwen4_exp_dynamic_ablation_test` (host) and `infernix_direction_cut_test`'s lane switch at
-  2,048 (stock columns equal the plain injects' bits, cut columns the cuts'). `infernix_qwen4_exp_dynamic_ablation_real_test`
+- **Tests**: `infernix_qwen4_dynamic_ablation_test` (host) and `infernix_direction_cut_test`'s lane switch at
+  2,048 (stock columns equal the plain injects' bits, cut columns the cuts'). `infernix_qwen4_dynamic_ablation_real_test`
   covers stock and cut requests against the no-sidecar and always-on runs on the reproducible route, beside each
   other, under DFlash2, after a restart with saved scores, with raw and templated requests of the same tokens sharing
   no cached state, and a continued conversation cut at admission by its first turn (sticky). It checks the reported
@@ -1709,7 +1709,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 3 | Lanes 1-8, decision lanes, FIFO ingress with bypass, preemption + Replay, free-cache resume | reuse (Flash-Next Program pieces). 2026-12-04: `preemption`, `free-cache-resume` and the pair rounds (`dflash2-pairs`, `adaptive-speculation`) are request-coupling fast paths; registered for the 35B ahead of a gate by the owner's decision (2026-12-04). Before that, without `free-cache-resume` a resume landed on the prefill-chunk grid, which made every prompt shorter than Flash-Next's 16,384-token chunk unresumable (`media_reask`, `finish_beside_binding`, `prefix_cache`, `resume_cold` failed); resident Qwen4 now defaults to a 4,096-token chunk (prefill +1.7 % at 4K prompts, -2.4 % at 16K, 4 GB of workspace freed) | `engine_preemption_real`, `invariance_real` on the 35B artifact |
 | 4 | Hybrid prefix cache (device / host / SSD tiers, persistence, taps, holds) | reuse, with the PLE conv state and QSA ring in StateImage | `hybrid_prefix_real`, `resume_cold_real` |
 | 5 | CUDA Graphs per (B, T); `--no-cuda-graph` | reuse; `--no-cuda-graph` build (Flash-Next refuses it) | graph-count test; eager run equals graph run |
-| 6 | `--reproducible` | build. 2026-12-04: the forward's decode-width check (`infernix_qwen4_exp_forward_real_test TOKENS --decode-widths`) found the one problem whose route changed arithmetic with the call's width: the GDN input projection Q8 [12288,2048] (Qwen3.6-35B's routes: DecodeR8Direct at one column, split-K MMA at 2-96), which made `startup_capture`, `preemption`, `queued_growth` and the vision contention case leave their solo ids. Decode and verification calls of up to 16 columns now take its column-invariant schedule (the same split-K reduction; only the one-column kernel changes). Verified 2026-12-04 15:02: the decode-width check passes (every width 1-8 bit for bit), and `startup_capture`, `preemption`, `queued_growth` and `vision_lend` pass; the invariant schedule costs nothing (one column 19.04-19.49 us against DecodeR8Direct's 19.58, graph-timed, cold L2; 2-16 columns the same kernels). Every other 35B problem passed (Q8 tables, HC, QSA, router, experts, the trimmed last layer) | `--decode-widths`, `startup_capture_real`, `preemption_real`, `queued_growth_real`, `vision_lend_real` |
+| 6 | `--reproducible` | build. 2026-12-04: the forward's decode-width check (`infernix_qwen4_forward_real_test TOKENS --decode-widths`) found the one problem whose route changed arithmetic with the call's width: the GDN input projection Q8 [12288,2048] (Qwen3.6-35B's routes: DecodeR8Direct at one column, split-K MMA at 2-96), which made `startup_capture`, `preemption`, `queued_growth` and the vision contention case leave their solo ids. Decode and verification calls of up to 16 columns now take its column-invariant schedule (the same split-K reduction; only the one-column kernel changes). Verified 2026-12-04 15:02: the decode-width check passes (every width 1-8 bit for bit), and `startup_capture`, `preemption`, `queued_growth` and `vision_lend` pass; the invariant schedule costs nothing (one column 19.04-19.49 us against DecodeR8Direct's 19.58, graph-timed, cold L2; 2-16 columns the same kernels). Every other 35B problem passed (Q8 tables, HC, QSA, router, experts, the trimmed last layer) | `--decode-widths`, `startup_capture_real`, `preemption_real`, `queued_growth_real`, `vision_lend_real` |
 | 7 | `--lossless` | works (2026-12-04): `lossless_real` (deterministic, width- and selection-invariant scoring) and `lossless_generation_real` (the cache form equals the window form) pass on the screened Dense8; the lossless tile products checked at K 2,048 and 512 against the exact oracle (`infernix_lossless_linear_test`). The default and reproducible routes' KL against it: `quality_35b.ps1` | `lossless_real`, `lossless_generation_real`, `lossless_linear` |
 | 8 | `--logits-dtype`, `--fast-path`, `--no-fast-path` | reuse (registry with the geometry key) | fast-path unit test |
 | 8a | Expert activations by the owner's rule per route class (§9.4; A16 prompts and decode on both artifacts since 2026-12-05). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes, as the reproducible route: exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05; the lossless route keeps its own kernels), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales, in prompt calls since 2026-12-05; decode and verification stay A16). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-05): A16 on both artifacts** (BF16 tensor cores with FP32 sums; the owner moved the bit-exact artifact, then Dense8, whose dense prompt projections take `q8-dual-int8`'s 16-bit limbs). **2026-12-06: both NVFP4 artifacts' prompt experts on three A4 terms** (`expert-a4-residual-3`, registered by the owner's rule: on Dense8 KL 0.019360 against the 16-bit route's 0.019344 from the lossless route, prompts +7.43 % at ~8K tokens, level at ~300; on the bit-exact artifact +7.72 % at ~8K; §9.4; `expert-a4-residual-3h2` an opt-in); the A4 routes take prompt calls only. The two-term FP4 route (`expert-a4-residual`, Dense8's default from 2026-12-04 to 2026-12-05) is `--a8-activations`' on both: on the bit-exact artifact +13.6 % / +12.8 % there with the BF16 tiles of 2026-12-05 (bit-exact default pp4096 18,734-18,741, pp16384 18,240-18,264, +59.8 % / +58.0 % over the runtime-shape mixers); Dense8: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run; 2026-12-05: still 13.9 % / 12.7 % faster than A16's fastest prompt route, BF16 tensor cores, which `--a16-activations` and `--reproducible` now take for prompts: pp4096 +18.2 % and pp16384 +16.5 % over the limbs, indicative). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). **`--expert-a4-activations` built (2026-12-05):** canonical W4A4 at 2048/512 on resident banks, Flash-Next's narrow, one-column and wide kernels templated on the geometry, qualified against the FP64 oracle (§9.4), offered by the launcher as an opt-in; no model-level quality run yet. `--a8-activations` (2026-12-05): both artifacts' experts' prompt calls on two A4 terms, and Dense8's wide Q8 dense projections of prompt calls on int8 tensor cores, one int8 code per value under a power-of-two scale per 32; the experts' int8 W4A8 kernels are not used (qualified at Flash-Next's width only and slower here); the launcher offers it for both artifacts. **Dense prompt projections (2026-12-05): `q8-dual-int8` registered on Dense8** (two int8 limbs per value, a 16-bit fixed point per 32 values on int8 tensor cores; more precise than the BF16 route and prompts +2.4-3.6 %) | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
@@ -1722,8 +1722,8 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
 | 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | built 2026-12-05 (§15A.3): engine port and `tools/ablate` support; a fitted sidecar with a gate is owed (owner) | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
-| 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | reuse (owner, 2026-12-05): Infernix's parser, as for the other Qwen models; `--tolerant-tool-calls on|off` means what it means there, on for this model by default for now. A port of the release's `qwen4_detector.py` read the calls with `off` from 2026-12-04 (never in a release) and is removed: the release's reading is a parity check, its differences listed (serving.md) | `infernix_qwen4_exp_tool_calls_test`: Infernix's parser (strict, tolerant, constrained) against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |
-| 19 | Thinking controls (effort, budgets, preserve, restore, reasoning loop, early-close guidance) | reuse: the compat template renders as the segment encoder does, text and ids, in 15 cases (`infernix_qwen4_exp_chat_golden_real_test`, passing 2026-12-04). It found one defect, fixed: `reasoning_effort: none` raised in Qwen4's template (its efforts are xhigh/high/low/off); the frontend now probes whether a template accepts 'none' and otherwise renders thinking off alone | frontend goldens; `reasoning_loop` test |
+| 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | reuse (owner, 2026-12-05): Infernix's parser, as for the other Qwen models; `--tolerant-tool-calls on|off` means what it means there, on for this model by default for now. A port of the release's `qwen4_detector.py` read the calls with `off` from 2026-12-04 (never in a release) and is removed: the release's reading is a parity check, its differences listed (serving.md) | `infernix_qwen4_tool_calls_test`: Infernix's parser (strict, tolerant, constrained) against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |
+| 19 | Thinking controls (effort, budgets, preserve, restore, reasoning loop, early-close guidance) | reuse: the compat template renders as the segment encoder does, text and ids, in 15 cases (`infernix_qwen4_chat_golden_real_test`, passing 2026-12-04). It found one defect, fixed: `reasoning_effort: none` raised in Qwen4's template (its efforts are xhigh/high/low/off); the frontend now probes whether a template accepts 'none' and otherwise renders thinking off alone | frontend goldens; `reasoning_loop` test |
 | 20 | APIs (chat, responses, messages, decide, score, models, metrics, slots, monitor, SSE details) | reuse | serving schema tests on the 35B |
 | 21 | Causal scoring (`--causal-scoring`, `infernix-perplexity`, `infernix-certify`) | reuse | `score_real` |
 | 22 | Vision (images, video, PDF), `--vision-offload`, media caches | the resident encode window and residency-keyed offload (§15B); video verified against `processing_qwen4.py` | `vision_golden_real`, `video_golden_real` on the 35B; offload on/off bit identity |
@@ -1839,7 +1839,7 @@ All decided 2026-12-04.
 | Run the 35B on the unchanged offloaded mode with every expert cached | the cache cannot hold every expert (`max_frames = layers × experts − 1`) and its per-round residency bookkeeping would run every round (B2 §2) |
 | A separate resident Program (the plan until 2026-12-04) | duplicates ~5,500-6,500 lines of generic Program logic; an explicit resident mode inside the existing Program changes ~450 (§5.1) |
 | `sparse_moe` (Qwen3.6's resident MoE) for the experts | reads only row-split Q4/Q5/Q6/Q8 banks: RadixArk's NVFP4 bits would be requantized; only an `AddResidual` epilogue (no HC injection) |
-| A new model family for the 35B | duplicates mathematics, binding and frontend that `qwen4_exp` already owns |
+| A new model family for the 35B | duplicates mathematics, binding and frontend that `qwen4` already owns |
 | A composed HC route as the first implementation | 3+ kernels a mixer × 81: the largest single speed loss; R7 forbids slow first versions |
 | Gather-to-scratch QSA decode (SGLang SM120) | an extra pass over the selected KV every layer |
 | A VRAM-resident n-gram table | 20.5 GB does not fit beside ~21 GB of weights |
@@ -1850,7 +1850,7 @@ All decided 2026-12-04.
 
 All 27B work waits until the model is released (owner, 2026-12-04). What carries over then:
 
-- the shared `qwen4_exp` model code
+- the shared `qwen4` model code
 - the resident Program (a dense-FFN stage in place of the MoE)
 - every Op templated on H in §9 (re-instantiated at the 27B's widths)
 - the frontend
@@ -1873,6 +1873,6 @@ The 27B-specific findings stay in reports B and C (NInfer's 27B op preparations,
   - **Design docs.** `docs/maintainer/qwen3_8-flash-next-design.md` (§12 n-gram volume and RAM residency, §16.5
     precision boundaries); `docs/maintainer/inkling2_mini-design.md` (§3.2 lessons); `engine-architecture.md`.
   - **Measurements.** `docs/ablate.md` (Qwen3.6-35B 414.01 tok/s) and `docs/performance/qwen3.6-35b-a3b.md`.
-  - **Code.** `tools/convert/official_recipes.py`, `src/models/qwen4_exp/*`, `src/ops/kv_cache/nvfp4_group16_codec.cuh`.
+  - **Code.** `tools/convert/official_recipes.py`, `src/models/qwen4/*`, `src/ops/kv_cache/nvfp4_group16_codec.cuh`.
 - **Research reports.** A, B, B2, C, D, E, E2, F, G in this folder, and the planning arithmetic in the session
   scratchpad (`budget35.py`, `perfmodel35.py`).

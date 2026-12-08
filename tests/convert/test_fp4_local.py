@@ -241,7 +241,7 @@ def test_vision_nvfp4_matrices_convert_word_for_word(tmp_path):
 
     from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_rg16_words, dequantize_nvfp4_mul
     from tools.convert.official_recipes import _fp4_local_vision
-    from tools.convert.qwen4_exp import _Qwen4ExpBuilder
+    from tools.convert.qwen4 import _Qwen4Builder
     from tools.flash_next.verify_artifact import verify_rg16
 
     rng = np.random.default_rng(11)
@@ -274,7 +274,7 @@ def test_vision_nvfp4_matrices_convert_word_for_word(tmp_path):
                         dtype=torch.float64)
     with SafetensorsSource(source_dir) as store:
         model = Model({"text": {"config": {}}, "vision": {"config": {}, "target": "text"}})
-        builder = _Qwen4ExpBuilder(model)
+        builder = _Qwen4Builder(model)
         for leaf, shape in matrices.items():
             builder.add(names[leaf], store, leaf + ".weight", shape, inputs=(names[leaf] + "_input",))
         builder.add("vision/layers/0/mlp/fc1_bias", store, fc1 + ".bias", (48,))

@@ -3022,7 +3022,7 @@ public:
     }
 
     // ---- RAM pressure (Program::start_ram_resize, runtime::expert_offload::RamMonitor) ----
-    // As Qwen3.8-Flash-Next's (qwen4_exp program_impl.h maintain_ram), for the one RAM tier this Program has: the
+    // As Qwen3.8-Flash-Next's (qwen4 program_impl.h maintain_ram), for the one RAM tier this Program has: the
     // prefix cache's Host tier.
     void set_maintenance_waker(std::function<void()> waker) {
         const std::lock_guard<std::mutex> lock(waker_mutex_);

@@ -340,7 +340,7 @@ Attention's key ranges: a call with few CTAs (decode) splits each query's keys i
 CTAs, a pass of partial maxima, a pass of partial int128 sums from the overall maximum, and a combine
 kernel adding them; exact sums make the split invisible in the output.
 
-On Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`; `src/models/qwen4_exp/execution/forward_lossless.cpp`,
+On Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`; `src/models/qwen4/execution/forward_lossless.cpp`,
 TextConfig::lossless) causal scoring takes the same Engine conditions (one call per window, no fast path,
 drafter or vision): Forward's layers run the lossless steps of §2a over the call's own columns. The
 projections take each weight's exact value whatever its format (BF16, Q8 and Q4 row-split, row FP8,

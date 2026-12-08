@@ -145,8 +145,8 @@ private:
 // `cancel_aborts`: cancelling a decoding request releases its lane through Program::abort (Qwen3.5); Qwen3.8-Flash-Next
 // releases it inside the round's commit, so its abort faults are not reached there.
 // `finish_device_work`: the finishing request's Program::finish issues device work a fault can land in (every Qwen3.5
-// engine; a Qwen4Exp engine with offloaded experts, whose finish downloads the expert cache's counters). A resident
-// Qwen4Exp engine on the exact route has none for these prompts (its blocks reached the Host tier at their taps and it
+// engine; a Qwen4 engine with offloaded experts, whose finish downloads the expert cache's counters). A resident
+// Qwen4 engine on the exact route has none for these prompts (its blocks reached the Host tier at their taps and it
 // captures no endpoint), so a fault armed there finds no check to fire at; its outcomes are checked all the same.
 inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t outputs, bool cancel_aborts,
                    bool finish_device_work = true) {

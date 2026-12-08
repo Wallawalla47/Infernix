@@ -383,7 +383,7 @@ int main() {
         failures += check(!refused_for("Qwen4ExpForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
                           "Flash-Next refused --cpu-rates");
         failures += check(!refused_for("Qwen4MoeForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
-                          "the Qwen4Exp start's other architecture (Qwen4-35B-A3B) refused --cpu-rates");
+                          "the Qwen4 start's other architecture (Qwen4-35B-A3B) refused --cpu-rates");
         for (const char* architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Inkling2LoopForCausalLM"}) {
             failures += check(refused_for(architecture, {"infernix-serve", "model.ninfer", "--cpu-rates", "saved"}),
                               (std::string(architecture) + " accepted --cpu-rates, which it never reads").c_str());

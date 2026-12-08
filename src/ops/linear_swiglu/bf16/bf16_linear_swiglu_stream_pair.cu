@@ -1,4 +1,4 @@
-// Register-streamed BF16 LinearSwiGLU for small T: the shared expert of a bit-exact Qwen4Exp artifact (the checkpoints
+// Register-streamed BF16 LinearSwiGLU for small T: the shared expert of a bit-exact Qwen4 artifact (the checkpoints
 // store it BF16): Qwen3.8-Flash-Next's gate/up [1280, 2560] -> [640] and Qwen4-35B-A3B's [1024, 2048] -> [512]. The BF16 twin of the Q8 stream-pair
 // route: a warp owns output row i, loads every chunk of gate row i and up row M + i into registers
 // before reading x, computes both dot products in the lane-chunk order (lane l owns k = 8l + 256m,

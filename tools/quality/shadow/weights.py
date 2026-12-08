@@ -171,7 +171,7 @@ def _putter(w: Weights, out: dict):
     return put
 
 
-def qwen4_exp_layer(w: Weights, i: int) -> dict[str, tuple[torch.Tensor, torch.dtype]]:
+def qwen4_layer(w: Weights, i: int) -> dict[str, tuple[torch.Tensor, torch.dtype]]:
     """A Qwen3.8-Flash-Next decoder layer's parameters by their transformers names (Qwen4ExpTextDecoderLayer),
     except the routed experts (read per expert: Weights.expert_bank) and the n-gram table (the volume)."""
     c = w.config

@@ -142,11 +142,11 @@ def test_the_committed_122b_table_is_empty_or_valid():
 
 def test_the_committed_35b_table_is_valid_and_names_its_reader():
     # read_table refuses a row that is not a permutation of the layer's experts.
-    table = co.REPOSITORY / 'src' / 'models' / 'qwen4_exp' / 'program' / 'calibrated_order_35b.inc'
+    table = co.REPOSITORY / 'src' / 'models' / 'qwen4' / 'program' / 'calibrated_order_35b.inc'
     shape, order = co.read_table(table)
     assert shape == (40, 256, 8) and order.shape == (40, 256)
-    assert '// models/qwen4_exp/program/calibrated_order.h (do not edit' in table.read_text(encoding='utf-8')
-    assert co.reader_of(table) == 'models/qwen4_exp/program/calibrated_order.h'
+    assert '// models/qwen4/program/calibrated_order.h (do not edit' in table.read_text(encoding='utf-8')
+    assert co.reader_of(table) == 'models/qwen4/program/calibrated_order.h'
     assert co.reader_of(co.TABLE_122B) == 'models/qwen3_5/program/calibrated_order.h'
 
 
