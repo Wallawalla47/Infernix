@@ -163,7 +163,9 @@ enum class FastPath : std::uint8_t {
     ExpertA4Residual,
     // The more precise form of expert-a4-residual: three NVFP4 terms per x and h row instead of two,
     // about a quarter of the two-term activation error for roughly a quarter of its prefill gain. It
-    // takes precedence where both are selected.
+    // takes precedence where both are selected. Inkling 2 (with --a16-activations): its NVFP4 layers'
+    // prompt experts take each column's BF16 x and h as three NVFP4 terms with that row's own scale
+    // (request-invariant) instead of BF16 tensor-core inputs; its MXFP8 layers keep W8A16.
     ExpertA4Residual3,
     // Qwen4-35B-A3B's prompt experts between the two: expert-a4-residual-3's three NVFP4 terms per x row
     // with two per h row (the down GEMM's third term and its encode go). An opt-in candidate, registered

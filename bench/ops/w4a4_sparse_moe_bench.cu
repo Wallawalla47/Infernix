@@ -14,6 +14,10 @@
 //                                  [--activation checkpoint|a8]   (NVFP4: the checkpoint's A4 rows, or --a8-activations':
 //                                  A8 rows (moe_encode_a8 of the columns' x) and h, or with --part prompt the BF16 x; its
 //                                  --part experts takes at most 128 tokens)
+//                                  [--period P]   (column t's x is column (t mod P)'s: concentrated routing, as repeated contexts give)
+//                                  [--activation a16]   (the BF16 x: NVFP4 with --part prompt, the BF16 tensor-core route;
+//                                  MXFP8 W8A16, --part experts or prompt)
+//                                  [--activation a4r3]   (--part prompt: the BF16 x as A4R3's three-term rows)
 //
 // Per T: the median and minimum call time, the distinct experts the call reads and their record bytes, and the
 // effective bandwidth over those bytes (the floor a weight-streaming kernel approaches).
@@ -74,6 +78,7 @@ int main(int argc, char** argv) {
     bool a8 = false;
     std::vector<int> tokens = {1, 2, 4, 8, 16, 32};
     int repeat = 20, warmup = 3;
+    int period = 0; // --period P: column t's x is column (t mod P)'s (P distinct columns: jobs of T / P entries and more)
     std::string part = "all"; // all | route | experts | single (moe_single: T = 1)
     bool warm = false;        // --warm: no L2 flush between replays (with --layers 1 the bank stays in L2)
     int layers = 8;            // layer calls a graph (each its own bank: cold weights, as consecutive visits)
@@ -89,6 +94,7 @@ int main(int argc, char** argv) {
         else if (arg == "--warmup" && i + 1 < argc) { warmup = std::atoi(argv[++i]); }
         else if (arg == "--part" && i + 1 < argc) { part = argv[++i]; }
         else if (arg == "--warm") { warm = true; }
+        else if (arg == "--period" && i + 1 < argc) { period = std::max(1, std::atoi(argv[++i])); }
         else if (arg == "--layers" && i + 1 < argc) { layers = std::max(1, std::atoi(argv[++i])); }
         else if (arg == "--core" && i + 1 < argc) {
             core = std::string(argv[++i]) == "exact" ? moe::Nvfp4Core::Exact : moe::Nvfp4Core::Native;
@@ -97,7 +103,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--warm-down") {
             warm_down = true;
         } else if (arg == "--activation" && i + 1 < argc) {
-            activation = std::string(argv[++i]) == "a8" ? moe::ExpertActivation::A8 : moe::ExpertActivation::Checkpoint;
+            const std::string name = argv[++i];
+            activation = name == "a8" ? moe::ExpertActivation::A8 : name == "a16" ? moe::ExpertActivation::A16
+                       : name == "a4r3" ? moe::ExpertActivation::A4R3 : moe::ExpertActivation::Checkpoint;
         } else {
             std::fprintf(stderr, "usage: %s [--format nvfp4|mxfp8] [--tokens 1,2,4] [--repeat N] [--warmup N]\n", argv[0]);
             return 2;
@@ -107,9 +115,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--warm-experts needs --layers 1 and no --warm\n");
         return 2;
     }
-    const bool act8 = activation == moe::ExpertActivation::A8;
+    const bool act8  = activation == moe::ExpertActivation::A8;
+    const bool act16 = activation == moe::ExpertActivation::A16;
+    const bool a4r3  = activation == moe::ExpertActivation::A4R3;
+    if (a4r3 && part != "prompt") {
+        std::fprintf(stderr, "--activation a4r3: --part prompt (the 16-bit prompts' three-term experts)\n");
+        return 2;
+    }
     if (act8 && a8) {
         std::fprintf(stderr, "--activation a8 is for NVFP4 banks\n");
+        return 2;
+    }
+    if (act16 && !a8 && part != "prompt" && part != "experts" && part != "single") {
+        std::fprintf(stderr, "--activation a16 on NVFP4 banks: --part experts or single (the narrow BF16 kernels) or prompt (the grouped GEMM)\n");
         return 2;
     }
     const int unit = a8 ? 528 : 144, block = a8 ? 32 : 16;
@@ -186,12 +204,13 @@ int main(int argc, char** argv) {
     bank.hidden        = H;
     bank.intermediate  = I;
     std::printf("w4a4_sparse_moe %s%s, record %.2f MB, %s, per layer of %d in one CUDA graph (own banks: cold weights)\n",
-                a8 ? "MXFP8" : "NVFP4", act8 ? " A8" : "", record / 1e6, part.c_str(), layers);
+                a8 ? "MXFP8" : "NVFP4", act8 ? " A8" : act16 ? " A16" : a4r3 ? " A4R3" : "", record / 1e6, part.c_str(), layers);
     for (const int T : tokens) {
         std::vector<std::uint16_t> x(std::size_t(T) * H);
         std::vector<float> xf(std::size_t(T) * H);
         for (std::size_t i = 0; i < x.size(); ++i) {
-            x[i]  = canon::f32_to_bf16_rn(normal(rng));
+            const std::size_t t = i / H;
+            x[i]  = period > 0 && t >= static_cast<std::size_t>(period) ? x[(t % period) * H + i % H] : canon::f32_to_bf16_rn(normal(rng));
             xf[i] = canon::bf16_to_f32(x[i]);
         }
         const int row_bytes = moe::row_bytes(bank.format, H);
@@ -254,6 +273,18 @@ int main(int argc, char** argv) {
             act.amax       = nullptr;
             act.x16        = d_x;
             act.activation = moe::ExpertActivation::A8;
+        }
+        if (act16) { // the columns' BF16 x alone (NVFP4: the BF16 route; MXFP8: W8A16)
+            act.rows       = nullptr;
+            act.amax       = nullptr;
+            act.x16        = d_x;
+            act.activation = moe::ExpertActivation::A16;
+        }
+        if (a4r3) { // the columns' BF16 x as three-term rows (NVFP4; MXFP8 layers run A16's W8A16)
+            act.rows       = nullptr;
+            act.amax       = nullptr;
+            act.x16        = d_x;
+            act.activation = moe::ExpertActivation::A4R3;
         }
         check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "capture");
         for (int l = 0; l < layers; ++l) {

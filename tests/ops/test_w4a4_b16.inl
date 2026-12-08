@@ -10,8 +10,9 @@
 //   - a column alone gives the bits it gets in the 300-column call (jobs of 300 entries: several tiles, a partial last one)
 //     and, for sampled columns, in a 4,096-column call; a repeated call the same; a non-finite column changes no other
 //     column's output, and its own outputs are not finite;
-//   - the root mean squared error of the outputs against FP64 is at most 1.1 x that of the narrow route's exact A16 limbs
-//     on the same calls (1 to 128 columns).
+//   - the root mean squared error of the outputs against the FP64 expert (FP64 gate/up, h and down from the BF16 x) is at
+//     most 1.1 x that of the exact 21-bit W4A16 arithmetic (oracle_a16) on the same calls (1 to 128 columns). (Until
+//     2026-12-06 the reference was the narrow route's limb kernels, which computed that arithmetic; they are gone.)
 
 __global__ void b16_weights_probe(const std::uint32_t* codes, const std::uint32_t* words, std::uint32_t* out, int n) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -121,7 +122,7 @@ void b16_case() {
         return canon::e2m1_x2(m.code[std::size_t(r) * m.k + k]) / 2.0 * canon::e4m3_value(m.scale[std::size_t(r) * (m.k / 16) + k / 16]);
     };
     double worst_h = 0, worst_y = 0;
-    double err_b16 = 0, err_limbs = 0, scale_y = 0;
+    double err_b16 = 0, err_exact = 0, scale_y = 0;
     const auto columns_alone = [&](const Call& wide, const std::vector<std::uint16_t>& out, std::initializer_list<int> ts) {
         int differ = 0;
         for (const int t : ts) {
@@ -142,8 +143,7 @@ void b16_case() {
         const B16Result got   = run_b16(b, db, call, workspace, kCapacity);
         const B16Result again = run_b16(b, db, call, workspace, kCapacity);
         repeat_differ += got.out != again.out ? 1 : 0;
-        const bool narrow = columns <= moe::kMaxColumns; // the limb route's widths
-        const Result lim  = narrow ? run(b, db, call, workspace, kCapacity, true) : Result{};
+        const bool narrow = columns <= moe::kMaxColumns; // the widths of the error comparison
         const int entries = columns * K, step = columns >= 128 ? 16 : columns >= 32 ? 8 : 1;
         for (int p = 0; p < entries; p += step) {
             const int entry = got.entries[p], t = entry / K, e = call.experts[entry];
@@ -166,26 +166,26 @@ void b16_case() {
             }
             const std::uint16_t* hk = got.h.data() + std::size_t(p) * I;
             for (int i = 0; i < I; ++i) { worst_h = std::max(worst_h, std::fabs(canon::bf16_to_f32(hk[i]) - h64[i]) / h_max); }
+            const std::vector<std::uint16_t> exact =
+                narrow ? oracle_a16(b, cache_gu[e], cache_dn[e], e, encode_a16(call.x[t]), call.gamma[entry]) : std::vector<std::uint16_t>{};
             for (int r = 0; r < H; ++r) {
-                double y = 0, mag = 0, yl = 0;
+                double y = 0, mag = 0, y_full = 0;
                 for (int k = 0; k < I; ++k) {
                     const double w = weight(cache_dn[e], r, k) * md;
                     const double q = w * canon::bf16_to_f32(hk[k]);
                     y += q;
                     mag += std::fabs(q);
+                    y_full += w * h64[k];
                 }
-                // FP64 y over the limb route's own h too (its outputs' reference), for the error comparison (its h rows by entry).
-                const std::uint16_t* hl = narrow ? lim.h.data() + std::size_t(entry) * I : nullptr;
-                for (int k = 0; narrow && k < I; ++k) { yl += weight(cache_dn[e], r, k) * md * canon::bf16_to_f32(hl[k]); }
                 const double half_ulp = y == 0.0 ? 0.0 : std::ldexp(1.0, std::ilogb(y) - 8);
                 const double bound    = half_ulp + (I / 16 + 5) * std::ldexp(mag, -23);
                 const double out_b    = canon::bf16_to_f32(got.out[std::size_t(entry) * H + r]);
                 worst_y = std::max(worst_y, bound == 0.0 ? (out_b == 0.0 ? 0.0 : 1e9) : std::fabs(out_b - y) / bound);
                 if (narrow) {
-                    const double out_l = canon::bf16_to_f32(lim.out[std::size_t(entry) * H + r]);
-                    err_b16 += (out_b - y) * (out_b - y);
-                    err_limbs += (out_l - yl) * (out_l - yl);
-                    scale_y += y * y;
+                    const double out_e = canon::bf16_to_f32(exact[r]);
+                    err_b16 += (out_b - y_full) * (out_b - y_full);
+                    err_exact += (out_e - y_full) * (out_e - y_full);
+                    scale_y += y_full * y_full;
                 }
             }
         }
@@ -215,16 +215,16 @@ void b16_case() {
         repeat_differ += got.out != again.out ? 1 : 0;
         alone_differ += columns_alone(big, got.out, {0, 1000, 2047, 4095});
     }
-    const double rms_b16 = std::sqrt(err_b16 / std::max(scale_y, 1e-300)), rms_limbs = std::sqrt(err_limbs / std::max(scale_y, 1e-300));
+    const double rms_b16 = std::sqrt(err_b16 / std::max(scale_y, 1e-300)), rms_exact = std::sqrt(err_exact / std::max(scale_y, 1e-300));
     std::printf("B16 NVFP4: h vs FP64 worst %.3e (criterion 2^-6 = %.3e); outputs vs FP64 over the kernel's h worst %.3f of the "
-                "bound (criterion 1); relative rms error of the outputs %.3e against the limb route's %.3e (criterion 1.1x)\n",
-                worst_h, std::ldexp(1.0, -6), worst_y, rms_b16, rms_limbs);
+                "bound (criterion 1); relative rms error of the outputs %.3e against the exact W4A16 arithmetic's %.3e (criterion 1.1x)\n",
+                worst_h, std::ldexp(1.0, -6), worst_y, rms_b16, rms_exact);
     std::printf("B16 NVFP4: %d outputs of columns alone differ (300 and 4,096-column calls), %d repeated calls differ, %d outputs of "
                 "other columns differ beside a non-finite one\n",
                 alone_differ, repeat_differ, isolation_differ);
     check(worst_h <= std::ldexp(1.0, -6), "B16: h is further from FP64 than its criterion");
     check(worst_y <= 1.0, "B16: an output is outside its bound");
-    check(rms_b16 <= 1.1 * rms_limbs, "B16: the outputs' error exceeds the limb route's");
+    check(rms_b16 <= 1.1 * rms_exact, "B16: the outputs' error exceeds the exact W4A16 arithmetic's");
     check(alone_differ == 0, "B16: a column alone differs from the column in a wider call");
     check(repeat_differ == 0, "B16: a repeated call differs");
     check(isolation_differ == 0, "B16: a non-finite column changes another column");

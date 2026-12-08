@@ -14,7 +14,6 @@
 #include "ops/common/four_over_six.cuh"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/inkling2/column.cuh"
-#include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
 #include "ops/inkling2/visit_math.h"
 
 #include <cuda_runtime.h>
@@ -30,7 +29,6 @@ namespace infernix::ops::inkling2 {
 namespace {
 
 namespace moe = infernix::ops::w4a4_moe;
-namespace a16 = infernix::ops::offloaded_moe::wide;
 
 constexpr int kThreads  = kGroups;
 constexpr unsigned kAll = 0xFFFFFFFFU;
@@ -657,28 +655,6 @@ __device__ __forceinline__ void quantize_row(const float (&v)[8], const ExpertRo
     const int g = static_cast<int>(threadIdx.x);
     if (rows.a8) {
         a8_row8(v, rows.rows + static_cast<std::size_t>(t) * moe::kA8XRowBytes);
-        return;
-    }
-    if (rows.emax != nullptr) {
-        // A16: the row's exponent from its largest BF16 magnitude bits (a NaN's bits exceed every finite one's), then a
-        // block's two halves on a thread pair (store_a16_half: store_a16_block's bytes).
-        std::uint16_t bits[8];
-        unsigned key = 0;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            bits[j] = canon::f32_to_bf16_rn(v[j]);
-            key     = max(key, static_cast<unsigned>(bits[j] & 0x7FFFU));
-        }
-        key = __reduce_max_sync(kAll, key);
-        auto& keys = reinterpret_cast<unsigned (&)[kWarpsH]>(scratch);
-        if ((g & 31) == 0) { keys[g / 32] = key; }
-        __syncthreads();
-        unsigned all = 0;
-#pragma unroll
-        for (int w = 0; w < kWarpsH; ++w) { all = max(all, keys[w]); }
-        const int e = a16::a16_emax(all);
-        a16::store_a16_half(rows.rows + static_cast<std::size_t>(t) * moe::kA16XRowBytes, g / 2, g & 1, bits, e);
-        if (g == 0) { rows.emax[t] = e; }
         return;
     }
     float a     = 0.0F;
@@ -1379,13 +1355,12 @@ void check_blocks(const Blocks& blocks, const char* op) {
     }
 }
 
-// The experts' rows: checkpoint rows (NVFP4 with its amax) or, with emax, NVFP4 A16 limb rows, or NVFP4 A8 rows.
+// The experts' rows: checkpoint rows (NVFP4 with its amax) or NVFP4 A8 rows.
 void check_rows(const ExpertRows& rows, const char* op) {
     if (rows.rows == nullptr || reinterpret_cast<std::uintptr_t>(rows.rows) % 8 != 0 ||
-        (rows.format == moe::ExpertFormat::Nvfp4FourOverSix && rows.amax == nullptr && rows.emax == nullptr && !rows.a8) ||
-        (rows.emax != nullptr && rows.format != moe::ExpertFormat::Nvfp4FourOverSix) ||
-        (rows.a8 && (rows.format != moe::ExpertFormat::Nvfp4FourOverSix || rows.emax != nullptr))) {
-        throw std::invalid_argument(std::string(op) + ": the experts' rows (and NVFP4's amax, or A16's exponents) are needed");
+        (rows.format == moe::ExpertFormat::Nvfp4FourOverSix && rows.amax == nullptr && !rows.a8) ||
+        (rows.a8 && rows.format != moe::ExpertFormat::Nvfp4FourOverSix)) {
+        throw std::invalid_argument(std::string(op) + ": the experts' rows (and NVFP4's amax) are needed");
     }
 }
 
@@ -1533,7 +1508,7 @@ bool check_mlp_entry(const MlpEntryArgs& a) {
         return true;
     }
     if (a.norm == nullptr || a.x == nullptr) { throw std::invalid_argument("inkling2 mlp_entry: norm and x"); }
-    if (a.rows.rows != nullptr) { check_rows(a.rows, op); } // none: an MXFP8 layer under --a16-activations
+    if (a.rows.rows != nullptr) { check_rows(a.rows, op); } // none: --a16-activations (the experts read x)
     return false;
 }
 

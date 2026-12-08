@@ -298,18 +298,20 @@ seeds, their range in brackets:
 
 ## Routes and precision
 
-By default Infernix computes the model in the arithmetic it was trained with: the NVFP4 experts on
+By default Infernix computes prompts in the arithmetic the model was trained with: the NVFP4 experts on
 4-bit activations with the checkpoint's four-over-six rule, the MXFP8 experts on 8-bit activations,
-and everything else in BF16 or FP32.
+and everything else in BF16 or FP32. Decode and verification run the routed experts on 16-bit activations
+on every route but `--lossless`: the exact NVFP4 weights in BF16 on tensor cores with FP32 sums, and the
+MXFP8 layers' E4M3 weights widened exactly to BF16 (W8A16).
 
 | Option | What it does | Output |
 |---|---|---|
-| (default) | the checkpoint's arithmetic | the reference for speed claims |
+| (default) | prompts in the checkpoint's arithmetic; decode and verification on 16-bit expert activations | the reference for speed claims |
 | `--reproducible` | the reproducible route. It refuses the two approximate options below and accepts `--a16-activations` and every KV format | deterministic and request-invariant |
 | `--lossless` | every operation correctly rounded; a lane at a time. Text, `--kv-dtype bf16`, no drafter; refuses `--vision`, `--q8-weights` and `--a16-activations`. Much slower ([definition](maintainer/lossless-route.md)) | depends only on the request and the artifact |
-| `--a16-activations` | the routed experts on 16-bit activations. Prompts read about a third slower than the default's | changes the output; the default is recommended |
+| `--a16-activations` | the routed experts' prompts at 16-bit precision too, as decode runs them: the NVFP4 layers on three 4-bit terms a value by default (`expert-a4-residual-3`, below), the MXFP8 layers W8A16. Prompts read 14-22 % slower than the default's (about a third slower with `--reproducible`, which keeps BF16 inputs) | changes the output; the default is recommended |
 | `--q8-weights` | **approximate**: the attention projections and output head become 8-bit weights at load, leaving about 770 MiB more VRAM for the KV cache. Their activations stay 16-bit and the experts are unchanged | changes the output |
-| `--a8-activations` | **approximate**: includes `--q8-weights`, and runs the NVFP4 experts, attention projections and head on 8-bit activations (the NVFP4 experts on sums of two 4-bit values in prompts). The MXFP8 experts keep their 8-bit arithmetic; the message gates and router stay 16-bit | changes the output |
+| `--a8-activations` | **approximate**: includes `--q8-weights`, and runs prompts' NVFP4 experts, attention projections and head on 8-bit activations (the NVFP4 experts on sums of two 4-bit values). The MXFP8 experts keep their 8-bit arithmetic; the message gates and router stay 16-bit; decode and verification keep 16-bit activations | changes the output |
 
 Measured quality of the two approximate options (perplexity quick set, 291,842 tokens, BF16 KV; lower perplexity means
 the model predicted the text better):
@@ -333,6 +335,24 @@ Two fast paths change prompt arithmetic. With `--kv-dtype int8` the first is on 
 | `--fast-path prompt-pv16` | attention's output sums in prompts accumulated in FP16 per 64 keys | prompts −5.3 % after 32K positions; perplexity +0.061 % [+0.015, +0.113] at 32K contexts measured with it alone |
 
 Both together: −12.6 % after 32K positions (64K prompt 14,695 → 16,707 tok/s, 8K 20,096 → 20,805), perplexity +0.026 % [−0.023, +0.078].
+
+With `--a16-activations` a third fast path is on by default (since 2026-12-08; `--reproducible` and
+`--no-fast-path expert-a4-residual-3` leave it out). `expert-a4-residual-3` gives the NVFP4 layers' prompt experts each
+column's BF16 x and h as three 4-bit (NVFP4) terms, each holding what the ones before it left over, with that row's own
+scale, on the FP4 tensor cores. A value's error is about 0.08 % rms, under BF16 rounding's 0.17 %. The MXFP8 layers keep
+W8A16. It is request-invariant, so a prompt's output does not depend on other requests. Measured (RTX 5090, INT8 KV,
+the forward real test's profiled prompt call, mean of two runs, 2026-12-08; the last column from a later run of the
+same harness, whose shared reference arm matched the first within 0.6 %):
+
+| Prompt call | default (4-bit codes) | 16-bit inputs | `expert-a4-residual-3` |
+|---|---:|---:|---:|
+| 1,024 tokens from 0 | 53.1 ms | 84.3 ms | 67.8 ms |
+| 4,096 tokens from 0 | 168.4 ms | 275.8 ms | 215.8 ms |
+| 4,096 tokens after 32,768 | 263.2 ms | 370.3 ms | 307.0 ms |
+
+Quality, paired against the 16-bit inputs on the [quality](quality.md#inkling-2-mini) page's 611 chunks: mean KLD
+−0.000139 [−0.000226, −0.000058], slightly closer to the exact model. Perplexity and top-1 agreement do not
+distinguish the two.
 
 `--reproducible` and `--lossless` refuse `--q8-weights` and `--a8-activations`, and
 `--a8-activations` excludes `--a16-activations`. Published speeds for this model are default-route

@@ -19,7 +19,9 @@
 //
 // A16: the NVFP4 layers' experts run on BF16 activations (b16.cu) and the MXFP8 layers on this file's grouped W8A16 GEMM
 // (mx_a16_math.cuh's block arithmetic: the narrow route's bits). A8: the NVFP4 layers' experts run on two-term FP4 rows of the BF16 x
-// and h (below, the block-scaled GEMM over two A4 terms an element), the MXFP8 layers the checkpoint's.
+// and h (below, the block-scaled GEMM over two A4 terms an element), the MXFP8 layers the checkpoint's. A4R3 (the 16-bit-class
+// fast path of 16-bit prompts): the NVFP4 layers on three-term rows (the same GEMM over three terms an element), the MXFP8 layers
+// A16's W8A16.
 
 #include "infernix/ops/w4a4_sparse_moe.h"
 
@@ -42,6 +44,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace infernix::ops::w4a4_moe {
 namespace {
@@ -358,24 +361,26 @@ __global__ void __launch_bounds__(kHWarps * 32, 3) quantize_h_kernel(Workspace w
 // ---------------------------------------------------------------------------- two-term rows (A8, NVFP4 layers)
 //
 // The prompt route's A8 arithmetic: x and h as sums of two FP4 terms (Flash-Next's A4 residual, quantize_nvfp4_terms_k16): a row's values times
-// d = fl32(kTermsUnit / amax), each 16-element block as two NVFP4 blocks, the second encoding what the first left:
+// d = fl32(kTermsUnit / amax), each 16-element block as two NVFP4 blocks, the second encoding what the first left (A4R3: three, the
+// third encoding what the second left; canon::a4r_block_terms' rule):
 //   s_t = e4m3(fl32(max_j |rem_j| * fl32(1/6))), k_t = fl32(1 / s_t) (0 for a zero scale word),
 //   c_t,j = e2m1(fl32(rem_j * k_t)), rem_j <- fma(-c_t,j, s_t, rem_j)
 // so a value is (s_1 c_1 + s_2 c_2) amax / kTermsUnit. On Gaussian, Laplace and Student-t rows the two terms' rms error is 0.85 % of
 // the row (one four-over-six term 8 %, int8 codes a 32-element slice 0.5-0.7 %).
-constexpr int kTerms     = 2;
 constexpr int kTermsUnit = 2688; // 6 x 448: every first scale is finite
 
+template <int Terms>
 struct TermBlock {
-    uint2 code[kTerms];
-    std::uint8_t scale[kTerms];
+    uint2 code[Terms];
+    std::uint8_t scale[Terms];
 };
 
 // `rem`: a block's values times d (clobbered). plane_codes' byte order.
-__device__ __forceinline__ TermBlock two_terms(float (&rem)[16]) {
-    TermBlock out;
+template <int Terms>
+__device__ __forceinline__ TermBlock<Terms> block_terms(float (&rem)[16]) {
+    TermBlock<Terms> out;
 #pragma unroll
-    for (int t = 0; t < kTerms; ++t) {
+    for (int t = 0; t < Terms; ++t) {
         float m = 0.0F;
 #pragma unroll
         for (int j = 0; j < 16; ++j) { m = fmaxf(m, fabsf(rem[j])); }
@@ -390,7 +395,7 @@ __device__ __forceinline__ TermBlock two_terms(float (&rem)[16]) {
                 const int a = 8 * half + j, b = a + 4;
                 const unsigned pair = canon::e2m1_pair(canon::mul_rn(rem[a], k), canon::mul_rn(rem[b], k));
                 w[half] |= pair << (8 * j);
-                if (t + 1 < kTerms) {
+                if (t + 1 < Terms) {
                     rem[a] = __fmaf_rn(-canon::e2m1_signed_value(pair & 0xFU), s, rem[a]);
                     rem[b] = __fmaf_rn(-canon::e2m1_signed_value(pair >> 4), s, rem[b]);
                 }
@@ -444,7 +449,7 @@ __global__ void __launch_bounds__(kGatherThreads) term_slots_kernel(Workspace ws
 // The row's amax and its blocks' terms (a block a thread): PerEntry false: a CTA a token, stored into the plane rows of the token's entries
 // (ws.slots); PerEntry: a CTA an entry in dispatch order, each computing its column's row itself (a narrow call's: no slot map).
 constexpr int kXTermThreads = 160; // 144 blocks, whole warps
-template <bool PerEntry>
+template <bool PerEntry, int Terms>
 __global__ void __launch_bounds__(kXTermThreads) x_terms_kernel(const std::uint16_t* __restrict__ x, Workspace ws) {
     constexpr int kBlocks = kHidden / 16;
     __shared__ std::uint32_t maxima[kXTermThreads / 32];
@@ -471,14 +476,14 @@ __global__ void __launch_bounds__(kXTermThreads) x_terms_kernel(const std::uint1
     if (b >= kBlocks) { return; }
     float v[16];
     scaled_block(w, d, v);
-    const TermBlock q  = two_terms(v);
-    const int position = wide::plane_block(b);
+    const TermBlock<Terms> q = block_terms<Terms>(v);
+    const int position       = wide::plane_block(b);
 #pragma unroll 1
     for (int slot = 0; slot < (PerEntry ? 1 : kTopK); ++slot) {
         const int p       = PerEntry ? static_cast<int>(blockIdx.x) : ws.slots[t * kTopK + slot];
-        std::uint8_t* dst = ws.x_plane + static_cast<std::size_t>(p) * (kTerms * kPromptXRowBytes);
+        std::uint8_t* dst = ws.x_plane + static_cast<std::size_t>(p) * (Terms * kPromptXRowBytes);
 #pragma unroll
-        for (int term = 0; term < kTerms; ++term) {
+        for (int term = 0; term < Terms; ++term) {
             *reinterpret_cast<uint2*>(dst + term * kPromptXRowBytes + 8 * position) = q.code[term];
             dst[term * kPromptXRowBytes + kXCodeBytes + position]                   = q.scale[term];
         }
@@ -486,6 +491,7 @@ __global__ void __launch_bounds__(kXTermThreads) x_terms_kernel(const std::uint1
 }
 
 // A warp per dispatched entry: its BF16 h row's amax and its blocks' terms into the h plane (quantize_h_kernel's two passes).
+template <int Terms>
 __global__ void __launch_bounds__(kHWarps * 32, 3) h_terms_kernel(Workspace ws, int entries) {
     constexpr int kBlocks = kInter / 16; // 72
     const int lane = static_cast<int>(threadIdx.x) % 32;
@@ -505,7 +511,7 @@ __global__ void __launch_bounds__(kHWarps * 32, 3) h_terms_kernel(Workspace ws, 
 #pragma unroll
     for (int o = 16; o >= 1; o /= 2) { mag = max(mag, __shfl_xor_sync(0xFFFFFFFFU, mag, o)); }
     const float d     = terms_multiplier(mag);
-    std::uint8_t* dst = ws.h_plane + static_cast<std::size_t>(p) * (kTerms * kPromptHRowBytes);
+    std::uint8_t* dst = ws.h_plane + static_cast<std::size_t>(p) * (Terms * kPromptHRowBytes);
 #pragma unroll 1
     for (int i = 0; i < 3; ++i) {
         const int b = lane + 32 * i;
@@ -514,10 +520,10 @@ __global__ void __launch_bounds__(kHWarps * 32, 3) h_terms_kernel(Workspace ws, 
         float v[16];
         block_words(row + 16 * b, w);
         scaled_block(w, d, v);
-        const TermBlock q  = two_terms(v);
-        const int position = wide::plane_block(b);
+        const TermBlock<Terms> q = block_terms<Terms>(v);
+        const int position       = wide::plane_block(b);
 #pragma unroll
-        for (int term = 0; term < kTerms; ++term) {
+        for (int term = 0; term < Terms; ++term) {
             *reinterpret_cast<uint2*>(dst + term * kPromptHRowBytes + 8 * position) = q.code[term];
             dst[term * kPromptHRowBytes + kHCodeBytes + position]                   = q.scale[term];
         }
@@ -1137,9 +1143,13 @@ wide::Descriptors make_descriptors(const Workspace& ws) {
     };
     x_maps(0, d.x_codes, d.x_scales);
     h_maps(0, d.h_codes, d.h_scales);
-    if constexpr (S::kTerms == 2) {
+    if constexpr (S::kTerms >= 2) {
         x_maps(1, d.x2_codes, d.x2_scales);
         h_maps(1, d.h2_codes, d.h2_scales);
+    }
+    if constexpr (S::kTerms >= 3) {
+        x_maps(2, d.x3_codes, d.x3_scales);
+        h_maps(2, d.h3_codes, d.h3_scales);
     }
     return d;
 }
@@ -1212,28 +1222,75 @@ void grouped_experts(const float* x_amax, const Routing& routing, const Bank& ba
 // the same bits).
 constexpr int kNarrowTermColumns = 128;
 
-// An NVFP4 bank's experts on two-term rows of the BF16 x (A8).
+// Three terms' 16-column tiles in three stages: ScheduleTermsNarrow's four are 52,224 bytes a CTA, past the two CTAs an SM its static
+// tiles are planned for (two of 39,168 fit). The same MMA sequence, so the same bits.
+struct ScheduleTermsNarrow3 : wide::ScheduleTermsNarrow<3> {
+    static constexpr int kStages = 3;
+};
+template <int Terms>
+using NarrowTerms = std::conditional_t<Terms == 3, ScheduleTermsNarrow3, wide::ScheduleTermsNarrow<Terms>>;
+
+// Three-term calls of more than 128 columns run ScheduleResidual<3, G> (Schedule's scales from the units, static tiles: 50,176
+// bytes a CTA, two CTAs an SM), not the two-term calls' ScheduleTerms (its scale table and dynamic tiles are 52,368 bytes at
+// three terms: one CTA an SM). Every output's MMA sequence is Schedule's in both, so the bits are equal; RTX 5090, 2026-12-08,
+// Inkling 2 Mini prefill calls: equal at 64 and 128 columns, the experts 117.8 against 123.9 ms at 4,096 (36.4 against 39.3
+// at 1,024; the call -2.4 % / -3.4 %).
+template <int Terms>
+using WideTerms = std::conditional_t<Terms == 3, wide::ScheduleResidual<3, G>, wide::ScheduleTerms<Terms>>;
+
+// ScheduleWideTall with Terms A4 terms an element: 128-column tiles over 192 rows, the producer's scale table, dynamic tiles, two
+// stages (three terms: 44,544 bytes a stage, 93,328 a CTA, one CTA an SM). Every output's MMA sequence is Schedule's.
+template <int Terms>
+struct ScheduleWideTallTerms : wide::ScheduleWideTall {
+    static constexpr int kTerms  = Terms;
+    static constexpr int kStages = 2;
+    static constexpr std::uint32_t kStageBytes =
+        kTerms * (kBlockTokens * kCodeRowBytes + kBlockTokens * kScaleWordsPerRow * 4) + kRowGroups * kUnitRunBytes;
+};
+static_assert(wide::shared_bytes_of<ScheduleWideTallTerms<3>>() <= 99 * 1024, "sm_120's 99 KB a CTA");
+
+// Three-term calls of kT64TermColumns columns or more (and under kTallTileColumns) run WideTerms<3> with four consumer warps of
+// 64 columns (WarpTile64: half the B decodes an MMA); from kTallTileColumns ScheduleWideTallTerms<3>. The same bits as WideTerms<3>
+// (every output's MMA sequence is Schedule's). RTX 5090, 2026-12-08, Inkling 2 Mini prompt experts against WideTerms<3>: the op
+// bench's call at 256 / 512 columns +0.5 % (inside its spread) / -4.4 % with WarpTile64; forward-test prompt calls at 1,024 /
+// 4,096 / 4,096 from 32K -0.3 / -0.7 / -0.5 % with WarpTile64 and -2.9 / -8.3 / -6.0 % with ScheduleWideTallTerms<3>.
+constexpr int kT64TermColumns = 512;
+
+// An NVFP4 bank's experts on Terms-term rows of the BF16 x (A8: two, A4R3: three).
+template <int Terms>
 void experts_prompt_terms(const std::uint16_t* x, std::int32_t columns, const Routing& routing, const Bank& bank, const Workspace& ws,
                           std::uint16_t* outputs, cudaStream_t stream) {
     const int entries = columns * kTopK;
     const bool narrow = columns <= kNarrowTermColumns;
-    detail::plan_prompt_tiles(narrow ? 16 : kTile, ws, bank, stream);
+    const bool tall   = Terms == 3 && columns >= kTallTileColumns;
+    const bool t64    = Terms == 3 && !tall && columns >= kT64TermColumns;
+    detail::plan_prompt_tiles(narrow ? 16 : tall ? kM8Tile : kTile, ws, bank, stream);
     if (narrow) {
-        x_terms_kernel<true><<<entries, kXTermThreads, 0, stream>>>(x, ws);
+        x_terms_kernel<true, Terms><<<entries, kXTermThreads, 0, stream>>>(x, ws);
     } else {
         term_slots_kernel<<<std::min((entries + kGatherThreads - 1) / kGatherThreads, 256), kGatherThreads, 0, stream>>>(ws, entries);
-        x_terms_kernel<false><<<columns, kXTermThreads, 0, stream>>>(x, ws);
+        x_terms_kernel<false, Terms><<<columns, kXTermThreads, 0, stream>>>(x, ws);
     }
     check_launch("x terms");
     const auto encode_h = [&] {
-        h_terms_kernel<<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
+        h_terms_kernel<Terms><<<(entries + kHWarps - 1) / kHWarps, kHWarps * 32, 0, stream>>>(ws, entries);
         check_launch("h terms");
     };
     if (narrow) {
-        grouped_experts<wide::ScheduleTermsNarrow<kTerms>, kTermsUnit>(ws.x_amax, routing, bank, ws, outputs, encode_h, stream);
-    } else {
-        grouped_experts<wide::ScheduleTerms<kTerms>, kTermsUnit>(ws.x_amax, routing, bank, ws, outputs, encode_h, stream);
+        grouped_experts<NarrowTerms<Terms>, kTermsUnit>(ws.x_amax, routing, bank, ws, outputs, encode_h, stream);
+        return;
     }
+    if constexpr (Terms == 3) {
+        if (tall) {
+            grouped_experts<ScheduleWideTallTerms<3>, kTermsUnit>(ws.x_amax, routing, bank, ws, outputs, encode_h, stream);
+            return;
+        }
+        if (t64) {
+            grouped_experts<wide::WarpTile64<WideTerms<3>>, kTermsUnit>(ws.x_amax, routing, bank, ws, outputs, encode_h, stream);
+            return;
+        }
+    }
+    grouped_experts<WideTerms<Terms>, kTermsUnit>(ws.x_amax, routing, bank, ws, outputs, encode_h, stream);
 }
 
 } // namespace
@@ -1262,15 +1319,20 @@ void moe_experts_prompt(const Activations& x, const Routing& routing, const Bank
         x.columns <= 0 || x.columns > ws.capacity) {
         throw std::invalid_argument("w4a4_sparse_moe prompt: Inkling 2's [E, 2304, 1152] banks, 1..capacity columns");
     }
-    const bool a8  = x.activation == ExpertActivation::A8;
-    const bool a16 = x.activation == ExpertActivation::A16;
-    const bool mx  = bank.format == ExpertFormat::Mxfp8;
-    if ((a8 && mx) || ((a8 || a16) && x.x16 == nullptr)) {
+    const bool a8   = x.activation == ExpertActivation::A8;
+    const bool a4r3 = x.activation == ExpertActivation::A4R3;
+    const bool mx   = bank.format == ExpertFormat::Mxfp8;
+    const bool a16  = x.activation == ExpertActivation::A16 || (a4r3 && mx); // A4R3's MXFP8 layers run A16's W8A16
+    if ((a8 && mx) || ((a8 || a16 || a4r3) && x.x16 == nullptr)) {
         throw std::invalid_argument("w4a4_sparse_moe prompt: the checkpoint's activations, or the columns' BF16 x under A16 "
-                                    "and, on an NVFP4 layer, under A8");
+                                    "and A4R3 and, on an NVFP4 layer, under A8");
     }
     if (a8) { // an NVFP4 layer
-        experts_prompt_terms(x.x16, x.columns, routing, bank, ws, outputs, stream);
+        experts_prompt_terms<2>(x.x16, x.columns, routing, bank, ws, outputs, stream);
+        return;
+    }
+    if (a4r3 && !mx) {
+        experts_prompt_terms<3>(x.x16, x.columns, routing, bank, ws, outputs, stream);
         return;
     }
     if (a16 && !mx) {
