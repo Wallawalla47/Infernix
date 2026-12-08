@@ -7,6 +7,7 @@
 #include "infernix/ops/gated_delta_net.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
 
@@ -29,12 +30,11 @@ struct Arguments {
     bool fp16_state = false;
 };
 
-// Q/K are independent of value-head gates. One packet is shared by the entire Q/K group. Only
-// Fp16Accumulate publishes it to the workspace (its normalized FP16 Q/K); Compensated's raw packet is
-// assembled in shared memory from the input.
+// Q/K are independent of value-head gates. One packet is shared by the entire Q/K group: prepare publishes each
+// row in FP16, scaled exactly by a power of two (prepare.cuh), for both arithmetics.
 struct alignas(256) QkChunk {
-    __nv_bfloat16 q[kChunkSize * kStateDim];
-    __nv_bfloat16 k[kChunkSize * kStateDim];
+    __half q[kChunkSize * kStateDim];
+    __half k[kChunkSize * kStateDim];
 };
 
 struct alignas(256) ControlChunk {
@@ -44,11 +44,11 @@ struct alignas(256) ControlChunk {
     float solve[kChunkSize * kChunkSize];
     float mqk[kChunkSize * kChunkSize];
     float prefix[kChunkSize]; // exp(G_i)
-    // GdnChunkArithmetic::Compensated's packet holds the raw Q/K, whose inverse norms (1 without
-    // normalization) the rows below carry; Fp16Accumulate's packet is normalized and they are 1.
-    float suffix[kChunkSize];       // exp(G_last-G_i) times token i's inverse K norm
-    float key_prefix[kChunkSize];   // exp(G_i) times token i's inverse K norm
-    float query_prefix[kChunkSize]; // exp(G_i) times token i's inverse Q norm
+    // The packet holds each Q/K row scaled by a power of two; the rows below carry its remaining factor
+    // (prepare.cuh: the inverse norm over that power of two, or its reciprocal without normalization).
+    float suffix[kChunkSize];       // exp(G_last-G_i) times token i's K factor
+    float key_prefix[kChunkSize];   // exp(G_i) times token i's K factor
+    float query_prefix[kChunkSize]; // exp(G_i) times token i's Q factor
 };
 
 static_assert(kChunkSize == 16);
@@ -92,19 +92,21 @@ inline WorkspaceLayout workspace_layout(int qk_heads, int value_heads, int token
 }
 
 // `arithmetic` (both launches take the same value):
-// - Compensated (candidates NQ-10, after ninferpro dbf36e6's compensated chunked route): the packet is the raw
-//   BF16 Q/K (exact; the recurrence copies it from the input, prepare publishes none) and the control rows carry
-//   their inverse norms, applied in FP32 after each product (the Gram dot products, the prediction and readout
-//   rows, the update's Delta columns), so no Q/K element is rounded. The FP32 operands a tensor product rounds are
-//   carried at higher precision: S as a BF16 pair in the prediction (about 16 significant bits; a TF32 pair
-//   until 2026-12-05, when the owner took its worst raw-state error 3.4e-6 -> 3.9e-6 for 13 % of the Op), the
-//   scaled Delta as a BF16 pair in the update; the control-matrix products run in FP32 FMAs
-//   (TF32 pairs, hi*hi + hi*lo + lo*hi, until 2026-12-05). The readout Q S^T takes S rounded to BF16: its pair
-//   lowered the FP64-oracle output error only from 2.37e-3 to 1.69e-3 (the state's stays 6.0e-5) and cost
-//   0.4-0.5 % more of FP4-Local's 32K prefill (2026-11-09).
-// - Fp16Accumulate: prepare stores the normalized packet in FP16 (normalized rows keep every element inside FP16's
-//   range), and the prediction, readout and update take FP16 operands (S and the scaled Delta rounded to FP16) with
-//   FP16 accumulation over each pair of k16 products, carried into FP32. The control products keep FP32 accumulators.
+// Both arithmetics read the same packet: each Q/K row in FP16, scaled by the power of two that puts its norm in
+// (1/2, 1] (exact for BF16 inputs down to 2^-14 of the norm), the row's remaining factor carried by the control
+// rows and applied in FP32 after each product (the Gram dot products, the prediction and readout rows, the
+// update's Delta columns).
+// - Compensated (candidates NQ-10, after ninferpro dbf36e6's compensated chunked route; the FP16 form since
+//   2026-12-08): the FP32 operands a tensor product rounds are carried as FP16 pairs (recurrence.cu split_f16x2:
+//   high saturating, low the remainder scaled by 2^8, about 22 significant bits), S in the prediction and the scaled
+//   Delta in the update; each high product accumulates in FP32, each low product in FP16 (a term 2^-11 below the
+//   result) carried into FP32, which costs half an FP32-accumulate MMA on the RTX 5090. The control-matrix products
+//   run in FP32 FMAs. The readout Q S^T takes S rounded to FP16. The BF16-pair form of 2026-12-05 (about 16 bits
+//   for S and Delta) met the Op oracle but drifted in real models (model-quality.md, 2026-12-08); a TF32 pair for S
+//   (until 2026-12-05) and a three-term BF16 split passed them at 26-28 % and 10-14 % more of the Op than it.
+// - Fp16Accumulate: the prediction, readout and update take FP16 operands (S and the scaled Delta rounded to FP16)
+//   with FP16 accumulation over each pair of k16 products, carried into FP32. The control products keep FP32
+//   accumulators.
 void launch_prepare(const Arguments& args, QkChunk* qk, ControlChunk* control, bool normalize_qk,
                     cudaStream_t stream, GdnChunkArithmetic arithmetic);
 void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlChunk* control,

@@ -26,23 +26,31 @@ struct PrepareHead {
 
 struct PrepareShared {
     QkChunk qk;
-    float q_norm[kChunkSize], k_norm[kChunkSize]; // inverse norms (raw packet), else 1
-    // dot(K_r, K_c) and dot(Q_r, K_c) with the rows' inverse norms applied, row-major.
+    float q_norm[kChunkSize], k_norm[kChunkSize]; // each packet row's factor (prepare_chunk)
+    // dot(K_r, K_c) and dot(Q_r, K_c) with the rows' factors applied, row-major.
     float kk[kChunkSize * kChunkSize];
     float qk_dot[kChunkSize * kChunkSize];
     PrepareHead head[kHeadWarps];
 };
 
-// Fp16Packet (GdnChunkArithmetic::Fp16Accumulate): the packet's 16-bit elements hold the normalized Q/K in FP16,
-// published to the workspace. Otherwise (GdnChunkArithmetic::Compensated) the packet is the raw BF16 Q/K (the
-// recurrence copies it from the input) and the control rows carry the inverse norms, which scale the Gram dot
-// products after the MMA (the products of BF16 inputs are exact in FP32). Every thread of the block calls it; it
-// ends with a block barrier after the last control store.
-template <bool Normalize, bool Fp16Packet>
+// The largest power of two not above x (x positive and normal).
+__device__ __forceinline__ float power_of_two_floor(float x) {
+    return __uint_as_float(__float_as_uint(x) & 0x7f800000U);
+}
+
+__device__ __forceinline__ unsigned pack_f16x2_rn(float lo, float hi) {
+    unsigned out;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
+// Publishes the chunk's FP16 Q/K packet (shared by both arithmetics: each row scaled by a power of two, below)
+// and every value head's control chunk, whose rows carry the packet rows' remaining factors. Every thread of the
+// block calls it; it ends with a block barrier after the last control store.
+template <bool Normalize>
 __device__ __forceinline__ void prepare_chunk(const Arguments& args, QkChunk* __restrict__ qk_workspace,
                                               ControlChunk* __restrict__ control_workspace, PrepareShared& sm,
                                               int qh, int chunk) {
-    constexpr bool raw_packet = !Fp16Packet;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32, warps = blockDim.x / 32;
     const int start = chunk * kChunkSize, length = min(kChunkSize, args.tokens - start);
     const int group  = args.value_heads / args.qk_heads;
@@ -64,56 +72,42 @@ __device__ __forceinline__ void prepare_chunk(const Arguments& args, QkChunk* __
                 k[i] = __bfloat162float(kb[i]);
             }
         }
-        float q_norm = 1.0F, k_norm = 1.0F; // inverse norms (the raw packet applies them after the products)
-        if constexpr (Normalize) {
-            float qs = 0, ks = 0;
+        // Each row is scaled by the power of two p that puts its norm in (1/2, 1] (p <= 1/norm < 2p), which is
+        // exact, so the FP16 packet holds the represented BF16 coordinates (BF16's 8 significant bits fit
+        // FP16's 11) unless one falls below FP16's normal range relative to its row's norm: 2^-14, where its
+        // error is at most 2^-25 of the norm. The row factor left (1/(p norm) normalized, else 1/p) multiplies
+        // each product in FP32: the Gram dot products here, the prediction and readout rows and the update's
+        // Delta columns in the recurrence.
+        float qs = 0, ks = 0;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                qs = fmaf(q[i], q[i], qs);
-                ks = fmaf(k[i], k[i], ks);
-            }
-            qs             = warp_sum<16>(qs);
-            ks             = warp_sum<16>(ks);
-            const float qi = rsqrtf(qs + kNormEps), ki = rsqrtf(ks + kNormEps);
-            if constexpr (raw_packet) {
-                q_norm = qi;
-                k_norm = ki;
-            } else {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    q[i] *= qi;
-                    k[i] *= ki;
-                }
-            }
+        for (int i = 0; i < 8; ++i) {
+            qs = fmaf(q[i], q[i], qs);
+            ks = fmaf(k[i], k[i], ks);
         }
+        qs             = warp_sum<16>(qs);
+        ks             = warp_sum<16>(ks);
+        const float qi = rsqrtf(qs + kNormEps), ki = rsqrtf(ks + kNormEps);
+        const float qp = power_of_two_floor(qi), kp = power_of_two_floor(ki);
+        const float q_factor = Normalize ? qi / qp : 1.0F / qp, k_factor = Normalize ? ki / kp : 1.0F / kp;
         if ((v & 15) == 0) {
-            sm.q_norm[row] = q_norm;
-            sm.k_norm[row] = k_norm;
+            sm.q_norm[row] = q_factor;
+            sm.k_norm[row] = k_factor;
         }
         uint4 qv, kv;
         auto* qw = reinterpret_cast<unsigned*>(&qv);
         auto* kw = reinterpret_cast<unsigned*>(&kv);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            if constexpr (Fp16Packet) {
-                qw[i] = __half_as_ushort(__float2half_rn(q[2 * i])) |
-                        (static_cast<unsigned>(__half_as_ushort(__float2half_rn(q[2 * i + 1]))) << 16);
-                kw[i] = __half_as_ushort(__float2half_rn(k[2 * i])) |
-                        (static_cast<unsigned>(__half_as_ushort(__float2half_rn(k[2 * i + 1]))) << 16);
-            } else {
-                qw[i] = pack_bf16x2(q[2 * i], q[2 * i + 1]);
-                kw[i] = pack_bf16x2(k[2 * i], k[2 * i + 1]);
-            }
+            qw[i] = pack_f16x2_rn(q[2 * i] * qp, q[2 * i + 1] * qp);
+            kw[i] = pack_f16x2_rn(k[2 * i] * kp, k[2 * i + 1] * kp);
         }
         // vector_index swizzles whole 8-element groups, so a thread's eight coordinates stay contiguous.
         const int idx = vector_index(row, col);
         store_vec(sm.qk.q + idx, qv);
         store_vec(sm.qk.k + idx, kv);
-        if constexpr (Fp16Packet) {
-            auto& packet = qk_workspace[static_cast<std::int64_t>(qh) * chunks + chunk];
-            store_vec(packet.q + idx, qv);
-            store_vec(packet.k + idx, kv);
-        }
+        auto& packet = qk_workspace[static_cast<std::int64_t>(qh) * chunks + chunk];
+        store_vec(packet.q + idx, qv);
+        store_vec(packet.k + idx, kv);
     }
     __syncthreads();
 
@@ -131,10 +125,7 @@ __device__ __forceinline__ void prepare_chunk(const Arguments& args, QkChunk* __
                 unsigned bf[2];
                 ldmatrix_x2(bf[0], bf[1],
                             smem_addr(sm.qk.k + vector_index(n * 8 + (lane & 7), offset + ((lane >> 3) & 1) * 8)));
-                if constexpr (Fp16Packet)
-                    mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], af[0], af[1], af[2], af[3], bf[0], bf[1]);
-                else
-                    mma_bf16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], af[0], af[1], af[2], af[3], bf[0], bf[1]);
+                mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], af[0], af[1], af[2], af[3], bf[0], bf[1]);
             }
         }
 #pragma unroll
@@ -143,9 +134,9 @@ __device__ __forceinline__ void prepare_chunk(const Arguments& args, QkChunk* __
             for (int i = 0; i < 4; ++i) {
                 const int r = lane / 4 + (i / 2) * 8;
                 const int c = n * 8 + (lane & 3) * 2 + (i & 1);
-                // A raw packet's dot products take their rows' inverse norms (K K for L, Q K for mqk).
-                float value = acc[n][i];
-                if constexpr (raw_packet) value *= (warp == 0 ? sm.k_norm[r] : sm.q_norm[r]) * sm.k_norm[c];
+                // The packet's dot products (exact products of FP16 values) take their rows' factors (K K for L,
+                // Q K for mqk).
+                const float value = acc[n][i] * (warp == 0 ? sm.k_norm[r] : sm.q_norm[r]) * sm.k_norm[c];
                 (warp == 0 ? sm.kk : sm.qk_dot)[r * kChunkSize + c] = value;
             }
         }

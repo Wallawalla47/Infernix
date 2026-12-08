@@ -46,21 +46,24 @@ struct Criteria {
 
 // Engineering limits for the represented public inputs, not universal forward-error
 // bounds. The chunked profiles are GdnChunkArithmetic::Compensated: the packet keeps the
-// represented BF16 Q/K (normalized: each token's inverse norms applied in FP32 after the
-// products), the prediction takes S as a BF16 pair, the control-matrix products run in FP32 FMAs
-// and the state update takes the scaled Delta as a BF16 pair, the readout takes S rounded to
-// BF16, and the master state stays FP32; the output has a final BF16 conversion. These
-// profile-wide regression limits retain margin around the qualified error envelope and apply
-// uniformly across head counts, sequence lengths and gate values (candidates NQ-10, 2026-11-09, over
-// every case here: output relative L2 at most 2.45e-3 normalized and 2.46e-3 raw, state 6.0e-5 and
-// 3.4e-6 with TF32 pairs in the prediction and control products, also within those maxima for weak
-// decay at 32,769 and 131,073 tokens; 2026-12-05, this arithmetic: output unchanged, state 6.0e-5 and
-// 3.9e-6; the uncompensated TF32/BF16 route measured 4.44e-3 / 3.24e-3 and 3.56e-3 / 2.35e-3, NInfer's
-// single-term arithmetic 3.40e-3 / 3.67e-3 and 2.66e-3 / 2.63e-3). The unchanged recurrent profile
-// retains its limits.
+// represented BF16 Q/K in FP16, each row scaled by a power of two (its remaining factor, with the
+// inverse norm when normalized, applied in FP32 after the products), the prediction takes S and the
+// state update the scaled Delta as FP16 pairs (high accumulated in FP32, the remainder scaled by 2^8
+// in FP16), the control-matrix products run in FP32 FMAs, the readout takes S rounded to FP16, and
+// the master state stays FP32; the output has a final BF16 conversion. These profile-wide regression
+// limits retain margin around the qualified error envelope and apply uniformly across head counts,
+// sequence lengths and gate values (candidates NQ-10, 2026-11-09, over every case here: output
+// relative L2 at most 2.45e-3 normalized and 2.46e-3 raw, state 6.0e-5 and 3.4e-6 with TF32 pairs in
+// the prediction and control products, also within those maxima for weak decay at 32,769 and 131,073
+// tokens; 2026-12-05, BF16 pairs: output unchanged, state 6.0e-5 and 3.9e-6; 2026-12-08, this
+// arithmetic: output 1.86e-3 and 2.04e-3, state 3.0e-5 and 3.9e-6, the raw maximum from rows of
+// near-zero norm, 5.3e-7 without them; the uncompensated TF32/BF16 route measured 4.44e-3 / 3.24e-3
+// and 3.56e-3 / 2.35e-3, NInfer's single-term arithmetic 3.40e-3 / 3.67e-3 and 2.66e-3 / 2.63e-3).
+// The unchanged recurrent profile retains its limits.
 //
-// chunked-fp16acc is GdnChunkArithmetic::Fp16Accumulate (normalized Q/K only). Every operand it
-// rounds to FP16 (Q/K, S, the scaled Delta: unit roundoff 2^-11), and each FP16 partial sum spans
+// chunked-fp16acc is GdnChunkArithmetic::Fp16Accumulate (normalized Q/K only; the same packet since
+// 2026-12-08, before which it rounded the normalized Q/K). It rounds S and the scaled Delta to
+// FP16 (unit roundoff 2^-11), and each FP16 partial sum spans
 // 32 products (two k16 MMAs before the FP32 carry) and is rounded once, so a 128-term readout or
 // prediction carries four such roundings in FP32 and the 16-token state update one per chunk.
 // Unit Q/K rows keep every packet value inside FP16's range; S and Delta follow V's magnitude,
@@ -92,6 +95,7 @@ enum class InputPattern {
     ZeroSignal,
     ZeroBeta,
     UnitBeta,
+    LargeState,
 };
 
 struct Case {
@@ -236,6 +240,12 @@ gdn_ref::Inputs make_inputs(const Case& test_case, std::uint32_t seed,
     case InputPattern::UnitBeta:
         std::fill(in.g.begin(), in.g.end(), 0.0F);
         std::fill(in.beta.begin(), in.beta.end(), 1.0F);
+        break;
+    case InputPattern::LargeState:
+        // Powers of two keep V representable in BF16: the state up to +-1,310, V up to +-4,096.
+        std::fill(in.g.begin(), in.g.end(), -1.0e-4F);
+        for (float& value : in.state) value *= 65536.0F;
+        for (float& value : in.v) value *= 8192.0F;
         break;
     }
     return in;
@@ -1049,6 +1059,10 @@ INFERNIX_OP_TEST(gated_delta_net) {
             run_case({stress.name, 1, 3, stress.tokens, false}, stress.seed, stress.pattern, true);
     }
     failures += run_case({"35b zero decay", 16, 32, 4097, true}, 16032U, InputPattern::ZeroDecay);
+    // 96 value heads (the 122B-A10B's GDN shape) need more 64-column stripes than the fused kernel can keep
+    // resident with a prepare CTA, so prepare and the recurrence run as two kernels (launch_chunked).
+    failures += run_case({"two-kernel route", 16, 96, 257, true}, 16096U);
+    failures += run_case({"raw two-kernel route", 16, 96, 257, false}, 16097U);
     failures +=
         run_case({"35b weak decay", 16, 32, 4097, true}, 16032U, InputPattern::WeakDecay, true);
     failures += run_case({"27b strong tail", 16, 48, 65, true}, 12065U, InputPattern::StrongDecay);
@@ -1063,6 +1077,13 @@ INFERNIX_OP_TEST(gated_delta_net) {
     failures += run_case({"raw uneven continuation", 5, 15, 1025, false}, 14125U,
                          InputPattern::ZeroDecay, false, {15, 17, 992, 1});
     failures += run_case({"near-zero normalization", 1, 3, 17, true, true}, 14017U);
+    // Rows of tiny norm without normalization: the packet's power-of-two row scale and its reciprocal factor.
+    failures += run_case({"near-zero raw rows", 1, 3, 257, false, true}, 14018U);
+    for (bool normalize : {false, true}) {
+        // State and values in the thousands: the FP16 pairs' high halves well inside FP16's range, their scaled
+        // remainders near the top of it.
+        failures += run_case({"large state", 1, 3, 4097, normalize}, 14777U, InputPattern::LargeState, true);
+    }
     for (bool normalize : {false, true}) {
         failures += run_case({"zero query", 1, 3, 17, normalize}, 14317U, InputPattern::ZeroQuery);
         failures +=

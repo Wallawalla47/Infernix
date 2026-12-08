@@ -2032,6 +2032,41 @@ the Op's limits). Op (RTX 5090, `gated_delta_net_bench --force-chunked`, cold L2
 563.7 → 309.9, 2,245 → 1,211. Qwen4-35B-A3B Dense8 prefill (INT8 KV, DFlash2, B N N B x3): pp4096
 21,948 / 21,962 → 22,442 / 22,450 tok/s (+2.2 %), pp16384 21,123 / 21,183 → 21,611 / 21,614 (+2.2 %).
 
+**Chunked GDN in FP16 pairs (2026-12-08, a precision and speed fix that moves the default and reproducible bits
+of every artifact's chunked GDN calls again).** The release suite of windows-2026.12.07 found the BF16-pair form
+above drifting in real models although it met the Op oracle: Flash-Next QAD Dense8 resume_cold 0.197 / 0.229 mean
+|Δ log p| against its bound 0.115 (the 2026-12-02 kernel 0.024), the Dense8 n-gram tree test a 5.46-nat regret
+(limit 5) and the Qwen3.6-35B-A3B DFlash tree test a 1.52-nat first difference (limit 1.5); the 2026-12-02 chunked
+code passed all three. The prediction's residual V - K S is a small difference of large terms, so S's ~16 bits there are
+amplified; the oracle's random inputs never converge to that regime. Restored precision, measured: a TF32 pair for
+S passed every test (resume_cold 0.017) at +26 % / +28 % of the Op (16/32 and 16/48 heads, 4,096 tokens); a
+three-term BF16 split passed (0.037; trees passed with separate accumulators) at +10 % / +14 %. A profile (Nsight
+Compute, 16/32 heads) showed the consumer warps bound by the tensor pipe, an FP32-accumulate MMA ~32 cycles a
+scheduler on the RTX 5090 (interleaving the readout and output products with the FP32 control products changed
+nothing). The form taken: prepare publishes Q/K in FP16, each row scaled by the power of two that puts its norm in
+(1/2, 1] (exact; NInfer's scale split, into FP16), the remaining factor in the control rows; S in the prediction
+and the scaled Delta in the update as FP16 pairs, high accumulated in FP32 and the remainder, scaled by 2^8, in
+FP16 at half the MMA cost; the readout takes S rounded to FP16 (was BF16); `gdn-f16-accumulate` reads the same
+exact packet (its bits change, state 9.8e-4 -> 9.3e-4). FP64 oracle, worst over its test (limits unchanged):
+output 1.86e-3 / raw 2.04e-3 (was 2.45e-3 / 2.46e-3), state 3.0e-5 (was 6.0e-5), raw state 5.3e-7 (was 3.9e-6)
+except 3.9e-6 on new rows of near-zero norm (elements below FP16's normal range relative to the row); new
+large-state cases (state to 1,310, V to 4,096) and a two-kernel case (96 value heads) pass. S or Delta beyond
+65504 is outside the supported range (the high half saturates, the scaled remainder and its FP16 partial sum can
+overflow). Op (RTX 5090,
+`gated_delta_net_bench --chunked-only --qk-norm fused`, cold L2, one round against the BF16-pair form in the same
+session): 16/32 heads 31.3 → 29.8 us at 512 tokens, 203.4 → 189.1 at 4,096, 799.8 → 797.3 at 16,384 (there both
+forms run at the rate prepare feeds the fused kernel); 16/48 heads 45.7 → 42.2, 307.8 → 285.3, 1,200.9 → 1,121.4.
+Real tests passed, on the Compensated form: Flash-Next QAD Dense8 resume_cold (0.074 for both drafters, bound 0.109:
+passing, though above the TF32 pair's 0.017 and the 2026-12-02 kernel's 0.024, single runs each), resume_width,
+prefill_width and the n-gram tree (worst regret 2.02); Flash-Next FP4-Local resume_cold (0.014, bound 0.1; 2.2x
+its prefill-made 0.006, where Dense8's 0.074 is 2.7x and the TF32 pair's run 1.0x), resume_width and prefill_width;
+the Qwen3.6-35B-A3B DFlash n-gram tree (closest first
+difference 1.33 nats, limit 1.5); the 27B NVFP4 invariance and speculation invariance tests (both; their
+reproducible arms). The 27B NVFP4's default route runs `gdn-f16-accumulate` (registered there), so its resume_cold
+(0.057 / 0.050, bound 0.12) and three n-gram tree tests qualify that path on the new packet. End-to-end prefill was
+not re-measured (the Op is faster at every shape timed); `gdn-f16-accumulate`'s Op time was not re-measured (its
+prepare differs by a power-of-two mask and two multiplies a row, its recurrence not at all).
+
 **Qwen4-35B-A3B's q8 vocabulary head on tensor cores (2026-12-04, a speed change).** A `q8_g32_fp16` head with K =
 2,048 and at least 32,768 rows (Qwen4-35B-A3B Dense8's [248320, 2048]) takes each 32-element group's dot product of
 the codes and the BF16 x on the BF16 tensor cores (32 exact products summed in FP32) times the group's scale, instead
