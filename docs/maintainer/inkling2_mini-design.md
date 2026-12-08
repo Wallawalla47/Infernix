@@ -1075,6 +1075,13 @@ exact, no serial arg-max), γ, and per-expert job lists. Padded rows of a graph 
 
 ### 10.3 Narrow routes (decode, verify)
 
+Since 2026-12-08 every decode and verification call but `--lossless`'s runs the narrow A16 kernels (the BF16 x and h on
+BF16 tensor cores; [§14](#14-prefill), the experts bullet), one-column calls their `moe_single` form. The
+checkpoint-activation narrow kernels this section describes (NVFP4 W4A4 on the native and the exact core, MXFP8 W8A8,
+the `--a8-activations` A8 rows, and their `moe_single` forms) were removed then with their op-test cases and bench
+options; the section keeps their design and measurements. The router, the dispatch, `moe_single`'s grid and the expert
+prefetch ([§10.5](#105-expert-prefetch-decode-and-verification)) carry over to the A16 kernels.
+
 - **NVFP4 W4A4.** Since 2026-11-22 the native block-scaled core (`ops/common/a4_native.cuh`): one `mxf4nvf4`
   m16n8k64 MMA a 64-element K step of a 16-row group (the weights as A, E4M3 block scales applied by the MMA, K slot
   blocks 0, 2, 1, 3; x and h staged once in the core's slot order), an FP32 chain a gate/up K half added half 0 +
@@ -1082,7 +1089,7 @@ exact, no serial arg-max), γ, and per-expert job lists. Padded rows of a graph 
   ([§2.5](#25-rounding-points-pinned-at-m0)). The same chain runs in `single_kernel`, `gate_up_a4` and `down_a4`, the
   only NVFP4 kernels a decode or verify call reaches, so decode = verify and a lane's bits never depend on running
   alone or beside others. It replaced the exact int64 core (`narrow_a4_mma`'s s8 `mma.m16n8k16` on doubled codes,
-  L9), which stays as `Nvfp4Core::Exact` (op test and bench; no CLI): an FP32 chain is no longer the exact sum rounded
+  L9), which stayed as `Nvfp4Core::Exact` (op test and bench; no CLI) until 2026-12-08: an FP32 chain is no longer the exact sum rounded
   once, so the default and `--reproducible` routes' bits may change (deterministic and request-invariant as before);
   on the op test's 589,824 outputs and the forward test's 32-position free-running logits they did not change at all.
   Op test: operand mapping exact on 524,288 one-hot cases, every finite scale-word pair decoding as
@@ -1264,6 +1271,9 @@ experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two c
     (21 KB a CTA, 16 warps an SM, as the native core's), the narrow down runs 8 row groups a CTA over one h staging (8
     warps an SM; 4 before); experts op bench, cold, bytes a second: 1,248 -> 1,332 GB/s at 3 columns, 1,349 -> 1,426
     at 8 (the checkpoint's native core 1,514 / 1,612: A8's two FFMAs a 16-block per output keep it ~12 % below).
+    Since 2026-12-08 decode and verification run the narrow A16 kernels on this route too (§10.3), and the narrow A8
+    kernels, their A8 x rows (mlp_entry / gate_exit's `ExpertRows::a8`) and moe_single's A8 instance were removed;
+    the A8 route keeps the 8-bit dense inputs below and its prompt experts' two terms.
   - Unchanged, as Basalt: the MXFP8 experts (W8A8 already; Basalt requantizes them to Q8_0, a lossy weight change not
     taken here), the message gates and the router (16-bit activations; Basalt FP32), the attention arithmetic.
   - The 8-bit inputs are written by the kernels that produce the BF16 ones, so a call launches no encoder for them:

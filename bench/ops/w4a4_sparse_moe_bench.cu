@@ -1,23 +1,22 @@
 // Decode-shape benchmark of w4a4_sparse_moe (Inkling 2's routed experts, [128, 2304, 1152], top 8): one MoE layer's
-// router and experts as a decode or verify round issues them (moe_route, then moe_experts), captured in a CUDA graph and
-// replayed with the L2 flushed before each replay (a layer's experts are cold in decode: 47 other visits stream ~4 GB
-// between two of its calls). Random weights and router: each call routes T columns to their own top 8.
+// router and experts as a decode or verify round issues them (moe_route, then moe_experts: the narrow route's A16
+// kernels on the columns' BF16 x), captured in a CUDA graph and replayed with the L2 flushed before each replay (a
+// layer's experts are cold in decode: 47 other visits stream ~4 GB between two of its calls). Random weights and router:
+// each call routes T columns to their own top 8.
 //
 //   infernix_w4a4_sparse_moe_bench [--format nvfp4|mxfp8] [--tokens 1,2,4,8,16,32] [--repeat 20] [--warmup 3]
 //                                  [--part all|route|experts|single|prompt] [--layers 8] [--warm]
-//                                  (single: moe_single, T = 1; prompt: moe_experts_prompt, the prefill route's experts;
-//                                  --warm: no L2 flush between replays, with --layers 1 the weights stay in L2)
-//                                  [--core native|exact]   (NVFP4's decode / verify core, Nvfp4Core)
+//                                  (single: moe_single, T = 1; experts: at most 128 tokens; prompt: moe_experts_prompt,
+//                                  the prefill route's experts; --warm: no L2 flush between replays, with --layers 1
+//                                  the weights stay in L2)
 //                                  [--warm-experts K [--warm-down]]   (the expert-prefetch sizing: each replay flushes
 //                                  L2, then reads K of the call's routed experts (column 0's first K slots) through L2,
 //                                  gate/up bytes only or with --warm-down the whole record; --layers 1 only)
-//                                  [--activation checkpoint|a8]   (NVFP4: the checkpoint's A4 rows, or --a8-activations':
-//                                  A8 rows (moe_encode_a8 of the columns' x) and h, or with --part prompt the BF16 x; its
-//                                  --part experts takes at most 128 tokens)
 //                                  [--period P]   (column t's x is column (t mod P)'s: concentrated routing, as repeated contexts give)
-//                                  [--activation a16]   (the BF16 x: NVFP4 with --part prompt, the BF16 tensor-core route;
-//                                  MXFP8 W8A16, --part experts or prompt)
-//                                  [--activation a4r3]   (--part prompt: the BF16 x as A4R3's three-term rows)
+//                                  [--activation checkpoint|a8|a16|a4r3]   (--part prompt only, default checkpoint: the
+//                                  checkpoint's rows, --a8-activations' two-term rows (NVFP4), the BF16 x (NVFP4: the
+//                                  BF16 tensor-core route; MXFP8: W8A16) or A4R3's three-term rows; the other parts run
+//                                  A16, the narrow route's one activation)
 //
 // Per T: the median and minimum call time, the distinct experts the call reads and their record bytes, and the
 // effective bandwidth over those bytes (the floor a weight-streaming kernel approaches).
@@ -82,9 +81,9 @@ int main(int argc, char** argv) {
     std::string part = "all"; // all | route | experts | single (moe_single: T = 1)
     bool warm = false;        // --warm: no L2 flush between replays (with --layers 1 the bank stays in L2)
     int layers = 8;            // layer calls a graph (each its own bank: cold weights, as consecutive visits)
-    moe::Nvfp4Core core = moe::Nvfp4Core::Native;
     int warm_experts = -1; // --warm-experts K: K of the routed experts read into L2 after each flush
     bool warm_down   = false;
+    bool activation_given = false;
     moe::ExpertActivation activation = moe::ExpertActivation::Checkpoint;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -96,14 +95,13 @@ int main(int argc, char** argv) {
         else if (arg == "--warm") { warm = true; }
         else if (arg == "--period" && i + 1 < argc) { period = std::max(1, std::atoi(argv[++i])); }
         else if (arg == "--layers" && i + 1 < argc) { layers = std::max(1, std::atoi(argv[++i])); }
-        else if (arg == "--core" && i + 1 < argc) {
-            core = std::string(argv[++i]) == "exact" ? moe::Nvfp4Core::Exact : moe::Nvfp4Core::Native;
-        } else if (arg == "--warm-experts" && i + 1 < argc) {
+        else if (arg == "--warm-experts" && i + 1 < argc) {
             warm_experts = std::clamp(std::atoi(argv[++i]), 0, K);
         } else if (arg == "--warm-down") {
             warm_down = true;
         } else if (arg == "--activation" && i + 1 < argc) {
             const std::string name = argv[++i];
+            activation_given       = true;
             activation = name == "a8" ? moe::ExpertActivation::A8 : name == "a16" ? moe::ExpertActivation::A16
                        : name == "a4r3" ? moe::ExpertActivation::A4R3 : moe::ExpertActivation::Checkpoint;
         } else {
@@ -115,19 +113,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--warm-experts needs --layers 1 and no --warm\n");
         return 2;
     }
+    if (part != "prompt") { // the narrow route (decode and verify calls) runs A16 alone
+        if (activation_given && activation != moe::ExpertActivation::A16) {
+            std::fprintf(stderr, "--activation other than a16: --part prompt (the narrow route runs A16 alone)\n");
+            return 2;
+        }
+        activation = moe::ExpertActivation::A16;
+    }
     const bool act8  = activation == moe::ExpertActivation::A8;
     const bool act16 = activation == moe::ExpertActivation::A16;
     const bool a4r3  = activation == moe::ExpertActivation::A4R3;
-    if (a4r3 && part != "prompt") {
-        std::fprintf(stderr, "--activation a4r3: --part prompt (the 16-bit prompts' three-term experts)\n");
-        return 2;
-    }
     if (act8 && a8) {
         std::fprintf(stderr, "--activation a8 is for NVFP4 banks\n");
-        return 2;
-    }
-    if (act16 && !a8 && part != "prompt" && part != "experts" && part != "single") {
-        std::fprintf(stderr, "--activation a16 on NVFP4 banks: --part experts or single (the narrow BF16 kernels) or prompt (the grouped GEMM)\n");
         return 2;
     }
     const int unit = a8 ? 528 : 144, block = a8 ? 32 : 16;
@@ -262,14 +259,9 @@ int main(int argc, char** argv) {
         unsigned* d_sink = nullptr;
         check(cudaMalloc(&d_sink, 4), "cudaMalloc");
         const std::uint64_t warm_bytes = warm_down ? record : gate_up;
-        moe::Activations act{d_rows, d_row_amax, T};
-        act.core = core;
-        std::uint8_t* d_a8 = nullptr;
-        if (act8) { // the columns' A8 rows (the producers' codec)
-            check(cudaMalloc(&d_a8, std::size_t(T) * moe::kA8XRowBytes), "cudaMalloc");
-            moe::moe_encode_a8(d_x, T, d_a8, stream);
-            check(cudaStreamSynchronize(stream), "encode");
-            act.rows       = part == "prompt" ? nullptr : d_a8;
+        moe::Activations act{d_rows, d_row_amax, T}; // the prompt route's checkpoint rows
+        if (act8) { // the columns' BF16 x as A8's two-term rows (NVFP4)
+            act.rows       = nullptr;
             act.amax       = nullptr;
             act.x16        = d_x;
             act.activation = moe::ExpertActivation::A8;
@@ -339,7 +331,7 @@ int main(int argc, char** argv) {
         check(cudaGraphExecDestroy(exec), "destroy");
         check(cudaGraphDestroy(graph), "destroy");
         for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_rows), static_cast<void*>(d_row_amax),
-                        static_cast<void*>(d_out), static_cast<void*>(d_a8)}) {
+                        static_cast<void*>(d_out)}) {
             check(cudaFree(p), "cudaFree");
         }
     }

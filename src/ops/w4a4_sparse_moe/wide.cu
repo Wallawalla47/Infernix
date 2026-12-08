@@ -8,10 +8,10 @@
 //              GEMM's plane layout, in dispatch order
 //   gate/up    grouped GEMM (ScheduleScaleTable: the producer warp's scale table and idle-column skipping; ScheduleWideTall
 //              from kTallTileColumns columns: 128-column tiles over 192 weight rows, two thirds of the activation reads); epilogue
-//              g, u = bf16(acc * rs), rs the narrow route's row scale, h = the softcapped SwiGLU (two table reads of
+//              g, u = bf16(acc * rs), rs the header's NVFP4 row scale, h = the softcapped SwiGLU (two table reads of
 //              Workspace::swiglu for the model's caps) times gamma into the entry's BF16 h row
-//   h          a warp per entry: the row's amax, its four-over-six blocks (canon::four_over_six_block, the narrow
-//              route's bits) into the h plane, the amax for the down epilogue
+//   h          a warp per entry: the row's amax, its four-over-six blocks (canon::four_over_six_block) into the h
+//              plane, the amax for the down epilogue
 //   down       grouped GEMM; epilogue y = bf16(acc * rs_h) into the entry's output row
 //
 // Every output depends on its own entry's rows and the expert's weights alone (an MMA's output element reads only its
@@ -534,8 +534,8 @@ __global__ void __launch_bounds__(kHWarps * 32, 3) h_terms_kernel(Workspace ws, 
 // ---------------------------------------------------------------------------- MXFP8 (layers 20-23)
 //
 // A grouped GEMM over the same tiles on block-scaled FP8 tensor cores (mma m16n8k32 kind::mxf8f6f4, UE8M0 per 32):
-// a CTA of 8 warps takes 128 rows (one 16-row group a warp, the record's units as A fragments as the narrow kernels
-// read them) by a tile's 64 entries (B from shared memory: the entries' E4M3 codes and UE8M0 words, 4 blocks a stage),
+// a CTA of 8 warps takes 128 rows (one 16-row group a warp, the record's units as A fragments: lane l's 16 code bytes
+// at 16 l of a unit) by a tile's 64 entries (B from shared memory: the entries' E4M3 codes and UE8M0 words, 4 blocks a stage),
 // accumulating each output in FP32 over K's 32-blocks in ascending order. Gate/up: g, u = bf16(acc), h = the softcapped
 // SwiGLU times gamma into the entry's BF16 h row; then each h row's MXFP8 groups (canon::mxfp8_group, a warp an entry)
 // into the x plane's row of its position (free in an MXFP8 layer); down: y = bf16(acc) into the entry's output row.
@@ -605,7 +605,7 @@ __global__ void __launch_bounds__(kA8Threads, 2) a8_grouped_kernel(const A8Call 
         stage_b(0, 0);
         for (int s = 0; s < kStages; ++s) {
             const int buf = s & 1;
-            // This stage's weights: the warp's unit of each of its 4 blocks, as the narrow kernels read a unit.
+            // This stage's weights: the warp's unit of each of its 4 blocks, lane l's 16 code bytes at 16 l.
             uint4 a[kA8Blocks];
             unsigned sfa[kA8Blocks];
 #pragma unroll

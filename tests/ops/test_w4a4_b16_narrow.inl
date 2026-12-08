@@ -14,7 +14,7 @@
 //     most 1.1 x that of the exact 21-bit W4A16 arithmetic (oracle_a16) on the same calls.
 
 Result run_b16_narrow(const HostBank& b, const DeviceBank& db, const Call& call, void* workspace) {
-    return run(b, db, call, workspace, moe::kMaxColumns, true);
+    return run(b, db, call, workspace, moe::kMaxColumns);
 }
 
 void b16_narrow_case() {

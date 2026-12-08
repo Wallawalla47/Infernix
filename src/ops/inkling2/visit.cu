@@ -653,10 +653,6 @@ __device__ __forceinline__ void a8_row8(const float (&v)[8], std::uint8_t* row) 
 __device__ __forceinline__ void quantize_row(const float (&v)[8], const ExpertRows& rows, int t,
                                              float (&scratch)[kWarpsH]) {
     const int g = static_cast<int>(threadIdx.x);
-    if (rows.a8) {
-        a8_row8(v, rows.rows + static_cast<std::size_t>(t) * moe::kA8XRowBytes);
-        return;
-    }
     float a     = 0.0F;
     bool nan    = false;
 #pragma unroll
@@ -1355,11 +1351,10 @@ void check_blocks(const Blocks& blocks, const char* op) {
     }
 }
 
-// The experts' rows: checkpoint rows (NVFP4 with its amax) or NVFP4 A8 rows.
+// The experts' rows: checkpoint rows (NVFP4 with its amax).
 void check_rows(const ExpertRows& rows, const char* op) {
     if (rows.rows == nullptr || reinterpret_cast<std::uintptr_t>(rows.rows) % 8 != 0 ||
-        (rows.format == moe::ExpertFormat::Nvfp4FourOverSix && rows.amax == nullptr && !rows.a8) ||
-        (rows.a8 && rows.format != moe::ExpertFormat::Nvfp4FourOverSix)) {
+        (rows.format == moe::ExpertFormat::Nvfp4FourOverSix && rows.amax == nullptr)) {
         throw std::invalid_argument(std::string(op) + ": the experts' rows (and NVFP4's amax) are needed");
     }
 }

@@ -889,13 +889,10 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     const moe::ExpertActivation layer_call = call == moe::ExpertActivation::A4R3 && !nvfp4 ? moe::ExpertActivation::A16 : call;
     const bool a16                         = layer_call == moe::ExpertActivation::A16;
     const bool a8x                         = layer_call == moe::ExpertActivation::A8 && nvfp4;
-    const bool a4r3                        = layer_call == moe::ExpertActivation::A4R3;
-    const bool x16                         = a16 || a4r3 || (a8x && prompt_); // the BF16 x alone
-    const ik::ExpertRows rows = x16 ? ik::ExpertRows{op.format, nullptr, nullptr}
-                              : a8x ? ik::ExpertRows{op.format, b_.rows, nullptr, true}
-                                    : ik::ExpertRows{op.format, b_.rows, b_.amax};
-    moe::Activations experts_x{x16 ? nullptr : b_.rows, a8x ? nullptr : b_.amax, T};
-    if (a16 || a8x || a4r3) {
+    const bool x16                         = a16 || a8x || layer_call == moe::ExpertActivation::A4R3; // the BF16 x alone
+    const ik::ExpertRows rows = x16 ? ik::ExpertRows{op.format, nullptr, nullptr} : ik::ExpertRows{op.format, b_.rows, b_.amax};
+    moe::Activations experts_x{x16 ? nullptr : b_.rows, x16 ? nullptr : b_.amax, T};
+    if (x16) {
         experts_x.activation = layer_call;
         experts_x.x16        = xm;
     }
