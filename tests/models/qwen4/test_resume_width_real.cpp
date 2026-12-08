@@ -18,10 +18,11 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] infernix_qwen4_resume_width_real_test
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "models/resume_cold_probe.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <bit>
@@ -80,7 +81,7 @@ const char* const kThemes[] = {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(resume_width) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {

@@ -21,9 +21,10 @@
 //   infernix_qwen4_fork_route_real_test mtp dflash2
 //   INFERNIX_QWEN4_ARTIFACT=qwen4-35b-fp8.infernix INFERNIX_QWEN4_DFLASH2=bundled infernix_qwen4_fork_route_real_test rows
 
+#include "real_family.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "resident_experts.h"
 #include "infernix/engine.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -194,7 +195,7 @@ Outcome run(const Setup& setup, std::string_view drafter) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(fork_route) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
     setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");

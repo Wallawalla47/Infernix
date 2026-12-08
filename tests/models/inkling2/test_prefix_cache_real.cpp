@@ -33,6 +33,7 @@
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
 #include "media/decode/decode.h"
 #include "models/inkling2/program/test_taps.h"
@@ -106,7 +107,7 @@ void timing(const std::filesystem::path& artifact, bool dspark) {
         infernix::test::inkling2::use_drafter(options.speculative);
         options.speculative.draft_tokens_auto = true;
     }
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const auto median = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
         return v[v.size() / 2];
@@ -163,7 +164,7 @@ void ssd_tier(const std::filesystem::path& artifact) {
     options.context_cache.ssd_write_bytes_per_hour = infernix::ContextCacheOptions::kSsdWritesUnlimited;
     options.context_cache.ssd_directory            = dir;
     {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         const Tokens prompt         = long_prompt(engine, 3900, 41);
         const infernix::TokenId sep = engine.tokenize_text("\n").front();
         (void)engine.generate(engine.prepare_tokens(prompt), infernix::test::resume_probe_request(1, true));
@@ -214,7 +215,7 @@ void ram_resize(const std::filesystem::path& artifact) {
     options.context_cache.host_capacity_bytes = 4 * kGiB;
     options.ram_resize                        = true;
     {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         const Tokens prompt         = long_prompt(engine, 3500, 77);
         const infernix::TokenId sep = engine.tokenize_text("\n").front();
         (void)engine.generate(engine.prepare_tokens(prompt), infernix::test::resume_probe_request(1, true));
@@ -274,7 +275,7 @@ void next_turn(const std::filesystem::path& artifact, int route) {
         options.expert_a16_activations = true;
         options.fast_paths             = false;
     }
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const auto text = [](infernix::ChatRole role, std::string value) {
         infernix::ChatMessage m{.role = role};
         m.parts.push_back({.text = std::move(value)});
@@ -388,7 +389,7 @@ void lineage(const std::filesystem::path& artifact) {
     // One prompt's Host bytes (its snapshot's image and tail, and its blocks), measured on a probe Engine.
     std::uint64_t one = 0;
     {
-        infernix::Engine probe(cache_options(artifact, KvCacheStorage::Int8Group64, 4096, kContext));
+        infernix::Engine probe = infernix::test::start_engine(cache_options(artifact, KvCacheStorage::Int8Group64, 4096, kContext));
         (void)probe.generate(probe.prepare_tokens(long_prompt(probe, 2000, 71)), infernix::test::resume_probe_request(1, true));
         one = probe.runtime_stats().hybrid_host_used_bytes;
         probe.stop();
@@ -396,7 +397,7 @@ void lineage(const std::filesystem::path& artifact) {
     require(one != 0, "lineage: the probe prompt left nothing on the Host tier");
     infernix::EngineOptions options = cache_options(artifact, KvCacheStorage::Int8Group64, 4096, kContext);
     options.context_cache.host_capacity_bytes = static_cast<std::size_t>(one * 5 / 2);
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     Tokens turn = long_prompt(engine, 2000, 71);
     (void)engine.generate(engine.prepare_tokens(turn), infernix::test::resume_probe_request(1, true));
     const Tokens second = long_prompt(engine, 200, 500);
@@ -470,7 +471,7 @@ int main() {
              {KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
               KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
               KvCacheStorage::Q4KeyVq2Value}) {
-            infernix::Engine engine(cache_options(artifact, kv, 4096, pool));
+            infernix::Engine engine = infernix::test::start_engine(cache_options(artifact, kv, 4096, pool));
             const Tokens prompt         = long_prompt(engine, 2300);
             const infernix::TokenId sep = engine.tokenize_text("\n").front();
             check_probe(std::string("kv ") + infernix::kv_cache_cli_name(kv),
@@ -483,7 +484,7 @@ int main() {
         }
         // 2. Chunks of 100.
         {
-            infernix::Engine engine(cache_options(artifact, KvCacheStorage::BFloat16, 100, pool));
+            infernix::Engine engine = infernix::test::start_engine(cache_options(artifact, KvCacheStorage::BFloat16, 100, pool));
             const infernix::TokenId sep = engine.tokenize_text("\n").front();
             check_probe("chunks of 100", infernix::test::resume_probe(engine, long_prompt(engine, 2300), 0, sep), 2048);
         }
@@ -494,7 +495,7 @@ int main() {
             infernix::EngineOptions options       = cache_options(artifact, KvCacheStorage::BFloat16, 4096, pool);
             infernix::test::inkling2::use_drafter(options.speculative);
             options.speculative.draft_tokens_auto = true;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             const infernix::TokenId sep = engine.tokenize_text("\n").front();
             const Tokens prompt         = long_prompt(engine, 2300);
             check_probe("dspark", infernix::test::resume_probe(engine, prompt, 0, sep), 2048);
@@ -518,7 +519,7 @@ int main() {
         {
             infernix::EngineOptions options = cache_options(artifact, KvCacheStorage::BFloat16, 4096, 2 * kContext);
             options.max_concurrency         = 2;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             const Tokens a = long_prompt(engine, 2300, 11), b = long_prompt(engine, 3900, 13), c = long_prompt(engine, 3900, 17);
             const auto cold = [&](const Tokens& prompt) {
                 return engine.generate(engine.prepare_tokens(prompt), infernix::test::resume_probe_request(16, false))
@@ -564,14 +565,14 @@ int main() {
             const std::uint32_t boundary = 3000 / 64 * 64; // the block boundary below the divergence
             std::vector<Tokens> cold;
             {
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 for (const Tokens& prompt : questions(engine, 6)) {
                     cold.push_back(engine.generate(engine.prepare_tokens(prompt), infernix::test::resume_probe_request(16, false))
                                        .generated_token_ids);
                 }
             }
             {
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const std::vector<Tokens> prompts = questions(engine, 3);
                 std::vector<std::uint32_t> reused;
                 for (std::size_t i = 0; i < prompts.size(); ++i) {
@@ -586,7 +587,7 @@ int main() {
                 require(reused[2] >= boundary, "document, sequential: the third question did not resume at the matched end");
             }
             {
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const std::vector<Tokens> prompts = questions(engine, 6);
                 std::vector<infernix::GenerationHandle> handles;
                 for (std::size_t i = 3; i < 6; ++i) {
@@ -608,7 +609,7 @@ int main() {
         // 5. A Host-tier restore: the pool holds the lane's context alone, so the unrelated prompt takes every page the
         //    cache held and the continuation's path comes back from the Host tier.
         {
-            infernix::Engine engine(cache_options(artifact, KvCacheStorage::BFloat16, 4096, kContext));
+            infernix::Engine engine = infernix::test::start_engine(cache_options(artifact, KvCacheStorage::BFloat16, 4096, kContext));
             const Tokens prompt         = long_prompt(engine, 2300);
             const infernix::TokenId sep = engine.tokenize_text("\n").front();
             (void)engine.generate(engine.prepare_tokens(prompt), infernix::test::resume_probe_request(1, true));
@@ -634,7 +635,7 @@ int main() {
             } else {
                 options.q8_weights = true;
             }
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             const infernix::TokenId sep = engine.tokenize_text("\n").front();
             check_probe(arm == 0 ? "a16 reproducible" : "q8 weights",
                         infernix::test::resume_probe(engine, long_prompt(engine, 2300, 23 + arm), 0, sep), 2048);
@@ -648,7 +649,7 @@ int main() {
                 infernix::test::inkling2::use_drafter(options.speculative);
                 options.speculative.draft_tokens_auto = true;
             }
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             // The system and model message ids, from a rendered chat with a reply: its first id, and the reply's first
             // (its first generated position: tokenize_chat marks the model's messages).
             infernix::PromptInput chat;
@@ -694,7 +695,7 @@ int main() {
         if (const char* vision = std::getenv("INFERNIX_INKLING2_VISION_ARTIFACT"); vision != nullptr) {
             infernix::EngineOptions options = cache_options(vision, KvCacheStorage::BFloat16, 4096, pool);
             options.enable_vision           = true;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             const auto picture = [](int phase) {
                 std::vector<std::uint8_t> rgb(200 * 140 * 3);
                 for (int y = 0; y < 140; ++y) {
@@ -746,7 +747,7 @@ int main() {
             options.context_cache.hybrid.persistent_identity = "infernix_inkling2_prefix_cache_real_test";
             Tokens continuation;
             {
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const Tokens prompt = long_prompt(engine, 2300, 19);
                 (void)engine.generate(engine.prepare_tokens(prompt), infernix::test::resume_probe_request(1, true));
                 continuation = prompt;
@@ -755,7 +756,7 @@ int main() {
             }
             require(std::filesystem::exists(file), "persist: no file was saved at shutdown");
             {
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 const infernix::GenerationResult resumed =
                     engine.generate(engine.prepare_tokens(continuation), infernix::test::resume_probe_request(16, true));
                 const infernix::GenerationResult cold =

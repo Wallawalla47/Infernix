@@ -1,4 +1,5 @@
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <chrono>
 #include <cstdint>
@@ -163,7 +164,7 @@ int main(int argc, char** argv) {
 
         {
             // Room for every request's whole extent: the exact route never preempts here.
-            infernix::Engine engine(
+            infernix::Engine engine = infernix::test::start_engine(
                 exact_options(artifact, backend, kConcurrency * kContext, true));
             require(engine.load_summary().request_invariant,
                     "the exact route does not report request invariance");
@@ -225,7 +226,7 @@ int main(int argc, char** argv) {
             //    only when its whole extent fits, so none is preempted and every output is the one it
             //    gives alone. The pool and the prefix cache are Engine options, which may change
             //    outputs, so the solo outputs are this Engine's own.
-            infernix::Engine engine(exact_options(artifact, backend, 2 * kContext, false));
+            infernix::Engine engine = infernix::test::start_engine(exact_options(artifact, backend, 2 * kContext, false));
             std::vector<infernix::GenerationResult> alone;
             for (std::size_t i = 0; i < texts.size(); ++i) {
                 alone.push_back(engine.generate(engine.prepare(prompt(texts[i])), sampled(1000 + i)));
@@ -250,7 +251,7 @@ int main(int argc, char** argv) {
             infernix::EngineOptions options =
                 exact_options(artifact, backend, kConcurrency * kContext, false);
             options.fast_paths = true;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             if (engine.load_summary().request_invariant) {
                 std::cout << "negative control skipped: the default route runs no request-coupling fast "
                              "path on this artifact\n";

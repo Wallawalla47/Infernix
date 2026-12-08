@@ -12,8 +12,10 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_kv_growth_refusal_real_test
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "models/qwen4/program/prefix/test_taps.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "resident_experts.h"
 #include "infernix/engine.h"
 
@@ -58,7 +60,11 @@ int check(bool ok, const std::string& what) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(kv_growth_refusal) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        (void)infernix::models::qwen4::testing::take_phantom_kv_spare();
+    });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

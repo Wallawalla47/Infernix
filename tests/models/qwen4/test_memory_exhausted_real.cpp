@@ -4,7 +4,8 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_memory_exhausted_real_test
 
-#include "engine_host.h"
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "memory_exhausted_recovery.h"
 #include "resident_experts.h"
 
@@ -12,7 +13,7 @@
 #include <cstdlib>
 #include <exception>
 
-int main() {
+INFERNIX_REAL_TEST(memory_exhausted) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");

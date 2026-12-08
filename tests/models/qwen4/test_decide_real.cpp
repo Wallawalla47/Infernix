@@ -25,7 +25,8 @@
 //
 //   infernix_qwen4_decide_real_test [--mtp] [--plain]   (default: both modes)
 
-#include "engine_host.h"
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -374,7 +375,7 @@ int run_mode(const char* artifact, const char* ngram, bool mtp, const std::vecto
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(decide) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

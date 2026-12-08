@@ -12,8 +12,10 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_no_progress_real_test
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "runtime/contract/execution.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <atomic>
@@ -96,7 +98,12 @@ private:
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(no_progress) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        infernix::runtime::testing::hold_units(false);
+        infernix::runtime::testing::set_no_progress_bounds(0, 0);
+    });
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n");

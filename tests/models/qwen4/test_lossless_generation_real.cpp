@@ -8,7 +8,8 @@
 //    order, with another prefill chunk and resumed from the prefix cache.
 // Skips (77) without the artifact.
 
-#include "engine_host.h"
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <cstdint>
@@ -96,7 +97,7 @@ void require_same(const std::string& label, const std::vector<infernix::TokenId>
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(lossless_generation) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_QWEN4_ARTIFACT is not set\n";

@@ -8,6 +8,7 @@
 
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <algorithm>
 #include <cmath>
@@ -96,7 +97,7 @@ int main() {
             options.context_cache.hybrid.tap_ladder_tokens  = 256;
             options.context_cache.hybrid.tap_min_gap_tokens = 256;
         }
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
 
         if (prompt.empty()) {
             prompt = prompt_tokens(engine);
@@ -173,7 +174,7 @@ int main() {
     scoring.purpose       = infernix::EnginePurpose::CausalScoring;
     scoring.max_context   = kMaxContext;
     scoring.kv_cache      = kKvStorage;
-    infernix::Engine oracle(scoring);
+    infernix::Engine oracle = infernix::test::start_engine(scoring);
     std::vector<infernix::TokenId> scored = prompt;
     scored.push_back(readouts.front().second.top_token);
     const auto count = static_cast<std::uint32_t>(candidates.size());

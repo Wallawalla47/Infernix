@@ -59,7 +59,17 @@ every registered entry after all registrations: an entry whose name contains `_r
 real artifact and holds most of the device and its pinned host memory) gets `RUN_SERIAL`, the
 `gpu;real` labels and skip code 77, and every entry without its own `TIMEOUT` gets one (900 s, or
 3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run.
-`ctest -LE real` runs everything else. Tests that need a scratch file name it with
+`ctest -LE real` runs everything else. The real-artifact tests of a model family may link into one
+executable, `infernix_<family>_real_cases` (`tests/real_family.h`; the Flash-Next tests do), which runs
+one case or several in order in one process (`infernix_qwen4_real_cases prefix_cache + resume_cold mtp`;
+`--list` names the cases). Each case keeps its entry under its
+old name, labelled `real_case`, for a rerun of that case alone; the family's group entries (label `real`)
+run every case once, a few groups a family, so a Flash-Next case after a group's first starts its Engines
+on the warm EngineHost instead of paying a cold start (~25 s) in a process of its own. A group prints
+`-- case <name>: PASSED|FAILED|SKIPPED (<s> s)` per case and goes on after a failure; it fails if any case
+fails and skips (77) only if every case skips. Configuring fails if a case is in no group or in two. The
+whole real suite is `ctest -L real -LE real_case` (`-L real` alone runs the groups and every case again).
+Tests that need a scratch file name it with
 `unique_temp_path()` (`tests/test_temp_path.h`, the process id in the name), so concurrent runs from
 other build trees or worktrees never share one. Assertions about elapsed time wait for the observed
 event with a generous bound rather than assuming a fixed sleep is enough on a loaded machine; a check
@@ -340,7 +350,7 @@ variable is not set skips.
 INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
 INFERNIX_TEST_MOE_ARTIFACT=$PWD/out/qwen3_6_35b_a3b.ninfer \
 INFERNIX_TEST_OFFLOADED_ARTIFACT=$PWD/out/ornith_122b-00001-of-00003.infernix \
-  ctest --test-dir build -L real --output-on-failure
+  ctest --test-dir build -L real -LE real_case --output-on-failure
 ```
 
 `infernix_qwen3_5_moe_real_test` runs the 35B-A3B's MoE route; its entry
@@ -355,8 +365,21 @@ shard of a `.infernix` artifact) and, when the n-gram volume is not beside it,
 ```bash
 INFERNIX_QWEN4_ARTIFACT=D:/out/qwen3_8_flash_next-00001-of-00003.infernix \
 INFERNIX_QWEN4_NGRAM=G:/out/qwen3_8_flash_next.ninfer.ngram \
-  ctest --test-dir build -R "infernix_qwen4_.*real" --output-on-failure
+  ctest --test-dir build -L real -LE real_case -R "infernix_qwen4_" --output-on-failure
 ```
+
+That runs the family's groups (`infernix_qwen4_{long,core,hooks,fp4,dflash2}_group_real_test`, listed with
+their cases in `tests/models/qwen4/tests.cmake`) and its entries of their own: `speculative_sampling`,
+`engine_host` (a cold start against warm ones), `memory_exhausted` (it exhausts the device), and the cases that
+skip by design on most artifacts (`wide_plan_a4`, `fork_route_rows`, `dynamic_ablation`). One case alone:
+`ctest --test-dir build -L real_case -R infernix_qwen4_decide_real_test`, or
+`infernix_qwen4_real_cases decide` with the variables set.
+
+A further Flash-Next artifact of another layout (the release suite's NVIDIA NVFP4 Dense8, whose shared expert takes
+the dense path the QAD artifact skips) runs `ctest -L artifact_pass` instead: the
+`infernix_qwen4_artifact_pass{,_candidate,_dflash2}_real_test` groups, the cases that compare outputs, numerics or
+memory forecasts, and `infernix_qwen4_expert_store_real_test` (that artifact's own expert records).
+Scheduling, lifecycle and test-switch cases run on the first artifact only.
 
 They cover the forward pass against the FP64 reference, the SSD tier's records, the route trace, VRAM
 pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read. Two use
@@ -407,8 +430,9 @@ It is judged by the Program's startup line (`prefill groups: ...`). Where groups
 GGUF imports on the default route, any W4A16 artifact under `--reproducible`), a group must form, the chat group must
 run a pair call on the default route, and readouts and replies must equal the alone runs' bit for bit; where only
 exact groups may form (W4A4 experts as on Dense8 and QAD, the `expert-a4-residual` configurations) no group may form;
-`infernix_qwen4_prefill_group_candidate_real_test` (`INFERNIX_QWEN4_GROUP_CANDIDATE=1`) adds the `prefill-groups`
-fast path as a candidate, so groups form there and their differences are counted. `INFERNIX_QWEN4_REPRODUCIBLE=1`
+`infernix_qwen4_prefill_group_candidate_real_test` (the case's `candidate` argument) adds the `prefill-groups`
+fast path as a candidate, so groups form there and their differences are counted; it skips where its probe Engine
+does not select the path (its Engines are then the case without it). `INFERNIX_QWEN4_REPRODUCIBLE=1`
 runs the reproducible route (FP4-Local: exact groups, judged bit for bit). With `INFERNIX_QWEN4_DFLASH2` the raw and
 chat scenarios run again under DFlash2.
 `infernix_qwen3_5_prefill_group_real_test` (`INFERNIX_TEST_ARTIFACT`) runs two scenarios on Qwen3.5 with the
@@ -422,7 +446,7 @@ prompt tokens as its reference's (the pair window's tap taken inside the group's
 reference's bit for bit. `INFERNIX_PREFILL_GROUP_SPEC=dflash2` runs both scenarios with the artifact's DFlash2 drafter.
 Not covered: a grammar-constrained request in a group, and a discarded row of a group's first-token batch.
 
-These tests start their Engines on one `EngineHost` per process (`tests/models/qwen4/engine_host.h`).
+These tests start their Engines on one `EngineHost` per process (`tests/models/engine_host.h`).
 Each start after the first takes the SSD expert tier's page-locked slots, and the expert records the
 last Engine left in them, instead of page-locking 59 GiB and reading 51 GiB again, and the CPU expert
 team's rates an earlier start of the same configuration settled (together about 22-26 s of a 30-34-s
@@ -430,6 +454,15 @@ Dense8 start). Everything else in a start runs as without the host.
 `infernix_qwen4_engine_host_real_test` checks that Engines on a reused host give the
 reproducible-route tokens of an Engine without one, and keep most of the records the last left. The
 hand-run tools (forward, score, route trace) and that test's reference Engine start without a host.
+
+The Inkling 2 and Qwen3.5-family Engine tests start theirs on the same kind of host
+(`infernix::test::start_engine`): a start of the same weights as the last Engine's (the same artifact and drafter,
+8-bit weights and other load options; any `--lora` or `--ablate`) takes its resident model instead of reading and
+uploading it again (about 3 s of an 18-21 GiB start), binding its own adapter and sidecar, and reports
+`LoadSummary::weights_reused`; a start of other weights frees it first. Their tests order Engines of the same
+weights together where the checks allow. `INFERNIX_TEST_FRESH_STARTS=1` starts every Engine without the host
+(each loads its weights), to compare a run's output with and without the reuse; the Inkling engine test checks
+that the reuse engages (a variant's graphs Engine takes its reference's weights) unless it is set.
 
 Without their artifact variable, CTest marks these real Engine tests as skipped. Real-artifact targets
 carry the `real` label and `RUN_SERIAL` so CTest runs them alone. Run directly invoked GPU

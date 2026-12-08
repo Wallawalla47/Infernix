@@ -23,11 +23,13 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_dynamic_ablation_real_test
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "dflash2_drafter.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "models/resume_cold_probe.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <chrono>
@@ -293,7 +295,11 @@ void describe(const std::string& name, const Outcome& o) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(dynamic_ablation) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        (void)infernix::models::qwen4::testing::take_ablation_restart_fault();
+    });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {

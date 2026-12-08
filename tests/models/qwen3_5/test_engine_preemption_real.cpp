@@ -1,5 +1,6 @@
 #include "models/qwen3_5/proposal_head.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "runtime/contract/execution.h"
 #include <nlohmann/json.hpp>
 
@@ -316,7 +317,7 @@ void record_answered_at_cleanup() {
 
 void shutdown_paused(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
     std::cout << "shutdown with a paused request\n";
-    auto engine = std::make_unique<infernix::Engine>(engine_options(artifact, selected));
+    auto engine = std::make_unique<infernix::Engine>(infernix::test::start_engine(engine_options(artifact, selected)));
     // As in exercise(): both prompts fit together, their growth does not, so one request is paused.
     std::vector<infernix::TokenId> first_prompt(kPromptTokens, 198), second_prompt(kPromptTokens, 198);
     first_prompt.front()  = 1000;
@@ -367,7 +368,7 @@ void shutdown_paused(const std::filesystem::path& artifact, infernix::Speculativ
 void exercise(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected,
               std::string_view backend_name, CancelStage cancel_stage = CancelStage::None,
               bool prefix_cache = false) {
-    infernix::Engine engine(engine_options(artifact, selected, prefix_cache));
+    infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, selected, prefix_cache));
     const auto memory = engine.memory_summary();
     require(memory.max_context == kCapacity && memory.kv_capacity == kCapacity,
             "Engine changed the fixed pressure workload's context capacity");
@@ -632,7 +633,7 @@ void fairness(const std::filesystem::path& artifact, infernix::SpeculativeBacken
     // One context of KV for two: each request fits alone, together they pass it at about half.
     options.max_context = kFairnessCapacity;
     options.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(kFairnessCapacity);
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const std::uint32_t outputs = kFairnessCapacity - kPromptTokens - 1;
     std::array<infernix::GenerationHandle, 2> handles;
     std::array<std::optional<infernix::GenerationResult>, 2> results;
@@ -737,7 +738,7 @@ void conversations(const std::filesystem::path& artifact, infernix::SpeculativeB
     // The service turns' own pacing; the 64-token ladder of engine_options would tap every block.
     options.context_cache.hybrid.tap_ladder_tokens  = {};
     options.context_cache.hybrid.tap_min_gap_tokens = {};
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const auto before = engine.runtime_stats();
 
     std::array<std::vector<infernix::TokenId>, 2> history;

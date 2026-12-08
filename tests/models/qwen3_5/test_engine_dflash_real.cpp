@@ -1,4 +1,5 @@
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "graph_prepare_probe.h"
 #include "real_test_artifact.h"
 #include "speculative_page_boundary.h"
@@ -171,7 +172,7 @@ infernix::PromptInput altered_history_after_boundary() {
 int verify_dflash_load(const infernix::Engine& engine, bool graphs_prepared) {
     const infernix::LoadSummary load = engine.load_summary();
     if (load.architecture != "Qwen3_5MoeForCausalLM" || load.model_name.empty() ||
-        load.host_to_device_bytes == 0 || load.artifact_bytes_read < load.host_to_device_bytes) {
+        (!load.weights_reused && (load.host_to_device_bytes == 0 || load.artifact_bytes_read < load.host_to_device_bytes))) {
         std::cerr << "DFlash Engine materialized an invalid artifact payload: target="
                   << load.architecture << " weights=" << load.prefill_signature << '\n';
         return 1;
@@ -294,7 +295,7 @@ int exercise_long_boundary_restore(infernix::Engine& engine) {
 
 int exercise_vision_dflash(const char* artifact, const std::vector<infernix::TokenId>& text_prompt) {
     constexpr std::uint32_t outputs = 12;
-    infernix::Engine engine(dflash_vision_engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(dflash_vision_engine_options(artifact));
     const infernix::MemorySummary before = engine.memory_summary();
     if (!before.vision_workspace || before.workspace.capacity_bytes == 0 ||
         before.vision_workspace->general_capacity_bytes == 0 ||
@@ -401,7 +402,7 @@ int run(const char* artifact) {
         infernix::EngineOptions options =
             dflash_engine_options(artifact, infernix::ProposalHead::Full, 128);
         options.max_concurrency = 2;
-        infernix::Engine full(std::move(options));
+        infernix::Engine full = infernix::test::start_engine(std::move(options));
         auto first  = full.submit(full.prepare_tokens(prompt), greedy_options(17, false));
         auto second = full.submit(full.prepare_tokens(prompt), greedy_options(9, false));
         const infernix::GenerationResult first_result  = first.wait();
@@ -419,7 +420,7 @@ int run(const char* artifact) {
     }
 
     const infernix::test::GraphPrepareProbe graphs;
-    infernix::Engine engine(graphs.attached(dflash_engine_options(artifact, infernix::ProposalHead::Optimized, 4352)));
+    infernix::Engine engine = infernix::test::start_engine(graphs.attached(dflash_engine_options(artifact, infernix::ProposalHead::Optimized, 4352)));
     if (const int result = verify_dflash_load(engine, graphs.prepared()); result != 0) { return result; }
     infernix::test::speculative_page_boundary(engine);
     engine.reset_memory_peaks();

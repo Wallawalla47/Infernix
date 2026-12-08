@@ -16,9 +16,11 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_nonfinite_withdraw_real_test
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "test_temp_path.h"
 #include "runtime/contract/execution.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <chrono>
@@ -232,7 +234,11 @@ int run_file(const char* artifact, const char* ngram, const std::vector<infernix
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(nonfinite_withdraw) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        infernix::runtime::testing::set_nonfinite_fault(0);
+    });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

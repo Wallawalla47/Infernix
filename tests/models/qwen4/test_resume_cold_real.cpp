@@ -11,10 +11,11 @@
 //
 //   infernix_qwen4_resume_cold_real_test mtp|dflash2...
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/resume_cold_probe.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -101,7 +102,7 @@ int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(resume_cold) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
     setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
