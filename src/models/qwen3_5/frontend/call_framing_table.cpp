@@ -150,11 +150,11 @@ std::size_t CallFramingTable::KeyHash::operator()(const Key& key) const noexcept
                               (framing.json ? 8U : 0U) | (framing.quoted ? 16U : 0U) | (framing.escaped ? 32U : 0U) |
                               (key.parallel ? 64U : 0U) | (key.declared ? 128U : 0U) | (key.json ? 256U : 0U) |
                               (key.plain ? 512U : 0U) | (key.open ? 1024U : 0U) | (framing.quote ? 2048U : 0U) |
-                              (framing.quoted_parameter ? 4096U : 0U);
+                              (framing.quoted_parameter ? 4096U : 0U) | (framing.joined ? 8192U : 0U);
     std::size_t hash = static_cast<std::size_t>(framing.phase);
     hash             = hash * 64 + framing.matched;
     hash             = hash * 16 + framing.held;
-    hash             = hash * 8192 + flags;
+    hash             = hash * 16384 + flags;
     hash             = hash * 256 + framing.utf8;
     hash             = hash * 16 + framing.spelled;
     hash             = hash * 32 + framing.opener;

@@ -9,7 +9,9 @@ namespace infernix::models::qwen3_5::frontend {
 
 // The canonical framing of a constrained tool call, as the constrained route's masks admit it (tool_call_rules.cpp):
 // `<tool_call>` (the model's token) `\n<function=NAME>\n`, then `<parameter=NAME>\nVALUE\n</parameter>\n` per
-// parameter, then `</function>\n</tool_call>`, and `\n` before the next call's token.
+// parameter, then `</function>\n</tool_call>`, and `\n` before the next call's token. A template that joins calls
+// directly (Qwen4's: CompiledChatTemplate::calls_joined, CallFraming's `joined`) writes the next call's token right
+// after `</tool_call>`; its framing reads the token there as well as after the `\n`.
 inline constexpr std::string_view kCallFirstOpener = "<tool_call>\n<function=";
 inline constexpr std::string_view kCallNextOpener  = "\n<tool_call>\n<function=";
 inline constexpr std::string_view kFunctionOpen    = "\n<function=";
@@ -85,7 +87,8 @@ inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
 // A raw value ends at its first `\n</parameter>` (`\n` occurs in the terminator only at its start), unless it
 // begins the whole call's closing lines that more text follows: the next byte after them decides (the next call's
 // token, after their `\n`, or the end of the output closes the call; other text continues the value, as in a document
-// that quotes them). When the call names only its declared parameters, a raw value's
+// that quotes them). A framing that is `joined` (a template that joins calls directly) also reads the next call's
+// token right after the closing lines, with no `\n`. When the call names only its declared parameters, a raw value's
 // `\n</parameter>\n<parameter=NAME>` opens NAME only when the reader takes it; otherwise the whole line is the
 // value's text. A JSON value is delimited lexically: a `\n` outside its strings at depth 0 ends it.
 //
@@ -98,7 +101,8 @@ inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
 // ends inside a quoted parameter, then the call's next parameter). Without one (a snippet that opened no quoted
 // parameter), `\n</parameter>` ends the value as before. The quoted call's whole closing lines wait for the next byte
 // like the call's own: the end of the output written by the model closes the call there, an output cut there leaves
-// it open (it is not known to be complete), and `\n` with the model's token opens another quoted call in the value.
+// it open (it is not known to be complete), and `\n` with the model's token (or the token alone when `joined`) opens
+// another quoted call in the value.
 //
 // What the framing does not decide, the reader does through its sink:
 //   bool next_call()                     another call may follow a completed one (parallel calls)
@@ -134,7 +138,7 @@ inline constexpr std::uint8_t kUtf8Invalid  = 0xFF;
 class CallFraming {
 public:
     enum class Phase : std::uint8_t {
-        Opener,       // a call's opener; after a call, `\n` first (or its closing lines' decision)
+        Opener,       // a call's opener; after a call, the join first (or its closing lines' decision)
         FunctionName,
         FunctionEnd,  // the `\n` after the name's `>`
         Parameters,   // `<`, then `p` opens a parameter and `/` closes the call
@@ -170,19 +174,25 @@ public:
         std::uint8_t parameter_tag   = 0;
         std::uint8_t parameter_close = 0;
         std::uint8_t tool_close      = 0;
+        bool joined                  = false; // the next call's token may follow a call with no `\n` (Qwen4's join)
 
         friend bool operator==(const Key&, const Key&) = default;
     };
 
+    CallFraming() noexcept = default;
+    // `joined`: the chat template joins calls with no `\n` between them (CompiledChatTemplate::calls_joined), so the
+    // next call's token may also follow a call directly.
+    explicit CallFraming(bool joined) noexcept : joined_(joined) {}
+
     [[nodiscard]] Key key() const noexcept {
         return {phase_,   matched_, held_,  called_, closing_, deferred_,        json_,          quoted_,
                 escaped_, depth_,   utf8_,  spelled_, opener_, quote_,           quoted_parameter_, parameter_tag_,
-                parameter_close_, tool_close_};
+                parameter_close_, tool_close_, joined_};
     }
 
     // A framing in the state `key` names, before any name byte.
     [[nodiscard]] static CallFraming at(const Key& key) noexcept {
-        CallFraming framing;
+        CallFraming framing(key.joined);
         framing.phase_    = key.phase;
         framing.matched_  = key.matched;
         framing.held_     = key.held;
@@ -212,6 +222,7 @@ public:
     [[nodiscard]] bool invalid() const noexcept { return phase_ == Phase::Invalid; }
     // Bytes of the current literal matched (the `<` of a parameter or close, the `\n` after a call).
     [[nodiscard]] std::size_t matched() const noexcept { return matched_; }
+    [[nodiscard]] bool joined() const noexcept { return joined_; }
     // Whether a call's closing lines were read and the next byte decides what they are.
     [[nodiscard]] bool closing() const noexcept { return closing_ && phase_ == Phase::Opener; }
     // Whether those closing lines end a call quoted in the value: the model's token after their `\n` opens another
@@ -224,8 +235,11 @@ public:
     [[nodiscard]] bool between_calls() const noexcept { return phase_ == Phase::Opener && matched_ == 0 && !closing_; }
     // Whether a call's closing lines were read (its own, or the closing lines still waiting for their decision).
     [[nodiscard]] bool after_call() const noexcept { return phase_ == Phase::Opener && (called_ || closing_); }
-    // Whether the model's `<tool_call>` token, read now, opens the next call (after a call and its `\n`).
-    [[nodiscard]] bool opens_next(bool parallel) const noexcept { return parallel && after_call() && matched_ == 1; }
+    // Whether the model's `<tool_call>` token, read now, opens the next call (after a call and its `\n`, or right after
+    // the call when `joined`).
+    [[nodiscard]] bool opens_next(bool parallel) const noexcept {
+        return parallel && after_call() && (matched_ == 1 || (joined_ && matched_ == 0));
+    }
     // Whether the next byte may complete a parameter name (a reader's name rules then decide).
     [[nodiscard]] bool naming() const noexcept {
         return phase_ == Phase::ParameterName || phase_ == Phase::ParameterOpen ||
@@ -237,8 +251,8 @@ public:
         switch (phase_) {
         case Phase::Opener:
             if (closing_) {
-                // After the closing lines: `\n` and the next call's token close the call; other text continues
-                // its last value.
+                // After the closing lines: `\n` and the next call's token close the call (the token alone too when
+                // `joined`); other text continues its last value.
                 if (matched_ == 0 && byte == '\n') {
                     // The `\n` leads on only to the next call's token or to more of a value the lines may continue.
                     if (!sink.continues() && !sink.next_call()) {
@@ -248,7 +262,7 @@ public:
                     matched_ = 1;
                     return;
                 }
-                if (matched_ == 0 && token) { // no value holds the token, and no call follows without `\n`
+                if (matched_ == 0 && token && !joined_) { // no value holds the token, and no call follows without `\n`
                     phase_ = Phase::Invalid;
                     return;
                 }
@@ -270,12 +284,15 @@ public:
                 }
                 closing_ = false;
                 sink.value_end(true);
-                end_call(sink); // the `\n` already matched the next opener's
+                end_call(sink); // the `\n` already matched the next opener's (or the token stands for it below)
             }
             if (called_ && !sink.next_call()) {
                 phase_ = Phase::Invalid;
                 return;
             }
+            // A template that joins calls directly writes the next call's token with no `\n` before it: the token
+            // stands where the `\n` would.
+            if (called_ && joined_ && matched_ == 0 && token) { matched_ = 1; }
             {
                 const std::string_view opener = called_ ? kCallNextOpener : kCallFirstOpener;
                 // The opener's `<tool_call>` is the model's token, unless the reader reads its bytes as the call too.
@@ -655,22 +672,25 @@ private:
         if (newline) {
             raw_text_byte('\n', false, sink);
             spelled_ = 1; // the text begins with kSpelledOpener's `\n`
+        } else if (joined_) {
+            spelled_ = 1; // a joined template's next opener has no `\n`: the text begins where its `<tool_call>` would
         }
         raw_text_byte(byte, false, sink);
     }
 
-    // A quoted call's closing lines and their `\n` are the value's text, and the model's token after them (its first
-    // byte, now) opens another quoted call.
+    // A quoted call's closing lines and their `\n` (when one was read: a `joined` framing reads the token without it)
+    // are the value's text, and the model's token after them (its first byte, now) opens another quoted call.
     template <class Sink> void continue_quote(Sink& sink) {
-        closing_ = false;
-        matched_ = 0;
-        held_    = 0;
-        spelled_ = 0;
-        opener_  = 0;
-        phase_   = Phase::Value;
+        const bool newline = matched_ != 0;
+        closing_           = false;
+        matched_           = 0;
+        held_              = 0;
+        spelled_           = 0;
+        opener_            = 0;
+        phase_             = Phase::Value;
         end_quote();
         sink.value_text(kQuotedClose);
-        raw_text_byte('\n', false, sink);
+        if (newline) { raw_text_byte('\n', false, sink); }
         raw_text_byte('<', true, sink);
     }
 
@@ -694,6 +714,7 @@ private:
     std::uint8_t parameter_tag_   = 0;     // kParameterOpen's bytes matched in it
     std::uint8_t parameter_close_ = 0;     // kParameterClose's bytes matched in it
     std::uint8_t tool_close_      = 0;     // kToolClose's bytes matched in it
+    bool joined_                  = false; // the next call's token may follow a call with no `\n` (Qwen4's join)
     std::string name_;                      // the function or parameter name being read
 };
 

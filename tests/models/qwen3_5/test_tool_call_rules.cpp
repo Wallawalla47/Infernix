@@ -136,8 +136,12 @@ std::optional<Vocabulary> real() {
     const std::string tokenizer_json    = read_file(root / "tokenizer.json");
     const std::string tokenizer_config  = read_file(root / "tokenizer_config.json");
     const std::string generation_config = read_file(root / "generation_config.json");
+    // As the frontend loads it (resources.cpp): the pipeline the tokenizer.json selects (Qwen3.5's or Qwen4's).
     const infernix::text::Tokenizer tokenizer(
-        infernix::text::TokenizerResources{tokenizer_json, tokenizer_config, generation_config});
+        infernix::text::TokenizerResources{.tokenizer_json         = tokenizer_json,
+                                           .tokenizer_config_json  = tokenizer_config,
+                                           .generation_config_json = generation_config,
+                                           .pipeline = infernix::text::qwen_tokenizer_pipeline(tokenizer_json)});
     Vocabulary vocabulary{.name = "tokenizer " + root.string()};
     vocabulary.tokens.resize(tokenizer.vocab_size());
     for (std::size_t id = 0; id < vocabulary.tokens.size(); ++id) {
@@ -169,6 +173,7 @@ struct Flags {
     bool json     = false;
     bool plain    = false;
     bool open     = false;
+    bool joined   = false; // the exploration's framing joins calls directly (in the framing's key, not the flags')
 
     [[nodiscard]] CallFramingTable::Key key(const CallFraming::Key& framing) const {
         return {framing, parallel, declared, json, plain, open};
@@ -183,7 +188,8 @@ std::string describe(const CallFraming::Key& key, Flags flags) {
         << static_cast<int>(key.utf8) << " spelled " << static_cast<int>(key.spelled) << " opener "
         << static_cast<int>(key.opener) << " quote " << key.quote << " quoted parameter " << key.quoted_parameter
         << " parameter tag " << static_cast<int>(key.parameter_tag) << " parameter close "
-        << static_cast<int>(key.parameter_close) << " tool close " << static_cast<int>(key.tool_close) << " (parallel "
+        << static_cast<int>(key.parameter_close) << " tool close " << static_cast<int>(key.tool_close) << " joined "
+        << key.joined << " (parallel "
         << flags.parallel << ", declared " << flags.declared << ", json " << flags.json << ", plain " << flags.plain
         << ", open " << flags.open << ")";
     return out.str();
@@ -292,8 +298,8 @@ Simulated simulate(const CallFraming& state, Flags flags, std::string_view bytes
 // Every framing state the canonical bytes reach from a call's start, one per key, up to a JSON depth of `max_depth`.
 // The `<tool_call>` token is explored at its first byte, `<`.
 std::vector<CallFraming> explore(Flags flags, int max_depth) {
-    std::vector<CallFraming> states{CallFraming{}};
-    std::unordered_set<CallFramingTable::Key, CallFramingTable::KeyHash> seen{flags.key(CallFraming{}.key())};
+    std::vector<CallFraming> states{CallFraming(flags.joined)};
+    std::unordered_set<CallFramingTable::Key, CallFramingTable::KeyHash> seen{flags.key(states.front().key())};
     for (std::size_t at = 0; at < states.size(); ++at) {
         for (int byte = 0; byte < 256; ++byte) {
             for (const bool token : {false, true}) {
@@ -376,8 +382,9 @@ void check_tables(const Vocabulary& vocabulary, bool every_depth) {
     }
     require(table.empty_tokens() == empty, vocabulary.name + ": the table's tokens with no bytes differ");
     std::vector<std::future<TableCheck>> runs;
-    for (int bits = 0; bits < 32; ++bits) {
-        const Flags flags{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0};
+    for (int bits = 0; bits < 64; ++bits) {
+        const Flags flags{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0,
+                          (bits & 32) != 0};
         runs.push_back(std::async(std::launch::async,
                                   [&, flags] { return check_table(vocabulary, table, flags, every_depth); }));
     }
@@ -388,7 +395,7 @@ void check_tables(const Vocabulary& vocabulary, bool every_depth) {
         states += checked.states;
         decided += checked.decided;
     }
-    require(states > 32 * 40, vocabulary.name + ": too few framing states explored");
+    require(states > 64 * 40, vocabulary.name + ": too few framing states explored");
     // A token refused after a decision whatever its answer (`</div>` where a call's `</function>` may come) is the
     // table's, not left to the companion.
     require(decided > 0, vocabulary.name + ": the table refuses no token after a decision");
@@ -398,7 +405,9 @@ void check_tables(const Vocabulary& vocabulary, bool every_depth) {
 
 // --- The companion ------------------------------------------------------------------------------------------------
 
-std::shared_ptr<const frontend::ToolCallOutputContract> contract(bool declared_names, infernix::ToolChoice choice) {
+// `joined`: the chat template joins calls directly (Qwen4's), as ToolCallOutputContract::joined_calls.
+std::shared_ptr<const frontend::ToolCallOutputContract> contract(bool declared_names, infernix::ToolChoice choice,
+                                                                 bool joined = false) {
     const std::vector<std::string> definitions{
         Json{{"type", "function"},
              {"function",
@@ -417,7 +426,7 @@ std::shared_ptr<const frontend::ToolCallOutputContract> contract(bool declared_n
                 {{"type", "object"}, {"properties", {{"a", {{"type", "string"}}}, {"b", {{"type", "string"}}}}}}}}}}
             .dump()};
     return frontend::select_tool_call_contract(
-        frontend::build_tool_call_output_contract(definitions, {}, false, declared_names), choice);
+        frontend::build_tool_call_output_contract(definitions, {}, false, declared_names, {}, joined), choice);
 }
 
 infernix::ToolChoice required_single() {
@@ -433,6 +442,8 @@ struct Walk {
     bool json_answer = false;
     bool reasoning   = false;
     std::string text; // each `<tool_call>` and `</think>` spelling is the model's token, every other byte its own
+    // The template's separator after the reasoning's close (ReasoningFormat::separator): Qwen3.5's, or Qwen4's none.
+    std::string separator = "\n\n";
 };
 
 std::vector<std::int32_t> tokenize(const Vocabulary& vocabulary, std::string_view text) {
@@ -461,7 +472,7 @@ std::unique_ptr<infernix::text::GrammarStateConstraint> rules(const Vocabulary& 
     infernix::text::ReasoningFraming reasoning;
     if (walk.reasoning) {
         reasoning.close_token = vocabulary.think_end;
-        reasoning.separator   = frontend::kReasoningCloseSeparator;
+        reasoning.separator   = walk.separator;
     }
     const std::optional<infernix::OutputConstraint> answer =
         walk.json_answer ? std::optional(infernix::OutputConstraint::json_object()) : std::nullopt;
@@ -520,6 +531,8 @@ std::vector<Walk> walks() {
     const auto open     = contract(false, automatic);
     const auto declared = contract(true, automatic);
     const auto single   = contract(false, required_single());
+    const auto joined   = contract(false, automatic, true);
+    const std::string note_call = "<tool_call>\n<function=note>\n<parameter=a>\nv\n</parameter>\n</function>\n</tool_call>";
     const std::string json_z = R"({"a": [1, {"b": "}\"\n"}], "c": {}})";
     return {
         {"auto: quoted call token, strict JSON values, a second call", open, false, false,
@@ -540,6 +553,16 @@ std::vector<Walk> walks() {
          "</parameter>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n"
          "</function>\n</tool_call>\nend\n<tool_call>\n<function=call>\n<parameter=x>\nsnip\n</parameter>\n"
          "<parameter=b>\nB\n</parameter>\n</function>\n</tool_call>"},
+        // Qwen4's template: the reasoning closes with no separator, and calls are joined directly (the framing also
+        // reads the next call after a `\n`).
+        {"Qwen4: reasoning with no separator, then calls joined directly and after a line break", joined, false, true,
+         "plan</think>" + note_call + strict_call("w", "3", "{}") + "\n" + note_call, ""},
+        {"Qwen4: reasoning with no separator, then the JSON answer", joined, true, true, "plan</think>{\"k\": 1}", ""},
+        {"Qwen4: free text, then a call", joined, false, true, "plan</think>I will look.\n" + note_call, ""},
+        {"Qwen4: calls quoted in a value, joined directly", joined, false, false,
+         "<tool_call>\n<function=note>\n<parameter=a>\nDoc:\n<tool_call>\n<function=call>\n<parameter=x>\nhi\n"
+         "</parameter>\n</function>\n</tool_call><tool_call>\n<function=ping>\n<parameter=q>\nr\n</parameter>\n"
+         "</function>\n</tool_call>\nend\n</parameter>\n</function>\n</tool_call>" + note_call},
     };
 }
 
@@ -772,13 +795,68 @@ void check_framing(const Vocabulary& vocabulary, infernix::text::GrammarCompiler
             "the turn did not end exactly after the whole answer");
 }
 
+// Qwen4's template beside Qwen3.5's: its reasoning closes with no separator (the answer begins right after the close
+// token), and it joins calls directly, so a joined framing reads the next call's token right after a call as well as
+// after its `\n`; Qwen3.5's framing keeps the `\n`. The decoder reads a joined output as the calls it holds.
+void check_template_joins(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
+    const infernix::ToolChoice automatic;
+    const std::string note_call = "<tool_call>\n<function=note>\n<parameter=a>\nv\n</parameter>\n</function>\n</tool_call>";
+    const std::string strict    = strict_call("w", "3", "{}");
+    const Walk qwen3_5{"joins: Qwen3.5", contract(false, automatic), false, false};
+    const Walk qwen4{"joins: Qwen4", contract(false, automatic, true), false, false};
+    const Walk qwen4_text{"joins: Qwen4 reasoning", contract(false, automatic, true), false, true, {}, ""};
+    const Walk qwen4_single{"joins: Qwen4 required call", contract(false, required_single(), true), false, true, {}, ""};
+    const auto allows = [&](const Walk& walk, std::string_view prefix, std::int32_t token) {
+        return allowed(vocabulary, compiler, walk, prefix, token);
+    };
+    const auto any_eos = [&](const Walk& walk, std::string_view prefix) {
+        return std::any_of(vocabulary.eos.begin(), vocabulary.eos.end(),
+                           [&](std::int32_t eos) { return allows(walk, prefix, eos); });
+    };
+    const std::int32_t newline = vocabulary.bytes['\n'];
+    const std::int32_t letter  = vocabulary.bytes['x'];
+
+    // Qwen3.5: the next call only after the call's `\n`, after closing lines that may continue a value and after a
+    // call that ended at once alike.
+    require(!allows(qwen3_5, note_call, vocabulary.tool_call) && allows(qwen3_5, note_call + "\n", vocabulary.tool_call),
+            "Qwen3.5's framing read the next call without its line break, or refused it after one");
+    require(!allows(qwen3_5, strict, vocabulary.tool_call) && allows(qwen3_5, strict + "\n", vocabulary.tool_call),
+            "Qwen3.5's framing read the next call right after a call that ended at once");
+    // Qwen4: the next call right after the call, or after a `\n`; parallel calls off still read no second call.
+    require(allows(qwen4, note_call, vocabulary.tool_call) && allows(qwen4, note_call + "\n", vocabulary.tool_call),
+            "Qwen4's framing refused the next call right after the call's closing lines or after their line break");
+    require(allows(qwen4, strict, vocabulary.tool_call) && allows(qwen4, strict + "\n", vocabulary.tool_call),
+            "Qwen4's framing refused the next call right after a call that ended at once or after a line break");
+    require(any_eos(qwen4, note_call) && any_eos(qwen4, strict), "Qwen4's framing refused the turn's end after a call");
+    require(!allows(qwen4_single, "plan</think>" + strict, vocabulary.tool_call),
+            "Qwen4's framing read a second call where parallel calls are off");
+    // Qwen4's reasoning: the answer right after the close token, with nothing before it.
+    require(allows(qwen4_text, "plan</think>", vocabulary.tool_call) && allows(qwen4_text, "plan</think>", letter) &&
+                any_eos(qwen4_text, "plan</think>"),
+            "Qwen4's answer did not begin right after the close token");
+    require(allows(qwen4_single, "plan</think>", vocabulary.tool_call) &&
+                !allows(qwen4_single, "plan</think>", newline),
+            "Qwen4's required call did not open right after the close token, or a separator was allowed first");
+
+    // The decoder: two calls joined directly are two calls, the first's value its own.
+    for (const std::string& text : {note_call + note_call, note_call + "\n" + note_call, strict + note_call}) {
+        const auto calls = decoded(qwen4.contract, text);
+        require(calls && calls->size() == 2 && calls->back().name == "note" &&
+                    Json::parse(calls->back().arguments_json) == Json{{"a", "v"}},
+                "the decoder did not read two joined calls: " + escaped(text));
+        require(Json::parse(calls->front().arguments_json).dump().find("tool_call") == std::string::npos,
+                "the decoder read the joined call into the first call's arguments: " + escaped(text));
+    }
+    std::cout << vocabulary.name << ": template joins checked\n";
+}
+
 // A program's mask slots keep the fixed masks (the reasoning's, free text's) across rounds: GrammarSession::masks
 // with `held` writes only the positions whose slot holds another mask, names what each slot then holds, and every
 // position's mask (written, or the slot's) is the one a fill without slots gives.
 void check_held_masks(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
     infernix::text::ReasoningFraming reasoning;
     reasoning.close_token   = vocabulary.think_end;
-    reasoning.separator     = frontend::kReasoningCloseSeparator;
+    reasoning.separator     = "\n\n";
     const auto contract_ptr = contract(false, infernix::ToolChoice{});
     auto session = frontend::compile_tool_grammar(compiler, *contract_ptr, vocabulary.tool_call, reasoning, {});
     const std::size_t words = session->mask_words();
@@ -913,6 +991,7 @@ void check(const Vocabulary& vocabulary, bool every_depth) {
     infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
     check_walks(vocabulary, compiler);
     check_framing(vocabulary, compiler);
+    check_template_joins(vocabulary, compiler);
     check_held_masks(vocabulary, compiler);
     check_decisions(vocabulary, compiler);
 }

@@ -470,12 +470,13 @@ std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons,
                                 std::span<const std::string> deferred_tool_jsons, bool open_names,
                                 bool declared_parameter_names,
-                                std::span<const std::string> withdrawn_tool_names) {
+                                std::span<const std::string> withdrawn_tool_names, bool joined_calls) {
     const std::size_t count = tool_jsons.size() + deferred_tool_jsons.size();
     if (count == 0) return {};
     auto result                      = std::make_shared<Contract>();
     result->open_names               = open_names;
     result->declared_parameter_names = declared_parameter_names;
+    result->joined_calls             = joined_calls;
     std::set<std::string> names;
     for (std::size_t i = 0; i < count; ++i) {
         const std::string& source = i < tool_jsons.size() ? tool_jsons[i]
@@ -545,6 +546,7 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
     selected->parallel   = choice.parallel;
     selected->open_names = declarations && declarations->open_names;
     selected->declared_parameter_names = declarations && declarations->declared_parameter_names;
+    selected->joined_calls             = declarations && declarations->joined_calls;
     if (declarations && choice.mode != ToolChoiceMode::None) {
         for (const auto& tool : declarations->tools) {
             if (!choice.allowed_names ||

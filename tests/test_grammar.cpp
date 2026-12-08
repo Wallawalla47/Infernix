@@ -552,6 +552,17 @@ int main() {
         thinking->accept(260);
         thinking->confirm();
         require(allows(mask(*thinking), 256), "thinking framing did not reach content completion");
+        // A template with no separator (Qwen4's `</think>` + answer): the answer starts straight after the close.
+        const infernix::text::ReasoningFraming bare{.close_token = 259, .separator = ""};
+        auto bare_thinking = compile(compiler, "root ::= \" answer\"", bare, {});
+        consume(*bare_thinking, "reason");
+        bare_thinking->accept(259);
+        bare_thinking->confirm();
+        require(allows(mask(*bare_thinking), ' ') && !allows(mask(*bare_thinking), '\n') &&
+                    !allows(mask(*bare_thinking), 259) && !allows(mask(*bare_thinking), 256),
+                "with no separator the close token did not lead straight to the answer");
+        consume(*bare_thinking, " answer");
+        require(allows(mask(*bare_thinking), 256), "the bare framing did not reach content completion");
 
         for (const auto& source : {"bad grammar", "root ::= missing", "root ::= Token(256)",
                                    "root ::= Regex(\".*\")", "root[temperature=0.5] ::= \"a\""}) {

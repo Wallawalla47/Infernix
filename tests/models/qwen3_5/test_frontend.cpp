@@ -3892,7 +3892,7 @@ int test_thinking_budget_message() {
     message_options.vision_enabled = false;
     message_options.thinking_budget_message = "Time to act now:";
     const std::string expected_control =
-        "Time to act now:" + std::string(fi::kCanonicalReasoningCloseSerialization);
+        "Time to act now:" + fi::ReasoningFormat{}.close;
     const Frontend message_frontend = make_frontend(resources(), message_options);
     int failures                     = 0;
     auto session = message_frontend.make_output_session(
@@ -3941,6 +3941,24 @@ int test_thinking_budget_message() {
         exact_tokens, infernix::text::DecodeOptions{.skip_special_tokens = false});
     failures += check(exact_text == expected_control,
                       "canonical close was appended to a message that already had it");
+
+    // A message that ends with a close in another template's spelling (Qwen4's bare `</think>`) ends with this
+    // template's close instead of failing startup with a second one.
+    for (const char* spelled : {"Time to act now:</think>", "Time to act now:\n</think>\n", "Time to act now:</think> "}) {
+        infernix::models::qwen3_5::FrontendOptions spelled_options = message_options;
+        spelled_options.thinking_budget_message                    = spelled;
+        const Frontend spelled_frontend = make_frontend(resources(), spelled_options);
+        auto spelled_session            = spelled_frontend.make_output_session(
+            thinking_prompt(spelled_frontend), {}, {}, infernix::ThinkingControlOptions{.budget = 2});
+        (void)spelled_session.preview_model(model_tokens, 20, infernix::FinishReason::OutputLimit);
+        (void)spelled_session.commit_preview();
+        const std::vector<infernix::TokenId> spelled_tokens(spelled_session.pending_control_tokens().begin(),
+                                                            spelled_session.pending_control_tokens().end());
+        failures += check(fixture_tokenizer().decode(spelled_tokens,
+                                                     infernix::text::DecodeOptions{.skip_special_tokens = false}) ==
+                              expected_control,
+                          "a message closed in another template's spelling did not take this template's close");
+    }
 
     infernix::models::qwen3_5::FrontendOptions terminal_options = message_options;
     terminal_options.thinking_budget_message = "<eos>";
@@ -4665,6 +4683,47 @@ int test_chat_template_role_support_probe() {
     return failures;
 }
 
+// A turn's framing is read from the template, so the output generates what the next request's history renders.
+// Qwen3.6 and Qwen3.8 close reasoning with "\n</think>\n\n" and put a "\n" between calls; a template framed as Qwen4's
+// (`<think>` + reasoning + `</think>` + answer, calls joined directly) is read as that. A template that does not render
+// a turn's reasoning keeps the Qwen3.5 framing.
+int test_chat_template_framing_probe() {
+    int failures = 0;
+    for (const std::string* source : {&thinking_toggle_template_source(), &reasoning_effort_template_source()}) {
+        const auto compiled = fi::CompiledChatTemplate::resolve(*source);
+        failures += check(compiled.reasoning_format() == fi::ReasoningFormat{} &&
+                              compiled.reasoning_format().separator() == "\n\n" &&
+                              compiled.reasoning_format().line_break() && !compiled.calls_joined(),
+                          "a maintained Qwen3 template was not read as \"<think>\\n\" ... \"\\n</think>\\n\\n\" with "
+                          "calls on separate lines");
+    }
+    constexpr std::string_view kQwen4Framed =
+        "{%- for message in messages -%}"
+        "{%- if message.role == 'assistant' -%}"
+        "{{- '<|im_start|>assistant\\n<think>' -}}"
+        "{%- if message.reasoning_content is defined -%}{{- message.reasoning_content -}}{%- endif -%}"
+        "{{- '</think>' + message.content -}}"
+        "{%- if message.tool_calls is defined -%}{%- for call in message.tool_calls -%}"
+        "{{- '<tool_call>\\n<function=' + call.function.name + '>\\n</function>\\n</tool_call>' -}}"
+        "{%- endfor -%}{%- endif -%}"
+        "{{- '<|im_end|>\\n' -}}"
+        "{%- else -%}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- endif -%}";
+    const auto qwen4 = fi::CompiledChatTemplate::resolve(kQwen4Framed);
+    failures += check(qwen4.reasoning_format().open == "<think>" && qwen4.reasoning_format().close == "</think>" &&
+                          qwen4.reasoning_format().separator().empty() && !qwen4.reasoning_format().line_break() &&
+                          qwen4.calls_joined(),
+                      "a Qwen4-framed template was not read as \"<think>\" ... \"</think>\" with calls joined directly");
+    constexpr std::string_view kNoReasoning =
+        "{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
+        "{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+    const auto plain = fi::CompiledChatTemplate::resolve(kNoReasoning);
+    failures += check(plain.reasoning_format() == fi::ReasoningFormat{} && !plain.calls_joined(),
+                      "a template that renders no reasoning did not keep the Qwen3.5 framing");
+    return failures;
+}
+
 int test_instruction_role_lowering() {
     std::vector<fi::ChatMessage> messages;
     for (const auto role : {infernix::ChatRole::System, infernix::ChatRole::User,
@@ -5054,6 +5113,7 @@ int main() try {
     failures += test_invalid_media_classification();
     failures += test_disabled_vision();
     failures += test_chat_template_role_support_probe();
+    failures += test_chat_template_framing_probe();
     failures += test_instruction_role_lowering();
     failures += test_checkpoint_template_prepare_lowers_instruction_roles();
     failures += test_checkpoint_lowering_precedes_leading_instruction_tap();

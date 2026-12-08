@@ -816,9 +816,9 @@ struct EngineOptions {
     // offloaded experts ignore it.
     std::filesystem::path route_trace_path;
     std::size_t grammar_cache_bytes    = 256ULL * 1024 * 1024;
-    // Message the model receives when it hits its thinking budget, before the canonical
-    // </think> close the frontend appends when the message lacks it. Empty preserves the
-    // model's built-in end-of-thinking control suffix.
+    // Message the model receives when it hits its thinking budget, closed as the chat template
+    // closes thinking (a close the message already ends with gives way to the template's).
+    // Empty preserves the model's built-in end-of-thinking control suffix.
     std::string thinking_budget_message;
     EnginePurpose purpose              = EnginePurpose::Generation;
     int device                         = 0;

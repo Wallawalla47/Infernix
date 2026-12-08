@@ -77,6 +77,10 @@ struct ToolCallOutputContract {
     // parameters names only those, each once and in any order, and a raw value keeps a
     // `\n</parameter>\n<parameter=NAME>` whose NAME the call cannot take as its text (declared_names()).
     bool declared_parameter_names = false;
+    // The chat template joins consecutive calls directly, with no `\n` between them (Qwen4's;
+    // CompiledChatTemplate::calls_joined): the constrained route's framing reads the next call's token right after a
+    // call's closing lines (CallFraming's `joined`).
+    bool joined_calls = false;
 
     // Whether a call of `tool` names only its declared parameters (declared_parameter_names).
     [[nodiscard]] bool declared_names(const Tool& tool) const noexcept {
@@ -90,7 +94,8 @@ struct ToolCallOutputContract {
 build_tool_call_output_contract(std::span<const std::string> tool_jsons,
                                 std::span<const std::string> deferred_tool_jsons = {},
                                 bool open_names = false, bool declared_parameter_names = false,
-                                std::span<const std::string> withdrawn_tool_names = {});
+                                std::span<const std::string> withdrawn_tool_names = {},
+                                bool joined_calls = false);
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,

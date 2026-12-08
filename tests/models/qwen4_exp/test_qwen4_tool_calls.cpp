@@ -204,8 +204,9 @@ int main() {
         std::vector<std::string> tools;
         for (const auto& tool : golden.at("tools")) { tools.push_back(tool.dump()); }
         // The request's declared tools, as a request with no tool choice reads them: the unconstrained route's contract
-        // (`tool_constraints: auto` with these open tools) and the default constrained one.
-        const auto declarations = fi::build_tool_call_output_contract(tools);
+        // (`tool_constraints: auto` with these open tools) and the default constrained one. Qwen4's template joins a
+        // turn's calls directly (CompiledChatTemplate::calls_joined), which the constrained route's call framing reads.
+        const auto declarations = fi::build_tool_call_output_contract(tools, {}, false, false, {}, /*joined_calls=*/true);
         infernix::ToolChoice automatic;
         automatic.constraints  = infernix::ToolConstraintMode::Automatic;
         const auto free_route  = fi::select_tool_call_contract(declarations, automatic);

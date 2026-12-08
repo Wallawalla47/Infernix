@@ -333,7 +333,14 @@ the grammar constraints read the FP32 logits; sampled requests draw by Gumbel-ma
 owner's call of 2026-11-24:** the Gumbel noise's uniform u (24 bits, plus 2^-25) rounded to exactly 1.0f at
 the top draw, which made that support entry's noise infinite, so it won whatever its probability (2^-24 an
 entry: about one draw in 800,000 over a 20-entry support); u is now held at the float below 1, so that one
-draw changes and every other keeps its bits. The prefix cache's
+draw changes and every other keeps its bits. **A framing fix, the owner's call of 2026-12-08:** on
+Qwen4-35B-A3B the frontend required Qwen3.5's framing (`\n\n` after `</think>`, `\n` between tool calls)
+where its chat template writes a bare `</think>` and joins calls directly; the framing is now read from the
+template ([constrained decoding](constrained-decoding.md), `ReasoningFormat`, `calls_joined`). Its kernels
+and logits keep their bits, but on that model the tokens of a request with a constraint (a tool grammar or
+an output constraint after thinking) and of a request whose thinking budget closes its thinking (the
+control now ends with the bare `</think>`) change; Qwen3.5, Qwen3.6, Qwen3.8 and Qwen3.8-Flash-Next
+artifacts, whose templates keep Qwen3.5's framing, keep theirs. The prefix cache's
 file records the route, so a lossless Engine never resumes another route's state.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more
