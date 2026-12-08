@@ -2850,8 +2850,8 @@ struct LoadSummary {
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
-    // A start on an EngineHost that took the resident model an earlier Engine on the host kept (Inkling 2 and the
-    // Qwen3.5 family's resident models; EngineHost): no artifact bytes read or uploaded, so the counts below are 0.
+    // A start on an EngineHost that took the model an earlier Engine on the host kept (Inkling 2, the Qwen3.5 family's
+    // resident models and Qwen4; EngineHost): no artifact bytes read or uploaded, so the counts below are 0.
     bool weights_reused                = false;
     double load_seconds                = 0.0;
     double upload_seconds              = 0.0;

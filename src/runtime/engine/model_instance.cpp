@@ -1040,7 +1040,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     std::optional<ModelKey> key;
     std::unique_ptr<models::qwen3_5::Model> kept;
     if (shelf && !plan_only) {
-        key  = model_key(models::Architecture::Qwen3_5, options, load);
+        key  = model_key(models::Architecture::Qwen3_5, options, load, reader);
         kept = shelf->take_qwen3_5(*key);
     }
     struct GiveBack {
