@@ -689,21 +689,21 @@ constexpr std::array kQualified{
     // per row chosen each round from the cut's calibrated acceptance against the measured round costs, a plain round
     // where drafting does not pay; the rows caps of dflash2-rows above), in place of pair rounds and plain rounds of
     // three or more rows. Measured (RTX 5090, 2026-12-08; infernix_decode_quality_gen, INT8 KV, 16 segments of 512 +
-    // 256 tokens, --spec mtp with --draft-tokens auto, generated tok/s without it -> with it, two runs each, alternating
-    // arms). Dense8: greedy two lanes 729-734 -> 792-804, three 623-628 -> 841, four 756-759 -> 958, six 870-872 ->
-    // 937-939, eight 1,076-1,093 -> 1,075-1,076 (level; rounds of eight rows are plain at the resident 8-column cap);
-    // sampled at temperature 1 two 627 -> 654-669, three 592-604 -> 767-770, four 715-717 -> 873-882, six 839-840 ->
-    // 906-909, eight 1,042-1,046 -> 1,048-1,062. The bit-exact artifact: greedy two 623 -> 677-683, four 633-636 ->
-    // 843, eight 936-946 -> 926-935 (-1.1 %, the ranges apart; its rounds there all but 16 of ~4,060 plain, the cost
-    // not explained); sampled two 511-513 -> 534-538, four 575-584 -> 739-740, eight 878-882 -> 877-879. The FP8
-    // artifact (offloaded experts, rounds of up to eight rows): greedy two 370-371 -> 389, four 361-363 -> 438-440,
-    // eight 419-421 -> 482; sampled two 313-314 -> 324-328, four 343 -> 409-415, eight 409-411 -> 461. Greedy tokens
-    // against decoding without it (16 segments): Dense8 14, 14, 15, 16 and 16 equal at two, three, four, six and eight
-    // lanes, the bit-exact artifact 12, 15 and 16 at two, four and eight, FP8 15, 15 and 2 at two, four and eight
-    // (dflash2-rows also 2: rounds past 8 columns verify on other kernels), first apart between the 11th and 192nd
-    // token. Of the 12 segments parting at two to four lanes, 7 give one-lane decoding's tokens (decoding without
-    // the path parted from it there) and 5 their own, coherent near-tie choices. Registered by the owner's rule for
-    // request-coupling paths (2026-12-04).
+    // 256 tokens, --spec mtp with --draft-tokens auto, generated tok/s without it -> with it, two runs each,
+    // alternating arms). Dense8: greedy two lanes 729-734 -> 792-804, three 623-628 -> 841, four 756-759 -> 958, six
+    // 870-872 -> 937-939, eight 1,076-1,093 -> 1,075-1,076 (level; rounds of eight rows are plain at the resident
+    // 8-column cap); sampled at temperature 1 two 627 -> 654-669, three 592-604 -> 767-770, four 715-717 -> 873-882,
+    // six 839-840 -> 906-909, eight 1,042-1,046 -> 1,048-1,062. The bit-exact artifact: greedy two 623 -> 677-683, four
+    // 633-636 -> 843, eight 936-946 -> 926-935 (-1.1 %, the ranges apart; its rounds there all but 16 of ~4,060 plain;
+    // level in a rerun the same day, 922-926 -> 924-925); sampled two 511-513 -> 534-538, four 575-584 -> 739-740,
+    // eight 878-882 -> 877-879. The FP8 artifact (offloaded experts, rounds of up to eight rows): greedy two 370-371 ->
+    // 389, four 361-363 -> 438-440, eight 419-421 -> 482; sampled two 313-314 -> 324-328, four 343 -> 409-415, eight
+    // 409-411 -> 461. Greedy tokens against decoding without it (16 segments): Dense8 14, 14, 15, 16 and 16 equal at
+    // two, three, four, six and eight lanes, the bit-exact artifact 12, 15 and 16 at two, four and eight, FP8 15, 15
+    // and 2 at two, four and eight (dflash2-rows also 2: rounds past 8 columns verify on other kernels), first apart
+    // between the 11th and 192nd token. Of the 12 segments parting at two to four lanes, 7 give one-lane decoding's
+    // tokens (decoding without the path parted from it there) and 5 their own, coherent near-tie choices. Registered by
+    // the owner's rule for request-coupling paths (2026-12-04).
     Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::BFloat16, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
     Qualification{FastPath::MtpRows, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
