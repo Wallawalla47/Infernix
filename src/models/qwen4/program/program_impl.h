@@ -7980,11 +7980,12 @@ private:
     // i9-13900K at 6 workers on NVFP4 records).
     double cpu_expert_rate_ = 0.0; // 0 until measured
     double cpu_column_rate_ = 0.0;
-    // What an EngineHost's pool files this artifact's records and measurements under: "qwen4:" and the artifact
-    // id in hex.
+    // What an EngineHost's pool files this artifact's records and measurements under: "qwen4_exp:" and the artifact
+    // id in hex. The prefix keeps the family's name before the rename to `qwen4`: it is part of the key saved in the
+    // `.cpu-rates` file beside the expert state, which a changed prefix would no longer match.
     [[nodiscard]] std::string pool_identity() const {
         static constexpr char kHex[] = "0123456789abcdef";
-        std::string identity = "qwen4:";
+        std::string identity = "qwen4_exp:";
         for (const std::byte b : parameters_.model.info().artifact_id) {
             identity += kHex[std::to_integer<unsigned>(b) >> 4U];
             identity += kHex[std::to_integer<unsigned>(b) & 15U];

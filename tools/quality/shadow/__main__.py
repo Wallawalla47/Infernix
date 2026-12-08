@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
         from . import qwen3_5
         logits = qwen3_5.run(weights, tokens, positions, log)
-    elif model_type.startswith("qwen4"):
+    elif model_type.startswith("qwen4_exp"):  # Qwen3.8-Flash-Next's stored text model type
         from . import qwen4
         logits = qwen4.run(weights, tokens, positions, log, ngram_volume=args.ngram_volume)
     else:
