@@ -238,8 +238,11 @@ On Dense8 the new heads accept 3.36-4.96 tokens a round where the old ones accep
 is the decode-width fix). DFlash2 still decodes 1.5-2.3 times as fast as MTP on every prompt and artifact, so
 `--spec auto` keeps taking it. Continuing reference text and code (16 passages of 512 + 256 tokens), DFlash2 is as
 fast as MTP or faster on all three artifacts at one, two, four and eight requests at once, greedy and sampled: within
-2 % at one request greedy, sampled 7 % faster on the NVFP4 artifacts and level on FP8, 16-25 % faster at four
-requests, and at eight up to 1 % (NVFP4) or 11-13 % (FP8) faster. A `--spec-min-p` cut on DFlash2 or a refitted cut for MTP gave no consistent gain
+2 % at one request greedy, sampled 7 % faster on the NVFP4 artifacts and level on FP8, and 2-8 % faster at two. MTP
+drafts for at most two requests at a time, so from four requests on it decodes plain while DFlash2 still drafts
+(16-25 % faster at four); at eight, DFlash2 drafts on FP8 (11-13 % faster) and, like MTP, decodes plain on the NVFP4
+artifacts. A `--spec-min-p` cut on DFlash2 gave no gain; MTP's draft cut refitted to the new heads was up to 4 %
+faster at one request and not at two
 ([measurements](maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
 
 On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
