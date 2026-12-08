@@ -223,6 +223,21 @@ every round. Drafting never changes a request's output while it decodes alone: o
 give the plain runs' text, since
 every decode and verification width computes a column alike.
 
+The MTP figures above are the MTP drafter as first published. With Qwen's republished MTP heads (2026-12-07, see
+[Convert](#convert)), on release windows-2026.12.07 (2026-12-08, the same prompts and settings, each run twice; Dense8
+and bit-exact with the n-gram tables above, FP8 with its FP8 table and the CLI's default expert placement, its first
+run after the update relearning the expert cache at 224 tok/s and left out):
+
+| Artifact | `--spec mtp --draft-tokens auto` | Tokens a round | `--spec dflash2 --draft-tokens auto --lm-head-draft` |
+|---|---|---|---|
+| Dense8 | 557-657 tok/s | 3.36-4.96 | 926-1,200 tok/s |
+| bit-exact | 405-481 | 3.19-4.73 | 764-918 |
+| FP8 | 286-351 | 3.38-4.55 | 433-577 |
+
+On Dense8 the new heads accept 3.36-4.96 tokens a round where the old ones accepted 2.38-2.87 (part of the speed gain
+is the decode-width fix). DFlash2 still decodes 1.5-2.3 times as fast as MTP on every prompt and artifact, so
+`--spec auto` keeps taking it.
+
 On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
 exactly (the `screened-lm-head` fast path, on by default since 2026-12-05). Against the exact head (INT8 KV, DFlash2
 auto with the proposal head, 16 requests of 512 + 256 tokens, two rounds, decode phase): one lane 6.95 s against
