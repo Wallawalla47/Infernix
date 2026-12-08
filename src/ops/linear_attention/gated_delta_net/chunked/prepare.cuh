@@ -38,6 +38,11 @@ __device__ __forceinline__ float power_of_two_floor(float x) {
     return __uint_as_float(__float_as_uint(x) & 0x7f800000U);
 }
 
+// 1/p for a power of two p = 2^e, -126 < e < 127, exactly (its exponent field negated); no division.
+__device__ __forceinline__ float power_of_two_reciprocal(float p) {
+    return __uint_as_float(0x7f000000U - __float_as_uint(p));
+}
+
 __device__ __forceinline__ unsigned pack_f16x2_rn(float lo, float hi) {
     unsigned out;
     asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(out) : "f"(hi), "f"(lo));
@@ -88,7 +93,8 @@ __device__ __forceinline__ void prepare_chunk(const Arguments& args, QkChunk* __
         ks             = warp_sum<16>(ks);
         const float qi = rsqrtf(qs + kNormEps), ki = rsqrtf(ks + kNormEps);
         const float qp = power_of_two_floor(qi), kp = power_of_two_floor(ki);
-        const float q_factor = Normalize ? qi / qp : 1.0F / qp, k_factor = Normalize ? ki / kp : 1.0F / kp;
+        const float qr = power_of_two_reciprocal(qp), kr = power_of_two_reciprocal(kp);
+        const float q_factor = Normalize ? qi * qr : qr, k_factor = Normalize ? ki * kr : kr;
         if ((v & 15) == 0) {
             sm.q_norm[row] = q_factor;
             sm.k_norm[row] = k_factor;
@@ -105,11 +111,13 @@ __device__ __forceinline__ void prepare_chunk(const Arguments& args, QkChunk* __
         const int idx = vector_index(row, col);
         store_vec(sm.qk.q + idx, qv);
         store_vec(sm.qk.k + idx, kv);
-        auto& packet = qk_workspace[static_cast<std::int64_t>(qh) * chunks + chunk];
-        store_vec(packet.q + idx, qv);
-        store_vec(packet.k + idx, kv);
     }
     __syncthreads();
+    {   // The packet to the workspace in 16-byte copies of the shared one.
+        auto* dst       = reinterpret_cast<uint4*>(qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk);
+        const auto* src = reinterpret_cast<const uint4*>(&sm.qk);
+        for (int i = tid; i < static_cast<int>(sizeof(QkChunk) / 16); i += blockDim.x) dst[i] = src[i];
+    }
 
     // The Gram matrices of the represented Q/K the recurrence loads, once per Q/K head.
     if (warp < 2) {
