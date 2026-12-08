@@ -257,7 +257,7 @@ void bench_codec(const char* dump) {
               << " GB/s (one), " << raw / eight / 1e9 << " GB/s (eight)\n";
 }
 
-// The codec with a partial SSD copy (Qwen4Exp leaves out its DFlash2 ring): 16 of 17 image slabs are
+// The codec with a partial SSD copy (Qwen4 leaves out its DFlash2 ring): 16 of 17 image slabs are
 // packed into 15, and a promotion decodes them and zero-fills the 17th.
 void test_packed_partial(const std::filesystem::path& directory) {
     std::filesystem::create_directories(directory);

@@ -1375,7 +1375,7 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
                 return;
             }
         }
-        // Two CTAs an SM (MinBlocks 2, 64 registers) only where that instance does not spill: NVFP4 KV at Qwen4Exp's 12
+        // Two CTAs an SM (MinBlocks 2, 64 registers) only where that instance does not spill: NVFP4 KV at Qwen4's 12
         // heads a KV head (the other storages' instances spill 165-171 local loads and stores there and ran 2-3x
         // slower), and only past one wave: at most one wave it ran 6-12 % slower at 8K (one or two columns) and equal
         // at 128K; past it, at three to eight columns, 6-14 % faster at 1K-4K, 4-9 % at 8K and 7-13 % at 128K against

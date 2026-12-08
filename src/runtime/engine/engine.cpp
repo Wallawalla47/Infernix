@@ -19,7 +19,7 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/inkling2_instance.h"
-#include "runtime/engine/qwen4_exp_instance.h"
+#include "runtime/engine/qwen4_instance.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 
 #include <cuda_runtime.h>
@@ -102,8 +102,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     }
     try {
         const artifact::Reader reader(engine_options.artifact_path);
-        if (runtime::artifact_is_qwen4_exp(reader)) {
-            architecture = models::Architecture::Qwen4Exp;
+        if (runtime::artifact_is_qwen4(reader)) {
+            architecture = models::Architecture::Qwen4;
             const SpeculativeOptions& speculative = engine_options.speculative;
             if (speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
                 engine_options.purpose == EnginePurpose::Generation) {
@@ -366,17 +366,17 @@ public:
     using GenerationCore = runtime::EngineCore<runtime::ModelInstance>;
     using ScoringCore    = runtime::CausalScoreCore<runtime::ModelInstance>;
     // Qwen3.8-Flash-Next: the common cores over its own Program.
-    using Qwen4ExpCore        = runtime::EngineCore<runtime::Qwen4ExpInstance>;
-    using Qwen4ExpScoringCore = runtime::CausalScoreCore<runtime::Qwen4ExpInstance>;
+    using Qwen4Core        = runtime::EngineCore<runtime::Qwen4Instance>;
+    using Qwen4ScoringCore = runtime::CausalScoreCore<runtime::Qwen4Instance>;
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
-                              std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Qwen4ExpScoringCore>,
+                              std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>;
 
     // The core's prepared prompt, taken from the facade's variant.
@@ -418,20 +418,20 @@ public:
             finalize_phase.complete();
             return;
         }
-        if (architecture == models::Architecture::Qwen4Exp) {
-            auto constructed  = runtime::construct_qwen4_exp(options, device, nullptr, std::move(slot_pool));
+        if (architecture == models::Architecture::Qwen4) {
+            auto constructed  = runtime::construct_qwen4(options, device, nullptr, std::move(slot_pool));
             options           = std::move(constructed.options);
             qwen4             = std::move(constructed.instance);
             load              = std::move(constructed.load);
             model_metadata    = std::move(constructed.model_metadata);
             load.cuda_sync_mode = device.sync_mode();
-            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Qwen4Exp);
+            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Qwen4);
             sampling_defaults = qwen4->frontend.sampling_defaults();
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
             if (options.purpose == EnginePurpose::CausalScoring) {
-                core = std::make_unique<Qwen4ExpScoringCore>(*qwen4, device);
+                core = std::make_unique<Qwen4ScoringCore>(*qwen4, device);
             } else {
-                core = std::make_unique<Qwen4ExpCore>(*qwen4, device, options);
+                core = std::make_unique<Qwen4Core>(*qwen4, device, options);
             }
             finalize_phase.complete();
             return;
@@ -494,7 +494,7 @@ public:
 
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
         return (std::holds_alternative<std::unique_ptr<GenerationCore>>(core) ||
-                std::holds_alternative<std::unique_ptr<Qwen4ExpCore>>(core) ||
+                std::holds_alternative<std::unique_ptr<Qwen4Core>>(core) ||
                 std::holds_alternative<std::unique_ptr<Inkling2Core>>(core)) &&
                options.context_cache.enabled &&
                !options.context_cache.hybrid.persistent_file.empty();
@@ -553,7 +553,7 @@ public:
     EngineOptions options;
     DeviceContext device;
     std::unique_ptr<runtime::ModelInstance> active;
-    std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
+    std::unique_ptr<runtime::Qwen4Instance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     LoadSummary load;
     ModelMetadata model_metadata;
@@ -658,8 +658,8 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     EnginePlan plan;
     if (architecture == models::Architecture::Inkling2Loop) {
         (void)runtime::construct_inkling2(options, device, &plan);
-    } else if (architecture == models::Architecture::Qwen4Exp) {
-        (void)runtime::construct_qwen4_exp(options, device, &plan);
+    } else if (architecture == models::Architecture::Qwen4) {
+        (void)runtime::construct_qwen4(options, device, &plan);
     } else {
         (void)runtime::construct_model(options, device, &plan);
     }
@@ -765,9 +765,9 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
         throw std::invalid_argument("score_tokens prompt_hidden_states is not offered on the lossless route");
     }
     // The last user message's end is found by Qwen4-35B-A3B's Program (its gate's turn ends); the Program refuses
-    // another Qwen4Exp artifact's prompt, and the other families have no such readout.
+    // another Qwen4 artifact's prompt, and the other families have no such readout.
     if (options.hidden_states_at_last_user_end &&
-        !std::holds_alternative<std::unique_ptr<Impl::Qwen4ExpScoringCore>>(impl_->core)) {
+        !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core)) {
         throw std::invalid_argument("score_tokens hidden states at the last user message's end are Qwen4-35B-A3B's only");
     }
     const bool hidden_states          = options.prompt_hidden_states;

@@ -38,7 +38,7 @@ int dflash2_conformance() {
                        tokens, graphs);
 }
 
-// The Qwen4Exp shared experts, Qwen3.8-Flash-Next's gate/up [1280, 2560] -> [640] and Qwen4-35B-A3B's
+// The Qwen4 shared experts, Qwen3.8-Flash-Next's gate/up [1280, 2560] -> [640] and Qwen4-35B-A3B's
 // [1024, 2048] -> [512]: FP64 conformance across the stream-pair route (T <= 16) and the paired MMA tiles, graph
 // replays at the seams, and column invariance at T <= 16 (each column of a 16-column call equals that column alone).
 int shared_expert(const char* name, const int kK, const int kM, std::uint32_t seed) {

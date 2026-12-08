@@ -1,4 +1,4 @@
-"""Independent FP64 reference forward of Qwen3.8-Flash-Next (Qwen4Exp) on an NVIDIA checkpoint.
+"""Independent FP64 reference forward of Qwen3.8-Flash-Next (Qwen4) on an NVIDIA checkpoint.
 
     python -m tools.flash_next.reference --model PATH --tokens 248045,9707,11 --out ref.npz [--reference-points] [--a16-experts]
         [--force-routes routes.bin]
@@ -6,11 +6,11 @@
 The .npz holds the tokens, logits, every block's residual stream and routed experts, and each position's top k + 8
 experts by router logit with those logits (router_top_ids / router_top_logits), so a comparison can tell a
 near-tie at the k-th expert from a divergence. ``--force-routes`` takes another implementation's routed experts
-(infernix_qwen4_exp_forward_real_test --routes) in place of this evaluation's own top-k, each weighted by this
+(infernix_qwen4_forward_real_test --routes) in place of this evaluation's own top-k, each weighted by this
 evaluation's probabilities: where a near-tie broke the other way, the rest of that implementation's arithmetic is
 still compared with binary64.
 
-This is the model-level oracle for Infernix's Qwen4Exp implementation (AGENTS.md "Verification"). It
+This is the model-level oracle for Infernix's Qwen4 implementation (AGENTS.md "Verification"). It
 is written from the upstream ``qwen4_exp`` definitions (transformers ``modular_qwen4_exp.py`` and
 the Qwen3.5 / Qwen3-Next blocks it reuses) and reads the checkpoint directly, never Infernix's
 artifact or converter:
@@ -483,7 +483,7 @@ def main() -> int:
     parser.add_argument("--a16-experts", action="store_true", help="16-bit expert activations for every bank")
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--force-routes", type=Path,
-                        help="I32 [layers, T, k] routed expert ids (infernix_qwen4_exp_forward_real_test --routes) "
+                        help="I32 [layers, T, k] routed expert ids (infernix_qwen4_forward_real_test --routes) "
                              "that replace this evaluation's own top-k, each weighted by its own probabilities")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()

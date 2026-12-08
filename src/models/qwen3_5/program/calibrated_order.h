@@ -5,7 +5,7 @@
 // layer's routed experts from the highest cache priority to the lowest. The expert cache seeds its frames, and the
 // SSD tier its RAM, from it when no saved state is usable (runtime::expert_offload::ExpertOffload::warm_start;
 // docs/maintainer/qwen3_5-122b-offload-design.md §9.2; candidates §23 NU-43), as Qwen3.8-Flash-Next does from its
-// own (models/qwen4_exp/program/calibrated_order.h). The table (calibrated_order.inc) is generated from route traces
+// own (models/qwen4/program/calibrated_order.h). The table (calibrated_order.inc) is generated from route traces
 // of a mixed task set by tools/expert_cache_replay/calibrated_order.py; while it is empty no model has an order and
 // a first session starts with an empty cache, as before.
 

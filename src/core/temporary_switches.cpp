@@ -40,8 +40,8 @@ constexpr Registration kSwitches[] = {
     {"INFERNIX_TMP_STAGING_SLOTS", Scope::All, Kind::Value},
 
     // Debug diagnostic: the prefill projection inputs' FP16 headroom scan, written to this path
-    // (models/qwen4_exp/execution/activation_scan.cpp).
-    {"INFERNIX_TMP_ACTIVATION_SCAN", Scope::Qwen4Exp, Kind::Value},
+    // (models/qwen4/execution/activation_scan.cpp).
+    {"INFERNIX_TMP_ACTIVATION_SCAN", Scope::Qwen4, Kind::Value},
     // Offloaded experts: =<n> (1-64) runs a routing-sequence predictor beside the expert cache whose next
     // n experts per layer and lane each eviction spares while another resident is left
     // (runtime/expert_offload/route_predictor.h; candidates §13 PUB-22; A/B only after its replay
@@ -54,22 +54,22 @@ constexpr Registration kSwitches[] = {
     {"INFERNIX_TMP_REPLAY_BENCH", Scope::All, Kind::Value},
     // Flash-Next elastic KV: the idle shrink also runs while requests decode (after kKvIdleShrink without
     // an admission or release), releasing idle conversations' host-backed device blocks so the free top
-    // returns to the expert frames (models/qwen4_exp/program/program_impl.h apply_vram_target;
+    // returns to the expert frames (models/qwen4/program/program_impl.h apply_vram_target;
     // candidates §8.3 CF-06). Same bits.
-    {"INFERNIX_TMP_KV_SHRINK_BUSY", Scope::Qwen4Exp, Kind::Flag},
+    {"INFERNIX_TMP_KV_SHRINK_BUSY", Scope::Qwen4, Kind::Flag},
     // Offloaded experts, the multiplicity miss planner (PR #97; ops/expert_miss_plan.h, the Program's
     // mult_miss_plan): it splits generation rounds' misses (decode and verification, up to the CPU
     // channel's max_columns) by its cost cut instead of the divisor/share plan, and raises those rounds'
     // CPU job cap to their column budget. Same bits (thin experts give the same bits on either device).
     // Unset: on for NVFP4 W4A4 banks (where it was measured), off elsewhere; =off: the divisor/share
     // plan everywhere; any other value: the planner on every bank.
-    {"INFERNIX_TMP_MULT_MISS_PLAN", Scope::Qwen4Exp, Kind::Value},
+    {"INFERNIX_TMP_MULT_MISS_PLAN", Scope::Qwen4, Kind::Value},
     // The planner's link factor (runtime/expert_offload/mult_miss_controller.h mult_link_factor):
     // =<factor> 0.1..20 fixes it in place of the one the measured link rate gives (tuning on other links).
-    {"INFERNIX_TMP_MULT_LINK_FACTOR", Scope::Qwen4Exp, Kind::Value},
+    {"INFERNIX_TMP_MULT_LINK_FACTOR", Scope::Qwen4, Kind::Value},
     // TEMPORARY (2026-12-04): =N (2..16), dflash2-rows' rounds take up to N columns instead of 8 (program_impl.h,
     // rows_max_columns): rounds past the narrow decode routes, measured and profiled. Draft-only.
-    {"INFERNIX_TMP_ROWS_MAX_COLUMNS", Scope::Qwen4Exp, Kind::Value},
+    {"INFERNIX_TMP_ROWS_MAX_COLUMNS", Scope::Qwen4, Kind::Value},
     // Qwen3.5 automatic KV capacity: =<percent> 1..20; idle-wide-prefill may take up to that share of the
     // automatic capacity's pages for its wider prefill buffers and workspace (runtime/engine/model_instance.cpp).
     // Unset: it takes pages only while every lane's full context still fits, so a pool below
@@ -77,7 +77,7 @@ constexpr Registration kSwitches[] = {
     // does not select idle-wide-prefill.
     {"INFERNIX_TMP_IDLE_WIDE_KV_PERCENT", Scope::Qwen3_5, Kind::Value},
     // Offloaded-expert caches: =<fraction> (0, 1]; a prompt whose reused prefix covers at least that much
-    // of it neither scores its prefill routes nor seeds its experts (Flash-Next: models/qwen4_exp/program/
+    // of it neither scores its prefill routes nor seeds its experts (Flash-Next: models/qwen4/program/
     // program_impl.h apply_prompt_routes; the 122B: models/qwen3_5/program/offload.cpp end_pass; candidates
     // CF-01). Parsed by continuing_prompt(). Same bits (placement only).
     {"INFERNIX_TMP_CONTINUING_PROMPT", Scope::All, Kind::Value},

@@ -347,7 +347,7 @@ companions: one prompt a call.
   without MTP. Each lane's mixers run on its own columns and one MoE runs over all of them, so a layer's routed
   experts are staged, copied or CPU-served once for the group (Flash-Next design §19.3.57). Where no routed
   expert job takes its kernel by the call's width (W4A16, GGUF and block-FP8 experts) each lane's bits are its
-  unit alone's on every route (`infernix_qwen4_exp_prefill_group_real_test`); where some do (W4A4 experts,
+  unit alone's on every route (`infernix_qwen4_prefill_group_real_test`); where some do (W4A4 experts,
   `expert-a4-residual`) groups form only with the request-coupling `prefill-groups` fast path (registered on
   QAD Dense8's configuration, model-quality 6.7). Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
   finishes sooner than its calls one after another and the last prompt's first token comes earlier, but the

@@ -824,7 +824,7 @@ int test_dense() {
 
 // bf16_p12 (BF16 packed at load) at Flash-Next's D: a table holding escapes (zeros, tiny and large weights outside a
 // row's exponent window) gives the BF16 rows bit for bit, read from device memory and from mapped pinned host memory
-// (where the Qwen4Exp embedding lives), into aligned and two-byte-aligned outputs; out-of-range ids embed zeros.
+// (where the Qwen4 embedding lives), into aligned and two-byte-aligned outputs; out-of-range ids embed zeros.
 int test_p12() {
     constexpr std::int32_t kRows = 4096, kD = 2560;
     std::vector<std::uint16_t> table(static_cast<std::size_t>(kRows) * kD);

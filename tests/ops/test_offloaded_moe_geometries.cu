@@ -5,7 +5,7 @@
 // records in device frames, read zero-copy from the pinned host bank, staged through 3 or 64 device
 // slots (serial passes) or 16 (double-buffered on an overlap stream), on the forked route, and served
 // by the host expert engine through the CPU miss channel, and resident (every frame -1, no staging slot, the
-// records read in place from a device bank: the Qwen4Exp Program's resident expert mode); the staged and
+// records read in place from a device bank: the Qwen4 Program's resident expert mode); the staged and
 // CPU-served routes also from the bank's CSF records (csf_record.h). Calls of at most 64 columns run their narrow experts on the
 // narrow ring (each of its column variants), wider ones on the one-pass kernels.
 //

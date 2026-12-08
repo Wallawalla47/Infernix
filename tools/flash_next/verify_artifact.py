@@ -1,4 +1,4 @@
-"""Word-equality qualification of a qwen4_exp artifact against its checkpoint (design §6.1, §16.3).
+"""Word-equality qualification of a qwen4 artifact against its checkpoint (design §6.1, §16.3).
 
     python -m tools.flash_next.verify_artifact --model CHECKPOINT --artifact OUT.infernix \
         (--ngram OUT.ngram [--ngram-rows all|N] | --no-ngram) [--drafter DFLASH2_CHECKPOINT]
@@ -25,7 +25,7 @@ Every logical parameter the recipe stores as the checkpoint has it must equal th
 - the n-gram volume's header, geometry and id, and its rows (all of them, or a sample): FP8 rows
   equal the checkpoint's FP8 words, or its BF16 table's per-tensor quantization; the BF16 rows of an
   artifact bound to a BF16 volume equal its BF16 table, or quantize to its FP8 table's words
-  (qwen4_exp.NgramTable); NVFP4 rows equal the checkpoint's codes and block scales, and the header
+  (qwen4.NgramTable); NVFP4 rows equal the checkpoint's codes and block scales, and the header
   its format tag and FP32 multiplier.
 
 Parameters the recipe re-quantizes (``q8_g32_fp16``/``q4_g64_fp16``/``q2_g64_fp16``: every recipe's MTP drafter,
@@ -56,7 +56,7 @@ from tools.artifact.codecs.fp8_row import decode_fp8_row_scaled_words
 from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_expert_bank_words, decode_nvfp4_rg16_words
 from tools.artifact.layouts import fp8_expert_geometry
 from tools.artifact.reader import Artifact
-from tools.convert import qwen4_exp
+from tools.convert import qwen4
 from tools.convert.methods import bf16_from_float64
 from tools.convert.sources.modelopt import fp8_block_matrix_raw, nvfp4_matrix_words, nvfp4_packed_matrix_words
 from tools.convert.sources.safetensors import SafetensorsSource
@@ -164,7 +164,7 @@ def verify_bank(artifact, store, binding, source) -> int:
     return bad
 
 
-def verify_fp8_bank(artifact, binding, source: qwen4_exp.Fp8ExpertBankSource) -> int:
+def verify_fp8_bank(artifact, binding, source: qwen4.Fp8ExpertBankSource) -> int:
     """Each ``fp8_expert_b128_v1`` record equals the checkpoint's codes and BF16 tile scales of its
     expert, then zero padding; returns the mismatching experts."""
 
@@ -188,7 +188,7 @@ def verify_fp8_bank(artifact, binding, source: qwen4_exp.Fp8ExpertBankSource) ->
     return bad
 
 
-def verify_ngram(source: qwen4_exp.NgramTable, path: Path, table: dict, rows: str) -> tuple[int, int]:
+def verify_ngram(source: qwen4.NgramTable, path: Path, table: dict, rows: str) -> tuple[int, int]:
     shards = source.shards
     bf16 = table["format"] == "bf16"
 
@@ -199,11 +199,11 @@ def verify_ngram(source: qwen4_exp.NgramTable, path: Path, table: dict, rows: st
         return int((vol != source.codes(name, begin, end)).any(dim=1).sum())
 
     with path.open("rb") as stream:
-        header = stream.read(qwen4_exp.NGRAM_HEADER.size)
+        header = stream.read(qwen4.NGRAM_HEADER.size)
         magic, version, header_bytes, nrows, row_bytes, per_block, block_bytes, blocks, vid = (
-            qwen4_exp.NGRAM_HEADER.unpack(header)
+            qwen4.NGRAM_HEADER.unpack(header)
         )
-        expected = (qwen4_exp.NGRAM_MAGIC, qwen4_exp.NGRAM_VERSION, table["header_bytes"], table["rows"],
+        expected = (qwen4.NGRAM_MAGIC, qwen4.NGRAM_VERSION, table["header_bytes"], table["rows"],
                     table["row_bytes"], table["rows_per_block"], table["block_bytes"], table["blocks"])
         if (magic, version, header_bytes, nrows, row_bytes, per_block, block_bytes, blocks) != expected:
             raise ValueError("n-gram volume header differs from the artifact's table geometry")
@@ -213,10 +213,10 @@ def verify_ngram(source: qwen4_exp.NgramTable, path: Path, table: dict, rows: st
             raise ValueError("n-gram volume size differs from its geometry")
         if table["format"] == "nvfp4":
             stream.seek(0)
-            fields = stream.read(qwen4_exp.NGRAM_NVFP4_SCALE_OFFSET + qwen4_exp.NGRAM_NVFP4_SCALE.size)
-            tag = qwen4_exp.NGRAM_FORMAT.unpack_from(fields, qwen4_exp.NGRAM_FORMAT_OFFSET)[0]
-            bits = qwen4_exp.NGRAM_NVFP4_SCALE.unpack_from(fields, qwen4_exp.NGRAM_NVFP4_SCALE_OFFSET)[0]
-            if tag != qwen4_exp.NGRAM_FORMAT_CODES["nvfp4"] or bits != (
+            fields = stream.read(qwen4.NGRAM_NVFP4_SCALE_OFFSET + qwen4.NGRAM_NVFP4_SCALE.size)
+            tag = qwen4.NGRAM_FORMAT.unpack_from(fields, qwen4.NGRAM_FORMAT_OFFSET)[0]
+            bits = qwen4.NGRAM_NVFP4_SCALE.unpack_from(fields, qwen4.NGRAM_NVFP4_SCALE_OFFSET)[0]
+            if tag != qwen4.NGRAM_FORMAT_CODES["nvfp4"] or bits != (
                 source.nvfp4_scale().view(torch.int32).item() & 0xFFFFFFFF
             ):
                 raise ValueError("NVFP4 n-gram volume header differs from the table's format or multiplier")
@@ -277,7 +277,7 @@ def main() -> int:
         components = tuple(artifact.directory.components)
         if ("dflash2" in components) != (drafter is not None):
             raise SystemExit("an artifact with a dflash2 component takes --drafter (its checkpoint), and only it")
-        model = qwen4_exp.build_model(store, components=components, ngram_format=text["ngram_table"]["format"],
+        model = qwen4.build_model(store, components=components, ngram_format=text["ngram_table"]["format"],
                                       drafter=drafter)
         # The proposal head (--lm-head-draft) is built from a frequency ranking, and the heads' 2-bit screens
         # (--screen-heads) from the LM head, outside the logical model.
@@ -292,7 +292,7 @@ def main() -> int:
             binding = bindings[name]
             if name.endswith(("/moe/experts", "/moe/shared_expert")) and name.startswith("text/"):
                 source = parameter.source
-                if isinstance(source, qwen4_exp.Fp8ExpertBankSource):
+                if isinstance(source, qwen4.Fp8ExpertBankSource):
                     report["expert_mismatches"] += verify_fp8_bank(artifact, binding, source)
                 else:
                     report["expert_mismatches"] += verify_bank(artifact, store, binding, source)
@@ -341,7 +341,7 @@ def main() -> int:
                 report["tensor_mismatches"].append(name)
         if args.ngram is not None:
             table = text["ngram_table"]
-            checked, bad = verify_ngram(qwen4_exp.ngram_table(store, text), args.ngram, table, args.ngram_rows)
+            checked, bad = verify_ngram(qwen4.ngram_table(store, text), args.ngram, table, args.ngram_rows)
             report["ngram_rows_checked"], report["ngram_row_mismatches"] = checked, bad
     report["seconds"] = time.time() - start
     print(json.dumps(report, indent=2))

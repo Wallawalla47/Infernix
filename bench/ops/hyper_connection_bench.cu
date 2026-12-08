@@ -1,4 +1,4 @@
-// Benchmark of hyper_connection_mix, the block mixer of Qwen4Exp's hyper-connection residual, at
+// Benchmark of hyper_connection_mix, the block mixer of Qwen4's hyper-connection residual, at
 // Flash-Next's geometry: S = 4 streams of H = 2560, rank 320, the down projection with its 4
 // injection rows. Weights are row-split Q8_G32_FP16 (Dense8) with K padded to 128, BF16
 // contiguous (the bit-exact artifact), or those BF16 values packed at load (bf16_p12: the same output bits as

@@ -314,7 +314,7 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
 @pytest.mark.parametrize("model_type,gated", [("inkling2_loop_text", True), ("qwen4_moe_text", True),
                                                ("qwen4_exp_text", False), ("qwen3_5_moe_text", False), ("", False)])
 def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model_type: str, gated: bool) -> None:
-    # --dynamic-ablation runs on Inkling 2 and Qwen4-35B-A3B (qwen4_moe_text); Flash-Next shares the qwen4_exp family
+    # --dynamic-ablation runs on Inkling 2 and Qwen4-35B-A3B (qwen4_moe_text); Flash-Next shares the qwen4 family
     # (qwen4_exp_text) and the engine refuses the option there, so it must not get a gate.
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: model_type)
     assert EN.supports_gate(Path("model.infernix")) is gated

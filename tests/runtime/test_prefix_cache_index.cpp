@@ -2195,7 +2195,7 @@ void test_ssd_write_back_and_demotion() {
     require(index.stats().ssd_by_kind[static_cast<std::size_t>(SnapshotKind::Tap)].writes == 0, "no tap was written");
 }
 
-// SSD copies may keep only the first image slabs (Qwen4Exp leaves out its DFlash2 ring): the write-back
+// SSD copies may keep only the first image slabs (Qwen4 leaves out its DFlash2 ring): the write-back
 // and the SSD room cover those, and a promotion fills every Host image slab, zeroing the left-out ones.
 void test_ssd_partial_image() {
     RecordingBackend backend;

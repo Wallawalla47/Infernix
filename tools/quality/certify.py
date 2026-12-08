@@ -73,7 +73,7 @@ class Config:
     """One certified configuration: an artifact with the engine options that define its declared design."""
     key: str
     artifact: str                 # LOCAL.json key
-    family: str                   # qwen3_5 | qwen4_exp
+    family: str                   # qwen3_5 | qwen4
     declared: bool                # declares activation quantization: R(A, bf16) is the design reference
     stress: tuple[str, ...]       # the stress arm's speculation: the artifact's default drafter
     extra: tuple[str, ...] = ()   # engine options of the configuration itself
@@ -90,14 +90,14 @@ CONFIGS = (
     Config("q27gw", "q27gw", "qwen3_5", False, ("--spec", "dflash2", "--draft-tokens", "7")),
     Config("q35", "q35", "qwen3_5", False, ("--spec", "mtp", "--draft-tokens", "auto"), specdist=True,
            representative=True),
-    Config("rc", "rc", "qwen4_exp", False, FN_MTP, specdist=True, representative=True),
-    Config("iq3", "iq3", "qwen4_exp", False, FN_MTP),
-    Config("fp8", "fp8", "qwen4_exp", False, FN_MTP),
-    Config("fp4l", "fp4l", "qwen4_exp", False, FN_MTP),
-    Config("fp4l-a4", "fp4l", "qwen4_exp", True, FN_MTP, extra=("--expert-a4-activations",)),
-    Config("d8", "d8", "qwen4_exp", True,
+    Config("rc", "rc", "qwen4", False, FN_MTP, specdist=True, representative=True),
+    Config("iq3", "iq3", "qwen4", False, FN_MTP),
+    Config("fp8", "fp8", "qwen4", False, FN_MTP),
+    Config("fp4l", "fp4l", "qwen4", False, FN_MTP),
+    Config("fp4l-a4", "fp4l", "qwen4", True, FN_MTP, extra=("--expert-a4-activations",)),
+    Config("d8", "d8", "qwen4", True,
            ("--spec", "dflash2", "--draft-model", "{draft_model}", "--draft-tokens", "auto"), specdist=True),
-    Config("ra", "ra", "qwen4_exp", True, FN_MTP),
+    Config("ra", "ra", "qwen4", True, FN_MTP),
 )
 
 
@@ -432,7 +432,7 @@ class Planner:
             draft = next((v.get("draft_model") for v in self.local.values() if v.get("draft_model")), None)
             if draft:
                 env["INFERNIX_QWEN4_DFLASH2"] = draft
-            suites.append(("functional-qwen4_exp-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_exp_",
+            suites.append(("functional-qwen4-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_",
                                                                 "-E", "lossless"], env, 240))
         for name, argv, env, minutes in suites:
             if earlier := self.reused(name):

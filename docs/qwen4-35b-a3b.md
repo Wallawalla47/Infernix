@@ -6,7 +6,7 @@ routed expert resident in VRAM. It converts RadixArk's
 one `.infernix` file that holds the text model, its MTP drafter, RadixArk's DFlash2 drafter, the vision tower and the
 proposal head for `--lm-head-draft`; the n-gram table of the model's per-layer embeddings lives in its own volume
 beside it ([n-gram tables](#n-gram-tables)). The model is the same mathematics as [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) at other widths, so one
-implementation (model family `qwen4_exp`) runs both; the 35B's experts fit the card, so they are read in place instead
+implementation (model family `qwen4`) runs both; the 35B's experts fit the card, so they are read in place instead
 of through Flash-Next's expert cache.
 
 Generation works through `infernix` and `infernix-serve` with MTP or DFlash2 drafting, one to eight lanes and
@@ -19,7 +19,7 @@ feature's status (§16).
 
 | | |
 |---|---|
-| Architecture | `Qwen4MoeForConditionalGeneration` in the checkpoint; the artifact's text model is `Qwen4MoeForCausalLM` (`qwen4_moe_text`), run by the `qwen4_exp` family |
+| Architecture | `Qwen4MoeForConditionalGeneration` in the checkpoint; the artifact's text model is `Qwen4MoeForCausalLM` (`qwen4_moe_text`), run by the `qwen4` family |
 | Layers | 40: 30 Gated DeltaNet (16 key and 32 value heads) and 10 Qwen sparse attention (16 query and 2 KV heads of 256, an indexer selecting the attended blocks) |
 | Experts | 256 routed experts a layer of 512, 8 per token, and a shared expert of 512; NVFP4 with 16-bit activations by default, or Qwen's FP8 in RAM behind a VRAM expert cache ([the FP8 artifact](#experts-in-ram)) |
 | Residual | 4 hyper-connection streams of 2,048 (rank 256); per-layer n-gram embeddings (PLE) |
@@ -222,6 +222,28 @@ Flash-Next's 0.31) the automatic length decodes 3.5-9 % faster than with Flash-N
 every round. Drafting never changes a request's output while it decodes alone: on both artifacts the drafted runs
 give the plain runs' text, since
 every decode and verification width computes a column alike.
+
+The MTP figures above are the MTP drafter as first published. With Qwen's republished MTP heads (2026-12-07, see
+[Convert](#convert)), on release windows-2026.12.07 (2026-12-08, the same prompts and settings, each run twice; Dense8
+and bit-exact with the n-gram tables above, FP8 with its FP8 table and the CLI's default expert placement, its first
+run after the update relearning the expert cache at 224 tok/s and left out):
+
+| Artifact | `--spec mtp --draft-tokens auto` | Tokens a round | `--spec dflash2 --draft-tokens auto --lm-head-draft` |
+|---|---|---|---|
+| Dense8 | 557-657 tok/s | 3.36-4.96 | 926-1,200 tok/s |
+| bit-exact | 405-481 | 3.19-4.73 | 764-918 |
+| FP8 | 286-351 | 3.38-4.55 | 433-577 |
+
+On Dense8 the new heads accept 3.36-4.96 tokens a round where the old ones accepted 2.38-2.87 (part of the speed gain
+is the decode-width fix). DFlash2 still decodes 1.5-2.3 times as fast as MTP on every prompt and artifact, so
+`--spec auto` keeps taking it. Continuing reference text and code (16 passages of 512 + 256 tokens), DFlash2 is as
+fast as MTP or faster on all three artifacts at one, two, four and eight requests at once, greedy and sampled: within
+2 % at one request greedy, sampled 7 % faster on the NVFP4 artifacts and level on FP8, and 2-8 % faster at two. MTP
+drafts for at most two requests at a time, so from four requests on it decodes plain while DFlash2 still drafts
+(16-25 % faster at four); at eight, DFlash2 drafts on FP8 (11-13 % faster) and, like MTP, decodes plain on the NVFP4
+artifacts. A `--spec-min-p` cut on DFlash2 gave no gain; MTP's draft cut refitted to the new heads was up to 4 %
+faster at one request and not at two
+([measurements](maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
 
 On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
 exactly (the `screened-lm-head` fast path, on by default since 2026-12-05). Against the exact head (INT8 KV, DFlash2

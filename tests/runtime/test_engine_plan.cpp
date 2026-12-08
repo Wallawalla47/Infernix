@@ -210,22 +210,22 @@ int main() {
         const std::uint64_t inkling[] = {18075996392ULL, 694001408ULL, 332665344ULL, 178651136ULL};
         failures += check(planned_start_device_bytes(inkling) == 19287506944ULL,
                           "Inkling 2's four allocations take their pages and one block");
-        // Qwen4Exp (RTX 5090, 2026-12-07, every allocation logged): the FP8 Qwen4-35B-A3B's arena and packed block took
+        // Qwen4 (RTX 5090, 2026-12-07, every allocation logged): the FP8 Qwen4-35B-A3B's arena and packed block took
         // 5,213,519,872 bytes of free VRAM with the kernel images and the Parameters' scale tables (one shared chunk,
         // which an ablation direction of 327,680 bytes joined); Flash-Next Dense8's arena and DFlash2 companion arena
         // 5,479,858,176.
         const std::uint64_t fp8[] = {4690144000ULL, 516750848ULL};
         failures += check(planned_offload_start_device_bytes(fp8) == 5213519872ULL,
-                          "Qwen4Exp: the weights' pages, the kernel images' block and the small tables' chunk");
+                          "Qwen4: the weights' pages, the kernel images' block and the small tables' chunk");
         const std::uint64_t fp8_ablate[] = {4690144000ULL, 516750848ULL, 327680ULL};
         failures += check(planned_offload_start_device_bytes(fp8_ablate) == 5213519872ULL,
-                          "Qwen4Exp: an allocation under 2 MiB shares the small tables' chunk");
+                          "Qwen4: an allocation under 2 MiB shares the small tables' chunk");
         const std::uint64_t dense8[] = {4695688704ULL, 776051200ULL, 0ULL};
         failures += check(planned_offload_start_device_bytes(dense8) == 5479858176ULL,
-                          "Qwen4Exp: the companion's arena takes its own pages; an absent allocation none");
+                          "Qwen4: the companion's arena takes its own pages; an absent allocation none");
         const std::uint64_t page[] = {2ULL << 20};
         failures += check(planned_offload_start_device_bytes(page) == 6ULL << 20,
-                          "Qwen4Exp: an allocation of 2 MiB takes one page of its own");
+                          "Qwen4: an allocation of 2 MiB takes one page of its own");
     }
 
     // ---- the RAM totals ----

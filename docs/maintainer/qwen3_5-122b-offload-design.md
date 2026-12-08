@@ -417,7 +417,7 @@ support arrived in v0.22 (MoE) and v0.23 (`lm_head`). SGLang 0.5.9 has no
 | Shared expert | Auxiliary stream overlapping router and routed experts | Resident job in the routed kernels (§8.6), no extra stream |
 | MTP | BF16 drafter (4.8 GB); SGLang NEXTN 3/1/4; accept length 2.5-3.3 on 122B/397B | q8/q4 drafter (1.4 GB), Infernix `auto` (§12) |
 | Prefix cache with GDN state | State at block boundaries (vLLM ≈ 2K-token blocks for this model); SGLang `extra_buffer` every 256 tokens | Existing hybrid prefix cache |
-| Expert offload | vLLM: whole-weight UVA only. SGLang Paged Experts: GPU-side LRU, SM float4 gather from pinned host, prefill in waves; rejects NVFP4 and speculation. KTransformers: fixed or frequency placement, CPU experts with **deferral** of the lowest-weight experts to the next layer (inexact, up to 1.45× decode) | Flash-Next's LFRU cache, CPU in-place misses, SM-staged copies, layer-walk prefill (§11, §10). Deferral changes the mathematics and is out of scope, as in the [GLM-5.3](glm5_3-flash-design.md) and [DeepSeek-V4.1](deepseek_v4_1-flash-design.md) designs |
+| Expert offload | vLLM: whole-weight UVA only. SGLang Paged Experts: GPU-side LRU, SM float4 gather from pinned host, prefill in waves; rejects NVFP4 and speculation. KTransformers: fixed or frequency placement, CPU experts with **deferral** of the lowest-weight experts to the next layer (inexact, up to 1.45× decode) | Flash-Next's LFRU cache, CPU in-place misses, SM-staged copies, layer-walk prefill (§11, §10). Deferral changes the mathematics and is out of scope, as in the [GLM-5.3](glm5_3-flash-design.md) design |
 
 Lessons kept:
 
@@ -559,14 +559,14 @@ Per token at a 32K fresh prompt, on the exact route:
   (`experts.N.{gate,up,down}_proj.*`); today's adapter reads only fused `gate_up_proj`. It also
   refuses any layer whose `quantized_layers` entry is neither `FP8` nor `W4A16_NVFP4`.
 - **Expert import.** It reuses `sources/modelopt.py`'s per-expert bank import (now wired only into
-  `qwen4_exp.py`). Without `input_scale` the bank is W4A16, with multiplier = `weight_scale_2`
+  `qwen4.py`). Without `input_scale` the bank is W4A16, with multiplier = `weight_scale_2`
   exactly; today the ModelOpt branch assumes W4A4 and requires the scale.
 - **Checks before writing.** It verifies, and refuses otherwise:
   - gate/up multipliers equal;
   - every fused FP8 parent's parts share one input scale;
   - every global scale finite and positive.
 - **Drafter.** MTP is re-quantized by the existing drafter methods: `q8_g32_fp16` dense, and
-  `q4_g64_fp16` with `grouped_mse` for the experts (today Qwen4Exp-only). Router and shared gate
+  `q4_g64_fp16` with `grouped_mse` for the experts (today Qwen4-only). Router and shared gate
   stay BF16.
 - **Resources.** Ornith's `chat_template.jinja` and the vision processor configs are packed.
 - **Artifact.** About 73.9 GB in `-0000i-of-0000N` files.
@@ -622,7 +622,7 @@ Per token at a 32K fresh prompt, on the exact route:
 | Component | Owner | Location |
 |---|---|---|
 | Config acceptance of this geometry, bindings, call order, execution composition | Model | `src/models/qwen3_5/` (`execution/`, `load/`, `program/`) |
-| Expert cache policy (LFRU, warm start), residency tables, host and SSD tiers, expert store, memory plan, VRAM monitor, route trace, startup link/CPU calibration, promotion/settle engine | **New shared runtime component**, instantiated per Program (no shared mutable state) | `src/runtime/expert_offload/`, moved from `src/models/qwen4_exp/program/{expert_cache,expert_residency,host_expert_tier,vram_monitor,route_trace,cpu_rates}*`, `expert_store.*`, `memory_plan.*` |
+| Expert cache policy (LFRU, warm start), residency tables, host and SSD tiers, expert store, memory plan, VRAM monitor, route trace, startup link/CPU calibration, promotion/settle engine | **New shared runtime component**, instantiated per Program (no shared mutable state) | `src/runtime/expert_offload/`, moved from `src/models/qwen4/program/{expert_cache,expert_residency,host_expert_tier,vram_monitor,route_trace,cpu_rates}*`, `expert_store.*`, `memory_plan.*` |
 | Router/top-k/residency classification, narrow/wide expert kernels, CPU engine, mailboxes, combine | Op `offloaded_sparse_moe`, geometry as a template parameter: `ExpertGeometry<2560, 640>` and `<3072, 1024>` | `src/ops/offloaded_sparse_moe/` |
 | `fp8_e4m3fn_row_f32`, `nvfp4_rg16_v1`, static A8 divisors on Uses | Artifact registries and converter | `src/artifact/`, `tools/convert/`, `tools/artifact/` |
 | FP8 A8-static prefill and A16 decode families with fused epilogues; norm+quant; group-16 attention; canonical W4A16 head | Ops | `src/ops/linear/fp8/` (new static route), `src/ops/rmsnorm*`, `src/ops/softmax_attention/`, `src/ops/offloaded_sparse_moe/` (head entry) |
@@ -631,10 +631,10 @@ Per token at a 32K fresh prompt, on the exact route:
 **Size of the move.**
 
 - **Moved with namespace changes:** about 8,000 lines.
-- **Rewritten for the Qwen3.5 Program:** about 2,050 lines that are `qwen4_exp::ProgramImpl`
+- **Rewritten for the Qwen3.5 Program:** about 2,050 lines that are `qwen4::ProgramImpl`
   members (CPU/link rates, prefill walk, promotions, loans, split policy, `Forward::moe`).
 - **Not moved:** Flash-Next's calibrated expert order is shape-guarded data, and the n-gram, PLE,
-  QSA and hyper-connection code stay in `qwen4_exp`. The 122B's own order is model data in
+  QSA and hyper-connection code stay in `qwen4`. The 122B's own order is model data in
   `qwen3_5/program/calibrated_order.*` (§9.2.1); the shared engine takes it as `OffloadSetup::calibrated_state`.
 
 ---
@@ -1250,7 +1250,7 @@ draft, higher for later ones), and an MTP round averaged 0.75. Two changes targe
   startup, and `--vision-offload` keeps its 0.84 GiB in pinned RAM.
 - **Frame loans.** Today the Qwen3.5 overlay evicts weights to make room (`EvictableWeightPool`).
   With an expert cache it instead **borrows expert frames** for the encode window and the output
-  handoff, as `qwen4_exp/program/vision_program.cpp` does: `lend`/`give_back` with
+  handoff, as `qwen4/program/vision_program.cpp` does: `lend`/`give_back` with
   lowest-summed-score runs. That is about 360 lines to port into the shared component's loan API.
 - **Ordering.** The evictable ladder stays for artifacts without an expert cache. Vision encode
   windows run between rounds, so a loan never overlaps an expert kernel's frame reads (the

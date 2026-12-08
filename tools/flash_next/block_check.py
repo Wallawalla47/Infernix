@@ -1,10 +1,10 @@
-"""Check each Infernix Qwen4Exp block's op chains against the FP64 reference on identical inputs.
+"""Check each Infernix Qwen4 block's op chains against the FP64 reference on identical inputs.
 
     python -m tools.flash_next.block_check --model CHECKPOINT --tokens 1,2,3 --blocks blocks.bin \\
         --residuals residuals.bin [--layers 0,1,3] [--a16-experts]
 
 ``blocks.bin`` and ``residuals.bin`` are the ``--blocks`` and ``--residuals`` taps of
-infernix_qwen4_exp_forward_real_test: BF16 ``[layers][mixer in, mixer out, MoE in, MoE out][T][H]``
+infernix_qwen4_forward_real_test: BF16 ``[layers][mixer in, mixer out, MoE in, MoE out][T][H]``
 and BF16 ``[layers][T][S*H]`` (the residual after each block). For every selected layer the
 reference recomputes, from Infernix's own inputs:
 

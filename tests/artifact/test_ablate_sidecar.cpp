@@ -1,6 +1,6 @@
 // The ablation sidecar reader (artifact::AblateSidecar, docs/ablate.md), host only: the format, the two lane
 // tables, the per-layer direction stack, the provenance requirement, and every way a sidecar can be wrong.
-// A model's device copy (qwen4_exp's binding at load) is not exercised here; the engine boot covers it.
+// A model's device copy (qwen4's binding at load) is not exercised here; the engine boot covers it.
 // Every case prints a verdict line.
 
 #include "artifact/ablate_sidecar.h"

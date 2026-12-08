@@ -4,7 +4,7 @@
 // a family whose Ops read the packed form: the artifact objects marked transient at planning
 // (artifact::Binder::mark_device_transient) are counted, one device block holds every packed plane (or a pinned host
 // block, for objects gathered zero-copy), each object gets a packed WeightParent, and the caller points its bound views
-// at them (repoint) before freeing the BF16 copies (MaterializedArtifact::release_transient). Shared by Qwen4Exp and
+// at them (repoint) before freeing the BF16 copies (MaterializedArtifact::release_transient). Shared by Qwen4 and
 // Inkling 2.
 
 #include "artifact/materializer.h"

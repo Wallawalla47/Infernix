@@ -41,7 +41,7 @@ approval requirements beyond the user's instructions and the actual execution en
 Infernix is a from-scratch C++/CUDA inference engine for maximum single-GPU performance. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
 use the same architecture, binding and execution path. It also implements `Qwen4ExpForCausalLM`
-(Qwen3.8-Flash-Next, model family `qwen4_exp`), whose routed experts are offloaded to host memory or
+(Qwen3.8-Flash-Next, model family `qwen4`), whose routed experts are offloaded to host memory or
 the SSD behind a VRAM expert cache; the same family reads `Qwen4MoeForCausalLM` (Qwen4-35B-A3B), whose
 routed experts stay resident in VRAM when they fit; and `Inkling2LoopForCausalLM` (Inkling 2 Mini, model family
 `inkling2_loop`), which stays resident in VRAM. The implementation targets `sm_120a` and is tuned on

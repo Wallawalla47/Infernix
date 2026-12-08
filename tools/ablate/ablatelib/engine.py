@@ -36,7 +36,7 @@ def is_inkling(artifact: Path) -> bool:
 
 
 # The models --dynamic-ablation on runs on, by their text component's model_type: Inkling 2 Mini and Qwen4-35B-A3B
-# (Qwen4MoeForCausalLM, family qwen4_exp). Qwen3.8-Flash-Next shares the qwen4_exp family but is "qwen4_exp_text": the
+# (Qwen4MoeForCausalLM, family qwen4). Qwen3.8-Flash-Next shares the qwen4 family but is "qwen4_exp_text": the
 # engine refuses --dynamic-ablation on it, so it has no gate.
 GATE_MODEL_TYPES = ("inkling2_loop_text", "qwen4_moe_text")
 

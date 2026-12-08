@@ -1,4 +1,4 @@
-// Public-Op benchmark for QSA attention (Qwen4Exp geometry: 24/2 heads, or 16/2 with --heads 16; D 256, Di 128,
+// Public-Op benchmark for QSA attention (Qwen4 geometry: 24/2 heads, or 16/2 with --heads 16; D 256, Di 128,
 // R 4, B 2048).
 // One row of W columns at the end of a C-token context, KV in the requested storage. Each case
 // times one public qsa_attention() call (selection, attention, merge) and the selection alone
@@ -368,7 +368,7 @@ int main(int argc, char** argv) {
         cudaStream_t stream   = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         bench::L2FlushBuffer flush(kFlush);
-        std::printf("%s\n", temporary_switches::describe(temporary_switches::Scope::Qwen4Exp).c_str());
+        std::printf("%s\n", temporary_switches::describe(temporary_switches::Scope::Qwen4).c_str());
         kGeometry.heads = options.heads;
         g_iq_mix        = options.iq_mix;
         std::printf("heads %d, iq mix %.2f\n", kGeometry.heads, static_cast<double>(g_iq_mix));

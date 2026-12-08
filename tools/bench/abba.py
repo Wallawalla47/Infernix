@@ -76,7 +76,7 @@ from typing import Any
 
 LINK_RE = re.compile(r"PCIe link to the GPU: ([0-9.]+) GB/s")
 CPU_RATE_RE = re.compile(r"CPU expert team: (\d+) workers[^,]*, ([0-9.]+) experts/s")
-# INFERNIX_TMP_REPLAY_BENCH's release line (models/qwen4_exp/program/program_impl.h release()).
+# INFERNIX_TMP_REPLAY_BENCH's release line (models/qwen4/program/program_impl.h release()).
 REPLAY_RE = re.compile(r"replay bench: (\d+) rounds, ([0-9.]+) ms device time, ([0-9.]+) ms CPU waits, "
                        r"(-?[0-9.]+) ms less waits \((-?[0-9.]+) ms a round\)")
 

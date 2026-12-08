@@ -188,7 +188,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
                                     "between 1 MiB and total archive capacity");
     }
     // Which drafter combinations a model supports is the model Program's decision (Qwen3.5
-    // verifies copy proposals only beside a neural drafter; Qwen4Exp also alone).
+    // verifies copy proposals only beside a neural drafter; Qwen4 also alone).
     if (options.ngram_draft_tokens != 0 &&
         (options.ngram_draft_tokens > 63 || options.ngram_min_match < 4 ||
          options.ngram_min_match > 64)) {

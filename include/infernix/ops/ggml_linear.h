@@ -67,7 +67,7 @@ struct GgmlSegment {
  *
  * `x` is contiguous BF16 [K, T] (K a multiple of every segment's block), `out` contiguous BF16 or
  * FP32 [N, T] with N covering every segment's rows. `input_perm`, when non-null, is a device array
- * of K / perm_block entries: input block j is x's block input_perm[j] (Qwen4Exp's GDN output
+ * of K / perm_block entries: input block j is x's block input_perm[j] (Qwen4's GDN output
  * projection reads its value heads in ggml's tiled order). The workspace holds the encoded columns
  * (ggml_linear_workspace_bytes: 3.125 bytes per element, in batches of at most 512 columns) and,
  * for calls of 32 or more columns, 64 MiB of decoded weight planes.

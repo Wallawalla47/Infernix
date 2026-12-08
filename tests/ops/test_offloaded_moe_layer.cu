@@ -209,7 +209,7 @@ private:
 };
 
 // A call over a wide call's trailing `kept` columns that takes the wide call's routes (MoeDispatch::route_offsets,
-// MoeExpertSource::route_columns: a trimmed last layer, Qwen4Exp's TrimmedCall::routes) gives those columns'
+// MoeExpertSource::route_columns: a trimmed last layer, Qwen4's TrimmedCall::routes) gives those columns'
 // entries the wide call's bits on the same placement, staging and CPU share: an expert the wide call computes on its
 // wide route is computed there for one entry too, and never offered to the CPU. `got`: the wide call's outputs.
 // Without the routes the call is printed for information (its experts then take the narrow kernels).

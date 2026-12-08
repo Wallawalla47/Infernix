@@ -1,4 +1,4 @@
-// BF16 LinearSwiGLU (the shared experts of the bit-exact Qwen4Exp artifacts: Qwen3.8-Flash-Next's gate/up
+// BF16 LinearSwiGLU (the shared experts of the bit-exact Qwen4 artifacts: Qwen3.8-Flash-Next's gate/up
 // [1280, 2560] -> [640] and Qwen4-35B-A3B's [1024, 2048] -> [512]) against an FP64 oracle:
 // out = SiLU(W[i] x) * W[M + i] x from the represented BF16 weights
 // and activations. The route keeps gate and up in FP32 and rounds only the output to BF16, so

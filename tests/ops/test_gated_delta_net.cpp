@@ -587,7 +587,7 @@ int fp16_accumulate_case(const Case& test_case, std::uint32_t seed, InputPattern
 // calls at `cuts` (the state carried between them), compared bit for bit. Qwen3.8-Flash-Next's prefill
 // calls start on the prefill chunk grid unless free-cache-resume runs, so a resume or a walk group moves no
 // call start off it; where both arithmetics give the same bits for cuts on that grid (multiples of 64),
-// gdn-f16-accumulate couples no requests (qwen4_exp FastPathSelection::request_invariant, P4A-02).
+// gdn-f16-accumulate couples no requests (qwen4 FastPathSelection::request_invariant, P4A-02).
 // Returns the number of differing output and state elements.
 std::size_t split_bits_case(const Case& test_case, const std::vector<int>& cuts, std::uint32_t seed,
                             ops::GdnChunkArithmetic arithmetic) {

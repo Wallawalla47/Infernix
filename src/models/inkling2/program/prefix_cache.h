@@ -3,7 +3,7 @@
 // Physical binding of the generic prefix index (runtime/prefix_cache) to Inkling 2's full-visit page pool, lane state
 // images and pinned Host slab pool (design docs/maintainer/inkling2_mini-design.md §7.4; the hybrid prefix cache spec,
 // docs/maintainer/hybrid-prefix-cache-spec.md). The index decides; this class holds what its opaque ids name and moves
-// the bytes its decisions imply. It follows Qwen3.8-Flash-Next's binding (models/qwen4_exp/program/prefix):
+// the bytes its decisions imply. It follows Qwen3.8-Flash-Next's binding (models/qwen4/program/prefix):
 //
 // - A block id owns one Device page lease: a cached full block, or a snapshot's Device tail. Lanes map cached pages
 //   into their block-table rows without a lease of their own; the index's path pins keep a mapped page's node (and so

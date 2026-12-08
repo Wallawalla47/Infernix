@@ -473,7 +473,7 @@ std::string usage_text(std::string_view program) {
         << "  --ngram-volume <path>       Qwen3.8-Flash-Next n-gram volume: the artifact's, or any FP8,\n"
         << "                              IQ4_NL, Q8_0, NVFP4, BF16 or BF16 P12 volume of the table\n"
         << "                              (default: <weights>.ngram)\n"
-        << "  --ngram-residency <mode>    Qwen4Exp n-gram table (Qwen3.8-Flash-Next, Qwen4-35B-A3B): auto, ram (all of it in RAM,\n"
+        << "  --ngram-residency <mode>    Qwen4 n-gram table (Qwen3.8-Flash-Next, Qwen4-35B-A3B): auto, ram (all of it in RAM,\n"
         << "                              locked for the CPU) or volume (rows read on demand) (default: auto)\n"
         << "  --expert-state <path|off>   offloaded experts' cache state: warm-start from and save to this\n"
         << "                              file, as infernix-serve does from <weights>.expert-state; off: an empty\n"

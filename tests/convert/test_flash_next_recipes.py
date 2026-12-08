@@ -17,7 +17,7 @@ from tools.convert.official_recipes import (
     qwen3_8_flash_next_nvfp4_orcarouter,
 )
 from tools.convert.expert_banks import ExpertBankSource, import_expert_bank
-from tools.convert.qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
+from tools.convert.qwen4 import Fp8ExpertBankSource, import_fp8_expert_bank
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
 

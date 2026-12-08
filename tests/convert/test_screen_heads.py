@@ -81,5 +81,5 @@ def test_screens_without_a_proposal_screen_the_lm_head_only(tmp_path) -> None:
 def test_screens_need_a_qwen4exp_model(tmp_path) -> None:
     model, recipe, _ = _model(tmp_path, proposal=False)
     model.components["text"]["config"]["architectures"] = ["Qwen3_5ForCausalLM"]
-    with pytest.raises(ValueError, match="Qwen4Exp"):
+    with pytest.raises(ValueError, match="Qwen4"):
         add_screen_heads(recipe)

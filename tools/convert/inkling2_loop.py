@@ -811,7 +811,7 @@ class _Builder:
         self.add(mk + "fold_bias", store, None, (vocab,), source=fold_source(base, head, vocab, store, bias=True))
 
     def dflash2(self, store: SafetensorsSource, config: dict, target: dict) -> None:
-        """A DFlash2 drafter's parameters under Qwen4Exp's companion names (tools/convert/qwen3_5.py _Builder.draft):
+        """A DFlash2 drafter's parameters under Qwen4's companion names (tools/convert/qwen3_5.py _Builder.draft):
         the context K/V roles read the query block's K/V words (the recipe shares them)."""
 
         h, vocab = target["hidden_size"], target["vocab_size"]

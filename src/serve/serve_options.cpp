@@ -879,7 +879,7 @@ void resolve_model_defaults(ServeOptions& options, std::string_view architecture
 }
 
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
-    // Only the Qwen4Exp start (Qwen3.8-Flash-Next, Qwen4-35B-A3B) reads the stored CPU rates
+    // Only the Qwen4 start (Qwen3.8-Flash-Next, Qwen4-35B-A3B) reads the stored CPU rates
     // (EngineOptions::cpu_rates_saved); the offloaded Qwen3.5 MoE settles its CPU team's rates on every start, and the
     // resident models have no CPU team.
     if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM" && architecture != "Qwen4MoeForCausalLM") {

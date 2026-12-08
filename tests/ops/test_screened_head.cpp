@@ -577,7 +577,7 @@ void logits_case(LogitsHead& head, std::uint64_t seed) {
               << flat_differs << " of 16 flat ones\n";
     // A miss needs the exact best row's screen score more than the margin below another's, or below the
     // 64 best: on this fixture at most one column in 39 (the realistic rate comes from the real-artifact
-    // check, infernix_qwen4_exp_forward_real_test --screened-heads).
+    // check, infernix_qwen4_forward_real_test --screened-heads).
     check(differs <= 1, head.label + ": the screened argmax equals the full head's on the structured columns");
 
     // Column invariance, repeat determinism and graph replay, on the 16-column call.

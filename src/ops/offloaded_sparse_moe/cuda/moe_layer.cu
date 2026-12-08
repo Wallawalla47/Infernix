@@ -199,7 +199,7 @@ std::atomic<std::uint64_t> g_forked_calls[kForkCountColumns + 1] = {}, g_lost_fo
 // them, each record resolved directly (a frame-resident expert's, else the bank's own record, read in
 // place): a call whose every record is already readable on the device (resident experts: the bank in
 // device memory, no staging, CPU, fetch or prefetch) needs no stage kernel at all.
-// InPlaceFrameless is InPlace for a source without a frame pool (frame_base null: Qwen4Exp's resident experts), whose
+// InPlaceFrameless is InPlace for a source without a frame pool (frame_base null: Qwen4's resident experts), whose
 // routed records are all the bank's, so a record's address needs no load of the frame table first: one dependent L2
 // read off the start of a one-column call's chain. Same bits. Qwen4-35B-A3B Dense8, INT8 KV, RTX 5090, 16 x (512 +
 // 256), two runs each (2026-12-04): plain decode 15.30-15.31 -> 15.20-15.24 s, DFlash2 one request 9.44-9.45 ->

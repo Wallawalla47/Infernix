@@ -298,7 +298,7 @@ RTX 5090, 2026-12-06, `Qwen4-35B-A3B-NVFP4-Infernix.infernix` (experts resident)
 | served on the default route, zeroed gates at `T = 3` against the base | the same text for a second conversation turn that resumes from the prefix cache (`hybrid_endpoint`, 1,480 cached tokens) and for requests that resume from snapshots (`hybrid_snapshot`) |
 | the real adapter, served | each answer the same alone, repeated and beside another request (`T = 2` and `T = 3`, `--reproducible`); at `T = 3` on the default route it resumes from the prefix cache as the base does (1,466 and 1,316-1,335 cached tokens) |
 | a request's `loop_passes` on a server started without `--loop-passes` (depth 3, the adapter's) | `3` answers; `2` is refused with HTTP 400 `invalid_prompt` |
-| the adapter reader (`infernix_qwen4_exp_loop_adapter_test`, host only, synthetic adapters) | both layouts, the gains, the gate-slot rule, the visits and every refusal |
+| the adapter reader (`infernix_qwen4_loop_adapter_test`, host only, synthetic adapters) | both layouts, the gains, the gate-slot rule, the visits and every refusal |
 | the Gated DeltaNet replay fold (speculative decoding's state commit) at every looped visit count, `T = 2 .. 8` (42 to 114 GDN visits; `infernix_ops_recurrent_test gdn_replay_fold`) | every folded state bit-equal to the recurrence's own snapshot at the committed position |
 | after the merge with the MoE-combine deferral and with wide prompt products: perplexity, zeroed gates at `T = 3` | 405,229.2456570741, that build's base model's to the last digit |
 | `Qwen4-35B-A3B-FP8-Infernix` (experts offloaded to RAM): perplexity, zeroed gates at `T = 3` | 404,590.70538523595, that artifact's base model's to the last digit |
@@ -462,9 +462,9 @@ checkpoint, is the evidence that the updates are wired as trained.
 | Check | Result |
 |---|---|
 | `infernix_ops_elementwise_test loop`: `lowrank_project` and `lowrank_expand_add` at the adapter's shapes (2,560 → 10,240/6,144/48 GDN, 12,288/512 attention, 6,144 and 640 → 2,560, the router's 512 FP32 rows), 1 to 515 columns, and width invariance | against the FP64 oracle |
-| `infernix_qwen4_exp_loop_adapter_test` (host, synthetic adapters): sites, gates, scale, the q reorder, and every refusal | pass |
+| `infernix_qwen4_loop_adapter_test` (host, synthetic adapters): sites, gates, scale, the q reorder, and every refusal | pass |
 | served Dense8 (`--reproducible`, `--spec auto`: DFlash2, two lanes) at `T = 2` | each answer the same alone, repeated and beside another request |
-| the QAD shared expert's gate/up split (`infernix_qwen4_exp_loop_adapter_test`) and `rg16_linear` at [640, 2,560] and [2,560, 640] (`infernix_ops_projection_test rg16_linear`) | split exact against an independent decode; projections equal to the exact oracle at 1 to 1,024 columns |
+| the QAD shared expert's gate/up split (`infernix_qwen4_loop_adapter_test`) and `rg16_linear` at [640, 2,560] and [2,560, 640] (`infernix_ops_projection_test rg16_linear`) | split exact against an independent decode; projections equal to the exact oracle at 1 to 1,024 columns |
 | `--ablate` with the loop (Qwen4-35B-A3B NVFP4, its refusal sidecar, quick corpus, 2026-12-07) | depth 1 with the sidecar gives the sidecar alone's total to the last digit; at `T = 3` the sidecar changes the NLL (1.552423 → 1.545683) and a per-pass sidecar (`[alpha, 0, 0]` on the core) differently (1.545017); the per-pass sidecar without the loop is refused |
 | `--dynamic-ablation on` with the loop (served, `--reproducible`, `T = 3`, two lanes) | requests the gate leaves uncut answer exactly as the loop alone does; a refusal probe is gated (0.603 against a threshold of 0.211) and answers differently, but still refuses, as the same probe does with the sidecar and no loop on that artifact build: whether the cut keeps its effect under the loop is not measured |
 

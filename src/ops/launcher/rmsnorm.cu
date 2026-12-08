@@ -128,7 +128,7 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                                  reinterpret_cast<const __nv_bfloat162*>(z_bf16),
                                  reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps));
     } else if (!rms_gated(Epilogue) && d > kRmsPreloadMinD && d <= kRmsPreloadMaxD) {
-        // Rows too wide for the fast routes (the Qwen4Exp MTP hidden_norm, d = 10240): the generic
+        // Rows too wide for the fast routes (the Qwen4 MTP hidden_norm, d = 10240): the generic
         // kernel's preloading instance, same bits with every load issued at once. The bf16x2 CTA
         // kernel would also take d = 10240 but sums in another order, so it would change the bits.
         if constexpr (!rms_gated(Epilogue)) {

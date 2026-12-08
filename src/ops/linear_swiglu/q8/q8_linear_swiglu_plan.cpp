@@ -92,7 +92,7 @@ bool is_dflash2_shape(const Q8LinearSwiGluProblem& problem) noexcept {
             problem.padded_k == 2304);
 }
 
-// The Qwen4Exp shared experts: Qwen3.8-Flash-Next's [1280, 2560] -> [640] and Qwen4-35B-A3B's [1024, 2048] -> [512]
+// The Qwen4 shared experts: Qwen3.8-Flash-Next's [1280, 2560] -> [640] and Qwen4-35B-A3B's [1024, 2048] -> [512]
 // (the same routes: the stream pair while the weights dominate, then the paired-row MMA tiles).
 bool is_flash_next_shared_shape(const Q8LinearSwiGluProblem& problem) noexcept {
     return (problem.gate_up_rows == 1280 && problem.output_rows == 640 && problem.k == 2560 &&

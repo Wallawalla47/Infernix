@@ -1,4 +1,4 @@
-// Register-streamed Q8 LinearSwiGLU for small T (the shared experts of Qwen4Exp Dense8 artifacts: Qwen3.8-Flash-Next's
+// Register-streamed Q8 LinearSwiGLU for small T (the shared experts of Qwen4 Dense8 artifacts: Qwen3.8-Flash-Next's
 // gate/up [1280, 2560] -> [640], design §19.3.3 Phase 1b, and Qwen4-35B-A3B's [1024, 2048] -> [512]). A warp owns output row i: it loads every code and
 // scale of gate row i and up row M + i into registers before reading x, then computes both dot
 // products with the K1 lane-chunk order (lane l owns codes k = 8l + 256m, fmaf in k order, a warp

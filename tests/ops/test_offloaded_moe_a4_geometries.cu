@@ -3,7 +3,7 @@
 // docs/maintainer/qwen4_35b_a3b-design.md §9.4), with Flash-Next's (H 2560, I 640) as the control that the oracle
 // below agrees with its qualified kernels. Through the layer route (moe_route at BF16 logits, moe_dispatch with the
 // shared expert as the call's last job, moe_experts) over 32 routed experts of skewed popularity (top 8) plus the
-// shared one, in the Qwen4Exp Program's resident mode (every record read in place from a device bank, no frame, no
+// shared one, in the Qwen4 Program's resident mode (every record read in place from a device bank, no frame, no
 // staging slot), from frames and staged through 64 device slots: decode and verification calls of 1 to 8 columns, and
 // 24, 65, 160, 1,024, 4,096 and 16,384 columns (wide jobs on the grouped mxf4nvf4 GEMM, from 4,096 columns on the
 // 64-token warp tiles). Narrow jobs take the tensor-core narrow kernels (at 2048/512 in calls of any width, at

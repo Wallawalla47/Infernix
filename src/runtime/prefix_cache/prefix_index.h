@@ -86,7 +86,7 @@ struct PrefixIndexConfig {
     // tier with host_blocks: every SSD transfer copies one Host slab.
     std::uint32_t ssd_slabs = 0;
     // Image slabs an SSD copy keeps (0: all). The image slabs past them hold state the binding can
-    // restore without, as stale-but-finite data (Qwen4Exp's DFlash2 ring, which only steers drafts):
+    // restore without, as stale-but-finite data (Qwen4's DFlash2 ring, which only steers drafts):
     // a promotion fills them with zeros.
     std::uint32_t ssd_image_slabs = 0;
     CacheCostModel cost;

@@ -2,14 +2,14 @@
 
 // QSA attention for prompt calls on Tensor Cores (docs/maintainer/qwen3_8-flash-next-design.md
 // §19.3.8 F5), the internal route qsa_attention takes for exactly the calls its FP32 kernel would
-// run unsplit (columns x KV heads of at least half the SMs: 43+ columns for Qwen4Exp on an RTX
+// run unsplit (columns x KV heads of at least half the SMs: 43+ columns for Qwen4 on an RTX
 // 5090's 170 SMs). Within that class a
 // column's FP32 result never depended on the call's width, and the prefix cache relies on it: a
 // resumed prompt may compute a position in a call of another width than the run that captured the
 // state. This kernel's result is width-independent too, so the class keeps that property; narrower
 // calls (decode, verification, short suffixes) keep the FP32 kernel and its split classes.
 //
-// One CTA per (column, KV head) computes the column's query heads of that KV head (12 for Qwen4Exp,
+// One CTA per (column, KV head) computes the column's query heads of that KV head (12 for Qwen4,
 // padded to the 16 MMA rows) over the column's attended tokens: its selected blocks and its
 // incomplete tail block (every token while it is dense), the same list the decode kernel reads.
 // Each warp sweeps its own 16-token tiles, gathered by cp.async from the paged planes and

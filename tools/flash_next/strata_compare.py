@@ -3,7 +3,7 @@
     python -m tools.flash_next.strata_compare --texts DIR [--names code,doc,chat]
 
 DIR holds, per text NAME: NAME.ids (comma-separated ids), infernix-NAME.bin (the --dump-logits output of
-infernix_qwen4_exp_forward_real_test: int32 vocabulary, int32 rows, FP32 rows) and strata.logpos (one
+infernix_qwen4_forward_real_test: int32 vocabulary, int32 rows, FP32 rows) and strata.logpos (one
 Strata session over the texts in order with STRATA_LOGPOS and STRATA_LOGPOS_TOPK=20; positions restart
 at 0 for each request).
 

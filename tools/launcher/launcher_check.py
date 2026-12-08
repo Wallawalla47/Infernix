@@ -619,7 +619,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
                            "--request-log-jsonl", str(data / "requests.jsonl"), "--request-log-max-mib", "8",
                            "--request-log-keep", "2", "--vision", "--vision-offload", "on",
                            "--causal-scoring", "--max-context", "8192"])
-        # Only the pairs' own warnings: a model's other needs (a Qwen4Exp model's n-gram volume) are not theirs.
+        # Only the pairs' own warnings: a model's other needs (a Qwen4 model's n-gram volume) are not theirs.
         paired = [w for w in together if any(w.startswith(want) for _, want in alone)]
         check("...and none of them when both are given", not paired, "; ".join(paired))
         # An expert offload option keeps a resident model's experts offloaded (Qwen4-35B-A3B's NVFP4 artifacts), where the
