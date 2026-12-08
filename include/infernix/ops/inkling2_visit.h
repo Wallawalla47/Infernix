@@ -158,17 +158,12 @@ struct EntryCutArgs : EntryArgs {
 };
 void visit_entry(const EntryCutArgs& args, cudaStream_t stream);
 
-// The experts' activation rows of the MLP input: [T][row_bytes(format, H)], and for NVFP4 each row's amax [T]. With
-// emax (an NVFP4 layer under --a16-activations): rows are A16 limb rows [T][w4a4_moe::kA16XRowBytes] and emax [T]
-// their exponents (canon::a16_column_exponent of the BF16 row). rows null: none (an MXFP8 layer under A16 reads x).
+// The experts' activation rows of the MLP input: [T][row_bytes(format, H)], and for NVFP4 each row's amax [T]. rows
+// null: none (the experts read the BF16 x in every call but a prompt call under the checkpoint's activations).
 struct ExpertRows {
     w4a4_moe::ExpertFormat format = w4a4_moe::ExpertFormat::Nvfp4FourOverSix;
     std::uint8_t* rows            = nullptr;
     float* amax                   = nullptr;
-    std::int32_t* emax            = nullptr;
-    // --a8-activations (NVFP4 layers): rows as A8 rows [T][w4a4_moe::kA8XRowBytes] (ops/ggml/ggml_a8.h's codec of the
-    // BF16 MLP input, moe_encode_a8's bits).
-    bool a8                       = false;
 };
 
 struct MlpEntryArgs {

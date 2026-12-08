@@ -16,9 +16,10 @@
 //    window's wrap and the chunk edges), of chunks of 16 byte for byte.
 // 5. Scoring: a CausalScoring Engine's logits of the 32 golden ids (positions 0-30) equal the forward test's
 //    prompt-route logits (INFERNIX_INKLING2_PROMPT_LOGITS_GUARD: scoring runs the prompt route) byte for byte.
-// 6. --q8-weights (approximate 8-bit weights; refused with --reproducible) and --a16-activations (16-bit expert
-//    activations; accepted with --reproducible, giving the same tokens), both together, and --a8-activations (8-bit
-//    activations in every call; refused with --reproducible): under each, an eager Engine at chunks of 16
+// 6. --q8-weights (approximate 8-bit weights; refused with --reproducible) and --a16-activations (16-bit-class expert
+//    activations in prompts; accepted with --reproducible, giving the same tokens with its registered expert-a4-residual-3
+//    named as a candidate), both together, and --a8-activations (8-bit activations in prompt calls; refused with
+//    --reproducible): under each, an eager Engine at chunks of 16
 //    serving one request at a time is the reference, and graphs (alone and C = 4 in reverse order), chunks of 7, and
 //    the long prompt in one 4,096-column call give its tokens.
 // 7. DSpark (--spec dspark, auto and 7 drafts, graphs and eager; INFERNIX_INKLING2_NO_DSPARK skips it): speculative
@@ -550,7 +551,8 @@ int main() {
             }
             {
                 // Under --a8-activations (--spec auto's drafter beside it): DSpark (auto, graphs) gives the A8 route's
-                // plain tokens (its verify calls run every 8-bit kernel at other widths than plain decoding).
+                // plain tokens (its verify calls run the 16-bit decode route at other widths than plain decoding, after the 8-bit
+                // prompt calls).
                 infernix::EngineOptions plain = engine_options(artifact, 0, true, 1);
                 plain.a8_activations          = true;
                 Tokens a8_long;
@@ -659,9 +661,9 @@ int main() {
                 {
                     infernix::EngineOptions strict = make(16, false, 1);
                     strict.fast_paths              = false;
-                    // The variant's registered paths (prompt-int8-scores with --kv-dtype int8) as candidates, so the arms
-                    // compute alike: the reference Engine's (the same options).
-                    if (strict.kv_cache == infernix::KvCacheStorage::Int8Group64) {
+                    // The variant's registered paths (prompt-int8-scores with --kv-dtype int8, expert-a4-residual-3 with
+                    // --a16-activations) as candidates, so the arms compute alike: the reference Engine's (the same options).
+                    if (strict.kv_cache == infernix::KvCacheStorage::Int8Group64 || strict.expert_a16_activations) {
                         for (const std::string& name : reference_paths) {
                             for (const infernix::FastPath path : infernix::kFastPaths) {
                                 if (name == infernix::fast_path_name(path) &&
@@ -745,7 +747,7 @@ int main() {
                     o.expert_a16_activations = true;
                 },
                 true);
-            // --a8-activations (8-bit activations in every call: the dense projections, the head and the NVFP4 experts;
+            // --a8-activations (8-bit activations in prompt calls: the dense projections, the head and the NVFP4 experts;
             // implies --q8-weights): request-invariant like the others, refused with --reproducible.
             variant("a8", "--a8-activations", false, [](infernix::EngineOptions& o) { o.a8_activations = true; }, true);
 
@@ -765,30 +767,52 @@ int main() {
             // 8a. The prefill units at long context (Program::wave_unit: units cut by the prompt attention's waves, mostly 4,032
             // columns): a 25,400-token prompt continues as in chunks of 1,000 (every chunk gives the same bits).
             // 8c. prompt-int8-scores is registered for --kv-dtype int8 on the default route (LoadSummary::fast_paths), left out by
-            // --reproducible and by --no-fast-path, and not registered for bf16 pools. The default route's two selections
-            // are read from Engines of those options the test starts anyway (bf16: 7's plain Engine; int8: the format
-            // loop's below).
-            const auto has_int8_scores = [](const std::vector<std::string>& paths) {
-                return std::find(paths.begin(), paths.end(), "prompt-int8-scores") != paths.end();
+            // --reproducible and by --no-fast-path, and not registered for bf16 pools or with --a16-activations;
+            // expert-a4-residual-3 is registered for --a16-activations alone, left out by --reproducible and by --no-fast-path.
+            // The default route's bf16 and int8 selections are read from Engines of those options the test starts anyway
+            // (bf16: 7's plain Engine; int8: the format loop's below).
+            const auto has_path = [](const std::vector<std::string>& paths, const char* path) {
+                return std::find(paths.begin(), paths.end(), path) != paths.end();
+            };
+            const auto has_int8_scores = [&](const std::vector<std::string>& paths) {
+                return has_path(paths, "prompt-int8-scores");
             };
             {
                 const auto selected = [&](const std::function<void(infernix::EngineOptions&)>& set) {
                     infernix::EngineOptions o = engine_options(artifact, 0, true, 1);
                     set(o);
-                    return has_int8_scores(infernix::test::start_engine(o).load_summary().fast_paths);
+                    const std::vector<std::string> paths = infernix::test::start_engine(o).load_summary().fast_paths;
+                    return std::pair<bool, bool>{has_int8_scores(paths), has_path(paths, "expert-a4-residual-3")};
                 };
-                require(!selected([](infernix::EngineOptions& o) {
+                const std::pair<bool, bool> none{false, false};
+                require(selected([](infernix::EngineOptions& o) {
                             o.kv_cache   = infernix::KvCacheStorage::Int8Group64;
                             o.fast_paths = false;
-                        }),
+                        }) == none,
                         "--reproducible kept prompt-int8-scores");
-                require(!selected([](infernix::EngineOptions& o) {
+                require(selected([](infernix::EngineOptions& o) {
                             o.kv_cache             = infernix::KvCacheStorage::Int8Group64;
                             o.fast_path_exclusions = {infernix::FastPath::PromptInt8Scores};
-                        }),
+                        }) == none,
                         "--no-fast-path prompt-int8-scores kept it");
-                require(plain_paths ? !has_int8_scores(*plain_paths) : !selected([](infernix::EngineOptions&) {}),
-                        "prompt-int8-scores was selected with bf16 pools");
+                require(plain_paths ? !has_int8_scores(*plain_paths) && !has_path(*plain_paths, "expert-a4-residual-3")
+                                    : selected([](infernix::EngineOptions&) {}) == none,
+                        "a fast path was selected with bf16 pools");
+                require(selected([](infernix::EngineOptions& o) { o.expert_a16_activations = true; }) ==
+                            std::pair<bool, bool>{false, true},
+                        "--a16-activations does not select expert-a4-residual-3 alone");
+                require(selected([](infernix::EngineOptions& o) {
+                            o.expert_a16_activations = true;
+                            o.fast_paths             = false;
+                        }) == none,
+                        "--reproducible kept expert-a4-residual-3");
+                require(selected([](infernix::EngineOptions& o) {
+                            o.expert_a16_activations = true;
+                            o.fast_path_exclusions   = {infernix::FastPath::ExpertA4Residual3};
+                        }) == none,
+                        "--no-fast-path expert-a4-residual-3 kept it");
+                std::cout << "expert-a4-residual-3: registered for --a16-activations alone, left out by --reproducible and "
+                             "--no-fast-path\n";
             }
             {
                 constexpr std::size_t kUnitsPrompt     = 25400;

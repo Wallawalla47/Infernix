@@ -108,8 +108,9 @@ DSpark drafting as one token at a time.
 | Prompt | Infernix (default, INT8 KV) | 0.01398 [0.01364, 0.01435] | 1.01 | 0.384 [0.351, 0.421] | 94.94 % [94.82, 95.07] | +0.13 % [+0.02, +0.24] |
 | Prompt | NInfer `22c225b60` (BF16 KV) | 0.01479 [0.01445, 0.01515] | 1.07 | 0.391 [0.358, 0.430] | 94.63 % [94.51, 94.76] | +0.18 % [+0.07, +0.29] |
 | Prompt | NInfer `22c225b60` (its recommended KV: FP8 full-attention layers) | 0.01495 [0.01463, 0.01529] | 1.08 | 0.411 [0.375, 0.455] | 94.63 % [94.51, 94.74] | +0.18 % [+0.07, +0.29] |
-| Decode | Infernix (default: DSpark drafts, BF16 KV) | 0.01376 [0.01346, 0.01407] | 1.00 | 0.402 [0.359, 0.455] | 94.98 % [94.87, 95.10] | +0.04 % [−0.07, +0.16] |
-| Decode | Infernix (default: DSpark drafts, INT8 KV) | 0.01377 [0.01347, 0.01409] | 1.00 | 0.349 [0.318, 0.388] | 94.93 % [94.81, 95.05] | +0.07 % [−0.04, +0.18] |
+| Decode | Infernix (default since 2026-12-08: 16-bit expert activations; DSpark drafts, BF16 KV)† | 0.01069 [0.01053, 0.01085] | 0.77 | 0.296 | 95.66 % [95.56, 95.76] | −0.19 % [−0.28, −0.10] |
+| Decode | Infernix (4-bit expert activations, the default before 2026-12-08; DSpark drafts, BF16 KV) | 0.01376 [0.01346, 0.01407] | 1.00 | 0.402 [0.359, 0.455] | 94.98 % [94.87, 95.10] | +0.04 % [−0.07, +0.16] |
+| Decode | Infernix (4-bit expert activations, the default before 2026-12-08; DSpark drafts, INT8 KV) | 0.01377 [0.01347, 0.01409] | 1.00 | 0.349 [0.318, 0.388] | 94.93 % [94.81, 95.05] | +0.07 % [−0.04, +0.18] |
 | Decode | NInfer (DSpark, 7 drafts, BF16 KV) | 0.01309 [0.01278, 0.01342] | 0.95 | 0.349 [0.312, 0.392] | 94.95 % [94.83, 95.06] | +0.03 % [−0.08, +0.14] |
 | Decode | NInfer (DSpark, 7 drafts, FP8 full-attention KV) | 0.01332 [0.01303, 0.01364] | 0.96 | 0.357 [0.331, 0.397] | 94.81 % [94.69, 94.93] | −0.03 % [−0.14, +0.08] |
 
@@ -122,7 +123,7 @@ configuration, 8-bit KV everywhere (2026-11-30; the same reference and twin):
 | Prompt | NInfer `22c225b60` (FP8 KV, sliding windows FP8 too) | 0.01552 [0.01515, 0.01592] | 1.12 | 0.425 [0.385, 0.471] | 94.55 % [94.43, 94.67] | +0.23 % [+0.11, +0.35] |
 | Prompt | llama.cpp b12844 (Q8_0 KV) | 0.01370 [0.01339, 0.01402] | 0.99 | 0.371 [0.352, 0.408] | 94.95 % [94.83, 95.07] | +0.04 % [−0.07, +0.16] |
 | Prompt* | Basalt v0.6.0 (INT8 KV), the first token after a cold prefill | 0.00998 [0.00961, 0.01036] | 0.72 | 0.207 [0.169, 0.268] | 95.37 % [94.96, 95.78] | −0.03 % [−0.41, +0.36] |
-| Decode | Infernix (default: DSpark drafts, INT8 KV) | 0.01377 [0.01347, 0.01409] | 1.00 | 0.349 [0.318, 0.388] | 94.93 % [94.81, 95.05] | +0.07 % [−0.04, +0.18] |
+| Decode | Infernix (4-bit expert activations, the default before 2026-12-08; DSpark drafts, INT8 KV) | 0.01377 [0.01347, 0.01409] | 1.00 | 0.349 [0.318, 0.388] | 94.93 % [94.81, 95.05] | +0.07 % [−0.04, +0.18] |
 | Decode | NInfer (DSpark, 7 drafts, FP8 KV and windows) | 0.01399 [0.01367, 0.01432] | 1.01 | 0.370 [0.333, 0.403] | 94.78 % [94.66, 94.90] | +0.03 % [−0.08, +0.15] |
 | Decode | llama.cpp (forced 4-token windows) | 0.01092 [0.01066, 0.01120] | 0.79 | 0.285 [0.265, 0.322] | 95.60 % [95.49, 95.71] | −0.19 % [−0.28, −0.09] |
 | Decode | Basalt (verify windows of 4) | 0.01048 [0.01022, 0.01075] | 0.76 | 0.275 [0.256, 0.314] | 95.63 % [95.52, 95.74] | −0.22 % [−0.32, −0.12] |
@@ -139,6 +140,13 @@ default on the same positions:
 |---|---|---:|---|---|---|
 | Prompt | 0.01028 [0.01004, 0.01054] | 0.74 | −0.00342 [−0.00362, −0.00324] | 95.74 % [95.64, 95.85] | −0.21 % [−0.30, −0.11] |
 | Decode (DSpark) | 0.01027 [0.01003, 0.01053] | 0.74 | −0.00349 [−0.00366, −0.00331] | 95.73 % [95.62, 95.84] | −0.18 % [−0.28, −0.08] |
+| Prompt, three 4-bit terms (`expert-a4-residual-3`, the option's default since 2026-12-08)† | 0.01024 [0.01009, 0.01038] | 0.74 | −0.00347 [−0.00366, −0.00329] | 95.71 % [95.61, 95.81] | −0.18 % [−0.27, −0.09] |
+
+† Measured 2026-12-08 against the same reference (611 chunks, BF16 KV and logits); on that build the 16-bit prompt
+row above reads 0.010377 ([design](maintainer/inkling2_mini-design.md) records the change). Intervals: the scorer's ±1.96 standard errors (no
+interval for the 99.9 % value); the Δ is paired (`tools.quality.llama_kld`). Against the 16-bit prompt experts of the
+same build, the three-term row's paired Δ is −0.000139 [−0.000226, −0.000058]: slightly closer to the reference.
+Perplexity and top-1 agreement do not distinguish the two.
 
 ### Observations
 
@@ -166,8 +174,8 @@ default on the same positions:
   same with DFlash2 drafting as with one-token decode (to every printed digit), as exact verification
   should leave them.
 - **Inkling 2 Mini.** Honest rounding is high here too (0.0138, close to Flash-Next's): an expert choice moved by
-  one rounding spreads, as on the other mixture-of-experts models. Infernix's two paths sit at honest rounding
-  (0.99-1.00×), and INT8 KV adds 0.0003 to its prompt path (1.01×) and nothing measurable to its decode path. The
+  one rounding spreads, as on the other mixture-of-experts models. On 2026-11-30 Infernix's two paths sat at honest
+  rounding (0.99-1.00×; its decode path is 0.77× since 2026-12-08, next note), and INT8 KV adds 0.0003 to its prompt path (1.01×) and nothing measurable to its decode path. The
   99.9 % tails are less even: Infernix's INT8-KV prompt tail and BF16-KV decode tail (1.11× and 1.16× honest
   rounding's 0.347, their intervals above it) and NInfer's two prompt tails (1.13-1.19×) sit above it, the other rows
   at it; a 99.9th percentile rests on the heaviest 156 positions, and the twin's on one seed. NInfer's prompt path is
@@ -175,8 +183,11 @@ default on the same positions:
   FP8 KV. Its decode path is 0.95× ([0.93, 0.97]): 5 % closer than Infernix's decode path, with the intervals just
   apart. The gap is spread over the scored positions (every band of 32 positions from 256 to 511 shows it), so it is
   not long-range attention.
-- **Inkling 2 Mini's decode gap is the experts' 4-bit activations.** The checkpoint gives its NVFP4 experts 4-bit
-  activation codes (its four-over-six rule), and Infernix's default decodes with them, as the model was trained. A
+- **Inkling 2 Mini's decode gap was the experts' 4-bit activations.** Since 2026-12-08 Infernix's default decodes and
+  verifies with 16-bit expert activations: 0.77× (BF16 KV), against 1.00× for the 4-bit decode it replaced, Basalt's
+  0.76× and llama.cpp's 0.79×. Its prompts keep the checkpoint's 4-bit codes by default. The rest of this note is the
+  measurement of 2026-11-30 that led to the change. The checkpoint gives its NVFP4 experts 4-bit
+  activation codes (its four-over-six rule), and Infernix's default decoded with them, as the model was trained. A
   4-bit code amplifies a small upstream rounding difference into a different code, and the difference then spreads.
   Engines that give those experts more bits in decode land closer to the exact model: llama.cpp (8-bit, q8_1) 0.79×,
   Basalt (8-bit) 0.76×, Infernix's `--a16-activations` 0.74×, and NInfer, whose decode takes 16-bit activations in

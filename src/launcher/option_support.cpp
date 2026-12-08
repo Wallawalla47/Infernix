@@ -111,7 +111,7 @@ bool qwen4_35b_nvfp4(const ScannedModel& model) {
     return model.family == "qwen4-35b-a3b" && contains_text(lower(model.quantization.value_or("")), "nvfp4");
 }
 
-// --a16-activations has something to change: Inkling's routed experts, the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B,
+// --a16-activations has something to change: Inkling's prompt experts (A4R3 on its NVFP4 layers, W8A16 on its MXFP8 ones), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B,
 // Flash-Next's W4A4 experts and Qwen4-35B-A3B's NVFP4 prompt experts (other artifacts already run 16-bit: the option's
 // help).
 bool takes_a16(const ScannedModel& model) {

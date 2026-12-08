@@ -173,9 +173,10 @@ std::int32_t lossless_keys(const ProgramOptions& o) {
 }
 
 ops::w4a4_moe::ExpertActivation expert_activation(const ProgramOptions& o) {
-    return o.a8           ? ops::w4a4_moe::ExpertActivation::A8
-           : o.expert_a16 ? ops::w4a4_moe::ExpertActivation::A16
-                          : ops::w4a4_moe::ExpertActivation::Checkpoint;
+    return o.a8                           ? ops::w4a4_moe::ExpertActivation::A8
+           : o.expert_a16 && o.prompt_a4r3 ? ops::w4a4_moe::ExpertActivation::A4R3
+           : o.expert_a16                  ? ops::w4a4_moe::ExpertActivation::A16
+                                           : ops::w4a4_moe::ExpertActivation::Checkpoint;
 }
 
 // Whether the drafter's full layer keeps its context in INT8 (DSparkInt8Cache): with every target pool format but BF16,
@@ -4676,7 +4677,8 @@ private:
     void check_moe_error() {
         if (inkling2::testing::take_forced_stall()) {
             // A real stall's aftermath: the error word and the counters the stalled call left.
-            ops::w4a4_moe::testing::leave_stalled_single_counters(forward_.buffers().moe, device_.stream);
+            // moe_single runs in decode calls, on their A16 workspace.
+            ops::w4a4_moe::testing::leave_stalled_single_counters(forward_.buffers().moe_decode, device_.stream);
             *forward_.buffers().moe.error |= ops::w4a4_moe::kErrorDownStalled; // through the kernels' own pointer
         }
         const std::uint32_t word = *static_cast<volatile std::uint32_t*>(moe_error_);

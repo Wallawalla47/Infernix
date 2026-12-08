@@ -113,7 +113,6 @@ struct ForwardBuffers {
     std::uint16_t *attention = nullptr, *o = nullptr, *xm = nullptr;
     std::uint8_t* rows = nullptr;     // the experts' x rows (checkpoint rows, or A16 limb rows)
     float* amax = nullptr;
-    std::int32_t* emax = nullptr;     // A16: the limb rows' exponents
     std::uint16_t* experts = nullptr; // [columns * kTopK][H]
     // [3][columns][H]; [3][min(columns, kNarrowColumns)][H] (a narrow call's message mixes); [3][columns][4] (a wide
     // call's, as scales: EntryArgs::message_scales); [3][columns][2H]
@@ -127,7 +126,10 @@ struct ForwardBuffers {
     // (5, 23, 41) and its final-normed state, BF16 [columns][4][H]; null without the drafter.
     std::uint16_t* features = nullptr;
     float* logits = nullptr;          // [columns][V]
+    // The experts' scratch: prompt calls' (carved for the prompt activation at the forward's capacity) and decode and
+    // verify calls' (carved for A16 at kMaxForwardColumns; the same workspace when prompts run A16 too).
     ops::w4a4_moe::Workspace moe;
+    ops::w4a4_moe::Workspace moe_decode;
     ops::inkling2::AttentionWorkspace attention_ws;
     // The expert prefetch (Forward::kGuessColumns): each visit's MLP input of a guessing call [visits][2][H], each
     // visit's guessed experts [visits][16], the experts each visit's last column took in the last verification call
@@ -158,11 +160,13 @@ class Forward {
 public:
     // A forward of `max_lanes` lanes and calls of up to `capacity` columns (prefill's chunk; at least
     // kMaxForwardColumns, the decode and verify calls' width, whose logits rows the head takes).
-    // `activation`: the routed experts' (--a16-activations: ExpertActivation::A16; A8 with `a8`). `a8`
-    // (--a8-activations, LOSSY): the attention input and output projections (K2, W_o) and the head, whose 8-bit
-    // weights it needs, take 8-bit activations (projections_mma's x8) in every call, prompt or decode; the message
-    // gates and the router keep 16-bit ones (as Basalt runs them). `window_codec`: the sliding windows' storage
-    // (StateView::window_codec; its layout()).
+    // `activation`: the routed experts' in prompt calls (--a16-activations: ExpertActivation::A16, or A4R3 with --fast-path
+    // expert-a4-residual-3, whose MXFP8 layers run A16; A8 with `a8`); decode and verify calls run them on A16 whatever it
+    // is (owner, 2026-12-05). `a8` (--a8-activations, LOSSY): prompt calls'
+    // attention input and output projections (K2, W_o) and head, whose 8-bit weights it needs, take 8-bit activations
+    // (projections_mma's x8); decode and verify calls keep 16-bit ones on the same weights; the message gates and the
+    // router keep 16-bit ones (as Basalt runs them). `window_codec`: the sliding windows' storage (StateView::window_codec;
+    // its layout()).
     // `bf16_logits` (--logits-dtype bf16): the head's products rounded to BF16 before the softcap, as Transformers' BF16
     // model writes its head's output (lm_head(x).float(), then the FP32 softcap); the logits stay FP32.
     Forward(const Parameters& parameters, std::int32_t max_lanes, std::int32_t capacity = kMaxForwardColumns,
@@ -242,8 +246,9 @@ public:
     // mapped pinned word the host reads after each round's own synchronization (Program::finish_sample). Called
     // before any graph captures a call.
     void set_moe_error_word(std::uint32_t* word) noexcept {
-        b_.moe.error   = word;
-        b_.guess.error = word;
+        b_.moe.error        = word;
+        b_.moe_decode.error = word;
+        b_.guess.error      = word;
     }
     // After a call that set the error word (and once it has finished): the MoE workspaces' cross-call counters, which
     // a CTA that gave up never counted itself in, start from zero again (ops::w4a4_moe::moe_clear_counters).
@@ -293,7 +298,7 @@ private:
     std::int64_t history_words_ = 0; // a lane's histories
     std::int32_t max_lanes_ = 0;
     std::int32_t capacity_  = 0;
-    ops::w4a4_moe::ExpertActivation activation_ = ops::w4a4_moe::ExpertActivation::Checkpoint;
+    ops::w4a4_moe::ExpertActivation activation_ = ops::w4a4_moe::ExpertActivation::Checkpoint; // prompt calls' experts
     bool a8_                 = false;
     bool prompt_pv16_        = false;
     bool prompt_int8_scores_ = false;
