@@ -2537,7 +2537,8 @@ struct RuntimeHostWorkStats {
 };
 
 // Monotonic execution counters, boundary-consistent current gauges, and explicitly named last
-// decision observations. Consumers derive interval counters by subtracting two snapshots.
+// decision observations. Consumers derive interval counters by subtracting two snapshots. A finished
+// request's counters are in the snapshot before its result is returned.
 struct RuntimeStats {
     RuntimeHostWorkStats host_work;
     RuntimeExecutionLatency execution;

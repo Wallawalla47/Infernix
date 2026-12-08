@@ -1088,6 +1088,11 @@ private:
         finish_engine_phase(completion, EngineHostPhase::CommitOutput);
         result.engine_timing       = request->host_timing.public_snapshot();
         result.first_output_timing = request->first_output_timing;
+        // The snapshot runtime_stats() returns is published before the result: a caller that reads the counters
+        // after its result sees this request's (its ablation gate decision, its last round's tokens). Every
+        // caller is on the worker thread, which owns the state the snapshot reads; the gauges still count this
+        // request as running until the publication after its slot is released.
+        publish_runtime_stats();
         {
             std::lock_guard lock(request->mutex);
             if (request->response_done) { return; }
