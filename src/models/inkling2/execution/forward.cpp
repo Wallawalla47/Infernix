@@ -157,13 +157,16 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     add(b.q, T * kQ * 2), add(b.r, T * kR * 2), add(b.gate, T * kQ * 2), add(b.k, T * kKv * 2);
     add(b.v, T * kKv * 2), add(b.sink, T * ik::kHeads * 2), add(b.key_taps, T * kTaps * 2);
     add(b.value_taps, T * kTaps * 2), add(b.attention, T * kQ * 2), add(b.o, row16), add(b.xm, row16);
-    // The experts' rows: a checkpoint-activation prompt call's, at any width. Every other call's experts take the BF16 x:
-    // A16 in decode and verify calls and under --a16-activations, A8's and A4R3's NVFP4 prompt experts (their term rows
-    // are made from it), and A4R3's MXFP8 ones (A16's W8A16).
-    const bool checkpoint_prompts    = activation == moe::ExpertActivation::Checkpoint;
-    const std::size_t checkpoint_row = static_cast<std::size_t>(std::max(
-        moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH), moe::row_bytes(moe::ExpertFormat::Mxfp8, kH)));
-    add(b.rows, checkpoint_prompts ? T * checkpoint_row : 16); // decode and verify calls run A16 (the BF16 x)
+    // The experts' rows: a prompt call's checkpoint rows, at any width: every layer's under the checkpoint's activations,
+    // the MXFP8 layers' under A8 (they keep their W8A8). Every other call's experts take the BF16 x: A16 in decode and
+    // verify calls and under --a16-activations, A8's and A4R3's NVFP4 prompt experts (their term rows are made from it),
+    // and A4R3's MXFP8 ones (A16's W8A16).
+    const std::size_t checkpoint_row = static_cast<std::size_t>(
+        activation == moe::ExpertActivation::Checkpoint
+            ? std::max(moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH), moe::row_bytes(moe::ExpertFormat::Mxfp8, kH))
+        : activation == moe::ExpertActivation::A8 ? moe::row_bytes(moe::ExpertFormat::Mxfp8, kH)
+                                                  : 0);
+    add(b.rows, checkpoint_row > 0 ? T * checkpoint_row : 16); // decode and verify calls run A16 (the BF16 x)
     add(b.amax, T * 4), add(b.experts, T * moe::kTopK * kH * 2);
     // The message mixes: a narrow call's rows, a wide call's scales (gate_exit recomputes the mixes).
     const std::size_t narrow = std::min<std::size_t>(T, ik::kNarrowColumns);
