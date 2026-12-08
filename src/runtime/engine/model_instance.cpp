@@ -598,7 +598,8 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
             // and 8 lanes, greedy and sampled (within 2 % at one lane greedy, within 1 % at eight resident lanes, up
             // to 25 % faster at four), and 1.5-2.3x as fast on chat prompts at one lane (qwen4_35b_a3b-design.md §12.1).
             speculative.backend = SpeculativeBackend::DFlash2;
-            why = drafters.mtp ? "the bundled DFlash2 drafter, as fast as the bundled MTP drafter or faster at every lane count"
+            why = drafters.mtp ? "the bundled DFlash2 drafter, as fast as the bundled MTP drafter or faster at 1, 2, 4 "
+                                 "and 8 lanes"
                                : "the artifact bundles a DFlash2 drafter";
         } else {
             speculative.backend = drafters.mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::None;

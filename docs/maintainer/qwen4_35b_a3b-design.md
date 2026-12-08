@@ -1375,15 +1375,25 @@ and battery.
     | FP8 | 4 | 447 / 412-413 | -19.1 % / -16.1 % | -19.3 % / -16.0 % | -0.6 % / level |
     | FP8 | 8 | 488 / 467 | -12.9 % / -10.8 % | -12.3 % / -10.6 % | level / level |
 
-    MTP auto never beats DFlash2 auto. The refitted bins beat the current ones at one lane in all six cells (+0.7 to
-    +3.8 %) but are mixed at two to eight lanes (4 faster by 0.3-2.0 %, 5 slower by 0.4-3.6 %, 9 level) and are
-    unmeasured on Flash-Next, whose MTP shares the table, so the table stays. `--spec-min-p` 0.05 on DFlash2 auto is
-    mixed (8 cells faster by 0.0-2.4 %, 6 slower by 0.1-1.8 %, 10 level); at eight lanes it is faster or level in all six cells
-    (+0.3 to +0.8 %), but rounds of five to eight rows on the NVFP4 artifacts decode plain (`dflash2-rows`), so that
-    gain comes from the runs' tails, and those rounds are being widened (BQ-01), so the auto configuration is unchanged
-    and C = 5-8 is to be re-measured after BQ-01. C = 3 and 5-7 were not measured. On the CLI's chat prompts (one
-    lane, 2026-12-08, [the guide](../qwen4-35b-a3b.md)) DFlash2 decodes 1.5-2.3 times as fast as MTP.
-  - **Still owed:** the served corpus (B3); C = 5-8 after BQ-01.
+    MTP auto never beats DFlash2 auto. What each arm drafted (the harness's round and plain-step counts) qualifies
+    the table: MTP drafts only in rounds of one or two rows, so at four and eight lanes it decoded plain on every
+    artifact (about 4,045 of 4,096 tokens as plain steps), and its -10 to -25 % there is plain decode against
+    DFlash2's batched rounds; on Dense8 and bit-exact DFlash2 also decoded plain at eight lanes (9-17 rounds; rounds
+    of five to eight rows do not draft at resident experts, `dflash2-rows`), so those cells compare plain decode with
+    itself, while FP8's offloaded experts draft them at one draft a row (+11-13 %). The two-run ranges overstate
+    resolution: in 11 of the 12 greedy cells `--spec-min-p` 0.05 never cut a draft (rounds and plain steps equal to
+    DFlash2 auto's), so those pairs ran the same work, yet differ by up to 2.1 % (bit-exact one lane 456 / 456
+    against 462 / 470), and the non-overlap rule calls some of them faster or slower.
+    The cut's 8 faster (0.0-2.4 %), 6 slower
+    (0.1-1.8 %) and 10 level cells are therefore no effect, and the auto configuration is unchanged. The refitted
+    bins beat the current ones at one lane in all six cells (+0.7 to +3.8 %), a real gain for `--spec mtp
+    --draft-tokens auto` at one request; at two lanes they were 2 faster and 3 slower (by 0.4-3.6 %) of 6, and at
+    four and eight lanes MTP decodes plain. The table is shared with Qwen3.8-Flash-Next's MTP, which was not
+    measured, so it stays until a table per artifact or a Flash-Next measurement. Greedy output at one lane equalled
+    plain decode on all 16 segments for every arm (stage 1b, 21 runs). C = 3 and 5-7 were not measured. On the CLI's
+    chat prompts (one lane, 2026-12-08, [the guide](../qwen4-35b-a3b.md)) DFlash2 decodes 1.5-2.3 times as fast as MTP.
+  - **Still owed:** the served corpus (B3); C = 5-8 once rounds of five to eight rows draft at resident experts
+    (BQ-01).
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range
     gets its own.
   - **Lengths and companions.** `--draft-tokens auto`, the n-gram copy setting and the head choice come from the same
