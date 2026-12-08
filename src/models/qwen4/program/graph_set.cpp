@@ -82,10 +82,10 @@ void ProgramImpl::capture_graph_set() {
 
     const std::int32_t lanes = plan_.lanes;
     // The rounds that verify, by rows, with their widest verification (decode()): one row up to max_width_
-    // (its drafts, or a longer n-gram copy); with dflash2-rows two to verify_rows rows at up to rows_ceiling drafts
-    // a row (the rounds pair speculation would otherwise take); else with pair speculation and a neural drafter two
-    // rows, at one shared draft length of at most kPairMaxDrafts (n-gram copies included). Every other round decodes
-    // plain.
+    // (its drafts, or a longer n-gram copy); with dflash2-rows or mtp-rows two to verify_rows rows at up to
+    // rows_ceiling drafts a row (the rounds pair speculation would otherwise take); else with pair speculation and a
+    // neural drafter two rows, at one shared draft length of at most kPairMaxDrafts (n-gram copies included). Every
+    // other round decodes plain.
     std::vector<std::pair<std::int32_t, std::int32_t>> verified;
     if (max_width_ > 1) {
         // A one-row round's widths past its drafter's are n-gram copies', which copy_choice takes only where they beat
@@ -147,7 +147,9 @@ void ProgramImpl::capture_graph_set() {
         for (const auto& shape : verified) {
             const std::int32_t batch = shape.first;
             if (mtp_) {
-                const std::int32_t longest = batch == 1 ? mtp_k_ : std::min(kPairMaxDrafts, mtp_k_);
+                const std::int32_t longest = batch == 1          ? mtp_k_
+                                             : row_speculation_ ? rows_ceiling(batch)
+                                                                : std::min(kPairMaxDrafts, mtp_k_);
                 for (std::int32_t steps = 1; steps <= longest; ++steps) {
                     for (const bool sampled : {false, true}) {
                         if (sampled && !sampled_drafts_) { continue; }

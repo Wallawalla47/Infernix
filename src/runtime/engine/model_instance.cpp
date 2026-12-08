@@ -594,12 +594,11 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
                   ", Qwen3.8-Flash-Next's fastest measured";
         } else if (drafters.dflash2) {
             // A bundled DFlash2 drafter (Qwen4-35B-A3B's): with Qwen's new MTP heads (2026-12-08), both at
-            // --draft-tokens auto, it decoded as fast as the MTP drafter or faster on all three artifacts at 1, 2, 4
-            // and 8 lanes, greedy and sampled (within 2 % at one lane greedy, within 1 % at eight resident lanes, up
-            // to 25 % faster at four), and 1.5-2.3x as fast on chat prompts at one lane (qwen4_35b_a3b-design.md §12.1).
+            // --draft-tokens auto, it decoded 1.5-2.3x as fast as the MTP drafter on chat prompts at one lane; on
+            // reference text and code, against MTP with mtp-rows, 2-6 % faster sampled at two lanes and 2-6 % slower
+            // greedy at two to four on the NVFP4 artifacts, within 2 % elsewhere (qwen4_35b_a3b-design.md §12.1).
             speculative.backend = SpeculativeBackend::DFlash2;
-            why = drafters.mtp ? "the bundled DFlash2 drafter, as fast as the bundled MTP drafter or faster at 1, 2, 4 "
-                                 "and 8 lanes"
+            why = drafters.mtp ? "the bundled DFlash2 drafter, 1.5-2.3x the bundled MTP drafter's speed on chat prompts"
                                : "the artifact bundles a DFlash2 drafter";
         } else {
             speculative.backend = drafters.mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::None;

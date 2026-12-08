@@ -2039,6 +2039,12 @@ and struct 1.0009x (flat). A fixed draft length keeps the `--spec-min-p` cut (de
 the cumulative cut at MTP-3 measured conv 1.0423x (5/5) but struct 0.9919x (0/5, worst 0.9830). A one-row argmax round stops drafting on the device at the cut: each later draft step is
 an IF node of the draft graph, set by a one-thread gate after the step before over the same bin
 product and staged threshold as the host's cut (§19.3.27).
+Since 2026-12-08 the bins keep Basalt's edges with rates refitted to Qwen4-35B-A3B's new MTP heads (0.26..0.98 in
+place of 0.12..0.96; Flash-Next's heads measured alike without the cut, 0.29..0.99 over 2,962 drafts): on QAD Dense8,
+greedy, text neither table was fitted on, one lane 2.9 % more tok/s than Basalt's rates (the ranges apart), two lanes level
+([Qwen4-35B-A3B design §12.1](qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
+Sampled rows whose drafts `sampled-mtp-drafts` draws (the default route) never take the cut; sampled rows on
+`--reproducible` draft argmax under it, not measured with the new rates.
 
 **Rejected with it (2026-10-28, the same ABBA).** Agreement gate (a one-row copy kept only when its
 first token is the drafter's first draft): MTP struct 1.0013x, conv 0.9908x. Copy acceptance

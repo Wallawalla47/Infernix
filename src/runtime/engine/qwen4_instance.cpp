@@ -528,11 +528,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.resident_vision_window_bytes = resident_vision_window(plan, options.max_context);
     }
     // The speculative rounds of several rows size the verification buffers (verify_rows, verify_columns), so the
-    // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and DFlash2's
-    // rounds of several rows (dflash2-rows: up to four rows with resident experts, seven with offloaded ones, or eight
-    // where the bank's 16-column narrow calls keep the fork route: DeviceLayout::fork_columns).
+    // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and rounds of
+    // several rows (DFlash2's dflash2-rows, MTP's mtp-rows: up to four rows with resident experts, seven with offloaded
+    // ones, or eight where the bank's 16-column narrow calls keep the fork route: DeviceLayout::fork_columns).
     program_options.pair_speculation = fast.selected(FastPath::AdaptiveSpeculation) || fast.selected(FastPath::DFlash2Pairs);
-    program_options.row_speculation  = fast.selected(FastPath::DFlash2Rows);
+    program_options.row_speculation  = fast.selected(FastPath::DFlash2Rows) || fast.selected(FastPath::MtpRows);
     // The selected fast paths and the 8- and 4-bit prompt routes, which the device plan below sizes with the Program's
     // own rule: the routed experts' wide route sizes the workspace (wide_a16), as do the prefill routes' encoded inputs,
     // and BF16 logits, the free-cache-resume chunk grid, sampled MTP drafts' and the screened head's graphs and the

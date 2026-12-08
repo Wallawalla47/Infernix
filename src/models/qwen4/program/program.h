@@ -515,10 +515,11 @@ struct ProgramOptions {
     //   recomputes generated tokens as prefill); without it a request holds its whole extent from
     //   admission.
     bool pair_speculation  = false;
-    // row_speculation (dflash2-rows, DFlash2): rounds of two to four rows draft (with offloaded experts up to seven, at
-    // one draft a row past four), one proposal for every row and one verify call of at most kRowsMaxColumns columns (14
-    // at seven rows), each round's drafts per row chosen from the
-    // rows' calibrated draft probabilities against the measured cost of such rounds (rows_width); it takes over
+    // row_speculation (dflash2-rows with DFlash2, mtp-rows with MTP): rounds of two to four rows draft (with offloaded
+    // experts up to seven, at one draft a row past four), one verify call of at most kRowsMaxColumns columns (14 at
+    // seven rows). DFlash2: one proposal for every row, its drafts per row chosen from the rows' calibrated draft
+    // probabilities against the measured cost of such rounds (rows_width). MTP: one chain length for every row, chosen
+    // before drafting from the rows' per-position acceptance against the same costs (mtp_rows_length). It takes over
     // two-row rounds from pair_speculation.
     bool row_speculation   = false;
     bool free_cache_resume = false;
