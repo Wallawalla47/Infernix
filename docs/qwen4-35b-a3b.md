@@ -236,7 +236,11 @@ run after the update relearning the expert cache at 224 tok/s and left out):
 
 On Dense8 the new heads accept 3.36-4.96 tokens a round where the old ones accepted 2.38-2.87 (part of the speed gain
 is the decode-width fix). DFlash2 still decodes 1.5-2.3 times as fast as MTP on every prompt and artifact, so
-`--spec auto` keeps taking it.
+`--spec auto` keeps taking it. Continuing reference text and code (16 passages of 512 + 256 tokens), DFlash2 is as
+fast as MTP or faster on all three artifacts at one, two, four and eight requests at once, greedy and sampled: within
+2 % at one request greedy, sampled 7 % faster on the NVFP4 artifacts and level on FP8, 16-25 % faster at four
+requests, and at eight up to 1 % (NVFP4) or 11-13 % (FP8) faster. A `--spec-min-p` cut on DFlash2 or a refitted cut for MTP gave no consistent gain
+([measurements](maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
 
 On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
 exactly (the `screened-lm-head` fast path, on by default since 2026-12-05). Against the exact head (INT8 KV, DFlash2

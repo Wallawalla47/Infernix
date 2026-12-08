@@ -1343,7 +1343,47 @@ and battery.
     draft at all (phase-2 kernel work; done for the FP8 artifact's offloaded experts on 2026-12-06, §6.1, where rounds
     of five to eight rows take one draft a row; resident experts' narrow routes are unchanged). Auto at 4 and 8 lanes was 1.3-2.4 % slower than plain without drafting;
     attributed to the drafter's per-round catch-up by inference only.
-  - **Still owed:** the served corpus (B3) and C = 8.
+  - **With Qwen's new MTP heads (2026-12-08): DFlash2 stays the auto choice at every lane count.** Build 6e56de6db
+    plus the family rename, `infernix_decode_quality_gen`, 16 segments of 512 prompt and 256 new tokens from English
+    reference text and Infernix code, prefill chunk 4,096, the artifacts' n-gram tables, greedy and sampled (temperature
+    1, top-k 20, top-p 0.95), an Engine of C lanes, wall tok/s for the 4,096 tokens, RTX 5090. Screen on Dense8 at one
+    lane (one run an arm; the current default repeated as a control): sampled DFlash2 auto 479.1-480.5, with the full
+    head 470.5, fixed 7 drafts 420.4, with `--spec-min-p` 0.05 / 0.1 / 0.2 / 0.3 481.6-482.5 / 468.0 / 463.4 / 463.6;
+    MTP auto up to 7 453.0-456.1, up to 4 439.3, with the full head 387.5, without the cumulative cut 443.1, fixed 2-5
+    drafts 396.2-424.8, fixed 3-4 with `--spec-min-p` 0.1-0.5 414.3-437.5. Greedy (the control's identical-draft runs
+    550.5-561.3, a 2 % spread): DFlash2 auto with the full head 547.8, with `--spec-min-p` 0.05-0.3 549.2-566.3
+    and MTP auto 539.5-552.5 lie within about 2 % of it; MTP without the cut 536.6, fixed 3-5 drafts 522.0-530.8, up
+    to 4 520.5, fixed 2 486.7, full head 468.0, DFlash2 fixed 7 493.2; plain 290.0 (sampled 276.2). The cut is worth about 2 % in both modes. The new heads accept above
+    the cut's bins (Basalt's table, left as it was): verified argmax drafts without the cut, greedy / sampled, p < 0.3
+    0.26 / 0.15 (table 0.12), 0.3-0.5 0.44 / 0.33 (0.26), 0.5-0.7 0.54 / 0.42 (0.43), 0.7-0.8 0.62 / 0.59 (0.51),
+    0.8-0.9 0.78 / 0.63 (0.59), 0.9-0.95 0.84 / 0.78 (0.66), 0.95-0.99 0.89 / 0.83 (0.79), above 0.99 0.98 / 0.98
+    (0.96). Then four arms A B C D D C B A at C = 1, 2, 4, 8 on Dense8, bit-exact and FP8 (each artifact's first run
+    discarded); a difference counts only where the two arms' run ranges do not overlap:
+
+    | Artifact | C | DFlash2 auto greedy / sampled | MTP auto, against it | MTP with the bins refitted to greedy, against it | DFlash2 + `--spec-min-p` 0.05, against it |
+    |---|---|---|---|---|---|
+    | Dense8 | 1 | 551-552 / 479-480 | -1.6 % / -6.5 % | -0.3 % / -5.0 % | -0.2 % / +0.7 % |
+    | Dense8 | 2 | 755-757 / 675-676 | -4.3 % / -8.2 % | -2.5 % / -7.5 % | level / -0.8 % |
+    | Dense8 | 4 | 927-941 / 871-886 | -20.5 % / -17.2 % | -20.3 % / -18.6 % | level / level |
+    | Dense8 | 8 | 1,082-1,084 / 1,047-1,048 | -0.7 % / level | -0.9 % / level | level / +0.3 % |
+    | bit-exact | 1 | 456 / 390-391 | -0.8 % / -7.0 % | +2.9 % / -4.1 % | +2.1 % / -1.3 % |
+    | bit-exact | 2 | 646 / 542-563 | -3.1 % / -7.1 % | -3.6 % / -7.5 % | -0.1 % / +2.4 % |
+    | bit-exact | 4 | 813-827 / 761 | -24.6 % / -22.5 % | -24.6 % / -22.4 % | level / +0.0 % (761 both) |
+    | bit-exact | 8 | 949-950 / 893-897 | -0.6 % / level | -1.1 % / level | +0.6 % / +0.8 % |
+    | FP8 | 1 | 306-308 / 246-247 | level / level | level / +3.3 % | level / -1.8 % |
+    | FP8 | 2 | 387-388 / 342-343 | -2.2 % / -5.7 % | -3.0 % / -9.1 % | +0.7 % / level |
+    | FP8 | 4 | 447 / 412-413 | -19.1 % / -16.1 % | -19.3 % / -16.0 % | -0.6 % / level |
+    | FP8 | 8 | 488 / 467 | -12.9 % / -10.8 % | -12.3 % / -10.6 % | level / level |
+
+    MTP auto never beats DFlash2 auto. The refitted bins beat the current ones at one lane in all six cells (+0.7 to
+    +3.8 %) but are mixed at two to eight lanes (4 faster by 0.3-2.0 %, 5 slower by 0.4-3.6 %, 9 level) and are
+    unmeasured on Flash-Next, whose MTP shares the table, so the table stays. `--spec-min-p` 0.05 on DFlash2 auto is
+    mixed (8 cells faster by 0.0-2.4 %, 6 slower by 0.1-1.8 %, 10 level); at eight lanes it is faster or level in all six cells
+    (+0.3 to +0.8 %), but rounds of five to eight rows on the NVFP4 artifacts decode plain (`dflash2-rows`), so that
+    gain comes from the runs' tails, and those rounds are being widened (BQ-01), so the auto configuration is unchanged
+    and C = 5-8 is to be re-measured after BQ-01. C = 3 and 5-7 were not measured. On the CLI's chat prompts (one
+    lane, 2026-12-08, [the guide](../qwen4-35b-a3b.md)) DFlash2 decodes 1.5-2.3 times as fast as MTP.
+  - **Still owed:** the served corpus (B3); C = 5-8 after BQ-01.
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range
     gets its own.
   - **Lengths and companions.** `--draft-tokens auto`, the n-gram copy setting and the head choice come from the same
