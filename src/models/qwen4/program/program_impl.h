@@ -9281,10 +9281,23 @@ private:
         }();
         return columns;
     }
-    // The most rows a rows round takes: resident experts rows_max_columns() / 2 (one draft a row at most beyond),
-    // offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many rows keeps the fork route.
+    // Resident experts (Qwen4-35B-A3B Dense8 and the bit-exact artifact) with --draft-tokens auto: rounds of up to six
+    // rows, one draft a row past rows_max_columns() / 2 (the offloaded experts' form), each row count's drafting gated
+    // by its measured cycles (rows_propose: a row count with no prior measures its plain cycle first). Rounds of seven
+    // and eight rows decode plain: drafting them lost on Dense8 even with the gate (2026-12-08, against rounds of at
+    // most four rows, sampled: 0.977 of the speed at seven lanes, 0.938 at eight; six rows 0.999 and 0.998 there,
+    // 1.029 at five lanes). A fixed --draft-tokens, and mtp-rows (its rounds past four rows not measured there), keep
+    // rows_max_columns() / 2.
+    static constexpr std::int32_t kRowsResidentMaxRows = 6;
+    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto,
+    // else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many
+    // rows keeps the fork route.
     static std::int32_t rows_max_rows(const ProgramOptions& o, const DeviceLayout& d) noexcept {
-        if (o.resident_experts) { return rows_max_columns() / 2; }
+        if (o.resident_experts) {
+            // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
+            return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
+                                                              : rows_max_columns() / 2;
+        }
         return std::max(rows_max_columns() / 2,
                         d.fork_columns >= rows_columns(kRowsRowLimit) ? kRowsRowLimit : kRowsOffloadedMaxRows);
     }
@@ -9315,6 +9328,8 @@ private:
         std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
         double gain        = 0.0;                                   // the best drafting width's expected speed-up
         std::uint64_t rounds = 0, gated = 0, plain = 0;            // drafted rounds; gated ones; plain rounds by the gate
+        std::uint64_t gain_rounds = 0;                             // drafted rounds in `gain` (restarts: rows_cost)
+        std::uint64_t measures = 0;                                // proposing rounds while the plain cycle is unmeasured
         std::array<std::uint64_t, kRowsColumnLimit + 1> widths{};  // the widths chosen since the last report
     };
     std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
@@ -9348,12 +9363,27 @@ private:
         mean = n == 0 ? seconds : n < kTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
                                                    : (1.0 - kTimeWeight) * mean + kTimeWeight * seconds;
         n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
+        // A resident row count without a prior priced its rounds on the column guess until its plain cycle was
+        // measured: its speed-up average restarts there, so the gate reads measured costs only. Offloaded experts keep
+        // the gate they were measured with (2026-12-05/06).
+        if (options_.resident_experts && width == 1 && n == kTimeSamples && !rows_prior(rows)) { c.gain_rounds = 0; }
     }
+    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, the measured table).
+    static bool rows_prior(std::int32_t rows) noexcept { return kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0; }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
-    // kRowsProbe-th round.
+    // kRowsProbe-th round. With resident experts a row count with no prior (five and six rows) leaves every
+    // kRowsProbe-th round plain until its plain cycle has kTimeSamples: a plain cycle is measured only on a round that
+    // proposed nothing, so without these the gate never saw one and priced rounds of eight rows on the column guess
+    // (1.45 for two columns a row where Dense8 measured ~1.7: drafted rounds of seven and eight rows ran at 0.95 of
+    // plain, 2026-12-08). Offloaded experts keep the gate they were measured with (2026-12-05/06).
     bool rows_propose(std::int32_t rows) {
         RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        if (options_.auto_draft_length && options_.resident_experts && !rows_prior(rows) &&
+            c.samples[1] < kTimeSamples && c.rounds > 0 && ++c.measures % kRowsProbe == 0) {
+            ++c.plain;
+            return false;
+        }
         if (!options_.auto_draft_length || c.rounds < kRowsGateRounds || c.gain >= kRowsGainFloor) { return true; }
         if (++c.gated % kRowsProbe == 0) { return true; }
         ++c.plain;
@@ -9414,9 +9444,10 @@ private:
         if (most >= 1) {
             const double gain = best_drafting / static_cast<double>(rows);
             // The mean of the first 1 / kRowsGainWeight drafted rounds, then the slow average.
-            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
-            c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.gain_rounds + 1));
+            c.gain              = c.gain_rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
         }
+        ++c.gain_rounds;
         if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         ++c.widths[static_cast<std::size_t>(1 + best)];
         if (c.rounds % kRowsReport == 0) { report_rows(rows); }
