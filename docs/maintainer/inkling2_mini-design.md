@@ -1353,6 +1353,39 @@ one BF16 rounding; the rings keep the uncut inputs. `prompt_hidden_states` retur
 last visit (the core's third pass), captured from `in.tail_out` (at a pass restart `h` is `h6`, not the previous
 visit's output). `--lossless` refuses `--ablate`, as on every model.
 
+**The mixes' scalars, once a warp (2026-12-09).** The visit glue (`visit.cu`) computes each column's scalars, the
+sources' and outputs' RMS factors (two `div_rn` and a `sqrt_rn` each) and the softmax weights (an `exp` and a
+`div_rn` each), on one lane each: `cta_rms_factors` (lane n's factor) and `mix_weight` (lane i's score; its query's
+maximum and denominator gathered by shuffles in source order). Shuffles then hand them to every lane. Before, every thread
+computed all of them: an entry with messages did 7 factors, 21 exponentials and 21 divisions a thread. The operations
+and orders are unchanged, so the bits are too: the narrow and wide kernels, the op test's emulation and a 2048-column
+prompt's logits-and-pools hash all match. Measured on the RTX 5090 (INT8 pools, context 2048, A/B/B/A against the
+same build without it):
+
+| Measure | Before | After |
+|---|---|---|
+| Captured decode round, 1 / 4 / 8 columns | 4.698 / 7.144 / 8.961 ms | 4.649 / 7.102 / 8.914 ms (−1.0 / −0.6 / −0.5 %) |
+| DSpark verify call, prose / conv | 5.989 / 6.829 ms | 5.945 / 6.786 ms (−0.7 / −0.6 %) |
+| Decode, prose / conv | 238.4 / 332.5 t/s | 239.9 / 334.3 t/s (+0.6 / +0.5 %) |
+| 2048-column prompt call | 87.51 ms (entry 4.88, mlp_entry 2.52) | 87.29 ms (entry 4.74, mlp_entry 2.45) |
+
+In every row, both of the new build's runs beat both of the old build's.
+
+A cycle-stamped copy of `mlp_entry`'s narrow chain (one column; mlp_entry's 288-thread CTA) puts it at 9,200 cycles
+before and 8,600 after. Decode skips the last 1,800 of them (the experts' NVFP4 rows; A16 decode builds none).
+
+Basalt's post-attention mix serves in about 2.2 µs; ours serves in 4.0-5.3 µs. Two further levers were measured on that
+copy and not taken:
+
+- **One reduction of the sums of squares and the raw scores** (Basalt's form: score = fl(dot · r), not the dot of the
+  normalized sources). It saves 250 more cycles, about 0.1 µs a launch. It changes the bits, so it would need a re-pin
+  of both twins and the emulation.
+- **The sources read before the PDL wait.** This saves about 1,250 cycles, but it is safe only once the producers
+  trigger after their own waits. Basalt's kernels wait and then trigger; ours trigger first for small grids (L7;
+  [op development §4.3](op-development.md#43-kernel-and-common-facilities)).
+
+Doubling the threads (576 at 4 values each) made the chain 8 % slower.
+
 ---
 
 ## 13. Speculative decoding: DSpark
