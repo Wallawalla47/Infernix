@@ -101,6 +101,13 @@ enum class QuantLayout : std::uint16_t {
     Mxfp8ExpertRg16 = 13,
     // ggml_expert_q5_0_v1: ggml_expert_{iq4_nl,q2_0}_v1's records with the down rows in Q5_0.
     GgmlExpertQ5_0 = 14,
+    // q8_tiles16 (Q8_G32_FP16 only; made at load, never stored: include/infernix/ops/q8_g32.h): [n, k], n a multiple
+    // of 16 and k of 32, as 16-row tiles of 32-element blocks, tile-major and block ascending, a block's 512 code bytes
+    // in inkling2 projections_dmma's lane order (lane 4 g + t: row 16 i + g's elements 8 t .. 8 t + 7, then row
+    // 16 i + g + 8's), then (256-byte aligned) the FP16 scales in the same tile and block order, 16 a block (row
+    // 16 i + g's at 2 g, row 16 i + g + 8's at 2 g + 1). The values are row_split_k128_v1's at k = padded k; whole
+    // tiles of rows own k code bytes and k / 16 scale bytes a row.
+    Q8Tiles16 = 15,
 };
 
 // Whether `layout` stores a matrix of GGUF blocks (ggml_rows_v1 or ggml_tiles16_v1).

@@ -689,7 +689,8 @@ infernix_add_family_op_test(infernix_inkling2_visit_cut_test FAMILY inkling2
   LIBRARIES infernix_ops)
 
 # Inkling 2's fused projections bit for bit ops::linear's BF16 route on one visit's real shapes, widths 1-40.
-# Q8 storage within FP64 bounds; 8-bit inputs (x8) bit for bit their order, every width and tile shape.
+# Q8 storage within FP64 bounds (rows, and q8_tiles16 on the decode route at the DSpark block's shapes, its planes exactly
+# the row quantizer's); 8-bit inputs (x8) bit for bit their order, every width and tile shape.
 infernix_add_family_op_test(infernix_inkling2_projections_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_projections.cu"
   LIBRARIES infernix_ops)

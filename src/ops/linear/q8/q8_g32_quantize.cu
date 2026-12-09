@@ -17,7 +17,9 @@ constexpr int kThreads = 256; // eight warps a CTA, one 32-element group a warp 
 
 [[nodiscard]] int padded_columns(int k) { return (k + 127) / 128 * 128; }
 
-// CTA r takes row r; warp j its groups j, j + 8, ...; lane l element 32 g + l.
+// CTA r takes row r; warp j its groups j, j + 8, ...; lane l element 32 g + l. Tiles: q8_tiles16's order (padded_k = k,
+// n a multiple of 16; core/weight.h QuantLayout::Q8Tiles16), the same values.
+template <bool Tiles>
 __global__ void __launch_bounds__(kThreads)
     quantize_kernel(const __nv_bfloat16* __restrict__ src, int k, int padded_k, std::int8_t* __restrict__ codes,
                     __half* __restrict__ scales) {
@@ -36,8 +38,16 @@ __global__ void __launch_bounds__(kThreads)
             q = __float2int_rn(v / s);
             q = q > 127 ? 127 : (q < -127 ? -127 : q);
         }
-        codes[static_cast<std::size_t>(row) * padded_k + col] = static_cast<std::int8_t>(q);
-        if (lane == 0) { scales[static_cast<std::size_t>(row) * groups + g] = s > 0.0F ? s16 : __float2half(0.0F); }
+        std::size_t code = static_cast<std::size_t>(row) * padded_k + col;
+        std::size_t word = static_cast<std::size_t>(row) * groups + g;
+        if constexpr (Tiles) { // block (row / 16, g): lane 4 (r % 8) + l / 8 holds row r % 8's 8 bytes, then row r % 8 + 8's
+            const int r = row % 16;
+            const std::size_t block = static_cast<std::size_t>(row / 16) * groups + g;
+            code = block * 512 + static_cast<std::size_t>(4 * (r % 8) + lane / 8) * 16 + (r / 8) * 8 + lane % 8;
+            word = block * 16 + (r % 8) * 2 + r / 8;
+        }
+        codes[code] = static_cast<std::int8_t>(q);
+        if (lane == 0) { scales[word] = s > 0.0F ? s16 : __float2half(0.0F); }
     }
 }
 
@@ -63,8 +73,8 @@ Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaSt
                                     "multiple of 32), 16-byte aligned codes and 2-byte aligned scales");
     }
     const int n = src.n, k = src.k, padded_k = padded_columns(k);
-    quantize_kernel<<<n, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src.qdata), k, padded_k,
-                                                static_cast<std::int8_t*>(codes), static_cast<__half*>(scales));
+    quantize_kernel<false><<<n, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src.qdata), k, padded_k,
+                                                       static_cast<std::int8_t*>(codes), static_cast<__half*>(scales));
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         throw std::runtime_error(std::string("quantize_bf16_q8_g32: ") + cudaGetErrorString(e));
     }
@@ -88,6 +98,44 @@ Weight quantize_bf16_q8_g32(const Weight& src, void* codes, void* scales, cudaSt
     w.scale_nb[0]      = 2;
     w.scale_nb[1]      = static_cast<std::int64_t>(scale_row);
     w.scale_nb[2] = w.scale_nb[3] = w.scale_nb[1] * n;
+    return w;
+}
+
+bool q8_g32_tiles16_quantizable(const Weight& w) noexcept { return q8_g32_quantizable(w) && w.n % 16 == 0; }
+
+Weight quantize_bf16_q8_g32_tiles16(const Weight& src, void* codes, void* scales, cudaStream_t stream) {
+    if (!q8_g32_tiles16_quantizable(src) || codes == nullptr || scales == nullptr ||
+        reinterpret_cast<std::uintptr_t>(codes) % 16 != 0 || reinterpret_cast<std::uintptr_t>(scales) % 4 != 0) {
+        throw std::invalid_argument("quantize_bf16_q8_g32_tiles16: needs a 16-byte aligned BF16 Contiguous [n, k] weight "
+                                    "(n a multiple of 16, k of 32), 16-byte aligned codes and 4-byte aligned scales");
+    }
+    const int n = src.n, k = src.k;
+    quantize_kernel<true><<<n, kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src.qdata), k, k,
+                                                      static_cast<std::int8_t*>(codes), static_cast<__half*>(scales));
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        throw std::runtime_error(std::string("quantize_bf16_q8_g32_tiles16: ") + cudaGetErrorString(e));
+    }
+    Weight w           = src;
+    w.qtype            = QType::Q8_G32_FP16;
+    w.layout           = QuantLayout::Q8Tiles16;
+    w.payload          = codes;
+    w.payload_bytes    = static_cast<std::size_t>(n) * k + static_cast<std::size_t>(n) * (k / 32) * 2;
+    w.high_plane_bytes = 0;
+    w.qdata            = codes;
+    w.qhigh            = nullptr;
+    w.scales           = scales;
+    w.escapes          = nullptr;
+    w.padded_shape[1]  = k;
+    w.group_size       = 32;
+    w.group            = 32;
+    w.scale_dtype      = DType::FP16;
+    w.scale_ne[0]      = 16; // [n / 16][k / 32][16], as core/weight_view.cpp's native Weight
+    w.scale_ne[1]      = k / 32;
+    w.scale_ne[2]      = n / 16;
+    w.scale_nb[0]      = 2;
+    w.scale_nb[1]      = 32;
+    w.scale_nb[2]      = static_cast<std::int64_t>(k / 32) * 32;
+    w.scale_nb[3]      = w.scale_nb[2] * (n / 16);
     return w;
 }
 

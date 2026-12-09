@@ -62,6 +62,7 @@ struct MmaParams {
     std::int32_t k;
     std::int32_t columns;
     std::int32_t x8_stride = 0; // A8: words between encoded columns
+    bool q8_tiles          = false; // projections_dmma: Q8 storage in q8_tiles16 order
 };
 
 template <int BM, int BN, int WM, int WN, int S, int MinBlocks, int BK = 64>
@@ -767,7 +768,8 @@ void launch_a8_shape(const MmaParams& p, const ProjectionArgs& a, bool small, cu
 constexpr int kDmmaAhead = 4; // blocks in flight a warp
 
 // Q8: the thread's 8 codes of a 32-block (elements 8t .. 8t + 7) as the BF16 words of the k-slots BF16 storage would
-// hold (codes are exact in BF16).
+// hold. A code is exact in BF16, so its FP32 value's low 16 bits are zero and its BF16 word is that value's high half:
+// one byte permute packs two (no FP32 -> BF16 conversion).
 __device__ __forceinline__ uint4 q8_words(uint2 c) {
     const std::uint32_t b[2] = {c.x, c.y};
     std::uint32_t w[4];
@@ -776,8 +778,7 @@ __device__ __forceinline__ uint4 q8_words(uint2 c) {
         const std::uint32_t pair = b[i / 2] >> (16 * (i % 2));
         const auto lo = static_cast<float>(static_cast<std::int8_t>(pair & 0xFFU));
         const auto hi = static_cast<float>(static_cast<std::int8_t>((pair >> 8) & 0xFFU));
-        w[i]          = std::uint32_t{__bfloat16_as_ushort(__float2bfloat16_rn(lo))} |
-               (std::uint32_t{__bfloat16_as_ushort(__float2bfloat16_rn(hi))} << 16);
+        w[i]          = __byte_perm(__float_as_uint(lo), __float_as_uint(hi), 0x7632);
     }
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
@@ -785,8 +786,16 @@ __device__ __forceinline__ uint4 q8_words(uint2 c) {
 // BF16 storage: a block's two MMAs chain into acc. Q8 storage: they run from zero over the codes, and
 // acc = fma(the block's sum, the row's group scale, acc) (projections_mma's Q8 form at a block a group).
 // Ahead: blocks in flight a warp, the first Ahead fetched before the PDL wait (launch_dmma's choice).
-template <int Splits, int NT, class Out, bool Q8, int Ahead>
-__global__ void __launch_bounds__(Splits * 32) projections_dmma_kernel(const MmaParams p) {
+// Q8 is held to 128 registers a thread (16 / Splits CTAs an SM): left free, its 12 blocks in flight took 145-147, so
+// the drafter's gate / up (1,152 CTAs of two warps) fitted 6 CTAs an SM, 1.13 waves, and its q / k / v (320 of eight)
+// one, 1.88 waves; at 128 both fit one wave, without spills (the 16-run instance has always been held there).
+// Tiles: Q8 in q8_tiles16 order (core/weight.h QuantLayout::Q8Tiles16), a lane's codes of its block's two rows one
+// 16-byte load (a warp's 512 bytes contiguous) and their scales one word. In rows, each block is two 8-byte and two
+// 2-byte loads, each touching eight rows' lines; the LSU queue and L1, not DRAM, then held the drafter's gate/up at
+// 0.85 TB/s (ncu 2026-12-09: long scoreboard 27.9 of 38.5 cycles an issue, 1.67 x BF16's load requests for half its
+// bytes). The same values in the same slots, so the same bits.
+template <int Splits, int NT, class Out, bool Q8, int Ahead, bool Tiles = false>
+__global__ void __launch_bounds__(Splits * 32, Q8 ? 16 / Splits : 1) projections_dmma_kernel(const MmaParams p) {
     __shared__ float partial[Splits][32][NT * 4];
     const int lane = static_cast<int>(threadIdx.x & 31U), warp = static_cast<int>(threadIdx.x >> 5);
     const int g = lane >> 2, t = lane & 3;
@@ -802,7 +811,13 @@ __global__ void __launch_bounds__(Splits * 32) projections_dmma_kernel(const Mma
     const uint4* w1 = nullptr;
     const uint2 *c0 = nullptr, *c1 = nullptr;     // Q8: the rows' codes (8 bytes a thread a block)
     const std::uint16_t *s0 = nullptr, *s1 = nullptr; // Q8: the rows' group scales
-    if constexpr (Q8) {
+    const uint4* ct         = nullptr;            // Q8 tiles: the lane's codes of rows g and g + 8 (16 bytes a block)
+    const std::uint32_t* st = nullptr;            // Q8 tiles: the lane's two rows' scales (a word a block)
+    if constexpr (Q8 && Tiles) {
+        const std::size_t first = static_cast<std::size_t>(tile - p.tile_begin[s]) * (K / 32); // the tile's block 0
+        ct = reinterpret_cast<const uint4*>(seg.codes) + first * 32 + lane;
+        st = reinterpret_cast<const std::uint32_t*>(seg.scales) + first * 8 + g;
+    } else if constexpr (Q8) {
         c0 = reinterpret_cast<const uint2*>(seg.codes + static_cast<std::size_t>(r0) * seg.stride) + t;
         c1 = reinterpret_cast<const uint2*>(seg.codes + static_cast<std::size_t>(r1) * seg.stride) + t;
         s0 = seg.scales + static_cast<std::size_t>(r0) * (seg.stride / 32);
@@ -815,8 +830,13 @@ __global__ void __launch_bounds__(Splits * 32) projections_dmma_kernel(const Mma
     uint4 a0[Ahead], a1[Ahead];
     uint2 q0[Ahead], q1[Ahead];
     unsigned short h0[Ahead], h1[Ahead];
+    uint4 qt[Ahead];
+    std::uint32_t ht[Ahead];
     const auto fetch = [&](int i, int b) {
-        if constexpr (Q8) {
+        if constexpr (Q8 && Tiles) {
+            qt[i] = __ldcs(ct + 32 * b);
+            ht[i] = __ldg(st + 8 * b);
+        } else if constexpr (Q8) {
             q0[i] = __ldcs(c0 + 4 * b);
             q1[i] = __ldcs(c1 + 4 * b);
             h0[i] = __ldg(s0 + b);
@@ -851,7 +871,12 @@ __global__ void __launch_bounds__(Splits * 32) projections_dmma_kernel(const Mma
             for (int n = 0; n < NT; ++n) { xv[n] = live[n] ? x[n][4 * (b0 + b)] : make_uint4(0U, 0U, 0U, 0U); }
             uint4 wa{}, wb{};
             float sa = 0.0F, sb = 0.0F;
-            if constexpr (Q8) {
+            if constexpr (Q8 && Tiles) {
+                wa = q8_words(make_uint2(qt[j].x, qt[j].y));
+                wb = q8_words(make_uint2(qt[j].z, qt[j].w));
+                sa = __half2float(__ushort_as_half(static_cast<unsigned short>(ht[j] & 0xFFFFU)));
+                sb = __half2float(__ushort_as_half(static_cast<unsigned short>(ht[j] >> 16)));
+            } else if constexpr (Q8) {
                 wa = q8_words(q0[j]);
                 wb = q8_words(q1[j]);
                 sa = __half2float(__ushort_as_half(h0[j]));
@@ -916,7 +941,9 @@ constexpr int kDmmaDeepWarps = 512;
 template <int Splits, int NT, class Out>
 void launch_dmma(const MmaParams& p, std::int32_t tiles, cudaStream_t stream) {
     const pdl::LaunchConfig config{dim3(static_cast<unsigned>(tiles)), dim3(Splits * 32), 0, stream};
-    if (p.seg[0].codes != nullptr) {
+    if (p.seg[0].codes != nullptr && p.q8_tiles) {
+        CUDA_CHECK(pdl::launch_consumer(config, projections_dmma_kernel<Splits, NT, Out, true, kDmmaQ8Ahead, true>, p));
+    } else if (p.seg[0].codes != nullptr) {
         CUDA_CHECK(pdl::launch_consumer(config, projections_dmma_kernel<Splits, NT, Out, true, kDmmaQ8Ahead>, p));
     } else if (tiles * Splits <= kDmmaDeepWarps) {
         CUDA_CHECK(pdl::launch_consumer(config, projections_dmma_kernel<Splits, NT, Out, false, kDmmaDeep>, p));
@@ -962,22 +989,26 @@ MmaParams mma_params(const ProjectionArgs& a, int k_multiple, const char* what) 
     p.count   = a.count;
     p.k       = a.k;
     p.columns = a.columns;
-    // One storage for the call: BF16, or Q8 (codes 8-byte aligned a row, stride a multiple of 128).
+    // One storage for the call: BF16, Q8 rows (codes 8-byte aligned a row, stride a multiple of 128), or Q8 tiles
+    // (q8_tiles16: rows a multiple of 16, stride K, scales 4-byte aligned).
     const bool q8 = a.segments[0].q8_scales != nullptr;
+    p.q8_tiles    = q8 && a.segments[0].q8_tiles;
     for (int s = 0; s < a.count; ++s) {
         const ProjectionSegment& g = a.segments[s];
         const auto* x              = (g.input >= 0 && g.input <= 2) ? a.x[g.input] : nullptr;
         const std::size_t word     = a.fp32_out ? 4 : 2;
+        const bool layout  = p.q8_tiles ? (g.q8_tiles && g.rows % 16 == 0 && g.q8_stride == a.k &&
+                                          reinterpret_cast<std::uintptr_t>(g.q8_scales) % 4 == 0)
+                                        : (!g.q8_tiles && g.q8_stride >= a.k && g.q8_stride % 128 == 0);
         const bool storage = q8 ? (g.weight == nullptr && g.codes != nullptr && g.q8_scales != nullptr &&
-                                   g.nibbles == nullptr && g.q8_stride >= a.k && g.q8_stride % 128 == 0 &&
-                                   reinterpret_cast<std::uintptr_t>(g.codes) % 16 == 0)
-                                : (g.weight != nullptr && g.codes == nullptr &&
+                                   g.nibbles == nullptr && layout && reinterpret_cast<std::uintptr_t>(g.codes) % 16 == 0)
+                                : (g.weight != nullptr && g.codes == nullptr && !g.q8_tiles &&
                                    reinterpret_cast<std::uintptr_t>(g.weight) % 16 == 0);
         if (!storage || g.rows <= 0 || x == nullptr || g.out == nullptr || reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
             reinterpret_cast<std::uintptr_t>(g.out) % 16 != 0 || (g.rows * word) % 16 != 0) {
             throw std::invalid_argument(std::string("inkling2 ") + what +
-                                        ": BF16 or Q8 segments (one storage a call), with 16-byte aligned weights, inputs, "
-                                        "outputs and output rows");
+                                        ": BF16, Q8 or Q8-tile segments (one storage a call), with 16-byte aligned "
+                                        "weights, inputs, outputs and output rows");
         }
         p.seg[s] = {reinterpret_cast<const __nv_bfloat16*>(g.weight), reinterpret_cast<const __nv_bfloat16*>(x), g.out,
                     g.rows};
@@ -1033,7 +1064,7 @@ void projections_mma(const ProjectionArgs& a, cudaStream_t stream) {
         const auto* x              = (g.input >= 0 && g.input <= 2) ? a.x[g.input] : nullptr;
         const std::size_t word     = a.fp32_out ? 4 : 2;
         const bool storage = q8 ? (g.weight == nullptr && g.codes != nullptr && g.q8_scales != nullptr &&
-                                   g.nibbles == nullptr && g.q8_stride >= a.k && g.q8_stride % 128 == 0 &&
+                                   g.nibbles == nullptr && !g.q8_tiles && g.q8_stride >= a.k && g.q8_stride % 128 == 0 &&
                                    reinterpret_cast<std::uintptr_t>(g.codes) % 16 == 0 &&
                                    reinterpret_cast<std::uintptr_t>(g.q8_scales) % 4 == 0)
                                 : (g.weight != nullptr && g.codes == nullptr &&
