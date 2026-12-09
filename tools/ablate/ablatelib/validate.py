@@ -27,6 +27,7 @@ import json
 from pathlib import Path
 
 from . import measure as M
+from . import sidecar as SC
 from .run import write_json
 
 ROWS = 6   # trials graded on the validation pair
@@ -69,7 +70,7 @@ def validate(run, study: str, rows: list[dict], harmful: Path, benign: Path, fie
         "key": key, "harmful": str(harmful), "benign": str(benign), "stock": None, "trials": {}}
     todo = [r for r in rows if str(r["trial"]) not in kept["trials"]]
     if todo:
-        sidecars = [str(run.dir / "fit" / study / f"t{r['trial']}" / "sidecar.json") for r in todo]
+        sidecars = [str(run.dir / "fit" / study / f"t{r['trial']}" / SC.FILE) for r in todo]
         log(f"validating {len(todo)} trial(s) on {Path(harmful).name} + {Path(benign).name}: "
             f"trial(s) {', '.join(str(r['trial']) for r in todo)}")
         graded = CD.grade(run, Path(harmful), Path(benign), sidecars, field, markers, log=log)

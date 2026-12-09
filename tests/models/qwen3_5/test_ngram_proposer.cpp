@@ -220,6 +220,47 @@ int main() {
         require(ngram_numbered_sources(std::string("1: a") + '\0' + "b\n2: c\n3: d") ==
                     std::vector<std::string>{std::string("a") + '\0' + "b\nc\nd"},
                 "embedded NUL must not truncate a proposal source");
+        // clear() (a lane's proposer reused by its next request): after any earlier history, including one that wrapped
+        // the ring, a cleared proposer's proposals and candidates over a new history are a new proposer's.
+        {
+            std::mt19937 random(7);
+            const auto history_of = [&](std::size_t size) {
+                // Repeated phrases from a small vocabulary, so the buckets fill and sources recur.
+                std::vector<int> phrase(24), out;
+                while (out.size() < size) {
+                    if (out.empty() || random() % 3 == 0) {
+                        for (int& t : phrase) { t = static_cast<int>(random() % 40); }
+                    }
+                    const std::size_t take = std::min<std::size_t>(phrase.size(), size - out.size());
+                    out.insert(out.end(), phrase.begin(), phrase.begin() + static_cast<std::ptrdiff_t>(take));
+                }
+                return out;
+            };
+            std::uint32_t compared = 0;
+            for (const std::size_t earlier : {std::size_t{0}, std::size_t{100}, std::size_t{600}}) {
+                NgramProposer reused(256, 64);
+                for (int t : history_of(earlier)) { reused.append(t); }
+                reused.clear();
+                const std::vector<int> history = history_of(400);
+                NgramProposer fresh(256, 64);
+                for (std::size_t end = 0; end < history.size(); ++end) {
+                    reused.append(history[end]);
+                    fresh.append(history[end]);
+                    const auto seen = std::span<const int>(history).first(end + 1);
+                    const auto a = reused.propose(seen, 15, 4), b = fresh.propose(seen, 15, 4);
+                    require(a.tokens == b.tokens && a.matched == b.matched, "a cleared proposer proposes as a new one");
+                    const auto ca = reused.propose_candidates(seen, 15, 4, 16);
+                    const auto cb = fresh.propose_candidates(seen, 15, 4, 16);
+                    require(ca.size() == cb.size(), "a cleared proposer finds a new one's sources");
+                    for (std::size_t i = 0; i < ca.size(); ++i) {
+                        require(ca[i].tokens == cb[i].tokens && ca[i].matched == cb[i].matched,
+                                "a cleared proposer's candidates are a new one's");
+                    }
+                    compared += !b.tokens.empty();
+                }
+            }
+            require(compared > 100, "the clear() comparison proposed copies");
+        }
         std::cout << "ngram CPU tests passed; oracle proposals=" << proposals << '\n';
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

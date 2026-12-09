@@ -79,6 +79,7 @@ RULES: dict[str, Rule] = {
     "--loop-passes": Rule(REFUSE, "a setting of --loop-adapter, which infernix-serve refuses with --ablate"),
     "--loop-cd-omega": Rule(REFUSE, "a setting of --loop-adapter, which infernix-serve refuses with --ablate"),
     "--loop-default-passes": Rule(REFUSE, "a setting of --loop-adapter, which infernix-serve refuses with --ablate"),
+    "--loop-prompt-split": Rule(REFUSE, "a setting of --loop-adapter, which infernix-serve refuses with --ablate"),
     "--claude-code-prompt": Rule(DROP, _TRAFFIC),
     "--ngram-volume": Rule(CARRY, "the model's n-gram embedding volume"),
     "--ngram-residency": Rule(CARRY, _MEMORY),

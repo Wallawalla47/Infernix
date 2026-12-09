@@ -511,25 +511,24 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(!rejected, "--vram-headroom-mib was refused with offloaded experts");
     }
-    // A saved prefix cache belongs to the sidecar as it does to the artifact: adding --ablate, or changing the direction
-    // file it names, changes the fingerprint, so KV saved without the cut (or with another) is never reused under it.
+    // A saved prefix cache belongs to the sidecar as it does to the artifact: adding --ablate, or changing the sidecar
+    // file, changes the fingerprint, so KV saved without the cut (or with another) is never reused under it.
     {
         const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix_ablate_fingerprint_test";
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
-        std::ofstream(dir / "sidecar.json") << R"({"format":"ablate-direction-v2","direction_file":"d.f32.bin"})";
-        std::ofstream(dir / "d.f32.bin", std::ios::binary) << std::string(16, '\0');
+        std::ofstream(dir / "cut.safetensors", std::ios::binary) << std::string(64, '\0');
         EngineOptions options;
         options.artifact_path = "model.infernix";
         const cudaDeviceProp device{};
         const std::string plain = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
-        options.ablate_sidecar_path = dir / "sidecar.json";
+        options.ablate_sidecar_path = dir / "cut.safetensors";
         const std::string cut = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
-        std::ofstream(dir / "d.f32.bin", std::ios::binary) << std::string(32, '\0');
+        std::ofstream(dir / "cut.safetensors", std::ios::binary) << std::string(96, '\0');
         const std::string recut = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
         failures += check(plain != cut, "--ablate left the saved prefix cache's fingerprint unchanged");
-        failures += check(cut != recut, "a changed direction file left the saved prefix cache's fingerprint unchanged");
-        failures += check(cut.find("d.f32.bin") != std::string::npos, "the fingerprint does not name the direction file");
+        failures += check(cut != recut, "a changed sidecar file left the saved prefix cache's fingerprint unchanged");
+        failures += check(cut.find("cut.safetensors") != std::string::npos, "the fingerprint does not name the sidecar file");
         // --dynamic-ablation keeps cut state under the cut's keys where an always-on cut keeps it under the plain keys:
         // a cache saved always-on is not one under the gate, nor the reverse.
         options.dynamic_ablation  = true;

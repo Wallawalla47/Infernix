@@ -25,7 +25,6 @@ them corrupts TPE's model and the front.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 import warnings
@@ -77,14 +76,14 @@ def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_sca
         raise SystemExit("--trials must be at least 1")
     if not (kl_floor >= 0 and kl_scale > 0):
         raise SystemExit("--kl-floor must be at least 0 and --kl-scale above 0")
-    base = run.dir / "direction" / "sidecar.json"
+    base = run.dir / "direction" / SC.FILE
     if not base.is_file():
         raise SystemExit(f"{base} is missing: run `ablate.py direction` first")
     rows = SC.rows_of(base)
     n_layers = rows.shape[0]
     sets = load_sets(run)
     harm, good = sets["held_out"]["harmful"], sets["held_out"]["harmless"]
-    d_sha = hashlib.sha256((base.parent / "d.f32.bin").read_bytes()).hexdigest()
+    d_sha = SC.direction_sha256(base)
     rule = f"pareto,floor={kl_floor:g},scale={kl_scale:g},eval={eval_id(harm, good)}"
     # --pass-weights on a looped core adds the pass weights and a wider peak (sidecar.py): another search, so another
     # identity.

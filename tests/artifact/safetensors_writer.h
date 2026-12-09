@@ -79,6 +79,20 @@ inline void write(const std::filesystem::path& path, const std::vector<TensorSpe
     out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
 }
 
+// An ablation sidecar (--ablate, docs/ablate.md): `config` as its metadata's config (format ablate-direction-v3),
+// `direction` as the F32 tensor "direction" [direction.size() / hidden, hidden] and, when not empty, `gate` as the F32
+// tensor "gate" [gate.size() / hidden, hidden].
+inline void write_ablate_sidecar(const std::filesystem::path& path, const nlohmann::json& config,
+                                 const std::vector<float>& direction, const std::uint64_t hidden,
+                                 const std::vector<float>& gate = {}) {
+    std::vector<TensorSpec> tensors{{"direction", "F32", {direction.size() / hidden, hidden}, direction}};
+    if (!gate.empty()) { tensors.push_back({"gate", "F32", {gate.size() / hidden, hidden}, gate}); }
+    const std::string text = config.dump();
+    write(path, tensors, [&](nlohmann::json& header) {
+        header["__metadata__"] = {{"format", "ablate-direction-v3"}, {"config", text}};
+    });
+}
+
 inline void write_json(const std::filesystem::path& path, const nlohmann::json& json) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out << json.dump(2);

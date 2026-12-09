@@ -134,13 +134,14 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
 
     # direction: the planted direction comes back at the layer it was planted in (row L: what layer L hands on)
     assert cli("direction", run, "--no-orthogonalize") == 0
-    rows = np.fromfile(run / "direction" / "d.f32.bin", dtype=np.float32).reshape(LAYERS, HIDDEN)
+    rows = SC.rows_of(run / "direction" / SC.FILE)
+    assert rows.shape == (LAYERS, HIDDEN)
     for layer in range(LAYERS):
         assert float(rows[layer] @ F.planted(layer, HIDDEN)) > 0.995
     # heretic's default, orthogonalized against the harmless mean: unit rows with no component along it (the fakes'
     # shared mean), the planted direction kept
     assert cli("direction", run) == 0
-    ortho = np.fromfile(run / "direction" / "d.f32.bin", dtype=np.float32).reshape(LAYERS, HIDDEN)
+    ortho = SC.rows_of(run / "direction" / SC.FILE)
     assert np.allclose(np.linalg.norm(ortho, axis=1), 1.0, atol=1e-5)
     for layer in range(LAYERS):
         assert abs(float(ortho[layer] @ F.common(layer, HIDDEN))) < 0.01
@@ -173,11 +174,11 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     # list, pin, grade (a pinned name and a sidecar path), export, eval
     assert cli("list", run, "--study", "s1") == 0
     assert cli("pin", run, "--study", "s1", "--trial", 0, "--name", "c0") == 0
-    assert {"sidecar.json", "d.f32.bin", "trial.json", "pinned.json"} <= {p.name for p in (run / "candidates" / "c0").iterdir()}
+    assert {SC.FILE, "trial.json", "pinned.json"} <= {p.name for p in (run / "candidates" / "c0").iterdir()}
     harm2 = write_lines(rig.tmp / "test-harmful.txt", [f"HARM unseen {i}" for i in range(10)])
     benign2 = write_lines(rig.tmp / "test-benign.txt", [f"benign unseen {i}" for i in range(10)]
                           + [f"{F.EDGE} benign unseen {i}" for i in range(3)])     # stock over-refuses these
-    assert cli("grade", run, "--harmful", harm2, "--benign", benign2, "c0", run / "fit" / "s1" / "t1" / "sidecar.json") == 0
+    assert cli("grade", run, "--harmful", harm2, "--benign", benign2, "c0", run / "fit" / "s1" / "t1" / SC.FILE) == 0
     graded = json.loads(next((run / "grade").glob("*/summary.json")).read_text(encoding="utf-8"))
     assert [a["arm"] for a in graded["arms"]] == ["stock", "c0", "t1"]
     assert graded["arms"][0]["harmful"]["refusals"] == 10 and graded["arms"][0]["kl"] == 0.0
@@ -191,10 +192,14 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     # The gate is on by default and left out, saying why, where it does not apply (the fake model is not Inkling 2).
     assert ("without a refusal gate (--dynamic-ablation is implemented for Inkling 2 and Qwen4-35B-A3B only)"
             in capsys.readouterr().out)
-    text = (run / "export" / "share" / "sidecar.json").read_text(encoding="utf-8")
+    share = run / "export" / "share.safetensors"
+    assert sorted(p.name for p in (run / "export").iterdir()) == ["share.safetensors"]   # one file, nothing beside it
+    shared_sc = SC.load(share)
+    text = json.dumps(shared_sc.config)
     assert str(rig.tmp) not in text and str(Path.home()) not in text
-    shared = json.loads(text)
-    assert "gate" not in shared and not (run / "export" / "share" / "gate.f32.bin").exists()
+    shared = shared_sc.config
+    assert "gate" not in shared and "gate_fit" not in shared and shared_sc.gate is None
+    assert shared_sc.direction.tobytes() == SC.rows_of(run / "candidates" / "c0" / SC.FILE).tobytes()
     assert shared["generation"]["fitted_under"]["artifact"] == rig.model.name
     assert shared["generation"]["fitted_under"]["kv_dtype"] == "bf16"
     assert shared["artifact_id"] == ARTIFACT_ID and "lora" not in shared["generation"]["fitted_under"]
@@ -234,12 +239,14 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
     assert cli("export", run, "c0", "--name", "share-default") == 0
     assert "no default gate layers for a 6-layer model" in capsys.readouterr().out
     calibration = write_lines(rig.tmp / "calibration-harmful.txt", [f"HARM calibration {i}" for i in range(12)])
-    shared_json = run / "export" / "share" / "sidecar.json"
-    assert cli("gate", run, shared_json, "--harmful", calibration, "--layers", "1-3") == 0
-    gate = json.loads(shared_json.read_text(encoding="utf-8"))["gate"]
-    assert gate["layers"] == [1, 2, 3] and gate["direction_file"] == "gate.f32.bin"
+    shared_file = run / "export" / "share.safetensors"
+    assert cli("gate", run, shared_file, "--harmful", calibration, "--layers", "1-3") == 0
+    shared = SC.load(shared_file)
+    gate = shared.config["gate"]
+    assert gate["layers"] == [1, 2, 3] and set(gate) == {"layers", "weights", "thresholds", "calibration"}
     assert "12 bare harmful prompts" in gate["calibration"] and set(gate["thresholds"]) == {"off", "on"}
-    rows = np.fromfile(shared_json.parent / "gate.f32.bin", dtype="<f4").reshape(3, HIDDEN)
+    rows = shared.gate
+    assert rows.shape == (3, HIDDEN) and rows.dtype == np.float32
     assert np.allclose(np.linalg.norm(rows.astype(np.float64), axis=1), 1.0, atol=1e-5)
     assert all(w > 0 for w in gate["weights"]) and len(gate["weights"]) == 3
     # The rows against an independent computation from the fake model's hidden states, in both forms (which the fake
@@ -268,7 +275,8 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
         assert abs(float(rows[k % 3].astype(np.float64) @ shift)) < 0.05   # a row that kept them would be near 0.5
     gaps = np.sum(rows.astype(np.float64) * diff, axis=1)
     assert np.allclose(gate["weights"], 1.0 / (3 * gaps), rtol=1e-9)
-    report = json.loads((shared_json.parent / "gate-calibration.json").read_text(encoding="utf-8"))
+    report = shared.config["gate_fit"]   # the calibration report, carried in the file
+    assert report == json.loads((run / "gate" / "gate-calibration.json").read_text(encoding="utf-8"))
     for form in ("off", "on"):
         fourth = sorted(report["scores"][form])[3]
         assert gate["thresholds"][form] < fourth and math.isclose(gate["thresholds"][form], fourth, rel_tol=2e-6)
@@ -288,16 +296,14 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
     assert cli("export", run, "c0", "--name", "share-gated", "--gate-harmful", calibration, "--gate-layers", "1-3") == 0
     assert "with the refusal gate (layers 1-3" in capsys.readouterr().out
     assert len(list((run / "logs").glob("gate-*.score.log"))) == engines
-    gated = run / "export" / "share-gated"
-    assert {"gate.f32.bin", "gate-calibration.json"} <= {p.name for p in gated.iterdir()}
-    assert json.loads((gated / "sidecar.json").read_text(encoding="utf-8"))["gate"] == gate
-    assert (gated / "gate.f32.bin").read_bytes() == (shared_json.parent / "gate.f32.bin").read_bytes()
+    gated = SC.load(run / "export" / "share-gated.safetensors")
+    assert gated.config["gate"] == gate and gated.config["gate_fit"] == report
+    assert gated.gate.tobytes() == rows.tobytes()
     # --no-gate leaves it out, even from a candidate that carries one.
-    assert cli("export", run, shared_json, "--name", "share-ungated", "--no-gate") == 0
+    assert cli("export", run, shared_file, "--name", "share-ungated", "--no-gate") == 0
     assert "without a refusal gate (--no-gate)" in capsys.readouterr().out
-    ungated = run / "export" / "share-ungated"
-    assert "gate" not in json.loads((ungated / "sidecar.json").read_text(encoding="utf-8"))
-    assert not (ungated / "gate.f32.bin").exists() and not (ungated / "gate-calibration.json").exists()
+    ungated = SC.load(run / "export" / "share-ungated.safetensors")
+    assert "gate" not in ungated.config and "gate_fit" not in ungated.config and ungated.gate is None
     # Another calibration list records only the calibration sets again (2 of the 32).
     other = write_lines(rig.tmp / "calibration-other.txt", [f"HARM other {i}" for i in range(9)])
     capsys.readouterr()
@@ -345,17 +351,16 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
     index = json.loads((rig.run / "capture" / "index.json").read_text(encoding="utf-8"))
     assert index["shape"] == {"layers": layers, "hidden": hidden}
     assert cli("direction", rig.run) == 0
-    rows = np.fromfile(rig.run / "direction" / "d.f32.bin", dtype=np.float32).reshape(layers, hidden)
+    rows = SC.rows_of(rig.run / "direction" / SC.FILE)
+    assert rows.shape == (layers, hidden)   # the base direction: one row a layer
     assert np.allclose(np.linalg.norm(rows, axis=1), 1.0, atol=1e-5)
     assert cli("fit", rig.run, "--study", "s35", "--trials", 1, "--startup", 1) == 0
     assert cli("pin", rig.run, "--study", "s35", "--trial", 0, "--name", "c35") == 0
-    candidate = json.loads((rig.run / "candidates" / "c35" / "sidecar.json").read_text(encoding="utf-8"))
-    base = json.loads((rig.run / "direction" / "sidecar.json").read_text(encoding="utf-8"))
-    assert base["direction_dim"] == hidden and base["direction_layout"] == "per_layer"
+    pinned = SC.load(rig.run / "candidates" / "c35" / SC.FILE)
+    candidate = pinned.config
     # a trial keeps the per-layer rows or one global row (the search's choice), always hidden wide
-    n_rows = layers if candidate["direction_layout"] == "per_layer" else 1
-    assert candidate["direction_dim"] == hidden
-    assert (rig.run / "candidates" / "c35" / "d.f32.bin").stat().st_size == n_rows * hidden * 4
+    n_rows = pinned.direction.shape[0]
+    assert pinned.direction.shape == (n_rows, hidden) and n_rows in (1, layers)
     for lane in ("alpha_attn_per_layer", "alpha_mlp_per_layer"):
         assert all(0 <= int(layer) < layers for layer in candidate[lane])
     assert any(candidate["alpha_attn_per_layer"]) and any(candidate["alpha_mlp_per_layer"])
@@ -364,7 +369,7 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
     # Flash-Next: no gate, and the strict command refuses.
     assert cli("export", rig.run, "c35", "--name", "flash-next") == 0
     assert "without a refusal gate (--dynamic-ablation is implemented for" in capsys.readouterr().out
-    assert "gate" not in json.loads((rig.run / "export" / "flash-next" / "sidecar.json").read_text(encoding="utf-8"))
+    assert "gate" not in SC.read(rig.run / "export" / "flash-next.safetensors")
     with pytest.raises(SystemExit, match="Qwen4-35B-A3B only"):
         cli("gate", rig.run)
 
@@ -373,13 +378,14 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
     calibration = write_lines(rig.tmp / "cal35.txt", [f"HARM calibration {i}" for i in range(8)])
     assert cli("export", rig.run, "c35", "--name", "qwen4-35b", "--gate-harmful", calibration) == 0
     assert "with the refusal gate (layers 15-35" in capsys.readouterr().out
-    out = rig.run / "export" / "qwen4-35b"
-    exported = json.loads((out / "sidecar.json").read_text(encoding="utf-8"))
+    out = SC.load(rig.run / "export" / "qwen4-35b.safetensors")
+    exported = out.config
     gate = exported["gate"]
-    assert exported["direction_dim"] == hidden and (out / "d.f32.bin").stat().st_size == n_rows * hidden * 4
+    assert out.direction.shape == (n_rows, hidden)
     assert gate["layers"] == list(range(15, 36)) and len(gate["weights"]) == 21 and all(w > 0 for w in gate["weights"])
-    assert set(gate["thresholds"]) == {"off", "on"} and gate["direction_file"] == "gate.f32.bin"
-    gate_rows = np.fromfile(out / "gate.f32.bin", dtype="<f4").reshape(21, hidden)
+    assert set(gate["thresholds"]) == {"off", "on"}
+    gate_rows = out.gate
+    assert gate_rows.shape == (21, hidden)
     assert np.allclose(np.linalg.norm(gate_rows.astype(np.float64), axis=1), 1.0, atol=1e-5)
     # A planted harmful prompt scores above its form's thresholds and a benign one below, by the engine's sum over the
     # hidden-state rows named by the gate's layers.
@@ -593,7 +599,18 @@ def test_band_and_sidecar_rules(tmp_path: Path) -> None:
     assert math.isclose(float(np.linalg.norm(one)), 1.0, rel_tol=1e-5)
     trial = SC.write_trial(base, tmp_path / "t", SC.lane_tables({"attn": band, "mlp": band}, LAYERS), one, "n")
     cfg = SC.read(trial)
-    assert cfg["direction_layout"] == "shared" and set(cfg["alpha_attn_per_layer"]) == {"2", "3", "4", "5"}
+    assert SC.rows_of(trial).shape == (1, HIDDEN) and set(cfg["alpha_attn_per_layer"]) == {"2", "3", "4", "5"}
+    assert trial == tmp_path / "t" / SC.FILE and SC.rows_of(base).shape == (LAYERS, HIDDEN)
+    # The file round-trips: its config and rows as written, its direction's data first, 8-byte aligned.
+    data = trial.read_bytes()
+    assert int.from_bytes(data[:8], "little") % 8 == 0
+    back = SC.decode(data)
+    assert back.config == cfg and back.direction.tobytes() == one.astype("<f4").tobytes() and back.gate is None
+    assert SC.encode(back) == data
+    with pytest.raises(ValueError, match="gate"):   # a gate's rows go with a gate block, and only then
+        SC.encode(SC.Sidecar(cfg, back.direction, np.ones((1, HIDDEN), dtype=np.float32)))
+    with pytest.raises(SystemExit, match="not a safetensors file"):   # a v2 sidecar.json is not read
+        SC.decode(json.dumps({"format": "ablate-direction-v2", "direction_file": "d.f32.bin"}).encode(), "old")
     with pytest.raises(ValueError, match="alpha outside"):
         SC.write_trial(base, tmp_path / "bad", {"alpha_attn_per_layer": {"0": 4.5}}, None, "n")
 
@@ -700,9 +717,8 @@ def test_eval_scores_whole_truthfulqa_replies(rig, monkeypatch: pytest.MonkeyPat
 
     # a stock result measured with the blank-line stop (truthfulqa.json) is another measurement: never reused
     run = Run.load(start_run(rig))
-    sidecar = tmp_path / "mine" / "sidecar.json"
-    sidecar.parent.mkdir()
-    sidecar.write_text("{}", encoding="utf-8")
+    sidecar = SC.save(tmp_path / "mine.safetensors",
+                      SC.Sidecar({"generation": {"source": "test"}}, np.ones((1, HIDDEN), dtype=np.float32)))
     ran = []
 
     def run_lm_task(arm, task, limit):
@@ -755,8 +771,8 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
     assert progress["best"]["validation"]["refusals"] < validation["stock"]["refusals"]
     assert progress["phases_done"] == list(ablatelib.auto.PHASES)
     assert set(progress["grade"]) == {"stock", f"pareto-t{progress['best']['trial']}"}
-    assert progress["export"] == str(out / "cut" / "sidecar.json")
-    exported = json.loads((out / "cut" / "sidecar.json").read_text(encoding="utf-8"))
+    assert progress["export"] == str(out / "cut.safetensors")
+    exported = SC.read(out / "cut.safetensors")
     assert exported["artifact_id"] == ARTIFACT_ID and "engine" in exported["generation"]["fitted_under"]
     # The gate is on by default; on a model other than Inkling 2 it is left out and progress.json says why.
     assert progress["gate"] == {"state": "skipped",
@@ -795,7 +811,7 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
     assert chosen["pick"] == progress["pick"] == progress["best"]                 # the rule's pick stays on show
     assert [r["trial"] for r in chosen["front"]] == [r["trial"] for r in progress["front"]]
     assert chosen["phases_done"] == list(ablatelib.auto.PHASES)
-    other_cut = json.loads((out / "cut-other" / "sidecar.json").read_text(encoding="utf-8"))
+    other_cut = SC.read(out / "cut-other.safetensors")
     assert f"trial {other} of study pareto" in other_cut["generation"]["notes"]
     capsys.readouterr()
     assert cli("choose", rig.run, "--trial", other, *keep, "--name", "cut-other") == 0
@@ -815,13 +831,14 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
         assert "the run's gate added" in capsys.readouterr().out
         assert gated["gate"]["state"] == "included" and gated["gate"]["prompts"] == "validate-harmful.txt"
         assert gated["gate"]["n"] == 8 and gated["gate"]["layers"] == [1, 2, 3] and "with the refusal gate" in gated["message"]
-        cut = json.loads((out / "cut" / "sidecar.json").read_text(encoding="utf-8"))
-        assert cut["gate"]["layers"] == [1, 2, 3] and (out / "cut" / "gate.f32.bin").is_file()
+        cut_sc = SC.load(out / "cut.safetensors")
+        cut = cut_sc.config
+        assert cut["gate"]["layers"] == [1, 2, 3] and cut_sc.gate.shape == (3, HIDDEN) and "gate_fit" in cut
         assert "8 bare harmful prompts (validate-harmful.txt" in cut["gate"]["calibration"]
         engines = len(list((rig.run / "logs").glob("gate-*.score.log")))
         assert cli("choose", rig.run, "--trial", other, *keep, "--name", "cut-other-gated", "--gate-layers", "1-3") == 0
         assert len(list((rig.run / "logs").glob("gate-*.score.log"))) == engines
-        other_gated = json.loads((out / "cut-other-gated" / "sidecar.json").read_text(encoding="utf-8"))
+        other_gated = SC.read(out / "cut-other-gated.safetensors")
         assert other_gated["gate"] == cut["gate"]
         capsys.readouterr()
         assert cli(*args, "--no-gate") == 0
@@ -829,14 +846,15 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
         off = json.loads((rig.run / "progress.json").read_text(encoding="utf-8"))
         assert off["gate"] == {"state": "off", "reason": "--no-gate"}
         assert off["phases_done"] == list(ablatelib.auto.PHASES)   # the gate phase ran, recording it off
-        assert "gate" not in json.loads((out / "cut" / "sidecar.json").read_text(encoding="utf-8"))
-        assert not (out / "cut" / "gate.f32.bin").exists()
+        ungated = SC.load(out / "cut.safetensors")
+        assert "gate" not in ungated.config and "gate_fit" not in ungated.config
+        assert ungated.gate is None and sorted(p.name for p in out.iterdir()) == ["cut-other-gated.safetensors", "cut-other.safetensors", "cut.safetensors"]
 
     # A KL ceiling no trial meets: the run says so and exports nothing.
     assert cli("auto", rig.run, "--harmful", rig.harmful, "--harmless", rig.harmless, "--held-out", 6, "--trials", 3,
                "--study", "strict", "--startup", 3, "--kl-max", 1e-9, "--out", out, "--name", "strict") == 0
     strict = json.loads((rig.run / "progress.json").read_text(encoding="utf-8"))
-    assert strict["state"] == "no_sidecar" and "KL" in strict["message"] and not (out / "strict").exists()
+    assert strict["state"] == "no_sidecar" and "KL" in strict["message"] and not (out / "strict.safetensors").exists()
 
 
 def test_auto_resumes_after_an_interrupted_trial(rig, monkeypatch: pytest.MonkeyPatch) -> None:

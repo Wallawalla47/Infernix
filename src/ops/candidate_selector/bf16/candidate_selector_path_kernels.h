@@ -20,7 +20,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                                     SpeculativeTreeShape shape, Tensor& drafts,
                                     Tensor& column_candidates, Tensor& proposal_q,
                                     Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                                    const SelectorWorkspace& workspace, cudaStream_t stream);
+                                    const SelectorWorkspace& workspace, float edge_softcap, bool couple_draws,
+                                    cudaStream_t stream);
 
 // The per-row tree build over independent positions: unary_scores are the edges.
 void candidate_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scores,

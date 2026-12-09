@@ -98,8 +98,14 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
  * gumbel_max rows do, and node v's next child is its law's untaken rank of the highest Gumbel score at the
  * child's verification key (seed, base+i, kSamplePurposeGumbel, candidate id) for a child at depth i: the
  * law's Gumbel top ranks in order, a draw without replacement. Such a row builds no transport shape.
- * The tree has no couple_draws: a row without gumbel_max draws with the proposal's counter keys whatever
- * its full_vocabulary says.
+ * edge_softcap applies to every edge as in candidate_selector_path (0: none). With couple_draws (a caller
+ * that verifies each column by equality with sample()'s own draw at the column's produced position:
+ * Inkling 2's path rows), a positive-temperature row with configs[b].full_vocabulary draws its main chain
+ * as candidate_selector_path's couple_draws rows do, and node v's next child is its untaken rank of the
+ * highest edge/temperature + g, g that draw's noise at (seed, base+i, candidate id) for a child at depth i
+ * (sampling.h, candidate_selector_path's coupled key): the targets' likeliest draws in order, a draw
+ * without replacement from q_v; such a row builds no transport shape. Without couple_draws a row without
+ * gumbel_max draws with the proposal's counter keys whatever its full_vocabulary says.
  *
  * Outputs: drafts I32 [W-1,B]; column_candidates I32 [16,W-1,B] (the lattice candidates of the
  * column's position); proposal_q FP32 [16,W-1,B] holding the full q of the column's parent (a
@@ -115,7 +121,8 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
                              const SamplingConfig* configs, SpeculativeTreeShape shape,
                              Tensor& drafts, Tensor& column_candidates, Tensor& proposal_q,
                              Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                             WorkspaceArena& workspace, cudaStream_t stream);
+                             WorkspaceArena& workspace, cudaStream_t stream, float edge_softcap = 0.0F,
+                             bool couple_draws = false);
 
 [[nodiscard]] std::size_t candidate_selector_tree_workspace_capacity_bytes(std::int32_t main_depth,
                                                                            std::int32_t min_batch,

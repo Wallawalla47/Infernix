@@ -12,6 +12,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/speculative_tree.h"
 #include "infernix/types.h"
 #include "models/qwen4/config.h"
 #include "models/qwen4/execution/parameters.h"
@@ -47,6 +48,30 @@ struct DFlash2ProposalCall {
     Tensor candidates;                             // I32 [16, K, B]: each draft position's candidates
     Tensor proposal_q;                             // FP32 [16, K, B]: the law each draft was drawn from
     Tensor confidence;                             // FP32 [K, B]: each draft's selector probability (T 1)
+    // A one-row proposal of an engine with DFlash2 trees (ProgramOptions::draft_tree_nodes) keeps its lattice for
+    // build_tree: the candidates' raw head scores FP32 [16, K, B] and the selector projection BF16 [rank, K, B].
+    // Empty: workspace temporaries.
+    Tensor lattice_scores;
+    Tensor lattice_projected;
+};
+
+// A one-row DFlash2 tree (ops::candidate_selector_tree) over the first `shape.main_depth` positions of a proposal's
+// kept lattice: its main chain is the proposal's first main_depth drafts, bit for bit.
+struct DFlash2TreeCall {
+    Tensor candidates;      // I32 [16, D, 1]: the proposal's candidates (D = shape.main_depth)
+    Tensor scores;          // FP32 [16, D, 1]: their kept head scores
+    Tensor projected;       // BF16 [rank, D, 1]: the kept selector projection
+    Tensor anchors;         // I32 [1]: the proposal's anchor
+    Tensor frontiers;       // I32 [1]: its position
+    Tensor current_extents; // I32 [1]: shape.nodes - 1 (a tree row)
+    const ops::SamplingConfig* configs = nullptr; // device [1]: the proposal's sampler
+    ops::SpeculativeTreeShape shape;
+    Tensor drafts;            // I32 [N-1, 1] (N = shape.nodes)
+    Tensor column_candidates; // I32 [16, N-1, 1]
+    Tensor proposal_q;        // FP32 [16, N-1, 1]
+    Tensor tree_rows;         // I32 [kSpeculativeTreeRowWords, 1]
+    Tensor tree_masks;        // I32 [N, 1]
+    Tensor valid_columns;     // I32 [1]
 };
 
 class DFlash2 {
@@ -60,14 +85,17 @@ public:
 
     void materialize(const DFlash2ContextCall& call);
     void propose(const DFlash2ProposalCall& call);
+    void build_tree(const DFlash2TreeCall& call);
 
     // Workspace of materialize over up to `context_columns` columns per row (rows of `max_batch`
     // up to the batched width, one row beyond) and of propose at widths [2, max_width] and up to
-    // max_batch rows. From the configuration alone (the drafter's projections are Q8_G32_FP16 and its MLP Q8 or
-    // NVFP4, which the constructor checks: sized for the larger; the head's kind is DFlash2Config's).
+    // max_batch rows, and with `trees` of build_tree. From the configuration alone (the drafter's projections are
+    // Q8_G32_FP16 and its MLP Q8 or NVFP4, which the constructor checks: sized for the larger; the head's kind is
+    // DFlash2Config's).
     [[nodiscard]] static std::size_t workspace_bytes(const TextConfig& text, const DFlash2Config& config,
                                                      std::int32_t max_batch, std::int32_t max_width,
-                                                     std::int32_t context_columns, std::uint32_t max_context);
+                                                     std::int32_t context_columns, std::uint32_t max_context,
+                                                     bool trees = false);
 
     // The widest context call of several rows (ops::context_kv_materialize's batched profile).
     static constexpr std::int32_t kBatchedContextColumns = 64;

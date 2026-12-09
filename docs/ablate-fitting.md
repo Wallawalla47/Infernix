@@ -86,7 +86,7 @@ python tools/ablate/ablate.py eval   runs/mine mine
 python tools/ablate/ablate.py export runs/mine mine --name my-refusal-cut
 
 # 5. Serve with it: your production command line plus
-#    --ablate runs/mine/export/my-refusal-cut/sidecar.json
+#    --ablate runs/mine/export/my-refusal-cut.safetensors
 ```
 
 Every command prints `--help`. All state lives in the run directory: `run.json` (the setup), `prompts/`, `capture/`,
@@ -312,7 +312,7 @@ also samples a weight in [0, 1] for each pass but the last, shared by both lanes
 Inkling 2 Mini sidecar's fit, where every pass takes the same alpha): a core layer's alpha on that pass is its band alpha
 times the weight, and the last pass (where the core layer's direction row is read) takes the band alpha. Weights of 1
 are the same cut on every pass, weights near 0 cut the core once; the sidecar writes core layers as lists of one alpha
-a pass ([The sidecar's files](ablate.md#the-sidecars-files)). Its peak weight then ranges up to 3.0 rather than
+a pass ([The sidecar file](ablate.md#the-sidecar-file)). Its peak weight then ranges up to 3.0 rather than
 heretic's 1.5: on Inkling 2 Mini a kept cut's band applied on the core's last pass alone left 35 of 40 held-out
 refusals that the same band on all three passes removed (2 of 40). It
 writes the sidecar, boots a generating engine and counts refusals on the held-out harmful prompts, then boots a
@@ -437,8 +437,8 @@ direction recipe and the trial's numbers in words (`--source` replaces the promp
 `generation.fitted_under` records the artifact, KV type, chat template (file name and sha256), numerics options, the
 LoRA adapter (folder name and its weights' sha256) when you serve one, thinking mode and the tool's commit. The
 engine logs `generation` and does not interpret it. `artifact_id` names the artifact it was fitted on, so a start on
-another artifact logs a warning ([the sidecar's files](ablate.md#the-sidecars-files)). Serve with your
-production command line plus `--ablate <export>/sidecar.json`. A sidecar is fitted to one artifact's activations
+another artifact logs a warning ([the sidecar file](ablate.md#the-sidecar-file)). Serve with your
+production command line plus `--ablate <export>.safetensors`. A sidecar is fitted to one artifact's activations
 under those conditions; elsewhere it may load but has not been measured.
 
 ### The gate
@@ -453,7 +453,7 @@ binary or production's options) and copied into each export. `gate` fits it on i
 made without one (an older export, say):
 
 ```
-python tools/ablate/ablate.py gate runs/mine runs/mine/export/my-refusal-cut/sidecar.json
+python tools/ablate/ablate.py gate runs/mine runs/mine/export/my-refusal-cut.safetensors
 ```
 
 The recipe is the one the published Inkling 2 Mini gate was made with. It records the stock model's hidden states at the
@@ -465,14 +465,14 @@ agentic replay). Those contexts are what makes the gate usable by agents: a long
 score, so a gate calibrated on bare prompts alone reads the context as refusal (measured on 2026-11-30, a gate without
 them sent 50 of 100 ordinary Alpaca requests to the cut under one agent persona). Each layer's row is the harmful mean
 minus the harmless mean (the harmless prompts and the instructions together) with the span of the agent contexts' offsets
-from the bare prompt projected out, unit length in FP32; the rows are the gate's own, written beside the sidecar as
-`gate.f32.bin`. Each layer is weighted by 1 / (n gap), gap the layer's harmful-minus-harmless mean score, so a request's
+from the bare prompt projected out, unit length in FP32; the rows are the gate's own, written into the sidecar as its
+tensor `gate`. Each layer is weighted by 1 / (n gap), gap the layer's harmful-minus-harmless mean score, so a request's
 score is the layers' mean in units of their gaps. The calibration prompts, bare, are then scored with thinking off and with
 it on, and each form's threshold is that form's `--rank`-th lowest score (default 4), 1e-6 below it. The calibration prompts
 are the validation harmful list (`auto` and `choose`'s `--validate-harmful`; otherwise the one the run last graded on), else
 the run's held-out harmful prompts; `--harmful` (`--gate-harmful` on `export`) names others. The score of a prompt is the
 engine's own sum (the FP64 products in index order, the layers in order), so a prompt scores the same in the tool as in the
-server, for the same hidden states. `gate-calibration.json` beside the sidecar keeps the weights and every calibration
+server, for the same hidden states. The sidecar's `gate_fit` keeps the weights and every calibration
 score; the sidecar's `gate.calibration` says the rule in words.
 
 The recordings take about 45 minutes (160 + 160 + 160 prompts in five contexts and both forms; a set that is already made is

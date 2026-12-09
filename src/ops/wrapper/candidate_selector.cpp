@@ -115,8 +115,12 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
                              const SamplingConfig* configs, SpeculativeTreeShape shape,
                              Tensor& drafts, Tensor& column_candidates, Tensor& proposal_q,
                              Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                             WorkspaceArena& workspace, cudaStream_t stream) {
+                             WorkspaceArena& workspace, cudaStream_t stream, float edge_softcap,
+                             bool couple_draws) {
     validate_speculative_tree_shape(shape);
+    if (!(edge_softcap >= 0.0F) || edge_softcap == std::numeric_limits<float>::infinity()) {
+        throw std::invalid_argument("candidate_selector_tree: the edge softcap must be finite and >= 0");
+    }
     const std::int32_t batch_size = candidate_ids.ne[2];
     const std::int32_t kSteps     = candidate_ids.ne[1];
     const std::int32_t columns    = shape.nodes - 1;
@@ -177,7 +181,8 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
     detail::candidate_selector_tree_launch(
         candidate_ids, unary_scores, projected_hidden, anchors, predecessor_codebook,
         successor_codebook, base_positions, current_extents, configs, shape, drafts,
-        column_candidates, proposal_q, tree_rows, tree_masks, valid_columns, scratch, stream);
+        column_candidates, proposal_q, tree_rows, tree_masks, valid_columns, scratch, edge_softcap,
+        couple_draws, stream);
 }
 
 void candidate_tree(const Tensor& candidate_ids, const Tensor& unary_scores,

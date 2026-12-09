@@ -31,17 +31,46 @@ namespace {
 
 namespace ik = ops::inkling2;
 
-constexpr std::int32_t kCandidates = 16; // the selector's lattice: 16 candidates a position
+constexpr std::int32_t kCandidates = DFlash2Drafter::kCandidates; // the selector's lattice: 16 candidates a position
 constexpr std::size_t kSlack       = 256; // an arena allocation's alignment
 
 std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 
 // The drafter's device regions in order: the rings, the io words, the head's 8-bit inputs, the commit's gathered
-// features and the workspace.
+// features, the trees' lattice and io (DFlash2 trees only) and the workspace.
 struct Regions {
-    std::size_t ring = 0, words = 0, x8 = 0, gathered = 0, workspace = 0;
-    [[nodiscard]] std::size_t total() const noexcept { return ring + words + x8 + gathered + workspace; }
+    std::size_t ring = 0, words = 0, x8 = 0, gathered = 0, tree = 0, workspace = 0;
+    [[nodiscard]] std::size_t total() const noexcept { return ring + words + x8 + gathered + tree + workspace; }
+};
+
+// The trees' region (tree_nodes columns at most; 0: none), each array on a 256-byte boundary: the kept lattice's scores
+// [16][kDrafts] FP32 and projections [rank][kDrafts] BF16, then the extent [1], drafts [nodes - 1], column candidates and
+// q [16][nodes - 1], the row, the masks [nodes] and the valid count [1].
+struct TreeLayout {
+    std::size_t scores = 0, projected = 0, extent = 0, drafts = 0, candidates = 0, q = 0, row = 0, masks = 0, valid = 0;
+    std::size_t bytes = 0;
+    TreeLayout(const DFlash2Config& d, std::int32_t nodes) {
+        if (nodes <= 0) { return; }
+        const auto K = static_cast<std::size_t>(DFlash2Drafter::kDrafts), C = static_cast<std::size_t>(kCandidates);
+        const auto N = static_cast<std::size_t>(nodes);
+        std::size_t at  = 0;
+        const auto take = [&](std::size_t n) {
+            const std::size_t begin = at;
+            at += align(n);
+            return begin;
+        };
+        scores     = take(C * K * 4);
+        projected  = take(static_cast<std::size_t>(d.selector_rank) * K * 2);
+        extent     = take(4);
+        drafts     = take((N - 1) * 4);
+        candidates = take(C * (N - 1) * 4);
+        q          = take(C * (N - 1) * 4);
+        row        = take(sizeof(ops::SpeculativeTreeRow));
+        masks      = take(N * 4);
+        valid      = take(4);
+        bytes      = at;
+    }
 };
 
 // The io words' layout (I32 offsets, each array on a 256-byte boundary, as the fused Ops' operands need): the round
@@ -85,7 +114,7 @@ struct IoLayout {
 // configuration alone (the projections are the companion recipe's Q8, which the binder checks; the selector's and
 // the convolutions' kernel projections BF16).
 std::size_t workspace_bytes(const TextConfig& text, const DFlash2Config& d, std::int32_t lanes, std::uint32_t max_context,
-                            std::int32_t head_rows) {
+                            std::int32_t head_rows, std::int32_t tree_nodes) {
     constexpr auto kQ8 = QType::Q8_G32_FP16;
     constexpr auto kA16 = ops::LinearPolicy::A16Only;
     const std::size_t H = text.hidden_size, I = d.intermediate, D = d.head_dim, F = d.feature_width(text.hidden_size);
@@ -135,11 +164,14 @@ std::size_t workspace_bytes(const TextConfig& text, const DFlash2Config& d, std:
                                  (d.selector_rank * masks * 2 + kSlack) + std::max(head, selector);
         propose = std::max(propose, (H * cells * 2 + kSlack) + std::max({attention, mlp, tail}));
     }
-    return std::max(context, propose) + (1ULL << 20); // alignment slack
+    // A tree's build (build_tree, after the draft): the lattice and the per-row build over the kept lattice.
+    const std::size_t tree =
+        tree_nodes > 0 ? ops::candidate_selector_tree_workspace_capacity_bytes(dim(K), 1, 1) + kSlack : 0;
+    return std::max({context, propose, tree}) + (1ULL << 20); // alignment slack
 }
 
 Regions regions(const Config& config, std::int32_t lanes, std::uint32_t max_context, std::int32_t head_rows,
-                CyclicKVCacheLayout* ring_layout = nullptr) {
+                std::int32_t tree_nodes, CyclicKVCacheLayout* ring_layout = nullptr) {
     const DFlash2Config& d = *config.dflash2;
     Regions out;
     LayoutBuilder ring;
@@ -152,7 +184,8 @@ Regions regions(const Config& config, std::int32_t lanes, std::uint32_t max_cont
                       ik::projection_a8_column_words(dim(config.text.hidden_size)) * 4);
     out.gathered  = align(static_cast<std::size_t>(d.feature_width(config.text.hidden_size)) * DFlash2Drafter::kWidth *
                           static_cast<std::size_t>(lanes) * 2);
-    out.workspace = align(workspace_bytes(config.text, d, lanes, max_context, head_rows));
+    out.tree      = align(TreeLayout(d, tree_nodes).bytes);
+    out.workspace = align(workspace_bytes(config.text, d, lanes, max_context, head_rows, tree_nodes));
     return out;
 }
 
@@ -196,19 +229,23 @@ void require_mlp(const Weight& gate_up, const Weight& down) {
 } // namespace
 
 std::size_t DFlash2Drafter::device_bytes(const Config& config, std::int32_t lanes, std::uint32_t max_context,
-                                         bool shortlist) {
+                                         bool shortlist, std::int32_t tree_nodes) {
     const std::int32_t rows = shortlist ? 65536 : static_cast<std::int32_t>(config.text.vocab_size);
-    return regions(config, lanes, max_context, rows).total();
+    return regions(config, lanes, max_context, rows, tree_nodes).total();
 }
 
 DFlash2Drafter::DFlash2Drafter(const Parameters& parameters, const Forward& forward, std::int32_t lanes,
-                               std::uint32_t max_context)
+                               std::uint32_t max_context, std::int32_t tree_nodes)
     : p_(parameters), d_(parameters.dflash2.value()), config_(*parameters.model.config().dflash2), forward_(forward),
       lanes_(lanes), max_context_(max_context), head_rows_(shortlist_rows(parameters.model)),
-      pinned_(4 * (IoLayout(lanes, 0).round + 3 * IoLayout(lanes, 0).P + 2 * kDrafts * static_cast<std::size_t>(lanes))) {
+      pinned_(4 * (IoLayout(lanes, 0).round + 3 * IoLayout(lanes, 0).P + 2 * kDrafts * static_cast<std::size_t>(lanes))),
+      tree_nodes_(tree_nodes) {
     const TextConfig& text = parameters.model.config().text;
     if (lanes < 1 || lanes > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("inkling2 dflash2: 1-8 lanes");
+    }
+    if (tree_nodes != 0 && (tree_nodes < 4 || tree_nodes > ops::kSpeculativeTreeMaxNodes)) {
+        throw std::invalid_argument("inkling2 dflash2: a tree holds 4-32 columns");
     }
     if (d_.layers.size() != config_.layers || forward.buffers().features == nullptr) {
         throw std::invalid_argument("inkling2 dflash2: the drafter's layers and the forward's taps");
@@ -225,7 +262,7 @@ DFlash2Drafter::DFlash2Drafter(const Parameters& parameters, const Forward& forw
         throw std::logic_error("inkling2 dflash2: the shortlist's rows differ from the planned head's");
     }
     CyclicKVCacheLayout layout;
-    const Regions r = regions(parameters.model.config(), lanes, max_context, head_rows_, &layout);
+    const Regions r = regions(parameters.model.config(), lanes, max_context, head_rows_, tree_nodes, &layout);
     memory_         = DeviceBuffer(r.total());
     memory_.fill(0); // finite rings for every slot a block may read before its context lands
     auto* base = static_cast<std::uint8_t*>(memory_.p);
@@ -251,7 +288,26 @@ DFlash2Drafter::DFlash2Drafter(const Parameters& parameters, const Forward& forw
     gathered_positions_ = words + io.gathered;
     head_x8_       = reinterpret_cast<std::int32_t*>(base + r.ring + r.words);
     gathered_       = reinterpret_cast<std::uint16_t*>(base + r.ring + r.words + r.x8);
-    work_ = std::make_unique<WorkspaceArena>(DeviceSpan{base + r.ring + r.words + r.x8 + r.gathered, r.workspace});
+    if (tree_nodes != 0) {
+        const TreeLayout t(config_, tree_nodes);
+        auto* tree         = base + r.ring + r.words + r.x8 + r.gathered;
+        lattice_scores_    = reinterpret_cast<float*>(tree + t.scores);
+        lattice_projected_ = reinterpret_cast<std::uint16_t*>(tree + t.projected);
+        tree_extent_       = reinterpret_cast<std::int32_t*>(tree + t.extent);
+        tree_drafts_       = reinterpret_cast<std::int32_t*>(tree + t.drafts);
+        tree_candidates_   = reinterpret_cast<std::int32_t*>(tree + t.candidates);
+        tree_q_            = reinterpret_cast<float*>(tree + t.q);
+        tree_row_          = reinterpret_cast<std::int32_t*>(tree + t.row);
+        tree_masks_        = reinterpret_cast<std::int32_t*>(tree + t.masks);
+        tree_valid_        = reinterpret_cast<std::int32_t*>(tree + t.valid);
+        // Pinned: the row (16-byte aligned) then the drafts.
+        tree_pinned_.emplace(sizeof(ops::SpeculativeTreeRow) + 4 * static_cast<std::size_t>(tree_nodes));
+        host_tree_row_    = static_cast<ops::SpeculativeTreeRow*>(tree_pinned_->data());
+        host_tree_drafts_ = reinterpret_cast<std::int32_t*>(static_cast<std::byte*>(tree_pinned_->data()) +
+                                                            sizeof(ops::SpeculativeTreeRow));
+    }
+    work_ = std::make_unique<WorkspaceArena>(
+        DeviceSpan{base + r.ring + r.words + r.x8 + r.gathered + r.tree, r.workspace});
     {
         std::vector<std::int32_t> ones(L, 1), iota(config_.window + 1);
         for (std::size_t i = 0; i < iota.size(); ++i) { iota[i] = static_cast<std::int32_t>(i); }
@@ -490,9 +546,14 @@ void DFlash2Drafter::draft(cudaStream_t s, std::int32_t rows) {
     Tensor hidden = work_->alloc(DType::BF16, {H, K * B});
     ops::rmsnorm_pack_tail(residual, d_.final_norm, hidden, s);
     Tensor candidates(candidates_, DType::I32, {kCandidates, K * B});
-    Tensor scores = work_->alloc(DType::FP32, {kCandidates, K * B});
+    // With trees a one-row draft keeps its lattice for build_tree (its graph writes the kept buffers instead of the
+    // workspace's; every other draft is unchanged).
+    const bool keep = B == 1 && tree_nodes_ != 0;
+    Tensor scores   = keep ? Tensor(lattice_scores_, DType::FP32, {kCandidates, K * B})
+                           : work_->alloc(DType::FP32, {kCandidates, K * B});
     head_candidates(hidden, candidates, scores, s);
-    Tensor projected = work_->alloc(DType::BF16, {dim(config_.selector_rank), K * B});
+    Tensor projected = keep ? Tensor(lattice_projected_, DType::BF16, {dim(config_.selector_rank), K * B})
+                            : work_->alloc(DType::BF16, {dim(config_.selector_rank), K * B});
     {
         ik::ProjectionArgs args{};
         args.columns = K * B;
@@ -515,6 +576,56 @@ void DFlash2Drafter::draft(cudaStream_t s, std::int32_t rows) {
                                  d_.successor_codebook, frontiers, configs_, drafts, q, &confidence, *work_, s,
                                  config_.softcap_after_correction ? config_.softcap : 0.0F,
                                  /*couple_draws=*/true); // verification is equality with the target's own draws
+}
+
+void DFlash2Drafter::build_tree(std::int32_t depth, std::int32_t nodes, std::int32_t paths, cudaStream_t s) {
+    if (tree_nodes_ == 0 || depth < 1 || depth > kDrafts || nodes < depth + 2 || nodes > tree_nodes_ || paths < 2 ||
+        paths > ops::kSpeculativeTreeMaxPaths) {
+        throw std::invalid_argument("inkling2 dflash2: a tree outside the drafter's tree io");
+    }
+    const std::int32_t D = depth, N = nodes;
+    // The row's extent (a tree row's: N - 1) from pinned memory, then the lattice of the draft's first D positions
+    // (row 0's: position j's candidates at j * 16, its projection at j * rank) and the build, under the row's staged draw
+    // (the draft's: configs_[0]), with the drafts' softcap and coupled draws, so the main chain is the draft's.
+    host_tree_drafts_[0] = N - 1;
+    CUDA_CHECK(cudaMemcpyAsync(tree_extent_, host_tree_drafts_, 4, cudaMemcpyHostToDevice, s));
+    work_->reset();
+    const Tensor candidates(candidates_, DType::I32, {kCandidates, D, 1});
+    const Tensor scores(lattice_scores_, DType::FP32, {kCandidates, D, 1});
+    const Tensor projected(lattice_projected_, DType::BF16, {dim(config_.selector_rank), D, 1});
+    const Tensor anchors(anchors_, DType::I32, {1}), frontiers(frontiers_, DType::I32, {1});
+    const Tensor extents(tree_extent_, DType::I32, {1});
+    Tensor drafts(tree_drafts_, DType::I32, {N - 1, 1});
+    Tensor column_candidates(tree_candidates_, DType::I32, {kCandidates, N - 1, 1});
+    Tensor q(tree_q_, DType::FP32, {kCandidates, N - 1, 1});
+    Tensor rows(tree_row_, DType::I32, {ops::kSpeculativeTreeRowWords, 1});
+    Tensor masks(tree_masks_, DType::I32, {N, 1});
+    Tensor valid(tree_valid_, DType::I32, {1});
+    ops::candidate_selector_tree(candidates, scores, projected, anchors, d_.predecessor_codebook, d_.successor_codebook,
+                                 frontiers, extents, configs_, {.nodes = N, .main_depth = D, .paths = paths},
+                                 drafts, column_candidates, q, rows, masks, valid, *work_, s,
+                                 config_.softcap_after_correction ? config_.softcap : 0.0F, /*couple_draws=*/true);
+    CUDA_CHECK(cudaMemcpyAsync(host_tree_row_, tree_row_, sizeof(ops::SpeculativeTreeRow), cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(host_tree_drafts_, tree_drafts_, 4 * static_cast<std::size_t>(N - 1),
+                               cudaMemcpyDeviceToHost, s));
+}
+
+void DFlash2Drafter::context_into(std::int32_t first, std::int32_t count, const std::int32_t* lanes, cudaStream_t s) {
+    if (count <= 0) { return; }
+    if (first < 0 || first + count > forward_.columns()) {
+        throw std::invalid_argument("inkling2 dflash2: context columns outside the forward's last call");
+    }
+    const ForwardBuffers& fb = forward_.buffers();
+    const std::size_t F      = config_.feature_width(p_.model.config().text.hidden_size);
+    context(fb.features + static_cast<std::size_t>(first) * F, fb.position + first, lanes, count, s);
+}
+
+void DFlash2Drafter::download_candidates(std::int32_t row, std::int32_t step, std::int32_t* out, cudaStream_t s) const {
+    // candidates_ [kCandidates, kDrafts, rows]: row `row`'s draft `step` holds kCandidates consecutive ids.
+    const std::size_t at = static_cast<std::size_t>(kCandidates) * (static_cast<std::size_t>(step) +
+                                                                     static_cast<std::size_t>(kDrafts) * static_cast<std::size_t>(row));
+    CUDA_CHECK(cudaMemcpyAsync(out, candidates_ + at, 4ULL * kCandidates, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
 void DFlash2Drafter::download(cudaStream_t s, std::int32_t rows) {

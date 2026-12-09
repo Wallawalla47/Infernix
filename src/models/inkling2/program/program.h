@@ -51,6 +51,14 @@ struct ResumeStateImpl;
 } // namespace detail
 
 inline constexpr std::size_t kMaximumConcurrency = 8;
+// A copy round's drafts at most (--ngram-draft-tokens): its verify call of 16 columns is one attention group of the
+// lane (ops::inkling2::kMaxAttentionLaneColumns).
+inline constexpr std::uint32_t kMaxCopyDrafts = 15;
+// Tree verification (ProgramOptions::ngram_tree_nodes, draft_tree_nodes): the most root-to-leaf paths a tree round
+// verifies, each on a lane of its own (the row's lane and tree_paths - 1 shadow lanes past the logical ones), and the
+// most columns a tree holds (anchor included): each path at most a copy round's 16 columns.
+inline constexpr std::uint32_t kMaxTreePaths = 3;
+inline constexpr std::uint32_t kMaxTreeNodes = 32;
 // The CUDA graphs' allowance, the Qwen3.5 family's for its column-invariant decode (planning/startup.cpp
 // kGraphDriverAllowance, kGraphExecutableAllowanceColumnInvariant): 16 MiB for the driver and 3 MiB an executable.
 // Measured on Inkling 2 (RTX 5090, 2026-11-25, 240,000 tokens x 4 lanes, INT8 KV, DSpark, vision offloaded): each of 40
@@ -335,6 +343,24 @@ struct ProgramOptions {
     bool dflash2                = false;
     std::uint32_t draft_tokens  = 7;
     bool draft_tokens_auto      = true;
+    // --ngram-draft-tokens (generation, 1-kMaxCopyDrafts; 0: off): a one-row round may verify a copy of up to this many
+    // drafts from the lane's own history (the continuation after its longest earlier match of at least
+    // ngram_min_match tokens) instead of the drafter's block, when its measured cost per expected token is lower;
+    // without a drafter, instead of a plain round. Verification keeps a copied token only where it equals the target's
+    // own draw, so the output is plain decoding's.
+    std::uint32_t ngram_draft_tokens = 0;
+    std::uint32_t ngram_min_match    = 12;
+    // Tree verification of a round of one row (docs/maintainer/tree-verification.md, "Inkling 2 trees"; generation, off
+    // the lossless route): --ngram-tree-nodes (copy rounds: the lane's other copy sources' continuations as branches of
+    // the copy) and --draft-tree-nodes (DFlash2 rounds: the drafter's coupled tree) are a tree's columns, anchor included
+    // (4..kMaxTreeNodes; 0: off). Each of a tree's at most tree_paths (2..kMaxTreePaths) root-to-leaf paths is a
+    // verification row of its own: the row's lane and tree_paths - 1 shadow lanes past max_concurrency, each holding a
+    // copy of the row's state (its rings and windows synced from the row's lane, its last pages copied); the accepted
+    // path's state is copied back. Every column samples as decoding would and a path stands only while its drafts equal
+    // those draws, so the output is plain decoding's. max_concurrency + tree_paths - 1 <= 8.
+    std::uint32_t ngram_tree_nodes = 0;
+    std::uint32_t draft_tree_nodes = 0;
+    std::uint32_t tree_paths       = kMaxTreePaths;
     // --lm-head-draft: the drafts read the shortlist head (DFlash2's workspace holds its logits, not the vocabulary's).
     bool shortlist_head         = false;
     // --a16-activations: the routed experts' prompt calls on 16-bit activations (w4a4_sparse_moe.h's
@@ -397,6 +423,10 @@ struct ProgramOptions {
 
 // A lane's block-table row: the pages of max_context positions and of a call's write lead past them.
 [[nodiscard]] std::uint32_t pages_per_lane(std::uint32_t max_context) noexcept;
+
+// The shadow lanes tree verification adds past max_concurrency (tree_paths - 1 with a tree option on a generation
+// start off the lossless route; else 0).
+[[nodiscard]] std::uint32_t tree_shadow_lanes(const ProgramOptions& options) noexcept;
 
 // --kv-dtype's forms of the full visits' pools: the KvCodec of a storage (none: not built for Inkling 2), and back.
 [[nodiscard]] std::optional<ops::inkling2::KvCodec> kv_codec(KvCacheStorage storage);

@@ -251,6 +251,8 @@ struct TreeArgs {
     int width;
     int max_paths;
     bool transport; // SpeculativeTreeShape::transport
+    // candidate_selector_tree's couple_draws: a full-vocabulary row's draws couple with sample()'s (couple_mode).
+    bool couple_draws = false;
 };
 
 __device__ void publish_tree_row(const TreeArgs& a, int row, int nodes, bool tree_row,
@@ -288,11 +290,13 @@ __device__ __forceinline__ float next_child_expectation(float law, unsigned take
 
 // Without-replacement draw of a node's next child from its law restricted to the untaken ranks.
 // Greedy rows take the lowest untaken rank attaining the untaken edge maximum. A coupled row (`couple`,
-// gumbel_max) takes the untaken rank of the highest Gumbel score at the column's produced position
-// (position + 1): its children are the law's Gumbel top ranks in order, a draw without replacement.
+// couple_mode) takes the untaken rank of the highest coupled score at the column's produced position
+// (position + 1): a gumbel_max row's Gumbel score of its law (coupled_rank), a full-vocabulary row's
+// edge / temperature + noise (coupled_full_rank); its children are those scores' top ranks in order, a
+// draw without replacement.
 __device__ __forceinline__ int draw_untaken(float edge, float law, unsigned taken, bool greedy,
                                             unsigned long long seed, int position, unsigned index,
-                                            bool couple = false, int token = 0) {
+                                            int couple = kUncoupled, int token = 0, float temperature = 0.0F) {
     const int lane       = threadIdx.x & 31;
     const bool available = lane < kCandidates && ((taken >> lane) & 1U) == 0U;
     if (greedy) {
@@ -300,8 +304,10 @@ __device__ __forceinline__ int draw_untaken(float edge, float law, unsigned take
         const unsigned winners = __ballot_sync(kFullWarpMask, available && edge == maximum);
         return winners == 0 ? 0 : __ffs(winners) - 1;
     }
-    if (couple) {
-        const int selected = coupled_rank(law, available, token, seed, position + 1);
+    if (couple != kUncoupled) {
+        const int selected = couple == kCoupledFull
+                                 ? coupled_full_rank(edge, temperature, available, token, seed, position + 1)
+                                 : coupled_rank(law, available, token, seed, position + 1);
         if (selected >= 0) { return selected; }
         const unsigned any = __ballot_sync(kFullWarpMask, available);
         return any ? __ffs(any) - 1 : 0;
@@ -383,10 +389,10 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
     const bool greedy         = !(temperature > 0.0F);
     const int position        = a.positions[row];
     const bool tree_row       = a.extents[row] == drafts;
-    // A coupled row (gumbel_max) is verified by equality with the target's own draw, so it builds no
-    // transport shape: its children are its law's Gumbel top ranks.
-    const bool couple         = !greedy && a.configs[row].gumbel_max;
-    const bool transport      = a.transport && !greedy && !couple && tree_row;
+    // A coupled row (gumbel_max, or full_vocabulary under couple_draws) is verified by equality with the
+    // target's own draw, so it builds no transport shape: its children are its coupled scores' top ranks.
+    const int couple          = greedy ? kUncoupled : couple_mode(a.configs[row], a.couple_draws);
+    const bool transport      = a.transport && !greedy && couple == kUncoupled && tree_row;
     // A transport row's shape takes each node's best untaken rank, as a greedy row's does.
     const bool shape_greedy   = greedy || transport;
     const std::int64_t q_base = static_cast<std::int64_t>(row) * drafts;
@@ -422,7 +428,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
         } else {
             const int token = lane < kCandidates ? a.ids[(row * k + step) * kCandidates + lane] : 0;
             selected = draw_rank(edge, temperature, seed, position, step, a.q + (q_base + column - 1) * kCandidates,
-                                 couple ? kCoupledGumbel : kUncoupled, token);
+                                 couple, token);
             publish_column(column, step, selected, nullptr);
         }
         __syncwarp();
@@ -469,7 +475,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
                 (static_cast<unsigned>(from + 1) << 5) | static_cast<unsigned>(index);
             const int token = lane < kCandidates ? a.ids[(row * k + step) * kCandidates + lane] : 0;
             const int selected =
-                draw_untaken(edge, p, taken[from], shape_greedy, seed, position + step, id, couple, token);
+                draw_untaken(edge, p, taken[from], shape_greedy, seed, position + step, id, couple, token, temperature);
             if (!transport) { publish_column(column, step, selected, greedy ? nullptr : law[from]); }
             if (greedy && lane < kCandidates) {
                 a.q[(q_base + column - 1) * kCandidates + lane] = lane == selected ? 1.0F : 0.0F;
@@ -767,7 +773,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                                     SpeculativeTreeShape shape, Tensor& drafts,
                                     Tensor& column_candidates, Tensor& proposal_q,
                                     Tensor& tree_rows, Tensor& tree_masks, Tensor& valid_columns,
-                                    const SelectorWorkspace& workspace, cudaStream_t stream) {
+                                    const SelectorWorkspace& workspace, float edge_softcap, bool couple_draws,
+                                    cudaStream_t stream) {
     const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
                           static_cast<const float*>(unary_scores.data),
                           static_cast<const __nv_bfloat16*>(projected_hidden.data),
@@ -779,7 +786,9 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                           nullptr,
                           nullptr,
                           candidate_ids.ne[1],
-                          nullptr};
+                          nullptr,
+                          edge_softcap,
+                          couple_draws};
     auto* edges = static_cast<float*>(workspace.edges.data);
     CUDA_CHECK(pdl::launch_consumer(
         {dim3(args.steps * candidate_ids.ne[2], kCandidates), dim3(512), 0, stream},
@@ -798,7 +807,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                              candidate_ids.ne[1],
                              shape.nodes,
                              shape.paths,
-                             shape.transport};
+                             shape.transport,
+                             couple_draws};
     CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(32), 0, stream},
                                     selector_tree_build_kernel<false>, tree_args,
                                     static_cast<const float*>(edges)));

@@ -179,7 +179,7 @@ then-default 16-bit prompt experts; against them the three-term default since 20
 
 ## Ablation sidecar
 
-`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (four files, 380 KB) for Infernix's
+`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (one file, 380 KB, and its README) for Infernix's
 `--ablate`. It removes most refusals by projecting a refusal direction out of the attention and MLP outputs of a band
 of layers. With `--dynamic-ablation on`, a gate reads the model's own hidden state at the end of each user message and
 sends only the conversations it judges likely to be refused to the cut; every other request runs on the stock model,
@@ -188,7 +188,7 @@ Dense8, NVFP4 and FP8), and the same files are in each of their repositories.
 
 ```bat
 infernix-serve.exe <artifact> <your usual options> ^
-  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\sidecar.json --dynamic-ablation on
+  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
 ```
 
 Without `--dynamic-ablation on` the cut applies to every request. It was fitted on the NVFP4 Dense8 artifact, so on
@@ -322,8 +322,10 @@ implementation is independent of the adapter's authors and not endorsed by them.
   checkpoint's ModelOpt export specifies; decode stays 16-bit.
 - **`--dynamic-ablation on`** with the sidecar: see [Ablation sidecar](#ablation-sidecar).
 - **`--lossless`:** every operation correctly rounded (text, `--kv-dtype bf16`, no drafter; much slower).
-- Not supported yet: LoRA adapters, tree verification of neural drafts (`--draft-tree-nodes`), int8 (W4A8) expert
-  activations. Rounds of five or more requests
+- **DFlash2 trees** (`--draft-tree-nodes auto`, opt-in): a one-request round may verify a tree of the drafter's
+  branches in place of its chain when the request's learned gain and the measured round times make it faster;
+  measured no faster than chains on this model, so off by default.
+- Not supported yet: LoRA adapters, int8 (W4A8) expert activations. Rounds of five or more requests
   decode without drafting.
 
 The [guide's routes section](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md#routes-and-precision)

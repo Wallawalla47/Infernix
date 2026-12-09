@@ -10,7 +10,6 @@ interpolated, at every layer; or each layer's own) and how hard (per-lane bands)
 
 from __future__ import annotations
 
-import hashlib
 import math
 from pathlib import Path
 
@@ -59,7 +58,7 @@ def build(run, index: dict, out_dir: Path, *, orthogonalize: bool = True, source
               + ("orthogonalized against the harmless mean (heretic's projected abliteration), " if orthogonalize else "")
               + f"{len(bad)} harmful / {len(good)} harmless prompts")
     path = SC.write_base(out_dir, rows, source=source or recipe, notes=f"direction: {recipe}")
-    digest = hashlib.sha256((out_dir / "d.f32.bin").read_bytes()).hexdigest()
+    digest = SC.direction_sha256(path)
     report = {"d_sha256": digest, "recipe": recipe, "harmful": len(bad), "harmless": len(good),
               "raw_norm_per_layer": [round(float(np.linalg.norm(r)), 5) for r in diff]}
     return path, report

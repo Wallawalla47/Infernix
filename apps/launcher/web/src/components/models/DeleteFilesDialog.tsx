@@ -129,7 +129,7 @@ export function sidecarDeleteTarget(sidecar: AblationSidecar, instance: Instance
     path: sidecar.path,
     bytes: sidecar.bytes,
     details:
-      "The ablation sidecar's sidecar.json and its direction file (and its folder, when nothing else is in it). Configurations that name it with --ablate fail to start until you pick another.",
+      "The ablation sidecar's .safetensors file. Configurations that name it with --ablate fail to start until you pick another.",
     blocked: pathInUse(instance, sidecar.path) ? "The loaded model runs with this sidecar. Unload it first." : null,
   };
 }

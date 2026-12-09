@@ -215,7 +215,7 @@ less precise route.
 
 ## Ablation sidecar
 
-`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (four files, 380 KB) for Infernix's
+`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (one file, 380 KB, and its README) for Infernix's
 `--ablate`. It removes most refusals by projecting a refusal direction out of the attention and MLP outputs of a band
 of layers. With `--dynamic-ablation on`, a gate reads the model's own hidden state at the end of each user message and
 sends only the conversations it judges likely to be refused to the cut; every other request runs on the stock model,
@@ -224,7 +224,7 @@ Dense8, NVFP4 and FP8), and the same files are in each of their repositories.
 
 ```bat
 infernix-serve.exe <artifact> <your usual options> ^
-  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\sidecar.json --dynamic-ablation on
+  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
 ```
 
 Without `--dynamic-ablation on` the cut applies to every request. It was fitted on the NVFP4 Dense8 artifact, so on
@@ -339,9 +339,13 @@ implementation is independent of the adapter's authors and not endorsed by them.
 - **Ablation:** `--ablate FILE` and `--dynamic-ablation on` (a sidecar's cut applied only to the requests its gate
   sends to it) run on this artifact as on the NVFP4 ones, with the sidecar in [Ablation sidecar](#ablation-sidecar).
 - **Loop adapter:** `--loop-adapter` runs on this artifact's offloaded experts too ([Looping](#looping)).
+- **DFlash2 trees** (`--draft-tree-nodes auto`, opt-in): a one-request round may verify a tree of the drafter's
+  branches in place of its chain when the request's learned gain and the measured round times make it faster. On
+  this artifact's offloaded experts a tree round verifies at most 8 columns, so a second branch fits only beside a
+  chain of at most 3 drafts (`--draft-tokens auto`; a fixed length above 3 verifies chains); its speed here is not
+  measured.
 - Not supported: 4-bit expert activations (`--expert-a4-activations`): the FP4 tensor-core rate needs both operands in
-  FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. Not supported yet: LoRA adapters, tree
-  verification of neural drafts (`--draft-tree-nodes`).
+  FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. Not supported yet: LoRA adapters.
 
 ## What is stored
 

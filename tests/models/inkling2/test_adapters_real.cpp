@@ -229,33 +229,35 @@ std::vector<float> test_direction() {
     return d;
 }
 
-// A sidecar with these two lane tables (layer -> alpha, or a list of one alpha a pass on the core) and one shared unit
-// direction.
-std::filesystem::path write_sidecar(const std::filesystem::path& dir, const Json& attn, const Json& mlp) {
+// A sidecar file (docs/ablate.md) in `dir`: `cfg` as its config, `direction` as its direction ([rows, 2304]) and, when
+// not empty, `gate` as its gate's rows.
+std::filesystem::path write_v3(const std::filesystem::path& dir, const Json& cfg, const std::vector<float>& direction,
+                               const std::vector<float>& gate = {}) {
     std::filesystem::create_directories(dir);
-    const std::vector<float> d = test_direction();
-    {
-        std::ofstream out(dir / "direction.f32", std::ios::binary);
-        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
-    }
-    sw::write_json(dir / "sidecar.json", {{"format", "ablate-direction-v2"},
-                                          {"direction_dtype", "float32"},
-                                          {"direction_dim", 2304},
-                                          {"direction_file", "direction.f32"},
-                                          {"alpha_attn_per_layer", attn},
-                                          {"alpha_mlp_per_layer", mlp},
-                                          {"generation", {{"source", "test_adapters_real"}}}});
-    return dir / "sidecar.json";
+    sw::write_ablate_sidecar(dir / "sidecar.safetensors", cfg, direction, 2304, gate);
+    return dir / "sidecar.safetensors";
+}
+
+// A sidecar with these two lane tables (layer -> alpha, or a list of one alpha a pass on the core), one shared unit
+// direction and, when `gate` is an object, that gate with `gate_rows` as its rows.
+std::filesystem::path write_sidecar(const std::filesystem::path& dir, const Json& attn, const Json& mlp,
+                                    const Json& gate = nullptr, const std::vector<float>& gate_rows = {}) {
+    Json cfg = {{"alpha_attn_per_layer", attn},
+                {"alpha_mlp_per_layer", mlp},
+                {"generation", {{"source", "test_adapters_real"}}}};
+    if (gate.is_object()) { cfg["gate"] = gate; }
+    return write_v3(dir, cfg, test_direction(), gate_rows);
 }
 
 // A sidecar cutting both lanes of every layer at `alpha`; with `as_lists`, the core layers 6-17 say it as one alpha a
-// pass ([alpha, alpha, alpha]).
-std::filesystem::path write_sidecar(const std::filesystem::path& dir, float alpha, bool as_lists = false) {
+// pass ([alpha, alpha, alpha]); with `gate`, that gate (its rows `gate_rows`).
+std::filesystem::path write_sidecar(const std::filesystem::path& dir, float alpha, bool as_lists = false,
+                                    const Json& gate = nullptr, const std::vector<float>& gate_rows = {}) {
     Json table = Json::object();
     for (int l = 0; l < 24; ++l) {
         table[std::to_string(l)] = as_lists && l >= 6 && l < 18 ? Json::array({alpha, alpha, alpha}) : Json(alpha);
     }
-    return write_sidecar(dir, table, table);
+    return write_sidecar(dir, table, table, gate, gate_rows);
 }
 
 // Row `layer` of a [24, 2304] hidden-state capture.
@@ -264,20 +266,16 @@ std::vector<float> hidden_row(const infernix::ScoreResult& r, std::uint32_t laye
     return {first, first + 2304};
 }
 
+// The test gate: the test direction read at layer 13 with weight 1, at `off` with thinking off and `on` with it on.
+Json layer13_gate(double off, double on) {
+    return {{"layers", Json::array({13})}, {"weights", Json::array({1.0})},
+            {"thresholds", {{"off", off}, {"on", on}}}, {"calibration", "test_adapters_real"}};
+}
+
 // write_sidecar's cut with a refusal gate (--dynamic-ablation): the cut's own unit direction read at layer 13 with
 // weight 1, at `off` with thinking off and `on` with it on.
 std::filesystem::path write_gated(const std::filesystem::path& dir, float alpha, double off, double on) {
-    const std::filesystem::path json = write_sidecar(dir, alpha);
-    Json cfg;
-    {
-        std::ifstream in(json);
-        cfg = Json::parse(in);
-    }
-    cfg["gate"] = {{"layers", Json::array({13})}, {"weights", Json::array({1.0})},
-                   {"thresholds", {{"off", off}, {"on", on}}}, {"direction_file", "direction.f32"},
-                   {"calibration", "test_adapters_real"}};
-    sw::write_json(json, cfg);
-    return json;
+    return write_sidecar(dir, alpha, false, layer13_gate(off, on), test_direction());
 }
 
 std::filesystem::path write_gated(const std::filesystem::path& dir, float alpha, double threshold) {
@@ -286,36 +284,18 @@ std::filesystem::path write_gated(const std::filesystem::path& dir, float alpha,
 
 // A sidecar of another shape: a per-layer direction stack (each row the test direction rotated by its layer) cutting
 // only the MLP lane of layers 8-17 at 1.5, without a gate or (gated) with write_gated's gate (the unrotated test
-// direction at layer 13, its own rows file) at `threshold`.
+// direction at layer 13, its own rows) at `threshold`.
 std::filesystem::path write_sparse(const std::filesystem::path& dir, bool gated, double threshold) {
-    std::filesystem::create_directories(dir);
     const std::vector<float> d = test_direction();
-    {
-        std::ofstream out(dir / "stack.f32", std::ios::binary);
-        for (std::size_t l = 0; l < 24; ++l) {
-            std::vector<float> row(d.size());
-            for (std::size_t i = 0; i < d.size(); ++i) { row[i] = d[(i + 97 * l) % d.size()]; }
-            out.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * 4));
-        }
+    std::vector<float> stack;
+    for (std::size_t l = 0; l < 24; ++l) {
+        for (std::size_t i = 0; i < d.size(); ++i) { stack.push_back(d[(i + 97 * l) % d.size()]); }
     }
     Json table = Json::object();
     for (int l = 8; l <= 17; ++l) { table[std::to_string(l)] = 1.5; }
-    Json cfg = {{"format", "ablate-direction-v2"},
-                {"direction_dtype", "float32"},
-                {"direction_dim", 2304},
-                {"direction_layout", "per_layer"},
-                {"direction_file", "stack.f32"},
-                {"alpha_mlp_per_layer", table},
-                {"generation", {{"source", "test_adapters_real (sparse)"}}}};
-    if (gated) {
-        std::ofstream out(dir / "gate.f32", std::ios::binary);
-        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
-        cfg["gate"] = {{"layers", Json::array({13})}, {"weights", Json::array({1.0})},
-                       {"thresholds", {{"off", threshold}, {"on", threshold}}}, {"direction_file", "gate.f32"},
-                       {"calibration", "test_adapters_real"}};
-    }
-    sw::write_json(dir / "sidecar.json", cfg);
-    return dir / "sidecar.json";
+    Json cfg = {{"alpha_mlp_per_layer", table}, {"generation", {{"source", "test_adapters_real (sparse)"}}}};
+    if (gated) { cfg["gate"] = layer13_gate(threshold, threshold); }
+    return write_v3(dir, cfg, stack, gated ? d : std::vector<float>{});
 }
 
 // A per-pass sidecar (a fit of tools/ablate's `passes` study has this shape): one shared direction, the core layers
@@ -328,48 +308,19 @@ std::filesystem::path write_per_pass(const std::filesystem::path& dir, bool gate
         mlp[std::to_string(l)]  = Json::array({0.0, 0.6, 1.5});
     }
     for (int l = 18; l <= 21; ++l) { attn[std::to_string(l)] = mlp[std::to_string(l)] = 1.0; }
-    const std::filesystem::path json = write_sidecar(dir, attn, mlp);
-    if (gated) {
-        const std::vector<float> d = test_direction();
-        {
-            std::ofstream out(dir / "gate.f32", std::ios::binary);
-            out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
-        }
-        Json cfg;
-        {
-            std::ifstream in(json);
-            cfg = Json::parse(in);
-        }
-        cfg["gate"] = {{"layers", Json::array({13})}, {"weights", Json::array({1.0})},
-                       {"thresholds", {{"off", threshold}, {"on", threshold}}}, {"direction_file", "gate.f32"},
-                       {"calibration", "test_adapters_real"}};
-        sw::write_json(json, cfg);
-    }
-    return json;
+    return gated ? write_sidecar(dir, attn, mlp, layer13_gate(threshold, threshold), test_direction())
+                 : write_sidecar(dir, attn, mlp);
 }
 
 // write_sidecar's cut with a gate of several layers: its direction as each row, `weights` a layer, never reached.
 std::filesystem::path write_multi_gated(const std::filesystem::path& dir, const std::vector<int>& layers,
                                         const std::vector<double>& weights) {
-    const std::filesystem::path json = write_sidecar(dir, 1.0F);
-    std::vector<char> row;
-    {
-        std::ifstream in(dir / "direction.f32", std::ios::binary);
-        row.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
-    {
-        std::ofstream out(dir / "gate.f32", std::ios::binary);
-        for (std::size_t i = 0; i < layers.size(); ++i) { out.write(row.data(), static_cast<std::streamsize>(row.size())); }
-    }
-    Json cfg;
-    {
-        std::ifstream in(json);
-        cfg = Json::parse(in);
-    }
-    cfg["gate"] = {{"layers", layers}, {"weights", weights}, {"thresholds", {{"off", 1e30}, {"on", 1e30}}},
-                   {"direction_file", "gate.f32"}, {"calibration", "test_adapters_real"}};
-    sw::write_json(json, cfg);
-    return json;
+    const std::vector<float> d = test_direction();
+    std::vector<float> rows;
+    for (std::size_t i = 0; i < layers.size(); ++i) { rows.insert(rows.end(), d.begin(), d.end()); }
+    const Json gate = {{"layers", layers}, {"weights", weights}, {"thresholds", {{"off", 1e30}, {"on", 1e30}}},
+                       {"calibration", "test_adapters_real"}};
+    return write_sidecar(dir, 1.0F, false, gate, rows);
 }
 
 // The two replies alone (in order), with their results.
@@ -896,11 +847,7 @@ int main() {
                 infernix::ScoreOptions so;
                 so.prompt_hidden_states            = true;
                 const infernix::ScoreResult hidden = engine.score_tokens(tokens, first_target, so);
-                std::vector<float> d(2304);
-                {
-                    std::ifstream in(temp.path / "multi" / "direction.f32", std::ios::binary);
-                    in.read(reinterpret_cast<char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
-                }
+                const std::vector<float> d = test_direction(); // the gate's every row
                 double expected = 0.0;
                 for (std::size_t i = 0; i < layers.size(); ++i) {
                     double dot = 0.0;
@@ -1028,12 +975,7 @@ int main() {
                     infernix::EngineOptions s = scoring(artifact);
                     s.fast_paths              = false;
                     infernix::Engine engine = infernix::test::start_engine(s);
-                    std::vector<float> direction(2304);
-                    {
-                        std::ifstream in(temp.path / "never" / "direction.f32", std::ios::binary);
-                        in.read(reinterpret_cast<char*>(direction.data()),
-                                static_cast<std::streamsize>(direction.size() * 4));
-                    }
+                    const std::vector<float> direction = test_direction(); // the gate's row
                     const auto score_at_end = [&](const infernix::PreparedPrompt& prepared) {
                         Tokens tokens(prepared.token_ids().begin(), prepared.token_ids().end());
                         const auto first_target = static_cast<std::uint32_t>(tokens.size());

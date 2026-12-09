@@ -178,12 +178,20 @@ folder levels deep, reading file headers only:
   `Qwen/Qwen3.8-27B`, or of a repackaging such as `unsloth/Qwen3.8-27B-bnb-4bit`, to the Qwen3.8-27B
   artifacts; one of `thinkingmachines/Inkling-2-Mini` to the Inkling 2 Mini artifacts); whether `infernix-serve`
   can apply it is the server's to say (below).
-- **Ablation sidecars** ([`--ablate`](ablate.md)): a folder's `sidecar.json` in the `ablate-direction-v2`
-  format with the direction file it names, named by the folder, with the layers it cuts. It is matched
-  to the models whose hidden size and layer count it fits, the artifact it was fitted on (its
-  `artifact_id`) first. A base direction that cuts no layer, another program's `sidecar.json` and the
-  trial sidecars inside a `tools/ablate` run folder are not listed; the run's exports are. A sidecar
-  whose `sidecar.json` holds a `gate` object is marked "gated" in the **Ablation sidecar** field, where
+- **Ablation sidecars** ([`--ablate`](ablate.md)): a `.safetensors` file in the `ablate-direction-v3`
+  format, named by its file (a `tools/ablate` run's `sidecar.safetensors` by its folder), with the layers
+  it cuts. It is matched to the models whose hidden size and layer count it fits, the artifact it was
+  fitted on (its `artifact_id`) first. A base direction that cuts no layer, another program's
+  `.safetensors` file (an adapter's weights, a checkpoint) and the trial sidecars inside a `tools/ablate`
+  run folder are not listed; the run's exports are. A sidecar in the old format (a folder's `sidecar.json`,
+  `ablate-direction-v2`, which `infernix-serve` no longer reads) is listed in the card's **Old format** box
+  with **Convert** (and **Convert all**): it writes the folder's `<folder name>.safetensors` (a `tools/ablate`
+  run's `sidecar.safetensors`) with the old direction's and gate's values unchanged and the other fields in
+  its config, reads it back and checks it, renames the `sidecar.json` to `sidecar.v2.json` (the old files
+  stay), and points every configuration whose `--ablate` named the old file at the new one. It refuses, saying
+  why, a sidecar it cannot convert as it stands and never overwrites a file of the new name; a configuration
+  still naming a `sidecar.json` is warned about at load. A sidecar with a gate is marked "gated" in the
+  **Ablation sidecar** field, where
   **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Inkling 2 and Qwen4-35B-A3B when the
   server's `--help` lists it; other models leave it out) lets the gate decide per request whether the cut
   applies; it needs a gated sidecar, and the plan warns when it is on without `--ablate` or with a
@@ -197,10 +205,11 @@ part, with the reason; the files found before it stay listed.
 sleeping network drive never holds up the web UI or the API), and each model's, drafter's,
 volume's, adapter's and sidecar's size on disk. **Delete files** removes a model's artifact (every
 part), a drafter, an n-gram volume, a LoRA adapter or an ablation sidecar from the disk after you type
-its file (an adapter's: folder; a sidecar's: `sidecar.json`) name. A model's deletion takes the files at
-the location shown (every part, its `.conversion.json` and `.expert-state`) and its configurations; an
-adapter's takes its two files and a sidecar's its `sidecar.json` and direction file, then the folder
-when nothing else is left in it; files a running server uses cannot be deleted.
+its file (an adapter's: folder) name. A model's deletion takes the files at the location shown (every
+part, its `.conversion.json` and `.expert-state`) and its configurations; an adapter's takes its two
+files, then the folder when nothing else is left in it, and a sidecar's its one file (a run's
+`sidecar.safetensors` its folder too, when nothing else is left in it); files a running server uses
+cannot be deleted.
 
 ## Configure a model
 

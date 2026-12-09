@@ -42,6 +42,15 @@ public:
 
     void boundary() { append(-1); }
 
+    // Empties the corpus for a new history over the same storage and boundaries, in O(1): everything before the
+    // current end is no longer live (live_begin), so a lookup skips every older bucket entry and the new history's
+    // windows never reach back past it. Its proposals equal a new proposer's: an insert puts its entry first and
+    // shifts the others, so a bucket's new entries always lie ahead of its old ones, as they would in an empty bucket.
+    void clear() {
+        floor_         = end_;
+        segment_start_ = end_;
+    }
+
     void set_boundaries(std::vector<Token> tokens) {
         boundaries_ = std::move(tokens);
         std::sort(boundaries_.begin(), boundaries_.end());
@@ -228,6 +237,7 @@ private:
     std::uint64_t token_mask_    = 0;
     std::uint64_t end_           = 0;
     std::uint64_t segment_start_ = 0;
+    std::uint64_t floor_         = 0; // the first live position (clear)
 
     [[nodiscard]] static bool power_of_two(std::size_t value) {
         return value != 0 && (value & (value - 1)) == 0;
@@ -267,7 +277,7 @@ private:
     }
 
     [[nodiscard]] std::uint64_t live_begin() const {
-        return end_ > tokens_.size() ? end_ - tokens_.size() : 0;
+        return std::max(floor_, end_ > tokens_.size() ? end_ - tokens_.size() : std::uint64_t{0});
     }
 
     [[nodiscard]] Token at(std::uint64_t p) const { return tokens_[p & token_mask_]; }

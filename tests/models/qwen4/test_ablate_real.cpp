@@ -22,6 +22,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] infernix_qwen4_ablate_real_test
 
+#include "artifact/safetensors_writer.h"
 #include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/resume_cold_probe.h"
@@ -89,10 +90,6 @@ std::filesystem::path write_sidecar(const std::string& name, const std::function
         norm += static_cast<double>(v) * v;
     }
     for (float& v : d) { v = static_cast<float>(v / std::sqrt(norm)); }
-    {
-        std::ofstream out(dir / "d.f32.bin", std::ios::binary);
-        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * sizeof(float)));
-    }
     std::string tables[2];
     for (int lane = 0; lane < 2; ++lane) {
         for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
@@ -103,11 +100,11 @@ std::filesystem::path write_sidecar(const std::string& name, const std::function
             tables[lane] += entry;
         }
     }
-    std::ofstream(dir / "sidecar.json")
-        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":" << kHidden
-        << ",\"direction_file\":\"d.f32.bin\",\"generation\":{\"source\":\"infernix_qwen4_ablate_real_test\"},"
-        << "\"alpha_attn_per_layer\":{" << tables[0] << "},\"alpha_mlp_per_layer\":{" << tables[1] << "}}";
-    return dir / "sidecar.json";
+    const nlohmann::json config = nlohmann::json::parse(
+        "{\"generation\":{\"source\":\"infernix_qwen4_ablate_real_test\"},\"alpha_attn_per_layer\":{" + tables[0] +
+        "},\"alpha_mlp_per_layer\":{" + tables[1] + "}}");
+    infernix::test::safetensors_writer::write_ablate_sidecar(dir / "sidecar.safetensors", config, d, kHidden);
+    return dir / "sidecar.safetensors";
 }
 
 infernix::EngineOptions engine_options(const char* artifact, std::uint32_t chunk, const std::filesystem::path& sidecar) {
