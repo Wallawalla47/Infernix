@@ -3023,7 +3023,13 @@ y   = bf16_rn( (fl32_rn(S) · 2^(emax − 157)) ⊗ m )
   - AVX-512 has only been checked under Intel SDE (`-spr`); it is exact but not timed. Instructions per
     call, new/HEAD, at 1-6 and 7-8 columns: N(0, 1) 0.89-0.95 and 0.72-0.73, every block wide 1.01-1.05
     and 0.81-0.83, down 1.02-1.04 and 0.87-0.89.
-  - End-to-end decode speed is not measured.
+  - End to end (RTX 5090, FP4-Local, INT8 KV, `decode_quality_gen` 8 x (512 + 256), plain, sampled, A B B A
+    against the build before, each start measuring its CPU rates): one lane decode 19.63 / 18.51 s ->
+    18.45 / 18.44 s, but the first run's startup reading (9,870 experts/s against 17,500-22,000 in the
+    others) moved its miss split, so only the second pair counts: +0.4 %; eight lanes 112.85 / 110.11 s
+    -> 110.62 / 110.33 s (+0.9 %, the pairs +2.0 % and -0.2 %). No resolved end-to-end change. The
+    startup readings of the expert-column rate rose 40,100-48,200 -> 49,600-51,000 columns/s.
+    `--reproducible` gave the same tokens at eight lanes in both builds.
 
 **SwiGLU and h.** y_gate and y_up are the BF16 outputs above; h_i = swiglu_bf16(y_gate,i, y_up,i)
 as in §16.2; h is then encoded as a column of 640 with its own exponent, and the down product gives
