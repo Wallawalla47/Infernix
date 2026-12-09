@@ -28,6 +28,10 @@ struct ExpertBank {
     // A W4A16 bank whose prompt calls run W4A4 (Qwen4's MoeConfig::a4_prompts): its experts' W4A4 scalars from the
     // checkpoint's activation scales, which those calls read in place of `scales`. Empty otherwise.
     std::vector<ops::offloaded_moe::ExpertScales> prompt_scales; // [experts]
+    // A W4A4 bank whose decode and verification calls run W4A16 (Qwen4Exp's MoeConfig::a16_decode): its experts' W4A16
+    // scalars (alpha = the stored multipliers), which those calls and their CPU-served misses read in place of
+    // `scales`. Empty otherwise.
+    std::vector<ops::offloaded_moe::ExpertScales> decode_scales; // [experts]
     // The bank's CSF tables when its pinned records were compressed at load (compress_banks; record e's table at
     // csf.host / csf.device + e * table words): every reader then takes them. Empty: the records as stored.
     ops::offloaded_moe::csf::BankTables csf;

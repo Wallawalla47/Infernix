@@ -1927,7 +1927,10 @@ public:
                                           .csf           = layer.moe.bank->planes.records != nullptr ? layer.moe.bank->csf.host
                                                                                                      : nullptr,
                                           .scales        = layer.moe.bank->scales.data(),
-                                          .ggml          = ggml_format(*layer.moe.bank)});
+                                          .ggml          = ggml_format(*layer.moe.bank),
+                                          .decode_scales = layer.moe.bank->decode_scales.empty()
+                                                               ? nullptr
+                                                               : layer.moe.bank->decode_scales.data()});
             }
             cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
                 std::move(service_layers),
@@ -1945,6 +1948,8 @@ public:
                     .narrow_a16  = cpu_narrow_a16(),
                     .ggml_a8     = cpu_ggml_a8(),
                     .nvfp4_a8    = cpu_narrow_a16() == ops::offloaded_moe::NarrowA16::kA8,
+                    // W4A4 banks' W4A16 decode and verification calls (MoeConfig::a16_decode).
+                    .a16_requests = c_.moe.a16_decode,
                     // The banks' geometry (Flash-Next's, or Qwen4-35B-A3B's with its experts offloaded): the
                     // default, Flash-Next's, made the 35B's smaller records read as an incomplete layer.
                     .shape       = parameters_.layers.front().moe.bank->shape(),
@@ -4477,7 +4482,7 @@ private:
     [[nodiscard]] bool mult_miss_plan() {
         if (!mult_miss_plan_) {
             const auto& bank = *parameters_.layers.front().moe.bank;
-            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank();
+            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank() && !c_.moe.a16_decode;
             if (const auto value = temporary_switches::value("INFERNIX_TMP_MULT_MISS_PLAN")) {
                 if (*value == "off" || *value == "0") {
                     mult_miss_plan_ = false;
@@ -4501,7 +4506,7 @@ private:
         const double link_factor = temporary_switches::number(
             "INFERNIX_TMP_MULT_LINK_FACTOR", runtime::expert_offload::mult_link_factor(link_bytes_per_second_), 0.1, 20.0);
         auto calibrated = runtime::expert_offload::calibrate_mult_cost_params(
-            record_bytes, link_bytes_per_second_, link_factor, cpu_expert_rate(), cpu_column_rate(),
+            record_bytes, link_bytes_per_second_, link_factor, cpu_decode_expert_rate(), cpu_decode_column_rate(),
             static_cast<std::uint16_t>(ch0.max_jobs), static_cast<std::uint16_t>(ch0.max_job_columns));
         // Misses outside pinned RAM (tier mode) keep the divisor plan's cap, for which the tier's ring is sized; the
         // CPU reads them through the tier (HostExpertTier::demand).
@@ -8156,6 +8161,10 @@ private:
     // i9-13900K at 6 workers on NVFP4 records).
     double cpu_expert_rate_ = 0.0; // 0 until measured
     double cpu_column_rate_ = 0.0;
+    // Decode and verification misses' own rates where their arithmetic differs from prompt calls'
+    // (split_cpu_rate_classes); 0 until measured, then cpu_decode_*_rate() reads them.
+    double cpu_decode_expert_rate_ = 0.0;
+    double cpu_decode_column_rate_ = 0.0;
     // What an EngineHost's pool files this artifact's records and measurements under: "qwen4_exp:" and the artifact
     // id in hex. The prefix keeps the family's name before the rename to `qwen4`: it is part of the key saved in the
     // `.cpu-rates` file beside the expert state, which a changed prefix would no longer match.
@@ -8170,13 +8179,30 @@ private:
     }
     // One reading (nullopt without expert records in RAM), and the readings until they settle
     // (runtime/expert_offload/placement.h settle_cpu_rates) with their report.
-    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride);
+    // `decode_class`: decode and verification calls' arithmetic where it differs from prompt calls' (else theirs).
+    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride,
+                                                                                        bool decode_class);
+    [[nodiscard]] runtime::expert_offload::SettledCpuRates settle_cpu_rates_for(std::uint64_t record_stride,
+                                                                                bool decode_class);
     void measure_cpu_rate_settled(std::uint64_t record_stride);
+    // Whether decode and verification calls' CPU-served misses take another arithmetic than prompt calls': a W4A4
+    // bank's W4A16 decode (MoeConfig::a16_decode), or 8-bit expert routes in prompt calls alone
+    // (ForwardFastPaths::a8_experts_prompts_only). Each class then has its own rates.
+    [[nodiscard]] bool split_cpu_rate_classes() const noexcept {
+        return c_.moe.a16_decode || options_.fast_paths.a8_experts_prompts_only;
+    }
+    // Prompt calls' rates (the prefill CPU split), and the decode miss split's.
     [[nodiscard]] double cpu_expert_rate() const noexcept {
         return cpu_expert_rate_ > 0.0 ? cpu_expert_rate_ : options_.cpu_split_expert_rate;
     }
     [[nodiscard]] double cpu_column_rate() const noexcept {
         return cpu_column_rate_ > 0.0 ? cpu_column_rate_ : options_.cpu_split_column_rate;
+    }
+    [[nodiscard]] double cpu_decode_expert_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_expert_rate_ > 0.0 ? cpu_decode_expert_rate_ : cpu_expert_rate();
+    }
+    [[nodiscard]] double cpu_decode_column_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_column_rate_ > 0.0 ? cpu_decode_column_rate_ : cpu_column_rate();
     }
 
     // The share of a decode call's misses the PCIe stage keeps, misses / d, from C t (C experts per
@@ -8206,11 +8232,12 @@ private:
         const auto& switches = temporary_switches::offload();
         const auto& bank     = *parameters_.layers.front().moe.bank;
         const auto record    = static_cast<double>(bank.planes.record_stride);
-        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor &&
-            bank.activation == ops::offloaded_moe::ExpertActivation::kA16 && bank.planes.gate_up_format == QType::NVFP4_MUL) {
-            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_expert_rate(), record);
+        const bool a16_decode = bank.activation == ops::offloaded_moe::ExpertActivation::kA16 || c_.moe.a16_decode;
+        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor && a16_decode &&
+            bank.planes.gate_up_format == QType::NVFP4_MUL) {
+            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_decode_expert_rate(), record);
         }
-        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_expert_rate(), record);
+        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_decode_expert_rate(), record);
     }
 
     // The link's share in 256ths of the host-memory misses of decode calls of at least `from` columns, and `from`
@@ -8286,7 +8313,7 @@ private:
         if (options_.cpu_pcie_divisor > 0) { return options_.cpu_pcie_divisor; }
         const double record_seconds =
             static_cast<double>(parameters_.layers.front().moe.bank->planes.record_stride) / link_bytes_per_second_;
-        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_expert_rate() * record_seconds)));
+        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_decode_expert_rate() * record_seconds)));
     }
 
     // Without speculation, a GGUF import's one-column calls (plain decode) take the round's divisor

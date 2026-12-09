@@ -3,6 +3,7 @@
 // acceptance gate in (docs/maintainer/model-quality.md section 6.7).
 #include "models/qwen4/program/fast_paths.h"
 
+#include "core/temporary_switches.h"
 #include "models/qwen4/config.h"
 #include "infernix/ops/screened_head.h"
 
@@ -1230,7 +1231,7 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
 }
 
 A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType expert_format,
-                              std::size_t ggml_projections, bool expert_a4_narrow) noexcept {
+                              std::size_t ggml_projections, bool expert_a4_narrow, bool a4_native) noexcept {
     const bool nvfp4 = expert_format == QType::NVFP4_MUL;
     A8Routes out{.ggml_projections = ggml_projections};
     // One line per route (design §19.3.31); a route measured slower than the one it replaces is withdrawn on its line.
@@ -1273,12 +1274,16 @@ A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType 
     // 27,068 (+1.9 %); the mix alone (op bench, 4,096 / 16,384 columns) 263.3 / 1,098.0 us against the 16-bit
     // route's 278.6 / 1,195.2.
     out.hc_prefill = configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
+    // NVIDIA's W4A4 banks: the 8-bit expert routes in prompt calls alone, decode and verification on 16-bit
+    // activations as under MoeConfig::a16_decode (owner, 2026-12-05). TEMPORARY: with INFERNIX_TMP_A16_DECODE only
+    // (candidates DP-02): until 16-bit decode is measured at least as fast, --a8-activations keeps its 8-bit decode.
+    out.nvfp4_prompts_only = nvfp4 && a4_native && temporary_switches::flag("INFERNIX_TMP_A16_DECODE");
     return out;
 }
 
 A8Routes a8_activation_routes(const Config& config, const FastPathSelection& fast) {
     return a8_activation_routes(fast.configuration, config.text.expert_format, config.text.ggml_projections,
-                                fast.selected(FastPath::ExpertA4ResidualDecode));
+                                fast.selected(FastPath::ExpertA4ResidualDecode), config.text.moe.a4_native);
 }
 
 A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept {
@@ -1297,6 +1302,7 @@ void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {
     if (ggml_dense) { fast.dense_routes = fast.dense_routes | ops::LinearRoutes::GgmlA8; }
     fast.a8_experts      = ggml_experts || nvfp4_experts;
     fast.a8_experts_wide = experts_prefill && fast.a8_experts; // the wide route needs the narrow one
+    fast.a8_experts_prompts_only = nvfp4_prompts_only && nvfp4_experts;
     // ggml_linear takes the 8-bit tiles ahead of ggml-bf16-prefill's, whose flag stays (the GGUF experts' wide calls
     // take its BF16 tiles without experts_prefill).
     if (ggml_dense_prefill) { fast.prefill_routes = fast.prefill_routes | ops::LinearRoutes::GgmlA8Wide; }
@@ -1325,8 +1331,11 @@ std::string A8Routes::describe() const {
     if (ggml_dense) {
         add(decode, std::to_string(ggml_projections) + " GGUF dense projections (calls of up to 31 columns)");
     }
-    if (ggml_experts || nvfp4_experts) {
+    if (ggml_experts || (nvfp4_experts && !nvfp4_prompts_only)) {
         add(decode, "the routed experts (calls of up to 128 columns) with their CPU-served misses");
+    }
+    if (nvfp4_experts && nvfp4_prompts_only) {
+        add(prefill, "the routed experts (prompt calls of up to 128 columns) with their CPU-served misses");
     }
     if (ggml_dense_prefill) {
         add(prefill, std::to_string(ggml_projections) + " GGUF dense projections (calls of 32 or more columns)");

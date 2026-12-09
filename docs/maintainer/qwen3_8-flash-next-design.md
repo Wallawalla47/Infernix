@@ -3065,6 +3065,28 @@ depends neither on placement nor on how many columns share its call.
 record reads they share with A4, while the CPU's integer work per miss triples (§10.2); recipe C
 measures its effect on decode.
 
+**W4A4 banks' 16-bit decode (candidates DP-02, opt-in: `INFERNIX_TMP_A16_DECODE=1`).** Banks that are W4A4 by their
+checkpoint (recipes A and B, Dense8, the NVFP4-QAD artifacts' routed and shared experts) can run this arithmetic in
+decode and verification calls, over the stored multipliers (`MoeConfig::a16_decode`, `ExpertBank::decode_scales`),
+while prompt calls keep §16.2's A4 (under the switch `--a8-activations` takes its 8-bit route in prompt calls alone,
+`ForwardFastPaths::a8_experts_prompts_only`; `--a16-activations` the 16-bit banks in both classes). The lossless route
+and its design reference keep the declared A4 in every call. The default stays A4 until 16-bit decode is measured at
+least as fast; the switch changes the output, so the default is the owner's call.
+- **Calls.** `Forward::expert_call_activation`: a decode-form or verification call of such a bank takes the A16
+  routes and scalars (the banks' activation and fast-path configuration stay the 4-bit ones, so prompt calls and
+  their routes are unchanged).
+- **CPU-served misses.** Each request says its arithmetic (`MissRequest::a16`); a W4A4 service with
+  `a16_requests` answers a 16-bit request with the exact W4A16 route over every layer's `decode_scales`
+  (`CpuExpertTeam::Options::a16_jobs`), so a miss gives the GPU narrow route's bits wherever it is computed.
+- **Policies.** Decode misses' splits (the divisor, the link share and its divisor rule) read the decode class's own
+  CPU rates (`settle_cpu_rates_for(…, decode_class)`, measured on W4A16 jobs); the prefill split, prompt assist and
+  its link shares keep the W4A4 rates and constants; the multiplicity planner (measured on W4A4 decode) gives way to
+  the divisor/share plan, as on 16-bit banks.
+- **Gate (2026-12-08, before this route).** `--a16-activations` (16-bit in both classes) against the default on
+  Dense8 (8 x 512 + 256 sampled, FP8 n-gram volume): the GPU's W4A16 expert kernels are as fast or faster than W4A4
+  at 1 to 64 columns (op bench), while decode lost 2.9 % (plain) and 3.4 % (`mtp auto`) at one lane and prefill
+  42 %: the prompt class and the CPU team's W4A16 jobs, not the GPU kernels.
+
 ### 16.2.2 Exact arithmetic over GGUF blocks and block FP8 (2026-10-10)
 
 The GGUF IQ3_S import and the official FP8 checkpoint (§19.3.25) store weights that are integer codes
