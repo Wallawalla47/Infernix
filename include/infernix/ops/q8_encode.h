@@ -19,8 +19,9 @@ namespace infernix::ops {
 
 /**
  * Whether linear() of `w` under `policy` and `routes` runs the q8-dual-int8 route (a Q8_G32_FP16 weight the route
- * admits, any width), whose planes a producer below may write: K a multiple of 256 up to 8,192. False under a
- * column-invariant policy (linear() takes its own route there).
+ * admits, any width), whose planes a producer below may write: K a multiple of 128 up to 8,192 (at least 512 under
+ * LinearRoutes::Q8Int8, 2,048 under Q8DualInt8) and N at least 1,024. False under a column-invariant policy (linear()
+ * takes its own route there).
  */
 [[nodiscard]] bool linear_q8_encoded_supported(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept;
 

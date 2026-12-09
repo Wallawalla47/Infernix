@@ -155,7 +155,7 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
  * causal_conv1d_silu_split over its qkv writes, bit for bit (z, the convolution of the BF16 projected qkv
  * with its SiLU, and the new state), without writing qkv. Operands, outputs and the live workspace must not
  * overlap, except for the state alias. T is at most gdn_input_proj_conv_prefill's launch limit (8,388,480);
- * the query returns 0 and `_supported` false where the problem is not admitted.
+ * `_supported` is false and the workspace query throws std::invalid_argument where the problem is not admitted.
  */
 [[nodiscard]] bool gdn_input_proj_conv_prefill_supported(QType parent_qtype, std::int32_t parent_rows,
                                                          std::int32_t input_rows, std::int32_t tokens,
