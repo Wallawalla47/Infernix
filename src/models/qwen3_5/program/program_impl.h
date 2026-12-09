@@ -290,6 +290,12 @@ struct RequestControl {
     // --dynamic-ablation: the request's gate, from its plan's at its binding, advanced by its prompt's probes (a pause
     // keeps it). Once a probe cuts it, `base` is a copy of the plan keyed for the cut.
     ablate::RequestGate ablation;
+    // A probe cut its stock prompt pass: the Engine pauses the lane (PrefillProgress::ablation_restart), and its pause
+    // publishes nothing (the aborted pass moved the lane's state past its cursor).
+    bool ablation_restart = false;
+    // The Replay that restart's resume runs: its prompt positions are the cut pass's (RequestGate::cut_tokens); a later
+    // pressure pause's Replay recomputes positions already counted.
+    bool ablation_replay = false;
 
     struct Prefill {
         PreparedPromptData prompt;
@@ -359,7 +365,7 @@ struct HybridLaneState {
     // RequestPlanSummary::publish_endpoint: false, its finish publishes no endpoint.
     bool publish_endpoint = true;
     // --dynamic-ablation: the lane runs a cut prompt (PreparedPromptData::ablation_cut), which publishes no snapshot
-    // inside its first block (ProgramImpl::cut_source_allowed).
+    // inside its first block (ProgramImpl::ablation_source_allowed).
     bool ablation_cut = false;
     // Root path of full blocks this sequence pins, in prompt order. Blocks past the reuse
     // frontier are appended as the sequence commits them.
@@ -849,10 +855,40 @@ public:
     // else the Engine's.
     [[nodiscard]] static std::shared_ptr<const RequestBasePlanImpl> keyed_base(
         std::shared_ptr<const RequestBasePlanImpl> base, const ResumeState* resume) noexcept;
-    // A cut prompt's source: the root, or a snapshot past its first block (a snapshot inside the first block is keyed
-    // by its tokens alone, which a stock request reads; a cut lane takes and publishes none there).
-    [[nodiscard]] static bool cut_source_allowed(const PreparedPromptData& prompt, std::uint32_t frontier) noexcept {
-        return !prompt.ablation_cut || frontier == 0 || frontier >= runtime::prefix_cache::kBlockTokens;
+    // The gate a binding admits by: a resumed request's own (its probes may have advanced or cut it), else its plan's.
+    [[nodiscard]] static const ablate::RequestGate& keyed_gate(const RequestBasePlanImpl& plan,
+                                                               const ResumeState* resume) noexcept;
+    // Whether a source at `frontier` serves a request with `gate`: a cut request's is the root or past its first block
+    // (a snapshot inside the first block is keyed by its tokens alone, which a stock request reads; a cut lane takes and
+    // publishes none there); an undecided one's lies at or before its next unread user message's end (its stock pass
+    // must compute that column for the probe).
+    [[nodiscard]] static bool ablation_source_allowed(const ablate::RequestGate& gate, std::uint32_t frontier) noexcept {
+        if (gate.cut() && frontier != 0 && frontier < runtime::prefix_cache::kBlockTokens) { return false; }
+        const std::optional<std::uint32_t> limit = gate.limit();
+        return !limit || frontier <= *limit;
+    }
+    // The probe of a prompt pass over [begin, end): the unread user messages' ends inside it, at most kGateProbeColumns
+    // (gate_probe_columns_, from `begin`). Returns the frontier the pass must end at to keep within them (after the
+    // kGateProbeColumns-th end), or none.
+    std::optional<std::uint32_t> ablation_probe(const RequestControl& request, std::uint32_t begin, std::uint32_t end);
+    // Reads the probing pass's `n` captured columns into the request's gate (synchronizing the stream); true: it cut.
+    bool ablation_read(RequestControl& request, std::size_t n);
+    // A probe cut the lane's stock prompt pass: its plan is keyed for the cut and the Engine pauses the lane
+    // (PrefillProgress::ablation_restart); its resume binds by the cut keys and replays to the pass's start.
+    void ablation_restart(std::uint32_t lane, RequestControl& request, std::uint32_t pass_end);
+    std::vector<std::int32_t> gate_probe_columns_;
+    std::vector<std::uint8_t> gate_probe_rows_;
+    std::uint64_t gate_split_passes_ = 0;
+    DiagnosticObserver diagnostics_; // Program::set_diagnostics
+    // A run-time warning for the Engine's observer, or stderr without one.
+    void diagnostic(const std::string& text, DiagnosticLevel level = DiagnosticLevel::Info) const noexcept {
+        try {
+            if (diagnostics_.callback) {
+                diagnostics_.callback(Diagnostic{.level = level, .message = text});
+            } else {
+                std::fprintf(stderr, "[engine] %s\n", text.c_str());
+            }
+        } catch (...) {}
     }
     // Writes the bound sequence's cut byte into its KV table row's entry of io.ablate_lane_on (a no-op without).
     void write_ablation_lane(const SequenceState& state, bool cut);

@@ -308,6 +308,10 @@ struct PrefillProgress {
     // This unit published a snapshot to the prefix cache (a tap; hybrid spec §12.2): a queued request coalesced
     // onto this lane's prefill may now resume from it, so the Engine re-runs admission.
     bool snapshot_published = false;
+    // --dynamic-ablation: the gate cut the request during this unit's stock prompt pass (whose positions are not
+    // reported). The Engine pauses the lane (no preemption) before any other unit of it; the resume binds by the cut's
+    // keys and replays to the pass's start, and the prompt goes on with the cut.
+    bool ablation_restart = false;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<PromptReadout> readout;
@@ -417,6 +421,8 @@ public:
     // --dynamic-ablation's gate reads its user turns by and causal scoring finds the last user message's end by
     // (ScoreOptions::hidden_states_at_last_user_end). Set once, before the first request.
     void set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId tool);
+    // The Engine's observer for the Program's run-time warnings (--dynamic-ablation's); without one they go to stderr.
+    void set_diagnostics(DiagnosticObserver observer);
     // Reservations stay owned by their lane through commit. Failure leaves prior permits intact.
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     void release_units(std::span<const SequenceHandle> sequences) noexcept;

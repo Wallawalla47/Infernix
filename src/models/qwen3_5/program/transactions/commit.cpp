@@ -21,6 +21,8 @@ namespace {
 
 // A released lane's committed state is publishable as an endpoint when no model unit is in flight.
 bool endpoint_consistent(const RequestControl& request, const SequenceState& sequence) noexcept {
+    // A lane the --dynamic-ablation gate cut holds an aborted pass's state past its cursor.
+    if (request.ablation_restart) { return false; }
     return request.lifecycle == Lifecycle::Active || request.lifecycle == Lifecycle::Finishable ||
            (request.lifecycle == Lifecycle::Prefilling && request.prefill &&
             sequence.text_kv_valid == request.prefill->cursor);

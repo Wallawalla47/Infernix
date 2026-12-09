@@ -8,7 +8,13 @@ namespace infernix::models::qwen3_5::detail {
 // A binding activates its lane from cached blocks without waiting for the Host restore it staged
 // (the lane's Device work queues behind it), and a pause only releases the lane: no transaction
 // holds another lane's context.
-bool ProgramImpl::context_blocks(SequenceHandle) const noexcept { return false; }
+// A lane the --dynamic-ablation gate cut waits for the Engine's pause (PrefillProgress::ablation_restart): it takes no
+// unit before.
+bool ProgramImpl::context_blocks(SequenceHandle handle) const noexcept {
+    if (!valid_sequence(handle)) { return false; }
+    const std::uint32_t lane = ContractAccess::lane(handle).value;
+    return lane < max_concurrency && requests[lane].ablation_restart;
+}
 
 ContextProgress ProgramImpl::poll_context(runtime::CancellationFlagView cancellation) {
     if (!context_transaction_) { throw std::logic_error("there is no context operation"); }

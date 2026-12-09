@@ -192,7 +192,7 @@ folder levels deep, reading file headers only:
   why, a sidecar it cannot convert as it stands and never overwrites a file of the new name; a configuration
   still naming a `sidecar.json` is warned about at load. A sidecar with a gate is marked "gated" in the
   **Ablation sidecar** field, where
-  **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next when the
+  **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next when the
   server's `--help` lists it; other models leave it out) lets the gate decide per request whether the cut
   applies; it needs a gated sidecar, and the plan warns when it is on without `--ablate` or with a
   library sidecar that has no gate. The Ablation page's fit starts the plain model without either flag.
@@ -422,7 +422,7 @@ steps:
    600) and the sidecar's name, then **Start the run**. The fitter reads the configuration first and
    refuses one it cannot fit, with its reason, before anything changes. The **Include the refusal gate**
    switch (on by default) has the exported sidecar carry a refusal gate for the server's
-   `--dynamic-ablation on` (Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next; the tool leaves it out on other models); off passes
+   `--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next; the tool leaves it out on other models); off passes
    `--no-gate`. The progress shows a Gate step between the test and the export (about 45 minutes:
    it records the stock model on 480 prompts in five contexts and both thinking forms).
 

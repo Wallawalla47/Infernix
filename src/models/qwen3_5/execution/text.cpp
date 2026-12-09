@@ -195,6 +195,32 @@ void HiddenStateSink::capture_layer(int visit, const Tensor& value, cudaStream_t
     ++(*rows)[static_cast<std::size_t>(layer)];
 }
 
+void GateProbeTap::capture_layer(int layer, const Tensor& value, cudaStream_t stream) {
+    if (dflash != nullptr) { dflash->capture_layer(layer, value, stream); }
+    const auto it = std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer));
+    if (it == layers.end()) { return; }
+    const auto index = static_cast<std::size_t>(it - layers.begin());
+    const auto G     = static_cast<std::int64_t>(layers.size());
+    const auto n     = static_cast<std::int64_t>(columns.size());
+    if (rows == nullptr || rows->size() != layers.size() || out.dtype != DType::BF16 || value.dtype != DType::BF16 ||
+        value.ne[0] != out.ne[0] || out.ne[1] < G * n) {
+        throw std::logic_error("the gate probe does not match the prefill window");
+    }
+    const std::size_t column_bytes = 2ULL * static_cast<std::size_t>(out.ne[0]);
+    for (std::int64_t c = 0; c < n; ++c) {
+        const std::int32_t column = columns[static_cast<std::size_t>(c)];
+        if (column >= window_columns) { break; } // ascending: the rest are a later pass's
+        if (column < 0 || column >= value.ne[1]) {
+            throw std::logic_error("a gate probe column lies outside the prefill window");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(out.data) +
+                                       static_cast<std::size_t>(c * G + static_cast<std::int64_t>(index)) * column_bytes,
+                                   static_cast<const std::byte*>(value.data) + static_cast<std::size_t>(column) * column_bytes,
+                                   column_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    ++(*rows)[index];
+}
+
 void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream_t stream) {
     const auto it = std::find(layers.begin(), layers.end(), layer);
     if (it == layers.end()) { return; }
@@ -1834,7 +1860,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         mtp_proposal_extent_ > static_cast<std::uint32_t>(io_.mtp->draft_tokens.ne[0])) {
         throw std::logic_error("MTP proposal extent exceeds the configured draft window");
     }
-    int t0 = 0;
+    int t0         = 0;
+    bool probe_cut = false; // set_after_layers
     for (; t0 < T;) {
         int len = std::min(chunk, T - t0);
         if (split_rel > 0 && t0 < split_rel && t0 + len > split_rel) { len = split_rel - t0; }
@@ -1981,6 +2008,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 if constexpr (requires { tap.capture_positions(positions, s); }) {
                     tap.capture_positions(positions, s);
                 }
+                // --dynamic-ablation: the gate reads the probe now; a cut ends the pass (set_after_layers).
+                probe_cut = after_layers_ != nullptr && *after_layers_ && (*after_layers_)();
 
                 xf = prefill_hidden_.data != nullptr
                          ? matrix_window(prefill_hidden_, len)
@@ -2009,7 +2038,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 offloaded_experts_->engine->enqueue_route_download(s, len);
             }
 
-            if (is_last) {
+            if (is_last && !probe_cut) {
                 Tensor last_xf = xf.slice(1, len - 1, 1);
                 Tensor logits  = matrix_window(io_.logits, 1);
                 if (execution_schedule_.lossless) {
@@ -2038,7 +2067,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 }
             }
 
-            if (prepare_mtp_prompt) {
+            if (prepare_mtp_prompt && !probe_cut) {
                 const std::uint32_t alignment_tokens =
                     multimodal != nullptr ? static_cast<std::uint32_t>(multimodal->token_ids.size())
                     : text_prefill != nullptr
@@ -2118,7 +2147,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 }
             }
 
-            if (split_rel > 0 && t0 + len == split_rel &&
+            if (split_rel > 0 && t0 + len == split_rel && !probe_cut &&
                 rewrite_checkpoint_hidden_output_ != nullptr) {
                 require_tensor_shape(*rewrite_checkpoint_hidden_output_, DType::BF16,
                                      {dimension(config_.hidden_size), 1},
@@ -2132,7 +2161,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
         if constexpr (requires { tap.consume_prefill_columns(0, len); }) {
             work_.reset();
-            if (pair_rel > 0) {
+            if (probe_cut) {
+                // The cut request appends nothing: its drafter context restarts with it.
+            } else if (pair_rel > 0) {
                 // The drafter's local ring as the columns before the tap leave it goes to the tap's image before
                 // the rest overwrite its oldest positions.
                 tap.consume_prefill_columns(0, pair_rel);
@@ -2160,6 +2191,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                             static_cast<double>(prefill_gpu_timer_->elapsed_ms()) * 1.0e6 + 0.5)});
     }
     work_.reset();
+    if (probe_cut) {
+        return PrefillChunkResult{.processed_tokens = 0, .ablation_cut = true, .timing = timing.finish()};
+    }
     return PrefillChunkResult{.processed_tokens = static_cast<std::uint32_t>(t0),
                               .finalized        = finalize_at_end && t0 == T,
                               .timing           = timing.finish()};
@@ -2480,6 +2514,27 @@ PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData&
     const MultimodalPrefill multimodal{tokens, input.positions, &vision, begin, input.rope_delta};
     return prefill_impl(tokens.subspan(begin, nominal_length), nullptr, &multimodal, sink,
                         finalize_at_end);
+}
+
+PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
+                                              std::uint32_t nominal_length, bool finalize_at_end,
+                                              GateProbeTap& probe) {
+    if (begin >= full_ids.size() || nominal_length == 0 || nominal_length > full_ids.size() - begin) {
+        throw std::invalid_argument("text prefill chunk is outside the prompt");
+    }
+    const TextPrefill text_prefill{full_ids, begin};
+    return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, probe, finalize_at_end);
+}
+
+PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
+                                              std::uint32_t nominal_length, VisionPrefillSession& vision,
+                                              bool finalize_at_end, GateProbeTap& probe) {
+    if (begin >= input.token_ids.size() || nominal_length == 0 || nominal_length > input.token_ids.size() - begin) {
+        throw std::invalid_argument("multimodal prefill chunk is outside the prompt");
+    }
+    const std::span<const int> tokens(input.token_ids);
+    const MultimodalPrefill multimodal{tokens, input.positions, &vision, begin, input.rope_delta};
+    return prefill_impl(tokens.subspan(begin, nominal_length), nullptr, &multimodal, probe, finalize_at_end);
 }
 
 } // namespace infernix::models::qwen3_5::execution

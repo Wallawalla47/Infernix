@@ -208,6 +208,8 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
         state.mtp_draft_count         = 0;
         request.resume_lifecycle      = request.lifecycle;
         request.lifecycle             = Lifecycle::Replaying;
+        request.ablation_replay       = request.ablation_restart; // the cut's restart is this resume
+        request.ablation_restart      = false;
         request.replay_target         = saved.frontier;
         request.replay_cursor         = tx.reuse_frontier;
         state.text_kv_valid           = tx.reuse_frontier;

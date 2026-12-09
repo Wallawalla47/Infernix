@@ -140,6 +140,7 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
         sequence.mtp_draft_count = 0;
         request.lifecycle        = request.resume_lifecycle;
         request.replay.reset();
+        request.ablation_replay = false;
     };
 
     try {
@@ -213,6 +214,7 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
             dflash_prefill_host_ingress};
         context.rope_delta        = sequence.rope_delta; // by name: see PrefillContext
         context.prefill_gpu_timer = &prefill_gpu_timer_;
+        context.ablate_cut_call   = prompt_cut_call(lane); // --dynamic-ablation: the request's own cuts, eagerly
         // A resume from a tap restores Host blocks and state behind per-layer events (hybrid spec §6.5); the first
         // Replay pass waits for each layer's copies as a first prefill pass does. A landed batch yields no events.
         context.take_layer_ready = [this, lane] { return hybrid_take_restore_layers(lane); };
@@ -368,6 +370,10 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
         sequence.tail_hidden_valid = true;
         sequence.mtp_draft_count   = 0;
         request.replay_cursor      = end;
+        // --dynamic-ablation: a cut request's replayed prompt positions are its cut pass's (AblationGateDecision).
+        if (request.ablation_replay && cursor < prompt_tokens) {
+            request.ablation.cut_tokens += std::min(end, prompt_tokens) - cursor;
+        }
 
         const bool complete = end == request.replay_target;
         if (complete) { complete_replay(); }

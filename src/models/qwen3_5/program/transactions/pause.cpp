@@ -28,8 +28,9 @@ bool ProgramImpl::start_pause(SequenceHandle handle, runtime::ExecutionTiming* o
         control.prefill->vision.reset();
     }
     if (control.replay) { control.replay->vision.reset(); }
-    // Before the replay's lifecycle is unwound below: the snapshot is taken at the state's own frontier.
-    hybrid_publish_pause(state, control);
+    // Before the replay's lifecycle is unwound below: the snapshot is taken at the state's own frontier. A lane the
+    // gate cut publishes none: its aborted stock pass moved its state past its cursor (and its resume is keyed apart).
+    if (!control.ablation_restart) { hybrid_publish_pause(state, control); }
     auto saved      = std::make_unique<ResumeStateImpl>();
     saved->frontier = control.lifecycle == Lifecycle::Prefilling  ? control.prefill->cursor
                       : control.lifecycle == Lifecycle::Replaying ? control.replay_target
@@ -95,6 +96,8 @@ std::uint32_t ProgramImpl::pause_replay_tokens(SequenceHandle handle) const noex
     const auto lane               = ContractAccess::lane(handle).value;
     const SequenceState& sequence = sequences[lane];
     const RequestControl& request = requests[lane];
+    // A lane the gate cut keeps nothing of its stock state: its resume replays its whole cursor.
+    if (request.ablation_restart && request.prefill) { return request.prefill->cursor; }
     // The frontier the resume returns to (start_pause's ResumeState).
     const std::uint32_t target = request.lifecycle == Lifecycle::Prefilling && request.prefill ? request.prefill->cursor
                                  : request.lifecycle == Lifecycle::Replaying                   ? request.replay_target

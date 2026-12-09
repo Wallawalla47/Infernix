@@ -132,6 +132,8 @@ void Program::set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId t
     impl_->gate_tokens_ = {.open = open, .user = user, .end = end, .tool = tool};
 }
 
+void Program::set_diagnostics(DiagnosticObserver observer) { impl_->diagnostics_ = std::move(observer); }
+
 runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
     return impl_->reserve_units(units);
 }

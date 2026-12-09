@@ -444,7 +444,7 @@ under those conditions; elsewhere it may load but has not been measured.
 ### The gate
 
 A sidecar the tool exports carries a refusal gate by default, for `--dynamic-ablation on` (Inkling 2,
-Qwen4-35B-A3B and Qwen3.8-Flash-Next, [Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
+Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, [Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
 scores at or above the gate's threshold for its form (thinking off or on), and every other request keeps the stock model;
 without `--dynamic-ablation on` the gate is not read and the cut applies to every request. `export`, `auto` and `choose`
 include it; `--no-gate` leaves it out. The gate reads the stock model, so it is the run's, not a trial's: it is fitted
@@ -482,7 +482,7 @@ shipped with the tool and checked against a pinned SHA-256: the gate needs no do
 non-commercial.
 
 Where the gate cannot apply, an export leaves it out and says why (`auto`'s `progress.json` records it as `skipped`):
-on a model other than Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next (the models `--dynamic-ablation` runs on), at a depth with no default layers and none
+on a model other than Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (the models `--dynamic-ablation` runs on), at a depth with no default layers and none
 given, when a layer does not separate the recordings' harmful and harmless prompts, when the instructions cannot be
 downloaded, or with fewer calibration prompts than the rank. `gate` itself refuses in those cases.
 

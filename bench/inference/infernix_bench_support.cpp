@@ -579,7 +579,7 @@ std::string usage_text(std::string_view program) {
         << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
         << "  --lora <path>              Qwen3.5 dense and Inkling 2: a LoRA adapter applied at runtime (PEFT directory)\n"
         << "  --ablate <path>            an ablation sidecar applied at runtime, every model (.safetensors)\n"
-        << "  --dynamic-ablation on|off  Inkling 2, Qwen4-35B-A3B; a gated sidecar: each prompt stock unless its gate cuts it\n"
+        << "  --dynamic-ablation on|off  Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Flash-Next; a gated sidecar: each prompt stock unless its gate cuts it\n"
         << "  --spec-min-p <p>           MTP (Flash-Next: fixed --draft-tokens only), Flash-Next DFlash2\n"
         << "                             draft-confidence gate 0..1 (default 0: every draft)\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 0)\n"

@@ -80,6 +80,9 @@ struct HiddenStateSink {
 struct PrefillChunkResult {
     std::uint32_t processed_tokens = 0;
     bool finalized                 = false;
+    // --dynamic-ablation (TextContext::set_after_layers): the gate cut the request during this pass, which ended after
+    // its layers (processed_tokens 0; its KV and state past the pass's start are not the request's).
+    bool ablation_cut = false;
     runtime::ExecutionTiming timing;
 };
 
@@ -109,6 +112,41 @@ struct DFlashFeatureSink {
     void capture_positions(const Tensor& source, cudaStream_t stream);
     // The drafter takes the window's columns [first, first + count) (the call's capture covers them all).
     void consume_prefill_columns(std::int32_t first, std::int32_t count);
+};
+
+// --dynamic-ablation's gate probe (docs/ablate.md#dynamic-ablation): the gate's layers' output residuals at a prompt
+// pass's unread user messages' ends, into `out` (BF16 [H, layers x columns], column c * layers + i for the pass's
+// columns[c] and gate layer layers[i]); rows[i] counts layer i's captures. It forwards to the pass's DFlash prefill
+// capture when the drafter runs (`dflash`).
+struct GateProbeTap {
+    static constexpr bool enabled = true;
+    Tensor out;
+    std::span<const std::uint32_t> layers;
+    std::span<const std::int32_t> columns; // the pass's columns (from its first position)
+    std::vector<std::uint8_t>* rows = nullptr;
+    DFlashFeatureSink* dflash       = nullptr;
+    std::int32_t window_columns     = 0; // the pass's window (a Vision chunk may end it before the call's width)
+
+    // The columns this pass captured: the first `captured()` of `columns` (the rest lie past its window, for the next).
+    [[nodiscard]] std::size_t captured() const noexcept {
+        return static_cast<std::size_t>(
+            std::count_if(columns.begin(), columns.end(), [&](std::int32_t c) { return c < window_columns; }));
+    }
+    void begin_window(std::int64_t, std::int32_t columns_in_window) noexcept { window_columns = columns_in_window; }
+    [[nodiscard]] bool reads_layer(int layer) const noexcept {
+        return std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) != layers.end() ||
+               (dflash != nullptr && dflash->reads_layer(layer));
+    }
+    void begin(const Tensor& value) {
+        if (dflash != nullptr) { dflash->begin(value); }
+    }
+    void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
+    void capture_positions(const Tensor& source, cudaStream_t stream) {
+        if (dflash != nullptr) { dflash->capture_positions(source, stream); }
+    }
+    void consume_prefill_columns(std::int32_t first, std::int32_t count) {
+        if (dflash != nullptr) { dflash->consume_prefill_columns(first, count); }
+    }
 };
 
 class VisionPrefillSession;
@@ -198,6 +236,10 @@ public:
 
     // --dynamic-ablation: the cuts this context's calls run (AblateCutCall; Lanes until set).
     void set_ablate_cut_call(AblateCutCall call) noexcept { ablate_cut_call_ = call; }
+    // --dynamic-ablation's decision: called once a probing pass's layers have run (its gate probe captured), before
+    // anything reads its final hidden. True (the gate cut the request): the pass ends there, with no head, sample,
+    // MTP or drafter append, and reports PrefillChunkResult::ablation_cut. Null: none.
+    void set_after_layers(const std::function<bool()>* decide) noexcept { after_layers_ = decide; }
 
     void set_prefill_gpu_timer(CudaEventTimer* timer) noexcept { prefill_gpu_timer_ = timer; }
 
@@ -282,9 +324,18 @@ public:
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
                                                    bool finalize_at_end, HiddenStateSink& sink);
+    [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
+                                                   std::uint32_t begin,
+                                                   std::uint32_t nominal_length,
+                                                   bool finalize_at_end, GateProbeTap& probe);
     [[nodiscard]] PrefillChunkResult
     prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
                   std::uint32_t nominal_length, VisionPrefillSession& vision, bool finalize_at_end);
+    [[nodiscard]] PrefillChunkResult prefill_chunk(const qwen3_5::PreparedPromptData& input,
+                                                   std::uint32_t begin,
+                                                   std::uint32_t nominal_length,
+                                                   VisionPrefillSession& vision,
+                                                   bool finalize_at_end, GateProbeTap& probe);
     [[nodiscard]] PrefillChunkResult prefill_chunk(const qwen3_5::PreparedPromptData& input,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
@@ -448,6 +499,7 @@ private:
     const std::function<void()>* before_first_sample_ = nullptr;
     bool prefill_last_rows_only_ = false;
     AblateCutCall ablate_cut_call_ = AblateCutCall::Lanes;
+    const std::function<bool()>* after_layers_ = nullptr; // set_after_layers
     // This window's run_layers runs its last layer's tail over this many last columns (prefill_impl); 0: all.
     std::int32_t trim_last_columns_ = 0;
     // The last columns the mixers' output projections write (YC-01's last layer); 0: every column.

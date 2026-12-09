@@ -441,7 +441,7 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
         return candidate.filling_blocks != 0 || candidate.frontier >= n ||
                candidate.frontier > maximum_frontier || inside_vision(candidate.frontier, ranges) ||
-               !cut_source_allowed(prompt, candidate.frontier);
+               !ablation_source_allowed(keyed_gate(plan, resume), candidate.frontier);
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     // The shared rules (runtime/prefix_cache/source_policy.h): a resumed request's deepest source
@@ -536,7 +536,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
         prompt.vision_items.empty() ? std::vector<VisionTokenRange>{} : vision_ranges(prompt);
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
         return candidate.filling_blocks != 0 || candidate.frontier >= n ||
-               inside_vision(candidate.frontier, ranges) || !cut_source_allowed(prompt, candidate.frontier);
+               inside_vision(candidate.frontier, ranges) || !ablation_source_allowed(base.impl_->ablation, candidate.frontier);
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     if (!choice.candidate) { return 0U; }
@@ -871,7 +871,7 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
         resume && resume_ledger(*resume).size() > prompt.token_ids.size() ? resume_ledger(*resume)
                                                                          : std::span<const TokenId>(prompt.token_ids);
     const auto n = static_cast<std::uint32_t>(history.size());
-    if (reuse >= n || (resume && reuse > resume->frontier()) || !cut_source_allowed(prompt, reuse)) {
+    if (reuse >= n || (resume && reuse > resume->frontier()) || !ablation_source_allowed(keyed_gate(*keyed, resume), reuse)) {
         return {.source_valid = false};
     }
     pc::PrefixCacheIndex* const cache = hybrid_ ? &hybrid_->index() : nullptr;
@@ -1275,7 +1275,7 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
                                             : std::span<const std::uint32_t>(),
                              exclusions, hybrid_->taps());
     }
-    // --dynamic-ablation: a cut lane takes no snapshot inside its first block (cut_source_allowed).
+    // --dynamic-ablation: a cut lane takes no snapshot inside its first block (ablation_source_allowed).
     if (prompt.ablation_cut) {
         std::erase_if(taps, [](const pc::PlannedTap& tap) { return tap.position < kBlock; });
     }
@@ -1426,7 +1426,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
                 tail_source = own;
             }
         }
-        // A cut lane's snapshot inside its first block would be keyed by its tokens alone (cut_source_allowed).
+        // A cut lane's snapshot inside its first block would be keyed by its tokens alone (ablation_source_allowed).
         const bool publishable = anchored && (tail == 0 || tail_source) && (!lane.ablation_cut || full != 0);
         if (!publishable && !finishing) { return; }
         lane.pending.erase(lane.pending.begin());

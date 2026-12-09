@@ -179,6 +179,14 @@ infernix_add_real_case(infernix_qwen3_5_ablate_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_ablate_real.cpp"
   LIBRARIES infernix_engine infernix::json
   ARGS dense mtp dflash2)
+# --dynamic-ablation on the dense 27B (docs/ablate.md#dynamic-ablation), reproducible route, a synthetic gate split by
+# form: stock requests keep the plain run's bits, cut ones (probed, paused and resumed by the cut's keys, or decided by
+# the table) the always-on sidecar's, beside each other in one decode batch and under each drafter named.
+infernix_add_real_case(infernix_qwen3_5_dynamic_ablation_real_test
+  FAMILY qwen3_5
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_dynamic_ablation_real.cpp"
+  LIBRARIES infernix_engine infernix::json
+  ARGS mtp dflash2)
 infernix_add_real_case(infernix_qwen3_5_ablate_moe_real_test FAMILY qwen3_5 MEMBER ablate ARGS moe mtp dflash)
 # The offloaded artifact's cases (the 122B-A10B, INFERNIX_TEST_OFFLOADED_ARTIFACT) start processes of their own.
 infernix_add_real_case(infernix_qwen3_5_ablate_offloaded_real_test FAMILY qwen3_5 MEMBER ablate
@@ -401,6 +409,7 @@ infernix_add_real_group(infernix_qwen3_5_long_group_real_test FAMILY qwen3_5 CAS
   "speculation_invariance mtp mtp-cut mtp-sampled dflash2 dflash2-ngram dflash2-ngram15 dflash2-ngram16 dflash2-ngram63"
   lossless_generation
   "ablate dense mtp dflash2"
+  "dynamic_ablation mtp dflash2"
   preemption)
 infernix_add_real_group(infernix_qwen3_5_moe_group_real_test FAMILY qwen3_5 CASES
   moe

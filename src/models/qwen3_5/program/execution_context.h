@@ -89,6 +89,11 @@ struct PrefillContext {
     // Causal scoring with ScoreOptions::prompt_hidden_states: the text pass records each layer's output at the sink's
     // position (prefill_text_chunk); null otherwise.
     HiddenStateSink* hidden_states = nullptr;
+    // --dynamic-ablation: a pass holding user messages' ends the gate has not read probes them (prefill_text_chunk and
+    // prefill_multimodal_chunk run `gate_probe`, beside the drafter's capture), then `gate_decide` reads them before the
+    // pass reads its final hidden (TextContext::set_after_layers). Null: no probe.
+    GateProbeTap* gate_probe                = nullptr;
+    const std::function<bool()>* gate_decide = nullptr;
 };
 
 struct OrdinaryBatchContext {

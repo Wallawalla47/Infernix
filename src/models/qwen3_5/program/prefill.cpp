@@ -129,6 +129,13 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
         return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
                                   *state.hidden_states);
     }
+    if (state.gate_probe != nullptr) {
+        std::optional<DFlashFeatureSink> sink;
+        if (state.dflash != nullptr) { sink.emplace(make_dflash_prefill_sink(state)); }
+        state.gate_probe->dflash = sink ? &*sink : nullptr;
+        card.set_after_layers(state.gate_decide);
+        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end, *state.gate_probe);
+    }
     if (state.dflash != nullptr) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
         return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
@@ -207,6 +214,14 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
                                                    : -1);
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
     card.set_offloaded_experts(state.execution.io.offloaded_experts, state.offloaded_call);
+    if (state.gate_probe != nullptr) {
+        std::optional<DFlashFeatureSink> sink;
+        if (state.dflash != nullptr) { sink.emplace(make_dflash_prefill_sink(state)); }
+        state.gate_probe->dflash = sink ? &*sink : nullptr;
+        card.set_after_layers(state.gate_decide);
+        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision, finalize_at_end,
+                                  *state.gate_probe);
+    }
     if (state.dflash != nullptr) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
         return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision,
@@ -453,6 +468,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
     const std::uint64_t taps = hybrid_ ? hybrid_->counters().taps_created : 0U;
     auto progress            = wrap_prefill(lane, advance_prefill_raw(lane, timing));
     progress.snapshot_published = hybrid_ && hybrid_->counters().taps_created != taps;
+    progress.ablation_restart   = requests[lane].ablation_restart;
     if (!progress.complete) { settle_unit(lane); }
     return progress;
 }
@@ -826,6 +842,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) {
         throw std::logic_error("staged prefill step requires an active concurrent request");
     }
+    if (request.ablation_restart) {
+        throw std::logic_error("Qwen3.5: a lane the gate cut runs no prompt pass before the Engine pauses it");
+    }
 
     RequestControl::Prefill& staged = *request.prefill;
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
@@ -984,6 +1003,29 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 if (hybrid_split && (!split_frontier || *hybrid_split < *split_frontier)) {
                     split_frontier = *hybrid_split;
                 }
+                // --dynamic-ablation: the pass probes the user messages' ends inside it the gate has not read (at most
+                // kGateProbeColumns: a pass holding more ends after the last it probes), and the gate reads them before
+                // the pass reads its final hidden (a cut ends it there: ablation_restart).
+                std::uint32_t pass_end = staged.cursor + std::min(remaining, idle_prefill_width);
+                if (split_frontier && *split_frontier > staged.cursor) { pass_end = std::min(pass_end, *split_frontier); }
+                if (const std::optional<std::uint32_t> stop = ablation_probe(request, staged.cursor, pass_end)) {
+                    split_frontier = *stop;
+                    pass_end       = *stop;
+                }
+                execution::GateProbeTap probe;
+                std::function<bool()> decide;
+                schedule_state.gate_probe  = nullptr;
+                schedule_state.gate_decide = nullptr;
+                if (!gate_probe_columns_.empty()) {
+                    gate_probe_rows_.assign(gate_->layers.size(), 0);
+                    probe.out     = *gate_probe_;
+                    probe.layers  = gate_->layers;
+                    probe.columns = gate_probe_columns_;
+                    probe.rows    = &gate_probe_rows_;
+                    decide        = [this, &request, &probe] { return ablation_read(request, probe.captured()); };
+                    schedule_state.gate_probe  = &probe;
+                    schedule_state.gate_decide = &decide;
+                }
                 execution::PrefillChunkResult result;
                 timing.pause();
                 // Offloaded experts: the pass's route (streamed, split) from its expected width, the
@@ -1019,7 +1061,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // QK-02's pair window: a prompt's last pass cut at its exact tap may run whole, writing the tap's
                 // state inside it (PairWindow).
                 PairWindow pair_window(*this, sequence, schedule_state);
-                if (hybrid_split && split_frontier == hybrid_split) {
+                // A probing pass stays cut at the tap: a pair window would run it past the ends it probes.
+                if (hybrid_split && split_frontier == hybrid_split && gate_probe_columns_.empty()) {
                     pair_window.plan(*hybrid_lane, staged, *hybrid_split, remaining, final_candidate, split_frontier);
                 }
                 if (offload) {
@@ -1048,6 +1091,22 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     if (offload) { offload->abandon_pass(offload_call); }
                     throw;
                 }
+                schedule_state.gate_probe  = nullptr;
+                schedule_state.gate_decide = nullptr;
+                if (result.ablation_cut) {
+                    // The gate cut the request: its prompt restarts with the cut (the Engine pauses the lane, whose
+                    // resume binds by the cut's keys and replays to this pass's start). Nothing of the pass is kept.
+                    if (offload) { offload->abandon_pass(offload_call); }
+                    timing.include(result.timing);
+                    timing.resume_post();
+                    ablation_restart(sequence.lane, request, pass_end);
+                    staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
+                    return runtime::PrefillStepResult{
+                        .summary                 = summary,
+                        .processed_prompt_tokens = processed_prompt_tokens,
+                        .timing                  = timing.finish(),
+                    };
+                }
                 if (offload) {
                     // Synchronized: the expert error word, the lane's prompt routes and the cache.
                     offload->end_pass(device.stream, offload_call, ProgramOffload::PassKind::Prompt, sequence.lane,
@@ -1064,9 +1123,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 if (result.processed_tokens == 0 || result.processed_tokens > remaining) {
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
+                if (result.finalized && request.ablation.undecided()) {
+                    throw std::logic_error("Qwen3.5: a prompt sampled before --dynamic-ablation's gate read its user "
+                                           "messages' ends");
+                }
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
+                if (request.ablation.cut()) { request.ablation.cut_tokens += result.processed_tokens; }
                 final_chunk_tokens     = result.processed_tokens;
                 sequence.text_kv_valid = staged.cursor;
                 if (staged.prepare_mtp) { sequence.mtp_kv_valid = staged.cursor; }

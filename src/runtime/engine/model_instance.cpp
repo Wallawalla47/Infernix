@@ -123,6 +123,10 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
+    // The lossless route's passes have no probe: its prompts would never be gated.
+    if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && options.lossless) {
+        throw std::invalid_argument("--dynamic-ablation does not combine with --lossless (docs/ablate.md)");
+    }
     // An automatic context takes all the VRAM the KV pool may have: offloaded experts size their cache from what
     // the fixed allocations leave, so it would starve the expert cache. A Qwen4 start decides by residency
     // (construct_qwen4: resident experts take it, offloaded ones refuse it).
@@ -1837,6 +1841,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         };
         const TokenId open = one("<|im_start|>"), user = one("user"), end = one("<|im_end|>");
         const TokenId tool = one("<tool_response>");
+        instance->program->set_diagnostics(options.diagnostic_observer);
         if (open >= 0 && user >= 0 && end >= 0 && tool >= 0) {
             instance->program->set_turn_tokens(open, user, end, tool);
         } else if (options.dynamic_ablation) {
@@ -1915,6 +1920,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
+    summary.dynamic_ablation = options.dynamic_ablation;
     summary.prefill_signature = signature;
     std::set<std::string> formats;
     for (const auto& weight : instance->model->weight_data()) {

@@ -43,6 +43,8 @@ void ProgramImpl::init_ablation(const SequencePlanImpl& plan) {
     }
     gate_ = &gate;
     gate_probe_host_.emplace(gate_probe_->bytes());
+    gate_probe_columns_.reserve(kGateProbeColumns);
+    gate_probe_rows_.assign(gate.layers.size(), 0);
 }
 
 std::vector<ablate::GateTurn> ProgramImpl::gate_turns(const PreparedPromptData& prompt) const {
@@ -81,6 +83,74 @@ std::shared_ptr<const RequestBasePlanImpl> ProgramImpl::keyed_base(
     std::shared_ptr<const RequestBasePlanImpl> base, const ResumeState* resume) noexcept {
     if (resume != nullptr && resume->impl_ && resume->impl_->control.base) { return resume->impl_->control.base; }
     return base;
+}
+
+const ablate::RequestGate& ProgramImpl::keyed_gate(const RequestBasePlanImpl& plan, const ResumeState* resume) noexcept {
+    return resume != nullptr && resume->impl_ ? resume->impl_->control.ablation : plan.ablation;
+}
+
+std::optional<std::uint32_t> ProgramImpl::ablation_probe(const RequestControl& request, std::uint32_t begin,
+                                                         std::uint32_t end) {
+    gate_probe_columns_.clear();
+    const ablate::RequestGate& g = request.ablation;
+    if (gate_ == nullptr || !g.undecided()) { return std::nullopt; }
+    if (g.turns[g.first].position < begin) {
+        throw std::logic_error("Qwen3.5: a prompt pass starts past a user message's end the gate has not read");
+    }
+    for (std::size_t t = g.first; t < g.turns.size() && g.turns[t].position < end; ++t) {
+        if (gate_probe_columns_.size() == static_cast<std::size_t>(kGateProbeColumns)) {
+            // The pass ends after the kGateProbeColumns-th end: the rest are the next pass's.
+            if (++gate_split_passes_ == 1) {
+                diagnostic("--dynamic-ablation: a prompt pass held more than " + std::to_string(kGateProbeColumns) +
+                               " user messages' ends; it ends after the " + std::to_string(kGateProbeColumns) +
+                               "th (its prompt's passes, and on the default route its bits, then differ from a run "
+                               "without the option)",
+                           DiagnosticLevel::Warning);
+            }
+            return g.turns[t - 1].position + 1U;
+        }
+        gate_probe_columns_.push_back(static_cast<std::int32_t>(g.turns[t].position - begin));
+    }
+    return std::nullopt;
+}
+
+bool ProgramImpl::ablation_read(RequestControl& request, std::size_t n) {
+    if (n == 0) { return false; }
+    const std::size_t H = static_cast<std::size_t>(parameters.model.config().text.hidden_size);
+    const std::size_t G = gate_->layers.size();
+    if (std::any_of(gate_probe_rows_.begin(), gate_probe_rows_.end(), [](std::uint8_t r) { return r != 1; })) {
+        throw std::logic_error("Qwen3.5: the gate probe's layers were not captured once each");
+    }
+    CUDA_CHECK(cudaMemcpyAsync(gate_probe_host_->data(), gate_probe_->data, 2 * H * G * n, cudaMemcpyDeviceToHost,
+                               device.stream));
+    device.synchronize();
+    ablate::RequestGate& g = request.ablation;
+    const auto* all        = static_cast<const std::uint16_t*>(gate_probe_host_->data());
+    for (std::size_t c = 0; c < n && g.undecided(); ++c) {
+        const double score = ablate::gate_score(*gate_, all + c * G * H, static_cast<std::uint32_t>(H));
+        if (!ablate::record_gate_score(g, score, *gate_, gate_table_)) {
+            diagnostic("--dynamic-ablation read a non-finite gate score; the turn counts as below the threshold",
+                       DiagnosticLevel::Warning);
+        }
+    }
+    return g.cut();
+}
+
+void ProgramImpl::ablation_restart(std::uint32_t lane, RequestControl& request, std::uint32_t pass_end) {
+    if (!request.base || !request.base->prompt || !request.prefill || !request.ablation.cut()) {
+        throw std::logic_error("Qwen3.5: a gate probe cut a lane that is not a stock prompt pass");
+    }
+    // The aborted pass advanced the lane's state past its cursor: nothing of it is published on any path (a pause, an
+    // abort before the pause, a recovery). Its resume binds a new hybrid lane state.
+    if (hybrid_ && lane < max_concurrency) { hybrid_lanes_[lane].publish = false; }
+    auto plan       = std::make_shared<RequestBasePlanImpl>(*request.base);
+    plan->prompt    = cut_prompt(*plan->prompt);
+    plan->ablation  = request.ablation;
+    request.base    = std::move(plan);
+    request.prefill->prompt = *request.base->prompt;
+    // The positions the stock pass computed past its reused prefix, the probing pass's among them.
+    request.ablation.stock_tokens = pass_end - std::min(pass_end, request.prefill->base);
+    request.ablation_restart      = true;
 }
 
 void ProgramImpl::write_ablation_lane(const SequenceState& state, bool cut) {
