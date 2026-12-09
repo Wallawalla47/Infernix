@@ -61,8 +61,8 @@ struct ProjectionArgs {
     std::int32_t* x8[3] = {};
     bool x8_encoded     = false;
     // Every output written as its canonical tanh (canon::tanh_c's bits; the loop message gates' forget and gain
-    // activations, GateExitArgs::fg_activated): projections_mma with 16-bit inputs and projections_dmma, BF16 storage,
-    // fp32_out (the forget-gain calls' routes); refused otherwise.
+    // activations, GateExitArgs::fg_activated): projections_dmma with BF16 storage and fp32_out (the forget-gain decode
+    // and verify calls' route); refused otherwise.
     bool tanh_out = false;
 };
 

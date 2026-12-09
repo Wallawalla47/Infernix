@@ -1388,20 +1388,21 @@ Doubling the threads (576 at 4 values each) made the chain 8 % slower.
 
 **The message gates' tanh, in the forget-gain projection (2026-12-09).** A message gate's activations tanh(f) and
 tanh(g) (`canon::tanh_c`, about 50 instructions each) were computed in `gate_exit`, two a value on its 288 threads:
-about half its narrow chain (a cycle-stamped copy at one column: 4,625 cycles, 2,360 without them). The forget-gain
-projection that produces f and g ([4608, 64] a kind, BF16, FP32 outputs) now stores their tanh instead
-(`ProjectionArgs::tanh_out`), spread over its CTAs, and `gate_exit` only blends (`GateExitArgs::fg_activated`).
+about half its narrow chain (a cycle-stamped copy at one column: 4,625 cycles, 2,360 without them). In decode and
+verify calls, the forget-gain projection that produces f and g ([4608, 64] a kind, BF16, FP32 outputs) now stores
+their tanh instead (`ProjectionArgs::tanh_out`), spread over its CTAs, and `gate_exit` only blends
+(`GateExitArgs::fg_activated`). Prompt calls keep the raw route: there the tanh in `projections_mma`'s epilogue cost
+more than it saved in `gate_exit` (below), so it was removed from that kernel.
 
 The tanh is the same function, so the bits are unchanged. The projection's outputs equal `tanh_c` of its plain outputs
-at every decode and prompt width, over both of the tanh's ranges and its saturation. The activated gates match the
+at every decode and verify width, over both of the tanh's ranges and its saturation. The activated gates match the
 raw-fg emulation. A forward pass, the 128- and 1024-column logits-and-pools hashes and DSpark's tokens on two fixtures
 match the build without the change.
 
-`tanh_out` lives only in `projections_mma`'s 16-bit-input epilogue and `projections_dmma`'s store, compiled into their
-BF16-storage instances (fg's routes). The SIMT projections and the Q8 and 8-bit-input instances (the head,
-`--q8-weights`, `--a8-activations`) compile to the same SASS as before and refuse it. A LoRA forget or message term adds
-to the raw f and g after the projection, so a gate that has one keeps the raw route (`gate_outputs` refuses activated
-rows).
+`tanh_out` lives only in `projections_dmma`'s store, compiled into its BF16-storage instances (fg's decode route). The
+other projection kernels, the head's, `--q8-weights`' and `--a8-activations`' among them, compile to the same SASS as
+before and refuse it. A LoRA forget or message term adds to the raw f and g after the projection, so a gate that has
+one keeps the raw route (`gate_outputs` refuses activated rows).
 
 Measured on the RTX 5090 (INT8 pools, context 2048, A/B/B/A against the same build without it):
 
@@ -1410,12 +1411,14 @@ Measured on the RTX 5090 (INT8 pools, context 2048, A/B/B/A against the same bui
 | Captured decode round, 1 / 4 / 8 columns | 4.639 / 7.080 / 8.904 ms | 4.618 / 7.063 / 8.879 ms (−0.46 / −0.24 / −0.28 %) |
 | DSpark verify call, prose / conv | 5.976 / 6.813 ms | 5.955 / 6.794 ms (−0.35 / −0.28 %) |
 | Decode, prose / conv | 238.8 / 333.0 t/s | 239.5 / 333.8 t/s (+0.29 / +0.24 %) |
-| 2048-column prompt call | 87.35 ms | 87.53 ms (+0.2 %; the before build's two runs differ by 0.34 ms) |
 
-In the decode rows, both of the new build's runs beat both of the old build's; the prompt call shows no gain. A round
-saves about 21 µs of the 45 µs the copy puts on `gate_exit`'s tanh: the rest is now spent in the projection's
-epilogue. Basalt's controllers (`ctrl_up_rows` 3.2 µs a launch, `ctrl_blend` 1.2 µs, against `gate_exit`'s 4.1 µs
-before this change) filter by the approximate `tanh.approx`; ours keeps the canonical tanh.
+In every row, both of the new build's runs beat both of the old build's. With the tanh in prompt calls too, a
+2048-column prompt call's message gates took 7.117 / 7.124 → 7.424 / 7.435 ms (+0.31 ms in both runs; the call 87.35
+→ 87.53 ms), so prompt calls keep the raw route: 7.192 / 7.193 → 7.186 / 7.179 ms, the call 87.24 → 87.22 ms. A round
+saves about 21 µs of the 45 µs the copy puts on `gate_exit`'s tanh; the rest is presumably spent in the projection's
+epilogue (not measured kernel by kernel). Basalt's controllers take `ctrl_up_rows` 3.2 µs a launch and `ctrl_blend`
+1.2 µs, against `gate_exit`'s 4.1 µs before this change (not re-measured after it); they filter by the approximate
+`tanh.approx`, ours keeps the canonical tanh.
 
 ---
 

@@ -654,9 +654,9 @@ void run_case(const Case& c, int columns, std::uint32_t seed, bool packed) {
 
 // tanh_out (the message gates' forget and gain as their activations, GateExitArgs::fg_activated): every output exactly
 // canon::tanh_c of the same call's plain FP32 output (an exact transform of the plain route, whose arithmetic the cases
-// above qualify), on the two routes a forget-gain call takes (BF16 storage: projections_mma at a prompt's width,
-// projections_dmma at decode). The weights spread the outputs over tanh's series and exponential ranges and, with the
-// 3e4 entries, its saturation. tanh_refusal: every other use is refused.
+// above qualify), on the route a forget-gain decode or verify call takes (BF16 storage, projections_dmma). The weights
+// spread the outputs over tanh's series and exponential ranges and, with the 3e4 entries, its saturation.
+// tanh_refusal: every other use is refused.
 void run_tanh(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn, const char* label) {
     std::mt19937 gen(seed);
     std::uint16_t* x[3];
@@ -880,17 +880,16 @@ INFERNIX_OP_TEST(inkling2_projections) {
         // sum |w x|, lies inside this criterion, and its narrow and wide kernels give a column's bits alone.
         for (const int columns : {1, 3, 16, 17, 40, 300}) { run_mma(c, columns, seed++, ik::projections, "SIMT"); }
     }
-    // tanh_out on the forget-gain calls' routes: three kinds (the attention gates') and one (the mlp's), at decode and
-    // verify widths (projections_dmma: launches of 16) and prompt widths (projections_mma's tile shapes).
+    // tanh_out on the forget-gain decode and verify calls' route: three kinds (the attention gates') and one (the mlp's),
+    // at decode and verify widths (projections_dmma: launches of 16).
     const Case mlp_fg = {"forget and gain [4608, 64], FP32 out", 64, true, {{4608, 0}}};
     for (const Case* c : {&cases[2], &mlp_fg}) {
-        for (const int columns : {1, 3, 8, 9, 16, 17, 40}) { run_tanh(*c, columns, seed++, ik::projections_dmma, "DMMA"); }
-        for (const int columns : {1, 17, 129, 300, 2048}) { run_tanh(*c, columns, seed++, ik::projections_mma, "MMA "); }
+        for (const int columns : {1, 3, 8, 9, 16, 17, 40, 64}) {
+            run_tanh(*c, columns, seed++, ik::projections_dmma, "DMMA");
+        }
     }
-    tanh_refusal(ik::projections, "projections (any storage)", true, false, false, "projections_mma's and projections_dmma's");
-    tanh_refusal(ik::projections_mma, "projections_mma, BF16 outputs", false, false, false, "needs FP32 outputs");
-    tanh_refusal(ik::projections_mma, "projections_mma, Q8 storage", true, true, false, "BF16 storage");
-    tanh_refusal(ik::projections_mma, "projections_mma, 8-bit inputs", true, false, true, "16-bit inputs");
+    tanh_refusal(ik::projections, "projections (any storage)", true, false, false, "projections_dmma's");
+    tanh_refusal(ik::projections_mma, "projections_mma (any storage)", true, false, false, "projections_dmma's");
     tanh_refusal(ik::projections_dmma, "projections_dmma, BF16 outputs", false, false, false, "needs FP32 outputs");
     tanh_refusal(ik::projections_dmma, "projections_dmma, Q8 storage", true, true, false, "BF16 storage");
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);

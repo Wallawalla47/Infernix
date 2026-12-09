@@ -735,9 +735,10 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         down.k                    = 2 * kH;
         fg.k                      = static_cast<std::int32_t>(rank);
         fg.fp32_out               = true;
-        // The forget and gain rows as their activations (the gates' tanhs spread over the projection's CTAs), unless a
-        // LoRA adds to them after the projection.
-        const bool fg_activated = !(lora_ && lora_->gate_output_terms(layer, 0, 3));
+        // A decode or verify call's forget and gain rows as their activations (the gates' tanhs spread over the
+        // projection's CTAs), unless a LoRA adds to them after the projection. A prompt call keeps them raw: the tanh in
+        // projections_mma's epilogue cost more than gate_exit's (design §12).
+        const bool fg_activated = !prompt_ && !(lora_ && lora_->gate_output_terms(layer, 0, 3));
         fg.tanh_out             = fg_activated;
         for (int k = 0; k < 3; ++k) {
             if (gate_halves) {
@@ -941,7 +942,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         down.k                    = 2 * kH;
         fg.k                      = static_cast<std::int32_t>(c_.loop.message_rank);
         fg.fp32_out               = true;
-        const bool fg_activated   = !(lora_ && lora_->gate_output_terms(layer, 3, 1)); // as the attention gates'
+        const bool fg_activated   = !prompt_ && !(lora_ && lora_->gate_output_terms(layer, 3, 1)); // as attention's
         fg.tanh_out               = fg_activated;
         down.x[0]                 = b_.gate_input;
         fg.x[0]                   = b_.z;

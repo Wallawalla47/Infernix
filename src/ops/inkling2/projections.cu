@@ -357,7 +357,7 @@ void projections(const ProjectionArgs& a, cudaStream_t stream) {
         throw std::invalid_argument("inkling2 projections: 1-8 segments, positive columns, K a multiple of 8");
     }
     if (a.tanh_out) {
-        throw std::invalid_argument("inkling2 projections: tanh_out is projections_mma's and projections_dmma's (BF16 storage)");
+        throw std::invalid_argument("inkling2 projections: tanh_out is projections_dmma's (BF16 storage)");
     }
     std::int32_t widest = 0;
     const ProjectionSegment& lead = a.segments[0];
