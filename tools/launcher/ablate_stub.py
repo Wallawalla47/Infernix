@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -147,14 +148,18 @@ def start_engine(run: Path):
 
 
 def export(out: Path, name: str, trial: int, source: str) -> Path:
-    folder = out / name
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "d.f32.bin").write_bytes(b"\0" * 16)
-    write_json(folder / "sidecar.json", {"format": "ablate-direction-v2", "direction_dtype": "float32",
-                                         "direction_dim": 4, "direction_file": "d.f32.bin", "default_alpha": 0.0,
-                                         "alpha_attn_per_layer": {"1": 1.0 + trial / 10},
-                                         "generation": {"source": source, "notes": f"stub trial {trial}"}})
-    return folder / "sidecar.json"
+    """A sidecar as the real tool exports one: out/<name>.safetensors (docs/ablate.md), a one-row direction of width
+    4 and an attention cut of layer 1."""
+    config = {"alpha_attn_per_layer": {"1": 1.0 + trial / 10},
+              "generation": {"source": source, "notes": f"stub trial {trial}"}}
+    header = {"__metadata__": {"format": "ablate-direction-v3", "config": json.dumps(config)},
+              "direction": {"dtype": "F32", "shape": [1, 4], "data_offsets": [0, 16]}}
+    text = json.dumps(header).encode("utf-8")
+    text += b" " * (-len(text) % 8)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{name}.safetensors"
+    path.write_bytes(struct.pack("<Q", len(text)) + text + struct.pack("<4f", 1.0, 0.0, 0.0, 0.0))
+    return path
 
 
 def gate_of(argv: list[str]) -> dict:

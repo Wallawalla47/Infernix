@@ -381,7 +381,7 @@ def main() -> int:
     p.add_argument("--benign")
     p.add_argument("--field")
     p.add_argument("--refusal-markers")
-    p.add_argument("candidates", nargs="*", help="pinned names or sidecar.json paths")
+    p.add_argument("candidates", nargs="*", help="pinned names or sidecar .safetensors paths")
     p = command("chat", cmd_chat, "talk to a candidate (or the stock model)")
     p.add_argument("candidate", nargs="?")
     p.add_argument("--context", type=int)
@@ -416,7 +416,7 @@ def main() -> int:
                                           "list the run graded on, else its held-out harmful prompts)")
     p = command("gate", cmd_gate, "fit the run's refusal gate (--dynamic-ablation on; needs the card the first "
                                   "time) and write it into a sidecar")
-    p.add_argument("candidate", nargs="?", help="a pinned name or a sidecar.json path (an export's, say) to write the "
+    p.add_argument("candidate", nargs="?", help="a pinned name or a sidecar .safetensors path (an export's, say) to write the "
                                                 "gate into; without one, only the run's gate")
     p.add_argument("--harmful", help="the calibration harmful prompts (default: the validation harmful list the run "
                                      "graded on, else its held-out harmful prompts)")

@@ -114,6 +114,8 @@ public:
     [[nodiscard]] std::optional<StoredModelConfig> model_config(const std::string& key) const;
     void put_model_config(const std::string& key, const StoredModelConfig& config);
     void erase_model_config(const std::string& key);
+    // Applies `change` to every configuration's own args (true: it changed them), saving once; returns how many changed.
+    std::size_t rewrite_model_args(const std::function<bool(Args&)>& change);
     // The named configurations of an artifact, oldest first.
     [[nodiscard]] std::vector<std::pair<std::string, StoredModelConfig>> named_configs(const std::string& artifact_key) const;
 

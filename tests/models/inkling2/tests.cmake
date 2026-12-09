@@ -133,7 +133,7 @@ set_tests_properties(infernix_inkling2_vision_real_test PROPERTIES SKIP_RETURN_C
 # INFERNIX_INKLING2_VISION_ARTIFACT.
 infernix_add_test(infernix_inkling2_engine_vision_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_vision_real.cpp"
-  LIBRARIES infernix_engine infernix_media_decode)
+  LIBRARIES infernix_engine infernix_media_decode infernix::json)
 set_tests_properties(infernix_inkling2_engine_vision_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
   LABELS "gpu;real" TIMEOUT 1800)
 

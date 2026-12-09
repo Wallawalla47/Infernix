@@ -799,7 +799,7 @@ struct EngineOptions {
     std::filesystem::path chat_template_path;
     // Qwen3.8-Flash-Next's per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;
-    // Ablation sidecar, every model (docs/ablate.md): a sidecar.json naming a direction file and
+    // Ablation sidecar, every model (docs/ablate.md): one .safetensors file of a direction and its
     // per-layer alpha tables. Empty (no --ablate): nothing loads, nothing hooks, behavior
     // byte-identical to the standard engine.
     std::filesystem::path ablate_sidecar_path;
@@ -2844,7 +2844,7 @@ struct LoadSummary {
     // EngineOptions::loop_adapter_path: the loop adapter applied, as "<directory>: <passes, layers, ranks>"; empty
     // without one.
     std::string loop_adapter;
-    // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar.json>: <format, direction, lanes cut,
+    // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar file>: <format, direction, lanes cut,
     // provenance>" (the startup log's line); empty without one.
     std::string ablate_sidecar;
     // EngineOptions::dynamic_ablation: the sidecar's cut applies only to the requests its gate sends to it.

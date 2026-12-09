@@ -362,6 +362,16 @@ void Store::erase_model_config(const std::string& key) {
     save(lock);
 }
 
+std::size_t Store::rewrite_model_args(const std::function<bool(Args&)>& change) {
+    std::unique_lock lock(mutex_);
+    std::size_t changed = 0;
+    for (auto& [id, config] : models_) {
+        if (config.args && change(*config.args)) { ++changed; }
+    }
+    if (changed != 0) { save(lock); }
+    return changed;
+}
+
 std::vector<std::pair<std::string, StoredModelConfig>> Store::named_configs(const std::string& artifact_key) const {
     std::lock_guard lock(mutex_);
     std::vector<std::pair<std::string, StoredModelConfig>> out;

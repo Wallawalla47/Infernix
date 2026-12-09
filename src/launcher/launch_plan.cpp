@@ -256,6 +256,11 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
             }
         }
     }
+    if (const std::optional<std::string> sidecar = flag_value(args, "--ablate");
+        sidecar && iequals(path_utf8(utf8_path(*sidecar).extension()), ".json")) {
+        warnings.push_back("--ablate names an old-format sidecar (" + *sidecar +
+                           "): infernix-serve reads .safetensors sidecars; convert it under Models, Ablation sidecars");
+    }
     // Options infernix-serve refuses without another (the NOTES of its --help): named here, before
     // a load fails on them.
     const auto set = [&args](std::string_view flag) {

@@ -303,17 +303,17 @@ export interface LoraAdapter {
   modified: UnixMs;
 }
 
-/** An ablation sidecar (--ablate): a sidecar.json of format ablate-direction-v2 with its direction file beside it.
+/** An ablation sidecar (--ablate): one .safetensors file whose metadata names the format ablate-direction-v3.
  * Sidecars that cut no layer, and the trial sidecars of a tools/ablate run's fit/ folder, are not listed. */
 export interface AblationSidecar {
-  /** 32 hex digits of its sidecar.json's path's SHA-256. */
+  /** 32 hex digits of its file's path's SHA-256. */
   key: string;
-  /** Its folder's name. */
+  /** Its file's stem (a tools/ablate run's sidecar.safetensors: its folder's name). */
   name: string;
-  /** The sidecar.json: what --ablate takes. */
+  /** The .safetensors file: what --ablate takes. */
   path: string;
   dir: string;
-  /** The direction file. */
+  /** The file's size. */
   bytes: number;
   /** The hidden size it was fitted for. */
   direction_dim: number;
@@ -322,7 +322,7 @@ export interface AblationSidecar {
   /** Layers whose attention and MLP lanes it cuts. */
   attn_layers: number;
   mlp_layers: number;
-  /** Its sidecar.json holds a `gate` object, which --dynamic-ablation on needs. */
+  /** It has a gate, which --dynamic-ablation on needs. */
   gated: boolean;
   /** The artifact it was fitted on (32 hex digits), when it says. */
   artifact_id: string | null;
@@ -335,6 +335,33 @@ export interface AblationSidecar {
   /** Of those, the model it was fitted on. */
   fitted_models: string[];
   modified: UnixMs;
+}
+
+/** An old-format ablation sidecar (a folder's sidecar.json, ablate-direction-v2), which infernix-serve no longer
+ * reads: listed so it can be converted (POST old-sidecars/{key}/convert) to its .safetensors file. */
+export interface OldAblationSidecar {
+  /** 32 hex digits of its sidecar.json's path's SHA-256. */
+  key: string;
+  /** Its folder's name. */
+  name: string;
+  /** The sidecar.json. */
+  path: string;
+  dir: string;
+  /** The .safetensors file Convert writes. */
+  target: string;
+  /** Its files together. */
+  bytes: number;
+  /** Why it cannot be converted as it stands, when it cannot. */
+  problem: string | null;
+}
+
+/** POST old-sidecars/{key}/convert: the new file, the renamed sidecar.json (sidecar.v2.json, kept with the old rows
+ * files) and the number of configurations now naming the new file. */
+export interface SidecarConversion {
+  target: string;
+  kept_as: string;
+  configs: number;
+  library: Library;
 }
 
 export interface ModelDir {
@@ -367,6 +394,7 @@ export interface Library {
   ngram_volumes: NgramVolume[];
   adapters: LoraAdapter[];
   sidecars: AblationSidecar[];
+  old_sidecars: OldAblationSidecar[];
   issues: LibraryIssue[];
 }
 
@@ -1287,7 +1315,7 @@ export interface AblationJob {
   progress: AblationProgress | null;
   /** The tool's last lines of output. */
   log: string[];
-  /** The exported sidecar.json (done). */
+  /** The exported sidecar file, <sidecars_dir>/<name>.safetensors (done). */
   exported: string | null;
 }
 

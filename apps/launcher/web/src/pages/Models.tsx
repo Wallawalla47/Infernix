@@ -77,6 +77,8 @@ import type {
   ModelDir,
   ModelFamily,
   NgramVolume,
+  OldAblationSidecar,
+  SidecarConversion,
 } from "@/lib/api-types";
 import {
   configPath,
@@ -604,9 +606,89 @@ function DeleteButton({ label, onClick }: { label: string; onClick: () => void }
   );
 }
 
+/** Old-format sidecars (a folder's sidecar.json) the server no longer reads, each with Convert, and Convert all. */
+function OldSidecars({ old }: { old: OldAblationSidecar[] }) {
+  const convert = useMutation({
+    mutationFn: async (keys: string[]) => {
+      const done: SidecarConversion[] = [];
+      for (const key of keys) done.push(await api.convertOldSidecar(key));
+      return done;
+    },
+    onSuccess: (done) => {
+      const configs = done.reduce((count, item) => count + item.configs, 0);
+      toast.success(
+        done.length === 1
+          ? `Converted to ${done[0].target}`
+          : `Converted ${done.length} sidecars`,
+        {
+          description:
+            (configs > 0 ? `${configs} configuration${configs === 1 ? "" : "s"} now name the new file. ` : "") +
+            "The old sidecar.json is kept as sidecar.v2.json, beside its rows files.",
+        },
+      );
+    },
+  });
+  const ready = old.filter((item) => item.problem === null);
+  if (old.length === 0) return null;
+  return (
+    <div className="mx-4 mb-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1 text-xs">
+          <div className="font-medium text-sm">Old format: convert to use</div>
+          <p className="text-muted-foreground">
+            infernix-serve now reads one .safetensors file a sidecar. Convert writes it beside the old files, with the
+            same direction and gate values, and points your configurations at it.
+          </p>
+        </div>
+        {ready.length > 1 ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={convert.isPending}
+            onClick={() => convert.mutate(ready.map((item) => item.key))}
+          >
+            Convert all
+          </Button>
+        ) : null}
+      </div>
+      <ul className="mt-2 divide-y">
+        {old.map((item) => (
+          <li key={item.key} className="flex items-center gap-3 py-2">
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-medium">{item.name}</div>
+              <Hint label={item.problem ? `${item.path}\n${item.problem}` : `${item.path}\n→ ${item.target}`}>
+                <div className="cursor-default truncate text-xs text-muted-foreground">
+                  {item.problem ? `Cannot convert: ${item.problem}` : item.dir}
+                </div>
+              </Hint>
+            </div>
+            <span className="w-16 text-right text-xs tabular-nums">{formatBytes(item.bytes)}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={item.problem !== null || convert.isPending}
+              onClick={() => convert.mutate([item.key])}
+            >
+              Convert
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function Companions({ library, actions }: { library: Library; actions: Actions }) {
   const { drafters, ngram_volumes: volumes, adapters, sidecars } = library;
-  if (drafters.length === 0 && volumes.length === 0 && adapters.length === 0 && sidecars.length === 0) return null;
+  const old = library.old_sidecars;
+  if (
+    drafters.length === 0 &&
+    volumes.length === 0 &&
+    adapters.length === 0 &&
+    sidecars.length === 0 &&
+    old.length === 0
+  )
+    return null;
   return (
     <section className="flex flex-col gap-3">
       <div>
@@ -765,6 +847,7 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
             </CardDescription>
           </CardHeader>
           <CardContent className="px-0">
+            <OldSidecars old={old} />
             {sidecars.length === 0 ? (
               <div className="px-4 text-sm text-muted-foreground">None found.</div>
             ) : (

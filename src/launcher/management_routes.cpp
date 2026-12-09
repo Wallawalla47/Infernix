@@ -692,7 +692,7 @@ void Launcher::register_disk_routes(const std::string& api) {
                    }));
     server_.Delete(api + R"(/(drafters|ngram|adapters|sidecars)/([0-9a-f]{32}))", admin([this, check_confirm, remove_files](const Request& q, Response& s) {
                        // The files to delete; what a running server would name (an adapter: its folder or its
-                       // weights file; a sidecar: its sidecar.json); the name the user types to confirm.
+                       // weights file; a sidecar: its file); the name the user types to confirm.
                        std::vector<std::filesystem::path> files;
                        std::vector<std::filesystem::path> named_as;
                        std::filesystem::path folder;
@@ -711,8 +711,12 @@ void Launcher::register_disk_routes(const std::string& api) {
                            } else if (kind == "sidecars") {
                                for (const ScannedSidecar& sidecar : library_.sidecars) {
                                    if (sidecar.key != key) { continue; }
-                                   folder    = sidecar.path.parent_path();
-                                   files     = {sidecar.path, sidecar.direction_file};
+                                   // One file; a run's sidecar.safetensors takes its folder's name, and the
+                                   // folder goes with it when nothing else is left in it.
+                                   if (iequals(path_utf8(sidecar.path.filename()), "sidecar.safetensors")) {
+                                       folder = sidecar.path.parent_path();
+                                   }
+                                   files     = {sidecar.path};
                                    named_as  = {sidecar.path};
                                    file_name = sidecar.name;
                                }
@@ -748,6 +752,38 @@ void Launcher::register_disk_routes(const std::string& api) {
                        request_scan();
                        send_json(s, library_json());
                    }));
+    // Converts an old-format sidecar (sidecar.json, ablate-direction-v2) to its .safetensors file, and points every
+    // configuration that names it at the new file.
+    server_.Post(api + R"(/old-sidecars/([0-9a-f]{32})/convert)", admin([this](const Request& q, Response& s) {
+                     std::filesystem::path json;
+                     std::string name;
+                     {
+                         std::lock_guard lock(library_mutex_);
+                         for (const OldSidecar& old : library_.old_sidecars) {
+                             if (old.key == q.matches[1].str()) { json = old.path, name = old.name; }
+                         }
+                     }
+                     if (json.empty()) { throw std::invalid_argument("no such old sidecar in the library"); }
+                     const SidecarConversion done = convert_old_sidecar(json);
+                     const std::size_t repointed = store_.rewrite_model_args([&](Args& args) {
+                         const std::optional<std::string> value = flag_value(args, "--ablate");
+                         std::error_code error;
+                         if (!value || !(iequals(*value, path_utf8(json)) ||
+                                         std::filesystem::equivalent(utf8_path(*value), done.kept_as, error))) {
+                             return false;
+                         }
+                         set_flag(args, "--ablate", path_utf8(done.target));
+                         return true;
+                     });
+                     event("info", "settings",
+                           "Ablation sidecar " + name + " converted to " + path_utf8(done.target) +
+                               (repointed ? "; " + std::to_string(repointed) + " configuration(s) now name it" : ""));
+                     request_scan();
+                     send_json(s, {{"target", path_utf8(done.target)},
+                                   {"kept_as", path_utf8(done.kept_as)},
+                                   {"configs", repointed},
+                                   {"library", library_json()}});
+                 }));
 }
 
 void Launcher::register_key_routes(const std::string& api) {

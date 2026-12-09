@@ -323,12 +323,8 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
         out += ";loop=" + stamp(files.weights) + "|" + stamp(files.config) + "|" + std::to_string(options.loop_passes) +
                "|cd=" + std::to_string(options.loop_cd_omega) + (options.loop_prompt_split ? "|split" : "");
     }
-    // An ablation sidecar changes the residual writes of every layer it cuts: the sidecar and its direction file name
-    // it the same way.
-    if (!options.ablate_sidecar_path.empty()) {
-        out += ";ablate=" + stamp(options.ablate_sidecar_path) + "|" +
-               stamp(artifact::AblateSidecar::direction_path(options.ablate_sidecar_path));
-    }
+    // An ablation sidecar changes the residual writes of every layer it cuts: its one file names it the same way.
+    if (!options.ablate_sidecar_path.empty()) { out += ";ablate=" + stamp(options.ablate_sidecar_path); }
     // --dynamic-ablation: stock requests' state under the plain keys and cut requests' under the cut's, where an
     // always-on cut keeps cut state under the plain keys (the gate's own row and threshold change no cached bits).
     if (options.dynamic_ablation) { out += ";dynamic_ablation"; }

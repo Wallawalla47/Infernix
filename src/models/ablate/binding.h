@@ -16,7 +16,7 @@ namespace infernix::models {
 // the forward reads are the Parameters' (models/ablate/parameters.h). A Model loaded without --ablate holds none, and
 // nothing downstream changes.
 struct AblateSidecarBinding {
-    std::filesystem::path path; // sidecar.json
+    std::filesystem::path path; // the sidecar's .safetensors file
     artifact::AblateSidecar sidecar;
 
     // The startup log's description, after the path: "one shared direction, attn lane 26 layers (22-47), mlp lane

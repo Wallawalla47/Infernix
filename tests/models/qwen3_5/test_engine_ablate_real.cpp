@@ -137,10 +137,6 @@ std::filesystem::path write_sidecar_entries(const std::string& name,
         norm += static_cast<double>(v) * v;
     }
     for (float& v : d) { v = static_cast<float>(v / std::sqrt(norm)); }
-    {
-        std::ofstream out(dir / "d.f32.bin", std::ios::binary);
-        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * sizeof(float)));
-    }
     std::string tables[2];
     for (int lane = 0; lane < 2; ++lane) {
         for (std::uint32_t layer = 0; layer < layers; ++layer) {
@@ -149,11 +145,11 @@ std::filesystem::path write_sidecar_entries(const std::string& name,
             tables[lane] += (tables[lane].empty() ? "\"" : ",\"") + std::to_string(layer) + "\":" + value;
         }
     }
-    std::ofstream(dir / "sidecar.json")
-        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":" << kind.hidden
-        << ",\"direction_file\":\"d.f32.bin\",\"generation\":{\"source\":\"infernix_qwen3_5_ablate_real_test\"},"
-        << "\"alpha_attn_per_layer\":{" << tables[0] << "},\"alpha_mlp_per_layer\":{" << tables[1] << "}}";
-    return dir / "sidecar.json";
+    const nlohmann::json config = nlohmann::json::parse(
+        "{\"generation\":{\"source\":\"infernix_qwen3_5_ablate_real_test\"},\"alpha_attn_per_layer\":{" + tables[0] +
+        "},\"alpha_mlp_per_layer\":{" + tables[1] + "}}");
+    infernix::test::safetensors_writer::write_ablate_sidecar(dir / "sidecar.safetensors", config, d, kind.hidden);
+    return dir / "sidecar.safetensors";
 }
 
 // A copy of the PEFT adapter at `source` with every lora_B zero: rank 16, its A a fixed pattern, the same modules but

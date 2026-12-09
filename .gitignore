@@ -34,8 +34,8 @@ venv/
 *.infernix
 *.infernix.conversion.json
 /models/
-# ...except the ablation sidecars' direction files shipped as examples (a few KB each, docs/ablate.md)
-!/examples/ablate/**/*.bin
+# ...except the ablation sidecars shipped as examples (a few KB each, docs/ablate.md)
+!/examples/ablate/**/*.safetensors
 out/
 
 # Local workspace and transient runtime output

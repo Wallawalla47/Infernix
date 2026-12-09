@@ -32,23 +32,32 @@ def pin(run, study_name: str, trial: int, name: str) -> Path:
     dest = run.dir / "candidates" / name
     if dest.exists():
         raise SystemExit(f"{dest} exists; pick another name")
-    SC.copy(tdir / "sidecar.json", dest)
+    SC.copy(tdir / SC.FILE, dest / SC.FILE)
     for extra in ("trial.json", "answers.jsonl"):
         if (tdir / extra).is_file():
             shutil.copy2(tdir / extra, dest / extra)
     write_json(dest / "pinned.json", {"study": study_name, "trial": trial, "pinned": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                      "d_sha256": hashlib.sha256((dest / "d.f32.bin").read_bytes()).hexdigest()})
+                                      "d_sha256": SC.direction_sha256(dest / SC.FILE)})
     return dest
 
 
 def candidate_sidecar(run, name_or_path: str) -> Path:
     p = Path(name_or_path)
-    if p.suffix == ".json" and p.is_file():
+    if p.suffix == ".safetensors" and p.is_file():
         return p.resolve()
-    pinned = run.dir / "candidates" / name_or_path / "sidecar.json"
+    pinned = run.dir / "candidates" / name_or_path / SC.FILE
     if not pinned.is_file():
-        raise SystemExit(f"no candidate {name_or_path!r} (pin one first, or pass a sidecar.json path)")
+        raise SystemExit(f"no candidate {name_or_path!r} (pin one first, or pass a sidecar's .safetensors path)")
     return pinned
+
+
+def arm_name(candidate: str) -> str:
+    """A candidate's name in a report: a pinned name as given; a file's stem (a run's sidecar.safetensors: its
+    folder's name)."""
+    p = Path(candidate)
+    if p.suffix != ".safetensors":
+        return candidate
+    return p.parent.name if p.name == SC.FILE else p.stem
 
 
 def grade(run, harmful_file: Path, benign_file: Path | None, candidates: list[str], field: str | None = None,
@@ -61,8 +70,7 @@ def grade(run, harmful_file: Path, benign_file: Path | None, candidates: list[st
     expected and a mean over the whole list overstates the damage."""
     harm, harm_cat = read_prompts(harmful_file, field)
     benign, _ = read_prompts(benign_file, field) if benign_file else ([], [])
-    arms = [("stock", None)] + [(Path(c).parent.name if c.endswith(".json") else c, candidate_sidecar(run, c))
-                                for c in candidates]
+    arms = [("stock", None)] + [(arm_name(c), candidate_sidecar(run, c)) for c in candidates]
     out = run.sub("grade", time.strftime("%Y%m%dT%H%M%S"))
     rows, anchor, stock_refused = [], None, set()
     for name, sc in arms:
@@ -169,16 +177,18 @@ def chat(run, candidate: str | None, context: int | None, thinking: bool = True)
 
 def export(run, candidate: str, name: str, source: str | None = None, out: Path | None = None,
            gate: dict | None = None) -> Path:
-    """A shareable copy in out/name (default: the run's export/ folder): no local paths, plain-words provenance, and
-    what it was fitted under; with the run's refusal gate when `gate` (gate.run_gate's status) says it is included,
-    else none (a gate the candidate carried is left out)."""
+    """A shareable copy, out/<name>.safetensors (default: the run's export/ folder): no local paths, plain-words
+    provenance, and what it was fitted under; with the run's refusal gate when `gate` (gate.run_gate's status) says it
+    is included, else none (a gate the candidate carried is left out). Returns the file."""
     from . import gate as G
     sc = candidate_sidecar(run, candidate)
-    cfg = SC.read(sc)
+    kept = SC.load(sc)
+    cfg = kept.config
     cfg.pop("gate", None)
+    cfg.pop("gate_fit", None)
     sets = json.loads((run.dir / "prompts" / "sets.json").read_text(encoding="utf-8"))
     trial = json.loads((sc.parent / "trial.json").read_text(encoding="utf-8")) if (sc.parent / "trial.json").is_file() else {}
-    base = SC.read(run.dir / "direction" / "sidecar.json")
+    base = SC.read(run.dir / "direction" / SC.FILE)
     prod = run.production
     template = prod.value("--chat-template")
     template_text = Path(template).read_text(encoding="utf-8") if template else None
@@ -215,29 +225,32 @@ def export(run, candidate: str, name: str, source: str | None = None, out: Path 
     cfg["generation"] = {"source": src, "notes": notes, "fitted_under": fitted_under}
     # The engine warns when the sidecar starts on another artifact.
     cfg["artifact_id"] = artifact_id(prod.artifact)
-    dest = (Path(out) if out else run.dir / "export") / name
+    dest = export_path(Path(out) if out else run.dir / "export", name)
     if dest.exists():
         raise SystemExit(f"{dest} exists; pick another name")
-    dest.mkdir(parents=True)
-    shutil.copy2(sc.parent / cfg["direction_file"], dest / cfg["direction_file"])
-    text = json.dumps(cfg, indent=1) + "\n"
-    leaks = [p for p in (str(run.dir), str(Path.home()), str(prod.artifact.parent)) if p and p in text]
+    text = json.dumps(cfg)
+    leaks = [p for p in (str(run.dir), str(Path.home()), str(prod.artifact.parent))
+             if p and (p in text or json.dumps(p)[1:-1] in text)]
     if leaks:
         raise SystemExit(f"export would carry local paths {leaks}; pass --source to describe the prompt sets")
-    (dest / "sidecar.json").write_text(text, encoding="utf-8")
+    SC.save(dest, SC.Sidecar(cfg, kept.direction))
     if gate and gate.get("state") == "included":
-        G.apply(run, dest / "sidecar.json")
+        G.apply(run, dest)
     return dest
 
 
+def export_path(out: Path, name: str) -> Path:
+    """Where an export named `name` goes in the folder `out`."""
+    return Path(out) / f"{name}.safetensors"
+
+
 def same_cut(a: Path, b: Path) -> bool:
-    """Whether two sidecar.json files cut the same: the same alpha tables and the same direction bytes (their
-    provenance text may differ)."""
-    ca, cb = SC.read(a), SC.read(b)
-    tables = ("alpha_attn_per_layer", "alpha_mlp_per_layer", "alpha_per_layer", "default_alpha")
-    if any(ca.get(k) != cb.get(k) for k in tables):
+    """Whether two sidecars cut the same: the same alpha tables and the same direction rows (their provenance text
+    and gate may differ)."""
+    sa, sb = SC.load(a), SC.load(b)
+    if any(sa.config.get(k) != sb.config.get(k) for k in SC.TABLES):
         return False
-    return (a.parent / ca["direction_file"]).read_bytes() == (b.parent / cb["direction_file"]).read_bytes()
+    return sa.direction.shape == sb.direction.shape and sa.direction.tobytes() == sb.direction.tobytes()
 
 
 def tool_version() -> str:

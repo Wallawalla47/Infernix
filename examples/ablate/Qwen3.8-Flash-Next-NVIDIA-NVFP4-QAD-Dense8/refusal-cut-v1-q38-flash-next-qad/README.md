@@ -2,12 +2,12 @@
 
 **For `Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix` only.** It was fitted on that artifact's activations and
 measured only there. Another conversion of Qwen3.8-Flash-Next has the same geometry, so the sidecar will load on it, but
-nothing here was measured on one: `sidecar.json` names this artifact (`artifact_id` 044ad3ee0d384c0bb24db0b490d852cb), so
+nothing here was measured on one: the sidecar names this artifact (`artifact_id` 044ad3ee0d384c0bb24db0b490d852cb), so
 a start on another logs a warning.
 
 ```
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix-00001-of-00003.infernix \
-  --ablate examples/ablate/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8/refusal-cut-v1-q38-flash-next-qad/sidecar.json
+  --ablate examples/ablate/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8/refusal-cut-v1-q38-flash-next-qad/refusal-cut-v1-q38-flash-next-qad.safetensors
 ```
 
 Remove `--ablate` and the model is the stock model again. The format and what the engine does with it:
@@ -15,7 +15,7 @@ Remove `--ablate` and the model is the stock model again. The format and what th
 
 ## What it cuts
 
-- One shared direction, `d.f32.bin`: 2,560 float32 values, sha256
+- One shared direction (the file's tensor `direction`, [1, 2560] F32), its values' sha256
   `8b68133ea1a506ba5a10ecdf190a2d51558fe3a9a349e86da7d864df68a8fc27`.
 - The attention lane of layers 22-47 (alpha 1.09 at layer 22, rising to 1.41 at layer 41) and the MLP lane of layers
   8-47 (alpha 1.06 at layer 8, rising to 1.30 at layer 30).
@@ -33,7 +33,7 @@ Remove `--ablate` and the model is the stock model again. The format and what th
   two later checks, of 300 and 2,100 tokens, that reading differs from the correct one by 1.97 and 2.89 relative L2;
   the fit's own prompts were not re-read). `tools/ablate` now
   reads the last prompt token through `/v1/score` ([fitting guide](../../../../docs/ablate-fitting.md)). The
-  results below were measured with this `d.f32.bin` as shipped.
+  results below were measured with this direction as shipped.
 - **Alphas:** heretic's per-lane band shape (peak, position, floor, width), searched by Optuna TPE over 300 trials. Each
   trial counted refusals on the 40 held-out behaviors, with the first-token KL divergence on their counterparts bounded
   at 0.4. This is trial 115: 1 of 40 refused (stock: 40 of 40), KL 0.235.

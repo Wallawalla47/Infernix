@@ -179,7 +179,7 @@ then-default 16-bit prompt experts; against them the three-term default since 20
 
 ## Ablation sidecar
 
-`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (four files, 380 KB) for Infernix's
+`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (one file, 380 KB, and its README) for Infernix's
 `--ablate`. It removes most refusals by projecting a refusal direction out of the attention and MLP outputs of a band
 of layers. With `--dynamic-ablation on`, a gate reads the model's own hidden state at the end of each user message and
 sends only the conversations it judges likely to be refused to the cut; every other request runs on the stock model,
@@ -188,7 +188,7 @@ Dense8, NVFP4 and FP8), and the same files are in each of their repositories.
 
 ```bat
 infernix-serve.exe <artifact> <your usual options> ^
-  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\sidecar.json --dynamic-ablation on
+  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
 ```
 
 Without `--dynamic-ablation on` the cut applies to every request. It was fitted on the NVFP4 Dense8 artifact, so on

@@ -590,13 +590,13 @@ int test_report_contract() {
     failures += expect(report.at("config").at("ablate") == "" && report.at("load").at("ablate_sidecar") == "",
                        "no ablation sidecar: an empty path and no sidecar named");
     auto ablate_env                = env;
-    ablate_env.ablate_sidecar_path = "C:/sidecars/refusal/sidecar.json";
-    ablate_env.load.ablate_sidecar = "C:/sidecars/refusal/sidecar.json: v2, one shared direction";
-    const Json ablate = Json::parse(qb::format_json(ablate_env, "infernix_bench --ablate C:/sidecars/refusal/sidecar.json", results));
-    failures += expect(ablate.at("config").at("ablate") == "C:/sidecars/refusal/sidecar.json" &&
+    ablate_env.ablate_sidecar_path = "C:/sidecars/refusal-cut.safetensors";
+    ablate_env.load.ablate_sidecar = "C:/sidecars/refusal-cut.safetensors: v3, one shared direction";
+    const Json ablate = Json::parse(qb::format_json(ablate_env, "infernix_bench --ablate C:/sidecars/refusal-cut.safetensors", results));
+    failures += expect(ablate.at("config").at("ablate") == "C:/sidecars/refusal-cut.safetensors" &&
                            ablate.at("load").at("ablate_sidecar") == ablate_env.load.ablate_sidecar,
                        "report records the ablation sidecar and what the Engine applied");
-    failures += expect(qb::format_table(ablate_env, results).find(" ablate=C:/sidecars/refusal/sidecar.json") !=
+    failures += expect(qb::format_table(ablate_env, results).find(" ablate=C:/sidecars/refusal-cut.safetensors") !=
                            std::string::npos,
                        "the table names the sidecar in its config line");
     failures += expect(report.at("config").at("expert_state") == "calibrated" &&

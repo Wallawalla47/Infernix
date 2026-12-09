@@ -1714,8 +1714,8 @@ Follows `docs/maintainer/op-development.md`:
 ### 15A.1 Static `--ablate` (reuse)
 
 - **Lanes and geometry.** Lanes `attn` (the attention or GDN block output) and `mlp` (the MoE output) on each of the
-  40 layers, cut before the hyper-connection inject. `direction_dim` 2,048. The sidecar format is
-  `ablate-direction-v2`, unchanged.
+  40 layers, cut before the hyper-connection inject. direction 2,048 wide. The sidecar format is
+  the common one ([docs/ablate.md](../ablate.md#the-sidecar-file)), unchanged.
 - **The cut is fused into the inject today** (`hyper_connection_cut_inject`, `moe_combine_cut_inject`). A cut lane
   removes the direction from what all four streams receive.
 - **Refusals.** Refused with `--lossless`, as everywhere. Drafters are not cut.
@@ -1815,7 +1815,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 12 | N-gram copy proposals incl. `auto` | build `auto` by measurement | `ngram_*_real` |
 | 13 | `--lm-head-draft` | build (Q4 proposal head at K 2,048) | proposal-head test; acceptance unchanged in output |
 | 14 | Decode screen (screened full head), `--screen-heads` | built (written 2026-12-04, measured 2026-12-05): the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (registered on Dense8 since 2026-12-05: greedy decode -1.5 % at one lane and -3 % at eight, the same tokens, model-quality.md §6.7; elsewhere it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Measured against the unscreened heads on Dense8 (above) | `screened_head` op test at both widths; drafting A/B |
-| 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
+| 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, a direction 2,048 wide) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
 | 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | built 2026-12-05 (§15A.3): engine port and `tools/ablate` support; a fitted sidecar with a gate is owed (owner) | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
 | 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | reuse (owner, 2026-12-05): Infernix's parser, as for the other Qwen models; `--tolerant-tool-calls on|off` means what it means there, on for this model by default for now. A port of the release's `qwen4_detector.py` read the calls with `off` from 2026-12-04 (never in a release) and is removed: the release's reading is a parity check, its differences listed (serving.md) | `infernix_qwen4_tool_calls_test`: Infernix's parser (strict, tolerant, constrained) against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |

@@ -274,16 +274,18 @@ commands below download with `hf` (`pip install -U huggingface_hub`).
 
 A refusal-cut sidecar with its gate is in the [Inkling 2 Mini](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix)
 repository and in each of the three [Qwen4-35B-A3B](#qwen4-35b-a3b) repositories. Download its folder, then add
-`--ablate` and `--dynamic-ablation on` to your usual command:
+`--ablate` and `--dynamic-ablation on` to your usual command. Until the next release, those folders hold the earlier
+format (`sidecar.json` with its rows files, as of 2026-12-09), which this `main` no longer reads: convert one with the
+launcher's **Convert** (Models, Ablation sidecars), which writes the `.safetensors` file the commands below name.
 
 ```bat
 hf download wallawalla47/Inkling-2-Mini-Infernix --include "ablation/refusal-cut-v1-inkling2-mini/*" --local-dir .
-infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\sidecar.json --dynamic-ablation on
+infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
 ```
 
 ```bat
 hf download wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix --include "ablation/refusal-cut-v1-qwen4-35b-a3b/*" --local-dir .
-infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix <your usual options> --ablate ablation\refusal-cut-v1-qwen4-35b-a3b\sidecar.json --dynamic-ablation on
+infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix <your usual options> --ablate ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
 ```
 
 In the launcher, pick the sidecar under **Configure → Ablation sidecar** and switch **Dynamic ablation** on. Without

@@ -1,4 +1,11 @@
-"""v2 sidecars: the base direction, one trial's cut, and the export a user shares.
+"""v3 sidecars: the base direction, one trial's cut, and the export a user shares.
+
+A sidecar is one safetensors file (docs/ablate.md#the-sidecar-file): its metadata holds "format" (FORMAT) and
+"config" (one JSON object as text: the alpha tables, the provenance, the gate's parameters and its fit record), its
+tensors are "direction" (F32 [rows, hidden]) and, with a gate, "gate" (F32 [gate layers, hidden]). This module writes
+and reads the container itself (it is an 8-byte little-endian header length, the JSON header, then the tensors'
+bytes), so the tool needs no package beyond numpy for it. Inside a run folder the file is FILE; an export is
+<name>.safetensors.
 
 Band shape (heretic's, per lane): a peak position, a peak weight, a reach and an edge weight; the per-layer alpha
 falls linearly from the peak to the edge weight at `reach` layers away, and is 0 beyond. Two of heretic's rules are
@@ -20,13 +27,16 @@ from __future__ import annotations
 
 import json
 import math
-import shutil
+import os
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-FORMAT = "ablate-direction-v2"
+FORMAT = "ablate-direction-v3"
+FILE = "sidecar.safetensors"   # a sidecar's file inside a run folder (direction/, fit/.../tN/, candidates/NAME/)
+TABLES = ("alpha_attn_per_layer", "alpha_mlp_per_layer", "alpha_per_layer")
 LANES = ("attn", "mlp")
 ALPHA_MAX = 4.0      # the engine's kAlphaMax
 
@@ -134,37 +144,122 @@ def global_direction(rows: np.ndarray, direction_index: float) -> np.ndarray:
     return (v / np.linalg.norm(v)).astype(np.float32)
 
 
+@dataclass
+class Sidecar:
+    """A sidecar's contents: its config (the JSON object), its direction rows and, with a gate, the gate's rows."""
+    config: dict
+    direction: np.ndarray            # float32 [rows, hidden]
+    gate: np.ndarray | None = None   # float32 [gate layers, hidden]
+
+
+MAX_HEADER = 100 << 20   # the safetensors format's cap
+
+
+def _f32_rows(name: str, rows: np.ndarray) -> np.ndarray:
+    rows = np.asarray(rows)
+    if rows.ndim != 2 or rows.shape[0] < 1 or rows.shape[1] < 1:
+        raise ValueError(f"{name}: rows must be a [rows, hidden] array, not shape {rows.shape}")
+    if rows.dtype != np.float32:
+        raise ValueError(f"{name}: rows must be float32, not {rows.dtype}")
+    return np.ascontiguousarray(rows, dtype="<f4")
+
+
+def encode(sc: Sidecar) -> bytes:
+    """The safetensors bytes of a sidecar: the direction's data first, then the gate's."""
+    if (sc.gate is None) != ("gate" not in sc.config):
+        raise ValueError("a gate's rows go with a gate in the config, and only then")
+    metadata = {"format": FORMAT, "config": json.dumps(sc.config, separators=(",", ":"), allow_nan=False)}
+    tensors = [("direction", _f32_rows("direction", sc.direction))]
+    if sc.gate is not None:
+        tensors.append(("gate", _f32_rows("gate", sc.gate)))
+    header: dict = {"__metadata__": metadata}
+    offset = 0
+    for name, rows in tensors:
+        header[name] = {"dtype": "F32", "shape": list(rows.shape), "data_offsets": [offset, offset + rows.nbytes]}
+        offset += rows.nbytes
+    text = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    text += b" " * (-len(text) % 8)   # the format's recommended alignment of the data section
+    return struct.pack("<Q", len(text)) + text + b"".join(rows.tobytes() for _, rows in tensors)
+
+
+def decode(data: bytes, where: str = "sidecar") -> Sidecar:
+    """A sidecar from its file's bytes; SystemExit naming `where` when it is not a v3 sidecar."""
+    def bad(why: str):
+        raise SystemExit(f"{where}: {why}")
+    if len(data) < 8:
+        bad("not a safetensors file (shorter than its header length)")
+    (n,) = struct.unpack("<Q", data[:8])
+    if n == 0 or n > MAX_HEADER or 8 + n > len(data):
+        bad(f"not a safetensors file (header length {n} of a {len(data)}-byte file)")
+    try:
+        header = json.loads(data[8:8 + n].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        bad(f"its safetensors header is not JSON ({e})")
+    meta = header.pop("__metadata__", None) or {}
+    if meta.get("format") != FORMAT:
+        bad(f"format {meta.get('format')!r}; this tool writes and reads {FORMAT} (a .safetensors sidecar)")
+    try:
+        config = json.loads(meta["config"])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        bad("its metadata has no JSON config")
+    body = data[8 + n:]
+    arrays: dict[str, np.ndarray] = {}
+    for name, entry in header.items():
+        if name not in ("direction", "gate"):
+            bad(f"unknown tensor {name!r}")
+        begin, end = entry["data_offsets"]
+        shape = [int(x) for x in entry["shape"]]
+        if entry["dtype"] != "F32" or len(shape) != 2 or not 0 <= begin <= end <= len(body) or \
+                end - begin != shape[0] * shape[1] * 4:
+            bad(f"tensor {name!r} is not F32 [rows, hidden] inside the file")
+        arrays[name] = np.frombuffer(body[begin:end], dtype="<f4").reshape(shape).astype(np.float32)
+    if "direction" not in arrays:
+        bad("no tensor 'direction'")
+    return Sidecar(config, arrays["direction"], arrays.get("gate"))
+
+
+def load(path: Path) -> Sidecar:
+    return decode(Path(path).read_bytes(), str(path))
+
+
+def save(path: Path, sc: Sidecar) -> Path:
+    """Writes `sc` to `path` whole or not at all (a temporary file, then a replace)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(encode(sc))
+    os.replace(tmp, path)
+    return path
+
+
 def read(path: Path) -> dict:
-    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    if cfg.get("format") != FORMAT:
-        raise SystemExit(f"{path}: format {cfg.get('format')!r}; this tool writes and reads {FORMAT}")
-    return cfg
+    """A sidecar's config."""
+    return load(path).config
 
 
 def rows_of(path: Path) -> np.ndarray:
-    """The direction rows a sidecar names, [rows, direction_dim]."""
-    cfg = read(path)
-    d = np.fromfile(Path(path).parent / cfg["direction_file"], dtype=np.float32)
-    return d.reshape(-1, int(cfg["direction_dim"]))
+    """A sidecar's direction rows, [rows, hidden]."""
+    return load(path).direction
+
+
+def direction_sha256(path: Path) -> str:
+    """The SHA-256 of a sidecar's direction rows (their float32 bytes): which direction it cuts along."""
+    import hashlib
+    return hashlib.sha256(rows_of(path).astype("<f4").tobytes()).hexdigest()
 
 
 def write_base(out_dir: Path, rows: np.ndarray, source: str, notes: str) -> Path:
-    """The direction step's output: per-layer unit rows and no cut (default_alpha 0, empty tables)."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rows.astype(np.float32).tofile(out_dir / "d.f32.bin")
-    cfg = {"format": FORMAT, "direction_dtype": "float32", "direction_dim": int(rows.shape[1]),
-           "direction_layout": "per_layer" if rows.shape[0] > 1 else "shared", "direction_file": "d.f32.bin",
-           "default_alpha": 0.0, "alpha_attn_per_layer": {}, "alpha_mlp_per_layer": {},
-           "generation": {"source": source, "notes": notes}}
-    (out_dir / "sidecar.json").write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-    return out_dir / "sidecar.json"
+    """The direction step's output: per-layer unit rows and no cut (empty tables)."""
+    cfg = {"alpha_attn_per_layer": {}, "alpha_mlp_per_layer": {}, "generation": {"source": source, "notes": notes}}
+    return save(Path(out_dir) / FILE, Sidecar(cfg, np.asarray(rows, dtype=np.float32)))
 
 
 def write_trial(base: Path, out_dir: Path, tables: dict[str, dict[str, float | list[float]]],
                 direction: np.ndarray | None, notes: str) -> Path:
     """One candidate: the base's direction (or one global row), the trial's per-lane tables (a value is one alpha, or
     a looped layer's list of one alpha a pass)."""
-    cfg = read(base)
+    sc = load(base)
+    cfg = sc.config
     for field_name, table in tables.items():
         if field_name not in ("alpha_attn_per_layer", "alpha_mlp_per_layer"):
             raise ValueError(field_name)
@@ -173,23 +268,16 @@ def write_trial(base: Path, out_dir: Path, tables: dict[str, dict[str, float | l
             raise ValueError(f"{field_name}: alpha outside [0, {ALPHA_MAX}]")
         cfg[field_name] = {k: [float(a) for a in v] if isinstance(v, list) else float(v) for k, v in table.items()}
     cfg.pop("alpha_per_layer", None)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if direction is None:
-        shutil.copy2(Path(base).parent / cfg["direction_file"], out_dir / cfg["direction_file"])
-    else:
-        row = np.asarray(direction, dtype=np.float32).reshape(-1)
-        if row.size != int(cfg["direction_dim"]) or abs(float(np.linalg.norm(row)) - 1.0) > 1e-3:
-            raise ValueError("a global direction must be one unit row of direction_dim floats")
-        cfg["direction_file"], cfg["direction_layout"] = "d.f32.bin", "shared"
-        row.tofile(out_dir / "d.f32.bin")
+    rows = sc.direction
+    if direction is not None:
+        row = np.asarray(direction, dtype=np.float32).reshape(1, -1)
+        if row.shape[1] != rows.shape[1] or abs(float(np.linalg.norm(row)) - 1.0) > 1e-3:
+            raise ValueError("a global direction must be one unit row of the hidden size")
+        rows = row
     cfg["generation"] = dict(cfg.get("generation") or {}, notes=notes)
-    (out_dir / "sidecar.json").write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-    return out_dir / "sidecar.json"
+    return save(Path(out_dir) / FILE, Sidecar(cfg, rows, sc.gate))
 
 
-def copy(src: Path, dest_dir: Path) -> Path:
-    cfg = read(src)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(Path(src).parent / cfg["direction_file"], dest_dir / cfg["direction_file"])
-    shutil.copy2(src, dest_dir / "sidecar.json")
-    return dest_dir / "sidecar.json"
+def copy(src: Path, dest: Path) -> Path:
+    """Copies the sidecar file `src` to `dest` (a file path)."""
+    return save(dest, load(src))
