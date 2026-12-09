@@ -86,6 +86,10 @@ struct MoeConfig {
     // arithmetic, while decode and verification keep the 16-bit route a16_experts names. False elsewhere: Flash-Next's
     // option runs W4A4 in every call (a16_experts false).
     bool a4_prompts = false;
+    // The W4A4 banks' decode and verification calls run on 16-bit activations (W4A16 over the stored multipliers,
+    // design §16.2.1) while prompt calls keep W4A4: banks that are W4A4 by their checkpoint (a4_native) run with
+    // their default activations, never on the lossless route; opt-in (INFERNIX_TMP_A16_DECODE) until measured.
+    bool a16_decode = false;
     // Every layer stores its shared expert as a one-record NVFP4 bank of the routed bank's layout (NVIDIA's
     // NVFP4-QAD): the routed experts' call runs it as its last job, in the routed bank's arithmetic (load_plan).
     bool shared_bank = false;

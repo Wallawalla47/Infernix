@@ -628,6 +628,18 @@ const THINKING: FormSection = {
     },
     {
       kind: "select",
+      flag: "--tool-loop-guard",
+      label: "Tool-loop guard",
+      help: "When a conversation ends in the same tool call and result (or a cycle of up to 4) 3, 6 or 12 times in a row, then every 24 more, that turn gets a note on the latest tool result, thinking on (unless the request chose) and a presence penalty of at least 1.5.",
+      usage: "Turn on if an agent client sometimes keeps re-running a failing call. Off by default.",
+      options: [
+        { value: "on", label: "on" },
+        { value: "off", label: "off" },
+      ],
+      unsetLabel: "off (default)",
+    },
+    {
+      kind: "select",
       flag: "--tolerant-tool-calls",
       label: "Tolerant tool calls",
       help: "On: recovers complete tool calls cut by a malformed wrapper, a trailing suffix or the output budget, keeps an undeclared name, and returns calls stranded in unclosed thinking. Off: strict all-or-nothing.",

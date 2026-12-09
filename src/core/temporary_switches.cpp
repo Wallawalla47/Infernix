@@ -70,6 +70,10 @@ constexpr Registration kSwitches[] = {
     // TEMPORARY (2026-12-04): =N (2..16), dflash2-rows' rounds take up to N columns instead of 8 (program_impl.h,
     // rows_max_columns): rounds past the narrow decode routes, measured and profiled. Draft-only.
     {"INFERNIX_TMP_ROWS_MAX_COLUMNS", Scope::Qwen4, Kind::Value},
+    // TEMPORARY (2026-12-08, candidates DP-02): =1, Flash-Next's W4A4 banks (NVIDIA's NVFP4 recipes) run decode and
+    // verification on 16-bit activations, prompts on 4-bit (models/qwen4/config.cpp, MoeConfig::a16_decode); the
+    // A/B arm until 16-bit decode is measured at least as fast. Changes the output.
+    {"INFERNIX_TMP_A16_DECODE", Scope::Qwen4, Kind::Flag},
     // Qwen3.5 automatic KV capacity: =<percent> 1..20; idle-wide-prefill may take up to that share of the
     // automatic capacity's pages for its wider prefill buffers and workspace (runtime/engine/model_instance.cpp).
     // Unset: it takes pages only while every lane's full context still fits, so a pool below

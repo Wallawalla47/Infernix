@@ -1070,8 +1070,12 @@ oracle of [§16.3](#163-op-oracles).
 
 K5 produces the normalized x and its quantized form (codes, block scales, outer scale) once per column (L10). K6 runs
 the 128-row FP32 router with the few-row mapping and its weights fetched before the PDL wait, then a one-CTA tail
-(≤ 32 columns, L14): sigmoid, bias, top-8 by rank counts (each candidate counts the scores above it; ties by index:
-exact, no serial arg-max), γ, and per-expert job lists. Padded rows of a graph batch route no expert (L12).
+(≤ 32 columns, L14): sigmoid, bias, top-8, γ, and per-expert job lists. Padded rows of a graph batch route no expert
+(L12). A column's top 8 is a warp's: each lane keeps its experts' keys and sigmoids in registers, and eight rounds of a
+warp arg-max under the selection order (descending key, ties to the lower index) fill the slots in that order, the set
+and slots rank counts give (since 2026-12-09: the tail's rank counts, every expert against all 128 through shared memory
+and the selected logits read again, made it ~3 µs of a ~11 µs launch; the arg-max took route_kernel from 10.85 / 11.44
+to 7.87 / 8.80 µs at two / three columns, bit-identical). `moe_single` keeps rank counts, a thread an expert.
 
 ### 10.3 Narrow routes (decode, verify)
 
@@ -1503,6 +1507,37 @@ fixtures, auto, -r 2, against the skinny route on the same build): `--q8-weights
 conv 304.9 → 305.5 (within ±10). The policy's cost constants (0.12 a verify column, 0.18 a proposal) were re-tuned
 against the same fixtures (0.17 / 0.29 measured, 0.145 / 0.235, 0.22 / 0.29, and a concave 0.14 / 0.30 + 0.15 for the
 first column): none beat them on both routes once the 8-bit head was in, so they stand.
+
+The block's projections (2026-12-09). In rows, a lane of a Q8 `projections_dmma` CTA (16 rows) read each 32-group as
+two 8-byte code loads and two 2-byte scale loads, each touching eight rows' lines, and its 12 groups in flight took
+145-147 registers. So the LSU queue and L1, not DRAM, held the drafter's gate/up at 0.85 TB/s (ncu: 6 CTAs an SM, 1.13
+waves; long-scoreboard stalls 27.9 of 38.5 cycles an issue; 1.67 × the BF16 form's load requests for half its bytes),
+where BF16 storage ran at 1.3-1.5 TB/s. Three changes, the same values in the same MMA slots, so the same bits:
+- Q8 instances are held to 128 registers (`__launch_bounds__` at 16 / Splits CTAs an SM; no spills), which puts
+  gate/up's 1,152 CTAs and q/k/v's 320 CTAs of eight warps in one wave.
+- The codes become BF16 by an int8 → FP32 conversion and a byte permute of the FP32 high halves (exact for an int8,
+  as the round to BF16 was).
+- The block's q/k/v, o, gate/up and down are stored at load in `q8_tiles16` order (`QuantLayout::Q8Tiles16`,
+  `quantize_bf16_q8_g32_tiles16`): per 16-row tile and 32-group, the 512 code bytes in the order the MMA's lanes take
+  them (lane 4g + t holds row g's elements 8t … 8t + 7, then row g + 8's), and the 16 FP16 scales in pairs (rows g
+  and g + 8). A lane takes a group in one 16-byte load and one 32-bit load. The context's k/v (`projections_mma` at a
+  prompt's width) and the Fold keep row order.
+
+The codes and scales are the row quantizer's. The op test checks the tiled planes against the row order byte for byte
+and the tiled decode against its FP64 bound at the block's shapes (1 to 17 columns). DSpark's rounds, accepted and
+drafted counts and decile table matched the earlier build on prose and conv, and the forward test's lines are unchanged.
+Measured (RTX 5090, `infernix_bench` on Basalt's fixtures, seed 1, DSpark auto):
+- Under nsys (prose, 600 tokens, per drafter invocation), the block's 12 launches took 313.3 → 204.1 µs: gate/up
+  57.2 → 29.4, down 25.5 → 18.4, q/k/v 13.3 → 10.8, o 7.8 → 6.9. The register cap alone gave 285.1.
+- Timed (1,200 tokens, old / new / new / old), a round's draft took 1.029 / 1.031 → 0.910 / 0.910 ms on prose and
+  1.095 / 1.096 → 0.973 / 0.974 on conv.
+- Decode went 234.23 / 234.45 → 238.88 / 238.84 tok/s on prose (+1.9 %) and 327.44 / 327.29 → 333.26 / 332.88 on
+  conv (+1.7 %).
+
+An NVFP4 block was ruled out before this. With the BF16 block in place of Q8 (nsys, the same workload) the block cost
+373.5 against 313.3 µs an invocation, which puts an FP4 block's saving at about 32 µs. A screen of FP4-rounded drafter
+matrices drafted slightly fewer accepted tokens a round (2.769 → 2.756 at one row, within the repetitions' spread),
+worth about 37 µs a round, so the saving would not cover it.
 
 ### 13.7 Rounds of several rows
 

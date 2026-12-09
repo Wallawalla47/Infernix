@@ -708,6 +708,70 @@ void test_control_law() {
     require(control.decide(trimmed, pool, frames, 200.0, false).shrink, "an exceeded budget shrinks the pool");
 }
 
+// GitHub #92, points 2 and 3: the law sized in the pools' exact bytes, and the hold after a spilled grow.
+void test_control_law_sizing_and_spill() {
+    VramDemand d;
+    d.graphs      = 20;
+    d.frame_bytes = kRecord;
+    d.max_frames  = 48 * 512 - 1;
+    const std::uint64_t other = 6 * kGiB;
+    const std::uint64_t pool  = (31'419 * kMiB - other - 384 * kMiB) / kChunk * kChunk;
+    const std::uint32_t frames = frames_in(pool);
+    // One pool: `n` frames occupy whole chunks.
+    const auto exact = [](std::uint32_t n) { return (std::uint64_t{n} * kRecord + kChunk - 1) / kChunk * kChunk; };
+
+    // Point 3: a pool whose layers hold uneven shares maps 7 % fewer bytes than its frames at the average frame. The
+    // room covers the sized pool again, so its target is about `frames`: counted in frames that is no growth, and the
+    // pool stayed 7 % short of the room for good.
+    const std::uint64_t mapped = (static_cast<std::uint64_t>(frames) * kRecord * 93 / 100) / kChunk * kChunk;
+    const VramSnapshot room    = wddm(mapped, other);
+    {
+        VramControl average(d, kChunk, pool + other, pool);
+        (void)average.decide(room, mapped, frames, 0.0, true);
+        require(!average.decide(room, mapped, frames, 31.0, true).grow,
+                "the average-frame law grows an uneven pool: this case does not show point 3");
+    }
+    {
+        VramControl sized(d, kChunk, pool + other, pool);
+        sized.set_frame_sizing(exact);
+        const std::uint32_t goal = sized.target(room, mapped);
+        require(exact(goal) >= mapped + 2 * kChunk, "the room is two chunks above the uneven pool");
+        (void)sized.decide(room, mapped, frames, 0.0, true); // starts the delay
+        const auto grown = sized.decide(room, mapped, frames, 31.0, true);
+        require(grown.grow && grown.frames == goal, "sized in bytes, an idle engine grows an uneven pool to the room");
+        require(exact(grown.frames) <= pool, "the grown pool fits the room the readings give");
+        // An even pool at its target: no growth.
+        require(!sized.decide(wddm(exact(goal), other), exact(goal), goal, 62.0, true).grow,
+                "an even pool at its target grows again");
+    }
+
+    // Point 2: a spilled grow holds the target at the pool's bytes until the room rises two chunks above the reading
+    // the grow was decided against; neither decide nor the KV pool's spare (target) sees the held room.
+    {
+        const std::uint64_t small  = pool - 16 * kChunk;
+        const std::uint32_t at     = frames_in(small);
+        const VramSnapshot reading = wddm(small, other);
+        VramControl held(d, kChunk, pool + other, pool);
+        held.set_frame_sizing(exact);
+        (void)held.decide(reading, small, at, 0.0, true);
+        require(held.decide(reading, small, at, 31.0, true).grow, "the room grows the pool");
+        held.note_spill(reading, small); // the grow's chunk read as placed in system memory and went back
+        require(held.spill_held(), "a spill holds growth");
+        require(held.target(reading, small) <= at, "while held the target stays at the pool's frames");
+        for (double t = 32.0; t < 120.0; t += 5.0) {
+            require(!held.decide(reading, small, at, t, true).grow, "a held spill offers the same growth again");
+        }
+        // One chunk more room (another program freed 64 MiB): still held.
+        require(!held.decide(wddm(small, other - kChunk), small, at, 130.0, true).grow, "one chunk more room ends the hold");
+        require(held.spill_held(), "one chunk more room ends the hold");
+        // Two chunks more: the hold ends and the delay starts again.
+        const VramSnapshot freed = wddm(small, other - 2 * kChunk);
+        (void)held.decide(freed, small, at, 140.0, true);
+        require(!held.spill_held(), "two chunks more room keeps the hold");
+        require(held.decide(freed, small, at, 171.0, true).grow, "after the hold the room grows the pool");
+    }
+}
+
 // RT7/RT9, issue #68: a grow maps a chunk only while growth_room, the sizing's own room, covers it. Under WDDM the
 // budget and free memory do not see another process's memory: with a 3 GiB holder in another process the sizing
 // planned as on an empty card, Windows lowered the budget as the card filled, and the grow mapped past it until a
@@ -1071,6 +1135,7 @@ int main() {
         test_sizing();
         test_spill();
         test_control_law();
+        test_control_law_sizing_and_spill();
         test_growth_room();
         test_exclusive_tier();
     } catch (const std::exception& error) {

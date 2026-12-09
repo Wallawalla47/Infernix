@@ -43,6 +43,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.preparation                       = prepared.preparation;
     context.prompt_tokens = static_cast<std::uint32_t>(std::max(prepared.prompt_tokens, 0));
     context.started       = prepared.started;
+    context.tool_loop     = prepared.tool_loop;
     return context;
 }
 

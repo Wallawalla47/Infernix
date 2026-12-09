@@ -1901,7 +1901,10 @@ public:
                                           .csf           = layer.moe.bank->planes.records != nullptr ? layer.moe.bank->csf.host
                                                                                                      : nullptr,
                                           .scales        = layer.moe.bank->scales.data(),
-                                          .ggml          = ggml_format(*layer.moe.bank)});
+                                          .ggml          = ggml_format(*layer.moe.bank),
+                                          .decode_scales = layer.moe.bank->decode_scales.empty()
+                                                               ? nullptr
+                                                               : layer.moe.bank->decode_scales.data()});
             }
             cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
                 std::move(service_layers),
@@ -1919,6 +1922,8 @@ public:
                     .narrow_a16  = cpu_narrow_a16(),
                     .ggml_a8     = cpu_ggml_a8(),
                     .nvfp4_a8    = cpu_narrow_a16() == ops::offloaded_moe::NarrowA16::kA8,
+                    // W4A4 banks' W4A16 decode and verification calls (MoeConfig::a16_decode).
+                    .a16_requests = c_.moe.a16_decode,
                     // The banks' geometry (Flash-Next's, or Qwen4-35B-A3B's with its experts offloaded): the
                     // default, Flash-Next's, made the 35B's smaller records read as an incomplete layer.
                     .shape       = parameters_.layers.front().moe.bank->shape(),
@@ -4151,6 +4156,7 @@ private:
         if (residency_->elastic()) {
             control_.emplace(demand, ExpertResidency::kChunkBytes, now.local_usage, residency_->pool_bytes(),
                              options_.vram_grow_delay_seconds);
+            control_->set_frame_sizing([this](std::uint32_t frames) { return residency_->bytes_for_frames(frames); });
         }
         frames_now_     = residency_->frames();
         pool_now_       = residency_->pool_bytes();
@@ -4450,7 +4456,7 @@ private:
     [[nodiscard]] bool mult_miss_plan() {
         if (!mult_miss_plan_) {
             const auto& bank = *parameters_.layers.front().moe.bank;
-            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank();
+            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank() && !c_.moe.a16_decode;
             if (const auto value = temporary_switches::value("INFERNIX_TMP_MULT_MISS_PLAN")) {
                 if (*value == "off" || *value == "0") {
                     mult_miss_plan_ = false;
@@ -4474,7 +4480,7 @@ private:
         const double link_factor = temporary_switches::number(
             "INFERNIX_TMP_MULT_LINK_FACTOR", runtime::expert_offload::mult_link_factor(link_bytes_per_second_), 0.1, 20.0);
         auto calibrated = runtime::expert_offload::calibrate_mult_cost_params(
-            record_bytes, link_bytes_per_second_, link_factor, cpu_expert_rate(), cpu_column_rate(),
+            record_bytes, link_bytes_per_second_, link_factor, cpu_decode_expert_rate(), cpu_decode_column_rate(),
             static_cast<std::uint16_t>(ch0.max_jobs), static_cast<std::uint16_t>(ch0.max_job_columns));
         // Misses outside pinned RAM (tier mode) keep the divisor plan's cap, for which the tier's ring is sized; the
         // CPU reads them through the tier (HostExpertTier::demand).
@@ -4897,10 +4903,12 @@ public:
         }
         if (!control_) { return; }
         const std::lock_guard<std::mutex> lock(vram_mutex_);
-        const auto d = control_->decide(monitor_->latest(), pool_now_, frames_now_, vram_seconds(), idle);
-        if (d.frames == frames_now_) { return; }
+        const VramSnapshot reading = monitor_->latest();
+        const auto d               = control_->decide(reading, pool_now_, frames_now_, vram_seconds(), idle);
+        if (!d.grow && !d.shrink) { return; } // a grow may keep the count: an uneven pool evened at more bytes
         const std::uint32_t before = frames_now_;
         const auto resized         = residency_->resize(d.frames, device_.stream, *vram_, growth_limit());
+        if (resized.spilled != 0) { control_->note_spill(reading, pool_now_); }
         frames_now_                = resized.frames;
         pool_now_                  = residency_->pool_bytes();
         const VramSnapshot after   = monitor_->refresh();
@@ -8127,6 +8135,10 @@ private:
     // i9-13900K at 6 workers on NVFP4 records).
     double cpu_expert_rate_ = 0.0; // 0 until measured
     double cpu_column_rate_ = 0.0;
+    // Decode and verification misses' own rates where their arithmetic differs from prompt calls'
+    // (split_cpu_rate_classes); 0 until measured, then cpu_decode_*_rate() reads them.
+    double cpu_decode_expert_rate_ = 0.0;
+    double cpu_decode_column_rate_ = 0.0;
     // What an EngineHost's pool files this artifact's records and measurements under: "qwen4_exp:" and the artifact
     // id in hex. The prefix keeps the family's name before the rename to `qwen4`: it is part of the key saved in the
     // `.cpu-rates` file beside the expert state, which a changed prefix would no longer match.
@@ -8141,13 +8153,30 @@ private:
     }
     // One reading (nullopt without expert records in RAM), and the readings until they settle
     // (runtime/expert_offload/placement.h settle_cpu_rates) with their report.
-    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride);
+    // `decode_class`: decode and verification calls' arithmetic where it differs from prompt calls' (else theirs).
+    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride,
+                                                                                        bool decode_class);
+    [[nodiscard]] runtime::expert_offload::SettledCpuRates settle_cpu_rates_for(std::uint64_t record_stride,
+                                                                                bool decode_class);
     void measure_cpu_rate_settled(std::uint64_t record_stride);
+    // Whether decode and verification calls' CPU-served misses take another arithmetic than prompt calls': a W4A4
+    // bank's W4A16 decode (MoeConfig::a16_decode), or 8-bit expert routes in prompt calls alone
+    // (ForwardFastPaths::a8_experts_prompts_only). Each class then has its own rates.
+    [[nodiscard]] bool split_cpu_rate_classes() const noexcept {
+        return c_.moe.a16_decode || options_.fast_paths.a8_experts_prompts_only;
+    }
+    // Prompt calls' rates (the prefill CPU split), and the decode miss split's.
     [[nodiscard]] double cpu_expert_rate() const noexcept {
         return cpu_expert_rate_ > 0.0 ? cpu_expert_rate_ : options_.cpu_split_expert_rate;
     }
     [[nodiscard]] double cpu_column_rate() const noexcept {
         return cpu_column_rate_ > 0.0 ? cpu_column_rate_ : options_.cpu_split_column_rate;
+    }
+    [[nodiscard]] double cpu_decode_expert_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_expert_rate_ > 0.0 ? cpu_decode_expert_rate_ : cpu_expert_rate();
+    }
+    [[nodiscard]] double cpu_decode_column_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_column_rate_ > 0.0 ? cpu_decode_column_rate_ : cpu_column_rate();
     }
 
     // The share of a decode call's misses the PCIe stage keeps, misses / d, from C t (C experts per
@@ -8177,11 +8206,12 @@ private:
         const auto& switches = temporary_switches::offload();
         const auto& bank     = *parameters_.layers.front().moe.bank;
         const auto record    = static_cast<double>(bank.planes.record_stride);
-        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor &&
-            bank.activation == ops::offloaded_moe::ExpertActivation::kA16 && bank.planes.gate_up_format == QType::NVFP4_MUL) {
-            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_expert_rate(), record);
+        const bool a16_decode = bank.activation == ops::offloaded_moe::ExpertActivation::kA16 || c_.moe.a16_decode;
+        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor && a16_decode &&
+            bank.planes.gate_up_format == QType::NVFP4_MUL) {
+            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_decode_expert_rate(), record);
         }
-        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_expert_rate(), record);
+        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_decode_expert_rate(), record);
     }
 
     // The link's share in 256ths of the host-memory misses of decode calls of at least `from` columns, and `from`
@@ -8257,7 +8287,7 @@ private:
         if (options_.cpu_pcie_divisor > 0) { return options_.cpu_pcie_divisor; }
         const double record_seconds =
             static_cast<double>(parameters_.layers.front().moe.bank->planes.record_stride) / link_bytes_per_second_;
-        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_expert_rate() * record_seconds)));
+        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_decode_expert_rate() * record_seconds)));
     }
 
     // Without speculation, a GGUF import's one-column calls (plain decode) take the round's divisor
@@ -9265,10 +9295,23 @@ private:
         }();
         return columns;
     }
-    // The most rows a rows round takes: resident experts rows_max_columns() / 2 (one draft a row at most beyond),
-    // offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many rows keeps the fork route.
+    // Resident experts (Qwen4-35B-A3B Dense8 and the bit-exact artifact) with --draft-tokens auto: rounds of up to six
+    // rows, one draft a row past rows_max_columns() / 2 (the offloaded experts' form), each row count's drafting gated
+    // by its measured cycles (rows_propose: a row count with no prior measures its plain cycle first). Rounds of seven
+    // and eight rows decode plain: drafting them lost on Dense8 even with the gate (2026-12-08, against rounds of at
+    // most four rows, sampled: 0.977 of the speed at seven lanes, 0.938 at eight; six rows 0.999 and 0.998 there,
+    // 1.029 at five lanes). A fixed --draft-tokens, and mtp-rows (its rounds past four rows not measured there), keep
+    // rows_max_columns() / 2.
+    static constexpr std::int32_t kRowsResidentMaxRows = 6;
+    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto,
+    // else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many
+    // rows keeps the fork route.
     static std::int32_t rows_max_rows(const ProgramOptions& o, const DeviceLayout& d) noexcept {
-        if (o.resident_experts) { return rows_max_columns() / 2; }
+        if (o.resident_experts) {
+            // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
+            return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
+                                                              : rows_max_columns() / 2;
+        }
         return std::max(rows_max_columns() / 2,
                         d.fork_columns >= rows_columns(kRowsRowLimit) ? kRowsRowLimit : kRowsOffloadedMaxRows);
     }
@@ -9299,6 +9342,8 @@ private:
         std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
         double gain        = 0.0;                                   // the best drafting width's expected speed-up
         std::uint64_t rounds = 0, gated = 0, plain = 0;            // drafted rounds; gated ones; plain rounds by the gate
+        std::uint64_t gain_rounds = 0;                             // drafted rounds in `gain` (restarts: rows_cost)
+        std::uint64_t measures = 0;                                // proposing rounds while the plain cycle is unmeasured
         std::array<std::uint64_t, kRowsColumnLimit + 1> widths{};  // the widths chosen since the last report
     };
     std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
@@ -9332,12 +9377,27 @@ private:
         mean = n == 0 ? seconds : n < kTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
                                                    : (1.0 - kTimeWeight) * mean + kTimeWeight * seconds;
         n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
+        // A resident row count without a prior priced its rounds on the column guess until its plain cycle was
+        // measured: its speed-up average restarts there, so the gate reads measured costs only. Offloaded experts keep
+        // the gate they were measured with (2026-12-05/06).
+        if (options_.resident_experts && width == 1 && n == kTimeSamples && !rows_prior(rows)) { c.gain_rounds = 0; }
     }
+    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, the measured table).
+    static bool rows_prior(std::int32_t rows) noexcept { return kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0; }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
-    // kRowsProbe-th round.
+    // kRowsProbe-th round. With resident experts a row count with no prior (five and six rows) leaves every
+    // kRowsProbe-th round plain until its plain cycle has kTimeSamples: a plain cycle is measured only on a round that
+    // proposed nothing, so without these the gate never saw one and priced rounds of eight rows on the column guess
+    // (1.45 for two columns a row where Dense8 measured ~1.7: drafted rounds of seven and eight rows ran at 0.95 of
+    // plain, 2026-12-08). Offloaded experts keep the gate they were measured with (2026-12-05/06).
     bool rows_propose(std::int32_t rows) {
         RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        if (options_.auto_draft_length && options_.resident_experts && !rows_prior(rows) &&
+            c.samples[1] < kTimeSamples && c.rounds > 0 && ++c.measures % kRowsProbe == 0) {
+            ++c.plain;
+            return false;
+        }
         if (!options_.auto_draft_length || c.rounds < kRowsGateRounds || c.gain >= kRowsGainFloor) { return true; }
         if (++c.gated % kRowsProbe == 0) { return true; }
         ++c.plain;
@@ -9398,9 +9458,10 @@ private:
         if (most >= 1) {
             const double gain = best_drafting / static_cast<double>(rows);
             // The mean of the first 1 / kRowsGainWeight drafted rounds, then the slow average.
-            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
-            c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.gain_rounds + 1));
+            c.gain              = c.gain_rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
         }
+        ++c.gain_rounds;
         if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         ++c.widths[static_cast<std::size_t>(1 + best)];
         if (c.rounds % kRowsReport == 0) { report_rows(rows); }

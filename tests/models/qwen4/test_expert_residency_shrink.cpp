@@ -1,10 +1,11 @@
-// ExpertResidency::shrink_bytes on an unevenly mapped expert cache (GitHub #92's shape; code review 2026-11-28 CR-04).
-// Synthetic: no model, one GPU with VMM (skips otherwise). Three record strides make three pools; a grow stopped by its
-// growth limit after the first, smallest-stride pool leaves them uneven (that pool at its share of a large total, the
-// others at a small one), so the pools map far fewer bytes than their frames at the average frame. The KV pool's growth
-// took frames from such a cache at the average frame: the residency's even split then shrank the first pool and grew the
-// others into the memory just freed, and the growth found no memory (an idle Engine answered 503). shrink_bytes must
-// unmap at least the bytes asked for and never grow a pool.
+// ExpertResidency's grow and shrink_bytes after a grow that stopped part way (GitHub #92's shape; code review 2026-11-28
+// CR-04). Synthetic: no model, one GPU with VMM (skips otherwise). Three record strides make three pools. A grow used to
+// fill the pools one after another, so a growth limit that stopped it after the first, smallest-stride pool left them
+// uneven (that pool at its share of a large total, the others at a small one): the pools mapped far fewer bytes than
+// their frames at the average frame, the KV pool's growth took frames from such a cache at the average frame, the even
+// split grew the under-share pools into the memory just freed, and the growth found no memory (an idle Engine answered
+// 503). Now the pools rise through even levels together: a stopped grow leaves every pool at one level's share, and the
+// last pool grows too. shrink_bytes must still unmap at least the bytes asked for and never grow a pool.
 
 #include "core/vram_budget.h"
 #include "runtime/expert_offload/expert_residency.h"
@@ -41,9 +42,9 @@ struct Cache {
     std::unique_ptr<ExpertResidency> residency;
 };
 
-// A cache of 100 frames a layer, then a grow towards 511 a layer that its growth limit stops after the first pool:
-// that pool's frames reach their share (one more chunk of 64 MiB), the others keep 100 a layer.
-Cache uneven(cudaStream_t stream, VramBudgetSource& vram) {
+// A cache of 100 frames a layer, then a grow towards 511 a layer that its growth limit stops part way: room for one
+// chunk and a half (the pools filled one after another stopped after the first pool's chunk).
+Cache stopped_grow(cudaStream_t stream, VramBudgetSource& vram, std::uint64_t room_chunks = 1) {
     Cache c;
     const ExpertLayout layout{.layers = kLayers, .experts = kExperts, .top_k = 8};
     c.residency = std::make_unique<ExpertResidency>(layout, std::vector<const std::uint8_t*>(kLayers, c.bank.data()),
@@ -51,10 +52,10 @@ Cache uneven(cudaStream_t stream, VramBudgetSource& vram) {
     if (!c.residency->elastic()) { return c; }
     (void)c.residency->resize(100 * kLayers, stream, vram);
     const std::int64_t room = growth_room(vram.query(), GrowthLimit{});
-    require(room > static_cast<std::int64_t>(512 * kMiB), "the device has room for the test's pools");
-    // One chunk of the first pool fits; the second pool's first chunk does not.
+    require(room > static_cast<std::int64_t>(1024 * kMiB), "the device has room for the test's pools");
+    // `room_chunks` chunks fit; the next does not.
     GrowthLimit limit;
-    limit.reserve = static_cast<std::uint64_t>(room) - (64 + 32) * kMiB;
+    limit.reserve = static_cast<std::uint64_t>(room) - (64 * room_chunks + 32) * kMiB;
     const auto grown = c.residency->resize(511 * kLayers, stream, vram, limit);
     require(grown.short_of_room, "the grow did not stop part way");
     return c;
@@ -74,35 +75,33 @@ int main() {
         auto vram = infernix::open_vram_budget_source(0);
         constexpr std::uint64_t kWant = 256 * kMiB; // the KV pool's growth
 
-        // The defect's mechanism: frames at the average frame, one chunk a pool over (the rule grow_kv and
-        // ExpertOffload::take_frames used), free less than the growth on the uneven cache.
-        {
-            Cache c = uneven(stream, *vram);
+        // A stopped grow leaves the pools even: their frames are what one even split of their count gives (that split's
+        // bytes within a chunk a pool of the bytes mapped). Filled one pool after another, the 1-chunk stop left the first
+        // pool at 1,022 frames and the others at 200 (1,422 frames in 832 MiB, 1,536 MiB as an even split), and the
+        // 6-chunk stop left the 2 MiB pool where it started.
+        for (const std::uint64_t room_chunks : {std::uint64_t{1}, std::uint64_t{6}}) {
+            Cache c = stopped_grow(stream, *vram, room_chunks);
             if (!c.residency->elastic()) {
                 std::printf("SKIP: no VMM on this device\n");
                 return 77;
             }
-            ExpertResidency& r = *c.residency;
-            const std::uint64_t before = r.pool_bytes();
+            ExpertResidency& r     = *c.residency;
+            const std::uint64_t mapped = r.pool_bytes();
+            const std::uint64_t even   = r.bytes_for_frames(r.frames());
+            const std::uint64_t slack  = r.pools() * ExpertResidency::kChunkBytes;
+            std::printf("grow stopped after %llu chunk(s): %u frames in %llu MiB (%llu MiB as an even split)\n",
+                        static_cast<unsigned long long>(room_chunks), r.frames(),
+                        static_cast<unsigned long long>(mapped / kMiB), static_cast<unsigned long long>(even / kMiB));
+            require(r.frames() > 100 * kLayers, "the stopped grow added no frames");
+            require(even <= mapped + slack && mapped <= even + slack, "a stopped grow left the pools uneven");
+            // The frames at the average frame stay near the bytes mapped, so frames taken at the average free them.
             const std::uint64_t at_average = static_cast<std::uint64_t>(r.frames()) * r.frame_bytes();
-            std::printf("uneven cache: %u frames in %llu MiB (%llu MiB at the average frame)\n", r.frames(),
-                        static_cast<unsigned long long>(before / kMiB), static_cast<unsigned long long>(at_average / kMiB));
-            require(at_average > before + 3 * 64 * kMiB, "the cache is not uneven beyond the old rule's margin");
-            const auto give = static_cast<std::uint32_t>((kWant + r.pools() * ExpertResidency::kChunkBytes +
-                                                          r.frame_bytes() - 1) / r.frame_bytes());
-            (void)r.resize(r.frames() - give, stream, *vram);
-            const std::uint64_t after = r.pool_bytes();
-            const std::int64_t freed  = static_cast<std::int64_t>(before) - static_cast<std::int64_t>(after);
-            std::printf("the average-frame rule: gave %u frames, the pools unmapped %lld MiB of the %llu MiB needed\n", give,
-                        static_cast<long long>(freed / static_cast<std::int64_t>(kMiB)),
-                        static_cast<unsigned long long>(kWant / kMiB));
-            require(freed < static_cast<std::int64_t>(kWant),
-                    "the average-frame rule freed the growth: this cache does not reproduce the defect");
+            require(at_average <= mapped + slack, "a stopped grow left more frames than its bytes hold");
         }
 
-        // shrink_bytes on the same uneven cache: at least the growth unmapped, and no pool grew.
+        // shrink_bytes after a stopped grow: at least the growth unmapped, and no pool grew.
         {
-            Cache c = uneven(stream, *vram);
+            Cache c = stopped_grow(stream, *vram, 6);
             ExpertResidency& r = *c.residency;
             const std::uint64_t before = r.pool_bytes();
             const std::uint32_t frames = r.frames();

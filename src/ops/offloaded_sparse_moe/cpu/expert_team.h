@@ -47,6 +47,9 @@ struct CpuExpertJob {
     // A job of a call on the 8-bit activation route (MissRequest::a8): a GGUF job takes ggml_expert.h's a8
     // functions, an NVFP4 W4A16 job (activation kA16) w4a8_expert.h's. Every job of a round has the same value.
     bool a8   = false;
+    // A W4A4 team's (Options::a16_jobs) job on 16-bit activations (MissRequest::a16): the exact W4A16 route over
+    // `scales` (the stored multipliers). Every job of a round has the same value.
+    bool a16  = false;
     int ncols = 0;                          // 1..kMaxColumns
     const std::uint16_t* x[kMaxColumns]{};  // BF16 [H] per column (H: the team's shape.hidden)
     std::uint16_t* y[kMaxColumns]{};        // BF16 [H] per column
@@ -80,6 +83,9 @@ public:
         // NVFP4 W4A16 jobs may take the 8-bit activation route (CpuExpertJob::a8; w4a8_expert.h; needs
         // activation kA16).
         bool nvfp4_a8 = false;
+        // A W4A4 team (activation kA4) whose jobs may also take the exact W4A16 route (CpuExpertJob::a16; Qwen4Exp's
+        // MoeConfig::a16_decode): both arithmetics' buffers.
+        bool a16_jobs = false;
         // Every job's expert geometry: Flash-Next's for every bank, or another registered one
         // (w4a4_expert.h) for NVFP4 A16 banks and an fp8_shape one for block-FP8 banks (ggml).
         ExpertShape shape = kFlashNextShape;
@@ -134,8 +140,9 @@ private:
     std::vector<canon::A4Block> x_gate_; // [job][col][kGateUpBlocks]
     std::vector<canon::A4Block> x_up_;
     std::vector<canon::A4Block> h_; // [job][col][kHBlocks], shared between the phases
-    std::vector<canon::A16Block> x16_; // A16 jobs: [job][col][shape_.gate_up_blocks()]
-    std::vector<canon::A16Block> h16_; // A16 jobs: [job][col][shape_.h_blocks()]
+    std::vector<A16CpuBlock> x16_; // A16 jobs: [job][col][shape_.gate_up_blocks()]
+    std::vector<A16CpuBlock> h16_; // A16 jobs: [job][col][shape_.h_blocks()]
+    std::vector<std::uint8_t> x16n_, h16n_; // their narrow flags, indexed as x16_ / h16_
     std::vector<std::uint16_t> hv_;    // A16 jobs: BF16 h [job][col][shape_.intermediate]
     std::vector<int> x_exp_, h_exp_;   // A16 jobs: column exponents [job][col]
     // Two-term A4 jobs (narrow_a16 kA4Residual): x and h terms [job][col][term][blocks] and row
@@ -152,6 +159,7 @@ private:
     std::vector<CpuA8Slice> xa_, ha_;   // ggml jobs on the 8-bit route: the same shapes
     ExpertActivation activation_;
     bool ggml_ = false;
+    bool a16_jobs_ = false; // Options::a16_jobs
     std::span<const CpuExpertJob> jobs_;
     CpuExpertHeartbeat heartbeat_;
     // GGUF rounds, per job: x items not yet done, units not yet done, and whether its h is ready (reset by run()).

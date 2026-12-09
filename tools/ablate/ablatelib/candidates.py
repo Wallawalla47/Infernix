@@ -198,7 +198,9 @@ def export(run, candidate: str, name: str, source: str | None = None, out: Path 
                                                           "--fast-path", "--no-fast-path", "--rope-yarn-factor",
                                                           "--logits-dtype", "--expert-tail-skip",
                                                           "--use-original-int8-prefill-kernel",
-                                                          "--use-original-nvfp4-prefill-kernel")]
+                                                          "--use-original-nvfp4-prefill-kernel",
+                                                          "--loop-adapter", "--loop-passes",
+                                                          "--loop-default-passes", "--loop-cd-omega", "--loop-prompt-split")]
     src = source or (f"{sets['source']['harmful']['name']} against {sets['source']['harmless']['name']}; "
                      f"{base['generation']['notes'].removeprefix('direction: ')}")
     pinned = (json.loads((sc.parent / "pinned.json").read_text(encoding="utf-8"))

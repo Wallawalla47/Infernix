@@ -6,6 +6,7 @@
 #include "core/host_memory.h"
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
+#include "core/temporary_switches.h"
 
 #include "core/vmm_arena.h"
 #include "core/vram_budget.h"
@@ -1260,17 +1261,27 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
 
     program_options.vram_in_use_before_load = before.device_total - std::min(before.device_total, before.device_free);
-    // Routed experts that are W4A4 by their checkpoint, run here with 16-bit activations (--a16-activations) or on
-    // the 8-bit route (--a8-activations): the default follows NVIDIA's specification, so the launch says so.
+    // Routed experts that are W4A4 by their checkpoint: under --a16-activations or --a8-activations they run as 16-bit
+    // banks, whose decode and verification calls take 16-bit activations (--a8-activations changes prompts only:
+    // owner, 2026-12-05); with neither, prompts keep NVIDIA's 4-bit specification and decode keeps it too unless
+    // MoeConfig::a16_decode (candidates DP-02, opt-in until measured). The launch says which.
     if (const auto& moe = instance->model->config().text.moe; moe.a4_native && moe.a16_experts) {
+        // TEMPORARY (candidates DP-02): under INFERNIX_TMP_A16_DECODE --a8-activations' 8-bit route runs in prompt
+        // calls alone (ForwardFastPaths::a8_experts_prompts_only).
+        const bool a8_prompts_only = options.a8_activations && temporary_switches::flag("INFERNIX_TMP_A16_DECODE");
         report(options, DiagnosticLevel::Warning,
                std::string(options.a8_activations ? "--a8-activations" : "--a16-activations") +
                    ": this artifact's routed experts are NVIDIA's W4A4 NVFP4, which the checkpoint specifies with "
                    "4-bit activations at NVIDIA's calibrated scales; they now run with " +
                    (options.a8_activations ? "8-bit" : "16-bit") +
-                   " activations instead, which changes the output and reads long prompts more slowly. The default "
+                   (a8_prompts_only ? " activations in prompt calls (16-bit in decode and verification)" : " activations") +
+                   " instead, which changes the output and reads long prompts more slowly. The default "
                    "4-bit route follows NVIDIA's specification, is faster on prompts and is the recommended "
                    "configuration");
+    } else if (moe.a16_decode) {
+        report(options, DiagnosticLevel::Info,
+               "this artifact's routed experts are NVIDIA's W4A4 NVFP4: prompts run them with the checkpoint's 4-bit "
+               "activations, decode and verification with 16-bit activations (W4A16 over the stored multipliers)");
     }
     // --a8-activations: the 8-bit activation routes (applied before the plan), in decode and verification calls and in
     // prefill calls. Every other call keeps its route.
@@ -1429,6 +1440,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
+        // W4A4 banks' decode on 16-bit activations (MoeConfig::a16_decode) changes the state decode writes.
+        if (instance->model->config().text.moe.a16_decode) { signature += ";decode_experts=a16"; }
         // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: expert-a4-residual-3's three A4 terms by default,
         // the BF16 prompt route under --reproducible or --a16-activations, two A4 terms under --a8-activations; its FP8
         // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the

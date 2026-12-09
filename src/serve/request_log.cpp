@@ -274,7 +274,11 @@ Json request_json(const RequestLogContext& context) {
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
                 {"reasoning_missing", reasoning_counts_json(context.reasoning, false)},
                 {"reasoning_restored", reasoning_counts_json(context.reasoning, true)},
-                {"sampling", sampler_json(context.sampling)}};
+                {"sampling", sampler_json(context.sampling)},
+                {"tool_loop_guard", context.tool_loop.repeats == 0
+                                        ? Json(nullptr)
+                                        : Json{{"period", context.tool_loop.period},
+                                               {"repeats", context.tool_loop.repeats}}}};
 }
 
 Json preparation_json(const RequestLogContext& context) {
@@ -554,6 +558,7 @@ std::string format_server_start_json(
               options.max_thinking_budget ? Json(*options.max_thinking_budget) : Json(nullptr)},
              {"thinking_answer_room", options.thinking_answer_room},
              {"reasoning_loop", reasoning_loop_name(options.reasoning_loop)},
+             {"tool_loop_guard", options.tool_loop_guard},
              {"default_preserve_thinking",
               options.preserve_thinking ? Json(*options.preserve_thinking) : Json(nullptr)},
              {"claude_code_prompt",

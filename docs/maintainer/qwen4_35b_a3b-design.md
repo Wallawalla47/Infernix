@@ -409,7 +409,17 @@ Outside Phase A:
     against the engine before; the narrow calls measured without the fork; the eight-lane staging gain not
     explained; the final build untimed, its default checked to reproduce the timed arms' rounds and accepted drafts
     at seven and eight lanes) are in [Drafting](../qwen4-35b-a3b.md#drafting); greedy rounds of eight rows part from
-    plain decoding on 14 of 16 segments ([Routes](../qwen4-35b-a3b.md#routes-and-precision)). Resident experts keep rounds within 8 columns.
+    plain decoding on 14 of 16 segments ([Routes](../qwen4-35b-a3b.md#routes-and-precision)). Resident experts with
+    DFlash2 and `--draft-tokens auto` take rounds of five and six rows at one draft a row since 2026-12-08
+    (`kRowsResidentMaxRows`; 10 and 12 columns, the experts on their exact route: the narrow kernels, then the limb
+    route, the same bits; the dense projections on the Exact route, whose 8-bit fast paths take prompt calls only).
+    A row count without a measured prior (five to eight rows) leaves every 8th round plain until it has its own plain
+    cycles (`rows_propose`), and its gain average restarts then (`RowsCycles::gain_rounds`), so the prior's guess does
+    not price drafting for good. Dense8, sampled: five lanes +2.9 %, six level, seven and eight level; rounds of seven
+    and eight rows drafting lost (0.977 and 0.938) although they drafted about as much as before the gate, so they
+    decode plain; the bit-exact artifact's +2.0 % and +2.7 % at seven and eight lanes with eight rows are given up for
+    one ceiling ([Drafting](../qwen4-35b-a3b.md#drafting)). A fixed `--draft-tokens` and mtp-rows keep rounds within
+    8 columns.
 - BF16 experts on the offloaded Program would need BF16 expert kernels at 2048/512; not planned. The NVIDIA NVFP4
   artifact would follow if NVIDIA publishes one.
 

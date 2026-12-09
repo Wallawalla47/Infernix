@@ -546,8 +546,11 @@ The resume entries (`infernix_qwen3_5_resume_cold_real_test` and
 drafter, then compare the continuation resumed from the prefix cache with a cold run: on the
 reproducible route the tokens and the teacher-forced log-probabilities of the 16 tokens past the
 decoded text are bit-identical; on the default route, which resumes from the decode-computed
-endpoint, the mean log-probability difference stays within max(0.5, 4 x) (Qwen3.5) or max(0.1, 4 x)
-(Qwen4) that of a resume from a prefill-made state. A stale state measured 3.99; the NVFP4 27B's
+endpoint, Qwen3.5's mean log-probability difference stays within max(0.5, 4 x) that of a resume from a
+prefill-made state, and Qwen4's resumed continuation is no less accurate than the cold one: against the lossless
+route (the exact model, one scoring call over the same tokens), its mean |error| is within max(1.5 x, 0.05) of the
+cold one's, both printed. Comparing resumed with cold directly measured the route's own distance from the exact model
+on Flash-Next NVIDIA Dense8 (0.173 apart, 0.105 and 0.165 from exact; model-quality.md, 2026-12-09). A stale state measured 3.99; the NVFP4 27B's
 decode-computed states differ from prefill-made ones by up to 0.185 over ten texts, since its prompt path
 takes 4-bit activations and its decode path 16 (the test's comment has the measurements). The Qwen4 DFlash2 entry
 runs only with `INFERNIX_QWEN4_DFLASH2`, and reports a skip without it: each Flash-Next test with a DFlash2 case

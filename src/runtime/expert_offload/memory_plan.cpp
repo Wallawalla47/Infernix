@@ -302,12 +302,45 @@ std::int64_t VramControl::frame_bytes(const VramSnapshot& snapshot, std::uint64_
     return growth_room(snapshot, growth_limit(snapshot, pool_bytes)) + static_cast<std::int64_t>(pool_bytes);
 }
 
-std::uint32_t VramControl::target(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const {
+std::int64_t VramControl::offered_bytes(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const {
     const std::int64_t bytes = frame_bytes(snapshot, pool_bytes);
+    if (spill_mark_ >= 0 && bytes < spill_mark_ + 2 * static_cast<std::int64_t>(chunk_)) {
+        return std::min(bytes, static_cast<std::int64_t>(pool_bytes));
+    }
+    return bytes;
+}
+
+std::uint64_t VramControl::bytes_of(std::uint32_t frames) const {
+    return bytes_for_frames_ ? bytes_for_frames_(frames) : std::uint64_t{frames} * demand_.frame_bytes;
+}
+
+std::uint32_t VramControl::frames_within(std::uint64_t bytes) const {
+    if (!bytes_for_frames_) {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes / demand_.frame_bytes, demand_.max_frames));
+    }
+    // bytes_for_frames is non-decreasing: the largest count within `bytes`.
+    std::uint32_t lo = 0, hi = demand_.max_frames;
+    while (lo < hi) {
+        const std::uint32_t mid = lo + (hi - lo + 1) / 2;
+        if (bytes_for_frames_(mid) <= bytes) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+void VramControl::note_spill(const VramSnapshot& at, std::uint64_t pool_bytes) {
+    spill_mark_ = std::max<std::int64_t>(0, frame_bytes(at, pool_bytes));
+}
+
+std::uint32_t VramControl::target(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const {
+    const std::int64_t bytes = offered_bytes(snapshot, pool_bytes);
     if (bytes <= 0) { return 0; }
     // Whole chunks: the pool maps and releases in chunks.
     const std::uint64_t chunks = static_cast<std::uint64_t>(bytes) / chunk_;
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(chunks * chunk_ / demand_.frame_bytes, demand_.max_frames));
+    return frames_within(chunks * chunk_);
 }
 
 VramControl::Decision VramControl::decide(const VramSnapshot& snapshot, std::uint64_t pool_bytes, std::uint32_t frames,
@@ -318,21 +351,25 @@ VramControl::Decision VramControl::decide(const VramSnapshot& snapshot, std::uin
     out.pressure = snapshot.device_free < headroom_bytes / 2 ||
                    (snapshot.has_budget && snapshot.local_usage > snapshot.local_budget);
     const std::int64_t bytes = frame_bytes(snapshot, pool_bytes);
+    if (spill_mark_ >= 0 && bytes >= spill_mark_ + 2 * static_cast<std::int64_t>(chunk_)) { spill_mark_ = -1; }
     if (out.pressure) {
         grow_since_ = -1.0;
         // One chunk below the target, so the next reading does not shrink again.
         const std::int64_t chunks = bytes > 0 ? bytes / static_cast<std::int64_t>(chunk_) - 1 : 0;
         const std::uint64_t keep  = chunks > 0 ? static_cast<std::uint64_t>(chunks) * chunk_ : 0;
-        const auto shrunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(keep / demand_.frame_bytes, demand_.max_frames));
+        const std::uint32_t shrunk = frames_within(keep);
         if (shrunk < frames) {
             out.frames = shrunk;
             out.shrink = true;
         }
         return out;
     }
+    // The frames the pool's mapped bytes hold evenly: `frames` itself when they are even; after a grow that stopped
+    // part way the pools hold uneven shares and the count over- or under-states the bytes (GitHub #92: 11,415 frames
+    // in 17,792 MiB, 19,060 MiB at the average frame). Without exact sizing, `frames` as before.
+    const std::uint32_t held = bytes_for_frames_ ? frames_within(pool_bytes) : frames;
     const std::uint32_t goal = target(snapshot, pool_bytes);
-    const std::uint64_t goal_bytes = static_cast<std::uint64_t>(goal) * demand_.frame_bytes;
-    if (goal <= frames || goal_bytes < pool_bytes + 2 * chunk_) {
+    if (goal <= held || bytes_of(goal) < pool_bytes + 2 * chunk_) {
         grow_since_ = -1.0;
         return out;
     }
@@ -343,12 +380,14 @@ VramControl::Decision VramControl::decide(const VramSnapshot& snapshot, std::uin
     // frame never rose above `frames` and the pool never grew until the engine went idle (GitHub #92).
     std::uint64_t grown = goal;
     if (!idle) {
-        grown = std::min<std::uint64_t>(grown, std::uint64_t{frames} + std::max<std::uint64_t>(1, 4 * chunk_ / demand_.frame_bytes));
+        grown = std::min<std::uint64_t>(grown, std::uint64_t{held} + std::max<std::uint64_t>(1, 4 * chunk_ / demand_.frame_bytes));
     }
-    out.frames = static_cast<std::uint32_t>(std::max<std::uint64_t>(frames, grown));
+    // An uneven pool's even count can sit at or below `frames`: the resize then evens the pools at more bytes, so a
+    // grow is flagged by `grow`, not by a larger count.
+    out.frames = static_cast<std::uint32_t>(grown);
     // The timer keeps running until the pool reaches the target, so the engine's boundaries and the
     // monitor's readings see the same decision.
-    out.grow = out.frames > frames;
+    out.grow = true;
     return out;
 }
 

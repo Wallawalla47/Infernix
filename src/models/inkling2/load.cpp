@@ -415,19 +415,35 @@ std::vector<artifact::ObjectHandle> q8_objects(const TextWeights& w, const std::
 // them, and a draft is kept only when it equals the target's own token, so no route's output does; STRATEGIES-REVIEW
 // D1, design §13.6): each layer's dense projections (q/k/v, the context's k/v, o, gate/up/down: the round's 0.52 GB
 // halved), and the Markov head's Fold [V, 256], 102 -> 54 MB, so it stays in L2 across a round's seven steps.
-std::vector<artifact::ObjectHandle> drafter_q8_objects(const DSparkWeights& d, const std::vector<PendingWeight>& pending,
-                                                       const artifact::Reader& reader) {
-    std::vector<bool> selected(pending.size(), false);
-    const auto select = [&](WeightId id) {
-        if (id.valid()) { selected.at(id.index) = true; }
+// The block's projections (q/k/v, o, gate/up/down), which only projections_dmma reads, in q8_tiles16 order: a lane's
+// codes of a block's two rows one 16-byte load and its two scales one word (2026-12-09: the block's 12 launches 285 ->
+// 204 us a draft, gate/up 53.3 -> 29.4 us; design §13.6); the context's k/v (projections_mma at a prompt's width) and
+// the Fold in rows.
+std::vector<models::Q8Object> drafter_q8_objects(const DSparkWeights& d, const std::vector<PendingWeight>& pending,
+                                                 const artifact::Reader& reader) {
+    std::vector<bool> selected(pending.size(), false), block(pending.size(), false);
+    const auto select = [&](WeightId id, bool in_block) {
+        if (id.valid()) {
+            selected.at(id.index) = true;
+            block.at(id.index)    = in_block;
+        }
     };
     for (const DSparkLayerWeights& l : d.layers) {
-        for (const WeightId id : {l.query, l.key, l.value, l.context_key, l.context_value, l.output, l.gate, l.up, l.down}) {
-            select(id);
-        }
+        for (const WeightId id : {l.query, l.key, l.value, l.output, l.gate, l.up, l.down}) { select(id, true); }
+        for (const WeightId id : {l.context_key, l.context_value}) { select(id, false); }
     }
-    select(d.fold);
-    return objects_of(selected, pending, reader, 32);
+    select(d.fold, false);
+    std::vector<models::Q8Object> out;
+    for (const artifact::ObjectHandle handle : objects_of(selected, pending, reader, 32)) {
+        bool tiles = reader.geometry(handle).shape[0] % 16 == 0; // and every parameter on it a block projection
+        for (std::size_t i = 0; i < pending.size() && tiles; ++i) {
+            for (const auto& part : pending[i].reference.binding.parts) {
+                if (part.object.index == handle.index && !block[i]) { tiles = false; }
+            }
+        }
+        out.push_back({handle, tiles ? models::Q8Order::Tiles16 : models::Q8Order::Rows});
+    }
+    return out;
 }
 
 FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& config) {
@@ -467,7 +483,7 @@ struct LoadPlan::Impl {
     std::uint64_t packed_bytes = 0;
     std::vector<std::int32_t> draft_ids; // --lm-head-draft: the shortlist's tokens, ascending
     std::uint64_t draft_bytes = 0;
-    std::vector<artifact::ObjectHandle> q8_objects; // LoadOptions::q8_weights: loaded transient, converted at load
+    std::vector<models::Q8Object> q8_objects; // --q8-weights' and the drafter's: loaded transient, converted at load
     std::uint64_t q8_bytes = 0;
     artifact::MaterializationPlan materialization;
     std::optional<VisionHostWeights> vision_host; // --vision-offload on (block filled at materialization)
@@ -581,20 +597,21 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             out->packed_bytes += models::packed_estimate(reader.geometry(object));
         }
     }
-    if (options.q8_weights) { out->q8_objects = q8_objects(out->weights, out->pending, reader); }
+    if (options.q8_weights) {
+        for (const auto handle : q8_objects(out->weights, out->pending, reader)) { out->q8_objects.push_back({handle}); }
+    }
     if (out->weights.dspark) {
         for (const auto object : drafter_q8_objects(*out->weights.dspark, out->pending, reader)) {
-            if (std::find_if(out->q8_objects.begin(), out->q8_objects.end(),
-                             [&](const artifact::ObjectHandle h) { return h.index == object.index; }) == out->q8_objects.end()) {
+            if (std::find_if(out->q8_objects.begin(), out->q8_objects.end(), [&](const models::Q8Object& o) {
+                    return o.handle.index == object.handle.index;
+                }) == out->q8_objects.end()) {
                 out->q8_objects.push_back(object);
             }
         }
     }
-    if (!out->q8_objects.empty()) {
-        for (const auto object : out->q8_objects) {
-            binder.mark_device_transient(object);
-            out->q8_bytes += models::q8_bytes(reader.geometry(object));
-        }
+    for (const auto& object : out->q8_objects) {
+        binder.mark_device_transient(object.handle);
+        out->q8_bytes += models::q8_bytes(reader.geometry(object.handle), object.order);
     }
     if (out->config.dflash2) {
         // The companion's weights, after every main-artifact weight (the packing and 8-bit selections above index the

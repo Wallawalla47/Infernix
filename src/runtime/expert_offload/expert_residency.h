@@ -165,8 +165,9 @@ public:
     // unchanged while frames are lent. Call only between rounds, with nothing in flight on the
     // compute stream: promotion copies are waited for, then a shrink evicts each pool's
     // lowest-score experts, moves the survivors above its new top below it on `compute` and
-    // releases the top chunks; a grow maps chunks one at a time, stops at the first the driver
-    // refuses or places in system memory (`vram` tells), and fills the new frames from the queue.
+    // releases the top chunks; a grow maps chunks one at a time, one pool after another in turn (grow_pools),
+    // stops at the first the driver refuses or places in system memory (`vram` tells), and fills the new
+    // frames from the queue.
     // With `limit`, a grow reads free memory before each chunk (one allocation without VMM) and maps it only
     // while growth_room covers it, so free memory that went since sizing stops it short of `frames`
     // (short_of_room) instead of mapping past the budget. Without VMM only the first call allocates.
@@ -284,6 +285,10 @@ public:
     [[nodiscard]] std::uint32_t frame_limit() const noexcept;
     // Bytes the frames occupy now (whole chunks with VMM), over every pool.
     [[nodiscard]] std::uint64_t pool_bytes() const noexcept;
+    // Bytes the pools occupy holding `frames` frames as resize splits them (every pool's share at its own pitch, whole
+    // chunks with VMM): the exact sizing unit, where frames x frame_bytes() is the average's estimate, short or long by
+    // the pools' chunk rounding and their limits (GitHub #92, point 3). Non-decreasing in `frames`.
+    [[nodiscard]] std::uint64_t bytes_for_frames(std::uint32_t frames) const;
     [[nodiscard]] std::size_t pools() const noexcept { return pools_.size(); }
 
     // Where layer `layer`'s frames are: frame f at frame_base(layer) + f * frame_pitch(layer).
@@ -396,9 +401,14 @@ private:
     [[nodiscard]] const Pool& pool_of(std::uint32_t key) const noexcept { return pools_[pool_of_layer_[key / experts_]]; }
     // Frames per pool for `frames` average frames.
     [[nodiscard]] std::vector<std::uint32_t> split_frames(std::uint32_t frames) const;
-    // Resizes one pool to `frames`; returns false when a grow was refused or spilled (out.*).
+    // Resizes one pool to `frames`: a shrink, or a pool's one allocation without VMM (a VMM pool grows in grow_pools).
     void resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram,
                      const std::optional<GrowthLimit>& limit, Resize& out);
+    // Grows the VMM pools toward `targets` one chunk a pool in turn, so a grow that stops (refused, spilled, short of
+    // room) leaves every pool within a chunk of one even split, not the first pools at their targets and the later
+    // ones where they were (GitHub #92, point 2; a stopped grow's unevenness later starved the KV pool's growth).
+    void grow_pools(const std::vector<std::uint32_t>& targets, cudaStream_t compute, VramBudgetSource& vram,
+                    const std::optional<GrowthLimit>& limit, Resize& out);
     // The pool a lease comes from: the most lendable bytes.
     [[nodiscard]] std::size_t lend_pool() const noexcept;
     [[nodiscard]] std::uint32_t pool_lendable(const Pool& pool) const noexcept;

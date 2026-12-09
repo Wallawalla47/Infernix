@@ -138,13 +138,16 @@ Weight weight_of(const Matrix& m) {
 std::vector<float> exact_oracle(const Matrix& m, const std::vector<std::uint16_t>& x, int columns,
                                 std::vector<int>* exponents = nullptr) {
     std::vector<float> y(static_cast<std::size_t>(m.rows) * columns);
-    std::vector<canon::A16Block> blocks(static_cast<std::size_t>(columns) * m.blocks());
+    std::vector<moe::A16CpuBlock> blocks(static_cast<std::size_t>(columns) * m.blocks());
     std::vector<int> emax(static_cast<std::size_t>(columns));
-    std::vector<const canon::A16Block*> acts(static_cast<std::size_t>(columns));
+    std::vector<std::uint8_t> flags(blocks.size());
+    std::vector<const moe::A16CpuBlock*> acts(static_cast<std::size_t>(columns));
+    std::vector<const std::uint8_t*> narrow(static_cast<std::size_t>(columns));
     for (int c = 0; c < columns; ++c) {
-        emax[static_cast<std::size_t>(c)] =
-            moe::encode_a16(&x[static_cast<std::size_t>(c) * m.k], m.k, &blocks[static_cast<std::size_t>(c) * m.blocks()]);
-        acts[static_cast<std::size_t>(c)] = &blocks[static_cast<std::size_t>(c) * m.blocks()];
+        const std::size_t at = static_cast<std::size_t>(c) * m.blocks();
+        emax[static_cast<std::size_t>(c)] = moe::encode_a16(&x[static_cast<std::size_t>(c) * m.k], m.k, &blocks[at], &flags[at]);
+        acts[static_cast<std::size_t>(c)]   = &blocks[at];
+        narrow[static_cast<std::size_t>(c)] = &flags[at];
     }
     // The CPU engine walks at most csf::kMaxChunkUnits units a row (every expert geometry): a wider K (the vision fc2's
     // 4304, the merger's 4608) is summed in slices of that many blocks, one row group at a time, so a slice is the
@@ -158,10 +161,14 @@ std::vector<float> exact_oracle(const Matrix& m, const std::vector<std::uint16_t
             std::fill(s.begin(), s.end(), 0);
             for (int b0 = 0; b0 < m.blocks(); b0 += kSlice) {
                 const int count = std::min(kSlice, m.blocks() - b0);
-                const canon::A16Block* sliced[moe::kMaxColumns];
-                for (int c = 0; c < n; ++c) { sliced[c] = acts[static_cast<std::size_t>(c0 + c)] + b0; }
+                const moe::A16CpuBlock* sliced[moe::kMaxColumns];
+                const std::uint8_t* sliced_narrow[moe::kMaxColumns];
+                for (int c = 0; c < n; ++c) {
+                    sliced[c]        = acts[static_cast<std::size_t>(c0 + c)] + b0;
+                    sliced_narrow[c] = narrow[static_cast<std::size_t>(c0 + c)] + b0;
+                }
                 moe::rg16_row_sums_a16(moe::best_cpu_isa(), {group + static_cast<std::size_t>(b0) * moe::kUnitBytes, count},
-                                       0, 1, sliced, n, part.data());
+                                       0, 1, sliced, sliced_narrow, n, part.data());
                 for (std::size_t i = 0; i < static_cast<std::size_t>(16) * n; ++i) { s[i] += part[i]; }
             }
             for (int r = 0; r < 16; ++r) {

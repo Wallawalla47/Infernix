@@ -370,7 +370,7 @@ void projections(const ProjectionArgs& a, cudaStream_t stream) {
             break;
         case Storage::Q8:
             storage = g.codes != nullptr && g.q8_scales != nullptr && g.weight == nullptr && g.nibbles == nullptr &&
-                      g.q8_stride >= a.k && g.q8_stride % 32 == 0 && aligned16(g.codes);
+                      !g.q8_tiles && g.q8_stride >= a.k && g.q8_stride % 32 == 0 && aligned16(g.codes);
             break;
         }
         if (!storage || g.rows <= 0 || g.input < 0 || g.input > 2 || a.x[g.input] == nullptr || g.out == nullptr ||

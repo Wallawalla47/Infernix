@@ -2594,6 +2594,7 @@ __device__ __forceinline__ void cpu_plan_body(const MoeDispatch& dispatch, const
         channel.request->jobs   = chosen;
         channel.request->tiered = source.host_table != nullptr ? 1 : 0;
         channel.request->a8     = a8_route_call(source, columns) ? 1 : 0;
+        channel.request->a16    = source.activation == moe::ExpertActivation::kA16 ? 1 : 0;
     }
     const int kVectors = source.shape.hidden * 2 / 16;
     const auto* src    = reinterpret_cast<const int4*>(x);
@@ -3285,8 +3286,11 @@ void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
                 reinterpret_cast<std::uintptr_t>(source.cpu.x) % 16 == 0,
             "CPU channel is incomplete");
     // A CPU-served W4A16 miss must take the GPU narrow route's arithmetic, or its output would depend
-    // on placement.
-    require(source.activation != offloaded_moe::ExpertActivation::kA16 || source.cpu.narrow_a16 == source.narrow_a16,
+    // on placement. A service set up for the 8-bit route computes exactly for calls off it (MissRequest::a8 clear:
+    // a decode call where --a8-activations applies to prompt calls alone).
+    require(source.activation != offloaded_moe::ExpertActivation::kA16 || source.cpu.narrow_a16 == source.narrow_a16 ||
+                (source.cpu.narrow_a16 == offloaded_moe::NarrowA16::kA8 &&
+                 source.narrow_a16 == offloaded_moe::NarrowA16::kExact),
             "CPU channel computes another W4A16 narrow arithmetic than the call");
     require(!ggml_bank(source) || (source.cpu.ggml_a8 != 0) == source.ggml.a8,
             "CPU channel computes another GGUF activation route than the call (--a8-activations)");

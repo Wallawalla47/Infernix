@@ -6,8 +6,15 @@
 // - the reproducible route (fast paths off): the resumed continuation equals the cold one, tokens and
 //   teacher-forced log-probability bits;
 // - the default route resumes from the endpoint the speculative request's decode left (the terminal frontier;
-//   2026-10-25 on Dense8: 947 of 949 prompt tokens): the teacher-forced log-probabilities of the 16 tokens past it
-//   stay within max(0.1, 4 x) of a resume from a prefill-made state in the same Engine.
+//   2026-10-25 on Dense8: 947 of 949 prompt tokens), and that state is no less accurate than a cold recompute:
+//   against the lossless route (the exact model, one CausalScoring call over the same tokens, no prefix cache),
+//   the resumed continuation's teacher-forced log-probabilities of the 16 tokens past it are within
+//   max(1.5 x, 0.05) of the cold continuation's mean |error|. A stale or wrong state (Penny Royal #115: 3.99 from
+//   cold) fails it; the route's own distance from the exact model, which a decode-made state and a prefill-made
+//   one each carry (2026-12-09, NVIDIA Dense8: resumed 0.105, cold 0.165, against each other 0.173), does not.
+//   Both distances are printed; the chunked prefill's precision is gated by the Op oracle and the n-gram tree
+//   limits, not here. The reference is always the lossless route with BF16 KV, whatever INFERNIX_QWEN4_KV,
+//   _EXPERT_A4 or _A8 select: those are the tested routes' approximations of that one model.
 //
 //   infernix_qwen4_resume_cold_real_test mtp|dflash2...
 
@@ -26,8 +33,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
+
+// The resumed continuation's mean |error| against the exact model may be at most this factor of the cold one's,
+// or this floor where the cold one is close to exact: healthy states measured 0.64x (NVIDIA Dense8, decode-made)
+// and 0.98x (prefill-made); a stale state is twenty to forty times the cold error.
+constexpr double kResumedErrorFactor = 1.5;
+constexpr double kResumedErrorFloor  = 0.05;
 
 struct Setup {
     const char* artifact = nullptr;
@@ -64,19 +79,18 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
     return options;
 }
 
-int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
+// One route's probe. The reproducible route also resumes a prefill-made state (its resumes are on the chunk grid);
+// the default route's probe is kept in `resumed` for the comparison with the exact model.
+int run(const Setup& setup, std::string_view drafter, bool fast_paths, infernix::test::ResumeProbe& resumed) {
     infernix::Engine engine(engine_options(setup, drafter, fast_paths), infernix::test::engine_host());
     const std::string route = fast_paths ? "default" : "reproducible";
     const auto separator    = engine.tokenize_text("\n\n");
     if (separator.empty()) { throw std::runtime_error("the tokenizer encoded no separator"); }
-    const auto start       = engine.tokenize_text(infernix::test::resume_probe_text("lighthouses", 24));
-    const auto calibration = engine.tokenize_text(infernix::test::resume_probe_text("river deltas", 24));
-    const auto probe       = infernix::test::resume_probe(engine, start, 256, separator.front());
-    const auto prefill     = infernix::test::resume_probe(engine, calibration, 0, separator.front());
-    std::printf("%s %s: start %zu, continuation %zu, reused %zu; mean |dlogprob| %.6f (prefill-made state: %.6f, "
-                "reused %zu of %zu)\n",
+    const auto start = engine.tokenize_text(infernix::test::resume_probe_text("lighthouses", 24));
+    auto probe       = infernix::test::resume_probe(engine, start, 256, separator.front());
+    std::printf("%s %s: start %zu, continuation %zu, reused %zu; resumed against cold mean |dlogprob| %.6f\n",
                 std::string(drafter).c_str(), route.c_str(), probe.start, probe.continuation, probe.reused,
-                probe.mean_abs_delta(), prefill.mean_abs_delta(), prefill.reused, prefill.continuation);
+                probe.mean_abs_delta());
     int failures     = 0;
     const auto check = [&](bool condition, const std::string& what) {
         if (!condition) {
@@ -86,18 +100,64 @@ int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
     };
     check(probe.reused > 0, "the continuation reused nothing");
     if (!fast_paths) {
+        const auto calibration = engine.tokenize_text(infernix::test::resume_probe_text("river deltas", 24));
+        const auto prefill     = infernix::test::resume_probe(engine, calibration, 0, separator.front());
         check(probe.bit_identical(), "the resumed continuation differs from the cold one");
         check(prefill.bit_identical(), "the continuation resumed from a prefill-made state differs from the cold one");
     } else {
         check(probe.reused > probe.start, "the continuation did not resume from the decode-computed endpoint (reused " +
                                               std::to_string(probe.reused) + " of " + std::to_string(probe.start) +
                                               " prompt tokens before the decode)");
-        const double bound = std::max(0.1, 4.0 * prefill.mean_abs_delta());
-        check(probe.mean_abs_delta() <= bound,
-              "teacher-forced log-probabilities past the decoded text moved by " +
-                  std::to_string(probe.mean_abs_delta()) + " on average (bound " + std::to_string(bound) + ")");
+        resumed = std::move(probe);
     }
+    engine.stop();
     return failures;
+}
+
+// The default route's resumed and cold continuations against the exact model: the lossless route scores the
+// continuation and the cold tokens past it in one call (no prefix cache, BF16 KV, no speculation).
+int compare_with_exact(const Setup& setup, std::string_view drafter, const infernix::test::ResumeProbe& probe) {
+    constexpr std::int32_t kContext = 4096;
+    if (probe.continuation_tokens.size() + probe.cold.size() > static_cast<std::size_t>(kContext)) {
+        throw std::runtime_error("the probe does not fit the exact model's window");
+    }
+    infernix::EngineOptions options;
+    options.artifact_path = setup.artifact;
+    if (setup.ngram != nullptr) { options.ngram_volume_path = setup.ngram; }
+    options.purpose       = infernix::EnginePurpose::CausalScoring;
+    options.max_context   = kContext;
+    options.prefill_chunk = kContext;
+    options.kv_cache      = infernix::KvCacheStorage::BFloat16;
+    options.fast_paths    = false;
+    options.lossless      = true;
+    infernix::Engine engine(options, infernix::test::engine_host());
+    std::vector<infernix::TokenId> tokens = probe.continuation_tokens;
+    tokens.insert(tokens.end(), probe.cold.begin(), probe.cold.end());
+    const infernix::ScoreResult exact =
+        engine.score_tokens(tokens, static_cast<std::uint32_t>(probe.continuation_tokens.size()));
+    engine.stop();
+    if (exact.logprobs.size() != probe.cold.size()) {
+        throw std::runtime_error("the exact model scored " + std::to_string(exact.logprobs.size()) + " of " +
+                                 std::to_string(probe.cold.size()) + " tokens");
+    }
+    double resumed_error = 0.0, cold_error = 0.0;
+    for (std::size_t i = 0; i < probe.cold.size(); ++i) {
+        resumed_error += std::abs(static_cast<double>(probe.resumed_logprobs[i]) - exact.logprobs[i]);
+        cold_error += std::abs(static_cast<double>(probe.cold_logprobs[i]) - exact.logprobs[i]);
+    }
+    resumed_error /= static_cast<double>(probe.cold.size());
+    cold_error /= static_cast<double>(probe.cold.size());
+    const double bound = std::max(kResumedErrorFactor * cold_error, kResumedErrorFloor);
+    std::printf("%s default against the exact model: resumed mean |error| %.6f, cold %.6f (bound %.6f)\n",
+                std::string(drafter).c_str(), resumed_error, cold_error, bound);
+    if (resumed_error > bound) {
+        std::fprintf(stderr,
+                     "FAIL %s default: the resumed continuation is further from the exact model than a cold one "
+                     "(mean |error| %.6f against %.6f, bound %.6f)\n",
+                     std::string(drafter).c_str(), resumed_error, cold_error, bound);
+        return 1;
+    }
+    return 0;
 }
 
 } // namespace
@@ -126,10 +186,13 @@ INFERNIX_REAL_TEST(resume_cold) {
                 std::printf("skip dflash2: INFERNIX_QWEN4_DFLASH2 is not set\n");
                 continue;
             }
+            infernix::test::ResumeProbe resumed;
             for (const bool fast_paths : {false, true}) {
-                failures += run(setup, drafter, fast_paths);
+                failures += run(setup, drafter, fast_paths, resumed);
                 ++cases;
             }
+            if (resumed.cold.empty()) { throw std::runtime_error("the default route left no probe"); }
+            failures += compare_with_exact(setup, drafter, resumed);
         }
         if (cases == 0) {
             std::printf("SKIP: every named case was skipped\n");
