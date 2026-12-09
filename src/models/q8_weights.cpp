@@ -12,17 +12,20 @@ namespace {
 
 std::uint64_t align_256(std::uint64_t bytes) { return (bytes + 255) / 256 * 256; }
 
-WeightGeometry q8_geometry(const WeightGeometry& source) {
+WeightGeometry q8_geometry(const WeightGeometry& source, Q8Order order) {
     const std::array<std::uint64_t, 2> shape{source.shape[0], source.shape[1]};
-    return weight_geometry(QType::Q8_G32_FP16, QuantLayout::RowSplit, shape);
+    return weight_geometry(QType::Q8_G32_FP16, order == Q8Order::Tiles16 ? QuantLayout::Q8Tiles16 : QuantLayout::RowSplit,
+                           shape);
 }
 
 } // namespace
 
-std::uint64_t q8_bytes(const WeightGeometry& geometry) { return align_256(q8_geometry(geometry).bytes); }
+std::uint64_t q8_bytes(const WeightGeometry& geometry, Q8Order order) {
+    return align_256(q8_geometry(geometry, order).bytes);
+}
 
-Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing,
-                              const std::vector<artifact::ObjectHandle>& objects, DeviceContext& device) {
+Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing, const std::vector<Q8Object>& objects,
+                              DeviceContext& device) {
     Q8Weights out;
     if (objects.empty()) { return out; }
     const auto start = std::chrono::steady_clock::now();
@@ -30,18 +33,19 @@ Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing,
         const WeightParent* source;
         WeightGeometry geometry;
         std::uint64_t offset;
+        Q8Order order;
     };
     std::vector<Item> items;
     std::uint64_t total = 0;
-    for (const auto handle : objects) {
-        const WeightParent& parent = backing.device_parent(handle);
+    for (const auto& object : objects) {
+        const WeightParent& parent = backing.device_parent(object.handle);
         const WeightGeometry& g    = parent.geometry;
         if (g.format != QType::BF16 || g.layout != QuantLayout::Contiguous || g.shape.size() != 2 || g.shape[1] % 32 != 0 ||
-            parent.device == nullptr) {
-            throw std::invalid_argument("q8 weights: a device-resident contiguous BF16 [n, k] matrix (k a multiple of 32) "
-                                        "is needed");
+            parent.device == nullptr || (object.order == Q8Order::Tiles16 && g.shape[0] % 16 != 0)) {
+            throw std::invalid_argument("q8 weights: a device-resident contiguous BF16 [n, k] matrix (k a multiple of 32; "
+                                        "n of 16 in q8_tiles16 order) is needed");
         }
-        items.push_back({&parent, q8_geometry(g), total});
+        items.push_back({&parent, q8_geometry(g, object.order), total, object.order});
         total += align_256(items.back().geometry.bytes);
         out.source_bytes += g.bytes;
     }
@@ -56,7 +60,11 @@ Q8Weights quantize_q8_objects(const artifact::MaterializedArtifact& backing,
         source.n = source.shape[0] = source.padded_shape[0] = static_cast<std::int32_t>(g.shape[0]);
         source.k = source.shape[1] = source.padded_shape[1] = static_cast<std::int32_t>(g.shape[1]);
         auto* at = static_cast<std::byte*>(out.storage.p) + item.offset;
-        (void)ops::quantize_bf16_q8_g32(source, at, at + item.geometry.scale_offset, device.stream);
+        if (item.order == Q8Order::Tiles16) {
+            (void)ops::quantize_bf16_q8_g32_tiles16(source, at, at + item.geometry.scale_offset, device.stream);
+        } else {
+            (void)ops::quantize_bf16_q8_g32(source, at, at + item.geometry.scale_offset, device.stream);
+        }
         auto parent      = std::make_unique<WeightParent>();
         parent->geometry = item.geometry;
         parent->data     = at;

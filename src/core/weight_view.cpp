@@ -281,6 +281,16 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = k / 32;
         out.code_bytes          = out.elements;
         out.scale_offset        = aligned(out.code_bytes, 256);
+    } else if (layout == QuantLayout::Q8Tiles16) {
+        if (format != QType::Q8_G32_FP16 || n % 16 || k % 32) {
+            throw std::invalid_argument("q8_tiles16 requires Q8_G32_FP16 with N%16=0 and K%32=0");
+        }
+        // Tile-major code and scale planes, so whole tiles of rows own k code and k / 16 scale bytes a row.
+        out.group_size          = 32;
+        out.code_bytes_per_row  = k;
+        out.scale_bytes_per_row = k / 16;
+        out.code_bytes          = out.elements;
+        out.scale_offset        = aligned(out.code_bytes, 256);
     } else if (layout == QuantLayout::BlockScaleK16M128x4) {
         // nvfp4 (an FP32 divisor) or nvfp4_mul (ModelOpt's FP32 multiplier) in the same planes.
         if ((format != QType::NVFP4 && format != QType::NVFP4_MUL) || n % 128 || k % 64) {
@@ -343,6 +353,10 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         const auto inner = row % 128;
         return geometry.scale_offset + (row / 128 * (geometry.shape[1] / 64) + group / 4) * 512 +
                inner % 32 * 16 + inner / 32 * 4 + group % 4;
+    }
+    if (geometry.layout == QuantLayout::Q8Tiles16) {
+        const auto inner = row % 16;
+        return geometry.scale_offset + (row / 16 * (geometry.shape[1] / 32) + group) * 32 + (inner % 8 * 2 + inner / 8) * 2;
     }
     return geometry.scale_offset + row * geometry.scale_bytes_per_row + group * 2;
 }
@@ -440,6 +454,9 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.weight_multiplier = region.parent->weight_multiplier;
         return out;
     }
+    if (g.layout == QuantLayout::Q8Tiles16 && region.begin % (16 * g.shape[1]) != 0) {
+        throw std::invalid_argument("a q8_tiles16 native Weight starts on a 16-row tile");
+    }
     const auto planes = weight_row_planes(region);
     if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4 ||
          g.layout == QuantLayout::G32ScaleRows16) &&
@@ -476,6 +493,16 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = static_cast<std::int64_t>(out.n) * word;
     } else if (g.layout == QuantLayout::BlockScaleK16M128x4) {
         out.scale_dtype = DType::FP8_E4M3FN;
+    } else if (g.layout == QuantLayout::Q8Tiles16) {
+        // FP16 words: [n / 16][k / 32][16] (the layout's tile order, rows g and g + 8 adjacent).
+        out.scale_dtype = DType::FP16;
+        out.scale_ne[0] = 16;
+        out.scale_ne[1] = out.k / 32;
+        out.scale_ne[2] = out.n / 16;
+        out.scale_nb[0] = 2;
+        out.scale_nb[1] = 32;
+        out.scale_nb[2] = static_cast<std::int64_t>(out.k / 32) * 32;
+        out.scale_nb[3] = out.scale_nb[2] * (out.n / 16);
     } else if (g.layout == QuantLayout::G32ScaleRows16) {
         // UE8M0 words: [n / 16][k / 32][16] (the layout's tile order).
         out.scale_dtype = DType::U8;

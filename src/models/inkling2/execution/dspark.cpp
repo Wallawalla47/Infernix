@@ -80,11 +80,12 @@ void walk(std::int32_t lanes, std::uint32_t max_context, std::int32_t capacity, 
     add(b.tokens, L * kB * 4), add(b.probabilities, L * kB * 4), add(b.inv_freq, ik::kDSparkHeadDim / 2 * 4);
 }
 
-// A BF16 or 8-bit (Q8_G32_FP16 RowSplit, converted at load: plan_load's drafter_q8_objects) matrix as one segment of
-// a fused projection.
+// A BF16 or 8-bit (Q8_G32_FP16 RowSplit or q8_tiles16, converted at load: plan_load's drafter_q8_objects) matrix as
+// one segment of a fused projection.
 void add_segment(ik::ProjectionArgs& args, const Weight& w, std::int32_t input, void* out) {
     const bool bf16 = w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous;
-    const bool q8   = w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit;
+    const bool q8   = w.qtype == QType::Q8_G32_FP16 &&
+                    (w.layout == QuantLayout::RowSplit || w.layout == QuantLayout::Q8Tiles16);
     if (w.qdata == nullptr || !(bf16 || q8) || args.count >= ik::kMaxProjectionSegments) {
         throw std::invalid_argument("inkling2 dspark: a drafter projection is not a resident BF16 or Q8 matrix");
     }
@@ -95,6 +96,7 @@ void add_segment(ik::ProjectionArgs& args, const Weight& w, std::int32_t input, 
         s.codes     = w.qdata;
         s.q8_scales = static_cast<const std::uint16_t*>(w.scales);
         s.q8_stride = static_cast<std::int32_t>(w.padded_shape[1]);
+        s.q8_tiles  = w.layout == QuantLayout::Q8Tiles16;
     }
     s.rows   = w.n;
     s.input  = input;

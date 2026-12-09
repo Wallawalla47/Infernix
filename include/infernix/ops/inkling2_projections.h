@@ -38,7 +38,10 @@ struct ProjectionSegment {
     const unsigned* words       = nullptr;
     const unsigned* escapes     = nullptr;
     const std::uint16_t* q8_scales = nullptr; // Q8: FP16 bits, the first row's
-    std::int32_t q8_stride         = 0;       // Q8: the code bytes a row (K rounded up to 128)
+    std::int32_t q8_stride         = 0;       // Q8: the code bytes a row (K rounded up to 128; K in q8_tiles16)
+    // Q8 in q8_tiles16 order (core/weight.h QuantLayout::Q8Tiles16; rows a multiple of 16, codes and scales from the
+    // first row's tile): projections_dmma only, every segment of the call alike.
+    bool q8_tiles = false;
 };
 
 struct ProjectionArgs {
@@ -78,8 +81,9 @@ void projections(const ProjectionArgs& args, cudaStream_t stream);
 // group scale (the GGUF wide 8-bit route's arithmetic); the same invariance.
 void projections_mma(const ProjectionArgs& args, cudaStream_t stream);
 
-// The decode route's projections on tensor cores (BF16 or Q8 storage, one a call; K a multiple of 32; a call of any
-// width runs launches of up to 16 columns): K's 32-blocks in S equal runs, each a chain of m16n8k16 MMAs from zero over
+// The decode route's projections on tensor cores (BF16, Q8 or Q8 in q8_tiles16 order, one a call; K a multiple of 32; a
+// call of any width runs launches of up to 16 columns; a Q8 matrix's bits are the same in either order): K's 32-blocks
+// in S equal runs, each a chain of m16n8k16 MMAs from zero over
 // its blocks in ascending order (in a block, elements 8t .. 8t + 3 in the first MMA's slots 2t, 2t + 1, 2t + 8, 2t + 9
 // and 8t + 4 .. 8t + 7 in the second's, t = lane % 4; Q8: a block's two MMAs from zero over its codes (as BF16, exact),
 // then acc = fma(the block's sum, the row's group scale, acc)), the runs' partials added in order. S (1-16) is a function
