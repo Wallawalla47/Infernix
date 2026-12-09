@@ -1776,8 +1776,16 @@ Follows `docs/maintainer/op-development.md`:
   - Turn scores go into the prefix cache file's family bytes. `/v1/score` takes
     `hidden_states_position: last_user_end` for fitting. `/v1/score` itself is not gated on the 35B.
   - `tools/ablate` fits the gate for `qwen4_moe_text`: default rows 15-35, not measured.
-  - Refused on Flash-Next (its template puts tool results in user messages), with `--lossless`, without `--ablate` and
-    without a gate.
+  - Flash-Next (2026-12-09): the same Program code. Its template renders tool results as a user message of
+    `<tool_response>` blocks, so the turn scan (`models/ablate/turns.h`, shared with the Qwen3.8-27B) skips a user
+    message holding that token (an added token the frontend never matches inside message text). An undecided lane keeps
+    the layer walk: each chunk's batch captures its probe columns into its slice of the probe buffer, a span holds at
+    most 64 of them (walk_span_end), a probing group runs the full last layer (no K/V-only form: the last row is the
+    MoE input), and walk_step reads the gate once the span is enqueued, before its routes and anything sampled. A cut
+    restarts as after a chunk-major call; it discards the span's work after the deciding chunk (at most 65,536
+    tokens), where ending spans at each unread end would re-stream the offloaded experts for every undecided prompt.
+    Default gate rows 18-42 (the proportion), not measured.
+  - Refused with `--lossless`, without `--ablate` and without a gate.
 - **Tests**: `infernix_qwen4_dynamic_ablation_test` (host) and `infernix_direction_cut_test`'s lane switch at
   2,048 (stock columns equal the plain injects' bits, cut columns the cuts'). `infernix_qwen4_dynamic_ablation_real_test`
   covers stock and cut requests against the no-sidecar and always-on runs on the reproducible route, beside each

@@ -1,7 +1,7 @@
 #pragma once
 
-// --dynamic-ablation on Qwen4-35B-A3B (dynamic_ablation.cpp): where a prompt's user messages end, and the decision
-// table's key of the prompt through each.
+// --dynamic-ablation on the Qwen chat templates (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B; docs/ablate.md): where
+// a prompt's user messages end, and the decision table's key of the prompt through each.
 
 #include "infernix/types.h"
 
@@ -9,7 +9,7 @@
 #include <span>
 #include <vector>
 
-namespace infernix::models::qwen4 {
+namespace infernix::models::ablate {
 
 // One user message's end: the position of the <|im_end|> that closes it, and the table's key of the prompt through it.
 struct UserTurnEnd {
@@ -23,16 +23,21 @@ struct TurnMedia {
     std::uint64_t key   = 0;
 };
 
-// The chat template's control tokens: `open` <|im_start|>, `user` the role's token right after it, `end` <|im_end|>.
+// The chat template's control tokens: `open` <|im_start|>, `user` the role's token right after it, `end` <|im_end|>,
+// and `tool` <tool_response> (-1 when the tokenizer has none).
 struct TurnTokens {
-    TokenId open = -1, user = -1, end = -1;
+    TokenId open = -1, user = -1, end = -1, tool = -1;
 };
 
 // The ends of `tokens`' user messages, ascending: a message opens at an `open` token directly followed by `user` and
-// ends at the first `end` after it (the segment encoder writes control tokens only from the template, so a tool result
-// (role `tool`), an assistant turn or an answer opener is never one). Each key is FNV-1a over the ids through the end,
-// mixed with the position and, when media items begin at or before it, with the cumulative key of those items
-// (`accumulate`, the frontend's Vision key chain): the same prompt through the same turn, the same key.
+// ends at the first `end` after it. A message holding a `tool` token is a tool result, not the user's: the Qwen3.8
+// templates render role `tool` as a user message of <tool_response> blocks, and the frontend encodes message data
+// without matching added tokens (Tokenizer::encode_with_boundaries' literal spans), so `tool` comes only from the
+// template; on Qwen4-35B-A3B's template (role `tool` its own message) none occurs. The segment encoder writes control
+// tokens only from the template, so an assistant turn or an answer opener is never one either. Each key is FNV-1a over
+// the ids through the end, mixed with the position and, when media items begin at or before it, with the cumulative
+// key of those items (`accumulate`, the frontend's Vision key chain): the same prompt through the same turn, the same
+// key.
 template <class Accumulate>
 [[nodiscard]] std::vector<UserTurnEnd> user_turn_ends(std::span<const TokenId> tokens, const TurnTokens& t,
                                                       std::span<const TurnMedia> media, const Accumulate& accumulate) {
@@ -46,6 +51,10 @@ template <class Accumulate>
         h *= 0x100000001b3ULL;
         if (tokens[i] == t.open) {
             open = i + 1 < tokens.size() && tokens[i + 1] == t.user;
+            continue;
+        }
+        if (open && t.tool >= 0 && tokens[i] == t.tool) {
+            open = false; // a tool result's message: its end is no user turn
             continue;
         }
         if (!open || tokens[i] != t.end) { continue; }
@@ -64,4 +73,4 @@ template <class Accumulate>
     return out;
 }
 
-} // namespace infernix::models::qwen4
+} // namespace infernix::models::ablate

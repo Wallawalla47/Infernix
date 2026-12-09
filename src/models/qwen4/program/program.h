@@ -432,9 +432,10 @@ struct ProgramOptions {
     // --dynamic-ablation on (docs/ablate.md#dynamic-ablation; the Model's --ablate sidecar and its gate, which outlive
     // the Program): every request starts on the stock model and is cut only when its gate score at the end of one of
     // its user messages (gate_open_token <|im_start|>, then gate_user_token "user", ... up to the first gate_end_token
-    // <|im_end|>) reaches its form's threshold. Null: --ablate cuts every request (or none without a sidecar).
+    // <|im_end|>; a message holding gate_tool_token <tool_response> is a tool result, models/ablate/turns.h) reaches its
+    // form's threshold. Null: --ablate cuts every request (or none without a sidecar).
     const artifact::AblateSidecar::Gate* ablation_gate = nullptr;
-    TokenId gate_open_token = -1, gate_user_token = -1, gate_end_token = -1;
+    TokenId gate_open_token = -1, gate_user_token = -1, gate_end_token = -1, gate_tool_token = -1;
     // EngineOptions::expert_tail_skip (approximate, 0: off): execution::ForwardExperts::tail_skip_rank.
     std::uint32_t expert_tail_skip = 0;
     bool expert_cache = true;

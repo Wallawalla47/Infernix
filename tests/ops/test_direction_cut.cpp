@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -589,13 +590,15 @@ INFERNIX_OP_TEST(direction_cut) {
         inactive_is_plain(make_case(4, 2560, 9, 8, 1.0F, false, false, ++seed), "inject");
         inactive_is_plain(make_case(4, 2560, 9, 8, 1.0F, true, false, ++seed), "combine");
         combine_matches_composition(make_case(4, 2560, 33, 8, 1.0F, true, false, ++seed), "combine T=33");
-        // The lane switch at Qwen4-35B-A3B's geometry (S = 4, H = 2048, top-8): decode rounds of 1 to 8 lanes
-        // (width 1) and verification rounds (width 4).
-        for (const bool combine : {false, true}) {
-            const std::string form = combine ? "combine" : "inject";
-            lane_switch(make_case(4, 2048, 8, 8, 1.0F, combine, false, ++seed), 8, form + " lane switch, 8 x 1");
-            lane_switch(make_case(4, 2048, 3, 8, 1.3F, combine, false, ++seed), 3, form + " lane switch, 3 x 1");
-            lane_switch(make_case(4, 2048, 16, 8, 1.0F, combine, false, ++seed), 4, form + " lane switch, 4 x 4");
+        // The lane switch at Qwen4-35B-A3B's geometry (S = 4, H = 2048, top-8) and Qwen3.8-Flash-Next's (S = 4,
+        // H = 2560, top-8): decode rounds of 1 to 8 lanes (width 1) and verification rounds (width 4).
+        for (const auto [hidden, top] : {std::pair{2048, 8}, std::pair{2560, 8}}) {
+            for (const bool combine : {false, true}) {
+                const std::string form = (combine ? "combine" : "inject") + std::string(" H=") + std::to_string(hidden);
+                lane_switch(make_case(4, hidden, 8, top, 1.0F, combine, false, ++seed), 8, form + " lane switch, 8 x 1");
+                lane_switch(make_case(4, hidden, 3, top, 1.3F, combine, false, ++seed), 3, form + " lane switch, 3 x 1");
+                lane_switch(make_case(4, hidden, 16, top, 1.0F, combine, false, ++seed), 4, form + " lane switch, 4 x 4");
+            }
         }
         // Qwen3.5's widths: the 27B (5120), the 122B (3072), the 35B (2048); a partial warp (200) and a wide call.
         for (const int hidden : {5120, 3072, 2048}) {

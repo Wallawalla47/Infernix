@@ -109,11 +109,12 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (!options.ablate_sidecar_path.empty() && options.lossless) {
         throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
     }
-    // --dynamic-ablation: Inkling 2's and Qwen4-35B-A3B's Programs gate their lanes (Inkling 2's start does not run
-    // this validation; construct_qwen4 refuses Qwen3.8-Flash-Next, which shares the family).
+    // --dynamic-ablation: Inkling 2's and the Qwen4 family's Programs (Qwen4-35B-A3B, Qwen3.8-Flash-Next) gate their
+    // lanes (Inkling 2's start does not run this validation).
     if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop &&
         architecture != models::Architecture::Qwen4) {
-        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only (docs/ablate.md)");
+        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2, Qwen4-35B-A3B and "
+                                    "Qwen3.8-Flash-Next only (docs/ablate.md)");
     }
     if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");

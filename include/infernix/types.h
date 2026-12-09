@@ -2247,8 +2247,8 @@ struct ScoreOptions {
     // route.
     bool prompt_hidden_states = false;
     // With prompt_hidden_states on a templated prompt: the hidden states at the end of the prompt's last user message
-    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. Qwen4-35B-A3B only
-    // (tools/ablate's gate recordings); a prompt without a user message is refused.
+    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. Qwen4-35B-A3B and
+    // Qwen3.8-Flash-Next only (tools/ablate's gate recordings); a prompt without a user message is refused.
     bool hidden_states_at_last_user_end = false;
     // Only the most probable token of every scored position (equal logits: the lowest id), found on the device, in
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over

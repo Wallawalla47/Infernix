@@ -624,14 +624,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     models::qwen4::ProgramOptions program_options;
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;
-    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): Qwen4-35B-A3B's generation Program gates its requests
-    // with the sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal
-    // scoring Program scores every window on the stock model (its lane bytes stay 0).
+    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): the generation Program gates its requests with the
+    // sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal scoring
+    // Program scores every window on the stock model (its lane bytes stay 0).
     if (options.dynamic_ablation) {
-        if (plan.config().text.architecture_name != "Qwen4MoeForCausalLM") {
-            throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only, not " +
-                                        plan.config().text.architecture_name + " (docs/ablate.md)");
-        }
         if (options.lossless) { throw std::invalid_argument("--dynamic-ablation does not combine with --lossless (docs/ablate.md)"); }
         const models::AblateSidecarBinding* ablate = plan.ablate();
         if (ablate == nullptr) {
@@ -1215,13 +1211,17 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                "loop adapter " + loop->source.string() + ": " + loop->describe() + "; " +
                    std::to_string((loop->device_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM");
     }
-    // Qwen4-35B-A3B: the chat template's tokens that open and end a user message (--dynamic-ablation's gate reads the
-    // ends; causal scoring offers the hidden states there, ScoreOptions::hidden_states_at_last_user_end).
-    if (instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM") {
+    // The chat template's tokens that open and end a user message, and <tool_response>, which marks Flash-Next's tool
+    // results (rendered as user messages; models/ablate/turns.h): --dynamic-ablation's gate reads the user messages'
+    // ends, and causal scoring offers the hidden states there (ScoreOptions::hidden_states_at_last_user_end).
+    {
+        const std::string model = instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM"
+                                      ? "Qwen4-35B-A3B"
+                                      : "Qwen3.8-Flash-Next";
         const auto one = [&](std::string_view text) {
             const std::vector<TokenId> ids = instance->frontend.tokenize_text(text);
             if (ids.size() != 1) {
-                throw std::invalid_argument("Qwen4-35B-A3B: the tokenizer does not hold '" + std::string(text) +
+                throw std::invalid_argument(model + ": the tokenizer does not hold '" + std::string(text) +
                                             "' as one token");
             }
             return ids.front();
@@ -1229,6 +1229,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.gate_open_token = one("<|im_start|>");
         program_options.gate_user_token = one("user");
         program_options.gate_end_token  = one("<|im_end|>");
+        // Optional: a tokenizer without it renders no tool result as a user message's own token.
+        const std::vector<TokenId> tool = instance->frontend.tokenize_text("<tool_response>");
+        program_options.gate_tool_token = tool.size() == 1 ? tool.front() : TokenId{-1};
     }
     // --dynamic-ablation: the Model's gate.
     if (program_options.ablation_gate != nullptr) {

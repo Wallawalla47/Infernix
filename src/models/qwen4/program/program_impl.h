@@ -8466,6 +8466,8 @@ private:
     [[nodiscard]] static bool ablation_source_allowed(const AblationGate& g, std::uint32_t frontier) noexcept;
     // Whether the lane's pending user messages' ends lie in positions [begin, end).
     [[nodiscard]] static bool ablation_pending_in(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept;
+    // How many of the lane's pending user messages' ends lie in positions [begin, end).
+    [[nodiscard]] static std::size_t ablation_pending_count(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept;
     // Arms the probe of the lane's pending user messages' ends in the call over positions [begin, begin + width)
     // (gate_probe_columns_); returns how many. ablation_arm then sets them on the call's batch.
     std::size_t ablation_probe(const Lane& lane, std::int32_t begin, std::int32_t width);
@@ -8476,6 +8478,9 @@ private:
     // After the armed call: synchronizes the stream, reads each probed turn's score into the table and decides the
     // lane (Cut once a score reaches the threshold, Stock once its last turn is read). Returns whether it was cut.
     bool ablation_decide(Lane& lane, std::uint32_t index);
+    // ablation_decide's reading: the scores of the next `n` unread user messages' ends, whose rows stand in gate_probe_
+    // (the stream is not yet synchronized). Returns whether the lane was cut.
+    bool ablation_read(Lane& lane, std::size_t n);
     // A request its probe cut, in place: its stock pass's pins and pages go (its blocks and snapshots stay the cache's:
     // the stock model's state), its keys become the cut's, its state the deepest cut state the prefix cache holds for
     // the prompt (or a root start) with its lane's byte on, and it prefills its prompt again from there. Returns the
@@ -8757,7 +8762,15 @@ private:
         std::vector<Tap> taps; // per chunk
         // The lane's DFlash2 frontier its taps capture (the ring the span copies holds its positions before it).
         std::uint32_t dflash_frontier = 0;
+        // --dynamic-ablation's probe (walk_probe_plan): per chunk, the columns of the lane's unread user messages' ends
+        // it holds, where its rows start in gate_probe_ (as columns), and the layers' capture counts.
+        std::vector<std::vector<std::int32_t>> probe_columns;
+        std::vector<std::size_t> probe_first;
+        std::vector<std::vector<std::uint8_t>> probe_rows;
+        std::size_t probes = 0; // the span's probe columns
     } walk_;
+    // walk_begin: the span's chunks' probe columns (LayerWalk::probe_columns); walk_step reads them once the span ends.
+    void walk_probe_plan(const Lane& lane);
     PinnedHostBuffer walk_host_{1}; // every chunk's io image, uploaded once per span
     // The next span's n-gram rows, read into walk_host_'s chunk slots while the current span's steps
     // run on the device (prefill_walk.cpp): chunk k is call first_call + k, its rows stand at slot k's

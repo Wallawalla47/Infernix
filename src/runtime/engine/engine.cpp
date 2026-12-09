@@ -772,11 +772,12 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     if (options.prompt_hidden_states && impl_->options.lossless) {
         throw std::invalid_argument("score_tokens prompt_hidden_states is not offered on the lossless route");
     }
-    // The last user message's end is found by Qwen4-35B-A3B's Program (its gate's turn ends); the Program refuses
-    // another Qwen4 artifact's prompt, and the other families have no such readout.
+    // The last user message's end is found by the Qwen4 family's Program (its gate's turn ends, models/ablate/turns.h);
+    // the other families have no such readout.
     if (options.hidden_states_at_last_user_end &&
         !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core)) {
-        throw std::invalid_argument("score_tokens hidden states at the last user message's end are Qwen4-35B-A3B's only");
+        throw std::invalid_argument("score_tokens hidden states at the last user message's end are offered on "
+                                    "Qwen4-35B-A3B and Qwen3.8-Flash-Next only");
     }
     const bool hidden_states          = options.prompt_hidden_states;
     const bool argmax_only = options.argmax_only;

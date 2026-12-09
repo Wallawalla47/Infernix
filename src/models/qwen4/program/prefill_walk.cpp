@@ -68,15 +68,24 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
 // walk span by span instead of both re-streaming every expert per call.
 std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     const std::size_t first = lane.next_call;
-    // --dynamic-ablation: a lane still probing its gate runs its prompt chunk-major (a walk reads no hidden state).
-    if (!expert_stream_ || residency_->frames() == 0 || walk_.active || lane.ablation.undecided() || c_.loops()) { return first; }
+    if (!expert_stream_ || residency_->frames() == 0 || walk_.active || c_.loops()) { return first; }
     std::size_t end     = first;
     std::uint32_t from  = lane.state_tokens;
     std::uint32_t total = 0;
+    // --dynamic-ablation: the span holds at most kGateProbeColumns unread user messages' ends (gate_probe_'s columns;
+    // ablation_fit_call gave no call more), whose gate scores walk_step reads once the span ends (walk_probe_plan).
+    std::size_t probes  = 0;
+    const auto probe_fits = [&](std::uint32_t to) {
+        return probes + ablation_pending_count(lane, from, to) <= static_cast<std::size_t>(kGateProbeColumns);
+    };
     std::vector<std::uint32_t> tokens{0}; // tokens of the span [first, first + i)
     while (end < lane.calls.size()) {
         const std::uint32_t width = lane.calls[end] - from;
-        if (width < static_cast<std::uint32_t>(kStreamMinColumns) || total + width > kWalkMaxTokens) { break; }
+        if (width < static_cast<std::uint32_t>(kStreamMinColumns) || total + width > kWalkMaxTokens ||
+            !probe_fits(lane.calls[end])) {
+            break;
+        }
+        probes += ablation_pending_count(lane, from, lane.calls[end]);
         total += width;
         from = lane.calls[end];
         ++end;
@@ -110,7 +119,7 @@ std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
     // (It once also gave wrong bits as a walk chunk, run as a decode call; streamed calls now run eagerly at any
     // width, Forward::begin_call, candidates SA-12.)
     if (end + 1 == lane.calls.size() && lane.calls[end] - from >= kWalkJoinMinTokens &&
-        total + (lane.calls[end] - from) <= kWalkMaxTokens) {
+        total + (lane.calls[end] - from) <= kWalkMaxTokens && probe_fits(lane.calls[end])) {
         total += lane.calls[end] - from;
         ++end;
         tokens.push_back(total);
@@ -192,6 +201,7 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     walk_.mtp.assign(n, std::nullopt);
     walk_.vision.assign(n, std::nullopt);
     walk_.mtp_vision.assign(n, {});
+    walk_probe_plan(lane);
     // The pinned image first (an allocation that fails under host RAM pressure), then the taps, which open staged
     // captures: one that fails part-way gives back those it opened.
     if (walk_host_.size() < n * walk_.io_stride) {
@@ -283,6 +293,40 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     walk_calls_ += n;
 }
 
+// --dynamic-ablation in a walk: a span runs layer-major, so its chunks' hidden states at the lane's unread user
+// messages' ends are all read once the span ends, and the gate decides there (walk_step), as a chunk-major call's probe
+// decides after the call. A cut then restarts from the deepest cut state, as after a chunk-major call; what it adds is
+// the stock work on the span's chunks after the deciding turn's (at most one span, kWalkMaxTokens). Ending each span at
+// the chunk of the first unread end instead would cost every undecided prompt with ends inside it another span's expert
+// stream per end (most requests stay stock).
+void ProgramImpl::walk_probe_plan(const Lane& lane) {
+    const std::size_t n = walk_.widths.size();
+    walk_.probe_columns.assign(n, {});
+    walk_.probe_first.assign(n, 0);
+    walk_.probe_rows.assign(n, {});
+    walk_.probes = 0;
+    if (gate_ == nullptr || !lane.ablation.undecided()) { return; }
+    const AblationGate& g = lane.ablation;
+    for (std::size_t c = 0; c < n; ++c) {
+        const auto b = static_cast<std::uint32_t>(walk_.begins[c]), e = b + static_cast<std::uint32_t>(walk_.widths[c]);
+        walk_.probe_first[c] = walk_.probes;
+        for (std::size_t t = g.first; t < g.turns.size(); ++t) {
+            if (g.turns[t].position >= b && g.turns[t].position < e) {
+                walk_.probe_columns[c].push_back(static_cast<std::int32_t>(g.turns[t].position - b));
+            }
+        }
+        walk_.probes += walk_.probe_columns[c].size();
+        if (!walk_.probe_columns[c].empty()) { walk_.probe_rows[c].assign(c_.stored_layers(), 0); }
+    }
+    if (walk_.probes > static_cast<std::size_t>(kGateProbeColumns)) {
+        throw std::logic_error("Qwen4: a layer walk's span holds more unread user messages' ends than the gate probe "
+                               "reads (walk_span_end did not end it)");
+    }
+    if (g.turns[g.first].position <static_cast<std::uint32_t>(walk_.begins.front())) {
+        throw std::logic_error("Qwen4: a layer walk starts past a user message's end the gate has not read");
+    }
+}
+
 std::uint64_t ProgramImpl::window_key() const noexcept {
     std::uint64_t h = 1469598103934665603ULL; // FNV-1a over the window's token ids
     for (const std::int32_t t : window_) {
@@ -367,6 +411,14 @@ execution::ForwardBatch ProgramImpl::walk_batch(std::size_t c) {
     if (scoring_) { // a scored prompt's (causal_score)
         fb.residual_out = score_residuals(walk_.begins[c], w);
         set_hidden_capture(fb, walk_.begins[c], w);
+    } else if (!walk_.probe_columns.empty() && !walk_.probe_columns[c].empty()) { // --dynamic-ablation's probe
+        const std::vector<std::int32_t>& columns = walk_.probe_columns[c];
+        const auto L       = static_cast<std::int32_t>(c_.stored_layers());
+        const std::size_t H = c_.hidden_size;
+        fb.hidden_out      = Tensor(static_cast<std::byte*>(gate_probe_.p) + walk_.probe_first[c] * L * H * 2ULL,
+                                    DType::BF16, {static_cast<std::int32_t>(H), L * static_cast<std::int32_t>(columns.size())});
+        fb.hidden_columns  = columns;
+        fb.hidden_rows     = &walk_.probe_rows[c];
     }
     return fb;
 }
@@ -411,6 +463,10 @@ bool ProgramImpl::walk_kv_only(std::size_t g, std::uint32_t l) const {
     if (l + 1 != c_.num_hidden_layers || !trims_last_layer() || c_.layer_types[l] == MixerKind::Gdn ||
         walk_.groups[g].second == walk_.widths.size()) {
         return false;
+    }
+    // A chunk the gate probes reads the last layer's MoE input (Forward::capture_hidden): its group runs layer_mixer.
+    for (std::size_t c = walk_.groups[g].first; c < walk_.groups[g].second; ++c) {
+        if (!walk_.probe_columns.empty() && !walk_.probe_columns[c].empty()) { return false; }
     }
     return forward_->last_layer_kept(walk_.widths.back()) > 0;
 }
@@ -698,6 +754,21 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     }
     walk_commit_taps(walk_, lane);
     prefix_after_prefill_call(lane, index, last);
+    // --dynamic-ablation: the span's probes decide before anything is sampled (walk_probe_plan).
+    if (walk_.probes != 0) {
+        for (const auto& rows : walk_.probe_rows) {
+            if (!rows.empty() && std::any_of(rows.begin(), rows.end(), [](std::uint8_t r) { return r != 1; })) {
+                throw std::logic_error("Qwen4: a layer walk's gate probe rows were not captured once per layer");
+            }
+        }
+        const std::size_t probes = std::exchange(walk_.probes, 0);
+        if (ablation_read(lane, probes)) { // synchronizes the stream
+            trace_round(RouteTraceKind::PrefillChunk, 1, width, tokens, 0, static_cast<std::uint32_t>(begin));
+            apply_prompt_routes(lane, width, 0);
+            walk_prefetch_ = WalkPrefetch{}; // read for the stock pass's call plan
+            return ablation_restarted(lane, index, start);
+        }
+    }
     if (last && lane.vision) { vision_release(lane); }
     if (!last) {
         {

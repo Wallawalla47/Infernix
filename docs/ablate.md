@@ -118,7 +118,7 @@ code, so it needs no package for it.
 
 ## Dynamic ablation
 
-`--dynamic-ablation on` (Inkling 2 and Qwen4-35B-A3B, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
+`--dynamic-ablation on` (Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
 requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
 prompt's user messages (its `<|end_message|>`: tool results, an assistant prefill or an answer opener are not the
 user's), the engine reads the gate's score there: over the gate's layers in order, the sum of each layer's weight times
@@ -135,25 +135,31 @@ the decision.
 infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
 ```
 
-**Qwen4-35B-A3B** takes the same option and contract, with these differences (design
+**Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** take the same option and contract, with these differences (design
 [§15A](maintainer/qwen4_35b_a3b-design.md#15a-ablation-sidecars-and-dynamic-ablation-d15-r12)):
 
 - A user message ends at the `<|im_end|>` that closes an `<|im_start|>user` message (the segment encoder writes control
-  tokens only from the template: tool results are role `tool`, never read). Gate layer `l` reads row `l` of the 40
-  rows `/v1/score` returns as `hidden_states`: layer `l + 1`'s mixer input (the 2,048-wide vector), and for `l` = 39
-  the last layer's MoE input. The thresholds' forms: reasoning effort `off`, and any other effort.
+  tokens only from the template). Tool results are not read: on Qwen4-35B-A3B they are role `tool`; Flash-Next's
+  template renders them as a user message of `<tool_response>` blocks, and a user message holding that token is not a
+  user turn (the frontend encodes message text without matching added tokens, so only the template writes it). Gate
+  layer `l` reads row `l` of the rows `/v1/score` returns as `hidden_states` (40 of 2,048 on the 35B, 48 of 2,560 on
+  Flash-Next): layer `l + 1`'s mixer input, and for the last row the last layer's MoE input. The thresholds' forms:
+  reasoning effort `off`, and any other effort.
 - The probe reads the turn ends inside whatever prompt call holds them (no call is split for it), and the stream is
   synchronized once after each such call (a prompt call that is not the prompt's last synchronizes anyway), so a stock
   request runs exactly the calls, and on the reproducible route the bits, it runs without the option. On the default
   route its calls are the same too, except that a prompt whose last user message's end lies in a pair call's tail (no
   chat prompt: the opener follows it) runs the two calls apart, and no request with a turn still to read joins a
-  prefill group or a layer walk.
+  prefill group.
+- Flash-Next's layer walk (a long prompt's streamed calls run layer by layer, so its offloaded experts cross the link
+  once per span) keeps walking: the span's calls read their turn ends as they run and the gate decides when the span
+  ends. A cut then also discards the stock work on the span's calls after the deciding turn's (at most one span, 65,536
+  tokens); a span holds at most 64 unread turn ends, so only a prompt with more than that walks other spans than it does without the option.
 - One prompt call reads at most 64 turn ends (a call holding more reads the first 64 and warns once).
-- `/v1/score` is not gated on the 35B (its scoring Engine scores every window on the stock model, and its
+- `/v1/score` is not gated on these models (their scoring Engine scores every window on the stock model, and its
   `ablation_gate` is null). For fitting, `/v1/score` takes `"hidden_states_position": "last_user_end"` (with
   `hidden_states` and `apply_chat_template` true): the hidden states at the prompt's last user message's end, where
-  the gate reads (Qwen4-35B-A3B only; `tools/ablate` records its gate there).
-- Not on Qwen3.8-Flash-Next (refused): its template wraps tool results in user messages.
+  the gate reads (Qwen4-35B-A3B and Flash-Next only; `tools/ablate` records their gates there).
 
 - The decision is the request's: a pause, a resume or a Replay keeps it. It is a function of the prompt: the highest
   score of its user turns, against the threshold. An agent's tool turns (requests that end in tool results) take the
@@ -200,8 +206,8 @@ infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkl
   `infernix_ablation_gate_probes_total` and `infernix_ablation_gate_cuts_total`, and `/metrics?format=json` marks each
   request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option):
   the [launcher](launcher.md#dashboard)'s **Recent requests** shows them.
-- Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models (Qwen3.8-Flash-Next included).
-- Where the gate comes from: `tools/ablate` writes one into every Inkling 2 and Qwen4-35B-A3B sidecar it exports unless told not to
+- Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
+- Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next sidecar it exports unless told not to
   (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere
   without a gate runs always on only. The gate is not read without `--dynamic-ablation on`.
 

@@ -1,9 +1,10 @@
-// --dynamic-ablation on for Qwen4-35B-A3B (docs/ablate.md#dynamic-ablation; design qwen4_35b_a3b-design.md §15A.2):
-// the port of Inkling 2's per-request gate onto this Program.
+// --dynamic-ablation on for Qwen4-35B-A3B and Qwen3.8-Flash-Next (docs/ablate.md#dynamic-ablation; design
+// qwen4_35b_a3b-design.md §15A.2): the port of Inkling 2's per-request gate onto this Program.
 //
 // Every request starts on the stock model. Its prompt's user messages end at the <|im_end|> closing each
-// <|im_start|>user message (the segment encoder's control tokens, never data: tool results are role `tool`, an
-// assistant prefill or answer opener is not a user message). The stock prefill probes the turns the decision table does
+// <|im_start|>user message (the segment encoder's control tokens, never data). A tool result is not one: the 35B's
+// template renders it as role `tool`, Flash-Next's as a user message of <tool_response> blocks, which the scan skips
+// (models/ablate/turns.h); an assistant prefill or answer opener is not one either. The stock prefill probes the turns the decision table does
 // not know, in order, inside whatever prompt call holds them (ForwardBatch::hidden_columns: layer l + 1's mixer input,
 // the row /v1/score's hidden_states returns, row 39 the last layer's MoE input), so the call plan, and with it every
 // stock column's bits, is the one the request runs without the option. After such a call the stream is synchronized
@@ -18,7 +19,7 @@
 #include "models/qwen4/program/program_impl.h"
 
 #include "models/qwen3_5/program/prefix/block_keys.h"
-#include "models/qwen4/program/gate_turns.h"
+#include "models/ablate/turns.h"
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
@@ -61,16 +62,19 @@ void ProgramImpl::init_ablation(std::uint64_t& allocated) {
 }
 
 std::vector<GateTurn> ProgramImpl::gate_turns(const qwen3_5::PreparedPromptData& prompt) const {
-    std::vector<TurnMedia> media;
+    std::vector<ablate::TurnMedia> media;
     if (!prompt.vision_items.empty()) {
         for (const qwen3_5::detail::VisionTokenRange& r : qwen3_5::detail::vision_ranges(prompt)) {
             media.push_back({r.begin, r.key});
         }
     }
-    const TurnTokens tokens{.open = options_.gate_open_token, .user = options_.gate_user_token, .end = options_.gate_end_token};
+    const ablate::TurnTokens tokens{.open = options_.gate_open_token,
+                                    .user = options_.gate_user_token,
+                                    .end  = options_.gate_end_token,
+                                    .tool = options_.gate_tool_token};
     std::vector<GateTurn> out;
-    for (const UserTurnEnd& turn :
-         user_turn_ends(std::span<const TokenId>(prompt.token_ids), tokens, media,
+    for (const ablate::UserTurnEnd& turn :
+         ablate::user_turn_ends(std::span<const TokenId>(prompt.token_ids), tokens, media,
                         [](std::uint64_t cumulative, std::uint64_t key) { return qwen3_5::detail::accumulate_vision(cumulative, key); })) {
         out.push_back({turn.position, turn.key});
     }
@@ -160,12 +164,17 @@ bool ProgramImpl::ablation_source_allowed(const AblationGate& g, std::uint32_t f
 }
 
 bool ProgramImpl::ablation_pending_in(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept {
+    return ablation_pending_count(lane, begin, end) != 0;
+}
+
+std::size_t ProgramImpl::ablation_pending_count(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept {
     const AblationGate& g = lane.ablation;
-    if (!g.undecided()) { return false; }
+    if (!g.undecided()) { return 0; }
+    std::size_t n = 0;
     for (std::size_t t = g.first; t < g.turns.size(); ++t) {
-        if (g.turns[t].position >= begin && g.turns[t].position < end) { return true; }
+        n += g.turns[t].position >= begin && g.turns[t].position < end ? 1U : 0U;
     }
-    return false;
+    return n;
 }
 
 std::size_t ProgramImpl::ablation_probe(const Lane& lane, std::int32_t begin, std::int32_t width) {
@@ -229,6 +238,10 @@ bool ProgramImpl::ablation_decide(Lane& lane, std::uint32_t index) {
     if (std::any_of(gate_probe_rows_.begin(), gate_probe_rows_.end(), [](std::uint8_t r) { return r != 1; })) {
         throw std::logic_error("Qwen4: the gate probe's rows were not captured once per layer");
     }
+    return ablation_read(lane, n);
+}
+
+bool ProgramImpl::ablation_read(Lane& lane, std::size_t n) {
     const std::size_t H = c_.hidden_size, L = c_.stored_layers();
     CUDA_CHECK(cudaMemcpyAsync(gate_probe_host_.data(), gate_probe_.p, 2 * H * L * n, cudaMemcpyDeviceToHost,
                                device_.stream));

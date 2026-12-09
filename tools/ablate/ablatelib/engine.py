@@ -35,10 +35,10 @@ def is_inkling(artifact: Path) -> bool:
     return text_model_type(artifact) == "inkling2_loop_text"
 
 
-# The models --dynamic-ablation on runs on, by their text component's model_type: Inkling 2 Mini and Qwen4-35B-A3B
-# (Qwen4MoeForCausalLM, family qwen4). Qwen3.8-Flash-Next shares the qwen4 family but is "qwen4_exp_text": the
-# engine refuses --dynamic-ablation on it, so it has no gate.
-GATE_MODEL_TYPES = ("inkling2_loop_text", "qwen4_moe_text")
+# The models --dynamic-ablation on runs on, by their text component's model_type: Inkling 2 Mini, and the qwen4 family's
+# Qwen4-35B-A3B (Qwen4MoeForCausalLM) and Qwen3.8-Flash-Next (Qwen4ExpForCausalLM).
+QWEN4_MODEL_TYPES = ("qwen4_moe_text", "qwen4_exp_text")
+GATE_MODEL_TYPES = ("inkling2_loop_text",) + QWEN4_MODEL_TYPES
 
 
 def supports_gate(artifact: Path) -> bool:
@@ -47,11 +47,11 @@ def supports_gate(artifact: Path) -> bool:
 
 
 def gate_reads_user_end(artifact: Path) -> bool:
-    """Qwen4-35B-A3B: its chat prompt ends with the generation prompt, so /v1/score's default hidden-state position
+    """The qwen4 family: its chat prompt ends with the generation prompt, so /v1/score's default hidden-state position
     (the prompt's last token) is not where the gate reads (the <|im_end|> closing the last user message):
     the gate's recordings ask for hidden_states_position "last_user_end". Inkling 2's prompt ends after a closed
     message, where the two coincide, so its requests stay as they were."""
-    return text_model_type(artifact) == "qwen4_moe_text"
+    return text_model_type(artifact) in QWEN4_MODEL_TYPES
 
 
 class EngineError(RuntimeError):

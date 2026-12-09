@@ -401,7 +401,7 @@ def main() -> int:
     def gate_args(p):
         p.add_argument("--no-gate", action="store_true",
                        help="leave the refusal gate out (by default the sidecar carries the run's gate, for "
-                            "--dynamic-ablation on; Inkling 2 and Qwen4-35B-A3B only, fitted once a run)")
+                            "--dynamic-ablation on; Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next only, fitted once a run)")
         p.add_argument("--gate-layers", help="the layers the gate reads (hidden-state rows), as 9-21 or 9,13,21 "
                                              "(default: Inkling 2 Mini's 9-21, Qwen4-35B-A3B's 15-35)")
 
