@@ -547,6 +547,7 @@ Options parse_options(int argc, char** argv) {
 
         if (arg == "--prompt") {
             options.prompt = value(arg);
+            if (options.prompt.empty()) { throw std::invalid_argument("--prompt is empty"); }
         } else if (arg == "--chat-template") {
             options.chat_template_path = value(arg);
         } else if (arg == "--lora") {
@@ -674,7 +675,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--draft-tree-paths") {
             options.speculative.draft_tree_paths = parse_u32(value(arg), "draft-tree-paths");
         } else if (arg == "--ngram-tree-nodes") {
-            options.speculative.ngram_tree_nodes = parse_u32(value(arg), "ngram-tree-nodes");
+            options.speculative.ngram_tree_nodes = parse_u32(value(arg), "ngram-tree-nodes", true);
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--raw-output") {

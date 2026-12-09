@@ -297,6 +297,9 @@ void check_refusals() {
     refused([](Fixture& f) { f.config["loop_config"]["hc_count"] = 4; }, "hc_count differs", "hc_count");
     refused([](Fixture& f) { f.config["loop_config"]["mixer_source"] = "layer_tap"; }, "core_exit", "layer_tap mixers");
     refused([](Fixture& f) { f.config["loop_config"]["core_end"] = kLayers + 1; }, "outside this model's", "core end");
+    // Past 32 bits: a value that would truncate to a valid layer is refused, not read as that layer.
+    refused([](Fixture& f) { f.config["loop_config"]["core_end"] = (std::uint64_t{1} << 32) + kCoreEnd; },
+            "in [0, 4294967295]", "core end past 32 bits");
     refused([](Fixture& f) { f.config["loop_config"]["entry_rank"] = 6; }, "multiples of four", "entry rank");
     refused(none, "lies outside 1 .. its max_passes", "--loop-passes above max_passes", kMaxPasses + 1);
     refused(none, "--loop-default-passes", "per-request depth", 3, 2);

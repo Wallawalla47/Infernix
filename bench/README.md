@@ -102,7 +102,7 @@ infernix_bench --weights <artifact.ninfer>
           [--use-original-int8-prefill-kernel]
           [--use-original-nvfp4-prefill-kernel] [--prefill-split-workspace-mib <n>]
           [--reproducible] [--fast-path <name>]... [--no-fast-path <name>]...
-          [--spec <mtp|dflash|dflash2|auto> --draft-tokens <n|auto>] [--lm-head-draft]
+          [--spec <auto|off|mtp|dflash|dflash2|dspark|dspine> --draft-tokens <n|auto>] [--lm-head-draft]
           [--device <id>] [--no-cuda-graph] [--profile-measured]
           [-o, --output <table|json|csv>] [--output-file <path>]
 ```

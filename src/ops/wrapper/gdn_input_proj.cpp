@@ -1004,10 +1004,16 @@ void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_
     if (conv_state_in.data != conv_state_out.data && overlaps(conv_state_in, conv_state_out)) {
         throw std::invalid_argument("gdn_input_proj_conv_prefill: the states are disjoint or the same storage");
     }
-    for (const Tensor* out : std::initializer_list<const Tensor*>{&query, &key, &value, &z}) {
+    const std::array<const Tensor*, 4> outputs{&query, &key, &value, &z};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
         for (const Tensor* other : std::initializer_list<const Tensor*>{&x, &conv_weight, &conv_state_in, &conv_state_out}) {
-            if (overlaps(*out, *other)) {
+            if (overlaps(*outputs[i], *other)) {
                 throw std::invalid_argument("gdn_input_proj_conv_prefill: operands and outputs must not overlap");
+            }
+        }
+        for (std::size_t j = i + 1; j < outputs.size(); ++j) {
+            if (overlaps(*outputs[i], *outputs[j])) {
+                throw std::invalid_argument("gdn_input_proj_conv_prefill: the outputs must not overlap");
             }
         }
     }

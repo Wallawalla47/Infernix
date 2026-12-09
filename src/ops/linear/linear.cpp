@@ -102,6 +102,11 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q6_dispatch(x, w, out, policy, stream);
         return;
     case QType::Q8_G32_FP16:
+        // Every Q8 kernel reads row_split_k128_v1's row-major planes: a q8_tiles16 matrix (Inkling 2's DSpark
+        // projections, which their own Ops read) would be misread.
+        if (w.layout != QuantLayout::RowSplit) {
+            throw std::invalid_argument("linear: a Q8_G32_FP16 weight must be row_split_k128_v1");
+        }
         // q8-dual-int8 / a8-activations: an admitted problem's activations encoded in the workspace, any width.
         if (const int limbs = detail::q8_dual_int8_limbs(routes);
             limbs != 0 && workspace != nullptr && !column_invariant(policy) &&

@@ -154,12 +154,13 @@ export function PathPicker({
   // The box takes a name in the listed folder, never a path (the folder is picked above).
   const notAName = /[\\/]/.test(fileName) || fileName === "." || fileName === "..";
   const listed = !(current.length === 0 || listing.isLoading || listing.isError || Boolean(data?.error));
-  // A folder that could not be listed (missing, unreadable) is not offered; a file must be in it unless it is new.
+  // A folder that could not be listed (missing, unreadable) is not offered; a file must be one it lists (of a kind
+  // the picker offers) unless it is new.
   const ready = files
     ? listed &&
       fileName.length > 0 &&
       !notAName &&
-      (Boolean(files.newFile) || entries.some((entry) => entry.kind === "file" && entry.name === fileName))
+      (Boolean(files.newFile) || shown.some((entry) => entry.kind === "file" && entry.name === fileName))
     : listed;
   const choose = (chosen: string) => {
     onSelect(chosen);

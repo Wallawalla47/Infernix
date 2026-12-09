@@ -3,8 +3,9 @@
 // The scalar arithmetic of Inkling 2's visit chain (docs/maintainer/inkling2_mini-design.md §2.5; the pinned orders of
 // .local NUMERICS "Reduction orders" become the reproducible route's bits): host and device give the same bits, so the
 // tests' emulations and the kernels share one definition. Only IEEE binary32 operations with round-to-nearest-even and
-// explicit fma are used (host translation units compile with -ffp-contract=off); on the device `Fast` (narrow calls: the
-// visit kernels of visit.cu choose it by width) takes canonical_fast.cuh's straight-line forms of them, the same bits.
+// explicit fma are used (host translation units compile with -ffp-contract=off); on the device `Fast` takes
+// canonical_fast.cuh's straight-line forms of them, the same bits (visit.cu's entry kernels instantiate it for every
+// width; a call's width picks only which kernel runs).
 
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/inkling2_visit.h"

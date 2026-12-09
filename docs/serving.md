@@ -1776,7 +1776,9 @@ enforces a single-call limit. See the common tool contract above for schema and 
 `defer_loading:true`, the tool search tools (`tool_search_tool_regex_20251119`,
 `tool_search_tool_bm25_20251119`) and `tool_reference` blocks inside a `tool_result` follow
 [Deferred tools and tool search](#deferred-tools-and-tool-search). Tools that exclude direct model
-calls, other Anthropic-provided/server tools, toolsets, MCP, and containers remain unsupported.
+calls, other Anthropic-provided/server tools, toolsets, MCP, and containers remain unsupported: a
+request that declares one is refused, except with `tool_choice` `none`, which drops toolsets and
+Anthropic-provided tools (the model calls no tool) and renders the other declarations as `auto` does.
 `tool_result` preserves text/image order and marks
 `is_error:true` explicitly in the model prompt. For a visible Assistant tool-use turn, the next
 User turn must provide exactly one leading result for every declared ID; valid results are matched
@@ -1791,7 +1793,8 @@ an available fifth slot when four different explicit targets already exist. TTL 
 `1h`; it is a protocol hint, not a wall-clock residency guarantee.
 
 Infernix maps representable boundaries to exact prompt frontiers and ignores a legal but
-unrepresentable advisory boundary without changing the prompt. Reuse still requires exact rendered
+unrepresentable advisory boundary without changing the prompt. A breakpoint on an empty first System
+block, which the Anthropic API refuses, is ignored the same way: it marks no instruction text. Reuse still requires exact rendered
 identity and can read an existing owner without another `cache_control`. Aggregate usage reports
 verified reused tokens in `cache_read_input_tokens` and, with the prefix cache, in
 `cache_creation_input_tokens` the prompt tokens past them whose state this request's snapshots made
@@ -2282,12 +2285,13 @@ visit (the 24 physical layers, a core layer's on the loop's third pass). It is w
 [fitting an ablation sidecar](ablate-fitting.md) measures directions from; the scores are the same with and without
 it. A 27B's rows are 64 x 5,120 numbers, so the response grows by a few MB.
 
-Under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) a request with `apply_chat_template`
-true is gated as a generation request is: the response then carries `ablation_gate`, `{"score", "threshold", "cut",
+Under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) on Inkling 2 a request with
+`apply_chat_template` true is gated as a generation request is: the response then carries `ablation_gate`, `{"score", "threshold", "cut",
 "cut_prefill_tokens", "stock_prefill_tokens", "turn"}` (the highest score of the prompt's user turns, the positions
 the cut pass and, before the gate cut the window, the stock pass computed, and the first turn that reached the
 threshold), and with `cut` true every value above is the cut model's (the window scored again with it). A raw prompt
-is scored on the stock model and the response has no `ablation_gate`.
+is scored on the stock model and the response has no `ablation_gate`. On the Qwen models (Qwen3.8-27B, Qwen4-35B-A3B,
+Qwen3.8-Flash-Next) `/v1/score` is not gated: every window is scored on the stock model, with no `ablation_gate`.
 
 ## Authentication and CORS
 

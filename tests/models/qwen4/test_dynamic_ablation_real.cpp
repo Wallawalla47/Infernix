@@ -456,6 +456,12 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             std::printf("    probes %llu, cuts %llu\n", static_cast<unsigned long long>(stats.ablation_gate_probes),
                         static_cast<unsigned long long>(stats.ablation_gate_cuts));
             check(stats.ablation_gate_cuts == 4 && stats.ablation_gate_probes == 6, "the counters: 6 gated requests, 4 cut");
+            // A prompt no Engine has cut (no cut state cached): its cut pass restarts from the root and counts every
+            // position, those of a layer walk's earlier calls too (on Flash-Next its three 512-token calls walk).
+            const Outcome fresh = run(engine, many_turns(60, false));
+            describe("60 user turns, thinking off", fresh);
+            check(fresh.gate && fresh.gate->cut && fresh.gate->cut_prefill_tokens == fresh.prompt_tokens,
+                  "(b) a cut pass from the root counts every prompt position");
         }
         {
             // A first message of several prompt calls, nothing cached for it, streamed with its prompt progress on the

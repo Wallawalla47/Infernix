@@ -1503,6 +1503,9 @@ void check_entry(const EntryArgs& a) {
         if (a.tail.cand == nullptr || a.tail.conv == nullptr || a.tail_out == nullptr) {
             throw std::invalid_argument("inkling2 visit_entry: a tail needs its cand, conv taps and output");
         }
+        if (!aligned16(a.tail.cand) || !aligned16(a.tail.conv) || !aligned16(a.tail_out)) {
+            throw std::invalid_argument("inkling2 visit_entry: a tail's cand, conv taps and output are 16-byte aligned");
+        }
     }
     if (a.input == nullptr && !tail) { throw std::invalid_argument("inkling2 visit_entry: the visit needs an input"); }
     if (a.queries != nullptr) {

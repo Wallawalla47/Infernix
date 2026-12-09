@@ -1259,8 +1259,8 @@ Workspace carve_workspace(void* base, std::int32_t experts, std::int32_t interme
 void moe_route(const std::uint16_t* x, std::int32_t columns, const std::uint16_t* router, const float* bias,
                std::int32_t experts, std::int32_t hidden, float route_scale, const Workspace& workspace,
                cudaStream_t stream, std::int32_t* record) {
-    if (hidden != Inkling::kHidden || experts <= 0 || experts > 256 || columns <= 0 || columns > workspace.capacity) {
-        throw std::invalid_argument("w4a4_sparse_moe router: H = 2304, at most 256 experts, 1..capacity columns");
+    if (hidden != Inkling::kHidden || experts < kTopK || experts > 256 || columns <= 0 || columns > workspace.capacity) {
+        throw std::invalid_argument("w4a4_sparse_moe router: H = 2304, kTopK..256 experts, 1..capacity columns");
     }
     const int per_cta = route_columns(columns);
     const dim3 grid((experts + kRouteWarps - 1) / kRouteWarps, (columns + per_cta - 1) / per_cta);
@@ -1285,8 +1285,8 @@ __global__ void __launch_bounds__(kRouteThreads) select_kernel(const float* __re
 
 void moe_select(const float* logits, std::int32_t columns, const float* bias, std::int32_t experts, float route_scale,
                 const Workspace& workspace, cudaStream_t stream) {
-    if (experts <= 0 || experts > 256 || columns <= 0 || columns > workspace.capacity) {
-        throw std::invalid_argument("w4a4_sparse_moe select: at most 256 experts, 1..capacity columns");
+    if (experts < kTopK || experts > 256 || columns <= 0 || columns > workspace.capacity) {
+        throw std::invalid_argument("w4a4_sparse_moe select: kTopK..256 experts, 1..capacity columns");
     }
     const dim3 grid((columns + kRouteWarps - 1) / kRouteWarps);
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic, {grid, dim3(kRouteThreads), 0, stream}, select_kernel,

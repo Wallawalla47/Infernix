@@ -149,7 +149,8 @@ void HostSlabStore::copy_moves(PrefixCacheIndex& index, HostMemoryWorker& worker
     if (moves.empty()) { return; }
     // A move commits once copy_ is ready (step): one whose copy was never posted (an allocation failing under the very
     // memory pressure a release answers, or a stopping worker) would hand its entry a `to` slab never written. The plan
-    // is undone instead, and a later step plans it again.
+    // is undone instead and the release goes on: the next step plans it again. Its caller still records the release
+    // it began (begin_release's aim), so the steps that finish it keep coming.
     try {
         std::vector<std::pair<std::byte*, const std::byte*>> copies;
         copies.reserve(moves.size());
@@ -157,6 +158,8 @@ void HostSlabStore::copy_moves(PrefixCacheIndex& index, HostMemoryWorker& worker
         copy_ = worker.post([copies = std::move(copies), bytes = slab_bytes_] {
             for (const auto& [to, from] : copies) { copy_streaming(to, from, bytes); }
         });
+    } catch (const std::exception&) {
+        index.cancel_host_moves(moves);
     } catch (...) {
         index.cancel_host_moves(moves);
         throw;
@@ -198,6 +201,7 @@ HostSlabStore::Progress HostSlabStore::step(PrefixCacheIndex& index, bool restor
     if (index.finish_host_shrink()) {
         const std::size_t kept = (index.host_slab_limit() + per_chunk_ - 1U) / per_chunk_;
         std::vector<Chunk> gone;
+        gone.reserve(chunks_.size() > kept ? chunks_.size() - kept : 0U); // the loop below cannot stop halfway
         while (chunks_.size() > kept) {
             freeing_bytes_ += chunks_.back()->size();
             gone.push_back(std::move(chunks_.back()));
@@ -211,12 +215,19 @@ HostSlabStore::Progress HostSlabStore::step(PrefixCacheIndex& index, bool restor
         }
         // One chunk at a time with a pause between: each unregistration holds the driver (about 1.7 ms for 64 MiB,
         // during which the round thread's launches wait), so back-to-back calls would add up inside one round.
-        freeing_ = worker.post([gone = std::move(gone)]() mutable {
-            for (std::size_t i = 0; i < gone.size(); ++i) {
-                if (i != 0) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
-                gone[i].reset();
-            }
-        });
+        try {
+            freeing_ = worker.post([gone = std::move(gone)]() mutable {
+                for (std::size_t i = 0; i < gone.size(); ++i) {
+                    if (i != 0) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+                    gone[i].reset();
+                }
+            });
+        } catch (const std::exception&) {
+            // Not posted (an allocation failing, or a stopping worker): the unwinding freed the chunks here, so the
+            // release has ended.
+            out.released     = std::exchange(freeing_bytes_, 0);
+            out.release_done = true;
+        }
         return out;
     }
     copy_moves(index, worker); // entries that landed past the ceiling since the last plan

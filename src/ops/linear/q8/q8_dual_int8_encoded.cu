@@ -242,7 +242,7 @@ __global__ __launch_bounds__(kSiluThreads) void silu_mul_q8_encode_kernel(const 
 // The limbs linear() runs `w` with under `routes` (its q8-dual-int8 condition), 0 if it takes another route.
 int limbs_of(const Weight& w, LinearPolicy policy, LinearRoutes routes) {
     const int limbs = detail::q8_dual_int8_limbs(routes);
-    if (limbs == 0 || w.qtype != QType::Q8_G32_FP16 || column_invariant(policy) ||
+    if (limbs == 0 || w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit || column_invariant(policy) ||
         !detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs) || w.k > kMaxK) {
         return 0;
     }

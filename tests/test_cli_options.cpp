@@ -62,6 +62,16 @@ int run_tests() {
                                        "a", "--json-object"});
                       }),
                       "regex and JSON were accepted together");
+    // An explicit --prompt "" says what is wrong, not that neither input was given.
+    std::string empty_prompt;
+    try {
+        (void)parse({"infernix", "model.ninfer", "--prompt", ""});
+    } catch (const std::invalid_argument& error) { empty_prompt = error.what(); }
+    failures += check(empty_prompt == "--prompt is empty", "an empty --prompt was not reported as empty");
+    // --ngram-tree-nodes 0 is its documented "off", as in serve.
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--ngram-tree-nodes", "0"})
+                              .speculative.ngram_tree_nodes == 0,
+                      "--ngram-tree-nodes 0 was refused");
     failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--expert-tail-skip", "8"})
                               .expert_tail_skip == 8,
                       "--expert-tail-skip did not parse");

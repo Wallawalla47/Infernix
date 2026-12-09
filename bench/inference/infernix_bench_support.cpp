@@ -568,7 +568,7 @@ std::string usage_text(std::string_view program) {
         << "  --prefill-split-workspace-mib <n>  prompt-attention split workspace (default: "
         << kDefaultPrefillSplitWorkspaceMiB << ";\n"
         << "                              128-384 recommended, 0 = no splitting)\n"
-        << "  --spec <mtp|dflash|dflash2|dspark|auto>  speculative backend (default: none); auto (with\n"
+        << "  --spec <auto|off|mtp|dflash|dflash2|dspark|dspine>  speculative backend (default: off); auto (with\n"
         << "                             --draft-tokens auto) lets the Engine pick the artifact's\n"
         << "                             fastest measured drafter, which the report records\n"
         << "  --draft-tokens <n>|auto    MTP 1..7 (Qwen3.5/3.6 1..5); DFlash/DFlash2 1..15\n"

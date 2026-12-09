@@ -455,8 +455,9 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         // turn the output limit cut, and either part can be present. Thinking cannot be continued,
         // because the template places the content inside an ambiguous reasoning opener, and media
         // has no continuation position at all.
+        // The family's templates take an absent enable_thinking as enabled (serve resolves it concretely).
         if (final.role != ChatRole::Assistant || final.has_media() ||
-            context.value("enable_thinking", false)) {
+            context.value("enable_thinking", true)) {
             throw std::invalid_argument("assistant continuation requires a final assistant message "
                                         "without media and with thinking disabled");
         }
