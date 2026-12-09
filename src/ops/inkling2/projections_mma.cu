@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "core/tensor.h"
+#include "ops/common/canonical_fast.cuh"
 #include "ops/common/dynamic_shared.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/ggml/ggml_a8.h"
@@ -63,7 +64,19 @@ struct MmaParams {
     std::int32_t columns;
     std::int32_t x8_stride = 0; // A8: words between encoded columns
     bool q8_tiles          = false; // projections_dmma: Q8 storage in q8_tiles16 order
+    bool tanh_out          = false; // ProjectionArgs::tanh_out (BF16 storage, 16-bit inputs: the Tanh instances)
 };
+
+// An FP32 output as stored: with Tanh (compiled into the BF16-storage, 16-bit-input instances, the forget-gain calls'),
+// its canonical tanh when the call asks (ProjectionArgs::tanh_out); every other instance stores the value.
+template <bool Tanh>
+__device__ __forceinline__ float stored(float v, bool tanh_out) {
+    if constexpr (Tanh) {
+        return tanh_out ? canon::tanh_fast(v) : v;
+    } else {
+        return v;
+    }
+}
 
 template <int BM, int BN, int WM, int WN, int S, int MinBlocks, int BK = 64>
 using Schedule = d::Bf16A16MmaSchedule<BM, BN, BK, WM, WN, S, MinBlocks, Cache::cg, Cache::cg,
@@ -152,12 +165,12 @@ __device__ __forceinline__ void q8_compute_stage(const std::uint8_t* codes, cons
 }
 
 // The tile through shared memory (every copy landed and every thread past its reads): FP32 [BN][BM + 4], then 16-byte
-// rows of the [T][rows] output. Accumulator (mi, ni, q) of warp (wm, wn): row wm WM + 16 mi + g + 8 (q >> 1), column
-// wn WN + 8 ni + 2t + (q & 1).
-template <class Sched, class Out>
+// rows of the [T][rows] output (FP32: stored<Tanh>). Accumulator (mi, ni, q) of warp (wm, wn): row wm WM + 16 mi + g + 8
+// (q >> 1), column wn WN + 8 ni + 2t + (q & 1).
+template <class Sched, class Out, bool Tanh>
 __device__ __forceinline__ void store_tile(unsigned char* shared_raw,
                                            const float (&accum)[Sched::kMmaRows][Sched::kMmaTokens][4],
-                                           const MmaSegment& seg, int m0, int n0, int T) {
+                                           const MmaSegment& seg, int m0, int n0, int T, bool tanh_out) {
     constexpr int BM = Sched::kBlockRows, BN = Sched::kBlockTokens, THREADS = Sched::kThreads, LD = BM + 4;
     constexpr int kPasses = kStorePasses<Sched>, CW = BN / kPasses; // columns a pass stages
     static_assert(Sched::kWarpsTokens % kPasses == 0, "a pass stages whole warps' columns");
@@ -201,13 +214,14 @@ __device__ __forceinline__ void store_tile(unsigned char* shared_raw,
             if (!vector) {
                 for (int i = 0; i < kPer && m0 + r + i < M; ++i) {
                     if constexpr (std::is_same_v<Out, float>) {
-                        dst[i] = v[i];
+                        dst[i] = stored<Tanh>(v[i], tanh_out);
                     } else {
                         dst[i] = __float2bfloat16_rn(v[i]);
                     }
                 }
             } else if constexpr (std::is_same_v<Out, float>) {
-                *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
+                *reinterpret_cast<float4*>(dst) = make_float4(stored<Tanh>(v[0], tanh_out), stored<Tanh>(v[1], tanh_out),
+                                                              stored<Tanh>(v[2], tanh_out), stored<Tanh>(v[3], tanh_out));
             } else {
                 uint4 packed;
                 unsigned* words = reinterpret_cast<unsigned*>(&packed);
@@ -338,7 +352,7 @@ __global__ void __launch_bounds__(Sched::kThreads, Sched::kMinBlocksPerSm) proje
     ops::cp_wait<0>();
     __syncthreads();
     pdl::trigger_dependents();
-    store_tile<Sched, Out>(shared_raw, accum, seg, m0, n0, T);
+    store_tile<Sched, Out, !Q8>(shared_raw, accum, seg, m0, n0, T, p.tanh_out);
 }
 
 template <class Sched, class Out, bool Q8 = false, bool Halves = false>
@@ -654,7 +668,7 @@ __global__ void __launch_bounds__(Sched::kThreads, Sched::kMinBlocksPerSm) proje
     ops::cp_wait<0>();
     __syncthreads();
     pdl::trigger_dependents();
-    store_tile<Sched, Out>(shared_raw, accum, seg, m0, n0, T);
+    store_tile<Sched, Out, false>(shared_raw, accum, seg, m0, n0, T, false);
 }
 // A call's distinct 8-bit inputs (up to three) encoded in one launch: a8_encode_columns' codec and layout
 // (ops/ggml/ggml_a8.h: per 32-slice the scale of its largest magnitude and the codes; a column's K codes, then its
@@ -920,7 +934,7 @@ __global__ void __launch_bounds__(Splits * 32, Q8 ? 16 / Splits : 1) projections
             const int row = m0 + g + (e >= 2 ? 8 : 0), col = 8 * n + 2 * t + (e & 1);
             if (row >= M || col >= T) { continue; }
             if constexpr (std::is_same_v<Out, float>) {
-                out[static_cast<std::size_t>(col) * M + row] = v;
+                out[static_cast<std::size_t>(col) * M + row] = stored<!Q8>(v, p.tanh_out);
             } else {
                 out[static_cast<std::size_t>(col) * M + row] = __float2bfloat16_rn(v);
             }
@@ -985,10 +999,14 @@ MmaParams mma_params(const ProjectionArgs& a, int k_multiple, const char* what) 
         throw std::invalid_argument(std::string("inkling2 ") + what + ": 1-8 segments, positive columns, K a multiple of " +
                                     std::to_string(k_multiple));
     }
+    if (a.tanh_out && (!a.fp32_out || a.segments[0].q8_scales != nullptr)) {
+        throw std::invalid_argument(std::string("inkling2 ") + what + ": tanh_out needs FP32 outputs and BF16 storage");
+    }
     MmaParams p{};
-    p.count   = a.count;
-    p.k       = a.k;
-    p.columns = a.columns;
+    p.count    = a.count;
+    p.k        = a.k;
+    p.columns  = a.columns;
+    p.tanh_out = a.tanh_out;
     // One storage for the call: BF16, Q8 rows (codes 8-byte aligned a row, stride a multiple of 128), or Q8 tiles
     // (q8_tiles16: rows a multiple of 16, stride K, scales 4-byte aligned).
     const bool q8 = a.segments[0].q8_scales != nullptr;
@@ -1050,10 +1068,14 @@ void projections_mma(const ProjectionArgs& a, cudaStream_t stream) {
     if (a.columns <= 0 || a.k <= 0 || a.k % 64 != 0 || a.count <= 0 || a.count > kMaxProjectionSegments) {
         throw std::invalid_argument("inkling2 projections_mma: 1-8 segments, positive columns, K a multiple of 64");
     }
+    if (a.tanh_out && (!a.fp32_out || a.segments[0].q8_scales != nullptr || a.x8[0] != nullptr)) {
+        throw std::invalid_argument("inkling2 projections_mma: tanh_out needs FP32 outputs, BF16 storage and 16-bit inputs");
+    }
     MmaParams p{};
-    p.count   = a.count;
-    p.k       = a.k;
-    p.columns = a.columns;
+    p.count    = a.count;
+    p.k        = a.k;
+    p.columns  = a.columns;
+    p.tanh_out = a.tanh_out;
     std::int32_t widest = 0;
     // One storage for the call: BF16, or Q8 (codes and scales, stride a multiple of 128). 8-bit inputs take output rows
     // of any length (the head's FP32 logits rows).

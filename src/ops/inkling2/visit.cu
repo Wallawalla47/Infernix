@@ -1285,7 +1285,9 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) mlp_entry_wide_ker
 // One CTA per (column, kind): a kind's gating and norm need only its own vectors, so the kinds run side by side. Wide (calls of more
 // than kNarrowColumns columns): a flat grid with a column's kinds together, the columns from the last down, so a column reads its
 // mix and message rows once for the three kinds and the projections' last-written rows first, while L2 still holds them.
-template <bool Wide>
+// Activated (GateExitArgs::fg_activated): fg holds tanh(f) and tanh(g), so the gate only blends; the tanhs, two a value
+// (half this kernel's time, 2026-12-09), are then spread over the forget-gain projection's CTAs.
+template <bool Wide, bool Activated>
 __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs a) {
     __shared__ float s1[1][kWarpsH];
     __shared__ float s2[kWarpsH];
@@ -1321,7 +1323,13 @@ __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs 
     load8(fg + c, f);
     load8(fg + kHidden + c, g);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { x[j] = message_gate<true>(xv[j], m[j], f[j], g[j]); }
+    for (int j = 0; j < 8; ++j) {
+        if constexpr (Activated) {
+            x[j] = message_blend(xv[j], m[j], f[j], g[j]);
+        } else {
+            x[j] = message_gate<true>(xv[j], m[j], f[j], g[j]);
+        }
+    }
     float sq[1] = {fold8(x, x)};
     cta_sum<1>(sq, s1);
     const float r = rms_factor(sq[0], static_cast<float>(kHidden));
@@ -1601,10 +1609,12 @@ void gate_exit(const GateExitArgs& a, cudaStream_t stream) {
     }
     if (a.columns <= kFastColumns) {
         const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns), static_cast<unsigned>(a.kinds)), dim3(kThreads), 0, stream};
-        CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel<false>, a));
+        CUDA_CHECK(a.fg_activated ? pdl::launch_consumer(config, gate_exit_kernel<false, true>, a)
+                                  : pdl::launch_consumer(config, gate_exit_kernel<false, false>, a));
     } else {
         const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns * a.kinds)), dim3(kThreads), 0, stream};
-        CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel<true>, a));
+        CUDA_CHECK(a.fg_activated ? pdl::launch_consumer(config, gate_exit_kernel<true, true>, a)
+                                  : pdl::launch_consumer(config, gate_exit_kernel<true, false>, a));
     }
 }
 

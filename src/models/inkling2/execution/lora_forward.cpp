@@ -221,7 +221,7 @@ void LoraForward::gate_down(std::uint32_t layer, std::int32_t first_kind, std::i
 }
 
 void LoraForward::gate_outputs(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
-                               const std::uint16_t* z, float* fg, bool prompt, cudaStream_t stream) const {
+                               const std::uint16_t* z, float* fg, bool activated, bool prompt, cudaStream_t stream) const {
     const auto& gates = p_.layers[layer].gates;
     ik::ProjectionArgs a{};
     a.columns = columns;
@@ -246,8 +246,19 @@ void LoraForward::gate_outputs(std::uint32_t layer, std::int32_t first_kind, std
         add(g.message, i, forget + hidden_);
     }
     if (term.count == 0) { return; }
+    if (activated) { // gate_output_terms said none: the forward's choice and these terms disagree
+        throw std::logic_error("inkling2 LoRA: a message gate's forget or message term over activated rows");
+    }
     shrink(a, prompt, stream); // the base launch is FP32, U BF16: never folded
     ik::lora_term_add(term, stream);
+}
+
+bool LoraForward::gate_output_terms(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds) const {
+    const auto& gates = p_.layers[layer].gates;
+    for (std::int32_t i = 0; i < kinds; ++i) {
+        if (gates[first_kind + i].outputs()) { return true; }
+    }
+    return false;
 }
 
 } // namespace infernix::models::inkling2

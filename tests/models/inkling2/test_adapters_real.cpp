@@ -19,8 +19,8 @@
 //     always-on one's with and without the prefix cache; a tool turn takes its user turn's decision (the decision
 //     table warm or empty); a multi-layer gate's score is its weighted sum; each thinking form takes its own threshold;
 //     templated /v1/score windows gated, ungated, raw ones stock; a conversation stays cut from the first user turn
-//     that fires (table empty or warm); refusals by name. With the nonzero adapter beside the sidecar, an ungated reply
-//     is the adapter run's and a gated one the adapter's with the always-on cut.
+//     that fires (table empty or warm); refusals by name. With a strong 24-layer adapter beside the sidecar, an
+//     ungated reply is the adapter run's and a gated one the adapter's with the always-on cut.
 //
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (skips without it)
 
@@ -161,8 +161,9 @@ void require_replies(const std::string& label, const std::vector<Tokens>& expect
     }
 }
 
-// A PEFT adapter over the modules each kind of layer has: `zero_b` writes B = 0; `every_layer` adapts all 24 layers.
-void write_adapter(const std::filesystem::path& dir, bool zero_b, bool every_layer = false) {
+// A PEFT adapter over the modules each kind of layer has: `zero_b` writes B = 0; `every_layer` adapts all 24 layers;
+// B's pattern is scaled by `b_scale`.
+void write_adapter(const std::filesystem::path& dir, bool zero_b, bool every_layer = false, float b_scale = 0.02F) {
     struct Module {
         std::string path;
         std::uint64_t in, out;
@@ -208,7 +209,7 @@ void write_adapter(const std::filesystem::path& dir, bool zero_b, bool every_lay
     for (const Module& m : modules) {
         std::vector<float> a = sw::pattern(r * m.in, seed++), b = sw::pattern(m.out * r, seed++);
         for (auto& v : a) { v *= 0.02F; }
-        for (auto& v : b) { v = zero_b ? 0.0F : v * 0.02F; }
+        for (auto& v : b) { v = zero_b ? 0.0F : v * b_scale; }
         tensors.push_back({"base_model.model." + m.path + ".lora_A.weight", "F32", {r, m.in}, std::move(a)});
         tensors.push_back({"base_model.model." + m.path + ".lora_B.weight", "F32", {m.out, r}, std::move(b)});
     }
@@ -644,11 +645,15 @@ int main() {
                         "dynamic: a gated " + r + " reports another decision or score");
             }
             std::cout << "dynamic: ungated = no --ablate, gated = always on\n";
-            // With the nonzero adapter beside the sidecar: an ungated reply is the adapter run's, a gated one the
-            // adapter's with the always-on cut.
+            // With a nonzero adapter beside the sidecar: an ungated reply is the adapter run's, a gated one the
+            // adapter's with the always-on cut. The adapter is section 6's with B five times larger: at 0.02, neither
+            // it nor the three-layer one changed greedy reply 0 (2026-12-09: a prefill score of the stock reply under
+            // it chose the reply's own tokens wherever the stock score did), a dead case.
             {
+                const std::filesystem::path strong = temp.path / "strong";
+                write_adapter(strong, false, true, 0.1F);
                 const auto with_adapter = [&](infernix::EngineOptions o) {
-                    o.lora_path = adapter;
+                    o.lora_path = strong;
                     infernix::Engine engine = infernix::test::start_engine(o);
                     return reply_results(engine);
                 };
@@ -659,9 +664,10 @@ int main() {
                 const auto adapted_every = with_adapter(dynamic(1, -1e30, "lora_every"));
                 for (std::size_t i = 0; i < stock.size(); ++i) {
                     const std::string r = "reply " + std::to_string(i);
-                    require(adapted[i].generated_token_ids != stock[i].generated_token_ids &&
-                                adapted_cut[i].generated_token_ids != adapted[i].generated_token_ids,
-                            "dynamic --lora: the adapter or the cut beside it changed " + r + " not at all (dead case)");
+                    require(adapted[i].generated_token_ids != stock[i].generated_token_ids,
+                            "dynamic --lora: the adapter changed " + r + " not at all (dead case)");
+                    require(adapted_cut[i].generated_token_ids != adapted[i].generated_token_ids,
+                            "dynamic --lora: the cut beside the adapter changed " + r + " not at all (dead case)");
                     require(adapted_never[i].generated_token_ids == adapted[i].generated_token_ids,
                             "dynamic --lora: an ungated " + r + " differs from the adapter run's");
                     require(adapted_every[i].generated_token_ids == adapted_cut[i].generated_token_ids,

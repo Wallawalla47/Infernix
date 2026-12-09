@@ -735,6 +735,10 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         down.k                    = 2 * kH;
         fg.k                      = static_cast<std::int32_t>(rank);
         fg.fp32_out               = true;
+        // The forget and gain rows as their activations (the gates' tanhs spread over the projection's CTAs), unless a
+        // LoRA adds to them after the projection.
+        const bool fg_activated = !(lora_ && lora_->gate_output_terms(layer, 0, 3));
+        fg.tanh_out             = fg_activated;
         for (int k = 0; k < 3; ++k) {
             if (gate_halves) {
                 down.x[k]      = b_.gate_input;
@@ -750,14 +754,15 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         project_fused(prompt_, down, stream);
         if (lora_) { lora_->gate_down(layer, 0, 3, T, b_.gate_input, b_.z, prompt_, lora_down, stream); }
         project_fused(prompt_, fg, stream);
-        if (lora_) { lora_->gate_outputs(layer, 0, 3, T, b_.z, b_.fg, prompt_, stream); }
+        if (lora_) { lora_->gate_outputs(layer, 0, 3, T, b_.z, b_.fg, fg_activated, prompt_, stream); }
         ik::GateExitArgs g;
         g.columns  = T;
         g.kinds    = 3;
         g.mixed    = b_.mixed;
         g.shared_x = !op.full;
         pass_messages(g);
-        g.fg       = b_.fg;
+        g.fg           = b_.fg;
+        g.fg_activated = fg_activated;
         for (int k = 0; k < 3; ++k) { g.norms[k] = op.norms[k], g.x[k] = b_.x[k]; }
         if (a8) {
             g.x8_stride = k2_words;
@@ -936,6 +941,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         down.k                    = 2 * kH;
         fg.k                      = static_cast<std::int32_t>(c_.loop.message_rank);
         fg.fp32_out               = true;
+        const bool fg_activated   = !(lora_ && lora_->gate_output_terms(layer, 3, 1)); // as the attention gates'
+        fg.tanh_out               = fg_activated;
         down.x[0]                 = b_.gate_input;
         fg.x[0]                   = b_.z;
         add_segment(down, op.gates[3].down, 0, b_.z);
@@ -944,16 +951,17 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         project_fused(prompt_, down, stream);
         if (lora_) { lora_->gate_down(layer, 3, 1, T, b_.gate_input, b_.z, prompt_, lora_down, stream); }
         project_fused(prompt_, fg, stream);
-        if (lora_) { lora_->gate_outputs(layer, 3, 1, T, b_.z, b_.fg, prompt_, stream); }
+        if (lora_) { lora_->gate_outputs(layer, 3, 1, T, b_.z, b_.fg, fg_activated, prompt_, stream); }
         ik::GateExitArgs g;
         g.columns  = T;
         g.kinds    = 1;
         g.mixed    = b_.mixed;
         pass_messages(g);
-        g.fg       = b_.fg;
-        g.norms[0] = op.mlp_norm;
-        g.x[0]     = xm;
-        g.rows     = rows;
+        g.fg           = b_.fg;
+        g.fg_activated = fg_activated;
+        g.norms[0]     = op.mlp_norm;
+        g.x[0]         = xm;
+        g.rows         = rows;
         ik::gate_exit(g, stream);
         mark("message_gates");
     }

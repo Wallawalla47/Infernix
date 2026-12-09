@@ -954,8 +954,10 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
     for (void* p : frees) { cudaFree(p); }
 }
 
+// activated: fg passed as its canonical tanhs (GateExitArgs::fg_activated, the projection's tanh_out); every check is
+// against the raw fg, so the outputs must be the plain gate's bits.
 void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format, const char* name, std::uint32_t seed,
-               int T = 7, bool from_scales = false) {
+               int T = 7, bool from_scales = false, bool activated = false) {
     Rng rng(seed);
     const int planes = shared_x ? 1 : kinds;
     const auto mixed = rng.f32(static_cast<std::size_t>(planes) * T * H, 1.0F);
@@ -978,7 +980,11 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
     const int rb = moe::row_bytes(format, H);
     auto* d_mixed = upload(mixed);
     auto* d_message = upload(message);
-    auto* d_fg = upload(fg);
+    std::vector<float> fg_in = fg;
+    if (activated) {
+        for (float& v : fg_in) { v = infernix::ops::canon::tanh_c(v); }
+    }
+    auto* d_fg = upload(fg_in);
     std::uint16_t* d_norms[3];
     std::uint16_t* d_x[3];
     for (int k = 0; k < 3; ++k) { d_norms[k] = upload(norms[k]), d_x[k] = dalloc<std::uint16_t>(static_cast<std::size_t>(T) * H); }
@@ -999,7 +1005,8 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
         a.message_sources[0] = d_src0;
         a.message_sources[1] = d_src1;
     }
-    a.fg       = d_fg;
+    a.fg           = d_fg;
+    a.fg_activated = activated;
     for (int k = 0; k < kinds; ++k) { a.norms[k] = d_norms[k], a.x[k] = d_x[k]; }
     std::uint8_t* d_x8[3] = {};
     a.x8_stride           = kA8Row / 4;
@@ -1135,12 +1142,18 @@ INFERNIX_OP_TEST(inkling2_visit) {
     gate_case(3, true, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, shared x", 42);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4", 43);
     gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8", 44);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, activated fg", 41, 7, false, true);
+    gate_case(3, true, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, shared x, activated fg", 42, 7, false, true);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4, activated fg", 43, 7, false, true);
     // Calls of more than 256 columns take the kernels' other scalar forms (kFastColumns).
     mlp_case({"mlp_entry NVFP4, 2 blocks, 300 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 36, 300);
     mlp_case({"mlp_entry messages, 4 blocks, 300 columns", false, 4, true, moe::ExpertFormat::Nvfp4FourOverSix}, 37, 300);
     gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 300 columns", 47, 300);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4, 300 columns", 48, 300);
     gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8, 300 columns", 49, 300);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 300 columns, activated fg", 47, 300, false, true);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 300 columns, activated fg", 52,
+              300, true, true);
     gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds from scales, 300 columns", 50, 300, true);
     gate_case(3, true, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, shared x, from scales, 300 columns", 51, 300,
               true);
