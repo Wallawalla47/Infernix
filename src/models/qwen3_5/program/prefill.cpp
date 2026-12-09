@@ -113,6 +113,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     card.set_prefill_gpu_timer(state.prefill_gpu_timer);
     card.set_before_first_sample(state.before_first_sample);
     card.set_prefill_last_rows_only(state.last_rows_only);
+    card.set_ablate_cut_call(state.ablate_cut_call);
     card.set_rope_delta(state.rope_delta);
     testing::note_text_pass(state.text_kv_base, state.rope_delta); // a test's recorder; off, nothing
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
@@ -159,6 +160,11 @@ runtime::ExecutionTiming prefill_text_group(std::span<const PrefillGroupPass> pa
                             state.state_destination_slot, state.mtp_proposal_extent);
         if (i == 0) { card.set_prefill_gpu_timer(state.prefill_gpu_timer); }
         card.set_prefill_last_rows_only(state.last_rows_only);
+        // A group's lanes share one cut call (the Program groups only lanes of one cut byte).
+        if (state.ablate_cut_call != passes[0].state->ablate_cut_call) {
+            throw std::logic_error("a prefill group mixes --dynamic-ablation cut and stock lanes");
+        }
+        card.set_ablate_cut_call(state.ablate_cut_call);
         card.set_rope_delta(state.rope_delta);
         testing::note_text_pass(state.text_kv_base, state.rope_delta); // a test's recorder; off, nothing
         card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
@@ -194,6 +200,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
     card.set_prefill_gpu_timer(state.prefill_gpu_timer);
     card.set_before_first_sample(state.before_first_sample);
     card.set_prefill_last_rows_only(state.last_rows_only);
+    card.set_ablate_cut_call(state.ablate_cut_call);
     card.set_rope_delta(state.rope_delta);
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
@@ -882,6 +889,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         schedule_state.prefill_gpu_timer = &prefill_gpu_timer_;
         schedule_state.before_first_sample = &prefill_first_sample_;
         schedule_state.last_rows_only      = true; // YC-01: a generation prompt
+        schedule_state.ablate_cut_call     = prompt_cut_call(sequence.lane);
         // The first pass after a Host restore waits for each layer's copies (hybrid spec §6.5).
         // The chunk function takes the events itself: they are a view into the landing batch, and
         // the KV commits between chunks (the MTP bridge's among them) poll the cache, which frees
@@ -1275,6 +1283,8 @@ std::optional<std::uint32_t> ProgramImpl::group_unit(std::uint32_t lane) const {
     // A reserved unit (the Engine asks again once it reserved a companion's) must reach the prompt's end; settle_unit
     // drops a unit's permit, so a lane between units has none.
     if (request.permit && request.permit->main_frontier < staged.prompt_tokens) { return std::nullopt; }
+    // --dynamic-ablation: a pass whose user turns' ends the gate has still to read probes them alone (advance_prefill).
+    if (request.ablation.pending(staged.cursor, staged.prompt_tokens) != 0) { return std::nullopt; }
     const std::uint32_t width = staged.prompt_tokens - staged.cursor;
     if (width < kGroupMinTokens || width > prefill_chunk) { return std::nullopt; }
     const HybridLaneState* hybrid_lane = hybrid_ ? &hybrid_lanes_[lane] : nullptr;
@@ -1302,10 +1312,14 @@ bool ProgramImpl::prefill_joins(std::span<const SequenceHandle> units, SequenceH
     if (!prefill_groups() || units.empty() || units.size() >= max_concurrency) { return false; }
     std::uint32_t columns = 0;
     std::array<bool, kMaximumConcurrency> seen{};
+    // --dynamic-ablation: one group runs one cut call (its lanes all cut or all stock).
+    const execution::AblateCutCall call = valid_sequence(units.front())
+                                              ? prompt_cut_call(ContractAccess::lane(units.front()).value)
+                                              : execution::AblateCutCall::Lanes;
     const auto add = [&](const SequenceHandle& handle) {
         if (!valid_sequence(handle)) { return false; }
         const std::uint32_t lane = ContractAccess::lane(handle).value;
-        if (lane >= max_concurrency || seen[lane]) { return false; }
+        if (lane >= max_concurrency || seen[lane] || prompt_cut_call(lane) != call) { return false; }
         const std::optional<std::uint32_t> width = group_unit(lane);
         if (!width) { return false; }
         seen[lane] = true;
@@ -1404,6 +1418,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             state.rope_delta        = sequence.rope_delta;
             state.prefill_gpu_timer = &prefill_gpu_timer_;
             state.last_rows_only    = true;
+            state.ablate_cut_call   = prompt_cut_call(lane);
             state.take_layer_ready  = [this, lane] { return hybrid_take_restore_layers(lane); };
             state.dflash_kv_table_row =
                 sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend) : 0;

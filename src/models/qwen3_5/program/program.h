@@ -358,6 +358,8 @@ struct FinishResult {
     // With the prefix cache: the prompt tokens past the reused prefix whose state this request's
     // snapshots made reusable (its deepest snapshot within the prompt).
     std::optional<std::uint32_t> cache_created_prompt_tokens;
+    // --dynamic-ablation on: the request's gate decision (none for a request the gate does not read).
+    std::optional<AblationGateDecision> ablation_gate;
     // A device failure while finishing (an out-of-memory synchronize, a failed publication): the lane was released
     // in place without an endpoint (status Consumed), or could not be (not Consumed). The Engine completes the request
     // when its lane was released, then raises this for the device's recovery.
@@ -368,6 +370,8 @@ struct AbortResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
     SpeculativeStats speculative;
+    // As FinishResult::ablation_gate: its decision once it had one.
+    std::optional<AblationGateDecision> ablation_gate;
     // As FinishResult::device_error, for a release that hit a device failure.
     std::exception_ptr device_error;
 };
@@ -409,6 +413,10 @@ public:
                                                const runtime::ResolvedExecutionOptions& options);
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target,
                                            const ScoreOptions& options);
+    // The chat template's message tokens (<|im_start|>, the user role, <|im_end|>, <tool_response> or -1), which
+    // --dynamic-ablation's gate reads its user turns by and causal scoring finds the last user message's end by
+    // (ScoreOptions::hidden_states_at_last_user_end). Set once, before the first request.
+    void set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId tool);
     // Reservations stay owned by their lane through commit. Failure leaves prior permits intact.
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     void release_units(std::span<const SequenceHandle> sequences) noexcept;

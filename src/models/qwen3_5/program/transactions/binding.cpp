@@ -238,6 +238,7 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
         state.loop_cd_off             = tx.base->prompt->loop_cd_off;
         state.loop_depth              = tx.base->prompt->loop_passes;
         request.lifecycle             = Lifecycle::Prefilling;
+        request.ablation              = tx.base->ablation;
         install_sampling(state, request, tx.base->sampling);
         // A paused request keeps its proposer in the saved control and resumes with it.
         if (ngram_draft_window != 0) { take_ngram_index(request, *tx.base); }
@@ -245,6 +246,7 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
     // The rows' earlier appends belonged to other requests.
     clear_unpackable(state);
     write_loop_lane(state);
+    write_ablation_lane(state, request.ablation.cut());
     refresh_state_views(state);
     request.permit   = tx.first_unit;
     request.recovery = tx.recovery;

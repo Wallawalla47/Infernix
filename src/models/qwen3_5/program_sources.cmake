@@ -17,6 +17,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/grammar_masks.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/offload.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/elastic_kv.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/dynamic_ablation.cpp"
 
   "${CMAKE_CURRENT_LIST_DIR}/program/planning/fast_paths.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/planning/startup.cpp"

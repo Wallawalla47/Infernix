@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/prefix/block_keys.h"
 
+#include "models/ablate/gate.h"
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
@@ -68,6 +69,7 @@ std::uint64_t accumulate_vision(std::uint64_t cumulative, std::uint64_t key) noe
 std::uint64_t prompt_identity_extra(const PreparedPromptData& prompt, std::uint64_t vision) noexcept {
     std::uint64_t extra = prompt.loop_cd_off ? mix64(kLoopCdOffSeed, vision) : vision;
     if (prompt.loop_mark != 0) { extra = mix64(mix64(kLoopDepthSeed, prompt.loop_mark), extra); }
+    if (prompt.ablation_cut) { extra = ablate::cut_extra(extra); }
     return extra;
 }
 
@@ -89,8 +91,8 @@ void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64
             extras[block] = cumulative;
         }
     }
-    if (prompt.loop_cd_off || prompt.loop_mark != 0) {
-        // Its states differ from the same tokens' with LoopCD-Hidden (or at the full depth) from the core on.
+    if (prompt.loop_cd_off || prompt.loop_mark != 0 || prompt.ablation_cut) {
+        // Its states differ from the same tokens' with LoopCD-Hidden (or at the full depth, or uncut) from the core on.
         extras.resize(blocks, 0);
         for (std::uint64_t& extra : extras) { extra = prompt_identity_extra(prompt, extra); }
     }
@@ -120,7 +122,10 @@ std::uint32_t media_agreed_prefix(const PreparedPromptData& waiting,
                                   const PreparedPromptData& sibling,
                                   std::uint32_t shared) noexcept {
     // A prompt that runs without LoopCD-Hidden shares no state with one that runs with it.
-    if (waiting.loop_cd_off != sibling.loop_cd_off || waiting.loop_passes != sibling.loop_passes) { return 0; }
+    if (waiting.loop_cd_off != sibling.loop_cd_off || waiting.loop_passes != sibling.loop_passes ||
+        waiting.ablation_cut != sibling.ablation_cut) {
+        return 0;
+    }
     for (std::size_t item = 0; item < waiting.vision_items.size(); ++item) {
         const VisionItem& own = waiting.vision_items[item];
         const std::size_t begin = own.token_spans.empty() ? 0 : own.token_spans.front().begin;

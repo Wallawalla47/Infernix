@@ -9,6 +9,9 @@
 #include "infernix/ops/speculative_tree.h"
 #include "core/decode_graph.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/ablate/gate.h"
+#include "models/ablate/request_gate.h"
+#include "models/ablate/turns.h"
 
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/speculative/dflash_width_policy.h"
@@ -94,6 +97,9 @@ struct RequestBasePlanImpl {
     // The prepared ngram index moves out of the immutable prompt into this one-shot slot; the
     // request's single fresh binding takes it (a resumed binding keeps its saved proposer).
     std::shared_ptr<PreparedNgramIndex> ngram_index;
+    // --dynamic-ablation: the request's gate (models/ablate/request_gate.h) as planning left it; a cut plan's prompt
+    // is keyed for the cut (PreparedPromptData::ablation_cut).
+    ablate::RequestGate ablation;
 };
 enum class PendingKind : std::uint8_t { None, Begin, Ordinary, Speculative };
 
@@ -281,6 +287,9 @@ struct RequestControl {
     // order) and the committed trace they move into.
     std::vector<ConstrainedDraw> constraint_round;
     std::vector<ConstrainedDraw> constraint_trace;
+    // --dynamic-ablation: the request's gate, from its plan's at its binding, advanced by its prompt's probes (a pause
+    // keeps it). Once a probe cuts it, `base` is a copy of the plan keyed for the cut.
+    ablate::RequestGate ablation;
 
     struct Prefill {
         PreparedPromptData prompt;
@@ -349,6 +358,9 @@ struct HybridLaneState {
     bool publish = false;
     // RequestPlanSummary::publish_endpoint: false, its finish publishes no endpoint.
     bool publish_endpoint = true;
+    // --dynamic-ablation: the lane runs a cut prompt (PreparedPromptData::ablation_cut), which publishes no snapshot
+    // inside its first block (ProgramImpl::cut_source_allowed).
+    bool ablation_cut = false;
     // Root path of full blocks this sequence pins, in prompt order. Blocks past the reuse
     // frontier are appended as the sequence commits them.
     std::vector<runtime::prefix_cache::NodeRef> path;
@@ -815,6 +827,41 @@ public:
     // The key the Engine groups a round's rows by: the sequence's loop depth.
     [[nodiscard]] std::uint32_t round_group(SequenceHandle handle) const;
     std::array<float, kMaximumConcurrency> loop_lane_omega_host_{};
+
+    // ---- --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp) ----
+    // The sidecar's gate on a generation Program under the option (null otherwise: a scoring Program under it scores
+    // on the stock model, its lanes' bytes 0).
+    const ablate::Gate* gate_ = nullptr;
+    ablate::TurnTokens gate_tokens_{.open = -1, .user = -1, .end = -1, .tool = -1};
+    ablate::GateTable gate_table_;
+    std::optional<Tensor> gate_probe_;
+    std::optional<PinnedHostBuffer> gate_probe_host_;
+    // Each KV table row's byte as the stream last wrote it (io.ablate_lane_on).
+    std::array<std::uint8_t, kMaximumConcurrency> ablate_lane_host_{};
+    void init_ablation(const SequencePlanImpl& plan);
+    // The ends of a templated prompt's user messages, with the decision table's keys.
+    [[nodiscard]] std::vector<ablate::GateTurn> gate_turns(const PreparedPromptData& prompt) const;
+    // `prompt` keyed for the cut: its blocks, snapshots and trailing extra apart from the stock model's.
+    [[nodiscard]] static std::shared_ptr<const PreparedPromptData> cut_prompt(const PreparedPromptData& prompt);
+    // The gate a planned request starts with (planning reads the decision table); a cut plan's prompt is keyed for it.
+    void ablation_plan(RequestBasePlanImpl& base, const runtime::ResolvedExecutionOptions& options);
+    // The plan a binding keys and installs: a resumed request's own (its gate may have cut it since its admission),
+    // else the Engine's.
+    [[nodiscard]] static std::shared_ptr<const RequestBasePlanImpl> keyed_base(
+        std::shared_ptr<const RequestBasePlanImpl> base, const ResumeState* resume) noexcept;
+    // A cut prompt's source: the root, or a snapshot past its first block (a snapshot inside the first block is keyed
+    // by its tokens alone, which a stock request reads; a cut lane takes and publishes none there).
+    [[nodiscard]] static bool cut_source_allowed(const PreparedPromptData& prompt, std::uint32_t frontier) noexcept {
+        return !prompt.ablation_cut || frontier == 0 || frontier >= runtime::prefix_cache::kBlockTokens;
+    }
+    // Writes the bound sequence's cut byte into its KV table row's entry of io.ablate_lane_on (a no-op without).
+    void write_ablation_lane(const SequenceState& state, bool cut);
+    // The cut call of an eager prompt pass of `lane` (AblateCutCall::None or All by its request's gate).
+    [[nodiscard]] execution::AblateCutCall prompt_cut_call(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::optional<AblationGateDecision> ablation_decision(const RequestControl& request) const;
+    [[nodiscard]] std::vector<std::byte> ablation_scores() const;
+    void take_ablation_scores(std::span<const std::byte> bytes) noexcept;
+
     [[nodiscard]] ResumeState complete_pause(ContextTransaction&);
     void install_resume_sampling(SequenceState&, RequestControl&);
     void initialize_prefill(std::uint32_t lane, std::uint32_t base);

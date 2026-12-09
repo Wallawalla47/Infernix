@@ -174,6 +174,9 @@ struct TreeWidthPlan {
 
 // The columns one causal-scoring tile holds; its logits are [vocabulary, tile].
 inline constexpr std::uint32_t kCausalScoreTile = 512;
+// --dynamic-ablation: the most unread user turns' ends one prompt pass probes (a pass holding more ends after the
+// kGateProbeColumns-th; ProgramImpl::ablation_fit_pass).
+inline constexpr std::uint32_t kGateProbeColumns = 64;
 
 struct DFlashPersistentLayout {
     std::optional<qwen3_5::PagedKVCacheLayout> full;
@@ -197,6 +200,9 @@ struct PersistentLayout {
     // Causal scoring: the last prompt token's hidden state at every layer (BF16 [H, layers],
     // ScoreOptions::prompt_hidden_states).
     std::optional<TensorLayout> score_layer_hidden;
+    // --dynamic-ablation's gate probe (a generation Program): the gate's rows at each probed user turn's end of one
+    // prompt pass, BF16 [H, gate layers * kGateProbeColumns] (column c * layers + i: turn c, the gate's i-th layer).
+    std::optional<TensorLayout> gate_probe;
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
     std::optional<TensorLayout> grammar_masks;
@@ -286,6 +292,9 @@ struct SequencePlanningInputs {
     // KJ-02: the prefill-groups fast path is selected (with two or more lanes): prompts admitted together
     // prefill their last passes in one call (ProgramImpl::advance_prefill_group).
     bool prefill_groups               = false;
+    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): the Program gates its requests (generation) or scores
+    // on the stock model (causal scoring); its rounds' cuts read one byte a lane (RoundState::ablate_lane_on).
+    bool dynamic_ablation             = false;
     int device                        = 0;
     // --vram-past-budget: the Program checks its allocations against the budget plus the allowance its KV was sized in.
     bool vram_past_budget             = false;
@@ -326,6 +335,7 @@ struct SequencePlanImpl {
     // KJ-02: the prefill-groups fast path is selected (with two or more lanes): prompts admitted together
     // prefill their last passes in one call (ProgramImpl::advance_prefill_group).
     bool prefill_groups               = false;
+    bool dynamic_ablation             = false; // SequencePlanningInputs::dynamic_ablation
     int device                        = 0;
     // --vram-past-budget: the Program checks its allocations against the budget plus the allowance its KV was sized in.
     bool vram_past_budget             = false;

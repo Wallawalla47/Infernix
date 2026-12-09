@@ -338,6 +338,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (plan.persistent.score_layer_hidden) {
         score_layer_hidden = plan.persistent.score_layer_hidden->bind(backing);
     }
+    if (plan.persistent.gate_probe) { gate_probe_ = plan.persistent.gate_probe->bind(backing); }
+    init_ablation(plan);
     if (plan.persistent.token_counts) {
         token_counts = plan.persistent.token_counts->bind(backing);
     }
@@ -606,6 +608,21 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                 hidden_sink->row_of.at(text.visit_of(l)) = static_cast<std::int32_t>(l);
             }
         }
+        // ScoreOptions::hidden_states_at_last_user_end: the last user message's end inside the prompt part (the rows
+        // --dynamic-ablation's gate reads; models/ablate/turns.h).
+        if (options.hidden_states_at_last_user_end) {
+            if (!options.prompt_templated || gate_tokens_.open < 0) {
+                throw std::invalid_argument(
+                    "hidden states at the last user message's end need a templated prompt's hidden states");
+            }
+            const std::vector<ablate::GateTurn> turns = gate_turns(prompt);
+            if (turns.empty() || turns.back().position + 1U >= first_target) {
+                throw std::invalid_argument("hidden states at the last user message's end: the prompt has no user message");
+            }
+            hidden_sink->position = turns.back().position;
+        }
+    } else if (options.hidden_states_at_last_user_end) {
+        throw std::invalid_argument("hidden states at the last user message's end need the prompt's hidden states");
     }
 
     try {

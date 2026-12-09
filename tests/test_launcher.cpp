@@ -711,8 +711,9 @@ void test_option_support() {
               supports_option(q4, "--loop-prompt-split") && supports_option(q4_fp8, "--loop-prompt-split"),
           "option support: Qwen4-35B-A3B loop adapter");
     row("--ablate", true, true, true, true, true);
-    // The refusal gate: Inkling 2 and the Qwen4 family (Flash-Next, Qwen4-35B-A3B either artifact), not the Qwen3.5 models.
-    row("--dynamic-ablation", false, false, false, true, true);
+    // The refusal gate: Inkling 2, the dense Qwen3.8-27B and the Qwen4 family (Flash-Next, Qwen4-35B-A3B either
+    // artifact), not the Qwen3.5 MoE models.
+    row("--dynamic-ablation", true, false, false, true, true);
     check(supports_option(q4, "--dynamic-ablation") && supports_option(q4_fp8, "--dynamic-ablation"),
           "option support: Qwen4-35B-A3B dynamic ablation");
     row("--q8-weights", false, false, false, false, true);

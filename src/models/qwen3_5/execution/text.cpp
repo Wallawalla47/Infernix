@@ -1198,7 +1198,7 @@ void TextContext::add_output_projection(const Tensor& input, const Weight& weigh
                                         ops::LinearPolicy policy, ops::LinearRoutes routes, const ops::LoraAddend* lora,
                                         std::size_t layer) {
     const cudaStream_t s = ctx_.stream;
-    const ops::DirectionCut cut = parameters_.ablate_cut(layer, models::AblateParameters::Lane::Attn);
+    const ops::DirectionCut cut = lane_cut(layer, models::AblateParameters::Lane::Attn, residual.ne[1]);
     if (!cut.active()) {
         ops::linear_add(input, weight, residual, policy, work_, s, routes, lora);
         return;
@@ -1207,6 +1207,20 @@ void TextContext::add_output_projection(const Tensor& input, const Weight& weigh
     const Tensor before = snapshot_residual(residual);
     ops::linear_add(input, weight, residual, policy, work_, s, routes, lora);
     ops::residual_delta_cut(before, cut, residual, s);
+}
+
+ops::DirectionCut TextContext::lane_cut(std::size_t layer, models::AblateParameters::Lane lane,
+                                        std::int32_t columns) const {
+    ops::DirectionCut cut = parameters_.ablate_cut(layer, lane);
+    if (!cut.active() || ablate_cut_call_ == AblateCutCall::All) { return cut; }
+    if (ablate_cut_call_ == AblateCutCall::None) { return {}; }
+    if (io_.ablate_lane_on.data == nullptr) { return cut; } // --ablate: every column
+    // Column t belongs to the call's sequence t / width, whose lane is its KV table row (an unbatched call: one row).
+    const Tensor& rows = active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+    cut.lane_on        = static_cast<const std::uint8_t*>(io_.ablate_lane_on.data);
+    cut.slots          = static_cast<const std::int32_t*>(rows.data);
+    cut.width          = row_width(columns);
+    return cut;
 }
 
 Tensor TextContext::snapshot_residual(const Tensor& residual) {
@@ -1421,7 +1435,7 @@ ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
 void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase ph,
                            const ops::SparseMoeHints& hints, std::size_t layer) {
     // --ablate: a cut MLP lane writes as an uncut one, then loses the direction's component of what it added.
-    const ops::DirectionCut cut = parameters_.ablate_cut(layer, models::AblateParameters::Lane::Mlp);
+    const ops::DirectionCut cut = lane_cut(layer, models::AblateParameters::Lane::Mlp, x.ne[1]);
     if (!cut.active()) {
         mlp_write(weights, x, ph, hints, layer);
         return;

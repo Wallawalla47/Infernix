@@ -112,6 +112,10 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
         layout.loop_lane_omega = add_tensor(builder, DType::FP32, {static_cast<std::int32_t>(spec.loop_lanes)},
                                             "LoopCD lane weights");
     }
+    if (spec.ablate_lanes != 0) {
+        layout.ablate_lane_on = add_tensor(builder, DType::U8, {static_cast<std::int32_t>(spec.ablate_lanes)},
+                                           "dynamic ablation lane bytes");
+    }
     if (!spec.causal_scoring) {
         layout.backend_kv_table_row =
             add_tensor(builder, DType::I32, {1}, "step backend KV table row");
@@ -677,6 +681,7 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     rope_delta        = layout.rope_delta.bind(backing);
     text_kv_table_row = layout.text_kv_table_row.bind(backing);
     if (layout.spec.loop_lanes != 0) { loop_lane_omega = layout.loop_lane_omega.bind(backing); }
+    if (layout.spec.ablate_lanes != 0) { ablate_lane_on = layout.ablate_lane_on.bind(backing); }
     if (!layout.spec.causal_scoring) {
         token                = layout.token.bind(backing);
         pos                  = layout.pos.bind(backing);

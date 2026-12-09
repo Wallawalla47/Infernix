@@ -563,7 +563,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .tree           = plan_verifies_tree(plan),
                                          .loop_lanes     = config.loop && config.loop->contrasts()
                                                                ? std::max(plan.max_concurrency, 1U)
-                                                               : 0U});
+                                                               : 0U,
+                                         .ablate_lanes   = plan.dynamic_ablation ? std::max(plan.max_concurrency, 1U)
+                                                                                 : 0U});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -576,6 +578,17 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             add_tensor(builder, DType::BF16,
                        {dimension(config.hidden_size), dimension(config.stored_layers())},
                        "causal score layer hidden states");
+    }
+    if (plan.dynamic_ablation && !plan.causal_scoring) {
+        const models::AblateSidecarBinding* ablate = parameters.model.ablate();
+        if (ablate == nullptr || !ablate->sidecar.gate) {
+            throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
+        }
+        out.gate_probe = add_tensor(
+            builder, DType::BF16,
+            {dimension(config.hidden_size),
+             static_cast<std::int32_t>(ablate->sidecar.gate->layers.size() * kGateProbeColumns)},
+            "dynamic ablation gate probe");
     }
     qwen3_5::complete_round_state_layout(builder, out.round);
     if (!plan.causal_scoring) {
@@ -1687,6 +1700,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->prefill_chunk        = inputs.prefill_chunk;
     impl->idle_prefill_width   = inputs.idle_prefill_width;
     impl->prefill_groups       = inputs.prefill_groups;
+    impl->dynamic_ablation     = inputs.dynamic_ablation;
     impl->execution_schedule   = inputs.execution_schedule;
     impl->draft_window         = inputs.draft_window;
     impl->neural_draft_window  = inputs.neural_draft_window;
@@ -2161,6 +2175,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .causal_scoring       = options.purpose == EnginePurpose::CausalScoring,
         .prefill_groups       = options.purpose == EnginePurpose::Generation && options.max_concurrency > 1 &&
                                 select_fast_paths(parameters.model, options).selected(FastPath::PrefillGroups),
+        .dynamic_ablation     = options.dynamic_ablation,
         .device               = options.device,
         .vram_past_budget     = options.vram_past_budget,
         .multiprocessor_count = device.multiprocessor_count(),

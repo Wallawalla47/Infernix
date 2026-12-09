@@ -37,6 +37,17 @@ enum class GdnStateAction : std::uint8_t {
     RecordForReplay,
 };
 
+// --dynamic-ablation (docs/ablate.md#dynamic-ablation): which of an --ablate sidecar's cuts a call runs.
+enum class AblateCutCall : std::uint8_t {
+    // The default. With RoundState::ablate_lane_on bound, each column's cut switched by its lane's byte (a decode or
+    // verification round: a CUDA Graph replays it for whichever lanes it holds); without, every cut (--ablate).
+    Lanes,
+    // An eager call whose lanes all run stock: the plain writes, the stock model's kernels and bits.
+    None,
+    // An eager call whose lanes all run cut: the --ablate cuts.
+    All,
+};
+
 struct NullTap {
     static constexpr bool enabled = false;
     [[nodiscard]] static constexpr bool reads_layer(int) noexcept { return false; }
@@ -184,6 +195,9 @@ public:
     // lower-precision profile has no such width (8-bit, residual terms); and where its FFN is offloaded (its pass's
     // expert route is planned for the whole width).
     void set_prefill_last_rows_only(bool on) noexcept { prefill_last_rows_only_ = on; }
+
+    // --dynamic-ablation: the cuts this context's calls run (AblateCutCall; Lanes until set).
+    void set_ablate_cut_call(AblateCutCall call) noexcept { ablate_cut_call_ = call; }
 
     void set_prefill_gpu_timer(CudaEventTimer* timer) noexcept { prefill_gpu_timer_ = timer; }
 
@@ -343,6 +357,10 @@ private:
                    std::size_t layer);
     // --ablate: a workspace copy of the residual columns a cut lane is about to write (the planner reserves it).
     [[nodiscard]] Tensor snapshot_residual(const Tensor& residual);
+    // A layer lane's cut over `columns` columns as this call runs it (ablate_cut_call_): inactive where the call runs
+    // none, switched per column by the lanes' bytes under AblateCutCall::Lanes with the bytes bound.
+    [[nodiscard]] ops::DirectionCut lane_cut(std::size_t layer, models::AblateParameters::Lane lane,
+                                             std::int32_t columns) const;
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
     // Per-request width of a bound sequence batch; an unbatched call is one row of all columns.
     [[nodiscard]] std::int32_t row_width(std::int32_t columns) const noexcept {
@@ -429,6 +447,7 @@ private:
     CudaEventTimer* prefill_gpu_timer_ = nullptr;
     const std::function<void()>* before_first_sample_ = nullptr;
     bool prefill_last_rows_only_ = false;
+    AblateCutCall ablate_cut_call_ = AblateCutCall::Lanes;
     // This window's run_layers runs its last layer's tail over this many last columns (prefill_impl); 0: all.
     std::int32_t trim_last_columns_ = 0;
     // The last columns the mixers' output projections write (YC-01's last layer); 0: every column.

@@ -215,6 +215,7 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
             PreparedNgramIndex{.index = std::move(prompt.ngram_index.index)});
     }
     base->prompt = std::make_shared<const PreparedPromptData>(std::move(prompt));
+    ablation_plan(*base, options);
     return RequestBasePlan(std::move(base));
 }
 

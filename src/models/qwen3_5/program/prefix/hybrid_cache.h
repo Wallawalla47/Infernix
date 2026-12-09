@@ -265,17 +265,20 @@ public:
     // reference (the tier is drained and flushed first). Requires no restore or write in flight.
     // Once `abandoned` reports a request, at the latest after the slab being written, the
     // temporary file is deleted and the previous file stays.
+    // `extra`: the Program's own bytes the file keeps (PersistBinding::extra; --dynamic-ablation's decision table).
     [[nodiscard]] runtime::prefix_cache::PersistResult save(const std::filesystem::path& path,
                                                             std::string_view fingerprint,
-                                                            const CancellationView& abandoned);
+                                                            const CancellationView& abandoned,
+                                                            std::vector<std::byte> extra = {});
     // Rebuilds a saved cache into this empty cache when the file's fingerprint and geometry match.
     // A mismatch or damaged file loads nothing; a smaller Host tier restores the snapshots it
     // values most and only their paths, reading nothing else, and a kept SSD tier that reopened the
     // previous run's file takes back its copies. Reading a file whose header matches publishes
     // StartupPhase::PrefixCacheLoad to `observer`.
-    [[nodiscard]] runtime::prefix_cache::PersistResult load(const std::filesystem::path& path,
-                                                            std::string_view fingerprint,
-                                                            const StartupObserver& observer);
+    // `take_extra` receives the bytes a save kept (PersistBinding::take_extra), once the file proved sound.
+    [[nodiscard]] runtime::prefix_cache::PersistResult load(
+        const std::filesystem::path& path, std::string_view fingerprint, const StartupObserver& observer,
+        std::function<void(std::span<const std::byte>)> take_extra = {});
 
     // PrefixIndexBackend
     void release_device_block(std::uint32_t device_id) noexcept override;

@@ -1217,7 +1217,7 @@ const ABLATE: FormSection = {
       flag: "--dynamic-ablation",
       label: "Dynamic ablation",
       help: "On: each request runs on the original model unless the sidecar's refusal gate, read at the end of each of its prompt's user messages, sends it to the cut (that request then prefills again with the cut, and its conversation stays cut). Off (default): the sidecar cuts every request.",
-      usage: "Use on to keep the original model's behaviour except where it would refuse. Needs a sidecar with a gate; Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next only. docs/ablate.md",
+      usage: "Use on to keep the original model's behaviour except where it would refuse. Needs a sidecar with a gate; Inkling 2, Qwen3.8-27B (not with a loop adapter), Qwen4-35B-A3B and Qwen3.8-Flash-Next only. docs/ablate.md",
       options: [
         { value: "on", label: "on" },
         { value: "off", label: "off" },

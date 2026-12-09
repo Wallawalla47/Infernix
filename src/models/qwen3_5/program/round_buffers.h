@@ -57,6 +57,8 @@ struct RoundStateSpec {
     bool tree = false;
     // LoopCD-Hidden (LoopConfig::contrasts): its lanes, one per KV table row; 0 without it.
     std::uint32_t loop_lanes = 0;
+    // --dynamic-ablation: its lanes, one per KV table row; 0 without it.
+    std::uint32_t ablate_lanes = 0;
 };
 
 struct PrefillRoundHost {
@@ -308,6 +310,7 @@ struct RoundStateLayout {
     TensorRegion text_kv_table_row;
     TensorRegion backend_kv_table_row;
     TensorRegion loop_lane_omega;
+    TensorRegion ablate_lane_on;
     std::optional<MtpPrefillStateLayout> mtp;
     std::optional<DFlashPrefillStateLayout> dflash_prefill;
     std::optional<MtpDecodeStateLayout> mtp_decode;
@@ -551,6 +554,9 @@ struct RoundState {
     // LoopCD-Hidden's weight of each lane, FP32 [lanes] by KV table row: the model's omega, or 0 for a request that
     // runs without it (ProgramImpl::write_loop_lane). Empty without LoopCD.
     Tensor loop_lane_omega;
+    // --dynamic-ablation's cut byte of each lane, U8 [lanes] by KV table row (ops::DirectionCut::lane_on): non-zero
+    // where the bound request runs the sidecar's cuts (ProgramImpl::write_ablation_lane). Empty without the option.
+    Tensor ablate_lane_on;
     // Host only: the loop depth the next forward runs (execution::LoopParameters::depth; 0 the deepest), set by the
     // Program before each forward from its rows' depth (ProgramImpl::select_loop_depth).
     std::uint32_t loop_depth = 0;

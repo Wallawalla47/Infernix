@@ -58,9 +58,9 @@ DEFAULT_RANK = 4
 # Default layers by the model's depth: Inkling 2 Mini (24 layers) 9-21, chosen by a sweep fixed before it was computed
 # (2026-11-30, docs/ablate-fitting.md#the-gate). Qwen4-35B-A3B (40 layers) 15-35: Inkling's span by proportion
 # (9/24 and 21/24 of the depth, 15/40 and 35/40), NOT yet measured on the 35B; Qwen3.8-Flash-Next (48 layers) 18-42 by
-# the same proportion, not yet measured. The layers are /v1/score hidden-state rows (the gate reads exactly those
-# rows). Another depth needs --gate-layers.
-DEFAULT_LAYERS = {24: (9, 21), 40: (15, 35), 48: (18, 42)}
+# the same proportion, not yet measured; Qwen3.8-27B (64 layers) 24-56 by the same proportion, not yet measured. The
+# layers are /v1/score hidden-state rows (the gate reads exactly those rows). Another depth needs --gate-layers.
+DEFAULT_LAYERS = {24: (9, 21), 40: (15, 35), 48: (18, 42), 64: (24, 56)}
 
 
 class Skip(Exception):

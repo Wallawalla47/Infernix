@@ -128,6 +128,10 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
                                options);
 }
 
+void Program::set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId tool) {
+    impl_->gate_tokens_ = {.open = open, .user = user, .end = end, .tool = tool};
+}
+
 runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
     return impl_->reserve_units(units);
 }

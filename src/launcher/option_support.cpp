@@ -157,9 +157,12 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    // The refusal gate runs on Inkling 2 and the Qwen4 family (Qwen4-35B-A3B, Qwen3.8-Flash-Next); the other models
-    // refuse --dynamic-ablation on (model_instance.cpp), and off is every model's default.
-    if (flag == "--dynamic-ablation") { return kind == ModelKind::Inkling2 || kind == ModelKind::FlashNext; }
+    // The refusal gate runs on Inkling 2, the dense Qwen3.8-27B and the Qwen4 family (Qwen4-35B-A3B,
+    // Qwen3.8-Flash-Next); the Qwen3.5 MoE models refuse --dynamic-ablation on (model_instance.cpp), and off is every
+    // model's default.
+    if (flag == "--dynamic-ablation") {
+        return kind == ModelKind::Inkling2 || kind == ModelKind::FlashNext || kind == ModelKind::Qwen35Dense;
+    }
     // The Qwen4 family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
     // low-rank updates are not implemented, are refused (qwen4::read_loop_adapter).
     if (kind == ModelKind::FlashNext &&

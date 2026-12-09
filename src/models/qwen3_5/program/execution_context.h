@@ -79,6 +79,9 @@ struct PrefillContext {
     // YC-01 (TextContext::set_prefill_last_rows_only): a generation prompt, which reads each window's final hidden
     // at its last column only. Causal scoring and the other prompt-shaped passes leave it off.
     bool last_rows_only = false;
+    // --dynamic-ablation (TextContext::set_ablate_cut_call): None or All by the lane's cut byte, decided eagerly so a
+    // stock prompt runs the stock model's kernels. Lanes (the default) leaves --ablate's cuts on every column.
+    AblateCutCall ablate_cut_call = AblateCutCall::Lanes;
     // QK-02 (TextContext::set_prefill_pair_tap): an exact tap this text pass takes without a split, and the
     // physical state image slot it fills (ProgramImpl::hybrid_reserve_pair); -1: none.
     std::int64_t pair_tap_frontier = -1;

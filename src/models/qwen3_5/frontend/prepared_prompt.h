@@ -177,6 +177,10 @@ struct PreparedPromptData {
     // else 0.
     std::uint32_t loop_passes = 0;
     std::uint32_t loop_mark   = 0;
+    // --dynamic-ablation: a prompt the Program runs with the sidecar's cut (its gate cut the request). Never set by the
+    // frontend: the Program keys a copy with it (prompt_block_keys), so a cut request's blocks share no cached state
+    // with a stock one's.
+    bool ablation_cut = false;
     std::string continuation_content;
     PrepareStats prepare;
 

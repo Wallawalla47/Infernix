@@ -281,7 +281,9 @@ runtime::prefix_cache::PersistResult ProgramImpl::attach_hybrid_cache_file(const
                                                              const StartupObserver& observer) {
     if (!hybrid_) { return {.message = "the hybrid prefix cache is not enabled"}; }
     if (path.empty()) { throw std::invalid_argument("hybrid prefix cache file path is empty"); }
-    runtime::prefix_cache::PersistResult loaded = hybrid_->load(path, fingerprint, observer);
+    // --dynamic-ablation's decision table comes back with the cache it was saved beside.
+    runtime::prefix_cache::PersistResult loaded =
+        hybrid_->load(path, fingerprint, observer, [this](std::span<const std::byte> bytes) { take_ablation_scores(bytes); });
     hybrid_file_                  = path;
     hybrid_fingerprint_           = std::move(fingerprint);
     hybrid_saved_writes_          = hybrid_->counters().host_write_bytes;
@@ -300,7 +302,8 @@ std::optional<runtime::prefix_cache::PersistResult> ProgramImpl::save_hybrid_cac
     // Withdrawn entries a transfer pinned until now never reach the file (spec §7.8).
     if (!hybrid_withdrawal_.empty()) { (void)hybrid_->index().withdraw(hybrid_withdrawal_); }
     const std::uint64_t written = hybrid_->counters().host_write_bytes;
-    runtime::prefix_cache::PersistResult saved = hybrid_->save(hybrid_file_, hybrid_fingerprint_, abandoned);
+    runtime::prefix_cache::PersistResult saved =
+        hybrid_->save(hybrid_file_, hybrid_fingerprint_, abandoned, ablation_scores());
     if (saved.ok) {
         hybrid_saved_writes_ = written;
         ++hybrid_saves_;
@@ -335,7 +338,8 @@ void ProgramImpl::save_hybrid_cache_for_shutdown() noexcept {
         } ended{control};
 
         hybrid_shutdown_save_ = hybrid_->save(hybrid_file_, hybrid_fingerprint_,
-                                              CancellationView([&control] { return control.abandoned(); }));
+                                              CancellationView([&control] { return control.abandoned(); }),
+                                              ablation_scores());
         ended.saved = hybrid_shutdown_save_->ok;
     } catch (const std::exception& error) {
         hybrid_shutdown_save_ = runtime::prefix_cache::PersistResult{.message = error.what()};
@@ -355,8 +359,10 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
         throw std::logic_error("admission requires a prepared prompt");
     }
     if (hybrid_) { hybrid_->poll(); }
-    hybrid_source_pending_           = false;
-    const RequestBasePlanImpl& plan  = *base.impl_;
+    hybrid_source_pending_ = false;
+    // A resumed request is keyed as its own plan is (a probe may have cut it since its admission).
+    const std::shared_ptr<const RequestBasePlanImpl> keyed = keyed_base(base.impl_, resume);
+    const RequestBasePlanImpl& plan  = *keyed;
     const PreparedPromptData& prompt = *plan.prompt;
     if (prompt.token_ids.empty() || prompt.token_ids.size() != plan.summary.prompt_tokens) {
         throw std::logic_error("hybrid admission prompt does not match its base plan");
@@ -434,7 +440,8 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
     // the frontier it replays to.
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
         return candidate.filling_blocks != 0 || candidate.frontier >= n ||
-               candidate.frontier > maximum_frontier || inside_vision(candidate.frontier, ranges);
+               candidate.frontier > maximum_frontier || inside_vision(candidate.frontier, ranges) ||
+               !cut_source_allowed(prompt, candidate.frontier);
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     // The shared rules (runtime/prefix_cache/source_policy.h): a resumed request's deepest source
@@ -529,7 +536,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
         prompt.vision_items.empty() ? std::vector<VisionTokenRange>{} : vision_ranges(prompt);
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
         return candidate.filling_blocks != 0 || candidate.frontier >= n ||
-               inside_vision(candidate.frontier, ranges);
+               inside_vision(candidate.frontier, ranges) || !cut_source_allowed(prompt, candidate.frontier);
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     if (!choice.candidate) { return 0U; }
@@ -852,7 +859,9 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
         throw std::logic_error("a reusing source requires the prefix cache");
     }
     if (hybrid_) { hybrid_->poll(); }
-    const PreparedPromptData& prompt = *base.impl_->prompt;
+    // A resumed request binds as its own plan is keyed (hybrid_sources).
+    const std::shared_ptr<const RequestBasePlanImpl> keyed = keyed_base(base.impl_, resume);
+    const PreparedPromptData& prompt = *keyed->prompt;
     const HybridQuoteImpl& quote     = *candidate.hybrid;
     const std::uint32_t reuse        = quote.reuse_frontier;
     const std::uint32_t full         = reuse / kBlock;
@@ -862,7 +871,9 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
         resume && resume_ledger(*resume).size() > prompt.token_ids.size() ? resume_ledger(*resume)
                                                                          : std::span<const TokenId>(prompt.token_ids);
     const auto n = static_cast<std::uint32_t>(history.size());
-    if (reuse >= n || (resume && reuse > resume->frontier())) { return {.source_valid = false}; }
+    if (reuse >= n || (resume && reuse > resume->frontier()) || !cut_source_allowed(prompt, reuse)) {
+        return {.source_valid = false};
+    }
     pc::PrefixCacheIndex* const cache = hybrid_ ? &hybrid_->index() : nullptr;
 
     // The quote may have gone stale since it was made; the Engine then tries its next source.
@@ -914,7 +925,7 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
     transaction.kind             = ContextOperationKind::Bind;
     transaction.lane             = lane;
     transaction.epoch            = lane_epochs[lane];
-    transaction.base             = base.impl_;
+    transaction.base             = keyed;
     transaction.resume           = resume;
     transaction.reuse_frontier   = reuse;
     transaction.backend_frontier = backend_kv_cache() ? hybrid_backend_frontier(reuse) : 0U;
@@ -1264,9 +1275,14 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
                                             : std::span<const std::uint32_t>(),
                              exclusions, hybrid_->taps());
     }
+    // --dynamic-ablation: a cut lane takes no snapshot inside its first block (cut_source_allowed).
+    if (prompt.ablation_cut) {
+        std::erase_if(taps, [](const pc::PlannedTap& tap) { return tap.position < kBlock; });
+    }
     const std::uint32_t full    = reuse / kBlock;
     HybridLaneState& lane_state = hybrid_lanes_[lane];
     lane_state                  = HybridLaneState{};
+    lane_state.ablation_cut     = prompt.ablation_cut;
     lane_state.taps.swap(taps);
     lane_state.exclusions.swap(exclusions);
     lane_state.prompt_extras = prompt.block_extras;
@@ -1410,7 +1426,8 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
                 tail_source = own;
             }
         }
-        const bool publishable = anchored && (tail == 0 || tail_source);
+        // A cut lane's snapshot inside its first block would be keyed by its tokens alone (cut_source_allowed).
+        const bool publishable = anchored && (tail == 0 || tail_source) && (!lane.ablation_cut || full != 0);
         if (!publishable && !finishing) { return; }
         lane.pending.erase(lane.pending.begin());
         StateSlotHold image(*state_store, tap.image);
@@ -1868,7 +1885,7 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
             // Device snapshot slot at its finish; only its own pause keeps a resume point.
             if (endpoint && (lane_state.publish_endpoint || pausing) &&
                 (!execution_schedule.grid_cache || grid_state) && backend_caught_up &&
-                frontier != 0 && far_enough &&
+                frontier != 0 && far_enough && (!lane_state.ablation_cut || anchor_blocks != 0) &&
                 frontier <= sequence.ledger.size() && lane_state.path.size() >= anchor_blocks &&
                 sequence.state.read == sequence.state.write &&
                 state_store->role(sequence.state.write) == StateImageRole::ActiveMutable) {
