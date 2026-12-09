@@ -341,16 +341,25 @@ void SsdTier::start_decode(std::uint64_t tag, Job& job) {
     const unsigned parts = std::min<unsigned>(workers_->count(), static_cast<unsigned>(targets.size()));
     // Added to the zero fill's part, which may still run: the last task to finish reports the job.
     job.parts.fetch_add(parts);
-    for (unsigned part = 0; part < parts; ++part) {
-        const std::size_t begin = targets.size() * part / parts, end = targets.size() * (part + 1U) / parts;
-        workers_->post([this, tag, &job, begin, end, offsets, targets, available] {
-            for (std::size_t i = begin; i < end && !job.failed; ++i) {
-                if (!decode_slab(job.staging.get() + offsets[i], available - offsets[i], targets[i], slab_bytes_)) {
-                    job.failed = true;
+    unsigned posted = 0;
+    try {
+        for (; posted < parts; ++posted) {
+            const std::size_t begin = targets.size() * posted / parts, end = targets.size() * (posted + 1U) / parts;
+            workers_->post([this, tag, &job, begin, end, offsets, targets, available] {
+                for (std::size_t i = begin; i < end && !job.failed; ++i) {
+                    if (!decode_slab(job.staging.get() + offsets[i], available - offsets[i], targets[i], slab_bytes_)) {
+                        job.failed = true;
+                    }
                 }
-            }
-            if (job.parts.fetch_sub(1) == 1U) { codec_done(tag); }
-        });
+                if (job.parts.fetch_sub(1) == 1U) { codec_done(tag); }
+            });
+        }
+    } catch (const std::exception& error) {
+        // A part never posted never reports: the promotion fails, landed by the last task that did start (or by
+        // reads_finished once none is left), so its slabs are not freed under a running part.
+        last_error_ = error.what();
+        job.failed  = true;
+        job.parts.fetch_sub(parts - posted);
     }
 }
 
@@ -427,7 +436,13 @@ void SsdTier::reads_finished(PrefixCacheIndex& index, std::uint64_t tag, Job& jo
     if (!ok) {
         job.failed = true;
     } else if (job.job.packed) {
-        start_decode(tag, job);
+        try {
+            start_decode(tag, job);
+        } catch (const std::exception& error) {
+            // Nothing posted (start_decode settles parts it could not post itself): the promotion fails here.
+            last_error_ = error.what();
+            job.failed  = true;
+        }
     }
     // Codec-thread tasks (the zero fill, decode parts) still write its Host slabs: the last one reports the job
     // and apply_codec lands it, a failed one included (its slabs are freed only then).
@@ -606,27 +621,35 @@ void SsdTier::start_write_backs(PrefixCacheIndex& index) {
         Job& added = *jobs_.emplace(tag, std::move(entry)).first->second;
         if (workers_ && added.job.image && slack && !packed_write_busy_) {
             if (staging_bytes_ == 0) { staging_bytes_ = (index.ssd_image_slab_count() + 1U) * slab_bytes_; }
-            added.staging      = take_staging();
-            added.phase        = Phase::Encoding;
-            packed_write_busy_ = true;
-            // The kept image slabs follow the blocks' transfers.
-            std::vector<const std::byte*> sources;
-            for (std::uint32_t k = 0; k < index.ssd_image_slab_count(); ++k) {
-                sources.push_back(host_slab_(added.job.transfers[added.job.nodes.size() + k].host_slab));
-            }
-            workers_->post([this, tag, &added, sources = std::move(sources)] {
-                std::size_t offset = 0;
-                for (const std::byte* source : sources) {
-                    offset += encode_slab(source, slab_bytes_, added.staging.get() + offset);
+            try {
+                added.staging      = take_staging();
+                added.phase        = Phase::Encoding;
+                packed_write_busy_ = true;
+                // The kept image slabs follow the blocks' transfers.
+                std::vector<const std::byte*> sources;
+                sources.reserve(index.ssd_image_slab_count());
+                for (std::uint32_t k = 0; k < index.ssd_image_slab_count(); ++k) {
+                    sources.push_back(host_slab_(added.job.transfers[added.job.nodes.size() + k].host_slab));
                 }
-                // The stream's last slab is written whole: its bytes past the stream are zeros, not what the
-                // recycled staging buffer held (an earlier stream), so the file's bytes follow from its content.
-                const std::size_t written = (offset + slab_bytes_ - 1U) / slab_bytes_ * slab_bytes_;
-                std::memset(added.staging.get() + offset, 0, written - offset);
-                added.stream_bytes = offset;
-                codec_done(tag);
-            });
-            continue;
+                workers_->post([this, tag, &added, sources = std::move(sources)] {
+                    std::size_t offset = 0;
+                    for (const std::byte* source : sources) {
+                        offset += encode_slab(source, slab_bytes_, added.staging.get() + offset);
+                    }
+                    // The stream's last slab is written whole: its bytes past the stream are zeros, not what the
+                    // recycled staging buffer held (an earlier stream), so the file's bytes follow from its content.
+                    const std::size_t written = (offset + slab_bytes_ - 1U) / slab_bytes_ * slab_bytes_;
+                    std::memset(added.staging.get() + offset, 0, written - offset);
+                    added.stream_bytes = offset;
+                    codec_done(tag);
+                });
+                continue;
+            } catch (const std::exception&) {
+                // No staging buffer, or the encode not posted: the image is written raw (issue_write), and the next
+                // image may be packed.
+                give_staging(std::move(added.staging));
+                packed_write_busy_ = false;
+            }
         }
         issue_write(index, tag, added);
     }
