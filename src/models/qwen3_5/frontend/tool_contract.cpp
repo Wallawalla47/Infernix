@@ -407,6 +407,9 @@ void prepare_strict_parameters(Contract::Tool& tool) {
         if (root.contains(assertion))
             fail("tool '" + tool.name + "' requires a single declared object parameter list",
                  parameter_path(tool) + "/" + assertion);
+    // The required properties the grammar enforces, through the root's references: the declaration's own `required`
+    // (build_tool_call_output_contract) is empty on a root that is a $ref (required_arguments_missing).
+    tool.required = required_properties(root);
     tool.parameters.clear();
     tool.grammar_schema_json.clear();
     tool.values_schema_json.clear();
