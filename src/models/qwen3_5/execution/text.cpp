@@ -2008,16 +2008,18 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 // every column, the drafter taps the last layer, or no such width exists (trim_columns 0).
                 const TextParameters& text = phase_text(Phase::Prefill, len);
                 const int last_layer       = static_cast<int>(text.layers.size()) - 1;
-                // The first column whose last-layer output the tap reads (0: every column; -1: none). The
-                // --dynamic-ablation gate probes its columns only, so a pass probing the last layer keeps the trim
-                // reaching back to them.
-                std::int32_t first_read = -1;
-                if constexpr (requires { tap.first_read_column(0, std::int32_t{}); }) {
-                    first_read = tap.first_read_column(last_layer, len);
-                } else if (tap.reads_layer(last_layer)) {
-                    first_read = 0;
+                // A tap reading the last layer's every column (the drafter's) keeps it untrimmed; the
+                // --dynamic-ablation gate's probe of it (any column, the first included) keeps the trim and runs the
+                // layer untrimmed over a copy as well (below).
+                bool every_column = false;
+                bool probed       = false;
+                if constexpr (requires { tap.probes(0, std::int32_t{}); }) {
+                    every_column = tap.reads_every_column(last_layer);
+                    probed       = tap.probes(last_layer, len);
+                } else {
+                    every_column = tap.reads_layer(last_layer);
                 }
-                std::int32_t kept = prefill_last_rows_only_ && !prepare_mtp_prompt && first_read != 0
+                std::int32_t kept = prefill_last_rows_only_ && !prepare_mtp_prompt && !every_column
                                         ? trim_columns(text.layers.back(), len,
                                                        offloaded_experts_ != nullptr && offloaded_experts_->router_mma)
                                         : 0;
@@ -2030,7 +2032,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 // depend on its width, inside its kept columns too).
                 untrimmed_probe_ = {};
                 if constexpr (requires { tap.untrimmed; }) {
-                    if (trim_last && first_read > 0) {
+                    if (trim_last && probed) {
                         if (tap.untrimmed.data == nullptr || tap.untrimmed.ne[1] < len) {
                             throw std::logic_error("the gate probes the last layer without its untrimmed copy");
                         }

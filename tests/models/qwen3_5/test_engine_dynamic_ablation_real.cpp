@@ -29,6 +29,7 @@
 //
 //   INFERNIX_TEST_ARTIFACT=27b.ninfer infernix_qwen3_5_dynamic_ablation_real_test mtp dflash2
 
+#include "kv_cache_storage.h"
 #include "real_family.h"
 #include "artifact/safetensors_writer.h"
 #include "models/resume_cold_probe.h"
@@ -127,6 +128,11 @@ infernix::EngineOptions engine_options(const char* artifact, const std::filesyst
     options.max_context                       = kMaxContext;
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(2 * kMaxContext);
     options.kv_cache                          = infernix::KvCacheStorage::Int8Group64;
+    // INFERNIX_DYNAMIC_ABLATION_KV_DTYPE: another KV storage (a KV window, vq2, stores a trimmed last layer's skipped
+    // columns through the batched append, and a probing pass writes that layer's K and V twice).
+    if (const char* storage = std::getenv("INFERNIX_DYNAMIC_ABLATION_KV_DTYPE"); storage != nullptr && *storage != '\0') {
+        options.kv_cache = infernix::test::parse_kv_cache_storage(storage);
+    }
     options.max_concurrency                   = lanes;
     options.max_pending_requests              = lanes;
     options.prefill_chunk                     = kChunk;

@@ -137,13 +137,14 @@ struct GateProbeTap {
         return std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) != layers.end() ||
                (dflash != nullptr && dflash->reads_layer(layer));
     }
-    // The first column of a window of `width` columns whose `layer` output the pass reads (YC-01's last-layer trim
-    // keeps its tail from there): 0 when the drafter reads the layer, the first probed column inside the window
-    // when only the gate does, -1 when neither does.
-    [[nodiscard]] std::int32_t first_read_column(int layer, std::int32_t width) const noexcept {
-        if (dflash != nullptr && dflash->reads_layer(layer)) { return 0; }
-        if (std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) == layers.end()) { return -1; }
-        return !columns.empty() && columns.front() < width ? columns.front() : -1;
+    // Whether the drafter reads `layer`'s every column (YC-01 then trims none of the last layer).
+    [[nodiscard]] bool reads_every_column(int layer) const noexcept {
+        return dflash != nullptr && dflash->reads_layer(layer);
+    }
+    // Whether the gate probes `layer` at a column inside a window of `width` columns (column 0 included).
+    [[nodiscard]] bool probes(int layer, std::int32_t width) const noexcept {
+        return std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) != layers.end() &&
+               !columns.empty() && columns.front() < width;
     }
     // A trimmed last layer's tail (TextContext::prefill_impl): its output is valid from column trimmed_first only.
     std::int32_t trimmed_layer = -1;
