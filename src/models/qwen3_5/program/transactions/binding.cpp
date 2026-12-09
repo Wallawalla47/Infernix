@@ -49,7 +49,7 @@ void ProgramImpl::initialize_prefill(std::uint32_t lane, std::uint32_t base) {
     const auto& plan = *request.base;
     auto& staged     = request.prefill.emplace();
     staged.prompt    = *plan.prompt;
-    staged.base = staged.cursor = base;
+    staged.base = staged.cursor = staged.admitted = staged.reported = base;
     staged.prompt_tokens        = plan.summary.prompt_tokens;
     staged.prepare_mtp          = speculative_backend == SpeculativeBackend::Mtp;
     staged.initial_mtp_extent   = initial_mtp_extent(plan);
@@ -125,8 +125,10 @@ void ProgramImpl::plan_binding_units(ContextTransaction& tx, const RequestBasePl
         }
         first = prefill_unit(prompt, tx.reuse_frontier, initial_mtp_extent(*base.impl_), step);
     } else {
+        // A --dynamic-ablation restart replays nothing (install_binding): its Replay unit ends where it starts.
+        const std::uint32_t target = resume->impl_->control.ablation_restart ? tx.reuse_frontier : resume->frontier();
         first = {.kind          = ExecutionUnitKind::Replay,
-                 .main_frontier = std::min(tx.reuse_frontier + prefill_chunk, resume->frontier())};
+                 .main_frontier = std::min(tx.reuse_frontier + prefill_chunk, target)};
         first.backend_frontier = backend_kv_cache() ? first.main_frontier : 0;
     }
     tx.first_unit         = first;
@@ -150,6 +152,12 @@ void ProgramImpl::plan_binding_units(ContextTransaction& tx, const RequestBasePl
                                                .frontier      = resume->frontier(),
                                                .ledger_tokens = resumed_sequence.ledger.size()};
         tx.reservation_demand = coverage;
+        // A request that holds its whole extent (the reproducible route: ExecutionSchedule::held_extent) keeps it
+        // across a pause (a --dynamic-ablation restart is one on that route): settle_unit retains it after the
+        // resume's first unit, so the binding reserves it.
+        const UnitDemand& held = resume->impl_->control.held_extent;
+        tx.reservation_demand.main_frontier    = std::max(tx.reservation_demand.main_frontier, held.main_frontier);
+        tx.reservation_demand.backend_frontier = std::max(tx.reservation_demand.backend_frontier, held.backend_frontier);
     }
 }
 
@@ -208,10 +216,26 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
         state.mtp_draft_count         = 0;
         request.resume_lifecycle      = request.lifecycle;
         request.lifecycle             = Lifecycle::Replaying;
-        request.ablation_replay       = request.ablation_restart; // the cut's restart is this resume
+        // A --dynamic-ablation restart (the gate cut the lane's prompt) replays nothing: its cut prompt is prefilled from
+        // the source bound by the cut's keys, as a request the table cut at admission prefills it, so its passes publish
+        // their taps under those keys (a Replay publishes none: the next turn of the conversation would find no cut state).
+        const bool restart            = request.ablation_restart;
         request.ablation_restart      = false;
-        request.replay_target         = saved.frontier;
+        request.replay_target         = restart ? tx.reuse_frontier : saved.frontier;
         request.replay_cursor         = tx.reuse_frontier;
+        if (restart) {
+            if (!request.prefill || request.resume_lifecycle != Lifecycle::Prefilling ||
+                request.prefill->cursor < tx.reuse_frontier) {
+                throw std::logic_error("Qwen3.5: a --dynamic-ablation restart resumed past its prompt pass");
+            }
+            // Staged as a binding at the cut's source (initialize_prefill's base, MTP bridge and reuse path); the
+            // Engine's count keeps its admitted frontier (Prefill::admitted, reported).
+            RequestControl::Prefill& staged = *request.prefill;
+            staged.base = staged.cursor = tx.reuse_frontier;
+            staged.mtp_bridge = !staged.prepare_mtp || !staged.base          ? MtpBridgeMode::None
+                                : staged.base == staged.prompt_tokens         ? MtpBridgeMode::AfterExactHit
+                                                                              : MtpBridgeMode::BeforeSuffix;
+        }
         state.text_kv_valid           = tx.reuse_frontier;
         state.mtp_kv_valid            = tx.backend_frontier;
         state.dflash_context_frontier = tx.reuse_frontier;

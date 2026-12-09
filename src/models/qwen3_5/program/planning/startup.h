@@ -203,6 +203,7 @@ struct PersistentLayout {
     // --dynamic-ablation's gate probe (a generation Program): the gate's rows at each probed user turn's end of one
     // prompt pass, BF16 [H, gate layers * kGateProbeColumns] (column c * layers + i: turn c, the gate's i-th layer).
     std::optional<TensorLayout> gate_probe;
+    std::optional<TensorLayout> gate_untrimmed; // the gate reads the last layer: run_layers' untrimmed copy
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
     std::optional<TensorLayout> grammar_masks;

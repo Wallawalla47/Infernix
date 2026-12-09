@@ -589,6 +589,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             {dimension(config.hidden_size),
              static_cast<std::int32_t>(ablate->sidecar.gate->layers.size() * kGateProbeColumns)},
             "dynamic ablation gate probe");
+        // A gate reading the last layer probes it untrimmed (TextContext::run_layers) when YC-01 trims its tail.
+        const auto& layers = ablate->sidecar.gate->layers;
+        if (std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(config.num_hidden_layers - 1)) !=
+            layers.end()) {
+            out.gate_untrimmed = add_tensor(builder, DType::BF16,
+                                            {dimension(config.hidden_size), effective_prefill_chunk},
+                                            "dynamic ablation untrimmed last layer");
+        }
     }
     qwen3_5::complete_round_state_layout(builder, out.round);
     if (!plan.causal_scoring) {

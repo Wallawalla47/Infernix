@@ -310,8 +310,12 @@ struct PrefillProgress {
     bool snapshot_published = false;
     // --dynamic-ablation: the gate cut the request during this unit's stock prompt pass (whose positions are not
     // reported). The Engine pauses the lane (no preemption) before any other unit of it; the resume binds by the cut's
-    // keys and replays to the pass's start, and the prompt goes on with the cut.
-    bool ablation_restart = false;
+    // keys and prefills the cut prompt from there. The restart takes back every prompt position the request computed
+    // (rewound_prompt_tokens); the cut pass's positions below those the Engine had counted are recut_prompt_tokens
+    // (the server's prefill work, not the request's computed prompt).
+    bool ablation_restart               = false;
+    std::uint32_t rewound_prompt_tokens = 0;
+    std::uint32_t recut_prompt_tokens   = 0;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<PromptReadout> readout;

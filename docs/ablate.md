@@ -175,13 +175,15 @@ these differences:
   default layers are 24-56.
 - The probe reads the turn ends inside a prompt pass after its layers and before it reads its final hidden, synchronizing
   the stream there. A pass holding a turn end still to read runs alone (no prefill group, and no pair window: it stops
-  at its prefix-cache tap), and a pass holding more than 64 ends stops after the 64th (with a warning). A stock
-  request otherwise runs the passes, and on the reproducible route the bits, it runs without the option.
+  at its prefix-cache tap), and a pass holding more than 64 ends stops after the 64th (with a warning). A gate reading
+  the last layer (63) has that layer run twice in a pass that probes it: untrimmed over a copy, which the gate reads
+  (`/v1/score`'s rows), and over the last columns only, which the pass goes on from (one more layer, 1/64 of the
+  pass). A stock request otherwise runs the passes, and on the reproducible route the bits, it runs without the option.
 - A prefix-cache source never lies past the next turn end still to read, so a stock pass computes that position.
 - A cut does not restart the prompt in place: the pass ends without sampling, the Engine pauses the lane (not counted as
   a preemption), and its resume binds by the cut's keys (the deepest cut state the cache holds, else the root) and
-  replays to where the cut pass began, then prefills on with the cut. `cut_prefill_tokens` counts that Replay's prompt
-  positions and the cut pass's.
+  prefills the prompt from there with the cut, as a request the table cut at admission does, publishing the cut's
+  prefix-cache state on the way.
 - With `--lora` the gate reads the adapted model's rows (the cut acts on each write with the adapter's term in it); a gate
   fitted without the adapter may read them differently.
 

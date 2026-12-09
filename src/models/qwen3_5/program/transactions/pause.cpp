@@ -96,7 +96,7 @@ std::uint32_t ProgramImpl::pause_replay_tokens(SequenceHandle handle) const noex
     const auto lane               = ContractAccess::lane(handle).value;
     const SequenceState& sequence = sequences[lane];
     const RequestControl& request = requests[lane];
-    // A lane the gate cut keeps nothing of its stock state: its resume replays its whole cursor.
+    // A lane the gate cut keeps nothing of its stock state: its resume recomputes its whole cursor (as a cut prefill).
     if (request.ablation_restart && request.prefill) { return request.prefill->cursor; }
     // The frontier the resume returns to (start_pause's ResumeState).
     const std::uint32_t target = request.lifecycle == Lifecycle::Prefilling && request.prefill ? request.prefill->cursor

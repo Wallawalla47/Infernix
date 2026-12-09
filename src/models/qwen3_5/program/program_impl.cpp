@@ -339,6 +339,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         score_layer_hidden = plan.persistent.score_layer_hidden->bind(backing);
     }
     if (plan.persistent.gate_probe) { gate_probe_ = plan.persistent.gate_probe->bind(backing); }
+    if (plan.persistent.gate_untrimmed) { gate_untrimmed_ = plan.persistent.gate_untrimmed->bind(backing); }
     init_ablation(plan);
     if (plan.persistent.token_counts) {
         token_counts = plan.persistent.token_counts->bind(backing);

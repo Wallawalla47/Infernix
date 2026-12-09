@@ -210,7 +210,7 @@ void GateProbeTap::capture_layer(int layer, const Tensor& value, cudaStream_t st
     for (std::int64_t c = 0; c < n; ++c) {
         const std::int32_t column = columns[static_cast<std::size_t>(c)];
         if (column >= window_columns) { break; } // ascending: the rest are a later pass's
-        if (column < 0 || column >= value.ne[1]) {
+        if (column < 0 || column >= value.ne[1] || (layer == trimmed_layer && column < trimmed_first)) {
             throw std::logic_error("a gate probe column lies outside the prefill window");
         }
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(out.data) +
@@ -1614,6 +1614,30 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     }
                 }
             }
+            if (trim && untrimmed_probe_.data != nullptr) {
+                // --dynamic-ablation: the gate probes this trimmed last layer. The layer runs
+                // whole over a copy of its input first (the probe reads it there: the untrimmed call's bits, as
+                // CausalScoring's), then trimmed over x (the bits a run without the probe has). Its attention stores
+                // every column's K and V both times, the same bytes (ZC-01); a GDN layer would advance its state twice.
+                if (!full) { throw std::logic_error("the gate probes a trimmed last layer that is not attention"); }
+                Tensor& whole = untrimmed_probe_;
+                if (whole.ne[0] != x.ne[0] || whole.ne[1] != x.ne[1] || whole.dtype != x.dtype) {
+                    throw std::logic_error("the untrimmed probe copy does not match the prefill window");
+                }
+                CUDA_CHECK(cudaMemcpyAsync(whole.data, x.data, 2ULL * static_cast<std::size_t>(x.ne[0] * x.ne[1]),
+                                           cudaMemcpyDeviceToDevice, ctx_.stream));
+                const std::int32_t trimmed = output_columns_;
+                output_columns_            = 0;
+                {
+                    auto scope = work_.scope();
+                    attn_mix(block, whole, compact, ph, layer);
+                }
+                output_columns_ = trimmed;
+                {
+                    auto scope = work_.scope();
+                    mlp_tail(block, whole, ph, next_projection_hints(static_cast<int>(layer)), layer);
+                }
+            }
             {
                 nvtx::ScopedRange mixer_range(
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
@@ -1652,7 +1676,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 ops::loop_cd_hidden(x, loop_previous, omega, true, ctx_.stream);
             }
             if constexpr (Tap::enabled) {
-                tap.capture_layer(static_cast<int>(step != nullptr ? step->tap : layer), x, ctx_.stream);
+                tap.capture_layer(static_cast<int>(step != nullptr ? step->tap : layer),
+                                  trim && untrimmed_probe_.data != nullptr ? untrimmed_probe_ : x, ctx_.stream);
             }
         } catch (const std::exception&) {
             runtime::rethrow_with_context("text/layers/" + std::to_string(layer) + (prefill ? " prefill" : " verify") +
@@ -1983,15 +2008,43 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 // every column, the drafter taps the last layer, or no such width exists (trim_columns 0).
                 const TextParameters& text = phase_text(Phase::Prefill, len);
                 const int last_layer       = static_cast<int>(text.layers.size()) - 1;
-                std::int32_t kept          = prefill_last_rows_only_ && !prepare_mtp_prompt &&
-                                                  !tap.reads_layer(last_layer)
-                                              ? trim_columns(text.layers.back(), len,
-                                                             offloaded_experts_ != nullptr && offloaded_experts_->router_mma)
-                                              : 0;
+                // The first column whose last-layer output the tap reads (0: every column; -1: none). The
+                // --dynamic-ablation gate probes its columns only, so a pass probing the last layer keeps the trim
+                // reaching back to them.
+                std::int32_t first_read = -1;
+                if constexpr (requires { tap.first_read_column(0, std::int32_t{}); }) {
+                    first_read = tap.first_read_column(last_layer, len);
+                } else if (tap.reads_layer(last_layer)) {
+                    first_read = 0;
+                }
+                std::int32_t kept = prefill_last_rows_only_ && !prepare_mtp_prompt && first_read != 0
+                                        ? trim_columns(text.layers.back(), len,
+                                                       offloaded_experts_ != nullptr && offloaded_experts_->router_mma)
+                                        : 0;
                 // A pair window also reads the final hidden at the column before its tap (the tap's continuation
                 // hidden): the trimmed tail reaches back to it.
                 if (kept > 0 && pair_rel > 0) { kept = std::max<std::int32_t>(kept, len - pair_rel + 1); }
                 const bool trim_last       = kept > 0 && len > kept;
+                // The gate probing the trimmed last layer: the layer also runs untrimmed over a copy (run_layers), so
+                // the probe has CausalScoring's bits and the pass a run's without the probe (the trimmed tail's bits
+                // depend on its width, inside its kept columns too).
+                untrimmed_probe_ = {};
+                if constexpr (requires { tap.untrimmed; }) {
+                    if (trim_last && first_read > 0) {
+                        if (tap.untrimmed.data == nullptr || tap.untrimmed.ne[1] < len) {
+                            throw std::logic_error("the gate probes the last layer without its untrimmed copy");
+                        }
+                        untrimmed_probe_ = tap.untrimmed.slice(1, 0, len);
+                    }
+                    // capture_layer's guard (a trimmed last layer the gate does not read)
+                    const bool trimmed_read = trim_last && untrimmed_probe_.data == nullptr;
+                    tap.trimmed_layer       = trimmed_read ? last_layer : -1;
+                    tap.trimmed_first       = trimmed_read ? len - kept : 0;
+                }
+                struct ResetProbe {
+                    Tensor& probe;
+                    ~ResetProbe() { probe = {}; }
+                } reset_probe{untrimmed_probe_};
                 if constexpr (Tap::enabled) { tap.begin(x); }
                 if constexpr (requires { tap.begin_window(std::int64_t{}, 0); }) { tap.begin_window(base64 + t0, len); }
                 trim_last_columns_ = trim_last ? kept : 0;

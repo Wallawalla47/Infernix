@@ -466,9 +466,27 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
     // Taps this unit publishes (one taken at a chunk boundary, or a deferred one whose anchor block the unit
     // committed): a queued request coalesced onto this prefill can resume from one, so the Engine re-runs admission.
     const std::uint64_t taps = hybrid_ ? hybrid_->counters().taps_created : 0U;
-    auto progress            = wrap_prefill(lane, advance_prefill_raw(lane, timing));
-    progress.snapshot_published = hybrid_ && hybrid_->counters().taps_created != taps;
-    progress.ablation_restart   = requests[lane].ablation_restart;
+    // The Engine's count of the prompt (RequestControl::Prefill::reported): the unit computes [before, before + n); the
+    // positions past `reported` are the request's (a restart's source past it counts the positions between as well,
+    // which the admitted summary holds as computed), the rest are a restarted cut prompt's recut positions.
+    const std::uint32_t before   = requests[lane].prefill ? requests[lane].prefill->cursor : 0U;
+    const std::uint32_t reported = requests[lane].prefill ? requests[lane].prefill->reported : 0U;
+    auto progress                = wrap_prefill(lane, advance_prefill_raw(lane, timing));
+    progress.snapshot_published  = hybrid_ && hybrid_->counters().taps_created != taps;
+    RequestControl& request      = requests[lane];
+    progress.ablation_restart    = request.ablation_restart;
+    const std::uint32_t end      = before + progress.processed_prompt_tokens;
+    const std::uint32_t newly    = std::max(end, reported) - reported;
+    progress.recut_prompt_tokens = progress.processed_prompt_tokens > newly ? progress.processed_prompt_tokens - newly : 0U;
+    progress.processed_prompt_tokens = newly;
+    if (request.prefill) {
+        RequestControl::Prefill& staged = *request.prefill;
+        staged.reported                 = std::max(end, reported);
+        if (request.ablation_restart) {
+            progress.rewound_prompt_tokens = staged.reported - staged.admitted;
+            staged.reported                = staged.admitted;
+        }
+    }
     if (!progress.complete) { settle_unit(lane); }
     return progress;
 }
@@ -848,7 +866,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
 
     RequestControl::Prefill& staged = *request.prefill;
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
-                                        .reused_prompt_tokens = staged.base,
+                                        .reused_prompt_tokens = staged.admitted,
                                         .prefix_reuse_path    = staged.reuse};
     std::uint32_t processed_prompt_tokens = 0;
     const auto started                    = Clock::now();
@@ -1022,6 +1040,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     probe.layers  = gate_->layers;
                     probe.columns = gate_probe_columns_;
                     probe.rows    = &gate_probe_rows_;
+                    if (gate_untrimmed_) { probe.untrimmed = *gate_untrimmed_; }
                     decide        = [this, &request, &probe] { return ablation_read(request, probe.captured()); };
                     schedule_state.gate_probe  = &probe;
                     schedule_state.gate_decide = &decide;
@@ -1095,7 +1114,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 schedule_state.gate_decide = nullptr;
                 if (result.ablation_cut) {
                     // The gate cut the request: its prompt restarts with the cut (the Engine pauses the lane, whose
-                    // resume binds by the cut's keys and replays to this pass's start). Nothing of the pass is kept.
+                    // resume binds by the cut's keys and prefills from there). Nothing of the pass is kept.
                     if (offload) { offload->abandon_pass(offload_call); }
                     timing.include(result.timing);
                     timing.resume_post();
@@ -1349,6 +1368,8 @@ std::optional<std::uint32_t> ProgramImpl::group_unit(std::uint32_t lane) const {
     if (request.permit && request.permit->main_frontier < staged.prompt_tokens) { return std::nullopt; }
     // --dynamic-ablation: a pass whose user turns' ends the gate has still to read probes them alone (advance_prefill).
     if (request.ablation.pending(staged.cursor, staged.prompt_tokens) != 0) { return std::nullopt; }
+    // A restarted cut prompt below the position the Engine counted reports its recut positions alone (advance_prefill).
+    if (staged.cursor != staged.reported) { return std::nullopt; }
     const std::uint32_t width = staged.prompt_tokens - staged.cursor;
     if (width < kGroupMinTokens || width > prefill_chunk) { return std::nullopt; }
     const HybridLaneState* hybrid_lane = hybrid_ ? &hybrid_lanes_[lane] : nullptr;
@@ -1452,7 +1473,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             RequestControl& request          = requests[lane];
             RequestControl::Prefill& staged  = *request.prefill;
             summaries[i] = runtime::BeginSummary{.prompt_tokens        = staged.prompt_tokens,
-                                                 .reused_prompt_tokens = staged.base,
+                                                 .reused_prompt_tokens = staged.admitted,
                                                  .prefix_reuse_path    = staged.reuse};
             ensure_sequence_kv_mapped(sequence, request.permit->main_frontier, request.permit->backend_frontier);
             rows.kv_table_rows[i] = text_kv_addresses->bound_row(sequence.kv->text);
@@ -1565,6 +1586,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             RequestControl::Prefill& staged = *requests[lanes[i]].prefill;
             const std::uint32_t pass_begin  = staged.cursor;
             staged.cursor += widths[i];
+            staged.reported        = staged.cursor; // a group's lanes start at their reported position (group_unit)
             sequence.text_kv_valid = staged.cursor;
             if (masked_draft) {
                 sequence.dflash_context_frontier = staged.cursor;

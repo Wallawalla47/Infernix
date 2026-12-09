@@ -140,7 +140,6 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
         sequence.mtp_draft_count = 0;
         request.lifecycle        = request.resume_lifecycle;
         request.replay.reset();
-        request.ablation_replay = false;
     };
 
     try {
@@ -370,10 +369,6 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
         sequence.tail_hidden_valid = true;
         sequence.mtp_draft_count   = 0;
         request.replay_cursor      = end;
-        // --dynamic-ablation: a cut request's replayed prompt positions are its cut pass's (AblationGateDecision).
-        if (request.ablation_replay && cursor < prompt_tokens) {
-            request.ablation.cut_tokens += std::min(end, prompt_tokens) - cursor;
-        }
 
         const bool complete = end == request.replay_target;
         if (complete) { complete_replay(); }

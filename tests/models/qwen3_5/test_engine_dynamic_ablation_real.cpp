@@ -5,7 +5,7 @@
 // on +1e30 (none is). So one Engine serves cut and stock requests side by side without a fitted gate.
 //
 // The 27B's cut does not restart in place: the probing pass ends after its layers, the Engine pauses the lane (no
-// preemption counted) and its resume binds by the cut's keys and replays to the cut pass's start.
+// preemption counted) and its resume binds by the cut's keys and prefills from there with the cut.
 //
 //   (a) A stock request under the option (thinking on; raw tokens, which the gate never reads) equals the run without
 //       --ablate bit for bit: the same greedy tokens and first-token log-probabilities.
@@ -228,6 +228,18 @@ struct Outcome {
     std::optional<std::uint32_t> created; // cache_created_prompt_tokens
 };
 
+// Where two outcomes part (printed beside a failed comparison).
+bool same(const Outcome& a, const Outcome& b) {
+    if (a == b) { return true; }
+    std::size_t token = 0;
+    while (token < a.tokens.size() && token < b.tokens.size() && a.tokens[token] == b.tokens[token]) { ++token; }
+    std::size_t entry = 0;
+    while (entry < a.readout.size() && entry < b.readout.size() && a.readout[entry] == b.readout[entry]) { ++entry; }
+    std::printf("    differ: first token %zu of %zu, readout %s (first entry %zu)\n", token, a.tokens.size(),
+                a.readout == b.readout ? "equal" : "differs", entry);
+    return false;
+}
+
 Outcome outcome(const infernix::GenerationResult& r, std::uint32_t tokens = kDecode) {
     if (r.generated_token_ids.size() != tokens) { throw std::runtime_error("a request stopped early"); }
     if (!r.readout || r.readout->logprobs.size() != 64) { throw std::runtime_error("a request returned no readout"); }
@@ -356,6 +368,10 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             std::printf("engine: --dynamic-ablation on (two lanes)\n");
             infernix::Engine engine(engine_options(artifact, sidecar, true, 2), infernix::test::engine_host());
             check(engine.load_summary().dynamic_ablation, "the load summary says the ablation is dynamic");
+            // (a) a templated stock request before any cut one.
+            const Outcome early_stock = run(engine, single(true));
+            describe("single, thinking on, first", early_stock);
+            check(same(early_stock, plain["single on"]), "(a) a stock request before any cut request keeps the stock model's bits");
             // (c) the same tokens raw (stock), templated (cut, first by its probe, then by the table), raw again.
             const Outcome raw1 = run_raw(engine, raw);
             const Outcome cut1 = run(engine, single(false));
@@ -400,16 +416,16 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             check(conv_off == always["conv off"], "(b) a cut request beside a stock one equals the always-on sidecar's");
             check(conv_on.gate && !conv_on.gate->cut && std::isfinite(conv_on.gate->score) && !conv_on.gate->turn,
                   "(a) the stock request's gate read its turns and stayed stock");
-            check(conv_on == plain["conv on"], "(a) a stock request beside a cut one keeps the stock model's bits");
+            check(same(conv_on, plain["conv on"]), "(a) a stock request beside a cut one keeps the stock model's bits");
             stock_single = run(engine, single(true));
             describe("single, thinking on", stock_single);
-            check(stock_single == plain["single on"], "(a) a stock request keeps the stock model's bits");
+            check(same(stock_single, plain["single on"]), "(a) a stock request keeps the stock model's bits");
             const infernix::RuntimeStats stats = engine.runtime_stats();
             std::printf("    probes %llu, cuts %llu, preemptions %llu\n",
                         static_cast<unsigned long long>(stats.ablation_gate_probes),
                         static_cast<unsigned long long>(stats.ablation_gate_cuts),
                         static_cast<unsigned long long>(stats.preemptions));
-            check(stats.ablation_gate_cuts == 5 && stats.ablation_gate_probes == 7, "the counters: 7 gated requests, 5 cut");
+            check(stats.ablation_gate_cuts == 5 && stats.ablation_gate_probes == 8, "the counters: 8 gated requests, 5 cut");
             check(stats.preemptions == 0, "a cut's pause is not counted as a preemption");
             std::string detail;
             check(nothing_pinned(engine, detail), "nothing stays pinned once the Engine is idle " + detail);
@@ -504,7 +520,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             describe("conversation, thinking on, " + drafter, pair.on);
             check(pair.off.gate && pair.off.gate->cut && pair.off == ref["off"],
                   drafter + ": the cut request equals the always-on sidecar's under the same drafter");
-            check(pair.on.gate && !pair.on.gate->cut && pair.on == ref["on"],
+            check(pair.on.gate && !pair.on.gate->cut && same(pair.on, ref["on"]),
                   drafter + ": the stock request equals the plain run's under the same drafter");
         }
         {

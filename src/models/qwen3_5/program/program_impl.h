@@ -293,9 +293,6 @@ struct RequestControl {
     // A probe cut its stock prompt pass: the Engine pauses the lane (PrefillProgress::ablation_restart), and its pause
     // publishes nothing (the aborted pass moved the lane's state past its cursor).
     bool ablation_restart = false;
-    // The Replay that restart's resume runs: its prompt positions are the cut pass's (RequestGate::cut_tokens); a later
-    // pressure pause's Replay recomputes positions already counted.
-    bool ablation_replay = false;
 
     struct Prefill {
         PreparedPromptData prompt;
@@ -304,6 +301,12 @@ struct RequestControl {
         std::uint32_t base               = 0;
         std::uint32_t cursor             = 0;
         std::uint32_t prompt_tokens      = 0;
+        // The Engine's count of the prompt (PrefillProgress): the frontier its Begin summary admitted, and the position
+        // it has counted the prompt to. They differ from base and cursor only after a --dynamic-ablation restart,
+        // whose cut prompt is prefilled again from its own source (advance_prefill reports the positions below
+        // `reported` as recut_prompt_tokens).
+        std::uint32_t admitted           = 0;
+        std::uint32_t reported           = 0;
         std::uint32_t initial_mtp_extent = 0;
         double elapsed_seconds           = 0.0;
         double retired_vision_seconds    = 0.0;
@@ -841,6 +844,7 @@ public:
     ablate::TurnTokens gate_tokens_{.open = -1, .user = -1, .end = -1, .tool = -1};
     ablate::GateTable gate_table_;
     std::optional<Tensor> gate_probe_;
+    std::optional<Tensor> gate_untrimmed_;
     std::optional<PinnedHostBuffer> gate_probe_host_;
     // Each KV table row's byte as the stream last wrote it (io.ablate_lane_on).
     std::array<std::uint8_t, kMaximumConcurrency> ablate_lane_host_{};
@@ -874,7 +878,7 @@ public:
     // Reads the probing pass's `n` captured columns into the request's gate (synchronizing the stream); true: it cut.
     bool ablation_read(RequestControl& request, std::size_t n);
     // A probe cut the lane's stock prompt pass: its plan is keyed for the cut and the Engine pauses the lane
-    // (PrefillProgress::ablation_restart); its resume binds by the cut keys and replays to the pass's start.
+    // (PrefillProgress::ablation_restart); its resume binds by the cut keys and prefills the cut prompt from there.
     void ablation_restart(std::uint32_t lane, RequestControl& request, std::uint32_t pass_end);
     std::vector<std::int32_t> gate_probe_columns_;
     std::vector<std::uint8_t> gate_probe_rows_;

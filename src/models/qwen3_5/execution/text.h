@@ -137,6 +137,20 @@ struct GateProbeTap {
         return std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) != layers.end() ||
                (dflash != nullptr && dflash->reads_layer(layer));
     }
+    // The first column of a window of `width` columns whose `layer` output the pass reads (YC-01's last-layer trim
+    // keeps its tail from there): 0 when the drafter reads the layer, the first probed column inside the window
+    // when only the gate does, -1 when neither does.
+    [[nodiscard]] std::int32_t first_read_column(int layer, std::int32_t width) const noexcept {
+        if (dflash != nullptr && dflash->reads_layer(layer)) { return 0; }
+        if (std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) == layers.end()) { return -1; }
+        return !columns.empty() && columns.front() < width ? columns.front() : -1;
+    }
+    // A trimmed last layer's tail (TextContext::prefill_impl): its output is valid from column trimmed_first only.
+    std::int32_t trimmed_layer = -1;
+    std::int32_t trimmed_first = 0;
+    // [H, prefill width] BF16: a copy the last layer runs untrimmed over when the gate probes it before the trimmed
+    // tail's columns (TextContext::run_layers); empty when the gate does not read the last layer.
+    Tensor untrimmed;
     void begin(const Tensor& value) {
         if (dflash != nullptr) { dflash->begin(value); }
     }
@@ -500,6 +514,9 @@ private:
     bool prefill_last_rows_only_ = false;
     AblateCutCall ablate_cut_call_ = AblateCutCall::Lanes;
     const std::function<bool()>* after_layers_ = nullptr; // set_after_layers
+    // The window's copy of the last layer's input the layer runs untrimmed over for the gate's probe (prefill_impl
+    // sets it for the pass; empty otherwise).
+    Tensor untrimmed_probe_;
     // This window's run_layers runs its last layer's tail over this many last columns (prefill_impl); 0: all.
     std::int32_t trim_last_columns_ = 0;
     // The last columns the mixers' output projections write (YC-01's last layer); 0: every column.
