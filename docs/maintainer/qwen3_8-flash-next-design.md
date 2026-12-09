@@ -2987,6 +2987,43 @@ y   = bf16_rn( (fl32_rn(S) · 2^(emax − 157)) ⊗ m )
   activation bytes times signed codes for lo and mid, and biased codes (c2 + 12) times signed hi
   bytes minus 12 · Σ hi. P_b is assembled in wrapping int32, which is exact because the true value
   fits.
+- *CPU narrow blocks (2026-12-09).* The CPU encode (`A16CpuBlock`, w4a16_expert.h) holds a block in
+  two 64-byte lines. Line 1 has the three limbs above; the scalar reference and the wide path read only
+  this line. Line 0 has a *narrow* form where the block's X share a power of two 2^s that leaves every
+  Y = X / 2^s within ±32767 (an all-zero block: s = 0). Y = nlo + 256·nmid (nlo unsigned, nmid signed)
+  takes two `vpdpbusd` a quad per column instead of three, and P_b is that int32 sum times 2^s, exactly.
+  The encoder also writes one narrow flag byte a block per column. A kernel call ANDs its columns'
+  flags and takes a block's narrow form only when every column's block is narrow. An element's X has
+  at most 8 significant bits, so a block is narrow when its nonzero elements span about 7 binades or
+  fewer. In FP4-Local decode, 88 % of x blocks and 66 % of h blocks were narrow at one column, and 62 %
+  and 19 % were taken narrow at four. No bit changes. The encoder computes X eight lanes at a time
+  (AVX2), bit for bit `canon::a16_value`, which the test checks for every finite BF16 value at every
+  exponent. AVX-512 keeps six columns in one pass; seven and eight run as two column groups.
+
+  Measured against the HEAD kernel built with the same compiler on an i9-13900K
+  (`infernix_cpu_rows_bench`, kernel calls as the engine makes them: `--call-rgs 2` for gate/up,
+  `1` for down). One P-core, median new/HEAD time at 1-8 columns; a second HEAD copy (A/A) stayed
+  within 0.98-1.03. One-column figures come from runs measured after an eight-column warm-up; a cold
+  first width leaves HEAD itself bimodal (82 or 90 us):
+  - AVX-VNNI: gate/up rows with N(0, 1) activations 0.79-0.94; every block wide 0.90-0.98, but
+    1.02-1.03 at seven columns; down rows with SwiGLU-like h 0.86-0.95, but 1.03-1.04 at seven columns.
+  - AVX2: gate/up 0.70-0.83; every block wide 0.85-1.00, but 1.035 at one column; down 0.81-0.97.
+  - The seven-column AVX-VNNI loss is neither spills (the grouped kernels' stack traffic equals HEAD's)
+    nor the per-block form test (a build without it measured the same). It is unexplained. The form test
+    costs about 3 % at one AVX2 column when every block is wide (the worst case); the down figures,
+    whose h has few narrow blocks taken at many columns, include it.
+  - Encode: 0.60x the time for a 2560-element column, 0.89x for 640. A single-line layout reached
+    0.51x and 0.80x but put a shift on the wide path, which cost up to 10 % at three wide columns.
+  - Whole experts (`--records 64 --threads 6`, six P-cores, AVX-VNNI, encode included), experts/s new
+    against HEAD. At one column (8 runs an arm, A/A arm 0.985-1.015) the two are level within the noise:
+    medians 0.99 expanded and 1.00-1.01 CSF, N(0, 1) and every-block-wide alike. An earlier two-run
+    reading of -1.9 % at one wide column did not reproduce. Two runs an arm, no A/A arm: two columns
+    +10/+11 % expanded and +4/+7 % CSF; eight columns +8/+13 % expanded and +0.4/+7 % CSF (wide/N(0, 1)).
+    Seven columns: not measured cleanly.
+  - AVX-512 has only been checked under Intel SDE (`-spr`); it is exact but not timed. Instructions per
+    call, new/HEAD, at 1-6 and 7-8 columns: N(0, 1) 0.89-0.95 and 0.72-0.73, every block wide 1.01-1.05
+    and 0.81-0.83, down 1.02-1.04 and 0.87-0.89.
+  - End-to-end decode speed is not measured.
 
 **SwiGLU and h.** y_gate and y_up are the BF16 outputs above; h_i = swiglu_bf16(y_gate,i, y_up,i)
 as in §16.2; h is then encoded as a column of 640 with its own exponent, and the down product gives

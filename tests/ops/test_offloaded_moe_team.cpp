@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -123,6 +124,41 @@ void test_worker_counts_a16(const moe::ExpertShape& shape) {
     }
 }
 
+// A W4A4 team whose jobs may also take the exact W4A16 route (Options::a16_jobs; Qwen4Exp's MoeConfig::a16_decode,
+// where NVIDIA's W4A4 banks decode on 16-bit activations): rounds of either arithmetic, alternating on one team, give
+// expert_forward's and expert_forward_a16's bits; a W4A16 job on a team without the option is refused.
+void test_a4_team_a16_jobs() {
+    std::mt19937 rng(11);
+    std::vector<fixtures::Expert> a4_pool, a16_pool;
+    for (int i = 0; i < 3; ++i) {
+        a4_pool.push_back(fixtures::random_expert(rng, i == 1));
+        a16_pool.push_back(fixtures::random_a16_expert(rng, moe::kFlashNextShape));
+    }
+    const std::vector<int> counts = g_quick ? std::vector<int>{1, 4} : std::vector<int>{1, 3, 7, 13};
+    for (int workers : counts) {
+        moe::CpuExpertTeam team({.workers = workers, .spin_iterations = 256, .a16_jobs = true, .cpus = {}});
+        int bad = 0;
+        for (int round = 0; round < 8; ++round) {
+            const bool a16 = round % 2 == 1;
+            Round r        = a16 ? make_round(rng, a16_pool, 1 + round % 3, moe::ExpertActivation::kA16)
+                                 : make_round(rng, a4_pool, 1 + round % 3);
+            for (auto& job : r.jobs) { job.a16 = a16; }
+            team.run(r.jobs);
+            bad += equal(r) ? 0 : 1;
+        }
+        if (bad != 0) { std::fprintf(stderr, "a16_jobs workers %d: %d rounds differ\n", workers, bad); }
+        check(bad == 0, "a W4A4 team's W4A16 and W4A4 rounds equal expert_forward_a16 and expert_forward");
+    }
+    moe::CpuExpertTeam plain({.workers = 2, .spin_iterations = 256, .cpus = {}});
+    Round r = make_round(rng, a16_pool, 1, moe::ExpertActivation::kA16);
+    r.jobs.front().a16 = true;
+    bool refused = false;
+    try {
+        plain.run(r.jobs);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "a W4A16 job on a W4A4 team without a16_jobs is refused");
+}
+
 void test_many_rounds_with_parking() {
     std::mt19937 rng(9);
     std::vector<fixtures::Expert> pool;
@@ -188,7 +224,8 @@ void bench_phases() {
         }
         const auto x = a16 ? fixtures::wide_range_activations(rng, 1, moe::kHidden) : fixtures::random_activations(rng, 1, moe::kHidden);
         std::vector<canon::A4Block> xq(moe::kGateUpBlocks), hq(moe::kHBlocks);
-        std::vector<canon::A16Block> xb(moe::kGateUpBlocks), hb(moe::kHBlocks);
+        std::vector<moe::A16CpuBlock> xb(moe::kGateUpBlocks), hb(moe::kHBlocks);
+        std::vector<std::uint8_t> xn(moe::kGateUpBlocks), hn(moe::kHBlocks);
         std::vector<std::uint16_t> hv(moe::kIntermediate), y(moe::kHidden);
         double t[4] = {};
         for (int r = 0; r < kRounds * kRecords; ++r) {
@@ -198,16 +235,18 @@ void bench_phases() {
             const auto t0 = std::chrono::steady_clock::now();
             std::chrono::steady_clock::time_point t1, t2, t3;
             if (a16) {
-                const canon::A16Block* xp = xb.data();
-                const canon::A16Block* hp = hb.data();
+                const moe::A16CpuBlock* xp = xb.data();
+                const moe::A16CpuBlock* hp = hb.data();
+                const std::uint8_t* xnp    = xn.data();
+                const std::uint8_t* hnp    = hn.data();
                 std::uint16_t* hvp = hv.data();
-                const int xe = moe::encode_a16(x.data(), moe::kHidden, xb.data());
+                const int xe = moe::encode_a16(x.data(), moe::kHidden, xb.data(), xn.data());
                 t1 = std::chrono::steady_clock::now();
-                moe::gate_up_units_a16(isa, moe::kFlashNextShape, record, scales, &xp, &xe, 1, 0, moe::kHBlocks, &hvp);
+                moe::gate_up_units_a16(isa, moe::kFlashNextShape, record, scales, &xp, &xnp, &xe, 1, 0, moe::kHBlocks, &hvp);
                 t2 = std::chrono::steady_clock::now();
-                const int he = moe::encode_a16(hv.data(), moe::kIntermediate, hb.data());
+                const int he = moe::encode_a16(hv.data(), moe::kIntermediate, hb.data(), hn.data());
                 t3 = std::chrono::steady_clock::now();
-                moe::down_rows_a16(isa, moe::kFlashNextShape, record, scales, &hp, &he, 1, 0, moe::kDownRowGroups, &yp);
+                moe::down_rows_a16(isa, moe::kFlashNextShape, record, scales, &hp, &hnp, &he, 1, 0, moe::kDownRowGroups, &yp);
             } else {
                 const canon::A4Block* xp = xq.data();
                 canon::A4Block* hp = hq.data();
@@ -327,6 +366,7 @@ INFERNIX_OP_TEST(offloaded_moe_team) {
     test_worker_counts();
     test_worker_counts_a16(moe::kFlashNextShape);
     test_worker_counts_a16(moe::kQwen3_5_122BShape);
+    test_a4_team_a16_jobs();
     test_many_rounds_with_parking();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
