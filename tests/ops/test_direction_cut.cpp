@@ -15,7 +15,8 @@
 // the eager bits; inputs and the residual's guards are untouched; out-of-domain calls are refused. Geometry: Flash-Next
 // (S = 4, H = 2560, top-8) at T = 1, 2, 31, 32, 33 and 257, top-1 and top-16, H = 200 (a partial warp), and a call
 // wider than a grid's 65,535 rows (S = 2, H = 16, T = 70,001). residual_delta_cut (Qwen3.5's single-stream residual,
-// after the lane's own write) at H = 5120, 3072 and 2048 (the 27B, the 122B, the 35B): see single_case below.
+// after the lane's own write) at H = 5120, 3072 and 2048 (the 27B, the 122B, the 35B): see single_case below; its lane
+// switch at the 27B's 5120 (single_lane_switch).
 
 #include "ops/op_family.h"
 #include "infernix/ops/direction_cut.h"
@@ -360,6 +361,10 @@ struct SingleCase {
     std::vector<float> dir;
     std::vector<double> y;                    // the lane's output (FP64), for the ideal
     std::vector<std::uint16_t> before, after; // BF16 x0 and bf16(x0 + y)
+    // --dynamic-ablation's lane switch (empty: every column cut): one byte a lane, a slot a sequence of `width` columns.
+    std::vector<std::uint8_t> lane_on;
+    std::vector<std::int32_t> slots;
+    int width = 1;
 };
 
 SingleCase make_single(int hidden, int columns, float alpha, std::uint32_t seed) {
@@ -388,13 +393,25 @@ SingleCase make_single(int hidden, int columns, float alpha, std::uint32_t seed)
     return c;
 }
 
-std::vector<std::uint16_t> run_single(const SingleCase& c, bool graph, const std::string& label) {
+// `relaunch`: a graph run first replays with every lane byte flipped, then rewrites the bytes and x and replays the same
+// executable again (it must read the bytes as the stream last wrote them); `flipped` receives the first replay's x.
+std::vector<std::uint16_t> run_single(const SingleCase& c, bool graph, const std::string& label, bool relaunch = false,
+                                      std::vector<std::uint16_t>* flipped = nullptr) {
     infernix::DeviceBuffer d_dir = t::to_device(c.dir), d_before = t::to_device(c.before);
+    infernix::DeviceBuffer d_lanes, d_slots;
+    if (!c.lane_on.empty()) {
+        d_lanes = t::to_device(c.lane_on);
+        d_slots = t::to_device(c.slots);
+    }
     t::GuardedDeviceBuffer x(c.after.size() * sizeof(std::uint16_t));
     x.copy_from_host(c.after.data(), x.bytes());
     const Tensor before(d_before.p, DType::BF16, {c.hidden, c.columns});
     Tensor out(x.data(), DType::BF16, {c.hidden, c.columns});
-    const DirectionCut cut{.direction = c.alpha != 0.0F ? static_cast<const float*>(d_dir.p) : nullptr, .alpha = c.alpha};
+    const DirectionCut cut{.direction = c.alpha != 0.0F ? static_cast<const float*>(d_dir.p) : nullptr,
+                           .alpha     = c.alpha,
+                           .lane_on   = c.lane_on.empty() ? nullptr : static_cast<const std::uint8_t*>(d_lanes.p),
+                           .slots     = c.lane_on.empty() ? nullptr : static_cast<const std::int32_t*>(d_slots.p),
+                           .width     = c.width};
     const auto launch = [&](cudaStream_t stream) { infernix::ops::residual_delta_cut(before, cut, out, stream); };
     if (graph) {
         cudaStream_t stream = nullptr;
@@ -404,6 +421,20 @@ std::vector<std::uint16_t> run_single(const SingleCase& c, bool graph, const std
             infernix::DecodeGraphExecutable executable;
             definition.capture(stream, [&] { launch(stream); });
             executable.instantiate(definition);
+            if (relaunch) {
+                std::vector<std::uint8_t> other(c.lane_on);
+                for (auto& b : other) { b = b != 0 ? 0 : 1; }
+                t::cuda_check(cudaMemcpyAsync(d_lanes.p, other.data(), other.size(), cudaMemcpyHostToDevice, stream),
+                              "flip lanes");
+                executable.launch(stream);
+                t::cuda_check(cudaStreamSynchronize(stream), "graph synchronize");
+                if (flipped != nullptr) { *flipped = t::from_device<std::uint16_t>(x.data(), c.after.size()); }
+                t::cuda_check(cudaMemcpyAsync(d_lanes.p, c.lane_on.data(), c.lane_on.size(), cudaMemcpyHostToDevice,
+                                              stream),
+                              "restore lanes");
+                t::cuda_check(cudaStreamSynchronize(stream), "restore synchronize");
+                x.copy_from_host(c.after.data(), x.bytes());
+            }
             executable.launch(stream);
             t::cuda_check(cudaStreamSynchronize(stream), "graph synchronize");
         }
@@ -489,6 +520,49 @@ void single_case(int hidden, int columns, float alpha, std::uint32_t seed, bool 
     SingleCase tiny = c;
     tiny.alpha = 1e-30F;
     check(run_single(tiny, false, label + " alpha 1e-30") == c.after, label + ": a negligible cut changed x");
+}
+
+// The single-stream lane switch (--dynamic-ablation on the Qwen3.8-27B): over `sequences` sequences of columns/sequences
+// columns on eight lanes, half on, a column of an off lane keeps the lane's write (x as given, bit for bit) and one of an
+// on lane gets the unswitched cut's bits; eagerly, and from one graph replayed before and after the bytes change.
+void single_lane_switch(int hidden, int columns, int sequences, std::uint32_t seed) {
+    SingleCase c = make_single(hidden, columns, 1.0F, seed);
+    const std::string label = "residual delta cut lane switch H=" + std::to_string(hidden) + " " +
+                              std::to_string(sequences) + " x " + std::to_string(columns / sequences);
+    SingleCase all = c;
+    const std::vector<std::uint16_t> cut = run_single(all, false, label + " cut");
+    c.width   = columns / sequences;
+    c.lane_on = {1, 0, 0, 1, 1, 0, 1, 0};
+    for (int b = 0; b < sequences; ++b) { c.slots.push_back((b * 5 + 3) % 8); }
+    const auto expect = [&](const std::vector<std::uint16_t>& got, bool flip, const std::string& what) {
+        const std::size_t H = static_cast<std::size_t>(hidden);
+        int on_columns = 0, off_columns = 0;
+        for (int col = 0; col < columns; ++col) {
+            const bool on = (c.lane_on[static_cast<std::size_t>(c.slots[static_cast<std::size_t>(col / c.width)])] != 0) != flip;
+            const auto first = static_cast<std::ptrdiff_t>(col * H), last = first + static_cast<std::ptrdiff_t>(H);
+            const std::vector<std::uint16_t>& want = on ? cut : c.after;
+            if (!std::equal(got.begin() + first, got.begin() + last, want.begin() + first)) {
+                check(false, label + " " + what + ": column " + std::to_string(col) +
+                                 (on ? " (lane on) is not the cut's bits" : " (lane off) is not the lane's write"));
+                return;
+            }
+            on_columns += on ? 1 : 0;
+            off_columns += on ? 0 : 1;
+        }
+        check(on_columns > 0 && off_columns > 0, label + " " + what + ": both switched and unswitched columns");
+    };
+    expect(run_single(c, false, label + " eager"), false, "eager");
+    std::vector<std::uint16_t> flipped;
+    const std::vector<std::uint16_t> replayed = run_single(c, true, label + " graph", true, &flipped);
+    expect(flipped, true, "graph, bytes flipped");
+    expect(replayed, false, "graph, bytes restored");
+    // The cut moves every column, or the comparison above would say nothing.
+    int moved = 0;
+    for (int col = 0; col < columns; ++col) {
+        const auto first = static_cast<std::ptrdiff_t>(col * static_cast<std::size_t>(hidden));
+        moved += std::equal(cut.begin() + first, cut.begin() + first + hidden, c.after.begin() + first) ? 0 : 1;
+    }
+    check(moved == columns, label + ": the cut must move every column");
 }
 
 // The lane switch (--dynamic-ablation): over `sequences` sequences of `width` columns whose slots are a permutation of
@@ -600,6 +674,12 @@ INFERNIX_OP_TEST(direction_cut) {
                 lane_switch(make_case(4, hidden, 16, top, 1.0F, combine, false, ++seed), 4, form + " lane switch, 4 x 4");
             }
         }
+        // The single-stream lane switch at the Qwen3.8-27B's width: decode rounds of 8 and 3 lanes, a verification
+        // round of 4 x 4, and wider sequences (3 x 11, past a warp of columns in one call).
+        single_lane_switch(5120, 8, 8, ++seed);
+        single_lane_switch(5120, 3, 3, ++seed);
+        single_lane_switch(5120, 16, 4, ++seed);
+        single_lane_switch(5120, 33, 3, ++seed);
         // Qwen3.5's widths: the 27B (5120), the 122B (3072), the 35B (2048); a partial warp (200) and a wide call.
         for (const int hidden : {5120, 3072, 2048}) {
             for (const int columns : {1, 2, 33, 257}) { single_case(hidden, columns, 1.0F, ++seed, columns == 33); }

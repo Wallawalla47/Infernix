@@ -259,11 +259,13 @@ __global__ void __launch_bounds__(kMaxThreads)
 }
 
 // The single-stream residual (Qwen3.5), after the lane's own write: x[h, t] = bf16(x - alpha * c * dir) with c the
-// direction's component of x - before. A plain stream-ordered launch; a thread holds a few registers only, so 1024
-// threads (H up to 8192) cost no spill.
+// direction's component of x - before. A plain stream-ordered launch (the lane bytes are read when it runs, so a
+// graph replay reads them as the stream last wrote them); a thread holds a few registers only, so 1024 threads (H up
+// to 8192) cost no spill. A column the lane switch leaves uncut keeps x as the lane's write left it.
 constexpr int kMaxSingleThreads = 1024;
 __global__ void __launch_bounds__(kMaxSingleThreads)
-    residual_delta_cut_kernel(const bf16* before, const float* direction, float alpha, int hidden, int columns, bf16* x) {
+    residual_delta_cut_kernel(const bf16* before, const float* direction, float alpha, int hidden, int columns, bf16* x,
+                              const std::uint8_t* lane_on, const std::int32_t* slots, int width) {
     __shared__ float scratch[kMaxSingleThreads / 32];
     const int h0    = static_cast<int>(threadIdx.x) * kVector;
     const bool owns = h0 < hidden;
@@ -274,6 +276,7 @@ __global__ void __launch_bounds__(kMaxSingleThreads)
         d[0] = a.x, d[1] = a.y, d[2] = a.z, d[3] = a.w, d[4] = b.x, d[5] = b.y, d[6] = b.z, d[7] = b.w;
     }
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
+        if (!column_cut(lane_on, slots, width, t)) { continue; } // uniform across the CTA
         Bf16x8 bv{}, xv{};
         if (owns) {
             bv = load_bf16x8(before + static_cast<std::size_t>(t) * hidden + h0);
@@ -369,8 +372,11 @@ void residual_delta_cut(const Tensor& before, const DirectionCut& cut, Tensor& x
     require(cut.direction != nullptr && reinterpret_cast<std::uintptr_t>(cut.direction) % 16 == 0,
             "the direction must be a 16-byte aligned device vector");
     require(cut.alpha > 0.0F && cut.alpha <= 4.0F, "alpha must be in (0, 4]");
+    require(cut.lane_on == nullptr || (cut.slots != nullptr && cut.width >= 1),
+            "a lane switch needs the call's slots and a sequence width of at least 1");
     residual_delta_cut_kernel<<<dim3(1, grid_rows(columns)), dim3(threads_for(hidden)), 0, stream>>>(
-        static_cast<const bf16*>(before.data), cut.direction, cut.alpha, hidden, columns, static_cast<bf16*>(x.data));
+        static_cast<const bf16*>(before.data), cut.direction, cut.alpha, hidden, columns, static_cast<bf16*>(x.data),
+        cut.lane_on, cut.slots, cut.width);
     check_launch(cudaSuccess, "residual delta cut");
 }
 

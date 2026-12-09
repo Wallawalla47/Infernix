@@ -78,6 +78,9 @@ void moe_combine_cut_inject(const Tensor& outputs, const MoeRouting& routing, co
  * Logical shapes: before and x BF16 [H, T]; dir FP32 [H]. T >= 1.
  *
  * Supported domain: H a multiple of 8, at most 8192; alpha finite in (0, 4]. An inactive cut leaves x unchanged.
+ *   With a lane switch (DirectionCut::lane_on): width >= 1 and slots holding a valid lane index for every sequence
+ *   t / width of the call; a column whose lane's byte is 0 is left as the lane's write left it (the uncut bits), a
+ *   column whose byte is non-zero gets the cut. The bytes and slots are read when the kernel runs.
  *
  * Numeric:
  *   delta, c and the cut value are FP32 (delta exact unless the two BF16 values are 2^16 apart in magnitude; c in a
