@@ -1673,7 +1673,7 @@ private:
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
-        // Inkling 2's --dynamic-ablation: a cut pass's positions below the prompt frontier the request was admitted at,
+        // --dynamic-ablation (Inkling 2, Qwen3.8-27B): a cut pass's positions below those the request had counted,
         // computed again: the server's prefill work, not the request's computed prompt.
         if constexpr (requires { progress.recut_prompt_tokens; }) {
             cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
@@ -1692,9 +1692,9 @@ private:
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
-        // A Program that rewinds a prompt after the unit (Inkling 2's --dynamic-ablation: a gated prompt prefilled again
-        // with the cut) takes those positions back, so the prompt's progress, the scheduler's remaining work and the
-        // final computed count follow the pass that completes it.
+        // A Program that rewinds a prompt after the unit (--dynamic-ablation on Inkling 2 and the 27B: a gated prompt
+        // prefilled again with the cut) takes those positions back, so the prompt's progress, the scheduler's remaining
+        // work and the final computed count follow the pass that completes it.
         bool rewound = false;
         if constexpr (requires { progress.rewound_prompt_tokens; }) {
             if (progress.rewound_prompt_tokens > request->computed_prompt_tokens ||

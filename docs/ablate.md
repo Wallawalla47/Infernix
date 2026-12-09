@@ -177,8 +177,9 @@ these differences:
   the stream there. A pass holding a turn end still to read runs alone (no prefill group, and no pair window: it stops
   at its prefix-cache tap), and a pass holding more than 64 ends stops after the 64th (with a warning). A gate reading
   the last layer (63) has that layer run twice in a pass that probes it: untrimmed over a copy, which the gate reads
-  (`/v1/score`'s rows), and over the last columns only, which the pass goes on from (one more layer, 1/64 of the
-  pass). A stock request otherwise runs the passes, and on the reproducible route the bits, it runs without the option.
+  (`/v1/score`'s rows), and over the last columns only, which the pass goes on from (one more layer: about 1/64 of the
+  pass's layers, not measured). A stock request otherwise runs the passes, and on the reproducible route the bits, it
+  runs without the option.
 - A prefix-cache source never lies past the next turn end still to read, so a stock pass computes that position.
 - A cut does not restart the prompt in place: the pass ends without sampling, the Engine pauses the lane (not counted as
   a preemption), and its resume binds by the cut's keys (the deepest cut state the cache holds, else the root) and
