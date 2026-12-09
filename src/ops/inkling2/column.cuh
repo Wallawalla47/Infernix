@@ -61,4 +61,31 @@ __device__ __forceinline__ Source history_source(const ColumnMap& map, const Col
     return Source::Ring;
 }
 
+// A column's history sources (lags k = 1 .. 3) and its ring write, from the column map alone: the plan the kernels'
+// history helpers take (a template parameter: HistoryPlan or MapPlan, the same answers).
+// HistoryPlan: read once and kept. A decode kernel reads it before its PDL wait (the map is an upload before the
+// call's first kernel), so neither the map's reads nor the branches on them sit on the chain after the wait. One word
+// (lag k's source at bits 2 (k - 1), the ring write at bit 6): an array member indexed by a loop the compiler keeps
+// rolled would live in local memory.
+// MapPlan: the map read where each answer is used, for kernels whose register budget the kept word would spill (the
+// visit's entry kernels and the wide instances: 12-09 stack check).
+struct MapPlan {
+    const ColumnMap& map;
+    const Column& col;
+    __device__ __forceinline__ Source src(int k) const { return history_source(map, col, k); }
+    __device__ __forceinline__ bool ring() const { return writes_ring(map, col); }
+};
+struct HistoryPlan {
+    std::uint32_t bits = 0;
+    __device__ __forceinline__ Source src(int k) const { return static_cast<Source>((bits >> (2 * (k - 1))) & 3U); }
+    __device__ __forceinline__ bool ring() const { return ((bits >> 6) & 1U) != 0U; }
+};
+__device__ __forceinline__ HistoryPlan history_plan(const ColumnMap& map, const Column& col) {
+    HistoryPlan p;
+#pragma unroll
+    for (int k = 1; k < 4; ++k) { p.bits |= static_cast<std::uint32_t>(history_source(map, col, k)) << (2 * (k - 1)); }
+    p.bits |= writes_ring(map, col) ? 1U << 6 : 0U;
+    return p;
+}
+
 } // namespace infernix::ops::inkling2::detail
