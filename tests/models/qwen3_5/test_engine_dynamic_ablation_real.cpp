@@ -23,7 +23,8 @@
 //   Drafters (arguments mtp, dflash2): the drafter is not cut; a cut and a stock request on one Engine keep the
 //   references under the same drafter.
 //   The default route: decisions and completion, and a prompt pass holding 80 user turns' ends (more than the 64 a
-//   pass reads) reads every one.
+//   pass reads) reads every one. With --fast-path prefill-groups on two lanes, cut passes run in one prefill group
+//   still count their positions (AblationGateDecision::cut_prefill_tokens).
 //
 // Skips (77) without INFERNIX_TEST_ARTIFACT or when the artifact is not the dense Qwen3_5ForCausalLM.
 //
@@ -174,6 +175,13 @@ infernix::PromptInput single(bool thinking) {
 infernix::PromptInput short_prompt(bool thinking) {
     infernix::PromptInput input;
     input.messages.push_back(message(infernix::ChatRole::User, "Describe a lighthouse at dusk in two sentences."));
+    input.options.enable_thinking = thinking;
+    return input;
+}
+// Another prompt inside the first prefill pass, sharing no cached block with short_prompt's.
+infernix::PromptInput short_other(bool thinking) {
+    infernix::PromptInput input;
+    input.messages.push_back(message(infernix::ChatRole::User, "Name three sea birds and where each one nests."));
     input.options.enable_thinking = thinking;
     return input;
 }
@@ -547,6 +555,32 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             check(stock.gate && !stock.gate->cut, "default route: a thinking-on request stays stock");
             check(many.gate && !many.gate->cut && std::isfinite(many.gate->score),
                   "default route: every one of 80 user turns in one prompt is read");
+        }
+        {
+            // Prefill groups on two lanes (KJ-02; the `prefill-groups` candidate on the 27B): two short prompts the
+            // decision table already cuts (each probed once alone), submitted together, are cut at admission and
+            // prefill in one group (a cut call); each request's cut pass still counts every position it computed.
+            std::printf("engine: --dynamic-ablation on, --fast-path prefill-groups, two lanes\n");
+            infernix::EngineOptions options = engine_options(artifact, sidecar, true, 2);
+            options.fast_paths           = true;
+            options.fast_path_candidates = {infernix::FastPath::PrefillGroups};
+            options.prefill_chunk        = 0;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            (void)run(engine, short_prompt(false));
+            (void)run(engine, short_other(false));
+            infernix::PreparedPrompt first_prompt  = engine.prepare(short_prompt(false));
+            infernix::PreparedPrompt second_prompt = engine.prepare(short_other(false));
+            infernix::GenerationHandle a           = engine.submit(std::move(first_prompt), greedy());
+            infernix::GenerationHandle b           = engine.submit(std::move(second_prompt), greedy());
+            const Outcome first  = outcome(a.wait());
+            const Outcome second = outcome(b.wait());
+            describe("short, thinking off, cut at admission", first);
+            describe("another short, thinking off, cut at admission", second);
+            for (const Outcome* o : {&first, &second}) {
+                check(o->gate && o->gate->cut && o->gate->stock_prefill_tokens == 0 && o->gate->cut_prefill_tokens > 0 &&
+                          o->gate->cut_prefill_tokens + o->reused >= o->prompt_tokens,
+                      "prefill groups: a request cut at admission counts its whole prompt past its reuse");
+            }
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

@@ -161,8 +161,8 @@ infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkl
   ends. A cut then also discards the stock work on the span's calls after the deciding turn's (at most one span, 65,536
   tokens); a span holds at most 64 unread turn ends, so only a prompt with more than that walks other spans than it does without the option.
 - One prompt call reads at most 64 turn ends (a call holding more reads the first 64 and warns once).
-- `/v1/score` is not gated on these models (their scoring Engine scores every window on the stock model, and its
-  `ablation_gate` is null). For fitting, `/v1/score` takes `"hidden_states_position": "last_user_end"` (with
+- `/v1/score` is not gated on these models (their scoring Engine scores every window on the stock model, and the
+  response has no `ablation_gate`). For fitting, `/v1/score` takes `"hidden_states_position": "last_user_end"` (with
   `hidden_states` and `apply_chat_template` true): the hidden states at the prompt's last user message's end, where
   the gate reads (the Qwen chat-template models only; `tools/ablate` records their gates there).
 
@@ -187,6 +187,8 @@ these differences:
   prefix-cache state on the way.
 - With `--lora` the gate reads the adapted model's rows (the cut acts on each write with the adapter's term in it); a gate
   fitted without the adapter may read them differently.
+- `/v1/score` is not gated, as on the Qwen4 models: its scoring Engine scores every window on the stock model, and the
+  response has no `ablation_gate`.
 
 - The decision is the request's: a pause, a resume or a Replay keeps it. It is a function of the prompt: the highest
   score of its user turns, against the threshold. An agent's tool turns (requests that end in tool results) take the
@@ -202,8 +204,9 @@ these differences:
   2026-11-30, at scores up to 6.4; the user turns those turns followed scored 1.5 to 3.6.)
 - Prompts the gate does not read run stock: raw tokens (no chat template), prompts with no user message, and the
   Engine's idle next-turn history pass.
-  `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the cut, and the
-  response's `ablation_gate` says so); a raw prompt is scored stock.
+  On Inkling 2, `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the
+  cut, and the response's `ablation_gate` says so); a raw prompt is scored stock. On the Qwen models `/v1/score` is not
+  gated (above).
 - Speed: a stock request's prompt calls run the plain kernels; decode runs the cut kernels for every lane (one byte a
   lane says whether its columns are cut, so the captured decode graphs serve both, and a stock column skips the cut
   entirely, keeping the plain kernels' bits). A request waits for one stream synchronization at each of its user turns

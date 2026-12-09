@@ -2281,12 +2281,13 @@ visit (the 24 physical layers, a core layer's on the loop's third pass). It is w
 [fitting an ablation sidecar](ablate-fitting.md) measures directions from; the scores are the same with and without
 it. A 27B's rows are 64 x 5,120 numbers, so the response grows by a few MB.
 
-Under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) a request with `apply_chat_template`
-true is gated as a generation request is: the response then carries `ablation_gate`, `{"score", "threshold", "cut",
+Under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) on Inkling 2 a request with
+`apply_chat_template` true is gated as a generation request is: the response then carries `ablation_gate`, `{"score", "threshold", "cut",
 "cut_prefill_tokens", "stock_prefill_tokens", "turn"}` (the highest score of the prompt's user turns, the positions
 the cut pass and, before the gate cut the window, the stock pass computed, and the first turn that reached the
 threshold), and with `cut` true every value above is the cut model's (the window scored again with it). A raw prompt
-is scored on the stock model and the response has no `ablation_gate`.
+is scored on the stock model and the response has no `ablation_gate`. On the Qwen models (Qwen3.8-27B, Qwen4-35B-A3B,
+Qwen3.8-Flash-Next) `/v1/score` is not gated: every window is scored on the stock model, with no `ablation_gate`.
 
 ## Authentication and CORS
 

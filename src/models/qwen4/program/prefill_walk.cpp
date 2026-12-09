@@ -789,7 +789,15 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     // prompt they would fill the returned frames with the prompt's experts while the answer's own
     // staged misses land there anyway: 16 per layer and chunk measured slower than none for every
     // answer length (128K + 512 tokens: 23.16 -> 21.10 s; design §19.3.17).
-    return prefill_progress(lane, index, begin, width, tokens, last, 0, start);
+    // --dynamic-ablation: every chunk of a cut span counts into cut_tokens and the recut positions, its last one
+    // through prefill_progress.
+    std::uint32_t earlier_recut = 0;
+    for (std::size_t c = 0; c + 1 < walk_.widths.size(); ++c) {
+        earlier_recut += ablation_recut(lane, walk_.begins[c], walk_.widths[c]);
+    }
+    PrefillProgress out = prefill_progress(lane, index, begin, width, tokens, last, 0, start);
+    out.recut_prompt_tokens += earlier_recut;
+    return out;
 }
 
 // ---- the pair call (design §19.3.1, the zero-split tap) ----

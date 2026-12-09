@@ -1586,6 +1586,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             RequestControl::Prefill& staged = *requests[lanes[i]].prefill;
             const std::uint32_t pass_begin  = staged.cursor;
             staged.cursor += widths[i];
+            if (requests[lanes[i]].ablation.cut()) { requests[lanes[i]].ablation.cut_tokens += widths[i]; }
             staged.reported        = staged.cursor; // a group's lanes start at their reported position (group_unit)
             sequence.text_kv_valid = staged.cursor;
             if (masked_draft) {
