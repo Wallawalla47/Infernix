@@ -675,6 +675,12 @@ infernix_add_family_op_test(infernix_inkling2_lora_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_lora.cu"
   LIBRARIES infernix_ops)
 
+# Inkling 2's lane state copy (tree rounds' shadow lanes) byte for byte an exact host model: the model's rings, every copy
+# unit, ranges wrapping a ring or longer than it; the other lanes and rows untouched.
+infernix_add_family_op_test(infernix_inkling2_lane_copy_test FAMILY inkling2
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_lane_copy.cu"
+  LIBRARIES infernix_ops)
+
 # Inkling 2's cut instances of the visit chain (--ablate) against an FP64 oracle over the plain instance's conv output:
 # the attn lane in mlp_entry, the mlp lane in the tail; a tiny alpha keeps every plain bit, the rings hold the uncut input.
 infernix_add_family_op_test(infernix_inkling2_visit_cut_test FAMILY inkling2

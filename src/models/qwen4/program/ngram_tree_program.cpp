@@ -1,4 +1,5 @@
-// N-gram trees on Qwen3.8-Flash-Next (docs/maintainer/tree-verification.md, "N-gram trees"). QSA's block-sparse
+// N-gram trees and DFlash2 trees on Qwen4 (docs/maintainer/tree-verification.md, "N-gram trees" and "Qwen4
+// DFlash2 trees"). QSA's block-sparse
 // attention has no tree form (a tree column's visible keys, block count and the pooled key of a block completing
 // inside the round all follow its own path), so a tree round verifies each root-to-leaf path of the row's tree as
 // a verification row of its own over the lane's state, with every chain kernel: the rows read the lane's
@@ -7,7 +8,9 @@
 // of its own. The tree's columns' targets are gathered from the rows' logits (a column shared by several paths
 // from the first path holding it) and verified by tree acceptance, exactly as a tree row elsewhere. The accepted
 // path's row then becomes row 0 of an ordinary one-row round of the round's width (its records, drafter inputs
-// and, for a side row, its pages copied into place), which commit_verified commits as any other.
+// and, for a side row, its pages copied into place), which commit_verified commits as any other. An n-gram tree's
+// columns are deterministic children (a transport row); a DFlash2 tree's are its drafter's draws, verified by
+// recursive rejection with their laws (ops::candidate_selector_tree, which leaves them in the tree io).
 
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "models/qwen4/program/program_impl.h"
@@ -19,8 +22,11 @@
 #include "infernix/ops/speculative_tree.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -28,21 +34,135 @@
 namespace infernix::models::qwen4::testing {
 namespace {
 std::atomic<bool> policy_override{false};
+std::atomic<NeuralTreePolicy> neural_policy{NeuralTreePolicy::Cost};
+std::atomic<bool> capture_trees{true};
+std::atomic<bool> row_check{false};
+std::mutex row_check_mutex;
+PathRowCheck row_check_counts;
+std::vector<PathRowRound> row_check_rounds;
 } // namespace
 void set_ngram_policy_override(bool override_policy) noexcept { policy_override.store(override_policy); }
 bool ngram_policy_override() noexcept { return policy_override.load(); }
+void set_neural_tree_policy(NeuralTreePolicy policy) noexcept { neural_policy.store(policy); }
+NeuralTreePolicy neural_tree_policy() noexcept { return neural_policy.load(); }
+void set_tree_capture(bool capture) noexcept { capture_trees.store(capture); }
+bool tree_capture() noexcept { return capture_trees.load(); }
+void set_path_row_check(bool check) noexcept {
+    const std::lock_guard<std::mutex> lock(row_check_mutex);
+    if (check) {
+        row_check_counts = {};
+        row_check_rounds.clear();
+    }
+    row_check.store(check);
+}
+bool path_row_check_enabled() noexcept { return row_check.load(); }
+PathRowCheck path_row_check() noexcept {
+    const std::lock_guard<std::mutex> lock(row_check_mutex);
+    return row_check_counts;
+}
+std::vector<PathRowRound> path_row_rounds() {
+    const std::lock_guard<std::mutex> lock(row_check_mutex);
+    return row_check_rounds;
+}
+void add_path_row_check(const PathRowCheck& round, const PathRowRound& entry) {
+    const std::lock_guard<std::mutex> lock(row_check_mutex);
+    PathRowCheck& c = row_check_counts;
+    c.rounds += round.rounds;
+    c.reference_columns += round.reference_columns;
+    c.reference_mismatches += round.reference_mismatches;
+    c.reference_flips += round.reference_flips;
+    c.reference_large += round.reference_large;
+    c.reference_max_difference = std::max(c.reference_max_difference, round.reference_max_difference);
+    c.padded_columns += round.padded_columns;
+    c.padded_tree_mismatches += round.padded_tree_mismatches;
+    c.padded_tree_flips += round.padded_tree_flips;
+    c.padded_tree_large += round.padded_tree_large;
+    c.padded_tree_max_difference = std::max(c.padded_tree_max_difference, round.padded_tree_max_difference);
+    c.padded_reference_mismatches += round.padded_reference_mismatches;
+    c.padded_reference_flips += round.padded_reference_flips;
+    c.padded_reference_large += round.padded_reference_large;
+    c.padded_reference_max_difference =
+        std::max(c.padded_reference_max_difference, round.padded_reference_max_difference);
+    c.shared_columns += round.shared_columns;
+    c.shared_mismatches += round.shared_mismatches;
+    c.shared_flips += round.shared_flips;
+    c.shared_max_difference = std::max(c.shared_max_difference, round.shared_max_difference);
+    c.gdn_mismatches += round.gdn_mismatches;
+    c.qsa_mismatches += round.qsa_mismatches;
+    c.ple_mismatches += round.ple_mismatches;
+    c.drafter_mismatches += round.drafter_mismatches;
+    c.record_max_difference = std::max(c.record_max_difference, round.record_max_difference);
+    c.greedy_rounds += round.greedy_rounds;
+    c.greedy_mismatches += round.greedy_mismatches;
+    row_check_rounds.push_back(entry);
+}
 } // namespace infernix::models::qwen4::testing
 
 namespace infernix::models::qwen4::detail {
 
+namespace {
+
+// testing::set_path_row_check's host side (logits FP32 or BF16; records BF16, the GDN gates FP32).
+double host_value(const std::byte* data, std::size_t i, DType dtype) {
+    float f = 0.0F;
+    if (dtype == DType::FP32) {
+        std::memcpy(&f, data + 4U * i, 4U);
+        return static_cast<double>(f);
+    }
+    std::uint16_t h = 0;
+    std::memcpy(&h, data + 2U * i, 2U);
+    const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16U;
+    std::memcpy(&f, &bits, 4U);
+    return static_cast<double>(f);
+}
+
+// Whether `bytes` bytes of a and b differ; raises `largest` to their largest difference (NaN against a number:
+// infinite).
+bool differ(const std::byte* a, const std::byte* b, std::size_t bytes, DType dtype, double& largest) {
+    if (std::memcmp(a, b, bytes) == 0) { return false; }
+    const std::size_t size = dtype == DType::FP32 ? 4U : 2U;
+    for (std::size_t i = 0; i < bytes / size; ++i) {
+        const double x = host_value(a, i, dtype), y = host_value(b, i, dtype);
+        if (x == y || (std::isnan(x) && std::isnan(y))) { continue; }
+        const double d = std::fabs(x - y);
+        largest        = std::max(largest, std::isnan(d) ? HUGE_VAL : d);
+    }
+    return true;
+}
+
+// The first largest of a column's values over [0, domain) (NaN never largest).
+std::int32_t host_argmax(const std::byte* column, std::int32_t domain, DType dtype) {
+    std::int32_t best = 0;
+    double value      = -HUGE_VAL;
+    for (std::int32_t v = 0; v < domain; ++v) {
+        const double x = host_value(column, static_cast<std::size_t>(v), dtype);
+        if (x > value) {
+            value = x;
+            best  = v;
+        }
+    }
+    return best;
+}
+
+// One path's one-row verification (or the promoted one-row round): its logits [vocab, W] and its records in the
+// one-row layout (each GDN plane's row-0 block of every layer; QSA keys [Di, W, 1, L]; PLE inputs [width, W, 1];
+// the drafter's inputs: DFlash2's feature columns or MTP's residual columns).
+struct RowReference {
+    std::vector<std::byte> logits;
+    std::array<std::vector<std::byte>, 4> gdn;
+    std::vector<std::byte> qsa, ple, drafter;
+};
+
+} // namespace
+
 qwen3_5::detail::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index, const runtime::RoundBudget& budget) const {
     const Lane& lane = lanes_[index];
     const auto& main = drafts_[0];
-    if (!lane.proposer || main.empty() || plan_.tree_paths < 2) { return {}; }
+    if (!lane.proposer || main.empty() || plan_.ngram_tree_paths < 2) { return {}; }
     // Depth: a draft fewer than the row may still emit (its bonus), at most the copy the round chose.
     const std::uint32_t emit = budget.generated_tokens_remaining > 1 ? budget.generated_tokens_remaining - 1U : 0U;
     const auto copy          = static_cast<std::uint32_t>(main.size());
-    const auto widest        = static_cast<std::uint32_t>(max_width_);
+    const auto widest        = static_cast<std::uint32_t>(chain_width_);
     // The other sources, best first, to the deepest tree's depth (two paths').
     const std::uint32_t deepest = std::min({widest / 2U - 1U, emit, copy});
     if (deepest < 2) { return {}; }
@@ -50,11 +170,11 @@ qwen3_5::detail::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index, cons
                              .last(std::min<std::size_t>(qwen3_5::kNgramMatchHistoryTokens, lane.history.size()));
     std::vector<qwen3_5::NgramMatch> candidates{qwen3_5::NgramMatch{.tokens = main, .matched = 0}};
     for (auto& other : lane.proposer->propose_candidates(history, deepest, options_.ngram_min_match,
-                                                         2U * static_cast<std::uint32_t>(plan_.tree_paths))) {
+                                                         2U * static_cast<std::uint32_t>(plan_.ngram_tree_paths))) {
         candidates.push_back(std::move(other));
     }
     if (candidates.size() < 2) { return {}; }
-    // A tree's rows together verify at most a one-row round's columns (paths x its longest path <= max_width_), so
+    // A tree's rows together verify at most a one-row chain round's columns (paths x its longest path <= chain_width_), so
     // it needs no records, logits or io beyond a one-row round's. Of the trees of 2..tree_paths paths, the one with
     // the most expected tokens per measured round time, if it beats the copy alone (tree_score, copy_choice).
     const int bucket = ngram_bucket_[0];
@@ -64,11 +184,11 @@ qwen3_5::detail::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index, cons
                             : copy_tokens(p, static_cast<std::int32_t>(copy)) /
                                   cycle_seconds(CycleKind::Copy, 1 + static_cast<std::int32_t>(copy));
     qwen3_5::detail::NgramTree best;
-    for (std::uint32_t paths = 2; paths <= static_cast<std::uint32_t>(plan_.tree_paths); ++paths) {
+    for (std::uint32_t paths = 2; paths <= static_cast<std::uint32_t>(plan_.ngram_tree_paths); ++paths) {
         const std::uint32_t depth = std::min({widest / paths - 1U, emit, copy,
                                               static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxPathLength - 1)});
         if (depth < 2) { break; }
-        const std::uint32_t nodes = std::min(static_cast<std::uint32_t>(plan_.tree_nodes), paths * (depth + 1U));
+        const std::uint32_t nodes = std::min(static_cast<std::uint32_t>(plan_.ngram_tree_nodes), paths * (depth + 1U));
         if (nodes < depth + 2U) { continue; }
         qwen3_5::detail::NgramTree tree = qwen3_5::detail::build_ngram_tree(
             candidates, {.depth = depth, .nodes = nodes, .paths = paths}, token_domain_);
@@ -98,18 +218,21 @@ void ProgramImpl::promote_path_row(std::int32_t row, std::int32_t rows, std::int
     }
     // GDN replay records: the verification recorded `rows` rows of W columns a layer (layer l's row r at outer index
     // l * rows + r, verify_paths); the commit folds the one-row round's view of the storage (l * capacity). Row
-    // `row` of each layer moves to its place layer by layer in increasing order: rows >= capacity, so every block
-    // moves down onto storage no later layer still reads.
+    // `row` of each layer moves to its place, one block (a row of W columns) at a time. With rows >= capacity every
+    // block moves down, onto storage no later layer still reads: increasing layers. With rows < capacity (more record
+    // rows than the tree's paths: rows rounds of more lanes) every block moves up, above every earlier layer's source
+    // (row < rows): decreasing layers.
     const auto capacity = static_cast<std::size_t>(records_.spec.record_capacity);
     if (row != 0 || static_cast<std::size_t>(rows) != capacity) {
         const GdnReplayRecords view = records_.narrowed(W, rows);
         const auto gdn_layers       = static_cast<std::size_t>(records_.spec.layers);
         const auto verified         = static_cast<std::size_t>(rows);
-        if (capacity > verified) { throw std::logic_error("Qwen4: an n-gram tree round has fewer rows than the records"); }
+        const bool upward           = capacity > verified;
         for (const Tensor* plane : {&view.conv, &view.key, &view.value, &view.gate}) {
             const std::size_t run = plane->bytes() / (verified * gdn_layers);
             auto* base            = static_cast<std::byte*>(plane->data);
-            for (std::size_t l = 0; l < gdn_layers; ++l) {
+            for (std::size_t k = 0; k < gdn_layers; ++k) {
+                const std::size_t l  = upward ? gdn_layers - 1U - k : k;
                 std::byte* to        = base + run * l * capacity;
                 const std::byte* src = base + run * (l * verified + static_cast<std::size_t>(row));
                 if (to != src) { CUDA_CHECK(cudaMemcpyAsync(to, src, run, cudaMemcpyDeviceToDevice, s)); }
@@ -138,24 +261,28 @@ void ProgramImpl::promote_path_row(std::int32_t row, std::int32_t rows, std::int
 
 PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences, std::uint32_t index,
                                        std::int32_t position, const qwen3_5::detail::NgramTree& tree,
-                                       Clock::time_point start) {
+                                       Clock::time_point start, bool neural) {
     const cudaStream_t s = device_.stream;
     Lane& lane           = lanes_[index];
     const ops::SpeculativeTreeRow& row = tree.row;
     const std::int32_t R = row.paths, N = static_cast<std::int32_t>(tree.columns), p = position;
-    if (sequences.size() != 1 || R < 2 || R > plan_.tree_paths || N > plan_.tree_nodes || N < 3) {
-        throw std::logic_error("Qwen4: an n-gram tree round is outside its plan");
+    if (sequences.size() != 1 || R < 2 || R > (neural ? plan_.neural_tree_paths : plan_.ngram_tree_paths) ||
+        N > plan_.tree_nodes || N < 3) {
+        throw std::logic_error("Qwen4: a tree round is outside its plan");
     }
-    // The copy the round chose (drafts_[0], before the paths' drafts replace it): the tree's gain is over it.
+    // The chain the round chose (drafts_[0], before the paths' drafts replace it: a copy, or the DFlash2 drafts
+    // after the cut, the tree's main chain): the tree's gain is over it.
     const auto copy_drafts = static_cast<std::int32_t>(drafts_[0].size());
-    // A copy round drafted nothing it verifies (verify() consumes the same flags).
+    // The tree round's acceptance replaces verify()'s, which consumes these flags.
     dflash_round_       = false;
     mtp_sampled_round_  = false;
     // The round's width: its longest path (shorter rows are padded with their last draft), so every written
     // position lies within the row's reservation (reserve_units: its frontier plus max_width_).
     std::int32_t W = 2;
     for (std::int32_t r = 0; r < R; ++r) { W = std::max<std::int32_t>(W, row.path_length[r]); }
-    if (R * W > max_width_) { throw std::logic_error("Qwen4: an n-gram tree's rows exceed a one-row round's columns"); }
+    if (R * W > (neural ? plan_.neural_tree_columns : chain_width_)) {
+        throw std::logic_error("Qwen4: a tree's rows exceed a one-row round's columns");
+    }
 
     // Each path's drafts (verify_token's rows), and its side rows' copy-on-write pages: the lane's pages of the
     // round's positions, copied to the row's own pages, which its table row maps in their place.
@@ -195,6 +322,119 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     auto* columns = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.columns);
     auto* slots   = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.slots);
     auto* rows    = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.rows);
+    // testing::set_path_row_check (resident experts: the extra calls move no expert cache): each path's columns first
+    // as a one-row verification, launched as a chain round launches its own (verify), its logits and records copied
+    // to the host. The tree call below rewrites every page position, record and drafter input these calls write.
+    const bool row_check = testing::path_row_check_enabled() && options_.resident_experts && !cpu_service_;
+    std::vector<RowReference> references;
+    std::vector<std::vector<std::byte>> padded; // each path's call padded to R x W columns: its first W columns' logits
+    testing::PathRowCheck checked{.rounds = 1};
+    const DType logits_dtype = options_.bf16_logits ? DType::BF16 : DType::FP32;
+    const std::size_t column_size = static_cast<std::size_t>(vocab_) * dtype_size(logits_dtype);
+    // The one-row round's records (verify_view(1, W) and the commit's layout) into `into`.
+    const auto copy_records = [&](RowReference& into) {
+        const GdnReplayRecords view = records_.narrowed(W, records_.spec.record_capacity);
+        const auto layers           = static_cast<std::size_t>(records_.spec.layers);
+        const auto capacity         = static_cast<std::size_t>(records_.spec.record_capacity);
+        const std::array<const Tensor*, 4> planes{&view.conv, &view.key, &view.value, &view.gate};
+        for (std::size_t k = 0; k < planes.size(); ++k) {
+            const std::size_t run = planes[k]->bytes() / (capacity * layers);
+            into.gdn[k].resize(run * layers);
+            CUDA_CHECK(cudaMemcpy2DAsync(into.gdn[k].data(), run, planes[k]->data, run * capacity, run, layers,
+                                         cudaMemcpyDeviceToHost, s));
+        }
+        into.qsa.resize(2ULL * static_cast<std::size_t>(di_) * static_cast<std::size_t>(W) *
+                        static_cast<std::size_t>(c_.attention_layers));
+        CUDA_CHECK(cudaMemcpyAsync(into.qsa.data(), qsa_records_.p, into.qsa.size(), cudaMemcpyDeviceToHost, s));
+        into.ple.resize(2ULL * static_cast<std::size_t>(width_) * static_cast<std::size_t>(W));
+        CUDA_CHECK(cudaMemcpyAsync(into.ple.data(), ple_records_.p, into.ple.size(), cudaMemcpyDeviceToHost, s));
+        if (dflash2_) {
+            const Tensor features = dflash_feature_columns(0, W);
+            into.drafter.resize(features.bytes());
+            CUDA_CHECK(cudaMemcpyAsync(into.drafter.data(), features.data, features.bytes(), cudaMemcpyDeviceToHost, s));
+        } else if (mtp_) {
+            into.drafter.resize(2ULL * static_cast<std::size_t>(width_) * static_cast<std::size_t>(W));
+            CUDA_CHECK(cudaMemcpyAsync(into.drafter.data(), mtp_residuals_.p, into.drafter.size(), cudaMemcpyDeviceToHost, s));
+        }
+    };
+    if (row_check) {
+        settle_round();
+        residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
+        // The tree call's head (screened_round of its R x W columns), so the logits compare bit for bit: a W-column
+        // call alone may take the screened head where the tree's columns exceed ops::kScreenedHeadMaxColumns.
+        const std::array<std::uint32_t, 1> one{index};
+        const bool screened_one = screened_round(one, R * W);
+        references.resize(static_cast<std::size_t>(R));
+        for (std::int32_t r = 0; r < R; ++r) {
+            for (std::int32_t j = 0; j < W; ++j) {
+                ids[j]     = verify_token(lane, static_cast<std::size_t>(r), p, p + j);
+                pos[j]     = p + j;
+                columns[j] = j;
+            }
+            slots[0]       = static_cast<std::int32_t>(index);
+            rows[0]        = static_cast<std::int32_t>(index);
+            host_lanes_[0] = static_cast<std::int32_t>(index);
+            stage_call_rope(lane, static_cast<std::uint32_t>(p), W, W, 0, 1, 0);
+            // Path r's n-gram rows into the call's columns 0..W-1 (stage_verify_ngram places row b's at b x W).
+            const auto context = static_cast<std::int32_t>(c_.ple.ngram.ngram_size) - 1;
+            window_.clear();
+            for (std::int32_t q = p - context; q < p + W; ++q) {
+                window_.push_back(verify_token(lane, static_cast<std::size_t>(r), p, q));
+            }
+            read_ngram(lane, W, 0);
+            publish_pinned_word(gate_ready(), next_gate_word());
+            upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
+            upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
+            {
+                const execution::NgramRowGate gate  = row_gate();
+                const execution::ForwardVerify view = verify_view(1, W);
+                forward_call(1, W, W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened_one);
+            }
+            RowReference& reference = references[static_cast<std::size_t>(r)];
+            reference.logits.resize(column_size * static_cast<std::size_t>(W));
+            CUDA_CHECK(cudaMemcpyAsync(reference.logits.data(), read_logits(W).data, reference.logits.size(),
+                                       cudaMemcpyDeviceToHost, s));
+            copy_records(reference);
+            device_.synchronize();
+            check_device_error();
+        }
+        // Each path once more, padded with its last draft to the tree call's R x W columns (positions within the
+        // lane's reservation, which a later round writes before it reads them): their first W columns separate what
+        // the call's column count alone changes from what the tree's rows change.
+        const std::int32_t Wp = R * W;
+        const auto padded_last = static_cast<std::uint32_t>(p + Wp - 1) / static_cast<std::uint32_t>(kPagedKVPageSize);
+        const bool pad = Wp <= max_width_ &&
+                         padded_last - lane.prefix.page_base < static_cast<std::uint32_t>(lane.pages.size());
+        for (std::int32_t r = 0; pad && r < R; ++r) {
+            for (std::int32_t j = 0; j < Wp; ++j) {
+                ids[j]     = verify_token(lane, static_cast<std::size_t>(r), p, p + j);
+                pos[j]     = p + j;
+                columns[j] = j;
+            }
+            slots[0]       = static_cast<std::int32_t>(index);
+            rows[0]        = static_cast<std::int32_t>(index);
+            host_lanes_[0] = static_cast<std::int32_t>(index);
+            stage_call_rope(lane, static_cast<std::uint32_t>(p), Wp, Wp, 0, 1, 0);
+            const auto context = static_cast<std::int32_t>(c_.ple.ngram.ngram_size) - 1;
+            window_.clear();
+            for (std::int32_t q = p - context; q < p + Wp; ++q) {
+                window_.push_back(verify_token(lane, static_cast<std::size_t>(r), p, q));
+            }
+            read_ngram(lane, Wp, 0);
+            publish_pinned_word(gate_ready(), next_gate_word());
+            upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
+            upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
+            {
+                const execution::NgramRowGate gate  = row_gate();
+                const execution::ForwardVerify view = verify_view(1, Wp);
+                forward_call(1, Wp, Wp, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened_one);
+            }
+            std::vector<std::byte>& into = padded.emplace_back(column_size * static_cast<std::size_t>(W));
+            CUDA_CHECK(cudaMemcpyAsync(into.data(), read_logits(Wp).data, into.size(), cudaMemcpyDeviceToHost, s));
+            device_.synchronize();
+            check_device_error();
+        }
+    }
     std::array<std::uint32_t, kNgramTreeMaximumPaths> round_lanes{};
     for (std::int32_t r = 0; r < R; ++r) {
         for (std::int32_t j = 0; j < W; ++j) {
@@ -222,21 +462,67 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     update_mult_plan_skew();
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
     const bool screened = screened_round(path_lanes, R * W);
-    {
-        // Eager: a tree round is rare, and captured graphs of every row count and width cost every round (FP4-Local
-        // with two lanes: 37 more graphs, 133 MiB, decode +1.3 % where no tree formed). The records view holds R rows
-        // of W columns a layer, within the one-row round's storage (promote_path_row re-lays the accepted one).
-        const execution::NgramRowGate gate = row_gate();
-        execution::ForwardVerify view;
-        view.gdn        = records_.narrowed(W, R);
-        view.ple_inputs = Tensor(ple_records_.p, DType::BF16, {width_, W, R});
-        view.qsa_keys   = Tensor(qsa_records_.p, DType::BF16, {di_, W, R, dim(c_.attention_layers)});
-        forward_call(R, W, R * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
+    // On resident experts the shape's graph (tree_graph: the startup set holds every shape the plan allows); on
+    // offloaded experts eagerly, as their graphs' memory would take expert frames from every round.
+    if (!tree_graphs_.empty() && testing::tree_capture()) {
+        replay(tree_graph(R, W, screened), [&] { tree_graph_body(R, W, screened); });
+    } else {
+        tree_graph_body(R, W, screened);
     }
     residency_->enqueue_route_download(s, R * W);
 
     // The tree's columns' logits: column c from the first path holding it (path q at depth d: row q's column d).
     Tensor logits = read_logits(R * W);
+    std::vector<std::byte> tree_host; // testing::set_path_row_check: the call's logits [vocab, R x W]
+    if (row_check) {
+        // Each row's columns against its path's one-row call's; each side row's columns shared with row 0 (its path's
+        // common prefix with row 0's) against row 0's.
+        tree_host.resize(column_size * static_cast<std::size_t>(R * W));
+        CUDA_CHECK(cudaMemcpyAsync(tree_host.data(), logits.data, tree_host.size(), cudaMemcpyDeviceToHost, s));
+        device_.synchronize();
+        check_device_error();
+        const auto column = [&](const std::vector<std::byte>& buffer, std::int32_t c) {
+            return buffer.data() + column_size * static_cast<std::size_t>(c);
+        };
+        // One column pair: bits, an argmax flip over the token domain, and whether its largest difference exceeds 1.
+        const auto compare = [&](const std::byte* a, const std::byte* b, std::uint64_t& mismatches,
+                                 std::uint64_t& flips, double& largest, std::uint64_t* large = nullptr) {
+            double here = 0.0;
+            if (!differ(a, b, column_size, logits_dtype, here)) { return; }
+            largest = std::max(largest, here);
+            ++mismatches;
+            if (large != nullptr && here > 1.0) { ++*large; }
+            if (host_argmax(a, token_domain_, logits_dtype) != host_argmax(b, token_domain_, logits_dtype)) { ++flips; }
+        };
+        for (std::int32_t r = 0; r < R; ++r) {
+            for (std::int32_t j = 0; j < W; ++j) {
+                ++checked.reference_columns;
+                compare(column(tree_host, r * W + j), column(references[static_cast<std::size_t>(r)].logits, j),
+                        checked.reference_mismatches, checked.reference_flips, checked.reference_max_difference,
+                        &checked.reference_large);
+            }
+        }
+        for (std::size_t r = 0; r < padded.size(); ++r) {
+            for (std::int32_t j = 0; j < W; ++j) {
+                ++checked.padded_columns;
+                compare(column(tree_host, static_cast<std::int32_t>(r) * W + j), column(padded[r], j),
+                        checked.padded_tree_mismatches, checked.padded_tree_flips, checked.padded_tree_max_difference,
+                        &checked.padded_tree_large);
+                compare(column(padded[r], j), column(references[r].logits, j), checked.padded_reference_mismatches,
+                        checked.padded_reference_flips, checked.padded_reference_max_difference,
+                        &checked.padded_reference_large);
+            }
+        }
+        for (std::int32_t r = 1; r < R; ++r) {
+            for (std::int32_t i = 0; i < std::min(row.path_length[r], row.path_length[0]) &&
+                                     row.path_columns[r][i] == row.path_columns[0][i];
+                 ++i) {
+                ++checked.shared_columns;
+                compare(column(tree_host, r * W + i), column(tree_host, i), checked.shared_mismatches,
+                        checked.shared_flips, checked.shared_max_difference);
+            }
+        }
+    }
     std::vector<std::int32_t> source(static_cast<std::size_t>(N), -1);
     for (std::int32_t r = 0; r < R; ++r) {
         for (std::int32_t i = 0; i < row.path_length[r]; ++i) {
@@ -272,16 +558,21 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     configs[0]    = lane.sampling;
     reasoning_ban(0, configs[0]);
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig), s);
-    // The tree, its drafts and their parents' laws, the extent, round length and anchor.
+    // The tree, its drafts and their parents' laws (a DFlash2 tree's are in place: dflash2_tree), the extent, round
+    // length and anchor.
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
-    std::copy(tree.drafts.begin(), tree.drafts.end(), host_words + io.drafts);
-    std::copy(tree.candidate_ids.begin(), tree.candidate_ids.end(), host_words + io.candidates);
-    std::copy(tree.proposal_q.begin(), tree.proposal_q.end(), reinterpret_cast<float*>(host_words + io.q));
     host_words[io.extents] = N - 1;
     host_words[io.lengths] = p;
     host_words[io.anchors] = lane.history.back();
     std::memcpy(host_words + io.row, &row, sizeof(ops::SpeculativeTreeRow));
-    upload_pinned(tree_word(io.drafts), host_words + io.drafts, 4ULL * (io.licensed - io.drafts), s);
+    if (neural) {
+        upload_pinned(tree_word(io.extents), host_words + io.extents, 4ULL * (io.licensed - io.extents), s);
+    } else {
+        std::copy(tree.drafts.begin(), tree.drafts.end(), host_words + io.drafts);
+        std::copy(tree.candidate_ids.begin(), tree.candidate_ids.end(), host_words + io.candidates);
+        std::copy(tree.proposal_q.begin(), tree.proposal_q.end(), reinterpret_cast<float*>(host_words + io.q));
+        upload_pinned(tree_word(io.drafts), host_words + io.drafts, 4ULL * (io.licensed - io.drafts), s);
+    }
     Tensor drafts(tree_word(io.drafts), DType::I32, {N - 1, 1});
     Tensor candidates(tree_word(io.candidates), DType::I32, {C, N - 1, 1});
     Tensor q(tree_word(io.q), DType::FP32, {C, N - 1, 1});
@@ -316,6 +607,37 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         if (row.path_length[r] > A && row.path_columns[r][A] == last) { taken = r; }
     }
     if (taken < 0) { throw std::logic_error("Qwen4: tree acceptance returned a path of no verification row"); }
+    const ops::SamplingConfig& sampling = lane.sampling;
+    if (row_check && sampling.temperature <= 0.0F && sampling.presence_penalty == 0.0F &&
+        sampling.frequency_penalty == 0.0F) {
+        // A greedy walk of the tree over the call's own logits (each node's from the first row holding it): the
+        // child carrying the node's argmax, until none does; its tokens and drafts must be the acceptance's.
+        std::vector<std::int32_t> walked;
+        std::int32_t node_row = 0, depth = 0, accepted = 0;
+        for (;;) {
+            const std::int32_t node   = row.path_columns[node_row][depth];
+            const std::byte* node_logits = tree_host.data() + column_size * static_cast<std::size_t>(source[node]);
+            const std::int32_t target = host_argmax(node_logits, token_domain_, logits_dtype);
+            walked.push_back(target);
+            std::int32_t next = -1;
+            for (std::int32_t r = 0; r < R && next < 0; ++r) {
+                if (row.path_length[r] > depth + 1 && row.path_columns[r][depth] == node &&
+                    tree.drafts[static_cast<std::size_t>(row.path_columns[r][depth + 1] - 1)] == target) {
+                    next = r;
+                }
+            }
+            if (next < 0) { break; }
+            ++accepted;
+            node_row = next;
+            ++depth;
+        }
+        ++checked.greedy_rounds;
+        bool same = accepted == A && static_cast<std::int32_t>(walked.size()) == L;
+        for (std::int32_t j = 0; same && j < L; ++j) {
+            same = walked[static_cast<std::size_t>(j)] == host_words[io.licensed + static_cast<std::size_t>(j)];
+        }
+        if (!same) { ++checked.greedy_mismatches; }
+    }
     // The accepted row becomes row 0 of a one-row round: its records and drafter inputs, then for a side row its
     // pages (its columns' K/V, MTP cells and pooled keys) over the lane's; the commit reads row 0's RoPE positions.
     promote_path_row(taken, R, W);
@@ -326,6 +648,29 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             back.emplace_back(own[k].handle(), lane.pages[first_page + k - lane.prefix.page_base].handle());
         }
         (void)pool_->copy_pages(back, s);
+    }
+    if (row_check) {
+        // The promoted one-row round's records against the accepted path's one-row call's.
+        RowReference promoted;
+        copy_records(promoted);
+        device_.synchronize();
+        check_device_error();
+        const RowReference& reference = references[static_cast<std::size_t>(taken)];
+        double& largest = checked.record_max_difference;
+        bool gdn        = false;
+        for (std::size_t k = 0; k < promoted.gdn.size(); ++k) {
+            gdn = differ(promoted.gdn[k].data(), reference.gdn[k].data(), promoted.gdn[k].size(),
+                         k == 3 ? DType::FP32 : DType::BF16, largest) || gdn;
+        }
+        checked.gdn_mismatches += gdn ? 1U : 0U;
+        checked.qsa_mismatches +=
+            differ(promoted.qsa.data(), reference.qsa.data(), promoted.qsa.size(), DType::BF16, largest) ? 1U : 0U;
+        checked.ple_mismatches +=
+            differ(promoted.ple.data(), reference.ple.data(), promoted.ple.size(), DType::BF16, largest) ? 1U : 0U;
+        checked.drafter_mismatches +=
+            differ(promoted.drafter.data(), reference.drafter.data(), promoted.drafter.size(), DType::BF16, largest)
+                ? 1U
+                : 0U;
     }
     stage_call_rope(lane, static_cast<std::uint32_t>(p), W, W, 0, 1, 0);
     rows[0] = static_cast<std::int32_t>(index);
@@ -338,23 +683,51 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     std::fill_n(live_.begin(), static_cast<std::size_t>(R * W), std::uint8_t{0});
     for (std::int32_t j = 0; j <= A; ++j) { live_[static_cast<std::size_t>(taken * W + j)] = 1; }
     pending_counts_[0] = L;
-    // Statistics: a copy round of the tree's drafts, of which the accepted path's.
+    // Statistics: a round of the tree's drafts, of which the accepted path's (an n-gram tree's a copy round's).
     const std::int32_t branch_at = host_words[io.branch];
     auto& stats                  = lane.speculative;
     ++stats.rounds;
     stats.drafted_tokens += static_cast<std::uint64_t>(N - 1);
     stats.accepted_tokens += static_cast<std::uint64_t>(A);
+    if (branch_at > A) { throw std::logic_error("Qwen4: tree acceptance returned an invalid branch"); }
+    if (row_check) {
+        testing::add_path_row_check(checked, {.position = p, .paths = R, .width = W, .taken = taken, .accepted = A,
+                                              .branch = branch_at, .neural = neural});
+    }
+    // The main chain's drafts the path took before it left them.
+    const std::int32_t main_taken = branch_at > 0 ? branch_at - 1 : A;
+    if (neural) {
+        ++stats.tree_rounds;
+        if (branch_at > 0) {
+            ++stats.tree_side_rounds;
+            stats.tree_side_accepted_tokens += static_cast<std::uint64_t>(A - branch_at + 1);
+        }
+        // The drafter's calibration learns its main chain's outcome, as a chain round of those drafts would have
+        // verified it (verify()); the tree's gain over that chain: its tokens over the chain's.
+        const auto verified = static_cast<std::uint32_t>(copy_drafts);
+        const std::span<const float> confidences(dflash_confidence_[0].data(), verified);
+        const auto taken = static_cast<std::uint32_t>(std::min(main_taken, copy_drafts));
+        lane.dflash_calibration.observe(confidences, verified, taken, kAcceptanceWeight);
+        dflash_process_calibration_.observe(confidences, verified, taken, kAcceptanceWeight);
+        const double gain = static_cast<double>(L) / (1.0 + static_cast<double>(taken));
+        lane.neural_tree_gain     = (1.0 - kAcceptanceWeight) * lane.neural_tree_gain + kAcceptanceWeight * gain;
+        process_neural_tree_gain_ = (1.0 - kAcceptanceWeight) * process_neural_tree_gain_ + kAcceptanceWeight * gain;
+        for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
+        stats.round_steps.push_back(
+            {.drafted = static_cast<std::uint16_t>(N - 1), .accepted = static_cast<std::uint16_t>(A), .ngram = false});
+        last_kind_    = CycleKind::NeuralTree;
+        last_columns_ = R * W;
+        return finish_paths(sequences, lane, R, W, L, path_lanes, start);
+    }
     ++stats.ngram_rounds;
     stats.ngram_drafted_tokens += static_cast<std::uint64_t>(N - 1);
     stats.ngram_accepted_tokens += static_cast<std::uint64_t>(A);
     ++stats.ngram_tree_rounds;
     if (branch_at > 0) {
-        if (branch_at > A) { throw std::logic_error("Qwen4: tree acceptance returned an invalid branch"); }
         ++stats.ngram_tree_side_rounds;
         stats.ngram_tree_side_accepted_tokens += static_cast<std::uint64_t>(A - branch_at + 1);
     }
     // The copy's bucket learns its main chain's acceptance (the drafts it held before the path left it).
-    const std::int32_t main_taken = branch_at > 0 ? branch_at - 1 : A;
     double accept                 = 0.0;
     if (ngram_bucket_[0] >= 0) {
         double& a = lane.ngram_accept[static_cast<std::size_t>(ngram_bucket_[0])];
@@ -380,6 +753,12 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     for (std::int32_t j = 0; j < A; ++j) { ++stats.accepted_per_position[static_cast<std::size_t>(j)]; }
     stats.round_steps.push_back(
         {.drafted = static_cast<std::uint16_t>(N - 1), .accepted = static_cast<std::uint16_t>(A), .ngram = true});
+    return finish_paths(sequences, lane, R, W, L, path_lanes, start);
+}
+
+PendingBatch ProgramImpl::finish_paths(std::span<const SequenceHandle> sequences, Lane& lane, std::int32_t R,
+                                       std::int32_t W, std::int32_t L, std::span<const std::uint32_t> path_lanes,
+                                       Clock::time_point start) {
     defer_round(R * W, static_cast<std::uint32_t>(L), true, W, path_lanes);
     round_width_ = W;
     runtime::ExecutionTiming timing;

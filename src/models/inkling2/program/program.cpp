@@ -9,7 +9,9 @@
 #include "core/paged_kv_cache.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/inkling2_attention.h"
+#include "infernix/ops/inkling2_lane_copy.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/speculative_tree.h"
 #include "infernix/ops/token_constraint.h"
 #include "models/inkling2/execution/dflash2.h"
 #include "models/inkling2/execution/dspark.h"
@@ -18,6 +20,8 @@
 #include "models/inkling2/execution/vision.h"
 #include "models/inkling2/program/prefix_cache.h"
 #include "models/inkling2/program/test_taps.h"
+#include "models/qwen3_5/program/ngram_proposer.h"
+#include "models/qwen3_5/program/ngram_tree.h"
 #include "runtime/expert_offload/ram_monitor.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
@@ -28,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -43,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <list>
 #include <unordered_map>
 #include <utility>
@@ -261,9 +267,51 @@ struct KvLayout {
     std::uint64_t bytes      = 0;
     std::uint64_t page_bytes = 0; // one page of every plane
 };
+// Tree verification's options (ProgramOptions::ngram_tree_nodes, draft_tree_nodes, tree_paths). The shadow lanes copy
+// the row's rings, windows and last pages; the packed and vector-quantized storages' per-lane flags and windows are not
+// copied, so they take no trees, nor does --dynamic-ablation (a cut lane's gate byte is the lane's).
+void check_tree_options(const ProgramOptions& o) {
+    if (o.ngram_tree_nodes == 0 && o.draft_tree_nodes == 0) { return; }
+    using ops::inkling2::KvCodec;
+    if (o.causal_scoring || o.lossless) {
+        throw std::invalid_argument("Inkling 2: tree verification is generation's, off the lossless route");
+    }
+    if (o.tree_paths < 2 || o.tree_paths > kMaxTreePaths) {
+        throw std::invalid_argument("Inkling 2: a tree round verifies 2-3 paths");
+    }
+    for (const std::uint32_t nodes : {o.ngram_tree_nodes, o.draft_tree_nodes}) {
+        if (nodes != 0 && (nodes < 4 || nodes > kMaxTreeNodes)) {
+            throw std::invalid_argument("Inkling 2: a tree holds 4-32 columns");
+        }
+    }
+    if (o.ngram_tree_nodes != 0 && o.ngram_draft_tokens == 0) {
+        throw std::invalid_argument("Inkling 2: n-gram trees branch n-gram copies (--ngram-draft-tokens)");
+    }
+    if (o.draft_tree_nodes != 0 && !o.dflash2) {
+        throw std::invalid_argument("Inkling 2: --draft-tree-nodes builds DFlash2's trees (--spec dflash2)");
+    }
+    if (o.draft_tree_nodes != 0 && o.draft_tree_nodes < o.draft_tokens + 2U) {
+        throw std::invalid_argument("Inkling 2: a DFlash2 tree holds its main chain and a side column: --draft-tree-nodes "
+                                    "must be at least --draft-tokens + 2");
+    }
+    if (o.max_concurrency + o.tree_paths - 1U > kMaximumConcurrency) {
+        throw std::invalid_argument("Inkling 2: a tree's paths take shadow lanes: --max-concurrency + paths - 1 must be "
+                                    "at most 8");
+    }
+    if (o.kv_codec == KvCodec::Bf16Packed || o.kv_codec == KvCodec::Vq2 || o.kv_codec == KvCodec::Q4KeyVq2V ||
+        o.window_codec == KvCodec::Bf16Packed) {
+        throw std::invalid_argument("Inkling 2: trees need a KV storage without packed rows or vector codes (bf16, "
+                                    "int8, fp8, nvfp4 or k8v4; windows bf16 or int8)");
+    }
+    if (o.dynamic_ablation) { throw std::invalid_argument("Inkling 2: --dynamic-ablation takes no trees"); }
+}
+
+// Tree verification's shadow lanes (tree_shadow_lanes) add their block-table rows and two pages each: their copies of a
+// round's last pages (a round of at most 16 positions spans at most two).
 KvLayout kv_layout(const ProgramOptions& o, std::int32_t full_visits) {
-    const std::uint32_t row   = pages_per_lane(o.max_context);
-    const std::uint64_t pages = std::max<std::uint64_t>(row, o.kv_pages) + 1;
+    const std::uint32_t row     = pages_per_lane(o.max_context);
+    const std::uint32_t shadows = tree_shadow_lanes(o);
+    const std::uint64_t pages   = std::max<std::uint64_t>(row, o.kv_pages) + 1 + 2ULL * shadows;
     if (pages > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("Inkling 2: the KV pool has more pages than a block table names");
     }
@@ -273,7 +321,7 @@ KvLayout kv_layout(const ProgramOptions& o, std::int32_t full_visits) {
                                                     .geometry = kv_page_geometry(full_visits, o.kv_codec, dspark_planes(o),
                                                                                  o.lossless)});
     out.tables = plan_kv_execution_tables(builder, {.logical_page_capacity = row,
-                                                    .table_rows = static_cast<std::int32_t>(o.max_concurrency)});
+                                                    .table_rows = static_cast<std::int32_t>(o.max_concurrency + shadows)});
     out.bytes  = builder.finish(256);
     for (const KVPlaneGeometry& plane : out.pool.spec.geometry.planes) {
         out.page_bytes += dtype_size(plane.dtype) * static_cast<std::uint64_t>(plane.leading_extent) *
@@ -292,11 +340,15 @@ constexpr std::int32_t kRowsGraphs = 42;
 
 // Constrained rows' token masks (constrained-decoding.md §7.1): one packed vocabulary mask a position. Slot r is a plain
 // round's row r, slot i a drafting round's verify column i (a row's columns in a round of several rows), so the slots
-// cover both: a block a lane with a drafter (DSpark or DFlash2, both blocks of 8), a row a lane without.
+// cover both: a block a lane with a drafter (DSpark or DFlash2, both blocks of 8), a row a lane without; with n-gram
+// copies at least a copy round's columns (its one row's anchor and drafts).
 std::int32_t mask_slots(const ProgramOptions& options) {
-    return options.dspark || options.dflash2
-               ? std::max<std::int32_t>(static_cast<std::int32_t>(options.max_concurrency), 1) * ops::inkling2::kDSparkBlock
-               : kMaximumConcurrency;
+    const std::int32_t slots =
+        options.dspark || options.dflash2
+            ? std::max<std::int32_t>(static_cast<std::int32_t>(options.max_concurrency), 1) * ops::inkling2::kDSparkBlock
+            : kMaximumConcurrency;
+    return options.ngram_draft_tokens != 0 ? std::max(slots, 1 + static_cast<std::int32_t>(options.ngram_draft_tokens))
+                                           : slots;
 }
 std::uint64_t mask_words(std::uint64_t vocab) { return (vocab + 31) / 32; }
 // Device and pinned bytes of the masks (generation only: scoring samples nothing).
@@ -355,6 +407,13 @@ ContextCost dflash2_cost(std::uint32_t processed) noexcept {
             mix(&ContextCost::proposal)};
 }
 
+// N-gram copies: a copy's acceptance per position by the length of the match it continues (ngram_bucket: under 8, 12,
+// 16 tokens and beyond), before a lane's copies measure it (Qwen3.8-Flash-Next's priors).
+constexpr std::array<double, 4> kNgramAcceptancePriors{0.75, 0.88, 0.93, 0.96};
+// Trees: a tree round's tokens over its main chain's before a lane's tree rounds measure it (Qwen4's prior).
+constexpr double kTreeGainPrior = 1.1;
+int ngram_bucket(std::uint32_t matched) noexcept { return matched < 8 ? 0 : matched < 12 ? 1 : matched < 16 ? 2 : 3; }
+
 } // namespace
 
 // A lane's request (ProgramImpl::lanes_): its ledger, sampling and speculative state and its prefix-cache references.
@@ -396,7 +455,21 @@ struct Lane {
     std::uint64_t rounds = 0, drafted = 0, accepted = 0, fallback = 0;
     std::uint64_t rates_plain = 0; // its rounds of several rows the measured rates left plain (dspark_rows_round)
     double draft_ms = 0, gap_ms = 0, verify_ms = 0; // device-side sums over the rounds (CUDA events)
-    std::array<std::uint64_t, ops::inkling2::kMarkovSteps> accepted_at{}; // rounds accepting draft i
+    std::array<std::uint64_t, kMaxCopyDrafts> accepted_at{}; // rounds accepting draft i (a drafter's or a copy's)
+    // N-gram copies (ProgramOptions::ngram_draft_tokens): the tokens of `tokens` its lane's proposer indexed
+    // (index_copies), each match bucket's acceptance per position, the drafter's tokens a round (where a copy was
+    // available, and in all its rounds) as the copy policy weighs them, and the request's copy rounds and drafts.
+    std::uint32_t ngram_indexed        = 0;
+    std::array<double, 4> ngram_accept = kNgramAcceptancePriors;
+    double drafter_tokens = 0, copyable_tokens = 0;
+    std::uint64_t drafter_rounds = 0, copyable_rounds = 0;
+    std::uint64_t ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
+    // Trees (ProgramOptions::ngram_tree_nodes, draft_tree_nodes): each kind's learned gain (a tree round's tokens over
+    // what its main chain alone would have given; the policy's input) and the request's tree rounds, those whose
+    // accepted path left the main chain, and the drafts those paths accepted past it.
+    double ngram_tree_gain = kTreeGainPrior, neural_tree_gain = kTreeGainPrior;
+    std::uint64_t tree_rounds = 0, tree_side_rounds = 0, tree_side_accepted = 0;
+    std::uint64_t ngram_tree_rounds = 0, ngram_tree_side_rounds = 0, ngram_tree_side_accepted = 0;
     // The drafts the calibration observed and those accepted, by probability decile (report_rounds, Debug).
     std::array<std::uint32_t, runtime::speculative::DraftCalibration::kBins> decile_verified{}, decile_accepted{};
     // The prefix cache: whether the request reuses and publishes, its keys (a block past the prompt's full blocks under
@@ -466,8 +539,9 @@ class ProgramImpl {
 public:
     ProgramImpl(const Parameters& parameters, DeviceContext& device, ProgramOptions options)
         : p_(parameters), c_(parameters.model.config().text), device_(device), o_(std::move(options)),
-          plan_(Program::plan_device(o_, parameters.model.config())),
-          forward_(parameters, static_cast<std::int32_t>(o_.max_concurrency), forward_capacity(o_), expert_activation(o_),
+          plan_(Program::plan_device(o_, parameters.model.config())), shadows_(tree_shadow_lanes(o_)),
+          physical_lanes_(o_.max_concurrency + shadows_),
+          forward_(parameters, static_cast<std::int32_t>(physical_lanes_), forward_capacity(o_), expert_activation(o_),
                    o_.a8, o_.window_codec, o_.bf16_logits),
           vocab_(static_cast<std::int32_t>(c_.vocab_size)), lanes_(o_.max_concurrency),
           sampling_(ops::sampling_workspace_capacity_bytes(vocab_, 1, static_cast<std::int32_t>(kMaximumConcurrency)) +
@@ -502,12 +576,13 @@ public:
             gate_host_.emplace(lanes_.size() * gate_->layers.size() * c_.hidden_size * 2);
             forward_.set_gate_mask(static_cast<const std::uint8_t*>(gate_mask_.p));
         }
-        images_ = DeviceBuffer(static_cast<std::size_t>(layout.lane_words) * 2 * lanes_.size());
+        // The state of every physical lane: the logical lanes', then tree verification's shadow lanes'.
+        images_ = DeviceBuffer(static_cast<std::size_t>(layout.lane_words) * 2 * physical_lanes_);
         if (o_.window_codec != ops::inkling2::KvCodec::Bf16) {
             if (o_.lossless) { throw std::invalid_argument("Inkling 2: the lossless route keeps BF16 windows"); }
             // The quantized windows' codes and side records, zeroed (zero scales decode zero codes to zero).
-            window_codes_ = DeviceBuffer(static_cast<std::size_t>(window_code_bytes(layout, o_.window_codec)) * lanes_.size());
-            window_side_  = DeviceBuffer(static_cast<std::size_t>(window_side_bytes(layout, o_.window_codec)) * lanes_.size());
+            window_codes_ = DeviceBuffer(static_cast<std::size_t>(window_code_bytes(layout, o_.window_codec)) * physical_lanes_);
+            window_side_  = DeviceBuffer(static_cast<std::size_t>(window_side_bytes(layout, o_.window_codec)) * physical_lanes_);
             window_codes_.fill(0);
             window_side_.fill(0);
             view_.window_codes  = static_cast<std::uint8_t*>(window_codes_.p);
@@ -527,9 +602,15 @@ public:
         std::optional<DeviceKVPageReservation> scratch = pool_->reserve(1);
         if (!scratch) { throw std::logic_error("Inkling 2: the KV pool has no scratch page"); }
         scratch_ = pool_->materialize_one(*scratch);
-        for (std::uint32_t i = 0; i < lanes_.size(); ++i) {
+        for (std::uint32_t i = 0; i < physical_lanes_; ++i) { // a shadow lane's row: a copy of its row's (sync_shadow)
             kv_rows_.push_back(tables_->acquire(static_cast<std::int32_t>(i)));
             tables_->publish_repeated(kv_rows_.back().handle(), scratch_.handle(), pages, device_.stream);
+        }
+        if (shadows_ != 0) {
+            // Each shadow lane's two pages: its copies of a round's last pages, which its row maps in their place.
+            std::optional<DeviceKVPageReservation> own = pool_->reserve(2U * shadows_);
+            if (!own) { throw std::logic_error("Inkling 2: the KV pool has no shadow pages"); }
+            for (std::uint32_t p = 0; p < 2U * shadows_; ++p) { shadow_pages_.push_back(pool_->materialize_one(*own)); }
         }
         kv_lanes_.resize(lanes_.size());
         for (LaneKv& kv : kv_lanes_) { kv.pages.resize(pages); }
@@ -601,7 +682,9 @@ public:
                 full.k = static_cast<std::uint16_t*>(pool_->plane(planes - 2).data);
                 full.v = static_cast<std::uint16_t*>(pool_->plane(planes - 1).data);
             }
-            drafter_ = std::make_unique<Drafter>(p_, forward_, static_cast<std::int32_t>(lanes_.size()), o_.max_context,
+            // Its rings at every physical lane: a tree round's verify call appends its context rows on the shadow lanes
+            // too, and the accepted path's are copied back (promote_shadow).
+            drafter_ = std::make_unique<Drafter>(p_, forward_, static_cast<std::int32_t>(physical_lanes_), o_.max_context,
                                                  forward_capacity(o_), full);
         }
         if (o_.dflash2 && !o_.causal_scoring) {
@@ -611,9 +694,26 @@ public:
             if (o_.draft_tokens < 1 || o_.draft_tokens > static_cast<std::uint32_t>(DFlash2Drafter::kDrafts)) {
                 throw std::invalid_argument("Inkling 2: DFlash2 drafts 1-7 tokens a round");
             }
+            // Its rings at the logical lanes: a tree round's accepted path commits into its row's (context_into).
             dflash2_ = std::make_unique<DFlash2Drafter>(p_, forward_, static_cast<std::int32_t>(lanes_.size()),
-                                                        o_.max_context);
+                                                        o_.max_context, static_cast<std::int32_t>(o_.draft_tree_nodes));
         }
+        if (o_.ngram_draft_tokens != 0 && !o_.causal_scoring) {
+            if (o_.lossless || o_.ngram_draft_tokens > kMaxCopyDrafts || o_.ngram_min_match < 4 || o_.ngram_min_match > 64) {
+                throw std::invalid_argument("Inkling 2: n-gram copies draft 1-15 tokens with a minimum match of 4-64, "
+                                            "off the lossless route");
+            }
+            // A proposer a lane, its ring holding a whole context up to the Qwen request index's 2^20 tokens (36 MiB with
+            // its buckets; each request's history indexed into it: index_copies), allocated once: a binding empties its
+            // lane's (in O(1)) at the lane's first indexing.
+            const std::size_t tokens =
+                std::min<std::size_t>(std::size_t{1} << 20U,
+                                      std::bit_ceil(std::max<std::size_t>(64, std::size_t{o_.max_context} + 64)));
+            for (std::size_t i = 0; i < lanes_.size(); ++i) {
+                proposers_.push_back(std::make_unique<qwen3_5::detail::NgramProposer>(tokens, tokens / 2));
+            }
+        }
+        if (shadows_ != 0) { build_tree_rings(); }
         if (o_.vision) {
             if (!p_.vision || !parameters.model.config().vision) {
                 throw std::invalid_argument("Inkling 2: --vision needs the tower's parameters");
@@ -645,7 +745,7 @@ public:
             images.parts.push_back({static_cast<std::byte*>(images_.p), lane_bytes, lane_bytes});
             for (const DeviceBuffer* window : {&window_codes_, &window_side_}) { // quantized windows (design §7.6)
                 if (window->bytes == 0) { continue; }
-                const std::size_t bytes = window->bytes / lanes_.size();
+                const std::size_t bytes = window->bytes / physical_lanes_;
                 images.parts.push_back({static_cast<std::byte*>(window->p), bytes, bytes});
             }
             if (drafter_) {
@@ -966,9 +1066,27 @@ public:
 
 private:
     // The positions a unit of the lane may write past its frontier: a drafting round's block rows (F .. F + 7, the
-    // verify call's columns among them), else one.
+    // verify call's columns among them), a copy round's columns (F .. F + drafts), else one.
     [[nodiscard]] std::uint32_t round_positions() const noexcept {
-        return drafting() ? static_cast<std::uint32_t>(ops::inkling2::kDSparkBlock) : 1U;
+        const std::uint32_t block = drafting() ? static_cast<std::uint32_t>(ops::inkling2::kDSparkBlock) : 1U;
+        return std::max(block, 1U + copy_window());
+    }
+    // --ngram-draft-tokens: a copy round's drafts at most (0: no copies).
+    [[nodiscard]] std::uint32_t copy_window() const noexcept { return proposers_.empty() ? 0U : o_.ngram_draft_tokens; }
+    // The lane's history through `end` into its proposer, from the last token indexed: a prompt or replay call's tokens
+    // while the device runs the call, the committed and forced tokens before a round's proposal. A binding's first
+    // indexing empties the proposer.
+    void index_copies(std::uint32_t index, std::size_t end) {
+        if (proposers_.empty()) { return; }
+        Lane& lane                               = lanes_[index];
+        qwen3_5::detail::NgramProposer& proposer = *proposers_[index];
+        if (proposer_fresh_[index]) {
+            proposer.clear();
+            proposer_fresh_[index] = false;
+            lane.ngram_indexed     = 0;
+        }
+        end = std::min(end, lane.tokens.size());
+        for (; lane.ngram_indexed < end; ++lane.ngram_indexed) { proposer.append(lane.tokens[lane.ngram_indexed]); }
     }
     // A drafter is bound: DSpark or a DFlash2 companion.
     [[nodiscard]] bool drafting() const noexcept { return drafter_ || dflash2_; }
@@ -1097,6 +1215,10 @@ public:
         lane.epoch     = ++epoch_;
         lane.processed = 0;
         lane.replay    = false;
+        // The lane's proposer indexes this request's history from its start (a resumed one's too: its pause kept no
+        // proposer), emptied at its first indexing (index_copies), which a call's device time hides.
+        lane.ngram_indexed = 0;
+        if (!proposers_.empty()) { proposer_fresh_[idx] = true; }
         set_gate_byte(idx, lane.gate == Lane::Gate::Cut); // a resumed Cut request is cut from its first call
         clear_unpackable(lane_id.value);
         if (lane.penalties && r != nullptr) {
@@ -1412,6 +1534,7 @@ public:
             if (drafter_) { drafter_->append(0, static_cast<std::int32_t>(width), device_.stream); } // its context rows
             if (dflash2_) { dflash2_->context(0, static_cast<std::int32_t>(width), device_.stream); }
         }
+        index_copies(index, end); // while the device runs the call
         lane.processed = end;
         publish_prefill(index);
         ReplayProgress out;
@@ -1650,6 +1773,7 @@ public:
                 dflash2_->context(static_cast<std::int32_t>(u.column), static_cast<std::int32_t>(u.chunk), device_.stream);
             }
         }
+        for (const Unit& u : units) { index_copies(u.index, lanes_[u.index].processed + u.chunk); } // while the call runs
         // The probes decide before the heads: a Cut lane's prompt is not complete (it prefills again with the cut).
         if (!probed.empty()) { (void)decide_gates(probed); }
         const auto restarting = [&](const Unit& u) {
@@ -1774,6 +1898,7 @@ public:
             if (dflash2_) { dflash2_->context(0, static_cast<std::int32_t>(chunk), device_.stream); }
         }
         if (timed) { CUDA_CHECK(cudaEventRecord(events[1], device_.stream)); }
+        index_copies(index, lane.processed + chunk); // while the device runs the call
         lane.processed += chunk;
         const std::size_t captured = lane.prefix.captures.size();
         publish_prefill(index);
@@ -1827,7 +1952,21 @@ public:
         round_captured_ = false; // instantiate_graph and rows_graph's evictions set it
         // A row's round licenses at most its remaining generated tokens: a DSpark round needs two of them.
         const std::uint32_t remaining = budgets.empty() ? 0U : budgets[0].generated_tokens_remaining;
-        if (remaining >= 2 && dspark_round(sequences)) { return decode_dspark(sequences[0], remaining, masks, start); }
+        if (remaining >= 2 && dspark_round(sequences)) {
+            // N-gram copies: the round verifies a copy instead when the policy takes one (propose_copy).
+            if (copy_window() != 0 && propose_copy(lane_of(sequences[0]), remaining) > 0) {
+                // --ngram-tree-nodes: a tree of the copy and the history's other sources where the policy takes one
+                // (a grammar's row verifies chains).
+                if (ngram_trees() && !(masks != nullptr && masks->constrained(0))) {
+                    if (const qwen3_5::detail::NgramTree tree = ngram_tree_for(lane_of(sequences[0]), remaining); tree.tree()) {
+                        return decode_tree(sequences[0], tree.row, tree.drafts,
+                                           {.neural = false, .chain = copy_count_, .remaining = remaining}, masks, start);
+                    }
+                }
+                return decode_copy(sequences[0], masks, start);
+            }
+            if (drafting()) { return decode_dspark(sequences[0], remaining, masks, start); }
+        }
         if (lossless_) { return decode_lossless(sequences, masks, start); }
         // Several rows draft together (decode_dspark_rows), unless the round's width verifies no draft: it then
         // decodes plainly below.
@@ -1895,6 +2034,11 @@ public:
             lane.processed = static_cast<std::uint32_t>(lane.tokens.size());
         }
         const std::uint64_t ns = elapsed_ns(start);
+        // N-gram copies without a drafter weigh a copy against a plain one-row round (copy_choice).
+        if (copy_window() != 0 && !drafting() && rows.size() == 1 && !round_captured_) {
+            OneRowCost& cost = one_row_cost(lanes_[rows[0]].processed);
+            rate(cost.plain_ms, static_cast<double>(ns) * 1e-6, ++cost.plain_n);
+        }
         if (timed && !round_captured_) {
             RowsCost& cost = rows_cost(sequences);
             if (drafted) {
@@ -1967,7 +2111,7 @@ public:
                     throw std::logic_error("Inkling 2: a DSpark row commits 1 .. its licensed tokens");
                 }
                 for (std::uint32_t i = 0; i < d.accepted_tokens; ++i) {
-                    lane.tokens.push_back(round_tokens_[row * kRowStride + i]);
+                    lane.tokens.push_back(round_tokens_[row * pending_draft_.stride + i]);
                 }
                 lane.processed = pending_firsts_[row] + d.accepted_tokens;
             } else {
@@ -1981,7 +2125,17 @@ public:
                 d.terminal ? runtime::CommitDisposition::Finishable : runtime::CommitDisposition::Active;
             speculative_of(lane, out.rows[row]);
         }
-        if (dflash2_ && pending_draft_.active) {
+        if (dflash2_ && pending_draft_.copy) {
+            // A copy round's one row: its committed columns (up to kCopyStride, past the commit gather's block of 8) as
+            // one sequential run of the lane's, before any later call overwrites the forward's features.
+            const auto& d = decisions[0];
+            if (!d.cancelled && !d.failed && pending_draft_.shadow) { // a tree round's side path: into the row's lane
+                dflash2_->context_into(pending_columns_[0], static_cast<std::int32_t>(d.accepted_tokens),
+                                       lane_ids(ContractAccess::lane(rows[0])), device_.stream);
+            } else if (!d.cancelled && !d.failed) {
+                dflash2_->context(pending_columns_[0], static_cast<std::int32_t>(d.accepted_tokens), device_.stream);
+            }
+        } else if (dflash2_ && pending_draft_.active) {
             // The verify call's committed columns (each row's accepted prefix: positions F .. F + accepted - 1) into the
             // rings, before any later call overwrites the forward's features; a released row's none.
             std::array<std::int32_t, kMaximumConcurrency> counts{}, firsts{}, slots{};
@@ -2418,10 +2572,17 @@ public:
 private:
     // A DSpark round awaiting its commit: each row's anchor position (pending_firsts_), tokens (round_tokens_, a row
     // each kRowStride) and the count it licenses (row_counts_).
+    // A drafted round's tokens a row each `stride` in round_tokens_: a drafter's block, or (`copy`) a copy round's one
+    // row of up to kCopyStride.
     struct PendingDraft {
-        bool active = false;
+        bool active          = false;
+        bool copy            = false;
+        std::uint32_t stride = ops::inkling2::kDSparkBlock;
+        // A tree round whose accepted path ran on a shadow lane: DFlash2's context takes its columns into the row's lane.
+        bool shadow          = false;
     };
-    static constexpr std::uint32_t kRowStride = ops::inkling2::kDSparkBlock;
+    static constexpr std::uint32_t kRowStride  = ops::inkling2::kDSparkBlock;
+    static constexpr std::uint32_t kCopyStride = kMaxCopyDrafts + 1;
     enum class PendingKind : std::uint8_t { Prefill, Decode };
 
     SequenceHandle handle(std::uint32_t index) const {
@@ -2467,7 +2628,7 @@ private:
     void clear_windows(std::size_t index) {
         for (const DeviceBuffer* window : {&window_codes_, &window_side_}) {
             if (window->bytes == 0) { continue; }
-            const std::size_t bytes = window->bytes / lanes_.size();
+            const std::size_t bytes = window->bytes / physical_lanes_;
             CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(window->p) + index * bytes, 0, bytes, device_.stream));
         }
     }
@@ -3570,8 +3731,9 @@ private:
     // plain decoding would. A reasoning ban is fine (every column samples under it, and the round ends at the first close
     // it draws), and so is a grammar (each column samples under the mask of its position after the drafts before it,
     // constrained-decoding.md §8.1).
+    // N-gram copies take the same rounds (with or without a drafter).
     [[nodiscard]] bool dspark_round(std::span<const SequenceHandle> sequences) const {
-        if (!drafting() || sequences.size() != 1) { return false; }
+        if ((!drafting() && copy_window() == 0) || sequences.size() != 1) { return false; }
         const Lane& lane = lanes_[lane_of(sequences[0])];
         // A token-constrained row decodes plainly: its steps' records come from its one column a round.
         return !lane.penalties && !lane.constraint && lane.processed != 0 && lane.tokens.size() == lane.processed + 1U &&
@@ -3617,6 +3779,8 @@ private:
             CUDA_CHECK(cudaStreamSynchronize(device_.stream));
             wait_ns_ += elapsed_ns(wait);
         }
+        // The copy policy's and the DFlash2 tree policy's draft part.
+        const std::uint64_t draft_ns = copy_window() != 0 || neural_trees() ? elapsed_ns(start) : 0U;
         std::array<TokenId, ops::inkling2::kMarkovSteps> drafts{};
         std::array<float, ops::inkling2::kMarkovSteps> probabilities{};
         for (std::int32_t i = 0; i < steps; ++i) {
@@ -3639,6 +3803,35 @@ private:
             if (++lane.policy_rounds % kProbeInterval == 0) { k = std::min(k + 1, steps); }
             const auto window = static_cast<std::int32_t>(o_.draft_tokens);
             lane.step_cap     = std::clamp(k + 2, std::min(2, window), window);
+        }
+        // --draft-tree-nodes: a tree over the k drafts where the policy takes one (a grammar's row verifies its chain).
+        // Its main chain is the draft's k drafts (build_tree's coupled draws under the row's staged draw), checked: a
+        // tree that does not hold them verifies the chain instead.
+        if (neural_trees() && !(masks != nullptr && masks->constrained(0))) {
+            if (const NeuralTreeShape shape = neural_tree_choice(lane, k); shape.paths != 0) {
+                dflash2_->build_tree(k, shape.nodes, shape.paths, device_.stream);
+                {
+                    const auto wait = Clock::now();
+                    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+                    wait_ns_ += elapsed_ns(wait);
+                }
+                const ops::SpeculativeTreeRow& row = dflash2_->host_tree_row();
+                const std::int32_t* tree_drafts    = dflash2_->host_tree_drafts();
+                bool holds = row.tree != 0 && row.paths >= 2 && row.paths <= shape.paths && row.nodes >= k + 2 &&
+                             row.nodes <= shape.nodes && row.main_depth == k && row.path_length[0] == k + 1;
+                for (std::int32_t i = 1; holds && i <= k; ++i) {
+                    const std::int32_t c = row.path_columns[0][i];
+                    holds = c >= 1 && c < row.nodes && tree_drafts[c - 1] == drafts[static_cast<std::size_t>(i - 1)];
+                }
+                if (holds) {
+                    return decode_tree(sequence, row, {tree_drafts, static_cast<std::size_t>(row.nodes - 1)},
+                                       {.neural      = true,
+                                        .chain       = k,
+                                        .remaining   = remaining,
+                                        .confidences = {probabilities.data(), static_cast<std::size_t>(steps)}},
+                                       masks, start);
+                }
+            }
         }
         // The verify call: the pending input and the k drafts at F .. F + k, every column sampled as decoding would.
         CallPlan call;
@@ -3697,6 +3890,25 @@ private:
             ++a;
         }
         observe_drafts(lane, std::span<const float>(probabilities.data(), static_cast<std::size_t>(steps)), k, a);
+        if (dflash2_ && a < k && inkling2::testing::tree_probe()) {
+            // The tree probe (test_taps.h): the target's token's rank among the head's alternates to the draft at the
+            // rejected position, and whether that draft was the round's least confident.
+            std::array<std::int32_t, DFlash2Drafter::kCandidates> candidates{};
+            dflash2_->download_candidates(0, a, candidates.data(), device_.stream);
+            const TokenId drawn = sampled_tokens_[static_cast<std::size_t>(a)];
+            std::int32_t rank = -1, alternates = 0;
+            for (const std::int32_t c : candidates) {
+                if (c == drafts[static_cast<std::size_t>(a)]) { continue; }
+                if (c == drawn) {
+                    rank = alternates;
+                    break;
+                }
+                ++alternates;
+            }
+            const auto verified = probabilities.begin() + std::min<std::ptrdiff_t>(k, static_cast<std::ptrdiff_t>(steps));
+            const bool least    = std::min_element(probabilities.begin(), verified) - probabilities.begin() == a;
+            inkling2::testing::count_neural_probe(a, rank, least);
+        }
         // The round ends at the first reasoning close it draws: later columns sampled under the ban the close lifts.
         if (ban.active()) {
             for (std::int32_t i = 0; i < a; ++i) {
@@ -3744,12 +3956,850 @@ private:
         pending_columns_[0] = 0;
         const std::uint64_t transaction = ++transaction_;
         const std::uint64_t ns          = elapsed_ns(start);
+        if (copy_window() != 0 || neural_trees()) { observe_drafter_round(lane, columns, a + 1, draft_ns, ns); }
         lane.decode_ns += ns;
         lane.decode_share_ns += ns;
         pending_      = transaction;
         pending_kind_ = PendingKind::Decode;
         return ContractAccess::batch(this, transaction, {&sequence, 1}, {round_tokens_.data(), kRowStride},
                                      timing_since(start), {failures_.data(), 1}, {row_counts_.data(), 1}, kRowStride);
+    }
+
+    // ---------------------------------------------------------------- n-gram copies, one row (--ngram-draft-tokens)
+    // A one-row round may verify a copy from the lane's own history (its proposer: the continuation after the longest
+    // earlier match of at least ngram_min_match tokens) instead of the drafter's block, or without a drafter instead of a
+    // plain round. The verify call is a drafter round's (each column sampled as decoding would, a draft kept only where
+    // it equals the target's own draw), so the output is plain decoding's; a copy round of 16 columns is one attention
+    // group of its lane, its rejected columns' ring writes inside every ring's slack (the window rings' 64 positions,
+    // the conv rings' 29 columns, DSpark's rings' 128 and its Markov ring's 16 rows; DFlash2 writes only committed
+    // columns, at the commit).
+    //
+    // The choice weighs expected tokens per round time, as Qwen3.8-Flash-Next's copy_choice: a copy's first e drafts at
+    // its match bucket's acceptance per position (each lane's, learned from its copies), against the drafter's measured
+    // tokens a round (where a copy was available, else in all its rounds) or a plain round's one token. Round times are
+    // the rounds' own host times (decode's start to its return), per context bucket as the rows' cost line (they move
+    // with the context): copy rounds by verify width, drafter rounds overall and by width with their draft part, plain
+    // one-row rounds. A copy width not yet measured is interpolated between measured ones, else a drafter round's at
+    // that width less its draft, else extrapolated; with nothing measured every time is in plain rounds (a verified
+    // draft kDraftCost, DSpark's proposal kProposalCost, DFlash2's context costs). Every kCopyProbe-th copy the policy
+    // takes runs the drafter instead (its estimate where copies exist stays current), and the next half-way one copies a
+    // draft more (the next width is measured).
+    static constexpr double kCopyMargin            = 0.05;
+    static constexpr std::uint64_t kCopyProbe      = 8;
+    static constexpr double kDrafterTokensPrior    = 3.0; // a drafter round's tokens before any is measured (~3.1-3.5)
+    static constexpr std::size_t kCopyCostColumns  = kMaxCopyDrafts + 2;
+    // Tree rounds (decode_tree) by verified columns: paths x their width.
+    static constexpr std::size_t kTreeCostColumns = std::size_t{kMaxTreePaths} * (kMaxCopyDrafts + 1) + 1;
+    struct OneRowCost {
+        std::array<double, kCopyCostColumns> copy_ms{}, drafter_ms{};
+        std::array<std::uint64_t, kCopyCostColumns> copy_n{}, drafter_n{};
+        double draft_ms = 0, drafter_mean_ms = 0, plain_ms = 0;
+        std::uint64_t draft_n = 0, drafter_mean_n = 0, plain_n = 0;
+        // N-gram tree rounds and DFlash2 tree rounds (their draft included) by columns.
+        std::array<double, kTreeCostColumns> tree_ms{}, neural_tree_ms{};
+        std::array<std::uint64_t, kTreeCostColumns> tree_n{}, neural_tree_n{};
+    };
+    [[nodiscard]] OneRowCost& one_row_cost(std::uint32_t processed) noexcept {
+        return one_row_cost_[context_bucket(processed)];
+    }
+    // A drafter round of this context in plain rounds, before any is measured: its proposal and o_.draft_tokens
+    // verified drafts.
+    [[nodiscard]] double drafter_prior(std::uint32_t processed) const noexcept {
+        const auto k = static_cast<double>(o_.draft_tokens);
+        if (dflash2_) {
+            const ContextCost c = dflash2_cost(processed);
+            return 1.0 + c.proposal + c.verify + c.per_draft * k;
+        }
+        return 1.0 + kProposalCost + kDraftCost * k;
+    }
+    // A plain one-row round's time: measured, else implied by the measured rounds and their priors (1: nothing measured,
+    // every estimate in plain rounds).
+    [[nodiscard]] double plain_unit(const OneRowCost& cost, std::uint32_t processed) const noexcept {
+        if (cost.plain_n != 0) { return cost.plain_ms; }
+        for (std::size_t w = 2; w < kCopyCostColumns; ++w) {
+            if (cost.copy_n[w] != 0) { return cost.copy_ms[w] / (1.0 + kDraftCost * static_cast<double>(w - 1)); }
+        }
+        if (cost.drafter_mean_n != 0) { return cost.drafter_mean_ms / drafter_prior(processed); }
+        return 1.0;
+    }
+    [[nodiscard]] double drafter_estimate(const OneRowCost& cost, std::uint32_t processed) const noexcept {
+        return cost.drafter_mean_n != 0 ? cost.drafter_mean_ms : plain_unit(cost, processed) * drafter_prior(processed);
+    }
+    [[nodiscard]] double copy_estimate(const OneRowCost& cost, std::uint32_t processed, std::size_t w) const noexcept {
+        if (cost.copy_n[w] != 0) { return cost.copy_ms[w]; }
+        std::size_t below = 0, above = 0;
+        for (std::size_t c = 2; c < kCopyCostColumns; ++c) {
+            if (cost.copy_n[c] == 0) { continue; }
+            if (c < w) { below = c; }
+            if (c > w && above == 0) { above = c; }
+        }
+        if (below != 0 && above != 0) {
+            const double t = static_cast<double>(w - below) / static_cast<double>(above - below);
+            return (1.0 - t) * cost.copy_ms[below] + t * cost.copy_ms[above];
+        }
+        if (w < kCopyCostColumns && cost.drafter_n[w] != 0 && cost.draft_n != 0 && cost.drafter_ms[w] > cost.draft_ms) {
+            return cost.drafter_ms[w] - cost.draft_ms;
+        }
+        const double unit  = plain_unit(cost, processed);
+        const double prior = unit * kDraftCost; // a verified column
+        const std::size_t at = below != 0 ? below : above;
+        if (at == 0) { return unit * (1.0 + kDraftCost * static_cast<double>(w - 1)); }
+        // Past the widest measured width (or below the narrowest), by the slope of the two nearest measured ones, at
+        // least the prior's.
+        double slope = prior;
+        for (std::size_t c = at - 1; at == below && c >= 2; --c) {
+            if (cost.copy_n[c] != 0) {
+                slope = std::max(prior, (cost.copy_ms[at] - cost.copy_ms[c]) / static_cast<double>(at - c));
+                break;
+            }
+        }
+        return std::max(unit, cost.copy_ms[at] + slope * (static_cast<double>(w) - static_cast<double>(at)));
+    }
+    // A copy of `drafts` drafts at acceptance p per position: its expected tokens (the bonus included).
+    [[nodiscard]] static double copy_tokens(double p, std::int32_t drafts) noexcept {
+        double reach = 1.0, tokens = 1.0;
+        for (std::int32_t k = 0; k < drafts; ++k) {
+            reach *= p;
+            tokens += reach;
+        }
+        return tokens;
+    }
+    // The drafts to copy of a match of `available` tokens in bucket `bucket` (0: the drafter's round, or a plain one).
+    std::int32_t copy_choice(const Lane& lane, int bucket, std::size_t available) {
+        if (available == 0 || bucket < 0) { return 0; }
+        if (inkling2::testing::copy_everything()) {
+            return static_cast<std::int32_t>(std::min<std::size_t>(available, copy_window()));
+        }
+        const OneRowCost& cost = one_row_cost(lane.processed);
+        double alternative     = 1.0 / plain_unit(cost, lane.processed);
+        if (drafting()) {
+            const double tokens = lane.copyable_rounds != 0 ? lane.copyable_tokens
+                                  : lane.drafter_rounds != 0 ? lane.drafter_tokens
+                                  : drafter_rounds_ != 0     ? drafter_tokens_
+                                                             : kDrafterTokensPrior;
+            alternative = tokens / drafter_estimate(cost, lane.processed);
+        }
+        const double p    = lane.ngram_accept[static_cast<std::size_t>(bucket)];
+        const auto most   = static_cast<std::int32_t>(std::min<std::size_t>(available, copy_window()));
+        double best       = 0.0;
+        std::int32_t pick = 0;
+        for (std::int32_t e = 1; e <= most; ++e) {
+            const double score = copy_tokens(p, e) / copy_estimate(cost, lane.processed, static_cast<std::size_t>(e) + 1);
+            if (score > best) {
+                best = score;
+                pick = e;
+            }
+        }
+        if (pick == 0 || best <= alternative * (1.0 + kCopyMargin)) { return 0; }
+        const std::uint64_t round = ++copy_policy_rounds_;
+        if (drafting() && round % kCopyProbe == 0) { return 0; }
+        if (round % kCopyProbe == kCopyProbe / 2) { pick = std::min(pick + 1, most); }
+        return pick;
+    }
+
+    // A one-row round's copy: the lane's history indexed, its longest earlier match's continuation (at most the window,
+    // the context's room past the anchor and the budget less the bonus) and the drafts the policy takes of it, into
+    // copy_drafts_ (0: none; copy_available_ says whether a match was found).
+    std::int32_t propose_copy(std::uint32_t index, std::uint32_t remaining) {
+        Lane& lane      = lanes_[index];
+        copy_available_ = false;
+        copy_count_     = 0;
+        index_copies(index, lane.tokens.size());
+        const std::uint32_t limit = std::min({copy_window(), remaining - 1U, o_.max_context - 1U - lane.processed});
+        if (limit == 0) { return 0; }
+        qwen3_5::detail::NgramProposer::Match match =
+            proposers_[index]->propose(lane.tokens, limit, o_.ngram_min_match);
+        if (match.tokens.empty()) { return 0; }
+        copy_available_      = true;
+        const int bucket     = ngram_bucket(match.matched);
+        const std::int32_t e = copy_choice(lane, bucket, match.tokens.size());
+        if (e == 0) { return 0; }
+        copy_bucket_ = bucket;
+        copy_count_  = e;
+        std::copy_n(match.tokens.begin(), e, copy_drafts_.begin());
+        if (e >= 8 && inkling2::testing::copy_everything() && inkling2::testing::corrupt_copy()) {
+            copy_drafts_[0] = lane.tokens[lane.processed]; // the test's certain wide rejection (test_taps.h)
+        }
+        return e;
+    }
+
+    // A one-row drafter chain round with copies or DFlash2 trees on: its time (overall, at its verify width, and its draft
+    // part) and its tokens, the lane's and the process's (where a copy was available too).
+    void observe_drafter_round(Lane& lane, std::int32_t columns, std::int32_t tokens, std::uint64_t draft_ns,
+                               std::uint64_t ns) {
+        const auto ewma = [](double& mean, double x, std::uint64_t n) {
+            mean = n == 0 ? x : (1.0 - kAcceptanceWeight) * mean + kAcceptanceWeight * x;
+        };
+        const auto t = static_cast<double>(tokens);
+        ewma(lane.drafter_tokens, t, lane.drafter_rounds++);
+        ewma(drafter_tokens_, t, drafter_rounds_++);
+        if (copy_available_) { ewma(lane.copyable_tokens, t, lane.copyable_rounds++); }
+        if (round_captured_) { return; } // a capture's time is no round's
+        OneRowCost& cost = one_row_cost(lane.processed);
+        rate(cost.drafter_mean_ms, static_cast<double>(ns) * 1e-6, ++cost.drafter_mean_n);
+        rate(cost.draft_ms, static_cast<double>(draft_ns) * 1e-6, ++cost.draft_n);
+        const auto w = static_cast<std::size_t>(columns);
+        rate(cost.drafter_ms[w], static_cast<double>(ns) * 1e-6, ++cost.drafter_n[w]);
+    }
+
+    // A copy round (propose_copy took copy_count_ drafts): one verify call of the pending input and the drafts at
+    // F .. F + e, every column sampled as decoding would; no draft step (DSpark's context rows are the call's, DFlash2's
+    // the commit's).
+    PendingBatch decode_copy(SequenceHandle sequence, runtime::TokenMaskProvider* masks, Clock::time_point start) {
+        const std::uint32_t index  = lane_of(sequence);
+        Lane& lane                 = lanes_[index];
+        const auto F               = static_cast<std::int32_t>(lane.processed);
+        const std::int32_t k       = copy_count_;
+        const std::int32_t columns = k + 1;
+        const auto n               = static_cast<std::size_t>(columns);
+        CallPlan call;
+        call.first.assign(index + 1, 0);
+        std::array<std::uint32_t, kCopyStride> rows{};
+        std::array<std::int32_t, kCopyStride> logit_rows{}, positions{};
+        for (std::int32_t i = 0; i < columns; ++i) {
+            call.tokens.push_back(i == 0 ? lane.tokens[static_cast<std::size_t>(F)] : copy_drafts_[static_cast<std::size_t>(i - 1)]);
+            call.lane.push_back(static_cast<std::int32_t>(index));
+            call.position.push_back(F + i);
+            rows[static_cast<std::size_t>(i)]       = index;
+            logit_rows[static_cast<std::size_t>(i)] = i;
+            positions[static_cast<std::size_t>(i)]  = F + i;
+        }
+        upload(call); // maps the pages through F + k
+        const runtime::ReasoningBan ban = masks != nullptr ? masks->reasoning_ban(0) : runtime::ReasoningBan{};
+        stage_sample({rows.data(), n}, {logit_rows.data(), n}, ops::kSamplePurposeDecode, masks, {positions.data(), n},
+                     true);
+        CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
+        // A constrained row: column i samples under the mask of its position after copied tokens 0 .. i - 1 (as a
+        // drafter round's).
+        std::uint64_t dead     = 0;
+        const bool constrained = masks != nullptr && masks->constrained(0);
+        if (constrained) {
+            if (o_.use_cuda_graph) {
+                verify_graph(index, columns, false).launch(device_.stream);
+            } else {
+                run_decode_call(columns, DraftContext::Commit);
+            }
+            fill_masks(*masks, 0, 0, std::span<const TokenId>(copy_drafts_.data(), static_cast<std::size_t>(k)));
+            dead = mask_dead_[0];
+            launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+        } else if (o_.use_cuda_graph) {
+            verify_graph(index, columns).launch(device_.stream);
+        } else {
+            run_decode_call(columns, DraftContext::Commit);
+            launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+        }
+        CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
+        finish_sample(n, true);
+        {
+            float verify = 0;
+            CUDA_CHECK(cudaEventElapsedTime(&verify, round_events_[2], round_events_[3]));
+            lane.verify_ms += verify;
+        }
+        // The accepted prefix: copied token i stands while it equals the target's own draw at its position.
+        std::int32_t a = 0;
+        while (a < k && copy_drafts_[static_cast<std::size_t>(a)] == sampled_tokens_[static_cast<std::size_t>(a)] &&
+               failures_[static_cast<std::size_t>(a)] == runtime::PendingRowFailure::None) {
+            ++a;
+        }
+        // The bucket's acceptance per position (the copy's own, before a reasoning close cuts the round).
+        double& accept = lane.ngram_accept[static_cast<std::size_t>(copy_bucket_)];
+        for (std::int32_t j = 0; j < k && j <= a; ++j) {
+            accept = (1.0 - kAcceptanceWeight) * accept + kAcceptanceWeight * (j < a ? 1.0 : 0.0);
+        }
+        ++lane.ngram_rounds;
+        lane.ngram_drafted += static_cast<std::uint64_t>(k);
+        lane.ngram_accepted += static_cast<std::uint64_t>(a);
+        if (a < k && inkling2::testing::tree_probe()) {
+            // The tree probe (test_taps.h): the first other source agreeing through a and holding the target's token.
+            const TokenId drawn = sampled_tokens_[static_cast<std::size_t>(a)];
+            std::int32_t source = -1, at = 0;
+            for (const auto& other :
+                 proposers_[index]->propose_candidates(lane.tokens, static_cast<std::uint32_t>(k), o_.ngram_min_match, 16)) {
+                if (source < 0 && at > 0 && other.tokens.size() > static_cast<std::size_t>(a) &&
+                    std::equal(other.tokens.begin(), other.tokens.begin() + a, copy_drafts_.begin()) &&
+                    other.tokens[static_cast<std::size_t>(a)] == drawn) {
+                    source = at;
+                }
+                ++at;
+            }
+            inkling2::testing::count_copy_probe(a, source);
+        }
+        // As a drafter round's: the round ends at the first reasoning close it draws, and a kept column's failure, dead
+        // position or unpackable row fails the request (a cut column's does not count).
+        const std::int32_t matched = a;
+        bool closed                = false;
+        if (ban.active()) {
+            for (std::int32_t i = 0; i < a; ++i) {
+                if (sampled_tokens_[static_cast<std::size_t>(i)] == ban.close) {
+                    a      = i;
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        inkling2::testing::count_copy_round(k, matched, closed);
+        runtime::PendingRowFailure failure = runtime::PendingRowFailure::None;
+        for (std::int32_t i = 0; i <= a; ++i) {
+            if (failures_[static_cast<std::size_t>(i)] != runtime::PendingRowFailure::None) {
+                failure = failures_[static_cast<std::size_t>(i)];
+                break;
+            }
+        }
+        if (failure == runtime::PendingRowFailure::None && (dead & ((std::uint64_t{2} << a) - 1U)) != 0) {
+            failure = runtime::PendingRowFailure::ConstraintDeadEnd;
+        }
+        if (const std::uint32_t at = unpackable_seen_[index]; at != kNoPosition) {
+            if (at <= static_cast<std::uint32_t>(F + a)) {
+                if (failure == runtime::PendingRowFailure::None) { failure = runtime::PendingRowFailure::UnpackableKv; }
+            } else {
+                clear_unpackable(index);
+            }
+        }
+        failures_[0] = failure;
+        if (failure != runtime::PendingRowFailure::None && failure != runtime::PendingRowFailure::ConstraintDeadEnd) {
+            lane.prefix.withdraw = true;
+        }
+        ++lane.rounds;
+        lane.drafted += static_cast<std::uint64_t>(k);
+        lane.accepted += static_cast<std::uint64_t>(a);
+        for (std::int32_t i = 0; i < a; ++i) { ++lane.accepted_at[static_cast<std::size_t>(i)]; }
+        row_counts_[0] = a + 1;
+        std::copy_n(sampled_tokens_.begin(), a + 1, round_tokens_.begin());
+        pending_draft_      = {.active = true, .copy = true, .stride = kCopyStride};
+        pending_firsts_[0]  = static_cast<std::uint32_t>(F);
+        pending_columns_[0] = 0;
+        const std::uint64_t transaction = ++transaction_;
+        const std::uint64_t ns          = elapsed_ns(start);
+        if (!round_captured_) {
+            OneRowCost& cost = one_row_cost(lane.processed);
+            rate(cost.copy_ms[n], static_cast<double>(ns) * 1e-6, ++cost.copy_n[n]);
+        }
+        lane.decode_ns += ns;
+        lane.decode_share_ns += ns;
+        pending_      = transaction;
+        pending_kind_ = PendingKind::Decode;
+        return ContractAccess::batch(this, transaction, {&sequence, 1}, {round_tokens_.data(), kCopyStride},
+                                     timing_since(start), {failures_.data(), 1}, {row_counts_.data(), 1}, kCopyStride);
+    }
+
+    // ---------------------------------------------------------------- trees, one row (tree-verification.md, Inkling 2)
+    // A one-row round may verify a tree of drafts instead of a chain: an n-gram tree (ProgramOptions::ngram_tree_nodes:
+    // the round's copy and the lane history's other sources, qwen3_5::detail::build_ngram_tree) or a DFlash2 tree
+    // (draft_tree_nodes: the draft's lattice, DFlash2Drafter::build_tree). Inkling 2's attention has no tree form (a
+    // column's conv taps, window and pages follow its own path), so each root-to-leaf path verifies as a row of its own:
+    // path 0 (the main chain) on the row's lane, path r on shadow lane r - 1, whose state sync_shadows makes the row's at
+    // the frontier (the rings' rows the lane wrote since the shadow's last sync, and the lane's block-table row with the
+    // shadow's own copies of the round's last pages). The rows are one verify call (rows_verify_graph, a round of several
+    // rows' graph), every column sampled as plain decoding samples the row at its position (the row's config, the draw
+    // keyed by position): the decode route is lane- and width-invariant, so a path's draws are the row's plain decoding's
+    // while its drafts match them, and the longest matching path (the main chain on a tie) commits plain decoding's
+    // tokens. A side path's state then moves to the row's lane (promote_shadow: the rings' rows of the committed
+    // positions, DSpark's too, and the pages); DFlash2's context of its committed columns goes into the row's lane at the
+    // commit.
+    //
+    // The choice weighs expected tokens per round time as copy_choice does: a tree's main chain's expected tokens times the
+    // lane's learned gain (a tree round's tokens over what its main chain alone would have given) over the tree round's
+    // time by verified columns (paths x their width: tree_estimate), against the copy alone (an n-gram tree) or the
+    // DFlash2 chain at kCopyMargin (a DFlash2 tree); a probe takes what the estimates did not choose, so the gain and
+    // both round times stay measured (as copy_choice probes the drafter): while the estimates' choice stays the same,
+    // the first kTreeProbeInterval offers after it was last made the other way, each later one twice as many offers
+    // after the last, up to kTreeProbeLimit, counted over every request (TreeProbes). Measured (2026-12-08, DFlash2
+    // companion, copy-heavy prompts, greedy): a probe every 32nd offer verified 28 trees in 1030 rounds, each about
+    // 7.6 ms over a chain round's 10.1 ms with 2 side wins in all, decode +2.1 %. A tree round's columns are at most
+    // kMaxTreePaths x kCopyStride (a DFlash2 tree's paths at most kRowStride wide: its block).
+    static constexpr std::uint64_t kTreeProbeInterval = 32;
+    static constexpr std::uint64_t kTreeProbeLimit    = 1024;
+    struct TreeProbes {
+        std::uint64_t offers = 0, next = kTreeProbeInterval, gap = kTreeProbeInterval;
+        bool chose = false; // the estimates' last choice (a tree)
+        // An offer's choice: the estimates' (`chosen`), or the other one on a probe.
+        bool take(bool chosen) {
+            ++offers;
+            if (chosen != chose) {
+                chose = chosen;
+                gap   = kTreeProbeInterval;
+                next  = offers + kTreeProbeInterval;
+                return chosen;
+            }
+            if (offers < next) { return chosen; }
+            gap  = std::min(2 * gap, kTreeProbeLimit);
+            next = offers + gap;
+            return !chosen;
+        }
+    };
+    TreeProbes ngram_tree_probes_, neural_tree_probes_;
+
+    // Tree verification's shadow lanes at all (ProgramOptions::tree_paths >= 2 and a tree option).
+    [[nodiscard]] bool ngram_trees() const noexcept { return shadows_ != 0 && o_.ngram_tree_nodes != 0 && copy_window() != 0; }
+    [[nodiscard]] bool neural_trees() const noexcept { return shadows_ != 0 && o_.draft_tree_nodes != 0 && dflash2_; }
+
+    // The lane state tree rounds copy between a row's lane and its shadow lanes (ops::inkling2::LaneRing): each visit's
+    // conv rings (the K and V inputs one ring of two heads, the post-attention and post-MLP inputs another) and BF16
+    // window (K then V: 2 x kKvHeads heads of kWindowRingPages pages), or the quantized windows' code and side planes
+    // (each 2 x sliding visits x kKvHeads heads); DSpark's rings apart (promote_shadow alone copies them: a verify call
+    // writes a lane's, never reads them). And each logical lane's id kCopyStride times (DFlash2's context_into).
+    void build_tree_rings() {
+        namespace ik                       = ops::inkling2;
+        const StateLayout& layout          = forward_.layout();
+        const std::int64_t lane_bytes      = layout.lane_words * 2;
+        auto* images                       = static_cast<std::uint8_t*>(images_.p);
+        constexpr std::int32_t kWindowRing = ik::kWindowRingPages * ik::kKeyUnit;
+        std::vector<ik::LaneRing> rings;
+        for (const VisitState& v : layout.visits) {
+            for (const auto [first, second] : {std::pair{v.key_ring, v.value_ring}, std::pair{v.attention_ring, v.mlp_ring}}) {
+                rings.push_back({.base        = images + first * 2,
+                                 .lane_stride = lane_bytes,
+                                 .head_stride = (second - first) * 2,
+                                 .heads       = 2,
+                                 .ring_rows   = ik::kRingPositions,
+                                 .row_bytes   = static_cast<std::int32_t>((second - first) * 2 / ik::kRingPositions)});
+            }
+            if (v.window_k >= 0) {
+                const std::int64_t head = std::int64_t{kWindowRing} * ik::kHeadDim; // a head's words
+                if (v.window_v != v.window_k + head * ik::kKvHeads) {
+                    throw std::logic_error("Inkling 2: a window's V does not follow its K");
+                }
+                rings.push_back({.base        = images + v.window_k * 2,
+                                 .lane_stride = lane_bytes,
+                                 .head_stride = head * 2,
+                                 .heads       = 2 * ik::kKvHeads,
+                                 .ring_rows   = kWindowRing,
+                                 .row_bytes   = ik::kHeadDim * 2});
+            }
+        }
+        if (window_codes_.p != nullptr) {
+            const ik::KvRowBytes bytes = ik::kv_row_bytes(o_.window_codec); // K and V rows alike (window_code_bytes)
+            const std::int32_t heads   = 2 * layout.sliding_visits * ik::kKvHeads;
+            const auto plane = [&](void* base, std::int64_t lane_stride, std::int32_t row) {
+                rings.push_back({.base        = static_cast<std::uint8_t*>(base),
+                                 .lane_stride = lane_stride,
+                                 .head_stride = std::int64_t{kWindowRing} * row,
+                                 .heads       = heads,
+                                 .ring_rows   = kWindowRing,
+                                 .row_bytes   = row});
+            };
+            plane(window_codes_.p, window_code_bytes(layout, o_.window_codec), static_cast<std::int32_t>(bytes.key_code));
+            plane(window_side_.p, window_side_bytes(layout, o_.window_codec), static_cast<std::int32_t>(bytes.key_side));
+        }
+        const auto upload_rings = [](const std::vector<ik::LaneRing>& from, DeviceBuffer& to, std::int32_t& count,
+                                     std::int32_t& largest) {
+            count   = static_cast<std::int32_t>(from.size());
+            largest = 0;
+            for (const ik::LaneRing& r : from) { largest = std::max(largest, r.ring_rows); }
+            if (from.empty()) { return; }
+            to = DeviceBuffer(sizeof(ik::LaneRing) * from.size());
+            CUDA_CHECK(cudaMemcpy(to.p, from.data(), sizeof(ik::LaneRing) * from.size(), cudaMemcpyHostToDevice));
+        };
+        upload_rings(rings, tree_rings_, tree_ring_count_, tree_largest_ring_);
+        if (drafter_) { upload_rings(drafter_->lane_rings(), dspark_rings_, dspark_ring_count_, dspark_largest_ring_); }
+        std::vector<std::int32_t> ids(lanes_.size() * kCopyStride);
+        for (std::size_t i = 0; i < ids.size(); ++i) { ids[i] = static_cast<std::int32_t>(i / kCopyStride); }
+        lane_ids_ = DeviceBuffer(4 * ids.size());
+        CUDA_CHECK(cudaMemcpy(lane_ids_.p, ids.data(), 4 * ids.size(), cudaMemcpyHostToDevice));
+    }
+    // Logical lane `index`'s id kCopyStride times, in device memory (context_into's lanes for a side path's columns).
+    [[nodiscard]] const std::int32_t* lane_ids(std::uint32_t index) const noexcept {
+        return static_cast<const std::int32_t*>(lane_ids_.p) + static_cast<std::size_t>(index) * kCopyStride;
+    }
+
+    // Readies shadow lanes 0 .. count - 1 for a tree round of lane `index` at frontier F writing positions F .. end - 1.
+    // Each shadow's rings take the lane's rows of the positions since its last sync for this lane's binding (all of
+    // them for another lane or binding: every ring slot, whichever position it holds); its block-table row takes the
+    // lane's through the round's last page, then names its own copies of the round's pages (each the lane's, so rows
+    // below F in them are the lane's). A shadow's rows of positions F and past are its last round's or another lane's;
+    // the round writes each before any column reads it, and the slots of positions it writes alias only positions
+    // older than any column reads (the rings' slack: the conv rings' 29 columns, the windows' 64 positions).
+    void sync_shadows(std::uint32_t index, std::int32_t count, std::int32_t F, std::int32_t end) {
+        namespace ik       = ops::inkling2;
+        const Lane& lane   = lanes_[index];
+        LaneKv& kv         = kv_lanes_[index];
+        const auto N       = static_cast<std::uint32_t>(lanes_.size());
+        const cudaStream_t s = device_.stream;
+        map_lane_pages(index, end);
+        const auto first_page = static_cast<std::uint32_t>(F / ik::kKeyUnit);
+        const auto last_page  = static_cast<std::uint32_t>((end - 1) / ik::kKeyUnit);
+        const std::uint32_t pages = last_page - first_page + 1U;
+        if (count < 1 || static_cast<std::uint32_t>(count) > shadows_ || pages > 2U || last_page >= kv.mapped) {
+            throw std::logic_error("Inkling 2: a tree round outside its shadow lanes or pages");
+        }
+        std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> cow;
+        for (std::uint32_t p = first_page; p <= last_page; ++p) {
+            if (!kv.pages[p].valid()) { throw std::logic_error("Inkling 2: a tree round writes a page its lane does not own"); }
+        }
+        for (std::int32_t k = 0; k < count; ++k) {
+            const auto shadow   = static_cast<std::size_t>(k);
+            const KVExecutionRowHandle row = kv_rows_[N + shadow].handle();
+            const Tensor from   = tables_->row(kv_rows_[index].handle());
+            const Tensor to     = tables_->row(row);
+            CUDA_CHECK(cudaMemcpyAsync(to.data, from.data, 4ULL * (last_page + 1U), cudaMemcpyDeviceToDevice, s));
+            const auto own = std::span<const DeviceKVPageLease>(shadow_pages_).subspan(2U * shadow, pages);
+            tables_->publish(row, first_page, own, s);
+            for (std::uint32_t p = 0; p < pages; ++p) { cow.emplace_back(kv.pages[first_page + p].handle(), own[p].handle()); }
+            Shadow& state  = shadow_state_[shadow];
+            const bool full = state.owner != static_cast<std::int32_t>(index) || state.epoch != lane.epoch || state.synced > static_cast<std::uint32_t>(F);
+            const ik::LaneCopyArgs args{.rings        = static_cast<const ik::LaneRing*>(tree_rings_.p),
+                                        .count        = tree_ring_count_,
+                                        .largest_ring = tree_largest_ring_,
+                                        .source       = static_cast<std::int32_t>(index),
+                                        .target       = static_cast<std::int32_t>(N + shadow),
+                                        .first        = full ? 0 : static_cast<std::int32_t>(state.synced),
+                                        .end          = full ? std::max(F, tree_largest_ring_) : F};
+            ik::copy_lane_positions(args, s);
+            inkling2::testing::count_shadow_sync(full);
+            state = {.owner = static_cast<std::int32_t>(index), .epoch = lane.epoch, .synced = static_cast<std::uint32_t>(F)};
+        }
+        (void)pool_->copy_pages(cow, s);
+    }
+
+    // A side path's state into its row's lane after a tree round at frontier F that verified `width` columns a path:
+    // shadow `shadow`'s rows of the committed positions F .. end - 1 in every ring (DSpark's too), and its pages over the
+    // lane's (rows past `end` in them are rejected columns' either way).
+    void promote_shadow(std::uint32_t index, std::int32_t shadow, std::int32_t F, std::int32_t end, std::int32_t width) {
+        namespace ik         = ops::inkling2;
+        const cudaStream_t s = device_.stream;
+        const auto from      = static_cast<std::int32_t>(lanes_.size()) + shadow;
+        for (const auto& [rings, count, largest] :
+             {std::tuple{&tree_rings_, tree_ring_count_, tree_largest_ring_},
+              std::tuple{&dspark_rings_, dspark_ring_count_, dspark_largest_ring_}}) {
+            if (count == 0) { continue; }
+            ik::copy_lane_positions({.rings        = static_cast<const ik::LaneRing*>(rings->p),
+                                     .count        = count,
+                                     .largest_ring = largest,
+                                     .source       = from,
+                                     .target       = static_cast<std::int32_t>(index),
+                                     .first        = F,
+                                     .end          = end},
+                                    s);
+        }
+        LaneKv& kv            = kv_lanes_[index];
+        const auto first_page = static_cast<std::uint32_t>(F / ik::kKeyUnit);
+        const auto last_page  = static_cast<std::uint32_t>((F + width - 1) / ik::kKeyUnit);
+        std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> back;
+        for (std::uint32_t p = first_page; p <= last_page; ++p) {
+            back.emplace_back(shadow_pages_[2U * static_cast<std::size_t>(shadow) + (p - first_page)].handle(),
+                              kv.pages[p].handle());
+        }
+        (void)pool_->copy_pages(back, s);
+    }
+
+    // A tree round's time (ms) of `columns` verified columns (paths x width; a DFlash2 tree's with its draft): measured,
+    // else interpolated between measured column counts, else extrapolated from the nearest measured one, else the
+    // chain round of `width` columns (the copy's, or DFlash2's) and the rest at a verified column's slope.
+    [[nodiscard]] double tree_estimate(const OneRowCost& cost, std::uint32_t processed, std::size_t columns, bool neural,
+                                       std::int32_t width) const noexcept {
+        const auto& ms = neural ? cost.neural_tree_ms : cost.tree_ms;
+        const auto& n  = neural ? cost.neural_tree_n : cost.tree_n;
+        columns        = std::min(columns, kTreeCostColumns - 1);
+        if (n[columns] != 0) { return ms[columns]; }
+        std::size_t below = 0, above = 0;
+        for (std::size_t c = 2; c < kTreeCostColumns; ++c) {
+            if (n[c] == 0) { continue; }
+            if (c < columns) { below = c; }
+            if (c > columns && above == 0) { above = c; }
+        }
+        if (below != 0 && above != 0) {
+            const double t = static_cast<double>(columns - below) / static_cast<double>(above - below);
+            return (1.0 - t) * ms[below] + t * ms[above];
+        }
+        // A verified column's cost: the measured copy widths' slope (narrowest to widest), at least the prior's.
+        const double unit = plain_unit(cost, processed);
+        double slope      = unit * kDraftCost;
+        std::size_t narrow = 0, wide = 0;
+        for (std::size_t w = 2; w < kCopyCostColumns; ++w) {
+            if (cost.copy_n[w] == 0) { continue; }
+            if (narrow == 0) { narrow = w; }
+            wide = w;
+        }
+        if (wide > narrow) {
+            slope = std::max(slope, (cost.copy_ms[wide] - cost.copy_ms[narrow]) / static_cast<double>(wide - narrow));
+        }
+        if (const std::size_t at = below != 0 ? below : above; at != 0) {
+            return std::max(unit, ms[at] + slope * (static_cast<double>(columns) - static_cast<double>(at)));
+        }
+        const auto w     = static_cast<std::size_t>(std::clamp(width, 2, static_cast<std::int32_t>(kCopyStride)));
+        const double base = neural ? drafter_round_estimate(cost, processed, w) : copy_estimate(cost, processed, w);
+        return base + slope * (static_cast<double>(columns) - static_cast<double>(w));
+    }
+    // A DFlash2 chain round of `width` verify columns, its draft included: measured, else the drafter rounds' mean.
+    [[nodiscard]] double drafter_round_estimate(const OneRowCost& cost, std::uint32_t processed, std::size_t width) const noexcept {
+        return width < kCopyCostColumns && cost.drafter_n[width] != 0 ? cost.drafter_ms[width]
+                                                                      : drafter_estimate(cost, processed);
+    }
+
+    // The round's n-gram tree (empty: none, or the copy alone expects more): the copy (copy_drafts_, the main chain) and
+    // the lane history's other sources, best first, at most the copy deep (and a draft fewer than the row's budget, and a
+    // path of kCopyStride columns); of the trees of 2 .. 1 + shadows_ paths, the one with the most expected tokens per
+    // estimated round time, where it beats the copy alone (or the offer is a probe and it does not).
+    [[nodiscard]] qwen3_5::detail::NgramTree ngram_tree_for(std::uint32_t index, std::uint32_t remaining) {
+        using qwen3_5::detail::NgramTree;
+        const inkling2::testing::TreePolicy policy = inkling2::testing::tree_policy();
+        Lane& lane = lanes_[index];
+        if (policy == inkling2::testing::TreePolicy::Never || copy_count_ < 2 || remaining < 3) { return {}; }
+        const auto copy             = static_cast<std::uint32_t>(copy_count_);
+        const std::uint32_t paths   = 1U + shadows_;
+        // (at most --ngram-tree-nodes - 2 deep, so a side path has a column beside the main chain: a full window's copy,
+        // 15 drafts, would otherwise leave a 16-node tree no room and never form one)
+        const std::uint32_t depth   = std::min({copy, remaining - 1U, kCopyStride - 1U, o_.ngram_tree_nodes - 2U,
+                                                static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxPathLength - 1)});
+        if (depth < 2) { return {}; }
+        std::vector<qwen3_5::NgramMatch> candidates{qwen3_5::NgramMatch{
+            .tokens = std::vector<TokenId>(copy_drafts_.begin(), copy_drafts_.begin() + static_cast<std::ptrdiff_t>(copy)),
+            .matched = 0}};
+        // (the first candidate is usually the copy's own source again: build_ngram_tree drops the repeat)
+        for (auto& other : proposers_[index]->propose_candidates(lane.tokens, depth, o_.ngram_min_match, 2U * paths + 1U)) {
+            candidates.push_back(std::move(other));
+        }
+        if (candidates.size() < 2) { return {}; }
+        const OneRowCost& cost = one_row_cost(lane.processed);
+        const double p         = lane.ngram_accept[static_cast<std::size_t>(copy_bucket_)];
+        double best_score      = -1.0;
+        NgramTree best;
+        for (std::uint32_t r = 2; r <= paths; ++r) {
+            const std::uint32_t nodes = std::min(o_.ngram_tree_nodes, r * (depth + 1U));
+            if (nodes < depth + 2U) { continue; }
+            NgramTree tree = qwen3_5::detail::build_ngram_tree(candidates, {.depth = depth, .nodes = nodes, .paths = r}, vocab_);
+            if (!tree.tree()) { continue; }
+            std::int32_t W = 0;
+            for (std::int32_t q = 0; q < tree.row.paths; ++q) { W = std::max<std::int32_t>(W, tree.row.path_length[q]); }
+            const double score = lane.ngram_tree_gain * copy_tokens(p, tree.row.main_depth) /
+                                 tree_estimate(cost, lane.processed, static_cast<std::size_t>(tree.row.paths * W), false, W);
+            if (score > best_score) {
+                best_score = score;
+                best       = std::move(tree);
+            }
+        }
+        if (!best.tree() || policy == inkling2::testing::TreePolicy::Always) { return best; }
+        // A probe takes what the estimates did not choose (both stay measured).
+        const double alone = copy_tokens(p, copy_count_) / copy_estimate(cost, lane.processed, copy + 1U);
+        return ngram_tree_probes_.take(best_score > alone) ? std::move(best) : NgramTree{};
+    }
+
+    // A DFlash2 round's tree over the k drafts its chain would verify (k + 1 columns a path): its paths (1 + shadows_)
+    // and columns (at most --draft-tree-nodes, and the main chain and a full-depth branch a side path). Taken where the
+    // lane's learned gain over the tree's estimated time beats the chain's tokens over its time by kCopyMargin, the other
+    // way on a probe (TreeProbes). {0, 0}: the chain.
+    struct NeuralTreeShape {
+        std::int32_t paths = 0, nodes = 0;
+    };
+    NeuralTreeShape neural_tree_choice(Lane& lane, std::int32_t k) {
+        if (k < 1) { return {}; }
+        const std::int32_t W     = k + 1;
+        const auto paths         = static_cast<std::int32_t>(1U + shadows_);
+        const std::int32_t nodes = std::min(static_cast<std::int32_t>(o_.draft_tree_nodes), 1 + paths * k);
+        if (nodes < k + 2) { return {}; }
+        const NeuralTreeShape shape{paths, nodes};
+        if (const inkling2::testing::TreePolicy policy = inkling2::testing::tree_policy();
+            policy != inkling2::testing::TreePolicy::Cost) {
+            return policy == inkling2::testing::TreePolicy::Always ? shape : NeuralTreeShape{};
+        }
+        const OneRowCost& cost = one_row_cost(lane.processed);
+        const double chain     = 1.0 / drafter_round_estimate(cost, lane.processed, static_cast<std::size_t>(W));
+        const double tree =
+            lane.neural_tree_gain / tree_estimate(cost, lane.processed, static_cast<std::size_t>(paths * W), true, W);
+        return neural_tree_probes_.take(tree > chain * (1.0 + kCopyMargin)) ? shape : NeuralTreeShape{};
+    }
+
+    // What a tree round's main chain stands for: a copy's `chain` drafts (an n-gram tree), or DFlash2's k verified drafts
+    // and their confidences (the calibration learns the main chain's outcome as a chain round would have verified it).
+    struct TreeRound {
+        bool neural          = false;
+        std::int32_t chain   = 0;
+        std::uint32_t remaining = 0;
+        std::span<const float> confidences;
+    };
+
+    // A tree round (ngram_tree_for or DFlash2Drafter::build_tree formed `row`, its column c's draft drafts[c - 1]).
+    PendingBatch decode_tree(SequenceHandle sequence, const ops::SpeculativeTreeRow& row, std::span<const TokenId> drafts,
+                             const TreeRound& round, runtime::TokenMaskProvider* masks, Clock::time_point start) {
+        const std::uint32_t index = lane_of(sequence);
+        Lane& lane                = lanes_[index];
+        const auto F              = static_cast<std::int32_t>(lane.processed);
+        const std::int32_t R      = row.paths;
+        const std::int32_t N      = row.nodes;
+        std::int32_t W            = 2;
+        for (std::int32_t r = 0; r < R; ++r) { W = std::max<std::int32_t>(W, row.path_length[r]); }
+        if (R < 2 || R > static_cast<std::int32_t>(1U + shadows_) || N < 3 || static_cast<std::size_t>(N - 1) > drafts.size() ||
+            W > static_cast<std::int32_t>(round.neural ? kRowStride : kCopyStride) || F + W > static_cast<std::int32_t>(o_.max_context)) {
+            throw std::logic_error("Inkling 2: a tree round outside its plan");
+        }
+        // Each path's columns: the pending input, its drafts, then its last token again to the round's width (written at
+        // positions past its drafts as a rejected draft's, never verified).
+        std::array<std::array<TokenId, kCopyStride>, kMaxTreePaths> path{};
+        for (std::int32_t r = 0; r < R; ++r) {
+            auto& tokens = path[static_cast<std::size_t>(r)];
+            tokens[0]    = lane.tokens[static_cast<std::size_t>(F)];
+            for (std::int32_t i = 1; i < W; ++i) {
+                tokens[static_cast<std::size_t>(i)] =
+                    i < row.path_length[r] ? drafts[static_cast<std::size_t>(row.path_columns[r][i] - 1)]
+                                           : tokens[static_cast<std::size_t>(i - 1)];
+            }
+        }
+        // The verify call: row r's W columns at F .. F + W - 1 on its lane (the row's, then shadow r - 1), every column
+        // sampled as the row's plain decoding at its position.
+        CallPlan call;
+        call.first.assign(physical_lanes_, 0);
+        call.group_width = ops::inkling2::kDSparkBlock; // a round of several rows' call: its graph
+        std::array<std::uint32_t, kMaxSampleRows> sample_lanes{};
+        std::array<std::int32_t, kMaxSampleRows> logit_rows{}, positions{};
+        for (std::int32_t r = 0; r < R; ++r) {
+            const auto physical = static_cast<std::int32_t>(r == 0 ? index : lanes_.size() + static_cast<std::size_t>(r - 1));
+            for (std::int32_t i = 0; i < W; ++i) {
+                const auto column = static_cast<std::size_t>(r * W + i);
+                call.tokens.push_back(path[static_cast<std::size_t>(r)][static_cast<std::size_t>(i)]);
+                call.lane.push_back(physical);
+                call.position.push_back(F + i);
+                sample_lanes[column] = index;
+                logit_rows[column]   = static_cast<std::int32_t>(column);
+                positions[column]    = F + i;
+            }
+        }
+        if (prefix_) { order_after_cache(call); } // a restore of the lane lands before the shadows read it
+        sync_shadows(index, R - 1, F, F + W);
+        upload(call);
+        const auto T = static_cast<std::size_t>(R * W);
+        const runtime::ReasoningBan ban = masks != nullptr ? masks->reasoning_ban(0) : runtime::ReasoningBan{};
+        stage_sample({sample_lanes.data(), T}, {logit_rows.data(), T}, ops::kSamplePurposeDecode, masks,
+                     {positions.data(), T}, true);
+        DecodeGraphExecutable* verify = o_.use_cuda_graph ? &rows_verify_graph(R, W) : nullptr; // a capture first: untimed
+        CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
+        if (verify != nullptr) {
+            verify->launch(device_.stream);
+        } else {
+            run_decode_call(R * W, DraftContext::Commit);
+        }
+        launch_sample(T, {logit_rows.data(), T}, ops::kSamplePurposeDecode);
+        CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
+        finish_sample(T, true);
+        {
+            float draft = 0, gap = 0, verify_ms = 0;
+            if (round.neural) {
+                CUDA_CHECK(cudaEventElapsedTime(&draft, round_events_[0], round_events_[1]));
+                CUDA_CHECK(cudaEventElapsedTime(&gap, round_events_[1], round_events_[2]));
+            }
+            CUDA_CHECK(cudaEventElapsedTime(&verify_ms, round_events_[2], round_events_[3]));
+            lane.draft_ms += draft, lane.gap_ms += gap, lane.verify_ms += verify_ms;
+        }
+        // Each path's accepted drafts (a draft stands while it equals the target's draw at the column before it); the
+        // longest path wins, the main chain on a tie.
+        std::array<std::int32_t, kMaxTreePaths> accepted{};
+        std::int32_t best = 0;
+        for (std::int32_t r = 0; r < R; ++r) {
+            const auto o = static_cast<std::size_t>(r * W);
+            std::int32_t a = 0;
+            while (a + 1 < row.path_length[r] &&
+                   path[static_cast<std::size_t>(r)][static_cast<std::size_t>(a + 1)] == sampled_tokens_[o + static_cast<std::size_t>(a)] &&
+                   failures_[o + static_cast<std::size_t>(a)] == runtime::PendingRowFailure::None) {
+                ++a;
+            }
+            accepted[static_cast<std::size_t>(r)] = a;
+            if (a > accepted[static_cast<std::size_t>(best)]) { best = r; }
+        }
+        const auto o = static_cast<std::size_t>(best * W);
+        std::int32_t a = accepted[static_cast<std::size_t>(best)];
+        // As a chain round's: the round ends at the first reasoning close it draws (and at the budget), and a kept column's
+        // failure fails the request (a cut column's does not count).
+        bool closed = false;
+        if (ban.active()) {
+            for (std::int32_t i = 0; i < a; ++i) {
+                if (sampled_tokens_[o + static_cast<std::size_t>(i)] == ban.close) {
+                    a      = i;
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        const std::int32_t kept = std::min(a, static_cast<std::int32_t>(round.remaining) - 1);
+        runtime::PendingRowFailure failure = runtime::PendingRowFailure::None;
+        for (std::int32_t i = 0; i <= kept; ++i) {
+            if (failures_[o + static_cast<std::size_t>(i)] != runtime::PendingRowFailure::None) {
+                failure = failures_[o + static_cast<std::size_t>(i)];
+                break;
+            }
+        }
+        failures_[0] = failure;
+        if (failure != runtime::PendingRowFailure::None && failure != runtime::PendingRowFailure::ConstraintDeadEnd) {
+            lane.prefix.withdraw = true;
+        }
+        // A side path's committed positions' state into the row's lane.
+        if (best != 0) { promote_shadow(index, best - 1, F, F + kept + 1, W); }
+        // Statistics: a round of the tree's drafts, of which the winning path's; its depth past the main chain (the first
+        // column it does not share with path 0) and the drafts it accepted from there.
+        std::int32_t branch = 0;
+        if (best != 0) {
+            branch = 1;
+            while (branch < row.path_length[best] && branch < row.path_length[0] &&
+                   row.path_columns[best][branch] == row.path_columns[0][branch]) {
+                ++branch;
+            }
+        }
+        const std::int32_t side_tokens = best != 0 ? std::max(0, kept - branch + 1) : 0;
+        inkling2::testing::count_tree_round(best != 0, side_tokens);
+        // The main chain's outcome alone: path 0's accepted drafts, as the round cut them.
+        const std::int32_t main_taken = std::min(accepted[0], kept);
+        ++lane.rounds;
+        lane.drafted += static_cast<std::uint64_t>(N - 1);
+        lane.accepted += static_cast<std::uint64_t>(kept);
+        for (std::int32_t i = 0; i < kept; ++i) { ++lane.accepted_at[static_cast<std::size_t>(i)]; }
+        const auto gain_of = [](double& gain, double sample) {
+            gain = (1.0 - kAcceptanceWeight) * gain + kAcceptanceWeight * sample;
+        };
+        if (round.neural) {
+            ++lane.tree_rounds;
+            if (best != 0) {
+                ++lane.tree_side_rounds;
+                lane.tree_side_accepted += static_cast<std::uint64_t>(side_tokens);
+            }
+            observe_drafts(lane, round.confidences, round.chain, std::min(accepted[0], round.chain));
+            gain_of(lane.neural_tree_gain, static_cast<double>(kept + 1) / (1.0 + static_cast<double>(main_taken)));
+        } else {
+            ++lane.ngram_rounds;
+            lane.ngram_drafted += static_cast<std::uint64_t>(N - 1);
+            lane.ngram_accepted += static_cast<std::uint64_t>(kept);
+            ++lane.ngram_tree_rounds;
+            if (best != 0) {
+                ++lane.ngram_tree_side_rounds;
+                lane.ngram_tree_side_accepted += static_cast<std::uint64_t>(side_tokens);
+            }
+            // The copy's bucket learns its main chain's acceptance (the drafts path 0 held before it was rejected).
+            double& accept = lane.ngram_accept[static_cast<std::size_t>(copy_bucket_)];
+            for (std::int32_t j = 0; j < row.main_depth && j <= accepted[0]; ++j) {
+                accept = (1.0 - kAcceptanceWeight) * accept + kAcceptanceWeight * (j < accepted[0] ? 1.0 : 0.0);
+            }
+            // The tree's gain over the copy alone: the main chain's tokens, and where it took the whole main chain the
+            // copy's expected rest past it.
+            double chain = 1.0 + static_cast<double>(main_taken);
+            if (!closed && accepted[0] == row.main_depth && kept == accepted[0] && round.chain > row.main_depth) {
+                chain += copy_tokens(accept, round.chain - row.main_depth) - 1.0;
+            }
+            gain_of(lane.ngram_tree_gain, static_cast<double>(kept + 1) / chain);
+        }
+        // The pending round: the winning path's tokens, its columns the commit's (DFlash2's context: a side path's into
+        // the row's lane).
+        const std::uint32_t stride = round.neural ? kRowStride : kCopyStride;
+        row_counts_[0]             = kept + 1;
+        std::copy_n(sampled_tokens_.begin() + static_cast<std::ptrdiff_t>(o), kept + 1, round_tokens_.begin());
+        pending_draft_ = round.neural ? PendingDraft{.active = true}
+                                      : PendingDraft{.active = true, .copy = true, .stride = kCopyStride, .shadow = best != 0};
+        pending_firsts_[0]  = static_cast<std::uint32_t>(F);
+        pending_columns_[0] = best * W;
+        const std::uint64_t transaction = ++transaction_;
+        const std::uint64_t ns          = elapsed_ns(start);
+        if (!round_captured_) {
+            OneRowCost& cost       = one_row_cost(lane.processed);
+            const auto columns     = static_cast<std::size_t>(R * W);
+            auto& ms               = round.neural ? cost.neural_tree_ms : cost.tree_ms;
+            auto& n                = round.neural ? cost.neural_tree_n : cost.tree_n;
+            rate(ms[columns], static_cast<double>(ns) * 1e-6, ++n[columns]);
+        }
+        // (A DFlash2 tree round leaves the drafter rounds' statistics alone: drafter_estimate, the chain's cost where its
+        // width is unmeasured, would take its time. The two-sided probe keeps the chain measured; copy_choice weighs a
+        // copy against the chain round.)
+        lane.decode_ns += ns;
+        lane.decode_share_ns += ns;
+        pending_      = transaction;
+        pending_kind_ = PendingKind::Decode;
+        return ContractAccess::batch(this, transaction, {&sequence, 1}, {round_tokens_.data(), stride},
+                                     timing_since(start), {failures_.data(), 1}, {row_counts_.data(), 1}, stride);
     }
 
     // ---------------------------------------------------------------- DSpark, several rows (design §13.7)
@@ -3815,12 +4865,14 @@ private:
         value               = samples <= 1 ? sample : (1.0 - weight) * value + weight * sample;
     }
 
-    // Whether every row could draft: its one pending input (no forced tokens), its drafter context (F >= 1), a whole
-    // block of positions left in the context, no penalty counting its draws and no token constraint. A grammar and a
-    // reasoning ban are fine, as in a one-row round.
+    // Whether every row could draft (or copy, with copies on): its one pending input (no forced tokens), its drafter
+    // context (F >= 1), a whole block of positions left in the context, no penalty counting its draws and no token
+    // constraint. A grammar and a reasoning ban are fine, as in a one-row round.
     [[nodiscard]] bool rows_eligible(std::span<const SequenceHandle> sequences,
                                      std::span<const runtime::RoundBudget> budgets) const {
-        if (!drafting() || lossless_ || sequences.size() < 2 || budgets.size() != sequences.size()) { return false; }
+        if ((!drafting() && copy_window() == 0) || lossless_ || sequences.size() < 2 || budgets.size() != sequences.size()) {
+            return false;
+        }
         for (std::size_t r = 0; r < sequences.size(); ++r) {
             const Lane& lane = lanes_[lane_of(sequences[r])];
             if (lane.penalties || lane.constraint || lane.processed == 0 || lane.tokens.size() != lane.processed + 1U ||
@@ -3832,12 +4884,45 @@ private:
         return true;
     }
 
-    // A round of several rows drafts when they are eligible and their batch size's measured rates favour drafting.
+    struct RowCopy {
+        std::int32_t count = 0; // drafts copied, 0: none
+        int bucket         = -1;
+        std::array<TokenId, ops::inkling2::kMarkovSteps> tokens{};
+    };
+    // N-gram copies in a round of several rows: each row's copy of its longest earlier match, at most a row's group of
+    // kDSparkBlock columns less its input (as many as a drafter's block), its context's room and its budget less the
+    // bonus, into row_copies_ (in the Engine's row order; count 0: none). Whether any row has one.
+    bool propose_row_copies(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets) {
+        bool any = false;
+        for (std::size_t r = 0; r < sequences.size(); ++r) {
+            RowCopy& copy             = row_copies_[r];
+            copy                      = {};
+            const std::uint32_t index = lane_of(sequences[r]);
+            const Lane& lane          = lanes_[index];
+            index_copies(index, lane.tokens.size());
+            const std::uint32_t limit =
+                std::min({copy_window(), static_cast<std::uint32_t>(ops::inkling2::kMarkovSteps),
+                          budgets[r].generated_tokens_remaining - 1U, o_.max_context - 1U - lane.processed});
+            if (limit == 0) { continue; }
+            const qwen3_5::detail::NgramProposer::Match match =
+                proposers_[index]->propose(lane.tokens, limit, o_.ngram_min_match);
+            if (match.tokens.empty()) { continue; }
+            copy.count  = static_cast<std::int32_t>(match.tokens.size());
+            copy.bucket = ngram_bucket(match.matched);
+            std::copy(match.tokens.begin(), match.tokens.end(), copy.tokens.begin());
+            any = true;
+        }
+        return any;
+    }
+
+    // A round of several rows drafts (or copies) when they are eligible and their batch size's measured rates favour
+    // it. With copies and no drafter, a round in which no row has a copy is plain.
     [[nodiscard]] bool dspark_rows_round(std::span<const SequenceHandle> sequences,
                                          std::span<const runtime::RoundBudget> budgets) {
         if (!rows_eligible(sequences, budgets) || !o_.use_cuda_graph) { return false; }
+        if (copy_window() != 0 && !propose_row_copies(sequences, budgets) && !drafting()) { return false; }
         RowsCost& cost = rows_cost(sequences);
-        if (!o_.draft_tokens_auto) { return true; } // a fixed --draft-tokens drafts every round
+        if (!o_.draft_tokens_auto && drafting()) { return true; } // a fixed --draft-tokens drafts every round
         // The plain rate is measured after the first drafted round, and kept measured by a plain round every
         // kRowsPlainProbe drafted rounds.
         if (cost.rounds != 0 && cost.skipped == 0 && (cost.plain_wall == 0.0 || cost.rounds % kRowsPlainProbe == 0)) {
@@ -3926,22 +5011,31 @@ private:
         namespace ik            = ops::inkling2;
         const std::size_t n     = sequences.size();
         RowsCost& cost          = rows_cost(sequences);
-        const auto window       = static_cast<std::int32_t>(o_.draft_tokens);
+        const bool drafter      = drafting();
+        const bool copies       = copy_window() != 0; // row_copies_ holds this round's copies (dspark_rows_round)
+        const auto window       = drafter ? static_cast<std::int32_t>(o_.draft_tokens) : 0;
+        // A fixed --draft-tokens verifies K of every row: there a row copies only a copy of K or more, and the round's
+        // width is the drafter's. Otherwise the drafts are dealt (below).
+        const bool dealt = o_.draft_tokens_auto || !drafter;
         std::array<std::uint32_t, kMaximumConcurrency> index{}, order{};
-        std::int32_t steps = 0, room = 0;
+        std::int32_t draft_steps = 0, copy_steps = 0, room = 0;
         for (std::size_t r = 0; r < n; ++r) {
             index[r] = lane_of(sequences[r]);
             order[r] = static_cast<std::uint32_t>(r);
             const Lane& lane = lanes_[index[r]];
-            steps = std::max(steps, o_.draft_tokens_auto && !dflash2_ ? lane.step_cap : window);
+            if (drafter) { draft_steps = std::max(draft_steps, o_.draft_tokens_auto && !dflash2_ ? lane.step_cap : window); }
+            if (copies && dealt) { copy_steps = std::max(copy_steps, row_copies_[r].count); }
             room  = std::max(room, static_cast<std::int32_t>(std::min<std::uint32_t>(budgets[r].generated_tokens_remaining,
                                                                                       ik::kDSparkBlock)) - 1);
         }
         // The rows in the call's order: lanes ascending, each lane's columns consecutive.
         std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(n),
                   [&](std::uint32_t a, std::uint32_t b) { return index[a] < index[b]; });
-        // Drafts no row's budget can take are not drafted.
-        steps = std::min({steps, room, ik::kMarkovSteps});
+        // Drafts no row's budget can take are not drafted; the drafter drafts its rows' steps (a row's copy does not
+        // widen them), and the round deals up to the longer of those and the copies.
+        draft_steps = std::min({draft_steps, room, ik::kMarkovSteps});
+        const bool drafted = drafter && draft_steps >= 1;
+        std::int32_t steps = std::min({std::max(draft_steps, copy_steps), room, ik::kMarkovSteps});
         if (steps < 1) { return std::nullopt; }
         // Each row's block rows F .. F + 7 go to the full layer's pages first; the drafts are rows in the call's order.
         std::array<ik::DSparkRound, kMaximumConcurrency> rounds{};
@@ -3951,35 +5045,59 @@ private:
             map_lane_pages(lane, F + ik::kDSparkBlock);
             rounds[b] = {F, lanes_[lane].tokens[static_cast<std::size_t>(F)], static_cast<std::int32_t>(lane)};
         }
-        if (dflash2_) {
+        if (dflash2_ && drafted) {
             std::array<ops::SamplingConfig, kMaximumConcurrency> draws{};
             for (std::size_t b = 0; b < n; ++b) { draws[b] = dflash2_draw(lanes_[index[order[b]]]); }
             dflash2_->stage(std::span<const ik::DSparkRound>(rounds.data(), n),
                             std::span<const ops::SamplingConfig>(draws.data(), n));
-        } else {
+        } else if (drafted) {
             drafter_->stage(std::span<const ik::DSparkRound>(rounds.data(), n));
         }
-        // The graph first (a first use captures it), so the events time the launch alone.
-        DecodeGraphExecutable& draft = rows_draft_graph(static_cast<std::int32_t>(n), steps);
+        // The graph first (a first use captures it), so the events time the launch alone; copies alone draft nothing.
+        DecodeGraphExecutable* draft = drafted ? &rows_draft_graph(static_cast<std::int32_t>(n), draft_steps) : nullptr;
         CUDA_CHECK(cudaEventRecord(round_events_[0], device_.stream));
-        draft.launch(device_.stream);
+        if (draft != nullptr) { draft->launch(device_.stream); }
         CUDA_CHECK(cudaEventRecord(round_events_[1], device_.stream));
-        {
+        if (drafted) {
             const auto wait = Clock::now();
             CUDA_CHECK(cudaStreamSynchronize(device_.stream));
             wait_ns_ += elapsed_ns(wait);
         }
-        // Each row's drafts and confidences (draft row b is the call's b-th row).
+        // Each row's drafts and confidences (draft row b is the call's b-th row), and its proposal: a row whose copy
+        // expects more tokens than its drafter's block (or any copy without drafts, or every copy under the test's
+        // copy_everything) verifies the copy instead. limit[b]: the drafts the row has.
         std::array<std::array<TokenId, ik::kMarkovSteps>, kMaximumConcurrency> drafts{};
         std::array<std::array<float, ik::kMarkovSteps>, kMaximumConcurrency> probabilities{};
+        std::array<std::int32_t, kMaximumConcurrency> limit{};
+        std::array<double, kMaximumConcurrency> copy_p{};
+        std::array<bool, kMaximumConcurrency> copied{};
         for (std::size_t b = 0; b < n; ++b) {
             const auto row = static_cast<std::int32_t>(b);
-            for (std::int32_t i = 0; i < steps; ++i) {
+            for (std::int32_t i = 0; drafted && i < draft_steps; ++i) {
                 drafts[b][static_cast<std::size_t>(i)] = dflash2_ ? dflash2_->host_tokens(row)[i] : drafter_->host_tokens(row)[i];
                 probabilities[b][static_cast<std::size_t>(i)] =
                     dflash2_ ? dflash2_->host_probabilities(row)[i] : drafter_->host_probabilities(row)[i];
                 stage_draft(drafts[b][static_cast<std::size_t>(i)], probabilities[b][static_cast<std::size_t>(i)]);
             }
+            limit[b] = drafted ? draft_steps : 0;
+            const std::size_t r = order[b];
+            const RowCopy& copy = row_copies_[r];
+            if (!copies || copy.count == 0 || (!dealt && copy.count < steps)) { continue; }
+            const Lane& lane    = lanes_[index[r]];
+            const auto licensed = static_cast<std::int32_t>(budgets[r].generated_tokens_remaining);
+            const std::int32_t c = std::min(copy.count, steps);
+            const double p       = lane.ngram_accept[static_cast<std::size_t>(copy.bucket)];
+            const bool take = !drafted || inkling2::testing::copy_everything() ||
+                              copy_tokens(p, std::min(c, licensed - 1)) >
+                                  runtime::speculative::expected_draft_tokens(
+                                      lane.calibration,
+                                      std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(draft_steps)),
+                                      std::min(draft_steps, licensed - 1));
+            if (!take) { continue; }
+            copied[b] = true;
+            copy_p[b] = p;
+            limit[b]  = c;
+            std::copy_n(copy.tokens.begin(), c, drafts[b].begin());
         }
         // The round's columns, n (K + 1), and each row's share of its n x K drafts (a fixed --draft-tokens: K = all it
         // drafted, each row).
@@ -3994,49 +5112,57 @@ private:
         std::int32_t K = steps;
         std::array<std::int32_t, kMaximumConcurrency> own{};
         for (std::size_t b = 0; b < n; ++b) { own[b] = K; }
-        if (o_.draft_tokens_auto) {
+        if (dealt) {
             const auto row_tokens = [&](std::size_t b, std::int32_t k) {
                 const std::size_t r = order[b];
                 const auto licensed = static_cast<std::int32_t>(budgets[r].generated_tokens_remaining);
+                if (copied[b]) { return copy_tokens(copy_p[b], std::min({k, limit[b], licensed - 1})); }
+                if (!drafted) { return 1.0; } // no drafts (copies alone): a row without a copy verifies its input only
                 return runtime::speculative::expected_draft_tokens(
                     lanes_[index[r]].calibration,
-                    std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(steps)),
+                    std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(draft_steps)),
                     std::min(k, licensed - 1));
             };
-            // [k]: the expected tokens at n x k drafts and each row's share of them.
+            // [k]: the expected tokens at n x k drafts and each row's share of them, to the widest k whose n x k drafts
+            // the rows hold (`top`: rows past their copy's length or without drafts take none).
             std::array<double, ik::kDSparkBlock> tokens{};
             std::array<std::array<std::int32_t, kMaximumConcurrency>, ik::kDSparkBlock> share{};
             std::array<std::int32_t, kMaximumConcurrency> held{};
+            std::int32_t top = steps;
             for (std::size_t b = 0; b < n; ++b) { tokens[0] += row_tokens(b, 0); }
-            for (std::int32_t k = 1; k <= steps; ++k) {
+            for (std::int32_t k = 1; k <= steps && top == steps; ++k) {
                 tokens[static_cast<std::size_t>(k)] = tokens[static_cast<std::size_t>(k) - 1];
                 for (std::size_t d = 0; d < n; ++d) {
                     double gain      = -1.0;
-                    std::size_t pick = 0;
+                    std::size_t pick = n;
                     for (std::size_t b = 0; b < n; ++b) {
-                        if (held[b] >= steps) { continue; }
+                        if (held[b] >= limit[b]) { continue; }
                         if (const double g = row_tokens(b, held[b] + 1) - row_tokens(b, held[b]); g > gain) {
                             gain = g;
                             pick = b;
                         }
                     }
-                    ++held[pick]; // n x k <= n x steps: a row always has room
+                    if (pick == n) { // the rows hold fewer than n x k drafts
+                        top = k - 1;
+                        break;
+                    }
+                    ++held[pick];
                     tokens[static_cast<std::size_t>(k)] += gain;
                 }
                 share[static_cast<std::size_t>(k)] = held;
             }
             double best = -1.0;
-            for (std::int32_t k = 0; k <= steps; ++k) {
+            for (std::int32_t k = 0; k <= top; ++k) {
                 if (const double score = tokens[static_cast<std::size_t>(k)] / verify_estimate(cost, k); score > best) {
                     best = score;
                     K    = k;
                 }
             }
-            // One width more every kProbeInterval rounds, K each, keeps the longer widths' cost and acceptance measured
-            // and every row's acceptance (a row dealt no drafts observes none).
+            // One width more every kProbeInterval rounds, K each (at most what each row has), keeps the longer widths'
+            // cost and acceptance measured and every row's acceptance (a row dealt no drafts observes none).
             if (++cost.rounds % kProbeInterval == 0) {
                 K = std::min(K + 1, steps);
-                for (std::size_t b = 0; b < n; ++b) { own[b] = K; }
+                for (std::size_t b = 0; b < n; ++b) { own[b] = std::min(K, limit[b]); }
             } else {
                 own = share[static_cast<std::size_t>(K)];
                 double uniform = 0.0;
@@ -4051,19 +5177,21 @@ private:
                 std::int32_t left = static_cast<std::int32_t>(n) * K;
                 for (std::size_t i = 0; i < n; ++i) {
                     const std::size_t b = (cost.rounds + i) % n;
-                    own[b]              = std::min(steps, left);
+                    own[b]              = std::min(limit[b], left);
                     left -= own[b];
                 }
             }
-            // A row's next draft: 2 past what it verified, as a one-row round's.
+            // A drafting row's next draft: 2 past what it verified, as a one-row round's (a copying row's drafter keeps
+            // its step cap).
             std::int32_t widest = 0;
-            for (std::size_t b = 0; b < n; ++b) {
+            for (std::size_t b = 0; b < n && drafted; ++b) {
+                if (copied[b]) { continue; }
                 Lane& lane    = lanes_[index[order[b]]];
                 lane.step_cap = std::clamp(own[b] + 2, std::min(2, window), window);
                 ++lane.policy_rounds;
                 widest = std::max(widest, own[b]);
             }
-            if (K != 0 && widest == steps && steps < window) { ++cost.saturated; }
+            if (K != 0 && widest == draft_steps && draft_steps < window) { ++cost.saturated; }
         } else {
             ++cost.rounds;
         }
@@ -4071,7 +5199,28 @@ private:
         report_rows(n, context_bucket(longest_context(sequences)), cost);
         if (K == 0) { return std::nullopt; }
         inkling2::testing::count_dealing(std::span<const std::int32_t>(own.data(), n), steps);
-        // The verify call: each row's pending input and its drafts at F .. F + own, in lane order, n (K + 1) columns.
+        // Each row's columns: its input and its drafts, and, where the rows' drafts fall short of n x K (a probe or the
+        // test's deal past a copy's length), padding to the round's n (K + 1) columns, at most a group of kDSparkBlock a
+        // row: the row's last token again, at positions past its drafts (written as a rejected draft's, never verified).
+        std::array<std::int32_t, kMaximumConcurrency> width{};
+        std::int32_t short_by = static_cast<std::int32_t>(n) * (K + 1);
+        for (std::size_t b = 0; b < n; ++b) {
+            width[b] = own[b] + 1;
+            short_by -= width[b];
+        }
+        for (std::size_t b = 0; b < n && short_by > 0; ++b) {
+            const std::int32_t pad = std::min(short_by, ik::kDSparkBlock - width[b]);
+            for (std::int32_t i = own[b]; i < own[b] + pad; ++i) {
+                drafts[b][static_cast<std::size_t>(i)] =
+                    i == 0 ? lanes_[index[order[b]]].tokens[lanes_[index[order[b]]].processed]
+                           : drafts[b][static_cast<std::size_t>(i - 1)];
+            }
+            width[b] += pad;
+            short_by -= pad;
+        }
+        if (short_by != 0) { throw std::logic_error("Inkling 2: a round of several rows has more columns than drafts"); }
+        // The verify call: each row's pending input and its drafts at F .. F + own (and padding), in lane order, n (K + 1)
+        // columns.
         CallPlan call;
         call.first.assign(lanes_.size(), 0); // every lane's entry: the call's graph is the same whichever lanes it has
         call.group_width = ik::kDSparkBlock; // a row's widest: one graph for every dealing of the round's columns
@@ -4083,7 +5232,7 @@ private:
             const std::uint32_t lane = index[r];
             const auto F             = static_cast<std::int32_t>(lanes_[lane].processed);
             offset[r]                = static_cast<std::int32_t>(call.tokens.size());
-            for (std::int32_t i = 0; i < own[b] + 1; ++i) {
+            for (std::int32_t i = 0; i < width[b]; ++i) {
                 const auto column = static_cast<std::size_t>(offset[r] + i);
                 call.tokens.push_back(i == 0 ? lanes_[lane].tokens[static_cast<std::size_t>(F)]
                                              : drafts[b][static_cast<std::size_t>(i - 1)]);
@@ -4117,7 +5266,7 @@ private:
             const std::size_t r = order[b];
             if (!masks->constrained(r)) { continue; }
             fill_masks(*masks, r, static_cast<std::size_t>(offset[r]),
-                       std::span<const TokenId>(drafts[b].data(), static_cast<std::size_t>(own[b])));
+                       std::span<const TokenId>(drafts[b].data(), static_cast<std::size_t>(width[b] - 1)));
             dead[r] = mask_dead_[r];
         }
         launch_sample(T, {logit_rows.data(), T}, ops::kSamplePurposeDecode);
@@ -4144,16 +5293,35 @@ private:
                    failures_[o + static_cast<std::size_t>(a)] == runtime::PendingRowFailure::None) {
                 ++a;
             }
-            observe_drafts(lane, std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(steps)), own[b], a);
+            if (copied[b]) {
+                // A copying row: its match bucket's acceptance per position and the request's copy statistics (as a
+                // one-row copy round's, before a reasoning close cuts the round).
+                double& accept = lane.ngram_accept[static_cast<std::size_t>(row_copies_[r].bucket)];
+                for (std::int32_t j = 0; j < own[b] && j <= a; ++j) {
+                    accept = (1.0 - kAcceptanceWeight) * accept + kAcceptanceWeight * (j < a ? 1.0 : 0.0);
+                }
+                if (own[b] != 0) {
+                    ++lane.ngram_rounds;
+                    lane.ngram_drafted += static_cast<std::uint64_t>(own[b]);
+                    lane.ngram_accepted += static_cast<std::uint64_t>(a);
+                }
+            } else if (drafted) {
+                observe_drafts(lane, std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(draft_steps)),
+                               own[b], a);
+            }
             // The row's round ends at the first reasoning close it draws, and at its budget.
+            const std::int32_t matched = a;
+            bool closed                = false;
             if (const runtime::ReasoningBan& ban = bans[r]; ban.active()) {
                 for (std::int32_t i = 0; i < a; ++i) {
                     if (sampled_tokens_[o + static_cast<std::size_t>(i)] == ban.close) {
-                        a = i;
+                        a      = i;
+                        closed = true;
                         break;
                     }
                 }
             }
+            if (copied[b] && own[b] != 0) { inkling2::testing::count_copy_round(own[b], matched, closed); }
             const std::int32_t kept = std::min(a, licensed - 1);
             runtime::PendingRowFailure failure = runtime::PendingRowFailure::None;
             for (std::int32_t i = 0; i <= kept; ++i) {
@@ -4321,7 +5489,7 @@ private:
 
     // A request's DSpark rounds at its end (Debug): their counts and the mean device time of a round's parts.
     void report_rounds(const Lane& lane) const noexcept {
-        if (!drafting() || lane.rounds == 0 || !o_.diagnostics.callback) { return; }
+        if ((!drafting() && copy_window() == 0) || lane.rounds == 0 || !o_.diagnostics.callback) { return; }
         try {
             const double n = static_cast<double>(lane.rounds);
             char text[320];
@@ -4329,12 +5497,34 @@ private:
                           "Inkling 2 %s: %llu rounds (%llu plain), %llu of %llu drafts accepted; a round's draft "
                           "%.3f ms, host gap %.3f ms, verify call %.3f ms (device means); %llu rounds of several rows "
                           "plain by the rates",
-                          dflash2_ ? "DFlash2" : "DSpark", static_cast<unsigned long long>(lane.rounds),
-                          static_cast<unsigned long long>(lane.fallback),
+                          dflash2_ ? "DFlash2" : drafter_ ? "DSpark" : "n-gram copies",
+                          static_cast<unsigned long long>(lane.rounds), static_cast<unsigned long long>(lane.fallback),
                           static_cast<unsigned long long>(lane.accepted), static_cast<unsigned long long>(lane.drafted),
                           lane.draft_ms / n, lane.gap_ms / n, lane.verify_ms / n,
                           static_cast<unsigned long long>(lane.rates_plain));
             std::string message = text;
+            if (copy_window() != 0) {
+                message += "; of them n-gram copies: " + std::to_string(lane.ngram_rounds) + " rounds, " +
+                           std::to_string(lane.ngram_accepted) + " of " + std::to_string(lane.ngram_drafted) +
+                           " drafts accepted";
+                // The copy policy's measured one-row round times at the lane's context (host ms, start to batch).
+                const OneRowCost& cost = one_row_cost_[context_bucket(lane.processed)];
+                char costs[96];
+                std::snprintf(costs, sizeof(costs), "; one-row round ms: plain %.3f, drafter %.3f, copy by columns",
+                              cost.plain_ms, cost.drafter_mean_ms);
+                message += costs;
+                for (std::size_t w = 2; w < cost.copy_ms.size(); ++w) {
+                    if (cost.copy_n[w] == 0) { continue; }
+                    std::snprintf(costs, sizeof(costs), " %zu:%.3f", w, cost.copy_ms[w]);
+                    message += costs;
+                }
+                message += ", drafter by columns";
+                for (std::size_t w = 2; w < cost.drafter_ms.size(); ++w) {
+                    if (cost.drafter_n[w] == 0) { continue; }
+                    std::snprintf(costs, sizeof(costs), " %zu:%.3f", w, cost.drafter_ms[w]);
+                    message += costs;
+                }
+            }
             message += "; accepted/verified by probability decile:";
             for (std::size_t i = 0; i < lane.decile_verified.size(); ++i) {
                 message += " " + std::to_string(lane.decile_accepted[i]) + "/" + std::to_string(lane.decile_verified[i]);
@@ -4344,18 +5534,31 @@ private:
     }
 
     // A lane's speculative counters and statistics for the Engine.
+    // Copy rounds count among the rounds, drafts and accepted positions, and apart as the n-gram counters.
     void speculative_of(const Lane& lane, CommitRowResult& row) const {
-        if (!drafting()) { return; }
+        if (!drafting() && copy_window() == 0) { return; }
         row.speculative_counters = {lane.rounds, lane.drafted, lane.accepted, lane.fallback};
         SpeculativeStats& s      = row.speculative;
-        s.backend                = dflash2_ ? SpeculativeBackend::DFlash2 : SpeculativeBackend::DSpark;
+        s.backend                = dflash2_ ? SpeculativeBackend::DFlash2
+                                   : drafter_ ? SpeculativeBackend::DSpark
+                                              : SpeculativeBackend::None;
         s.enabled                = true;
-        s.draft_window           = o_.draft_tokens;
+        s.draft_window           = drafting() ? o_.draft_tokens : 0U;
         s.rounds                 = lane.rounds;
         s.drafted_tokens         = lane.drafted;
         s.accepted_tokens        = lane.accepted;
         s.fallback_steps         = lane.fallback;
-        s.accepted_per_position.assign(lane.accepted_at.begin(), lane.accepted_at.begin() + o_.draft_tokens);
+        s.ngram_rounds           = lane.ngram_rounds;
+        s.ngram_drafted_tokens   = lane.ngram_drafted;
+        s.ngram_accepted_tokens  = lane.ngram_accepted;
+        s.tree_rounds                     = lane.tree_rounds;
+        s.tree_side_rounds                = lane.tree_side_rounds;
+        s.tree_side_accepted_tokens       = lane.tree_side_accepted;
+        s.ngram_tree_rounds               = lane.ngram_tree_rounds;
+        s.ngram_tree_side_rounds          = lane.ngram_tree_side_rounds;
+        s.ngram_tree_side_accepted_tokens = lane.ngram_tree_side_accepted;
+        s.accepted_per_position.assign(lane.accepted_at.begin(),
+                                       lane.accepted_at.begin() + std::max(s.draft_window, copy_window()));
     }
 
     // Samples one token a row from the logits rows `logit_rows` (each row's lane `lanes[row]`), into
@@ -4855,6 +6058,10 @@ private:
     ProgramOptions o_;
     const runtime::prefix_cache::CacheCostModel prompt_cost_ = prompt_cost(o_); // after o_
     ProgramDevicePlan plan_;
+    // Tree verification (ProgramOptions::ngram_tree_nodes, draft_tree_nodes): its shadow lanes past the logical ones,
+    // and the physical lanes (before forward_, which holds them).
+    std::uint32_t shadows_        = 0;
+    std::uint32_t physical_lanes_ = 0;
     Forward forward_;
     std::unique_ptr<LosslessForward> lossless_; // --lossless (scored windows; generation's cache form)
     std::unique_ptr<Drafter> drafter_; // --spec dspark
@@ -4872,6 +6079,18 @@ private:
     std::array<std::int32_t, kMaximumConcurrency> pending_columns_{};
     // By row count and context bucket (decode_dspark_rows, rows_cost).
     std::array<std::array<RowsCost, kContextBuckets>, kMaximumConcurrency + 1> rows_cost_{};
+    // N-gram copies (--ngram-draft-tokens; none without): a proposer a lane (index_copies), which a binding marks to be
+    // emptied; one-row rounds' times by context bucket and the drafter's tokens a round over every lane (copy_choice);
+    // and the round's copy (propose_copy).
+    std::vector<std::unique_ptr<qwen3_5::detail::NgramProposer>> proposers_;
+    std::array<bool, kMaximumConcurrency> proposer_fresh_{};
+    std::array<OneRowCost, kContextBuckets> one_row_cost_{};
+    std::uint64_t copy_policy_rounds_ = 0, drafter_rounds_ = 0;
+    double drafter_tokens_            = 0;
+    bool copy_available_              = false;
+    std::int32_t copy_count_ = 0, copy_bucket_ = 0;
+    std::array<TokenId, kMaxCopyDrafts> copy_drafts_{};
+    std::array<RowCopy, kMaximumConcurrency> row_copies_{}; // a round of several rows' copies (propose_row_copies)
     std::deque<std::uint64_t> rows_graph_order_;               // rows_graph's keys, least recently used first
     bool round_captured_ = false; // the decode round captured or evicted a graph
     std::uint64_t rows_captures_ = 0, rows_evictions_ = 0; // rows_graph's (report_rows)
@@ -4926,6 +6145,18 @@ private:
     std::vector<KVExecutionRowLease> kv_rows_;
     DeviceKVPageLease scratch_;
     std::vector<LaneKv> kv_lanes_;
+    // Tree verification's shadow lanes (sync_shadows): each one's state record, two pages a shadow (its copies of a
+    // round's last pages; leases before their pool), the lane state's and DSpark's rings (device ops::inkling2::LaneRing
+    // arrays, build_tree_rings) and each logical lane's id repeated kCopyStride times (DFlash2's context_into).
+    struct Shadow {
+        std::int32_t owner   = -1; // the logical lane whose rows it holds (-1: none)
+        std::uint64_t epoch  = 0;  // the owner's binding (Lane::epoch) it was synced for
+        std::uint32_t synced = 0;  // it holds the owner's rows of every position below this that its rings keep
+    };
+    std::array<Shadow, kMaxTreePaths - 1> shadow_state_{};
+    std::vector<DeviceKVPageLease> shadow_pages_;
+    DeviceBuffer tree_rings_, dspark_rings_, lane_ids_;
+    std::int32_t tree_ring_count_ = 0, tree_largest_ring_ = 0, dspark_ring_count_ = 0, dspark_largest_ring_ = 0;
     // The prefix cache (ProgramOptions::prefix_cache): destroyed before the pool its blocks' leases return to.
     std::unique_ptr<prefix::PrefixCache> prefix_;
     std::uint64_t capture_ids_ = 0;
@@ -5097,6 +6328,11 @@ std::uint32_t pages_per_lane(std::uint32_t max_context) noexcept {
     return (max_context + ops::inkling2::kKeyUnit - 1) / ops::inkling2::kKeyUnit + 1;
 }
 
+std::uint32_t tree_shadow_lanes(const ProgramOptions& o) noexcept {
+    const bool trees = o.ngram_tree_nodes != 0 || o.draft_tree_nodes != 0;
+    return trees && !o.causal_scoring && !o.lossless && o.tree_paths >= 2 ? o.tree_paths - 1U : 0U;
+}
+
 ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Config& config) {
     if (options.max_context == 0) { throw std::invalid_argument("Inkling 2: max_context must be positive"); }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
@@ -5105,34 +6341,38 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     if (options.prefill_chunk == 0 || options.prefill_chunk > static_cast<std::uint32_t>(kMaxPrefillChunk)) {
         throw std::invalid_argument("Inkling 2: prefill chunks are 1-8191 columns");
     }
+    detail::check_tree_options(options);
     const StateLayout layout   = state_layout(config.text, options.window_codec);
     const std::uint64_t lanes  = options.max_concurrency;
+    // The lanes the state, the Forward and DSpark's rings hold: the logical ones and tree verification's shadow lanes.
+    const std::uint64_t physical = lanes + tree_shadow_lanes(options);
     const detail::KvLayout kv  = detail::kv_layout(options, layout.full_visits);
     ProgramDevicePlan out;
-    out.kv_pages   = kv.pool.spec.page_group_count;
+    out.kv_pages   = kv.pool.spec.page_group_count - 2U * tree_shadow_lanes(options); // the shadows' pages hold no context
     out.kv         = kv.bytes;
     out.page_bytes = kv.page_bytes;
     out.state     = (static_cast<std::uint64_t>(layout.lane_words) * 2 +
                      static_cast<std::uint64_t>(window_code_bytes(layout, options.window_codec) +
                                                 window_side_bytes(layout, options.window_codec))) *
-                    lanes;
+                    physical;
     out.io        = static_cast<std::uint64_t>(config.text.vocab_size) * 4 * lanes * 2 +
              detail::mask_bytes(options, config.text.vocab_size) + detail::constraint_bytes(options);
     const bool dspark  = options.dspark && !options.causal_scoring;
     const bool dflash2 = options.dflash2 && !options.causal_scoring;
-    out.workspace = Forward::device_bytes(config.text, static_cast<std::int32_t>(lanes), detail::forward_capacity(options),
+    out.workspace = Forward::device_bytes(config.text, static_cast<std::int32_t>(physical), detail::forward_capacity(options),
                                           dspark || dflash2, detail::expert_activation(options), options.a8,
                                           options.window_codec) +
                     ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(config.text.vocab_size), 1,
                                                            static_cast<std::int32_t>(kMaximumConcurrency));
     if (dspark) {
-        out.workspace += Drafter::device_bytes(static_cast<std::int32_t>(lanes), options.max_context,
+        out.workspace += Drafter::device_bytes(static_cast<std::int32_t>(physical), options.max_context,
                                                detail::forward_capacity(options), config.text.vocab_size);
     }
     if (dflash2) {
         if (!config.dflash2) { throw std::invalid_argument("Inkling 2: --spec dflash2 needs the companion's config"); }
         out.workspace += DFlash2Drafter::device_bytes(config, static_cast<std::int32_t>(lanes), options.max_context,
-                                                      options.shortlist_head);
+                                                      options.shortlist_head,
+                                                      static_cast<std::int32_t>(options.draft_tree_nodes));
     }
     if (options.vision) {
         if (!config.vision || options.vision_max_cells == 0) {
@@ -5157,6 +6397,13 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     }
     // --dynamic-ablation: the lanes' cut bytes (ProgramImpl::gate_mask_).
     if (options.dynamic_ablation) { out.workspace += detail::align_256(lanes); }
+    // Trees: the lane state's and DSpark's rings (ProgramImpl::build_tree_rings: at most three a visit and two quantized
+    // window planes; DSpark's five) and the logical lanes' ids (kMaxCopyDrafts + 1 each).
+    if (tree_shadow_lanes(options) != 0) {
+        constexpr std::uint64_t ring = sizeof(ops::inkling2::LaneRing);
+        out.workspace += detail::align_256(ring * (3ULL * config.text.visits() + 2)) + detail::align_256(ring * 8) +
+                         detail::align_256(4ULL * lanes * (kMaxCopyDrafts + 1));
+    }
     out.graph_bound = static_cast<std::uint32_t>(lanes * (lanes + 1) / 2);
     if (options.use_cuda_graph && !options.causal_scoring && !options.lossless) {
         // The decode graphs and their forward-only forms; with a drafter a verify graph per (lane, 2-8 columns, sampled or
@@ -5168,6 +6415,19 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
             executables += lanes * static_cast<std::uint64_t>(ops::inkling2::kDSparkBlock - 1) * 2 +
                            (dflash2 ? 1U + lanes : static_cast<std::uint64_t>(ops::inkling2::kMarkovSteps));
             if (lanes >= 2) { executables += static_cast<std::uint64_t>(detail::kRowsGraphs); }
+        }
+        // N-gram copies: the verify graphs of the copy widths past the drafter's (2 .. 1 + --ngram-draft-tokens), and
+        // without a drafter the rounds of several rows' (copies alone take decode_dspark_rows too).
+        if (options.ngram_draft_tokens != 0) {
+            const std::uint64_t widths = options.ngram_draft_tokens;
+            const std::uint64_t drafter_widths = dspark || dflash2 ? ops::inkling2::kDSparkBlock - 1 : 0;
+            if (widths > drafter_widths) { executables += lanes * (widths - drafter_widths) * 2; }
+            if (!dspark && !dflash2 && lanes >= 2) { executables += static_cast<std::uint64_t>(detail::kRowsGraphs); }
+        }
+        // Trees: a tree round's paths verify through the rounds of several rows' graphs (rows_verify_graph), which the
+        // allowance counts already with several lanes and a drafter or copies; else kRowsGraphs more.
+        if (tree_shadow_lanes(options) != 0 && lanes < 2) {
+            executables += static_cast<std::uint64_t>(detail::kRowsGraphs);
         }
         out.graphs = kGraphDriverBytes + executables * kGraphExecutableBytes;
     }

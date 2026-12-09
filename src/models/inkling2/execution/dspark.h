@@ -23,6 +23,7 @@
 
 #include "core/arena.h"
 #include "infernix/ops/inkling2_dspark.h"
+#include "infernix/ops/inkling2_lane_copy.h"
 #include "infernix/ops/inkling2_projections.h"
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/parameters.h"
@@ -76,6 +77,10 @@ public:
         return {DSparkStatePart{cache_k_[0], lane_words_[0]}, DSparkStatePart{cache_v_[0], lane_words_[0]},
                 DSparkStatePart{cache_k_[2], lane_words_[2]}, DSparkStatePart{cache_v_[2], lane_words_[2]}};
     }
+
+    // The lane state a tree round copies from the accepted path's shadow lane to its row's (ops::inkling2::LaneRing): the
+    // sliding layers' K and V rings ([lanes][8][ring][128] BF16) and the Markov ring ([lanes][16][H] BF16).
+    [[nodiscard]] std::vector<ops::inkling2::LaneRing> lane_rings() const;
 
     // The context rows of columns [first, first + count) of the forward's last call (its positions and lanes).
     void append(std::int32_t first, std::int32_t count, cudaStream_t stream);

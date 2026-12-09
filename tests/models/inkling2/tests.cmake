@@ -66,6 +66,17 @@ infernix_add_test(infernix_inkling2_engine_real_test
 set_tests_properties(infernix_inkling2_engine_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
   LABELS "gpu;real" TIMEOUT 1800)
 
+# N-gram copies (--ngram-draft-tokens) through the public Engine: copy workloads (greedy raw and parsed, sampled, a
+# constrained row) give plain decoding's tokens with copies alone, beside DSpark and beside the DFlash2 companion
+# (INFERNIX_INKLING2_DFLASH2), forced wide copies (rejected ones among them) under every KV storage, and at C = 2; then
+# n-gram and DFlash2 trees (--ngram-tree-nodes, --draft-tree-nodes) give the same tokens, side paths winning, under the
+# storages trees take, at C = 2 and on the reproducible route; skips without INFERNIX_INKLING2_ARTIFACT.
+infernix_add_test(infernix_inkling2_ngram_copies_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_copies_real.cpp"
+  LIBRARIES infernix_engine infernix::json)
+set_tests_properties(infernix_inkling2_ngram_copies_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+  LABELS "gpu;real" TIMEOUT 5400)
+
 # The DFlash2 companion drafter (--spec dflash2 --draft-model): its drafts and confidences against an FP64 oracle of the
 # drafter's mathematics (real context features of two repository documents, the text head and the --lm-head-draft
 # shortlist; BF16, Q8 and NVFP4 projections decoded on the host), then through the Engine
@@ -86,7 +97,8 @@ set_tests_properties(infernix_inkling2_prefix_cache_real_test PROPERTIES SKIP_RE
   LABELS "gpu;real" TIMEOUT 1800)
 
 # The shared KV pool on a real artifact: requests that outgrow a one-context pool pause and resume, and each gives its
-# tokens alone (plain, DSpark, INT8 KV, sampled at C = 3, a presence penalty, no prefix cache, two long prompts), and the
+# tokens alone (plain, DSpark, INT8 KV, sampled at C = 3, a presence penalty, no prefix cache, two long prompts, n-gram
+# trees with forced side wins), and the
 # owner's 240,000-token four-lane launcher configuration starts; skips without INFERNIX_INKLING2_ARTIFACT.
 infernix_add_test(infernix_inkling2_preemption_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_preemption_real.cpp"

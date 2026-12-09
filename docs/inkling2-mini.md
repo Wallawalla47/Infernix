@@ -124,8 +124,8 @@ once the model has loaded; `--plan` reports them without loading.
 | A request ending in an assistant message (prefill) | the request is refused: only a new assistant turn is rendered |
 | `--reasoning-loop stop` or `conclude` | refused: the model has no reasoning-loop guard |
 | `--preserve-thinking`, `--tolerant-tool-calls on`, `--tool-parameter-names declared` | refused: Qwen template and tool-call options. The template renders the history's reasoning as given |
-| N-gram drafting: `--ngram-volume`, `--ngram-draft-tokens`, `--ngram-min-match`, `--ngram-tree-nodes`, `--ngram-archive-mib`, `--ngram-session-mib`, `--ngram-residency` | refused |
-| The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So are `--spec-min-p`, `--draft-tree-nodes` and `--draft-tree-paths` (both drafters verify a chain) |
+| N-gram options other than copies and their trees: `--ngram-draft-tokens auto`, `--ngram-volume`, `--ngram-archive-mib`, `--ngram-session-mib`, `--ngram-residency` | refused: [n-gram copies](#n-gram-copies) of 1 to 15 drafts from the request's own text work, and their [trees](#trees) |
+| The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So is `--spec-min-p`; a `--draft-tree-nodes` size is refused with DSpark, whose drafts verify as a chain ([trees](#trees) need the DFlash2 companion; `auto` verifies chains there) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
 | Offloaded-expert options: `--expert-state`, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib`, `--expert-csf`, `--expert-stripe`, `--expert-tail-skip`, `--route-trace` | refused: the experts stay in VRAM |
 | Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `prompt-int8-scores` and `prompt-pv16`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers one fast path of its own (`prompt-int8-scores` with `--kv-dtype int8`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
@@ -295,6 +295,60 @@ seeds, their range in brackets:
   sees the whole context; DFlash2's layers see the last 2,048 positions, as in the reference.
 - So `--spec auto` keeps DSpark, and the DFlash2 companion is for short prompts, named with `--draft-model`. Its gain
   is measured up to about 600 tokens of context and its loss from 11K; nothing between was measured.
+
+## N-gram copies
+
+`--ngram-draft-tokens N` (1 to 15) lets a round verify a copy of earlier text: where a request's last tokens (at least
+`--ngram-min-match`, 4 to 64, default 12) occurred earlier in its prompt or output, the round can verify that
+occurrence's continuation instead of the drafter's block. Verification is DSpark's: a copied token stands only while it
+equals the token the model draws there, so greedy and sampled output stay plain decoding's, token for token. Copies
+work beside DSpark, beside a DFlash2 companion, or alone (`--spec off`); off by default ([n-gram copies](ngram.md)).
+
+```bat
+infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft --ngram-draft-tokens 15
+```
+
+- One request: a round takes as many of the copy's drafts as give the most expected tokens per round time (the
+  acceptance its match length has had, and round times the engine measures for each width), and only when that beats
+  the drafter's round by 5 %; otherwise the round drafts as usual. A copy longer than the drafter's 7 drafts verifies up
+  to 16 columns in one call, captured as a CUDA Graph the first time that width runs.
+- Several requests decoding together: a request takes its copy (at most 7 drafts, the round's group of 8 columns) when
+  the copy's expected tokens beat its drafter block's, and the round's drafts are shared out as the drafter's are.
+  Without a drafter any copy is taken; with a fixed `--draft-tokens K`, copies of at least K.
+- A request with presence or frequency penalties or a token constraint decodes plainly, as with the drafters. A request
+  under a JSON grammar or the reasoning ban copies: each column samples under its own mask.
+- Sources are the request's own prompt and output; there is no archive shared between requests. The index takes about
+  36 bytes a token of the context rounded up to a power of two, in RAM, for each lane (18 MiB a lane at 256K), and
+  only when the option is given; the plan and VRAM are unchanged without it.
+- Refused: `--ngram-draft-tokens auto`, more than 15 drafts, `--ngram-min-match` without copies, the archive and session
+  options, `--ngram-volume`, and copies with `--lossless`. `--ngram-tree-nodes` verifies [trees](#trees) of copies.
+
+## Trees
+
+`--ngram-tree-nodes N` (with `--ngram-draft-tokens`) and `--draft-tree-nodes N` (with `--spec dflash2`; one size, used
+by one-request rounds; `auto` takes 16, the size measured) let a round verify a small tree of alternative drafts
+instead of one chain, opt-in and off by default: the copy and the other places the request's text continued differently (an n-gram tree), or the DFlash2
+draft and its likeliest alternatives (a DFlash2 tree). Each branch verifies on a lane of its own, the request's or one
+of up to two extra lanes past `--max-concurrency` (at most 3 branches, `--draft-tree-paths`, and 9 − `--max-concurrency`,
+so trees need `--max-concurrency 7` or less). The round keeps the longest branch whose tokens equal the ones the model
+draws, so greedy and sampled output stay plain decoding's, token for token. A round takes a tree only where its
+measured round times and acceptance beat the chain's, and on a probe (32 offers after the choice last changed, then
+at doubling intervals up to 1024) the other choice, so both stay measured.
+
+```bat
+infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-model drafter\Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix --draft-tokens auto --ngram-draft-tokens 15 --ngram-tree-nodes 16 --draft-tree-nodes 16
+```
+
+- Cost when on: each extra lane's state (conv rings and windows, ~0.2 GiB with BF16 windows) and two KV pages, shown by
+  `--plan`; a tree round of R branches verifies R times a chain's columns. Without the options nothing is allocated and
+  rounds are unchanged.
+- Measured (2026-12-08, one greedy request): on copy-heavy prompts and prose continuations no tree beat the DFlash2
+  chain, and with `--draft-tree-nodes 16` decode ran within 1 % of the chains (its probes' few trees) with the same text.
+- Rounds of several requests, requests under a grammar or token constraint, and requests with penalties verify chains.
+- Refused: a first `--draft-tree-nodes` entry of 0, and trees with DSpark, `--max-concurrency 8`, `--lossless`,
+  `--dynamic-ablation`, and `bf16p`, `vq2` and `k4v2` KV or `bf16p` windows, where `--draft-tree-nodes auto` instead
+  verifies chains with a startup warning (so the launcher's `--spec auto`, which keeps the bundled DSpark drafter, runs
+  chains with it) ([design](maintainer/tree-verification.md#inkling-2-trees)).
 
 ## Routes and precision
 

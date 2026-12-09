@@ -67,12 +67,12 @@ constexpr std::array kRules = {
     Rule{"--context-cost-presets", kQwen},  // Inkling's prefix cache has no cost model
     // Speculative decoding.
     Rule{"--draft-model", kFlash | kDense | kInkling}, // DFlash2 companions (Flash-Next, Inkling 2), DSpine (dense)
-    Rule{"--draft-tree-nodes", kQwen35},    // Flash-Next verifies neural drafts as chains and refuses it
-    Rule{"--draft-tree-paths", kQwen},      // Flash-Next: its n-gram trees' paths
+    // Qwen4 (Flash-Next and Qwen4-35B-A3B: 16 columns a tree round with the experts in VRAM, 8 offloaded) and Inkling
+    // 2: DFlash2 trees in one-row rounds, their paths at most 3.
+    Rule{"--draft-tree-nodes", kQwen | kInkling},
+    Rule{"--draft-tree-paths", kQwen | kInkling},
     Rule{"--spec-min-p", kQwen},
-    Rule{"--ngram-draft-tokens", kQwen},    // Inkling refuses n-gram drafting
-    Rule{"--ngram-min-match", kQwen},
-    Rule{"--ngram-tree-nodes", kQwen},
+    Rule{"--ngram-tree-nodes", kQwen | kInkling},
     Rule{"--ngram-archive-mib", kQwen35},   // Flash-Next refuses the archive
     Rule{"--ngram-session-mib", kQwen35},
     Rule{"--ngram-native-sessions", kQwen35},

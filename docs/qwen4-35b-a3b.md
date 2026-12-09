@@ -338,6 +338,28 @@ requests as the batch drains, at the seven-lane saving a round (0.6-0.9 ms over 
 and the cost check at one and four requests with 113 slots (eight lanes take 128). The time of every step in one A/B
 against the engine before 2026-12-06 was not measured.
 
+N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2) and their trees (`--ngram-tree-nodes`) run as on
+Qwen3.8-Flash-Next ([n-gram trees](ngram.md#n-gram-trees)); with the experts in VRAM their tree rounds replay CUDA
+Graphs captured at startup, as DFlash2 trees' do. `--draft-tree-nodes N` (with `--spec dflash2`, `N` from
+`draft tokens + 2` to 32) or `auto` lets a one-request round verify a tree of DFlash2 drafts in place of its chain: the
+chain is the tree's main chain, and up to `--draft-tree-paths` (at most 3) branches from the drafter's candidate lattice
+each run as their own row over the request's state, 16 columns together with the routed experts in VRAM (the NVFP4
+artifacts on a 32 GB card) and 8 with them offloaded (the FP8 artifact; uncaptured, and a second branch fits only beside
+a chain of at most 3 drafts, so a fixed `--draft-tokens` above 3 refuses `N` and `auto` verifies chains there). `auto` gives each tree as many tokens as its branches hold in those columns: 15 for the
+7-draft block in VRAM, the tree an `N` of 16 gives, so its plan and rounds are that option's; where trees cannot run
+(`--reproducible`, `--lossless`, `vq2`, `k4v2` or `bf16p` KV, the MTP drafter) it verifies chains with a startup warning,
+where an `N` is refused. A round takes the tree only when the request's learned tree gain and the measured round times
+make it faster than the chain ([DFlash2 trees](maintainer/tree-verification.md#qwen4-dflash2-trees)); rounds of several
+requests verify chains.
+On Dense8 at a 32K context the option plans 34 MiB more VRAM at one lane (`--plan`; 56 MiB at four lanes, measured
+before the plan stopped reserving a node a tree's columns cannot hold, which saved 2 MiB at one lane), and its graph
+allowance grows 20 MiB to 276 MiB for the CUDA Graphs of its tree rounds' 22 shapes, captured at startup (one lane: 54
+MiB less left free, the largest context 423,296 tokens against 426,048; the startup graphs took 102 MiB against the
+chains' 40, inside the allowance); `auto` plans the same bytes as `16`. Without the option the plan and every round are unchanged. On
+copy-heavy prompts and prose continuations (2026-12-08, one greedy request) no tree beat the chain: the option's probes
+verified 4 trees in about 900 rounds, decode 0.35 % slower on the copies with the chain's text, and 5.2 % slower on
+prose, whose greedy text differed from the chain's in 3 of 8 segments, which accepted fewer drafts.
+
 ## Routes and precision
 
 - The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
@@ -538,7 +560,12 @@ becomes `<t seconds><|vision_start|>...<|vision_end|>` inside the template's own
 The artifact renders Qwen's compat chat template, which encodes conversations as the release's reference encoder
 (`encoding_qwen4.py`) does: the same text and ids for every thinking control, preserved reasoning, tools and tool
 results. Reasoning effort maps none to thinking off, minimal and low to low, medium and high to high, and xhigh and max
-to xhigh. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
+to xhigh. The template closes reasoning tightly, `<think>reasoning</think>answer` with no line breaks around the marker
+(the encoder trims both sides), and Infernix reads that close from the template when it loads: a reached thinking budget
+commits Qwen's early-close guidance, or `--thinking-budget-message`, followed by `</think>` alone (a message that ends
+with `</think>`, with or without line breaks around it, has it replaced by the bare marker), and a constrained turn
+(tools or a JSON answer) begins its answer right after the close token, where the Qwen3.5-family models require
+`\n\n`. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
 (`--tolerant-tool-calls on`, this model's default for now) with its normalization and recovery, and with
 `--tolerant-tool-calls off` in its strict all-or-nothing form. Where it reads output differently from the release's
 reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-chat-completions).
@@ -576,7 +603,7 @@ measured perplexity and speed are in [Looped Qwen4-35B-A3B](looped-qwen.md#loope
   start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
   E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
   8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
-- LoRA adapters, tree verification of neural drafts (`--draft-tree-nodes`; the start refuses it) and GGUF imports.
+- LoRA adapters, tree verification of MTP drafts (the start refuses both) and GGUF imports.
 
 ## Performance
 

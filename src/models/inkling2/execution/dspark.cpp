@@ -224,6 +224,19 @@ void Drafter::project(ik::ProjectionArgs& args, cudaStream_t stream) const {
     }
 }
 
+std::vector<ik::LaneRing> Drafter::lane_rings() const {
+    std::vector<ik::LaneRing> out;
+    constexpr std::int32_t row = ik::kDSparkHeadDim * 2; // one position's K (V) of one head, bytes
+    for (const int l : {0, 2}) {
+        for (std::uint16_t* cache : {cache_k_[l], cache_v_[l]}) {
+            out.push_back({reinterpret_cast<std::uint8_t*>(cache), lane_words_[l] * 2,
+                           std::int64_t{ik::kDSparkRing} * row, ik::kDSparkKvHeads, ik::kDSparkRing, row});
+        }
+    }
+    out.push_back({reinterpret_cast<std::uint8_t*>(f_ring_), std::int64_t{kFRing} * kH * 2, 0, 1, kFRing, kH * 2});
+    return out;
+}
+
 void Drafter::append(std::int32_t first, std::int32_t count, cudaStream_t stream) {
     if (count <= 0) { return; }
     if (first < 0 || first + count > forward_.columns() || count > capacity_) {

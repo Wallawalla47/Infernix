@@ -1,6 +1,7 @@
 // Speculative verification-tree Ops: per-row verify inputs, the lattice tree builder (main chain
 // bit-identical to the path walk, best-first priorities and without-replacement draws replayed
-// against a host oracle) and the independent-position builder (the same replay, its main chain
+// against a host oracle; its coupled build under Inkling 2's softcap, side draws against the FP64
+// full-vocabulary noise key) and the independent-position builder (the same replay, its main chain
 // against the host argmax and inverse CDF), the UniVer (transport) builds of both (shape replay,
 // top ranks then one residual draw per node), tree acceptance (exact greedy walk, chain equivalence,
 // recursive rejection output distribution, UniVer's first-token and per-column continuation
@@ -1325,6 +1326,29 @@ using CandidateLaw = std::array<double, kCandidates>;
 // The FP64 law of a node's children (at the row's temperature, or 1 for greedy rows).
 using NodeLaw = std::function<CandidateLaw(int row, const ops::SpeculativeTreeRow& tree, int node)>;
 
+// The full-vocabulary draw's Gumbel noise at (seed, produced position, token), in FP64 from its documented key
+// (sampling.h; test_gumbel_speculation.cpp's oracle): w = (the key's high 32 bits + 0.5) 2^-32 (in FP32, held
+// below 1), g = -log(-log(1 - w)).
+double host_full_noise(std::uint64_t seed, int position, int token) {
+    const auto splitmix = [](std::uint64_t value) {
+        value += 0x9E3779B97F4A7C15ull;
+        value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
+        value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
+        return value ^ (value >> 31);
+    };
+    std::uint64_t key =
+        splitmix(seed ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(position)) * 0xD1B54A32D192ED03ull));
+    key = splitmix(key ^ (static_cast<std::uint64_t>(ops::kSamplePurposeGumbel) << 21) ^
+                   (static_cast<std::uint64_t>(static_cast<std::uint32_t>(token)) * 0x2545F4914F6CDD1Dull));
+    const float w = std::min((static_cast<float>(static_cast<std::uint32_t>(key >> 32)) + 0.5F) * 0x1p-32F,
+                             0x1.fffffep-1F);
+    return -std::log(-std::log1p(-static_cast<double>(w)));
+}
+
+// A coupled build's FP64 edges of a node's children (the softcap applied), which a full-vocabulary row under
+// couple_draws scores as edge / temperature + host_full_noise.
+using NodeEdges = std::function<CandidateLaw(int row, const ops::SpeculativeTreeRow& tree, int node)>;
+
 // A sampled tree row built for UniVer (SpeculativeTreeShape::transport), whose laws do not depend
 // on the node's token (independent positions): the shape is the greedy best-first build in which
 // sibling j of node v takes v's j-th best rank (replayed as check_tree_rows replays priorities, under
@@ -1451,10 +1475,16 @@ int check_transport_row(const std::string& label, const TreeBuildCase& t, const 
 // left that may take a child. With leaf_sides only main-chain nodes take children; a row in
 // bare_rows is a tree row without side columns. With transport, sampled tree rows are checked by
 // check_transport_row instead (and every other row carries no transport marks).
+//
+// With `coupled` (candidate_selector_tree's couple_draws), a sampled full-vocabulary row's side column is its
+// parent's untaken rank of the highest edge / temperature + host_full_noise at the column's produced position
+// (base + its depth), judged where the two best untaken scores differ by more than 1e-4 (at least one column must
+// be), and stores its parent's law.
 int check_tree_rows(const std::string& label, const TreeBuildCase& t, const TreeBuildOutputs& got,
                     const NodeLaw& law_of, bool leaf_sides = false,
                     const std::vector<int>& bare_rows = {}, bool transport = false,
-                    bool independent = true) {
+                    bool independent = true, const NodeEdges* coupled = nullptr) {
+    int coupled_judged = 0;
     const int columns = t.width - 1, kSteps = t.steps, width = t.width, max_paths = t.max_paths;
     int failures      = 0;
     for (int r = 0; r < t.batch; ++r) {
@@ -1570,6 +1600,7 @@ int check_tree_rows(const std::string& label, const TreeBuildCase& t, const Tree
                                    j] ==
                     t.ids[(static_cast<std::size_t>(r) * kSteps + row.depth[c] - 1) * kCandidates +
                           j];
+            const ops::SamplingConfig& config = t.configs[static_cast<std::size_t>(r)];
             if (draw_ok && greedy) {
                 // The best untaken rank (ties either way).
                 double top = 0.0;
@@ -1579,6 +1610,33 @@ int check_tree_rows(const std::string& label, const TreeBuildCase& t, const Tree
                             top, laws[static_cast<std::size_t>(from)][static_cast<std::size_t>(j)]);
                 draw_ok = laws[static_cast<std::size_t>(from)][static_cast<std::size_t>(rank)] >=
                           top * (1.0 - 1e-6);
+            } else if (draw_ok && coupled != nullptr && config.full_vocabulary) {
+                // The untaken rank of the highest coupled score (judged at a clear margin), and the parent's law.
+                const CandidateLaw edges = (*coupled)(r, row, from);
+                const int produced       = t.positions[static_cast<std::size_t>(r)] + row.depth[from] + 1;
+                const std::size_t lattice =
+                    (static_cast<std::size_t>(r) * kSteps + row.depth[from]) * kCandidates;
+                int pick      = -1;
+                double first = -std::numeric_limits<double>::infinity(), second = first;
+                for (int j = 0; j < kCandidates; ++j) {
+                    if ((taken[static_cast<std::size_t>(from)] >> j) & 1U) continue;
+                    const double s = edges[static_cast<std::size_t>(j)] / static_cast<double>(config.temperature) +
+                                     host_full_noise(config.seed, produced, t.ids[lattice + j]);
+                    if (s > first) {
+                        second = first;
+                        first  = s;
+                        pick   = j;
+                    } else if (s > second) {
+                        second = s;
+                    }
+                }
+                if (first - second > 1e-4) {
+                    ++coupled_judged;
+                    draw_ok = rank == pick;
+                }
+                for (int j = 0; j < kCandidates; ++j)
+                    draw_ok = draw_ok && std::fabs(column_q(c, j) - laws[static_cast<std::size_t>(from)]
+                                                                       [static_cast<std::size_t>(j)]) < 1e-4;
             } else if (draw_ok) {
                 // The untaken-restricted inverse CDF of the parent's published law with the
                 // column's counter key; accept either side of a rounding boundary.
@@ -1611,6 +1669,9 @@ int check_tree_rows(const std::string& label, const TreeBuildCase& t, const Tree
             taken[static_cast<std::size_t>(from)] |= 1U << std::max(rank, 0);
             children[static_cast<std::size_t>(from)] += 1;
         }
+    }
+    if (coupled != nullptr) {
+        failures += expect(coupled_judged > 0, label + " judged a coupled side column against the FP64 key oracle");
     }
     return failures;
 }
@@ -1649,8 +1710,13 @@ struct TreeBuildBuffers {
 
 // The builder against the path walk (main chain, bit for bit) and the host replay of
 // check_tree_rows over FP64 lattice laws. With transport the sampled tree rows are UniVer trees:
-// check_transport_row checks their token fill against the laws of their filled tokens.
-int selector_case(int width, int max_paths, bool transport = false) {
+// check_transport_row checks their token fill against the laws of their filled tokens. With
+// `coupled` (Inkling 2's DFlash2 trees) every row sets full_vocabulary and the build runs with
+// Inkling's edge softcap (30, after the correction) and couple_draws, as does its path walk: the
+// main chain is the coupled walk's bit for bit and the sampled rows' side columns are the coupled
+// scores' top untaken ranks (check_tree_rows' `coupled`).
+int selector_case(int width, int max_paths, bool transport = false, bool coupled = false) {
+    constexpr float kSoftcap = 30.0F;
     constexpr int kSteps = 7, batch = 5;
     std::vector<int> ids(static_cast<std::size_t>(kCandidates) * kSteps * batch);
     std::vector<float> unary(ids.size());
@@ -1678,9 +1744,11 @@ int selector_case(int width, int max_paths, bool transport = false) {
     std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch));
     const std::array<float, batch> temperature{1.0F, 0.0F, 0.6F, 1.4F, 1.0F};
     for (int r = 0; r < batch; ++r) {
-        configs[static_cast<std::size_t>(r)].temperature = temperature[static_cast<std::size_t>(r)];
-        configs[static_cast<std::size_t>(r)].seed        = 77U + 13U * static_cast<unsigned>(r);
+        configs[static_cast<std::size_t>(r)].temperature     = temperature[static_cast<std::size_t>(r)];
+        configs[static_cast<std::size_t>(r)].seed            = 77U + 13U * static_cast<unsigned>(r);
+        configs[static_cast<std::size_t>(r)].full_vocabulary = coupled;
     }
+    const float softcap   = coupled ? kSoftcap : 0.0F;
     const auto pred_value = [](int token, int rank) {
         return static_cast<double>(pattern(static_cast<std::uint32_t>(token),
                                            static_cast<std::uint32_t>(rank), 101U, 1.0F / 256.0F));
@@ -1731,7 +1799,7 @@ int selector_case(int width, int max_paths, bool transport = false) {
         Tensor drafts(path_drafts.data(), DType::I32, {kSteps, batch});
         Tensor q(path_q.data(), DType::FP32, {kCandidates, kSteps, batch});
         ops::candidate_selector_path(tids, tunary, thidden, tanchors, tpred, tsucc, tpositions, cfg,
-                                     drafts, q, nullptr, workspace, nullptr);
+                                     drafts, q, nullptr, workspace, nullptr, softcap, coupled);
         cuda_synchronize();
     }
     const auto ref_drafts = read_buffer<int>(path_drafts, static_cast<std::size_t>(kSteps) * batch);
@@ -1758,13 +1826,14 @@ int selector_case(int width, int max_paths, bool transport = false) {
         ops::candidate_selector_tree(tids, tunary, thidden, tanchors, tpred, tsucc, tpositions,
                                      textents, cfg, {width, kSteps, max_paths, transport}, drafts,
                                      column_candidates, q, tree_rows, masks, valid, workspace,
-                                     nullptr);
+                                     nullptr, softcap, coupled);
         cuda_synchronize();
     }
     const TreeBuildOutputs got = out.read();
 
-    const std::string label = std::string(transport ? "transport " : "") + "candidate_selector_tree W=" +
-                              std::to_string(width) + " paths=" + std::to_string(max_paths);
+    const std::string label = std::string(transport ? "transport " : "") + (coupled ? "coupled " : "") +
+                              "candidate_selector_tree W=" + std::to_string(width) + " paths=" +
+                              std::to_string(max_paths);
     int failures            = 0;
     // Main chain: the path walk, bit for bit (a UniVer row's main chain is its token fill).
     for (int r = 0; r < batch; ++r) {
@@ -1783,16 +1852,12 @@ int selector_case(int width, int max_paths, bool transport = false) {
                                        std::to_string(c));
         }
     }
-    // Host laws: the lattice edges recomputed in FP64 from the same operands.
-    const NodeLaw law_of = [&](int r, const ops::SpeculativeTreeRow& row, int node) {
-        const bool greedy = !(temperature[static_cast<std::size_t>(r)] > 0.0F);
-        const double law_temperature =
-            greedy ? 1.0 : static_cast<double>(temperature[static_cast<std::size_t>(r)]);
+    // Host laws: the lattice edges recomputed in FP64 from the same operands (softcapped as the build's).
+    const NodeEdges edges_of = [&](int r, const ops::SpeculativeTreeRow& row, int node) {
         const int token = node == 0 ? anchors[static_cast<std::size_t>(r)]
                                     : got.drafts[static_cast<std::size_t>(r) * columns + node - 1];
         const int step  = row.depth[node];
-        CandidateLaw edge{}, law{};
-        double maximum            = -std::numeric_limits<double>::infinity();
+        CandidateLaw edge{};
         const std::size_t lattice = static_cast<std::size_t>(r) * kSteps + step;
         for (int c = 0; c < kCandidates; ++c) {
             double sum          = unary[lattice * kCandidates + c];
@@ -1801,9 +1866,18 @@ int selector_case(int width, int max_paths, bool transport = false) {
                 sum += pred_value(token, rank) *
                        static_cast<double>(bf16_to_f32(hidden[lattice * kRank + rank])) *
                        succ_value(candidate, rank);
-            edge[static_cast<std::size_t>(c)] = sum;
-            maximum                           = std::max(maximum, sum);
+            edge[static_cast<std::size_t>(c)] = softcap > 0.0F ? softcap * std::tanh(sum / softcap) : sum;
         }
+        return edge;
+    };
+    const NodeLaw law_of = [&](int r, const ops::SpeculativeTreeRow& row, int node) {
+        const bool greedy = !(temperature[static_cast<std::size_t>(r)] > 0.0F);
+        const double law_temperature =
+            greedy ? 1.0 : static_cast<double>(temperature[static_cast<std::size_t>(r)]);
+        const CandidateLaw edge = edges_of(r, row, node);
+        CandidateLaw law{};
+        double maximum = -std::numeric_limits<double>::infinity();
+        for (int c = 0; c < kCandidates; ++c) maximum = std::max(maximum, edge[static_cast<std::size_t>(c)]);
         double total = 0.0;
         for (int c = 0; c < kCandidates; ++c) {
             law[static_cast<std::size_t>(c)] =
@@ -1813,7 +1887,7 @@ int selector_case(int width, int max_paths, bool transport = false) {
         for (auto& value : law) value /= total;
         return law;
     };
-    failures += check_tree_rows(label, t, got, law_of, false, {}, transport, false);
+    failures += check_tree_rows(label, t, got, law_of, false, {}, transport, false, coupled ? &edges_of : nullptr);
     failures += out.verify_guards(label) + ws.verify_guards(label);
     return failures;
 }
@@ -2502,6 +2576,8 @@ INFERNIX_OP_TEST(speculative_tree) {
         failures += selector_case(32, 8);
         failures += selector_case(24, 2);
         failures += selector_case(16, 8, true);
+        failures += selector_case(16, 3, false, true); // Inkling 2's DFlash2 trees: softcap and coupled draws
+        failures += selector_case(12, 2, false, true);
         failures += candidate_tree_case(16, 4);
         failures += candidate_tree_case(32, 8);
         failures += candidate_tree_case(24, 2);

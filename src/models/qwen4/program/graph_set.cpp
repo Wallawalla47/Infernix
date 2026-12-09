@@ -52,6 +52,8 @@ std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
         {"screened decode", screened_graphs_, 1},
         {"verify", verify_graphs_, max_width_},
         {"screened verify", screened_verify_graphs_, max_width_},
+        {"tree", tree_graphs_, max_width_},
+        {"screened tree", screened_tree_graphs_, max_width_},
         {"commit", commit_graphs_, max_width_},
         {"MTP draft", mtp_draft_graphs_, mtp_k_},
         {"sampled MTP draft", mtp_sampled_graphs_, mtp_k_},
@@ -139,6 +141,17 @@ void ProgramImpl::capture_graph_set() {
                 if (mtp_ && dflash2_) {
                     take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)],
                          [&] { drafter_->materialize(dflash2_context_call(batch, W)); });
+                }
+            }
+        }
+        // A tree option's forwards on resident experts (verify_paths): every paths x width its rounds may take.
+        if (!tree_graphs_.empty()) {
+            for (std::int32_t paths = 2; paths <= plan_.tree_paths; ++paths) {
+                for (std::int32_t W = 2; paths * W <= max_width_; ++W) {
+                    take(tree_graph(paths, W, false), [&] { tree_graph_body(paths, W, false); });
+                    if (screened_head_ && paths * W <= ops::kScreenedHeadMaxColumns) {
+                        take(tree_graph(paths, W, true), [&] { tree_graph_body(paths, W, true); });
+                    }
                 }
             }
         }

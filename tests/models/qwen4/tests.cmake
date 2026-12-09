@@ -388,6 +388,14 @@ infernix_add_test(infernix_qwen4_ngram_tree_real_test
   LIBRARIES infernix_engine infernix_model_runtime)
 set_tests_properties(infernix_qwen4_ngram_tree_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
+# Thinking budgets in drafted rounds: a reached budget commits the control (Qwen's guidance or
+# --thinking-budget-message, closed by the template's close) after exactly the budget's model tokens, in plain,
+# MTP, DFlash2, pair, rows and DFlash2 tree rounds.
+infernix_add_test(infernix_qwen4_thinking_budget_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_thinking_budget_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_qwen4_thinking_budget_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
 infernix_add_test(infernix_qwen4_decide_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decide_real.cpp"
   LIBRARIES infernix_engine)

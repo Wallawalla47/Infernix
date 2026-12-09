@@ -30,13 +30,22 @@ This example is not a memory-sizing recommendation.
 | MTP | 1..7 (Qwen3.5/3.6 1..5) | 1..63 | 1..15 |
 | DFlash | 1..15 | 1..63 | 1..15 |
 | DFlash2 | 1..15 | 1..63 | 1..15 |
-| none (Qwen3.8-Flash-Next only) | — | 1..15 | 1..15 |
+| none (Qwen3.8-Flash-Next, Qwen4-35B-A3B) | — | 1..15 | 1..15 |
+| Inkling 2: DSpark, DFlash2 companion or none | 1..7 | 1..15 | 1..15 (a request's copy at most 7) |
 
 Qwen3.8-Flash-Next verifies copy proposals without a neural drafter. Each verified column routes its
 own experts, so wide rounds pay off only at high acceptance (repeated code or text). A one-request
 round takes the copy's first drafts that maximize its expected tokens per round time, both measured
 online by width (EWMAs of the rounds' cycles), when they beat the drafter's round where a copy was
 available by 5 %; widths past the drafter's are captured as CUDA Graphs at their first use.
+
+Inkling 2 Mini chooses the same way at one request (round times measured by width and context, the
+acceptance by match length). With several requests a request takes its copy, at most 7 drafts, when
+its expected tokens beat its drafter block's, and the round shares out its drafts as the drafter's
+rounds do. A copy stands only while it equals the model's own draws, so the output is plain
+decoding's token for token ([N-gram copies](inkling2-mini.md#n-gram-copies)). Inkling has no
+archive and no `auto` window; its n-gram trees verify each path on a lane of its own
+([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)).
 
 ## Automatic window
 
@@ -156,6 +165,11 @@ unchanged (greedy requests emit the model's argmax continuation, sampled ones it
   by expected tokens per measured round time, so a tree costs about as many chains as it has
   paths and is rare on an offloaded artifact; it needs a KV format other than `vq2`, `k4v2` and
   `bf16p`.
+- Inkling 2 Mini: a one-request round verifies each path on a lane of its own (at most 3,
+  `--draft-tree-paths` capped, and 9 − `--max-concurrency`), each path up to 16 columns, when the
+  tree beats the copy by expected tokens per measured round time (and on a probe at doubling intervals);
+  the round keeps the longest path matching the model's draws, so the output is plain decoding's
+  ([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)).
 - A request whose tree rounds have not gained over its copies alone verifies them as chains (Qwen3.5
   family; a tree every 8th eligible round, so a text whose sources start to differ is still seen).
 - Trees need adaptive speculation: startup refuses them with fixed speculation (`--reproducible`, or
