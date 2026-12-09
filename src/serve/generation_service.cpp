@@ -579,6 +579,19 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                 cache_participation, deadline_policy, admitted);
         }
     }
+    // A conversation that ends in a repeated tool step (tool_loop_guard.h): the guarded request instead, which does not
+    // fire again. A token constraint owns every output step, so it is left alone.
+    if (options_.tool_loop_guard && request.token_constraint.empty()) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request)) {
+            PreparedRequest out = prepare_impl(guarded->request, consumer_mode, std::move(observation),
+                                               std::move(is_cancelled), cache_participation, deadline_policy, admitted);
+            out.tool_loop = guarded->loop;
+            // The client's next turn carries the reply but not the note, so an idle prefill of this conversation would
+            // compute a continuation no request reads (everything before the note stays in the prefix cache).
+            out.next_turn.reset();
+            return out;
+        }
+    }
     PreparedRequest prepared;
     prepared.constraint_param               = request.constraint_param;
     prepared.tool_schema_params             = tool_declaration_params(request);
@@ -704,6 +717,12 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     if (!options_.enable_vision && request.media_item_count() != 0) {
         if (std::optional<GenerationRequest> noted = omit_tool_result_media(request)) {
             return count_prompt_tokens(*noted, std::move(is_cancelled));
+        }
+    }
+    // The prompt Messages would run: the guard's note counts (tool_loop_guard.h).
+    if (options_.tool_loop_guard && request.token_constraint.empty()) {
+        if (std::optional<GuardedRequest> guarded = apply_tool_loop_guard(request)) {
+            return count_prompt_tokens(guarded->request, std::move(is_cancelled));
         }
     }
     const bool request_has_media = request.media_item_count() != 0;

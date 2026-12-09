@@ -48,6 +48,8 @@ struct RequestLogContext {
     // the live view's (LiveRequests) first figures before the Engine admits it.
     std::uint32_t prompt_tokens = 0;
     std::chrono::steady_clock::time_point started{};
+    // The tool loop the cross-turn guard fired on (PreparedRequest::tool_loop).
+    ToolLoop tool_loop;
 };
 
 struct RequestLogMetadata {

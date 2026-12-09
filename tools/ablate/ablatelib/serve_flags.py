@@ -66,6 +66,7 @@ RULES: dict[str, Rule] = {
     "--no-thinking-answer-room": Rule(DROP, "every request sets thinking itself"),
     "--thinking-budget-message": Rule(DROP, "every request sets thinking itself"),
     "--reasoning-loop": Rule(DROP, _TRAFFIC),
+    "--tool-loop-guard": Rule(DROP, _TRAFFIC),
     "--end-in-thinking": Rule(DROP, _TRAFFIC),
     "--model-id": Rule(OWNED, "the tool names its own engine"),
     "--any-model-name": Rule(DROP, _TRAFFIC),
