@@ -44,6 +44,7 @@
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "dflash2_drafter.h"
 #include "models/engine_host.h"
+#include "models/qwen4/resident_experts.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -610,9 +611,17 @@ INFERNIX_REAL_TEST(ngram_tree) {
         // two requests at once; sampled.
         std::optional<Arm> neural_tree, neural_never, neural_chain, auto_tree, auto_chain, cost_tree, pair_tree,
             pair_chain, sampled_tree, sampled_chain;
-        // The fixed block of the DFlash2 tree sections (INFERNIX_QWEN4_TREE_DRAFTS, 1-7; offloaded experts form trees
-        // only beside chains of at most 3 drafts).
+        // The fixed block of the DFlash2 tree sections (INFERNIX_QWEN4_TREE_DRAFTS, 1-7). By default 7 (two paths of 8)
+        // with resident experts and 3 (two paths of 4) with offloaded ones, which verify a tree round in at most 8
+        // columns: the Engine refuses a longer fixed block beside --draft-tree-nodes there.
         std::uint32_t tree_drafts = 7;
+        if (with_dflash2) {
+            infernix::EngineOptions plan;
+            plan.artifact_path = artifact;
+            if (ngram != nullptr) { plan.ngram_volume_path = ngram; }
+            plan.max_context = kContext;
+            if (!infernix::test::resident_experts(plan)) { tree_drafts = 3; }
+        }
         if (const char* drafts = std::getenv("INFERNIX_QWEN4_TREE_DRAFTS"); drafts != nullptr && *drafts != '\0') {
             tree_drafts = static_cast<std::uint32_t>(std::stoul(drafts));
             if (tree_drafts < 1 || tree_drafts > 7) {
