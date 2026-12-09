@@ -9,6 +9,7 @@
 #include "models/qwen4/config.h"
 #include "models/qwen4/expert_offload.h"
 #include "models/qwen4/loop.h"
+#include "models/qwen4/lora.h"
 #include "models/ablate/binding.h"
 #include "models/qwen4/weights.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
@@ -115,6 +116,8 @@ public:
     [[nodiscard]] const AblateSidecarBinding* ablate() const noexcept { return ablate_ ? &*ablate_ : nullptr; }
     // LoadOptions::loop_adapter (--loop-adapter, docs/looped-qwen.md): the adapter read at load; null without one.
     [[nodiscard]] const LoopAdapter* loop() const noexcept { return loop_ ? &*loop_ : nullptr; }
+    // LoadOptions::lora (--lora, docs/lora.md): the adapter bound to the stored layers at load; null without one.
+    [[nodiscard]] const LoraBinding* lora() const noexcept { return lora_ ? &*lora_ : nullptr; }
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
@@ -145,6 +148,7 @@ private:
     std::optional<qwen3_5::VisionOverlayAssets> overlay_vision_;
     std::optional<AblateSidecarBinding> ablate_;
     std::optional<LoopAdapter> loop_;
+    std::optional<LoraBinding> lora_;
 };
 
 } // namespace infernix::models::qwen4

@@ -43,6 +43,36 @@ struct HyperConnectionParameters {
     std::optional<LinearParameters> inject;
 };
 
+// One low-rank update of a projection's output (Forward::low_rank): down FP32 [K, R], up FP32 [R, N] (views of
+// Parameters' loop or LoRA storage) and its gate (a loop core visit's pass rows of its tables and the scale; a loop
+// coda visit's or a --lora module's scale alone).
+struct LowRankUpdate {
+    Tensor down, up;
+    ops::LowRankGate gate;
+    // A --lora module on the lossless route (TextConfig::lossless): A's three exact BF16 planes [R, 3 K]
+    // (ops::lossless_lora_split3) in place of `down` (empty then), read by ops::lossless_lora_shrink; `up` holds B as
+    // ever (FP32, each value exactly split).
+    const void* down3 = nullptr;
+};
+
+// The low-rank updates of one layer's projections by site: a loop visit's (LoopSite: a later pass's core visit or, with
+// two or more passes, a coda visit) or a --lora adapter's stored layer's (Parameters::prepare_lora). Targets that share
+// a down share its rank rows: `query` adds to the query parent's rows and `query_gate` to the gate parent's (q_proj's
+// update), `index_query` and `index_key` to the QSA indexer's two parts (index_qk_proj's, --lora only). `router` adds
+// to the experts' FP32 logits (a loop's only), `shared_score` to the shared expert's FP32 score (--lora only).
+struct LowRankUpdates {
+    std::optional<LowRankUpdate> gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out;
+    std::optional<LowRankUpdate> query, query_gate, key, value, index_query, index_key, output;
+    std::optional<LowRankUpdate> router, shared_score, shared_gate, shared_up, shared_down;
+
+    [[nodiscard]] bool gdn_input() const noexcept { return gdn_qkv || gdn_z || gdn_a || gdn_b; }
+    [[nodiscard]] bool attention_input() const noexcept {
+        return query || query_gate || key || value || index_query || index_key;
+    }
+    [[nodiscard]] bool shared() const noexcept { return shared_gate || shared_up || shared_down; }
+    [[nodiscard]] bool routing() const noexcept { return router || shared_score; }
+};
+
 struct AttentionParameters {
     // [q | gate | k | v | index q | index k, H] in one parent; or, when the converter stores the index
     // projections in another format (the FP8 dense projections of recipe C beside its BF16 indexer),
@@ -54,6 +84,9 @@ struct AttentionParameters {
     std::optional<LinearParameters> prompt_projection;
     Tensor query_norm, key_norm, index_query_norm, index_key_norm;
     LinearParameters output;
+    // --lora: the stored layer's updates of q_proj, k_proj, v_proj, index_qk_proj and o_proj (Parameters::lora_layers_);
+    // null without an adapter there. Every call of the layer takes them (a loop's every visit of it).
+    const LowRankUpdates* lora = nullptr;
 };
 
 struct GdnParameters {
@@ -63,6 +96,8 @@ struct GdnParameters {
     Tensor convolution;          // BF16 [C, K]
     Tensor norm;                 // BF16 [value head dim]
     LinearParameters output;
+    // --lora: the stored layer's updates of in_proj_qkv, in_proj_z, in_proj_a, in_proj_b and out_proj; null without.
+    const LowRankUpdates* lora = nullptr;
 };
 
 struct MoeParameters {
@@ -95,6 +130,9 @@ struct MoeParameters {
     // (TextConfig::design_reference) adds a W4A4 bank's input scales in input_*. [E + 1] with shared_bank.
     const ops::offloaded_moe::ExpertScales* lossless_scales = nullptr;
     ops::offloaded_moe::LosslessExpertDesign lossless_design = ops::offloaded_moe::LosslessExpertDesign::kNone;
+    // --lora: the stored layer's updates of the shared expert (gate_proj, up_proj, down_proj) and its score
+    // (shared_expert_gate); null without.
+    const LowRankUpdates* lora = nullptr;
 };
 
 struct PleParameters {
@@ -160,24 +198,6 @@ struct LoopStackMixerParameters {
     ops::LoopGateRow kappa, gamma;
 };
 
-// One low-rank update of a projection at a visit: down FP32 [K, R], up FP32 [R, N] (views of Parameters' loop storage)
-// and the visit's gate (a core visit's pass rows of its tables and the scale, a coda visit's scale alone).
-struct LoopLowRank {
-    Tensor down, up;
-    ops::LowRankGate gate;
-};
-
-// A visit's low-rank updates by site (LoopSite): a later pass's core visit or, with two or more passes, a coda visit.
-// `query` adds to the query parent's rows and `query_gate` to the gate parent's, from the same down (q_proj's update).
-struct LoopVisitUpdates {
-    std::optional<LoopLowRank> gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out;
-    std::optional<LoopLowRank> query, query_gate, key, value, output;
-    std::optional<LoopLowRank> router, shared_gate, shared_up, shared_down;
-
-    [[nodiscard]] bool gdn_input() const noexcept { return gdn_qkv || gdn_z || gdn_a || gdn_b; }
-    [[nodiscard]] bool shared() const noexcept { return shared_gate || shared_up || shared_down; }
-};
-
 // The loop's steps around one visit (Forward::loop_before), in order, before the visit's layer:
 // - `anchor` (pass 0's first core visit): the residual is kept as the anchor;
 // - `entry` (a later pass's first core visit): the residual, the previous pass's output, is kept as `previous` and
@@ -189,7 +209,7 @@ struct LoopVisitParameters {
     std::optional<LoopStackEntryParameters> entry;
     std::optional<LoopStackMixerParameters> mixer;
     // The visit's own layer's low-rank updates (Forward::updates_), none on pass 0 and at one pass.
-    std::optional<LoopVisitUpdates> updates;
+    std::optional<LowRankUpdates> updates;
 
     [[nodiscard]] bool acts() const noexcept { return anchor || entry || mixer; }
 };
@@ -251,6 +271,8 @@ public:
     }
     // The device bytes beside the weights' arena the sidecar's direction takes (MemorySummary::adapter_bytes).
     [[nodiscard]] std::uint64_t ablate_bytes() const noexcept { return ablate ? ablate->direction.bytes : 0; }
+    // The device bytes beside the weights' arena a --lora adapter's factors take (LoraBinding::device_bytes).
+    [[nodiscard]] std::uint64_t lora_bytes() const noexcept { return lora_storage_.bytes; }
 
 private:
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.
@@ -264,7 +286,12 @@ private:
     DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
     DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
     DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
+    // --lora: the adapter's FP32 factors (LoraBinding::device_bytes' layout) and each stored layer's updates, which
+    // the layers' mixer and MoE parameters point to (their `lora`). Sized once (the pointers stay valid).
+    DeviceBuffer lora_storage_;
+    std::vector<LowRankUpdates> lora_layers_;
 
+    void prepare_lora();
     void prepare_loop();
 };
 

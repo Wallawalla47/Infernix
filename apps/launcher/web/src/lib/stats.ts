@@ -78,6 +78,7 @@ export function deriveStatsRow(rows: readonly MetricsRequestRow[]): StatsRow {
     decode_s: decodeSeconds,
     decode_tok_s: rate(decodeTokens, decodeSeconds),
     batch: null,
+    rounds: null,
     drafted,
     accepted,
     acceptance: ratio(accepted, drafted),

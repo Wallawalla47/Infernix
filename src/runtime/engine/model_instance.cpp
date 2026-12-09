@@ -83,19 +83,12 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.loop_prompt_split && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-prompt-split needs a loop adapter (--loop-adapter)");
     }
-    if (!options.lora_path.empty()) {
-        if (architecture == models::Architecture::Qwen4) {
-            throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
-                                        " is refused: Qwen3.8-Flash-Next is a mixture-of-experts model, and Infernix "
-                                        "applies LoRA adapters to the dense Qwen3.5-family models (the 27B) and "
-                                        "Inkling 2 only");
-        }
-        if (offloaded_experts) {
-            throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
-                                        " is refused: this artifact is a mixture-of-experts model (its experts are "
-                                        "offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family "
-                                        "models (the 27B) and Inkling 2 only");
-        }
+    // The Qwen4 family's loader binds the adapter (Qwen4-35B-A3B's; it refuses Qwen3.8-Flash-Next by name).
+    if (!options.lora_path.empty() && offloaded_experts) {
+        throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
+                                    " is refused: this artifact is a mixture-of-experts model (its experts are "
+                                    "offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family "
+                                    "models (the 27B), Qwen4-35B-A3B and Inkling 2 only");
     }
     // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
     // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.

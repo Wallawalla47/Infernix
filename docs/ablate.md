@@ -296,7 +296,7 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
   ([Dynamic ablation](#dynamic-ablation)).
 - The drafters (MTP, DFlash, DFlash2, Inkling 2's DSpark, n-gram) are not cut: they propose and the cut model verifies,
   so the output is the cut model's. A cut that moves the model's choices lowers the acceptance rate.
-- With `--lora` (the Qwen3.5 dense models and Inkling 2) both apply: the adapter's term is part of each lane's write
+- With `--lora` (the Qwen3.5 dense models, Qwen4-35B-A3B and Inkling 2) both apply: the adapter's term is part of each lane's write
   the cut acts on.
 - The saved prefix cache (`--prefix-cache-file`) belongs to the artifact and the sidecar: a cache saved without the
   sidecar, or with another (or a changed one), is not reused.

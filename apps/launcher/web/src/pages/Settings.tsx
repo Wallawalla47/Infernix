@@ -798,7 +798,16 @@ export function SettingsPage() {
                 <FieldRow label="Computer" help={system.os}>
                   <span className="text-xs">{system.hostname}</span>
                 </FieldRow>
-                <FieldRow label="CPU temperature source" help="HWiNFO or Core Temp, when running, give the CPU package sensor.">
+                <FieldRow
+                  label="CPU temperature source"
+                  help={
+                    system.cpu_temp_note === "hwinfo-sharing-off"
+                      ? "HWiNFO is running with Shared Memory Support off: turn it on in HWiNFO's Settings (the free version turns it off after 12 hours) to give the CPU package sensor."
+                      : system.cpu_temp_note === "fixed-zone"
+                        ? "Windows' thermal zone reads one fixed value (a firmware placeholder), so it is not shown. HWiNFO (Shared Memory Support on) or Core Temp, when running, give the CPU package sensor."
+                        : "HWiNFO (Shared Memory Support on) or Core Temp, when running, give the CPU package sensor."
+                  }
+                >
                   <span className="text-xs">{system.cpu_temp_source ? CPU_TEMP_SOURCES[system.cpu_temp_source] : "None available"}</span>
                 </FieldRow>
                 <FieldRow label="GPUs" help={system.driver_version ? `NVIDIA driver ${system.driver_version}` : "No NVIDIA driver found"}>

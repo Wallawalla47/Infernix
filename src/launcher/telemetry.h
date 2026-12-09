@@ -52,6 +52,9 @@ struct SystemReading {
     double cpu_usage = 0.0;
     std::optional<double> cpu_temp_c;
     std::optional<std::string> cpu_temp_source;
+    // Why a better CPU sensor is missing: "hwinfo-sharing-off" (HWiNFO runs without Shared Memory Support) or
+    // "fixed-zone" (Windows' thermal zones have read one fixed value, a placeholder rather than a sensor).
+    std::optional<std::string> cpu_temp_note;
     std::uint64_t ram_total     = 0;
     std::uint64_t ram_available = 0;
     std::vector<GpuReading> gpus;
@@ -81,6 +84,8 @@ struct SystemFacts {
     std::optional<bool> inference_gpu_display;
     std::optional<std::string> driver_version;
     std::optional<std::string> cpu_temp_source;
+    // The latest reading's SystemReading::cpu_temp_note.
+    std::optional<std::string> cpu_temp_note;
 };
 
 [[nodiscard]] Json to_json(const SystemFacts& facts);

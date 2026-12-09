@@ -645,9 +645,12 @@ export interface StatsRow {
   decode_s: number;
   decode_tok_s: number | null;
   batch: number | null;
+  /** The model drafter's drafted rounds (absent from servers before it, and from rows derived here). */
+  rounds?: number | null;
   drafted: number;
   accepted: number;
   acceptance: number | null;
+  /** Accepted drafts a drafted round; the token the model itself adds each round is not counted. */
   accepted_per_round: number | null;
   ngram_drafted: number;
   ngram_accepted: number;
@@ -869,12 +872,17 @@ export interface GpuSample {
  * reports every other statistic, with temp_c null. */
 export type CpuTempSource = "hwinfo" | "coretemp" | "thermal-zone" | "hwmon";
 
+/** Why a better CPU sensor is missing: HWiNFO runs with Shared Memory Support off, or Windows'
+ * thermal zones have read one fixed value since the launcher started (a placeholder, not shown). */
+export type CpuTempNote = "hwinfo-sharing-off" | "fixed-zone";
+
 export interface SystemSample {
   t: UnixMs;
   /** temp_source: "hwinfo" (HWiNFO shared memory, CPU package) | "coretemp" (Core Temp shared
-   * memory, CPU package) | "thermal-zone" (Windows ACPI thermal zone: a motherboard sensor, not the
-   * CPU package) | "hwmon" (Linux) | null (no sensor; temp_c is null too). */
-  cpu: { usage: number; temp_c: number | null; temp_source: CpuTempSource | null };
+   * memory, CPU package) | "thermal-zone" (a Windows ACPI thermal zone whose reading has moved: a
+   * motherboard sensor, not the CPU package) | "hwmon" (Linux) | null (no sensor; temp_c is null too).
+   * temp_note: see CpuTempNote. */
+  cpu: { usage: number; temp_c: number | null; temp_source: CpuTempSource | null; temp_note: CpuTempNote | null };
   ram: { total: number; used: number; available: number };
   /** Empty without an NVIDIA driver (NVML); any field NVML cannot read is null. */
   gpus: GpuSample[];
@@ -894,6 +902,8 @@ export interface SystemInfo {
   /** "hwinfo" | "coretemp" | "thermal-zone" | "hwmon" | null: where the CPU temperature comes
    * from (see SystemSample.cpu.temp_source). */
   cpu_temp_source: CpuTempSource | null;
+  /** The latest sample's cpu.temp_note. */
+  cpu_temp_note: CpuTempNote | null;
 }
 
 export interface TelemetryHistory {

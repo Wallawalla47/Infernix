@@ -62,6 +62,12 @@ infernix_add_test(infernix_qwen4_loop_adapter_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_adapter.cpp"
   LIBRARIES infernix_model_loading infernix::json)
 
+# --lora on Qwen4-35B-A3B: a PEFT adapter's modules bound to the text configuration, q_proj's row order, the device
+# bytes a plan counts on both routes, and every refusal (host only, synthetic adapters).
+infernix_add_test(infernix_qwen4_lora_binding_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_binding.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+
 infernix_add_test(infernix_qwen4_ngram_hash_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash.cpp"
   LIBRARIES infernix_model_loading
@@ -309,6 +315,20 @@ infernix_add_real_case(infernix_qwen4_dynamic_ablation_real_test
   SOLO
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_ablation_real.cpp"
   LIBRARIES infernix_engine infernix::json)
+
+# --lora on Qwen4-35B-A3B (docs/lora.md), synthetic adapters on every adapted module kind and layer: a zero adapter keeps
+# the plain bits (reproducible and lossless scoring, reproducible generation); each fast route's effect of an adapter
+# (at full depth, and of each module alone on the last two layers) follows the lossless route's exact adapter path;
+# eight lanes give each prompt's outcome alone; DFlash2, --ablate,
+# --dynamic-ablation and --loop-adapter (INFERNIX_QWEN4_LOOP_ADAPTER) beside the adapter keep their references.
+infernix_add_real_case(infernix_qwen4_lora_real_test
+  FAMILY qwen4
+  SOLO
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_real.cpp"
+  LIBRARIES infernix_engine infernix::json)
+# Its scoring window is the perplexity corpus's first WikiText stream (eval/corpora/perplexity-1m).
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/test_lora_real.cpp" PROPERTIES
+  COMPILE_DEFINITIONS "INFERNIX_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
 
 # Startup capture (candidates §23 NU-04; tests turn it off through testing::set_startup_capture): the graph set captured at startup against
 # capture at first use, plain, MTP and DFlash2 (INFERNIX_QWEN4_DFLASH2): reproducible-route ids equal, and no graph

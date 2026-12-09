@@ -90,9 +90,16 @@ export function InferenceStats({ className }: { className?: string }) {
       cell: (row) => drafting(row, formatRatio(row.acceptance)),
     });
     if (stats.exact) {
+      if (session.rounds != null) {
+        rows.push({
+          label: "Drafted per round",
+          hint: `Draft tokens a model-drafted round verified; requests that decode together draft fewer each; "no drafts" when none of these requests' rounds drafted`,
+          cell: (row) => drafting(row, row.rounds ? fixed(row.drafted / row.rounds) : "—"),
+        });
+      }
       rows.push({
         label: "Accepted per round",
-        hint: `Accepted draft tokens per model-drafted round; "no drafts" when none of these requests' rounds drafted`,
+        hint: `Accepted draft tokens per model-drafted round, not counting the token the model adds itself each round; "no drafts" when none of these requests' rounds drafted`,
         cell: (row) => drafting(row, fixed(row.accepted_per_round)),
       });
     }

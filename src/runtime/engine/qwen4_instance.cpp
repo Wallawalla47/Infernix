@@ -789,16 +789,18 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // --a8-activations or --expert-a4-activations: 205 MiB on Qwen4-35B-A3B).
     const std::uint64_t prompt_q8 = plan.prompt_q8_bytes();
     const std::uint64_t dense     = plan.device_bytes() + prompt_q8;
-    // --ablate: the sidecar's direction; --loop-adapter: the loop's FP32 operands; both beside the dense weights (the
-    // Parameters allocate them before the frames).
+    // --ablate: the sidecar's direction; --lora: the adapter's FP32 factors; --loop-adapter: the loop's FP32 operands; all
+    // beside the dense weights (the Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
+                                  (plan.lora() != nullptr ? plan.lora()->device_bytes() : 0) +
                                   (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
     // The same as the load and the Parameters allocate them, each apart (start_device_bytes): the weights' arena, packed
-    // block and companion arena, the prompt copies, the sidecar's direction, the loop's operands and its shared expert's
-    // planes.
+    // block and companion arena, the prompt copies, the sidecar's direction, the LoRA's factors, the loop's operands and
+    // its shared expert's planes.
     std::vector<std::uint64_t> beside = plan.device_allocations();
     beside.push_back(prompt_q8);
     if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
+    if (plan.lora() != nullptr) { beside.push_back(plan.lora()->device_bytes()); }
     if (const auto* loop = plan.loop()) {
         beside.push_back(loop->device_bytes() - loop->shared_split_bytes);
         beside.push_back(loop->shared_split_bytes);
@@ -1510,6 +1512,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
     if (const auto* loop = instance->model->loop()) {
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+    }
+    if (const auto* lora = instance->model->lora()) {
+        summary.lora_adapter = lora->source().string() + ": " + lora->describe();
     }
     summary.load_seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     summary.weights_reused       = reused;

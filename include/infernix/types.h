@@ -2338,7 +2338,8 @@ struct MemoryUsage {
         std::uint64_t prefix         = 0; // the prefix cache's Host tier
         std::uint64_t prefix_used    = 0; // of it, slabs holding entries
         std::uint64_t weights        = 0; // weights kept in RAM (pinned mirrors and escapes, the embedding, a vision tower)
-        std::uint64_t ngram          = 0; // Qwen3.8-Flash-Next's n-gram table in RAM, or its row cache
+        std::uint64_t ngram          = 0; // the Qwen4 family's n-gram table in RAM, or its row cache
+        std::uint64_t ngram_used     = 0; // of it, the rows it holds (all of a table in RAM; a row cache's filled slots)
         std::uint64_t ngram_archive  = 0; // the n-gram drafter's conversation archive (--ngram-archive-mib)
         std::uint64_t staging        = 0; // pinned staging buffers
     } host;
@@ -2347,6 +2348,9 @@ struct MemoryUsage {
         std::uint64_t prefix_used    = 0;
         std::uint64_t experts        = 0; // expert records read from the artifact on use (not in RAM)
         std::uint64_t expert_records = 0;
+        // The n-gram table's rows read from its volume on use (--ngram-residency volume): the table less the rows its
+        // RAM row cache holds. 0 when the table is in RAM.
+        std::uint64_t ngram = 0;
     } ssd;
     std::uint64_t vram_headroom = 0; // device memory the Engine keeps free for the display and other programs
 };

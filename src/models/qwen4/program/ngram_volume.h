@@ -14,6 +14,7 @@
 #include "core/read_only_file.h"
 #include "models/qwen4/config.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -78,6 +79,11 @@ public:
     [[nodiscard]] static std::uint64_t cache_bytes(const NgramTableConfig& table) noexcept {
         return (std::uint64_t{1} << kCacheBits) * table.row_bytes;
     }
+    // The table's rows in RAM: every row of a resident table, else the row cache's filled slots (a slot, once filled,
+    // stays filled). Any thread may read it while another reads rows.
+    [[nodiscard]] std::uint64_t rows_in_ram() const noexcept {
+        return resident_ ? table_.rows : cached_rows_.load(std::memory_order_relaxed);
+    }
 
 private:
     static constexpr unsigned kCacheBits  = 20; // 2^20 rows, ~170 MB with 160-byte rows
@@ -104,6 +110,12 @@ private:
     mutable std::byte* parallel_ring_ = nullptr;
     mutable std::vector<std::uint32_t> tags_; // row id per cache slot, UINT32_MAX when empty
     mutable std::vector<std::byte> cache_;    // row codes per slot
+    mutable std::atomic<std::uint64_t> cached_rows_{0}; // slots of tags_ that hold a row
+    // Records `row` in `slot` (the cache's one writer: read_rows).
+    void fill_slot(std::size_t slot, std::uint32_t row) const noexcept {
+        if (tags_[slot] == 0xFFFFFFFFU) { cached_rows_.fetch_add(1, std::memory_order_relaxed); }
+        tags_[slot] = row;
+    }
     // One call's misses as (block << 32 | output index), sorted so each block's rows are adjacent;
     // the distinct blocks' offsets and where each block's misses begin.
     mutable std::vector<std::uint64_t> misses_;

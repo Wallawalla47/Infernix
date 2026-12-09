@@ -16,6 +16,7 @@
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/lossless_linear.h"
+#include "infernix/ops/lossless_lora.h"
 #include "infernix/ops/lossless_ops.h"
 #include "infernix/ops/lossless_quantize.h"
 #include "infernix/ops/rows.h"
@@ -137,6 +138,31 @@ void Forward::lossless_project_shared(const Tensor& x, std::span<const LosslessP
     }
 }
 
+void Forward::lossless_lora(const Tensor& x, std::span<const LosslessLoraTarget> targets) {
+    const cudaStream_t s = device_.stream;
+    std::vector<bool> done(targets.size(), false);
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (done[i] || targets[i].update == nullptr || !targets[i].update->has_value()) { continue; }
+        const LowRankUpdate& first = **targets[i].update;
+        if (first.down3 == nullptr) { throw std::logic_error("Qwen4 lossless: a --lora update without its planes"); }
+        // One u for every target of this down (q_proj's query and gate parts), in its own scope.
+        auto scope           = work_.scope();
+        const std::int32_t R = first.up.ne[0];
+        Tensor u             = work_.alloc(DType::FP32, {R, x.ne[1]});
+        ops::lossless_lora_shrink(x, first.down3, R, u, work_, s);
+        for (std::size_t j = i; j < targets.size(); ++j) {
+            if (done[j] || targets[j].update == nullptr || !targets[j].update->has_value() ||
+                (*targets[j].update)->down3 != first.down3) {
+                continue;
+            }
+            done[j]                     = true;
+            const LowRankUpdate& update = **targets[j].update;
+            ops::lossless_lora_add(*targets[j].destination, 0, static_cast<const float*>(update.up.data),
+                                   update.up.ne[1], R, u, 0, update.gate.scale, work_, s);
+        }
+    }
+}
+
 Tensor Forward::lossless_mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
@@ -199,6 +225,11 @@ Tensor Forward::lossless_gdn(const GdnParameters& p, const Tensor& x, std::uint3
     const LosslessPart gdn_parts[] = {{&p.projection, nullptr, 0, C, &qkv, 0}, {&p.projection, nullptr, C, VW, &z, 0},
                                       {&p.control, nullptr, 0, NV, &a, 0}, {&p.control, nullptr, NV, NV, &b, 0}};
     lossless_project_shared(x, gdn_parts);
+    if (p.lora != nullptr) {
+        const LosslessLoraTarget targets[] = {
+            {&p.lora->gdn_qkv, &qkv}, {&p.lora->gdn_z, &z}, {&p.lora->gdn_a, &a}, {&p.lora->gdn_b, &b}};
+        lossless_lora(x, targets);
+    }
     Tensor gate = work_.alloc(DType::FP32, {NV, T}), beta = work_.alloc(DType::BF16, {NV, T});
     ops::lossless_gdn_gates(a, b, p.a_log, p.dt_bias, gate, beta, s, g.a_direct);
     Tensor conv = work_.alloc(DType::BF16, {C, T});
@@ -219,6 +250,10 @@ Tensor Forward::lossless_gdn(const GdnParameters& p, const Tensor& x, std::uint3
     ops::lossless_rmsnorm_gated(rows, gates, p.norm, config_.rms_norm_eps, out_rows, s,
                                 g.output_gate == GateActivation::Sigmoid);
     lossless_project(normed, p.output, 0, H, y, 0);
+    if (p.lora != nullptr) {
+        const LosslessLoraTarget targets[] = {{&p.lora->gdn_out, &y}};
+        lossless_lora(normed, targets);
+    }
     return y;
 }
 
@@ -247,6 +282,12 @@ Tensor Forward::lossless_attention_block(const AttentionParameters& p, const Ten
                                       {&index, nullptr, index_row, IH * ID, &iqf, 0},
                                       {&index, nullptr, index_row + IH * ID, ID, &ik, 0}};
         lossless_project_shared(x, parts);
+        if (p.lora != nullptr) {
+            const LosslessLoraTarget targets[] = {{&p.lora->query, &qf},        {&p.lora->query_gate, &gate},
+                                                  {&p.lora->key, &kf},          {&p.lora->value, &vf},
+                                                  {&p.lora->index_query, &iqf}, {&p.lora->index_key, &ik}};
+            lossless_lora(x, targets);
+        }
     }
     // q_norm, k_norm and the index query's norm per head; RoPE at the call's positions.
     Tensor qn = work_.alloc(DType::BF16, {D, heads, T}), kn = work_.alloc(DType::BF16, {D, kv_heads, T});
@@ -272,6 +313,10 @@ Tensor Forward::lossless_attention_block(const AttentionParameters& p, const Ten
         Tensor gated = work_.alloc(DType::BF16, {QW, T});
         ops::lossless_sigmoid_mul(out.view({QW, T}), gate, gated, s);
         lossless_project(gated, p.output, 0, H, y, 0);
+        if (p.lora != nullptr) {
+            const LosslessLoraTarget targets[] = {{&p.lora->output, &y}};
+            lossless_lora(gated, targets);
+        }
         return y;
     }
     // The indexer: pooled block keys (normed, rotated at their first token's position), each query's
@@ -322,6 +367,10 @@ Tensor Forward::lossless_attention_block(const AttentionParameters& p, const Ten
     Tensor gated = work_.alloc(DType::BF16, {QW, T});
     ops::lossless_sigmoid_mul(out.view({QW, T}), gate, gated, s);
     lossless_project(gated, p.output, 0, H, y, 0);
+    if (p.lora != nullptr) {
+        const LosslessLoraTarget targets[] = {{&p.lora->output, &y}};
+        lossless_lora(gated, targets);
+    }
     return y;
 }
 
@@ -428,6 +477,14 @@ Tensor Forward::lossless_moe(const MoeParameters& p, const Tensor& x, std::uint3
                                           {&p.shared_gate_up, nullptr, I, I, &up, 0}};
             lossless_project_shared(x, parts);
         }
+        // A --lora adapter's updates of the shared expert's gate and up and of its gate's logit (bind_lora refuses the
+        // router's and a shared expert bank's).
+        if (p.lora != nullptr) {
+            const LosslessLoraTarget targets[] = {{&p.lora->shared_score, &shared_logit},
+                                                  {&p.lora->shared_gate, &gate},
+                                                  {&p.lora->shared_up, &up}};
+            lossless_lora(x, targets);
+        }
     }
     ops::MoeRouting routing{work_.alloc(DType::I32, {K, T}), work_.alloc(DType::FP32, {K, T}),
                             work_.alloc(DType::FP32, {T})};
@@ -465,6 +522,10 @@ Tensor Forward::lossless_moe(const MoeParameters& p, const Tensor& x, std::uint3
         ops::lossless_silu_mul(gate, up, product, s);
         shared = work_.alloc(DType::BF16, {H, T});
         lossless_project(product, p.shared_down, 0, H, shared, 0);
+        if (p.lora != nullptr) {
+            const LosslessLoraTarget targets[] = {{&p.lora->shared_down, &shared}};
+            lossless_lora(product, targets);
+        }
     }
     // y = bf16(sum over the experts in ascending id of bf16(y_e w_e), then + the gated shared output).
     const Tensor routed = shared_job ? outputs.slice(1, 0, K * T) : outputs;
@@ -582,7 +643,19 @@ std::size_t Forward::lossless_workspace_bytes(const TextConfig& c, std::int32_t 
                                                              ops::offloaded_moe::ExpertActivation::kA16,
                                                              ops::offloaded_moe::WideA16::kLossless) +
                             std::size_t(c.moe.shared_intermediate) * t * bf * 3 + h * t * bf;
-    const std::size_t layer = S * t * bf + std::max({ple, mix + std::max({gdn, attn, cached}), mix + moe});
+    // A --lora adapter's term (Forward::lossless_lora): u and the shrink's and the add's workspaces at the widest input
+    // and the tallest output.
+    std::size_t lora = 0;
+    if (c.lora_rank != 0) {
+        const auto R    = static_cast<std::int32_t>(c.lora_rank);
+        const auto kmax = dim(std::max({h, std::size_t(c.gdn.value_width()), std::size_t(c.attention.query_width()),
+                                        std::size_t(c.moe.shared_intermediate)}));
+        const auto rows = dim(std::max({h, std::size_t(c.gdn.conv_channels()), std::size_t(c.attention.query_width()),
+                                        std::size_t(c.moe.shared_intermediate)}));
+        lora = (std::size_t(R) * t * 4 + 255) / 256 * 256 + ops::lossless_lora_shrink_workspace_bytes(R, kmax, dim(t)) +
+               ops::lossless_lora_add_workspace_bytes(rows, R, dim(t));
+    }
+    const std::size_t layer = S * t * bf + std::max({ple, mix + std::max({gdn, attn, cached}), mix + moe}) + lora;
     const std::size_t head  = mix + std::size_t(c.vocab_size) * 4; // per scored column, inside the score tiles
     return w * t * bf + std::max(layer, head) + projection + (256ULL << 20);
 }

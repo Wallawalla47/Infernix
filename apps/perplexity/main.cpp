@@ -104,7 +104,7 @@ std::string usage_text() {
            "        (Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next: a loop adapter applied at runtime, with\n"
            "        LoopCD-Hidden of weight X on its last pass; D scores at a shallower depth than the N passes\n"
            "        allocated, Qwen3.8-27B only; docs/looped-qwen.md)\n"
-           "       [--lora PATH] (Qwen3.5 dense, Inkling 2: a LoRA adapter applied at runtime, a Hugging Face PEFT\n"
+           "       [--lora PATH] (Qwen3.5 dense, Qwen4-35B-A3B, Inkling 2: a LoRA adapter applied at runtime, a Hugging Face PEFT\n"
            "        adapter directory or its adapter_model.safetensors with adapter_config.json beside it)\n"
            "       [--ablate FILE] (an ablation sidecar applied at runtime, every model: its\n"
            "        .safetensors file)\n"

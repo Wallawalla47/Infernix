@@ -1,4 +1,5 @@
-// The Discover page's LoRA adapters: the Hugging Face PEFT adapters of a dense 27B base model that
+// The Discover page's LoRA adapters: the Hugging Face PEFT adapters of a base model (a dense 27B, Qwen4-35B-A3B,
+// Inkling 2 Mini) that
 // `--lora` reads (adapter_config.json and adapter_model.safetensors at the repository's root),
 // Harness Hub's first. The launcher asks the Hub (GET /launcher/api/hf/adapters), so a Hugging Face
 // token in Settings reaches gated adapters.
@@ -21,10 +22,11 @@ import { formatCount } from "@/lib/format";
 import { useLibrary } from "@/lib/hooks";
 import { repoName } from "@/pages/discover/DownloadDialog";
 
-/** The base models whose adapters --lora applies: the dense 27Bs the catalog offers, and Inkling 2 Mini. */
+/** The base models whose adapters --lora applies: the dense 27Bs the catalog offers, Qwen4-35B-A3B and Inkling 2 Mini. */
 const BASES = [
   { repo: "Qwen/Qwen3.8-27B", label: "Qwen3.8-27B" },
   { repo: "Qwen/Qwen3.6-27B", label: "Qwen3.6-27B" },
+  { repo: "Qwen/Qwen4-35B-A3B", label: "Qwen4-35B-A3B" },
   { repo: "thinkingmachines/Inkling-2-Mini", label: "Inkling 2 Mini" },
 ] as const;
 

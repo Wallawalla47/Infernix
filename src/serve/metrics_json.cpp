@@ -86,7 +86,8 @@ Json memory_json(const MetricsJsonSnapshot& s) {
              m.host.expert_records != 0 ? std::optional<std::uint64_t>(m.host.expert_records) : std::nullopt);
     add_part(host_parts, "prefix_cache", m.host.prefix, m.host.prefix_used);
     add_part(host_parts, "weights", m.host.weights);
-    add_part(host_parts, "ngram", m.host.ngram);
+    add_part(host_parts, "ngram", m.host.ngram,
+             m.host.ngram != 0 ? std::optional<std::uint64_t>(m.host.ngram_used) : std::nullopt);
     add_part(host_parts, "ngram_archive", m.host.ngram_archive);
     add_part(host_parts, "staging", m.host.staging);
     const infernix::DeviceMemoryReading& d = s.device_memory;
@@ -115,10 +116,11 @@ Json memory_json(const MetricsJsonSnapshot& s) {
               {"parts", std::move(host_parts)}}},
         {"ssd", nullptr},
     };
-    if (m.ssd.prefix != 0 || m.ssd.expert_records != 0) {
+    if (m.ssd.prefix != 0 || m.ssd.expert_records != 0 || m.ssd.ngram != 0) {
         Json ssd_parts = Json::array();
         add_part(ssd_parts, "prefix_cache", m.ssd.prefix, m.ssd.prefix_used);
         add_part(ssd_parts, "experts", m.ssd.experts, std::nullopt, m.ssd.expert_records);
+        add_part(ssd_parts, "ngram", m.ssd.ngram);
         out["ssd"] = Json{{"parts", std::move(ssd_parts)}};
     }
     return out;
@@ -142,6 +144,7 @@ Json stats_row(const ConsoleStatsTotals& totals) {
         {"decode_tok_s", rate(s.decode_tokens, s.decode_seconds)},
         {"batch", s.decode_seconds > 0.0 ? Json(s.decode_round_seconds / s.decode_seconds)
                                          : Json(nullptr)},
+        {"rounds", s.model_rounds},
         {"drafted", s.model_drafted_tokens},
         {"accepted", s.model_accepted_tokens},
         {"acceptance", ratio(s.model_accepted_tokens, s.model_drafted_tokens)},

@@ -299,8 +299,8 @@ int main() {
                           "decode rate excludes each first token");
         failures += check(near(session["batch"].get<double>(), 2.0), "time-weighted batch");
         failures += check(near(session["acceptance"].get<double>(), 0.75) &&
-                              near(session["accepted_per_round"].get<double>(), 3.0),
-                          "drafter acceptance and accepted per round");
+                              near(session["accepted_per_round"].get<double>(), 3.0) && session["rounds"] == 40,
+                          "drafter acceptance, accepted per round and the drafter's rounds (20 a request)");
         failures += check(near(session["expert_hit_rate"].get<double>(), 0.75),
                           "expert VRAM cache hit rate");
         failures += check(session["ngram_acceptance"].is_null(), "no n-gram drafts: null, not zero");
@@ -556,11 +556,13 @@ int main() {
         m.host.prefix            = 9900;
         m.host.prefix_used       = 20000; // more than the part: clamped to it
         m.host.ngram             = 1000;
+        m.host.ngram_used        = 600;
         m.host.ngram_archive     = 500;
         m.ssd.prefix             = 50000;
         m.ssd.prefix_used        = 12000;
         m.ssd.experts            = 3000;
         m.ssd.expert_records     = 100;
+        m.ssd.ngram              = 7000;
         m.vram_headroom          = 256;
         m.device.reserved        = 1000; // free memory is below the headroom: none of it is kept, no part
         held.device_memory       = {.total_bytes = 34000, .free_bytes = 230, .process_bytes = 33000};
@@ -597,16 +599,25 @@ int main() {
                               host["parts"].size() == 4 && host["parts"][0]["key"] == "experts" &&
                               host["parts"][0]["count"] == 2400 && host["parts"][1]["key"] == "prefix_cache" &&
                               host["parts"][1]["used_bytes"] == 9900 && host["parts"][2]["key"] == "ngram" &&
-                              host["parts"][3]["key"] == "ngram_archive" && host["parts"][3]["bytes"] == 500,
-                          "memory.host totals and parts (used clamped to the part)");
+                              host["parts"][2]["used_bytes"] == 600 && host["parts"][3]["key"] == "ngram_archive" &&
+                              host["parts"][3]["bytes"] == 500 && !host["parts"][3].contains("used_bytes"),
+                          "memory.host totals and parts (used clamped to the part; the n-gram row cache's filled rows)");
         const Json& ssd = full["ssd"];
-        failures += check(ssd["parts"].size() == 2 && ssd["parts"][0]["key"] == "prefix_cache" &&
+        failures += check(ssd["parts"].size() == 3 && ssd["parts"][0]["key"] == "prefix_cache" &&
                               ssd["parts"][0]["bytes"] == 50000 && ssd["parts"][0]["used_bytes"] == 12000 &&
-                              ssd["parts"][1]["key"] == "experts" && ssd["parts"][1]["count"] == 100,
-                          "memory.ssd: the prefix cache's tier and the experts read from the artifact");
+                              ssd["parts"][1]["key"] == "experts" && ssd["parts"][1]["count"] == 100 &&
+                              ssd["parts"][2]["key"] == "ngram" && ssd["parts"][2]["bytes"] == 7000,
+                          "memory.ssd: the prefix cache's tier, the experts read from the artifact and the n-gram rows left there");
 
         m.ssd = {};
         failures += check(Json::parse(render_metrics_json(held))["memory"]["ssd"].is_null(), "no SSD tier: ssd is null");
+        m.ssd.ngram = 7000;
+        {
+            const Json only = Json::parse(render_metrics_json(held))["memory"]["ssd"];
+            failures += check(only.is_object() && only["parts"].size() == 1 && only["parts"][0]["key"] == "ngram",
+                              "an n-gram table read from its volume alone gives an SSD member");
+        }
+        m.ssd = {};
 
 #ifdef _WIN32
         // Windows: a working set without the driver's page-locked memory; the commit less the VRAM is what RAM holds.

@@ -1,0 +1,214 @@
+// --lora on Qwen4-35B-A3B (models/qwen4/lora.h): a PEFT adapter's modules bound to the text configuration (host only,
+// synthetic adapters on a small Qwen4MoeForCausalLM geometry).
+//
+// The module paths are transformers' Qwen3.5-MoE ones ("model.language_model.layers.N" and the text-only
+// "model.layers.N"). Each leaf maps to its projection with its shapes: the Gated DeltaNet layers' in_proj_qkv,
+// in_proj_z, in_proj_a, in_proj_b and out_proj, the attention layers' q_proj, k_proj, v_proj, indexer.index_qk_proj and
+// o_proj, and the shared expert's gate_proj, up_proj, down_proj and shared_expert_gate. q_proj's lora_B rows go from
+// the per-head [query | gate] order to the converter's query and gate parents (tools/convert/qwen4.py qsa_attention).
+// Everything else is refused by name: Qwen3.8-Flash-Next, the router, the routed experts, a shared expert bank's
+// modules, the embeddings and head, a layer past the model, a mixer of the other kind, a wrong shape, a module twice,
+// a rank above 128.
+
+#include "artifact/safetensors_writer.h"
+#include "artifact/schema.h"
+#include "models/qwen4/lora.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace infernix;
+using namespace infernix::models::qwen4;
+namespace sw = infernix::test::safetensors_writer;
+using Json   = nlohmann::json;
+
+void require(bool condition, const std::string& message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+void rejects(const std::function<void()>& call, const std::string& needle, const std::string& label) {
+    try {
+        call();
+    } catch (const artifact::ArtifactError& error) {
+        require(std::string(error.what()).find(needle) != std::string::npos,
+                label + ": refused, but the message lacks '" + needle + "': " + error.what());
+        return;
+    }
+    throw std::runtime_error(label + ": accepted");
+}
+
+// H 8; attention 2 heads of 2 with one KV head (q_proj [8 -> 8], k/v [8 -> 2], o_proj [4 -> 8]); the indexer 2 heads of
+// 2 (index_qk_proj [8 -> 6]); GDN one key head of 2 and two value heads of 2 (in_proj_qkv [8 -> 8], z [8 -> 4], a/b
+// [8 -> 2], out_proj [4 -> 8]); the shared expert 4 wide. Layers 0-2 Gated DeltaNet, layer 3 attention.
+TextConfig text_config() {
+    TextConfig text;
+    text.architecture_name       = "Qwen4MoeForCausalLM";
+    text.hidden_size             = 8;
+    text.num_hidden_layers       = 4;
+    text.attention.heads         = 2;
+    text.attention.kv_heads      = 1;
+    text.attention.head_dim      = 2;
+    text.qsa.index_heads         = 2;
+    text.qsa.index_head_dim      = 2;
+    text.gdn.key_heads           = 1;
+    text.gdn.key_head_dim        = 2;
+    text.gdn.value_heads         = 2;
+    text.gdn.value_head_dim      = 2;
+    text.moe.experts             = 6;
+    text.moe.shared_intermediate = 4;
+    text.layer_types             = {MixerKind::Gdn, MixerKind::Gdn, MixerKind::Gdn, MixerKind::Attention};
+    return text;
+}
+
+struct Module {
+    std::string path;
+    std::uint64_t in, out;
+    std::uint32_t rank = 8;
+};
+
+void write_adapter(const std::filesystem::path& dir, const std::vector<Module>& modules) {
+    std::vector<sw::TensorSpec> tensors;
+    Json ranks = Json::object();
+    int seed   = 1;
+    for (const Module& m : modules) {
+        tensors.push_back({"base_model.model." + m.path + ".lora_A.weight", "F32", {m.rank, m.in},
+                           sw::pattern(m.rank * m.in, seed++)});
+        tensors.push_back({"base_model.model." + m.path + ".lora_B.weight", "F32", {m.out, m.rank},
+                           sw::pattern(m.out * m.rank, seed++)});
+        if (m.rank != 8) { ranks[m.path] = m.rank; }
+    }
+    sw::write(dir / "adapter_model.safetensors", tensors);
+    sw::write_json(dir / "adapter_config.json",
+                   {{"peft_type", "LORA"}, {"r", 8}, {"lora_alpha", 16}, {"rank_pattern", ranks}, {"bias", "none"}});
+}
+
+const std::string kGdn  = "model.language_model.layers.1.";
+const std::string kAttn = "model.language_model.layers.3.";
+const std::string kText = "model.layers.0."; // the text-only export's path
+
+std::uint64_t aligned(std::uint64_t bytes) { return (bytes + 255) / 256 * 256; }
+
+void binds_every_projection() {
+    TextConfig text = text_config();
+    sw::TempDir dir("qwen4_lora");
+    const std::vector<Module> modules = {{kGdn + "linear_attn.in_proj_qkv", 8, 8},
+                                         {kGdn + "linear_attn.in_proj_z", 8, 4},
+                                         {kGdn + "linear_attn.in_proj_a", 8, 2},
+                                         {kGdn + "linear_attn.in_proj_b", 8, 2},
+                                         {kGdn + "linear_attn.out_proj", 4, 8, 6},
+                                         {kAttn + "self_attn.q_proj", 8, 8},
+                                         {kAttn + "self_attn.k_proj", 8, 2, 16},
+                                         {kAttn + "self_attn.v_proj", 8, 2},
+                                         {kAttn + "self_attn.indexer.index_qk_proj", 8, 6},
+                                         {kAttn + "self_attn.o_proj", 4, 8},
+                                         {kAttn + "mlp.shared_expert.gate_proj", 8, 4},
+                                         {kAttn + "mlp.shared_expert.up_proj", 8, 4},
+                                         {kAttn + "mlp.shared_expert.down_proj", 4, 8},
+                                         {kAttn + "mlp.shared_expert_gate", 8, 1, 3},
+                                         {kText + "linear_attn.in_proj_qkv", 8, 8}};
+    write_adapter(dir.path, modules);
+    const LoraBinding b = bind_lora(dir.path, text);
+    require(b.layers.size() == 4, "one LoraLayer a stored layer");
+    const LoraLayer& g = b.layers[1];
+    require(g.gdn_qkv && g.gdn_z && g.gdn_a && g.gdn_b && g.gdn_out && !g.query && !g.shared_gate,
+            "the GDN layer's modules");
+    require(b.module(*g.gdn_b).module == kGdn + "linear_attn.in_proj_b", "in_proj_b placed");
+    require(b.module(*g.gdn_out).module == kGdn + "linear_attn.out_proj", "out_proj placed");
+    const LoraLayer& a = b.layers[3];
+    require(a.query && a.key && a.value && a.index_qk && a.output && !a.gdn_qkv, "the attention layer's modules");
+    require(b.module(*a.index_qk).module == kAttn + "self_attn.indexer.index_qk_proj", "index_qk_proj placed");
+    require(a.shared_gate && a.shared_up && a.shared_down && a.shared_score, "the shared expert's modules");
+    require(b.module(*a.shared_score).module == kAttn + "mlp.shared_expert_gate", "shared_expert_gate placed");
+    require(b.layers[0].gdn_qkv && !b.layers[0].gdn_z, "the text-only path");
+    require(!b.layers[2].any(), "an unadapted layer");
+    require(b.max_rank == 16, "the largest rank");
+    require(b.source() == dir.path, "the adapter's directory");
+    const std::string described = b.describe();
+    require(described.find("15 modules in 3 of 4 layers") != std::string::npos &&
+                described.find("in_proj_qkv x2") != std::string::npos &&
+                described.find("rank 3-16") != std::string::npos,
+            "the description: " + described);
+    // Each module's A [padded rank, in] and B [out, padded rank] in FP32 (ranks 3 and 6 pad to 4 and 8); the lossless
+    // route's A as three BF16 planes [padded rank, 3 in].
+    std::uint64_t fp32 = 0, lossless = 0;
+    for (const Module& m : modules) {
+        const std::uint64_t r = (m.rank + 3) / 4 * 4;
+        fp32 += aligned(r * m.in * 4) + aligned(m.out * r * 4);
+        lossless += aligned(r * 3 * m.in * 2) + aligned(m.out * r * 4);
+    }
+    require(b.device_bytes() == fp32, "the device bytes: " + std::to_string(b.device_bytes()) + " vs " +
+                                          std::to_string(fp32));
+    text.lossless             = true;
+    const LoraBinding exact   = bind_lora(dir.path, text);
+    require(exact.lossless && exact.device_bytes() == lossless, "the lossless route's device bytes");
+}
+
+// q_proj's lora_B [2 heads x (2 query rows, 2 gate rows), rank 2], rows numbered: head h's query row j is HF row
+// 4h + j, its gate row j is 4h + 2 + j. The converter's parents: every head's query rows, then every head's gate rows.
+void reorders_query_rows() {
+    std::vector<float> b;
+    for (int row = 0; row < 8; ++row) {
+        for (int r = 0; r < 2; ++r) { b.push_back(static_cast<float>(10 * row + r)); }
+    }
+    const std::vector<float> got = lora_query_rows(b, 2, 2, 2);
+    const int order[]            = {0, 1, 4, 5, 2, 3, 6, 7}; // query h0, query h1, gate h0, gate h1
+    for (int row = 0; row < 8; ++row) {
+        for (int r = 0; r < 2; ++r) {
+            require(got[static_cast<std::size_t>(row * 2 + r)] == static_cast<float>(10 * order[row] + r),
+                    "q_proj's B row " + std::to_string(row) + " comes from HF row " + std::to_string(order[row]));
+        }
+    }
+}
+
+void refuses(const std::string& label, const TextConfig& text, const std::vector<Module>& modules,
+             const std::string& needle) {
+    sw::TempDir dir("qwen4_lora_refused");
+    write_adapter(dir.path, modules);
+    rejects([&] { (void)bind_lora(dir.path, text); }, needle, label);
+}
+
+void refuses_the_rest() {
+    const TextConfig text = text_config();
+    TextConfig flash      = text;
+    flash.architecture_name = "Qwen4ExpForCausalLM";
+    refuses("Flash-Next", flash, {{kAttn + "self_attn.k_proj", 8, 2}}, "Qwen3.8-Flash-Next");
+    refuses("the router", text, {{kAttn + "mlp.gate", 8, 6}}, "router");
+    refuses("a routed expert", text, {{kAttn + "mlp.experts.0.gate_proj", 8, 4}}, "routed experts");
+    TextConfig bank        = text;
+    bank.moe.shared_bank   = true;
+    refuses("a shared expert bank", bank, {{kAttn + "mlp.shared_expert.up_proj", 8, 4}}, "expert bank");
+    refuses("the embeddings", text, {{"model.language_model.embed_tokens", 8, 16}}, "embed_tokens");
+    refuses("the head", text, {{"lm_head", 8, 16}}, "lm_head");
+    refuses("a layer past the model", text, {{"model.language_model.layers.4.self_attn.k_proj", 8, 2}},
+            "this model has 4 layers");
+    refuses("attention on a GDN layer", text, {{kGdn + "self_attn.k_proj", 8, 2}}, "linear-attention");
+    refuses("GDN on an attention layer", text, {{kAttn + "linear_attn.in_proj_z", 8, 4}}, "full-attention");
+    refuses("a wrong shape", text, {{kAttn + "self_attn.k_proj", 8, 4}}, "maps [8] to [4]");
+    refuses("a module twice", text,
+            {{kAttn + "self_attn.k_proj", 8, 2}, {"model.layers.3.self_attn.k_proj", 8, 2}}, "twice");
+    refuses("an unknown attention leaf", text, {{kAttn + "self_attn.q_norm", 2, 2}}, "attention module");
+    refuses("rank 129", text, {{kAttn + "self_attn.k_proj", 8, 2, 129}}, "up to rank 128");
+}
+
+} // namespace
+
+int main() {
+    try {
+        binds_every_projection();
+        reorders_query_rows();
+        refuses_the_rest();
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << "\n";
+        return 1;
+    }
+    std::cout << "qwen4 lora binding: ok\n";
+    return 0;
+}

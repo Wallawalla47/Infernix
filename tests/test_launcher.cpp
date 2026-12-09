@@ -491,7 +491,8 @@ void test_library() {
 
     {
         // Qwen4-35B-A3B (Qwen4MoeForCausalLM, qwen4_moe_text): its routed experts stay resident, so it is its own family
-        // with an automatic context; it needs an n-gram volume and takes a companion drafter as Flash-Next does.
+        // with an automatic context; it needs an n-gram volume, and an artifact that bundles its DFlash2 drafter takes
+        // no drafter artifact (one without it would, as Flash-Next does).
         Json q35_directory  = flash_next_directory();
         Json& text          = q35_directory["components"]["text"]["config"];
         text["model_type"]  = "qwen4_moe_text";
@@ -503,9 +504,23 @@ void test_library() {
         const ParsedEntry q35 = parse_artifact_directory("Z:/models/q35.infernix", id, q35_directory, 4096);
         check(q35.model && q35.model->family == "qwen4-35b-a3b" && q35.model->family_label == "Qwen4-35B-A3B" &&
                   q35.model->architecture == "Qwen4MoeForCausalLM" && model_kind(*q35.model) == ModelKind::FlashNext &&
-                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && q35.model->accepts_draft_model &&
+                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && !q35.model->accepts_draft_model &&
                   q35.model->has_dflash2 && q35.model->has_mtp,
               "Qwen4-35B-A3B: its own family, resident experts, bundled drafters");
+        Json bare_directory = q35_directory;
+        bare_directory["components"].erase("dflash2");
+        const ParsedEntry bare = parse_artifact_directory("Z:/models/q35-bare.infernix", id, bare_directory, 4096);
+        check(bare.model && !bare.model->has_dflash2 && bare.model->accepts_draft_model,
+              "a Qwen4-35B-A3B artifact without its DFlash2 drafter takes a drafter artifact");
+        if (q35.model) {
+            check(!supports_option(*q35.model, "--draft-model"), "the 35B that bundles DFlash2 takes no --draft-model");
+            ScannedModel native  = *q35.model;
+            native.native_context = 1048576;
+            check(!supports_option(native, "--rope-yarn-factor"),
+                  "a native context of 1,048,576 positions leaves YaRN nothing to add");
+            native.native_context = 262144;
+            check(supports_option(native, "--rope-yarn-factor"), "a shorter native context takes YaRN");
+        }
         if (q35.model) {
             const ScannedModel& q35_model = *q35.model;
             LibraryScan q35_scan;
@@ -710,6 +725,8 @@ void test_option_support() {
               supports_option(q4_fp8, "--loop-adapter") && supports_option(q4_fp8, "--loop-passes") &&
               supports_option(q4, "--loop-prompt-split") && supports_option(q4_fp8, "--loop-prompt-split"),
           "option support: Qwen4-35B-A3B loop adapter");
+    check(supports_option(q4, "--lora") && supports_option(q4_fp8, "--lora"),
+          "option support: Qwen4-35B-A3B LoRA adapter, experts resident or offloaded");
     row("--ablate", true, true, true, true, true);
     // The refusal gate: Inkling 2, the dense Qwen3.8-27B and the Qwen4 family (Flash-Next, Qwen4-35B-A3B either
     // artifact), not the Qwen3.5 MoE models.
@@ -727,7 +744,9 @@ void test_option_support() {
     row("--cache-host-state", true, true, true, false, false);
     row("--device-snapshot-slots", true, true, true, false, false);
     row("--cache-next-turn-ms", true, true, true, true, true);
-    row("--draft-model", true, false, false, true, true); // dense: a DSpine drafter (the Qwen3.8-27B)
+    // A drafter artifact where classify_family marks the model as taking one (Flash-Next and Inkling here; the
+    // Qwen3.8-27B's DSpine drafter is checked in test_library); this dense row is not marked.
+    row("--draft-model", false, false, false, true, true);
     // DFlash2 trees in one-row rounds (Qwen4, Inkling 2), and their paths.
     row("--draft-tree-nodes", true, true, true, true, true);
     row("--draft-tree-paths", true, true, true, true, true);
@@ -1679,6 +1698,17 @@ void test_library_adapters() {
     check(!adapter_matches(qwen38, adapter), "and not a 27B");
     adapter.config.base_model = "unsloth/Qwen3.8-27B-bnb-4bit";
     check(!adapter_matches(inkling, adapter), "a 27B adapter does not fit Inkling");
+    // Qwen4-35B-A3B, its experts resident or offloaded: its own adapters, not a 27B's or the Qwen3.6-35B-A3B's.
+    ScannedModel qwen4      = moe;
+    qwen4.model_type        = "qwen4_moe_text";
+    qwen4.family            = "qwen4-35b-a3b";
+    ScannedModel qwen4_fp8  = qwen4;
+    qwen4_fp8.offloaded_experts = true;
+    check(!adapter_matches(qwen4, adapter), "a 27B adapter does not fit Qwen4-35B-A3B");
+    adapter.config.base_model = "Qwen/Qwen4-35B-A3B";
+    check(adapter_matches(qwen4, adapter) && adapter_matches(qwen4_fp8, adapter),
+          "an adapter of Qwen4-35B-A3B fits its artifacts, experts resident or offloaded");
+    check(!adapter_matches(moe, adapter) && !adapter_matches(qwen38, adapter), "and not the Qwen3.6-35B-A3B or a 27B");
     std::filesystem::remove_all(root, ignored);
 
     // The Hub's model list: only repositories with both files at their root.

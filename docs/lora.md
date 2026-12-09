@@ -1,7 +1,7 @@
 # LoRA adapters
 
-`--lora PATH` applies a LoRA adapter at runtime to a Qwen3.5-family dense model (the Qwen3.8-27B artifacts) or to
-Inkling 2 Mini ([its own section](#inkling-2)). The
+`--lora PATH` applies a LoRA adapter at runtime to a Qwen3.5-family dense model (the Qwen3.8-27B artifacts), to
+Qwen4-35B-A3B ([its own section](#qwen4-35b-a3b)) or to Inkling 2 Mini ([its own section](#inkling-2)). The
 artifact is unchanged: the engine reads the adapter's own Hugging Face files at load and adds the adapter's term to
 every projection it targets. Every product command takes the option: `infernix-serve`, `infernix` (CLI),
 `infernix-perplexity` and `infernix-bench`. The launcher finds adapters on Hugging Face and downloads them
@@ -51,7 +51,8 @@ adapter's `A` is still held in each visit's `A`, about 180 MiB of that.
 For a projection `y = W x` the adapter makes `y = W x + s B (A x)`, with `A` its `lora_A` ([r, in]), `B` its
 `lora_B` ([out, r]) and `s` its scale: `lora_alpha / r`, or `lora_alpha / sqrt(r)` with `use_rslora`, each module's
 `r` and `lora_alpha` from `rank_pattern` and `alpha_pattern` where a key matches its path (as PEFT matches them).
-The rest of this section and the next two describe the Qwen3.5 dense models; [Inkling 2](#inkling-2) has its own.
+The rest of this section and the next two describe the Qwen3.5 dense models; [Qwen4-35B-A3B](#qwen4-35b-a3b) and
+[Inkling 2](#inkling-2) have their own.
 
 | Module | Where |
 |---|---|
@@ -118,6 +119,90 @@ decode and short verification a cluster of eight CTAs a 16-row tile, one an eigh
 are other kernels than the unadapted model runs, so a zero adapter on these modules does not give its bits
 (everywhere else it does). `out_proj` takes its term as `o_proj` does. On the lossless route the terms are added to the BF16 `qkv`, `z`, `a` and `b` and
 to `out_proj`'s output, as PEFT adds them.
+
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B takes an adapter on its text layers' linear projections, with its routed experts resident in VRAM or
+offloaded to RAM and the SSD alike (the adapter touches none of them). Paths start `model.language_model.layers.N.`
+(or a text-only export's `model.layers.N.`):
+
+| Module | Maps | Where |
+|---|---|---|
+| `linear_attn.in_proj_qkv` | 2048 → 8192 | the Gated DeltaNet layers: the query, key and value channels, before the convolution |
+| `linear_attn.in_proj_z` | 2048 → 4096 | the output gate |
+| `linear_attn.in_proj_a`, `in_proj_b` | 2048 → 32 | the decay and beta controls, before their gates |
+| `linear_attn.out_proj` | 4096 → 2048 | the output projection |
+| `self_attn.q_proj` | 2048 → 8192 | the attention layers (every fourth): each head's query rows, then its output gate's, as in the checkpoint |
+| `self_attn.k_proj`, `v_proj` | 2048 → 512 | the key and value, before their norms and rotation |
+| `self_attn.indexer.index_qk_proj` | 2048 → 640 | the QSA indexer's query (512 rows) and key (128) |
+| `self_attn.o_proj` | 4096 → 2048 | the gated attention output |
+| `mlp.shared_expert.gate_proj`, `up_proj` | 2048 → 512 | every layer's shared expert, before its SwiGLU |
+| `mlp.shared_expert.down_proj` | 512 → 2048 | its output |
+| `mlp.shared_expert_gate` | 2048 → 1 | the shared expert's score, before its sigmoid |
+
+Refused, by name: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, the same family's other model), the **router**
+(`mlp.gate`: its update would move which experts every token reads) and the **routed experts** (`mlp.experts.*`), the
+shared expert's modules on an artifact that stores it in its expert bank (NVIDIA's NVFP4-QAD layout; no Qwen4-35B-A3B
+artifact does), PLE, the hyper-connections, the embeddings and the head, the vision tower, MTP and the drafters, a
+layer past the model, a mixer of the other kind, a rank above 128, and every PEFT variant the
+[list above](#what-an-adapter-may-adapt) names. Of the 53 Qwen4-35B-A3B adapters on Hugging Face with both files at
+their root on 2026-12-09, 36 load whole (ranks 3 to 96; 5 of them adapt `index_qk_proj`); the other 17 are refused: a
+rank above 128 (8 of them), the routed experts (`target_parameters` or the experts' modules), `modules_to_save`,
+whole router or `shared_expert_gate` weights, PLE, the hyper-connections or the head. None of the 36 adapts the
+router or `shared_expert_gate`.
+
+Every route takes an adapter: the default, `--a8-activations`, `--reproducible` and `--lossless`, with `--spec`
+(MTP, DFlash2, n-grams), `--ablate`, `--dynamic-ablation` and `--loop-adapter` in any combination, at any
+`--concurrency`.
+
+How it is computed:
+
+- PEFT's arithmetic: the term is added **after** the projection's own rounding, `y = bf16(fl32(y) + fl32(c s))`; the
+  shared expert's score is FP32 and takes `fl32(y + fl32(c s))`. The factors stay FP32 (ranks padded with zeros to a
+  multiple of 4); `u = A x` and `c = B u` are summed in FP32 (`ops::lowrank_project`, `ops::lowrank_expand_add`, the
+  loop adapter's low-rank ops). The adapters that read one input share its product: the GDN input's four, the attention
+  input's four (`q_proj`'s `A` once for its query and gate rows, `index_qk_proj`'s once for its two parts), the shared
+  expert's gate, up and score; products of more than four matrices or 128 rank rows run in groups, in module order.
+- The projections are the kernels the model runs without an adapter. Where a fused producer would skip the BF16
+  output the term adds to, an adapted site runs composed instead: the Gated DeltaNet input's fused projection and
+  convolution (decode's `gdn-conv-fused`, the 8-bit prompt route's), the encoded inputs of `out_proj` and `o_proj`,
+  the 8-bit shared expert's encoded down input when `down_proj` is adapted, the shared expert's early fork in decode
+  when `shared_expert_gate` is, and its fused gate/up SwiGLU (`linear_swiglu`, which reads its FP32 accumulators)
+  when `gate_proj` or `up_proj` is: gate and up are then rounded to BF16, take their terms and go through the SwiGLU,
+  as PEFT computes them. Without `--lora` nothing changes. With a zero `B` the reproducible and lossless routes give
+  the unadapted model's bits, except that an adapted `gate_proj` or `up_proj` moves the reproducible route's by that
+  rounding (a zero adapter of every module moved Dense8's log-probabilities by 0.0059 a token on average over a
+  1,500-token window; without those two it kept their bits, 2026-12-09).
+- The reproducible route stays deterministic and request-invariant: a decode or verification call takes its columns'
+  products 64 at a time, one arithmetic at every width, and its composed gate/up projection (of up to 16 columns)
+  the problem's column-invariant schedule, as the fused SwiGLU's route is (Q8's own gate/up routes change arithmetic
+  between 4 and 5 columns); a prompt call follows its width, as the route's other prompt arithmetic does (one request
+  a call, on its prefill grid). A prefill group runs each prompt's adapted mixers on its own columns, as alone.
+- `--lossless` computes PEFT's arithmetic exactly: `A` as its three exact BF16 parts, `B` in FP32, `u = A x` and
+  `B u` each an exact sum rounded once to FP32, the scaled term added and rounded back (`ops::lossless_lora_*`).
+- With `--loop-adapter` every visit of a stored layer (each pass of a core layer) takes that layer's adapter terms
+  after the loop's own update of the same projection.
+
+Accuracy. A route's rounding moves the model's discrete choices (its routed experts, the indexer's blocks, its
+sharpest attention keys), and an adapter changes which tokens sit near those choices, so the routes' distance from the
+exact model under an adapter is that of an ideal implementation, not smaller. On Dense8 over 1,500 tokens of WikiText
+(2026-12-09), with an adapter of every module on every layer that moves the lossless route by 0.35 nats a token, the
+reproducible route stays 0.105 nats a token from the lossless route (0.099 without the adapter) and the default route
+0.109 (0.099); the lossless route's noise twin, an ideal BF16 implementation off by at most one unit in the last place at
+each rounding ([lossless route §5](maintainer/lossless-route.md#5-the-noise-twin)), stays 0.106-0.114 from it with an
+adapter of layer 39's `k_proj` (0.100-0.104 without) where the reproducible route stays 0.109. One token of that window
+shows how far a single choice can swing: with the `k_proj` adapter the lossless route gives it -0.003, three seeds of
+the noise twin -0.98, -2.09 and -2.40, the default route -1.60 and the reproducible route -6.32. Each fast route's effect
+of an adapter (its scores with the adapter less without) follows the lossless route's: correlation 0.87-0.88 for the
+whole adapter, 0.71-0.99 for each module alone on the last two layers, against at most 0.26 for one module's effect
+read against another's (`infernix_qwen4_lora_real_test`, section 3). `index_qk_proj` acts only past the indexer's
+2,048-token budget, through its block choice; there an ideal implementation's effect correlates at 0.64 with the
+lossless route's, the fast routes' at 0.52-0.69.
+
+Memory: the factors take `4 r (in + out)` bytes per module (`r` its rank padded to 4; on `--lossless` `6 r in + 4 r
+out`), allocated beside the weights before the KV and the expert cache are sized and counted in `vram.adapter_bytes`.
+An adapter of every module on the 40 layers takes 87 MiB at rank 16, 350 MiB at rank 64. The 35B's loaded model holds the adapter's binding,
+as it holds an `--ablate` sidecar's: an Engine started again with another adapter (or none) rereads the weights.
 
 ## Inkling 2
 

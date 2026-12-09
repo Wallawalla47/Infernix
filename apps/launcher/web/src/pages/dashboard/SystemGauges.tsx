@@ -18,7 +18,7 @@ import { GaugeCard, gaugeTone, useGrowingMax } from "@/components/Gauge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
-import type { CpuTempSource, GpuSample, SystemSample } from "@/lib/api-types";
+import type { CpuTempNote, CpuTempSource, GpuSample, SystemSample } from "@/lib/api-types";
 import { useLive } from "@/lib/events";
 import { formatByteRate, formatGiB } from "@/lib/format";
 import { useStoredFlag } from "@/lib/hooks";
@@ -43,12 +43,19 @@ const CPU_SOURCE_TEXT: Record<CpuTempSource, string> = {
   hwinfo: "CPU package sensor via HWiNFO",
   coretemp: "CPU package sensor via Core Temp",
   "thermal-zone":
-    "Windows ACPI thermal zone — a motherboard sensor, not the CPU package; running HWiNFO or Core Temp gives the package temperature",
+    "Windows ACPI thermal zone — a motherboard sensor, not the CPU package; running HWiNFO (Shared Memory Support on) or Core Temp gives the package temperature",
   hwmon: "Linux hwmon",
 };
 
+const CPU_NOTE_TEXT: Record<CpuTempNote, string> = {
+  "hwinfo-sharing-off":
+    "HWiNFO is running with Shared Memory Support off, so it shares no sensors: turn it on in HWiNFO's Settings (the free version turns it off again after 12 hours) for the CPU package temperature",
+  "fixed-zone":
+    "Windows' thermal zone has read one fixed value since the launcher started — a firmware placeholder, not a sensor — so no temperature is shown (a real zone shows once its reading changes); HWiNFO (Shared Memory Support on) or Core Temp gives the CPU package temperature",
+};
+
 const NO_CPU_SENSOR =
-  "This PC exposes no temperature sensor to Windows; HWiNFO or Core Temp, if running, provide one";
+  "This PC exposes no temperature sensor to Windows; HWiNFO (Shared Memory Support on) or Core Temp, if running, provide one";
 
 /** A number NVML or a sensor may not have read (null or missing). */
 function num(value: number | null | undefined): number | null {
@@ -133,7 +140,12 @@ export function SystemGauges() {
 
   const cpuTemp = num(system?.cpu.temp_c);
   const cpuSource = system?.cpu.temp_source ?? info?.cpu_temp_source ?? null;
-  const cpuHint = cpuTemp === null || cpuSource === null ? NO_CPU_SENSOR : CPU_SOURCE_TEXT[cpuSource];
+  const cpuNote = system?.cpu.temp_note ?? null;
+  const cpuHint = cpuNote
+    ? CPU_NOTE_TEXT[cpuNote]
+    : cpuTemp === null || cpuSource === null
+      ? NO_CPU_SENSOR
+      : CPU_SOURCE_TEXT[cpuSource];
   const gpuTemp = num(gpu?.temp_c);
 
   const ramUsed = num(system?.ram.used);
@@ -256,7 +268,13 @@ export function SystemGauges() {
               <>
                 <Hint label={cpuHint}>
                   <span className="cursor-default underline decoration-dotted underline-offset-4">
-                    {cpuTemp === null ? "no sensor" : cpuSource === "thermal-zone" ? "motherboard zone" : "package"}
+                    {cpuNote === "hwinfo-sharing-off"
+                      ? "HWiNFO not sharing"
+                      : cpuTemp === null
+                        ? "no sensor"
+                        : cpuSource === "thermal-zone"
+                          ? "motherboard zone"
+                          : "package"}
                   </span>
                 </Hint>
                 {series.cpuTemp.peak !== null ? <span>peak {whole(series.cpuTemp.peak)} °C</span> : null}
