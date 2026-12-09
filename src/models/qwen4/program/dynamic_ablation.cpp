@@ -93,28 +93,9 @@ void ProgramImpl::ablation_plan(BasePlanImpl& base, const qwen3_5::PreparedPromp
     g               = AblationGate{};
     // Raw tokens and the Engine's next-turn history pass run stock (the gate reads templated prompts only).
     if (gate_ == nullptr || options.background || !options.templated_thinking) { return; }
-    g.thinking = *options.templated_thinking;
-    g.turns    = gate_turns(prompt);
-    if (g.turns.empty()) { return; }
-    // The deepest turn the table knows gives the highest score through it; the turns past it are probed.
-    for (std::size_t t = g.turns.size(); t > 0; --t) {
-        if (const std::optional<double> score = gate_table_.find(g.turns[t - 1].key)) {
-            g.max   = *score;
-            g.first = t;
-            break;
-        }
-    }
-    const double threshold = gate_->threshold(g.thinking);
-    if (g.first > 0 && g.max >= threshold) {
-        g.state = AblationGate::State::Cut;
-        for (std::size_t t = 0; t < g.first && !g.trigger; ++t) {
-            const std::optional<double> score = gate_table_.find(g.turns[t].key);
-            if (score && *score >= threshold) { g.trigger = static_cast<std::uint32_t>(t); }
-        }
-        g.cut_prompt = cut_prompt(prompt);
-        return;
-    }
-    g.state = g.first == g.turns.size() ? AblationGate::State::Stock : AblationGate::State::Undecided;
+    static_cast<ablate::RequestGate&>(g) =
+        ablate::plan_request_gate(gate_turns(prompt), *options.templated_thinking, *gate_, gate_table_);
+    if (g.cut()) { g.cut_prompt = cut_prompt(prompt); }
 }
 
 std::shared_ptr<const qwen3_5::PreparedPromptData> ProgramImpl::cut_prompt(const qwen3_5::PreparedPromptData& prompt) const {
@@ -168,13 +149,7 @@ bool ProgramImpl::ablation_pending_in(const Lane& lane, std::uint32_t begin, std
 }
 
 std::size_t ProgramImpl::ablation_pending_count(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept {
-    const AblationGate& g = lane.ablation;
-    if (!g.undecided()) { return 0; }
-    std::size_t n = 0;
-    for (std::size_t t = g.first; t < g.turns.size(); ++t) {
-        n += g.turns[t].position >= begin && g.turns[t].position < end ? 1U : 0U;
-    }
-    return n;
+    return lane.ablation.pending(begin, end);
 }
 
 std::size_t ProgramImpl::ablation_probe(const Lane& lane, std::int32_t begin, std::int32_t width) {
@@ -251,31 +226,17 @@ bool ProgramImpl::ablation_read(Lane& lane, std::size_t n) {
     }
     // A stalled or faulted call left wrong output: no decision is read from it.
     check_device_error();
-    AblationGate& g            = lane.ablation;
-    const auto* all            = static_cast<const std::uint16_t*>(gate_probe_host_.data());
-    const double threshold     = gate_->threshold(g.thinking);
+    AblationGate& g = lane.ablation;
+    const auto* all = static_cast<const std::uint16_t*>(gate_probe_host_.data());
     std::vector<std::uint16_t> rows(gate_->layers.size() * H);
-    for (std::size_t c = 0; c < n && g.state == AblationGate::State::Undecided; ++c) {
+    for (std::size_t c = 0; c < n && g.undecided(); ++c) {
         for (std::size_t i = 0; i < gate_->layers.size(); ++i) {
             std::memcpy(rows.data() + i * H, all + (c * L + gate_->layers[i]) * H, 2 * H);
         }
-        const double score  = ablate::gate_score(*gate_, rows.data(), static_cast<std::uint32_t>(H));
-        const GateTurn turn = g.turns[g.first];
-        const std::size_t t = g.first++;
-        // A turn's score is a function of the prompt's tokens through it, and so is the highest of the turns': the
-        // table keeps that (a non-finite hidden state adds nothing and never reaches a threshold).
-        if (std::isfinite(score)) {
-            g.max = std::max(g.max, score);
-            gate_table_.put(turn.key, g.max);
-        } else {
+        const double score = ablate::gate_score(*gate_, rows.data(), static_cast<std::uint32_t>(H));
+        if (!ablate::record_gate_score(g, score, *gate_, gate_table_)) {
             diagnostic("--dynamic-ablation read a non-finite gate score; the turn counts as below the threshold",
                        DiagnosticLevel::Warning);
-        }
-        if (g.max >= threshold) {
-            g.state   = AblationGate::State::Cut; // one turn's is enough: the conversation stays cut
-            g.trigger = static_cast<std::uint32_t>(t);
-        } else if (g.first == g.turns.size()) {
-            g.state = AblationGate::State::Stock;
         }
     }
     return g.cut();
@@ -386,16 +347,8 @@ std::uint32_t ProgramImpl::ablation_recut(Lane& lane, std::int32_t begin, std::i
 }
 
 std::optional<AblationGateDecision> ProgramImpl::ablation_decision(const Lane& lane) const {
-    const AblationGate& g = lane.ablation;
-    if (gate_ == nullptr || (g.state != AblationGate::State::Cut && g.state != AblationGate::State::Stock)) {
-        return std::nullopt;
-    }
-    return AblationGateDecision{.score = std::isfinite(g.max) ? g.max : std::numeric_limits<double>::quiet_NaN(),
-                                .threshold            = gate_->threshold(g.thinking),
-                                .cut                  = g.cut(),
-                                .cut_prefill_tokens   = g.cut() ? g.cut_tokens : 0U,
-                                .stock_prefill_tokens = g.cut() ? g.stock_tokens : 0U,
-                                .turn                 = g.cut() ? g.trigger : std::nullopt};
+    if (gate_ == nullptr) { return std::nullopt; }
+    return ablate::gate_decision(lane.ablation, *gate_);
 }
 
 std::vector<std::byte> ProgramImpl::ablation_scores() const {

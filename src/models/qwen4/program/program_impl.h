@@ -20,6 +20,7 @@
 #include "core/vram_budget.h"
 #include "core/weight_view.h"
 #include "models/ablate/gate.h"
+#include "models/ablate/request_gate.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "models/qwen3_5/program/ngram_tree.h"
@@ -102,41 +103,14 @@ struct ConstraintPlan {
     std::uint64_t serial = 0; // unique per planned request: a lane's uploaded sets name their plan
 };
 
-// --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp): one user message's end in a prompt (the
-// <|im_end|> closing a <|im_start|>user message), with the decision table's key of the prompt through it.
-struct GateTurn {
-    std::uint32_t position = 0;
-    std::uint64_t key      = 0;
-};
+// --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp): a user message's end in a prompt.
+using GateTurn = ablate::GateTurn;
 
-// A request's gate (--dynamic-ablation), as planned from the decision table and then carried by its lane and a pause.
-// `turns`: the ends of the prompt's user messages, ascending (none for a prompt the gate never reads: raw tokens, no
-// user message, the Engine's next-turn history pass, which runs stock). A request is cut when the highest of its turns'
-// scores reaches its form's threshold. The table holds, per turn, the highest score of the turns through it: the turns
-// before `first` are known (their highest is `max`); those from `first` on are probed in order by the stock prefill.
-struct AblationGate {
-    enum class State : std::uint8_t { Off, Undecided, Stock, Cut };
-    State state = State::Off; // Off: not gated (the option is off, or the gate does not read this prompt)
-    std::vector<GateTurn> turns;
-    std::size_t first = 0;
-    double max        = -std::numeric_limits<double>::infinity();
-    bool thinking     = true;              // the form whose threshold applies (thinking off, or any other effort)
-    std::optional<std::uint32_t> trigger;  // the first turn at the threshold (none: an entry before it is gone)
-    // The positions the stock pass computed past the reused prefix before the probe cut it, and those the cut pass
-    // computed (AblationGateDecision::stock_prefill_tokens, cut_prefill_tokens).
-    std::uint32_t stock_tokens = 0, cut_tokens = 0;
-    // The cut pass's positions below this one were computed again below the frontier the Engine was told of
-    // (PrefillProgress::recut_prompt_tokens); 0 outside a cut pass that followed a stock one.
-    std::uint32_t recut_below = 0;
-    // The prompt keyed for the cut (its blocks and snapshots apart from the stock model's): set once the request is cut.
+// A request's gate (models/ablate/request_gate.h), as planned from the decision table and then carried by its lane and a
+// pause, with the prompt keyed for the cut (its blocks and snapshots apart from the stock model's): set once the
+// request is cut.
+struct AblationGate : ablate::RequestGate {
     std::shared_ptr<const qwen3_5::PreparedPromptData> cut_prompt;
-
-    [[nodiscard]] bool cut() const noexcept { return state == State::Cut; }
-    [[nodiscard]] bool undecided() const noexcept { return state == State::Undecided && first < turns.size(); }
-    // The next user message's end the stock pass still probes (a source past it would skip its column).
-    [[nodiscard]] std::optional<std::uint32_t> limit() const noexcept {
-        return undecided() ? std::optional<std::uint32_t>(turns[first].position) : std::nullopt;
-    }
 };
 
 struct BasePlanImpl {
