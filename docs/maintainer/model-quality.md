@@ -2070,6 +2070,23 @@ reproducible arms). The 27B NVFP4's default route runs `gdn-f16-accumulate` (reg
 not re-measured (the Op is faster at every shape timed); `gdn-f16-accumulate`'s Op time was not re-measured (its
 prepare differs by a power-of-two mask and two multiplies a row, its recurrence not at all).
 
+**Flash-Next resume_cold against the exact model (2026-12-09, a test change).** On Flash-Next NVIDIA Dense8 the
+default route's decode-made resume stayed 0.173 (MTP) / 0.186 (DFlash2) mean |Δ log p| from a cold recompute, over
+the old bound max(0.1, 4 x 0.0076); QAD Dense8 and FP4-Local passed. Against the lossless route on the same 16 tokens
+the resumed continuation was 0.105 from the exact model and the cold one 0.165 (the reproducible route as reference:
+0.112 / 0.188); a prefill-made resume and its cold run were both 0.023 from it. The decode-made state is the more
+exact of the two, and the gap was the route's own distance from the exact model, which this model's own decoded text
+makes larger than the fixed calibration prompt's. On the shipped kernel the gap was prompt-dependent (0.173 / 0.104 /
+0.018 on three themes) and broad (14 of 16 tokens above 0.03); a leave-one-out over the artifact's seven selected
+fast paths found none that carried it (those that kept the tokens left it at 0.167 to 0.173; the two that changed
+the decoded text cannot be compared). Four chunked-GDN precision variants (the prediction's low term FP32-accumulated
+or carried each step, the readout FP16-accumulated, a three-term FP16 ceiling at +40 % / +56 % of the Op) changed
+the decoded text too, so the old statistic could not rank them, and the Op's FP64 oracle saw no difference; none was
+kept. The test now checks what it was written for (a stale state: 3.99): the resumed continuation's mean |error|
+against the exact model is within max(1.5 x, 0.05) of the cold continuation's. It no longer reacts to the chunked
+prefill's precision, which the old form caught on 2026-12-08 (above); the n-gram tree limits, which tripped on the
+same regression, and the Op oracle still gate it, and the test prints both distances from the exact model.
+
 **Qwen4-35B-A3B's q8 vocabulary head on tensor cores (2026-12-04, a speed change).** A `q8_g32_fp16` head with K =
 2,048 and at least 32,768 rows (Qwen4-35B-A3B Dense8's [248320, 2048]) takes each 32-element group's dot product of
 the codes and the BF16 x on the BF16 tensor cores (32 exact products summed in FP32) times the group's scale, instead

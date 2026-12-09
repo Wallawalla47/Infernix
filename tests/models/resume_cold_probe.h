@@ -33,6 +33,7 @@ struct ResumeProbe {
     // log p(cold[i] | continuation + cold[0..i)) with reuse and without.
     std::vector<float> resumed_logprobs;
     std::vector<float> cold_logprobs;
+    std::vector<TokenId> continuation_tokens; // the continuation's prompt itself
 
     [[nodiscard]] double mean_abs_delta() const {
         double sum = 0.0;
@@ -70,7 +71,8 @@ inline ResumeProbe resume_probe(Engine& engine, const std::vector<TokenId>& star
         continuation.insert(continuation.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
     }
     continuation.push_back(separator);
-    probe.continuation = continuation.size();
+    probe.continuation        = continuation.size();
+    probe.continuation_tokens = continuation;
     const GenerationResult resumed =
         engine.generate(engine.prepare_tokens(continuation), resume_probe_request(kResumeProbeTokens, true));
     const GenerationResult cold =
