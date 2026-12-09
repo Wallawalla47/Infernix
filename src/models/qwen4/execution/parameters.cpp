@@ -361,6 +361,7 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
     };
     upload(scales_, &ExpertBank::scales);
     if (c.moe.a4_prompts) { upload(prompt_scales_, &ExpertBank::prompt_scales); }
+    if (c.moe.a16_decode) { upload(decode_scales_, &ExpertBank::decode_scales); }
     std::vector<ops::offloaded_moe::LosslessExpertDesign> lossless_design(banks.size());
     if (c.lossless) {
         // The weights' own multipliers (an NVFP4 bank's scale tail); zeros for banks without them. The design
@@ -447,6 +448,10 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
         if (c.moe.a4_prompts) {
             out.moe.prompt_scales = reinterpret_cast<const ops::offloaded_moe::ExpertScales*>(
                 static_cast<const std::byte*>(prompt_scales_.p) + per_layer * i);
+        }
+        if (c.moe.a16_decode) {
+            out.moe.decode_scales = reinterpret_cast<const ops::offloaded_moe::ExpertScales*>(
+                static_cast<const std::byte*>(decode_scales_.p) + per_layer * i);
         }
         // The W4A4 scalars the bank's A4 calls read: a W4A4 bank's own, or a 16-bit bank's prompt calls'.
         const bool a4_bank = banks[i].activation == ops::offloaded_moe::ExpertActivation::kA4;

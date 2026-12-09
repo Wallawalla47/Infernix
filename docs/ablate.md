@@ -62,8 +62,13 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   the same rule: the sidecar's layers are the artifact's stored layers, and each pass of a core layer is its own visit,
   cut with the layer's alpha (or that pass's entry of a list of one alpha a pass) and the layer's direction row. The
   refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B) reads a core layer's output at its last pass, as the hidden states a loop
-  publishes are. A sidecar fitted on the base model is applied as fitted: whether its direction still separates
-  refusals on the looped model is not measured.
+  publishes are. A sidecar fitted on the base model is applied as fitted. Measured on Qwen4-35B-A3B Dense8 (2026-12-08,
+  `tools/ablate grade`, JBB validation 87 harmful / 100 benign, `--ablate` always on, `--spec off`), the published
+  `refusal-cut-v1` sidecar keeps its effect under the loop (sliderforthewin's `ckpt_best`, `T = 3`): harmful refusals
+  78 → 7 of 87 (plain model 82 → 5), benign over-refusals 38 → 0 of 100 (plain 37 → 1), first-token KL on the benign
+  prompts 2.05 (plain 2.13; 0.83 against 0.98 where the stock model answered). The sidecar's gate thresholds were set
+  on the same 87 harmful prompts, so both arms' harmful counts are partly in-sample. Other loop adapters, depths and
+  the 27B and Flash-Next were not measured.
 
 Cutting a direction out of a projection's output is a rank-1 low-rank term in principle, but `--lora`'s kernels do not
 serve it: on Qwen3.8-Flash-Next its term is in none of the projections the model runs, the MoE lanes of every MoE

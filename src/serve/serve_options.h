@@ -209,6 +209,8 @@ struct ServeOptions {
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for thinking requests without a
     // token constraint (off by default).
     infernix::ReasoningLoopAction reasoning_loop = infernix::ReasoningLoopAction::Off;
+    // --tool-loop-guard on|off: the cross-turn tool-loop guard (tool_loop_guard.h; off by default).
+    bool tool_loop_guard = false;
     // --end-in-thinking refuse|allow: whether a turn may end while its thinking is open (refuse by default:
     // ThinkingControlOptions::end_turn_in_thinking off).
     bool end_turn_in_thinking = false;

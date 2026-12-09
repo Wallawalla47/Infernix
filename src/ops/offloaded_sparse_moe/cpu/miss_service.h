@@ -37,6 +37,9 @@ public:
         const std::uint32_t* csf = nullptr;
         const ExpertScales* scales  = nullptr; // host [E] (NVFP4 banks)
         GgmlExpertFormat ggml{};               // a GGUF bank: its records' formats (ggml_expert.h)
+        // Options::a16_requests: a W4A4 bank's W4A16 scalars (alpha = the stored multipliers), host [E], which its
+        // 16-bit requests (MissRequest::a16) read in place of `scales`.
+        const ExpertScales* decode_scales = nullptr;
     };
     struct Options {
         int workers     = 8;     // including the service thread
@@ -66,6 +69,10 @@ public:
         // (MissRequest::a8), whose jobs take w4a8_expert.h's route; it must equal those calls' choice. Without it
         // such a request is answered with EINVAL in the status word.
         bool nvfp4_a8 = false;
+        // W4A4 banks (activation kA4) whose decode and verification calls run W4A16 (Qwen4Exp's MoeConfig::a16_decode):
+        // those calls' requests (MissRequest::a16) take the exact W4A16 route over every layer's decode_scales; the
+        // other requests stay W4A4. Without it such a request is answered with EINVAL in the status word.
+        bool a16_requests = false;
         // Every layer's expert geometry; it must equal the calls' MoeExpertSource::shape (another
         // registered one than Flash-Next's for NVFP4 A16 banks, and fp8_shape for block-FP8 banks).
         ExpertShape shape = kFlashNextShape;

@@ -309,8 +309,12 @@ Forward::CallShape Forward::call_shape(const ForwardBatch& batch) const {
 
 ops::offloaded_moe::ExpertActivation Forward::expert_call_activation(const MoeParameters& p) const noexcept {
     // A prompt call (an eager chunk) of a 16-bit bank whose prompts run W4A4 takes the W4A4 routes on the checkpoint's
-    // scales; decode-form and verification calls keep the bank's 16-bit routes (qwen4_35b_a3b-design.md §9.4).
-    return eager_chunk_ && p.prompt_scales != nullptr ? ops::offloaded_moe::ExpertActivation::kA4 : p.bank->activation;
+    // scales; decode-form and verification calls keep the bank's 16-bit routes (qwen4_35b_a3b-design.md §9.4). A W4A4
+    // bank whose decode runs W4A16 (MoeConfig::a16_decode) takes the 16-bit routes in decode-form and verification calls
+    // and keeps W4A4 in prompt calls.
+    if (eager_chunk_ && p.prompt_scales != nullptr) { return ops::offloaded_moe::ExpertActivation::kA4; }
+    if (!eager_chunk_ && p.decode_scales != nullptr) { return ops::offloaded_moe::ExpertActivation::kA16; }
+    return p.bank->activation;
 }
 
 ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) const {
@@ -339,7 +343,9 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     // route. Flash-Next's take every call.
     const bool a4_residual = fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL &&
                              (eager_chunk_ || p.bank->shape() != ops::offloaded_moe::kQwen4_35BShape);
-    return (fast_.a8_experts_wide && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
+    // NVIDIA's W4A4 banks under --a8-activations: their 8-bit routes in prompt calls alone (a8_experts_prompts_only).
+    const bool a8_call = eager_chunk_ || !fast_.a8_experts_prompts_only;
+    return (fast_.a8_experts_wide && a8_call && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
                ? ops::offloaded_moe::WideA16::kA8
            : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
            : a4_residual
@@ -357,9 +363,11 @@ ops::offloaded_moe::NarrowA16 Forward::expert_narrow_a16(const MoeParameters& p)
     // bank's narrow jobs (the CPU service was created with the same choice, which moe_experts checks).
     const bool nvfp4_a16 = expert_call_activation(p) == ops::offloaded_moe::ExpertActivation::kA16 &&
                            p.bank->planes.gate_up_format == QType::NVFP4_MUL;
-    return nvfp4_a16 && fast_.expert_a4_narrow ? ops::offloaded_moe::NarrowA16::kA4Residual
-           : nvfp4_a16 && fast_.a8_experts     ? ops::offloaded_moe::NarrowA16::kA8
-                                               : ops::offloaded_moe::NarrowA16::kExact;
+    // NVIDIA's W4A4 banks under --a8-activations take the 8-bit route in prompt calls alone (a8_experts_prompts_only).
+    const bool a8_call = eager_chunk_ || !fast_.a8_experts_prompts_only;
+    return nvfp4_a16 && fast_.expert_a4_narrow  ? ops::offloaded_moe::NarrowA16::kA4Residual
+           : nvfp4_a16 && fast_.a8_experts && a8_call ? ops::offloaded_moe::NarrowA16::kA8
+                                                      : ops::offloaded_moe::NarrowA16::kExact;
 }
 
 bool Forward::trimmed_routes(const MoeParameters& p, std::int32_t columns) const {
@@ -488,9 +496,8 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
-    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs. Under an
-    // A4 residual route the larger of it and the exact route's, which Qwen4-35B-A3B's decode and verification calls
-    // take (expert_wide_a16).
+    // The bank's arithmetic, and with W4A4 prompt calls or W4A16 decode calls (MoeConfig::a4_prompts, a16_decode) the
+    // larger of both.
     const auto experts_ws = [&](ops::offloaded_moe::ExpertActivation activation) {
         const auto route_ws = [&](ops::offloaded_moe::WideA16 route) {
             return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
@@ -503,7 +510,8 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
         return a4_residual ? std::max(route_ws(wide_a16), route_ws(ops::offloaded_moe::WideA16::kExact)) : route_ws(wide_a16);
     };
     bytes += h * (k + sj) * t * bf +
-             (c.moe.a4_prompts ? std::max(experts_ws(expert_activation(c)), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
+             (c.moe.a4_prompts || c.moe.a16_decode
+                  ? std::max(experts_ws(ops::offloaded_moe::ExpertActivation::kA16), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
                                : experts_ws(expert_activation(c)));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
     // A loop visit's low-rank updates (Forward::low_rank): u of up to four downs over a slice of the columns.
@@ -2899,13 +2907,16 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
 
 
 ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_t layer) const {
-    // A 16-bit bank's W4A4 prompt call reads the checkpoint's W4A4 scalars (MoeParameters::prompt_scales).
+    // A 16-bit bank's W4A4 prompt call reads the checkpoint's W4A4 scalars (MoeParameters::prompt_scales), a W4A4 bank's
+    // W4A16 decode call the stored multipliers (MoeParameters::decode_scales).
     const ops::offloaded_moe::ExpertActivation activation = expert_call_activation(p);
     ops::MoeExpertSource source{.frame_base   = experts_.frame_bases.empty() ? nullptr : experts_.frame_bases.at(layer),
                                 .frames       = experts_.frames.at(layer),
                                 .host_records = reinterpret_cast<const std::uint8_t*>(p.bank->planes.device_records),
                                 .record_stride = p.bank->planes.record_stride,
-                                .scales        = activation != p.bank->activation ? p.prompt_scales : p.device_scales,
+                                .scales        = activation == p.bank->activation               ? p.device_scales
+                                                 : activation == ops::offloaded_moe::ExpertActivation::kA4 ? p.prompt_scales
+                                                                                                         : p.decode_scales,
                                 .activation    = activation,
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,

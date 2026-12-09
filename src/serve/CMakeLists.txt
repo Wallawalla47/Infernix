@@ -22,6 +22,7 @@ add_library(infernix_serve STATIC
   server_tools.cpp
   openai_responses_store.cpp
   translate.cpp
+  tool_loop_guard.cpp
   generation_service.cpp
   prefix_miss.cpp
   reasoning_store.cpp

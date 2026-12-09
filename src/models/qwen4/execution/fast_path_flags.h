@@ -62,6 +62,9 @@ struct ForwardFastPaths {
     // --a8-activations' hyper-connection prefill route (A8Routes::hc_prefill): Qwen4-35B-A3B's Q8 mixers' down GEMM in
     // prefill calls takes one int8 code per 32 activation values (ops::LinearRoutes::Q8Int8 to hyper_connection_mix).
     bool a8_hc_prefill = false;
+    // a8_experts and a8_experts_wide in prompt calls (eager chunks) alone: NVIDIA's W4A4 banks run as 16-bit banks
+    // under --a8-activations, whose decode and verification calls keep the exact 16-bit route (owner, 2026-12-05).
+    bool a8_experts_prompts_only = false;
 };
 
 // router-mma's narrowest call: prefill chunks and walk calls, never decode or verification rounds.

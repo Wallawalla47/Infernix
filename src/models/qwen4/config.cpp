@@ -1,6 +1,7 @@
 #include "models/qwen4/config.h"
 
 #include "artifact/schema.h"
+#include "core/temporary_switches.h"
 #include "models/qwen3_5/vision_config.h"
 #include "models/registry.h"
 
@@ -326,6 +327,13 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         out.text.moe.a4_prompts  = options.expert_a4_activations && !flash_next_experts && !options.lossless;
         out.text.moe.a16_experts = out.text.moe.a4_optional ? !options.expert_a4_activations || !flash_next_experts
                                                             : !scales || options.expert_a16_activations;
+        // W4A4 banks by their checkpoint may run their decode and verification calls on 16-bit activations
+        // (MoeConfig::a16_decode); prompts keep the checkpoint's 4-bit activations. The lossless route (and its design
+        // reference) keeps the banks' declared arithmetic in every call. TEMPORARY (candidates DP-02,
+        // INFERNIX_TMP_A16_DECODE): opt-in until it is measured at least as fast as 4-bit decode; the default is the
+        // owner's call (it changes the output).
+        out.text.moe.a16_decode = out.text.moe.a4_native && !out.text.moe.a16_experts && !options.lossless &&
+                                  temporary_switches::flag("INFERNIX_TMP_A16_DECODE");
         if (options.rope_yarn_factor > 1.0F && out.text.rope.theta <= 1.0F) {
             throw ArtifactError("YaRN needs a RoPE theta above 1");
         }

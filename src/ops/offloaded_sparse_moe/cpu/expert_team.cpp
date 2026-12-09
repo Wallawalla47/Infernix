@@ -58,7 +58,7 @@ std::size_t h_index(int job, int col, int h_blocks = kHBlocks) {
 CpuExpertTeam::CpuExpertTeam(Options options)
     : workers_(options.workers), isa_(options.isa), max_jobs_(options.max_jobs),
       spin_iterations_(options.spin_iterations), prefetch_bytes_(options.prefetch_bytes),
-      shape_(options.shape), activation_(options.activation), ggml_(options.ggml) {
+      shape_(options.shape), activation_(options.activation), ggml_(options.ggml), a16_jobs_(options.a16_jobs) {
     // Another geometry than Flash-Next's: NVFP4 A16 banks, and block-FP8 banks at fp8_shape (the jobs' formats are
     // checked per call: a GGUF pair needs Flash-Next's, ggml_cpu_supported).
     if (!registered_shape(shape_) ||
@@ -72,6 +72,10 @@ CpuExpertTeam::CpuExpertTeam(Options options)
     if (!cpu_isa_supported(isa_)) { throw std::invalid_argument("CpuExpertTeam: unsupported CPU ISA"); }
     if (ggml_ && activation_ != ExpertActivation::kA16) {
         throw std::invalid_argument("CpuExpertTeam: GGUF experts take the A16 activation");
+    }
+    if (a16_jobs_ && (activation_ != ExpertActivation::kA4 || ggml_ || options.narrow_a16 != NarrowA16::kExact ||
+                      options.nvfp4_a8)) {
+        throw std::invalid_argument("CpuExpertTeam: exact W4A16 jobs beside W4A4 ones need a W4A4 NVFP4 team");
     }
     narrow_a16_ = options.narrow_a16;
     if (narrow_a16_ == NarrowA16::kA4Residual &&
@@ -107,13 +111,16 @@ CpuExpertTeam::CpuExpertTeam(Options options)
         h8_.resize(columns * static_cast<std::size_t>(h_slices));
         h8_units_ = std::vector<std::atomic<int>>(static_cast<std::size_t>(max_jobs_) * h_slices);
     }
-    if (activation_ == ExpertActivation::kA16) {
+    if (activation_ == ExpertActivation::kA16 || a16_jobs_) {
         x16_.resize(xs_index(max_jobs_, 0, shape_.gate_up_blocks()));
         h16_.resize(h_index(max_jobs_, 0, shape_.h_blocks()));
+        x16n_.resize(x16_.size());
+        h16n_.resize(h16_.size());
         hv_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * shape_.intermediate);
         x_exp_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
         h_exp_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
-    } else {
+    }
+    if (activation_ != ExpertActivation::kA16) {
         x_gate_.resize(xs_index(max_jobs_, 0));
         x_up_.resize(xs_index(max_jobs_, 0));
         h_.resize(h_index(max_jobs_, 0));
@@ -172,7 +179,7 @@ void CpuExpertTeam::work_a16(int w) {
         const int emax = canon::a16_column_exponent(job.x[c], hidden);
         if (slice == 0) { x_exp_[column(j, c)] = emax; }
         encode_a16_blocks(job.x[c], emax, slice * slice_blocks, (slice + 1) * slice_blocks,
-                          &x16_[xs_index(j, c, x_blocks)]);
+                          &x16_[xs_index(j, c, x_blocks)], &x16n_[xs_index(j, c, x_blocks)]);
         beat(w);
     }
     barrier();
@@ -182,15 +189,18 @@ void CpuExpertTeam::work_a16(int w) {
          i = next_unit_.fetch_add(1, std::memory_order_relaxed)) {
         const int j = i / h_blocks, u = i % h_blocks;
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
-        const canon::A16Block* xb[kMaxColumns];
+        const A16CpuBlock* xb[kMaxColumns];
+        const std::uint8_t* xn[kMaxColumns];
         std::uint16_t* hv[kMaxColumns];
         int exps[kMaxColumns];
         for (int c = 0; c < job.ncols; ++c) {
             xb[c]   = &x16_[xs_index(j, c, x_blocks)];
+            xn[c]   = &x16n_[xs_index(j, c, x_blocks)];
             exps[c] = x_exp_[column(j, c)];
             hv[c]   = &hv_[column(j, c) * intermediate];
         }
-        gate_up_units_a16(isa_, shape_, job.rg16(), job.scales, xb, exps, job.ncols, u, u + 1, hv, prefetch_bytes_);
+        gate_up_units_a16(isa_, shape_, job.rg16(), job.scales, xb, xn, exps, job.ncols, u, u + 1, hv,
+                          prefetch_bytes_);
         beat(w);
     }
     barrier();
@@ -201,7 +211,8 @@ void CpuExpertTeam::work_a16(int w) {
         const int packed = round_columns_[static_cast<std::size_t>(i)];
         const int j = packed / kMaxColumns, c = packed % kMaxColumns;
         h_exp_[column(j, c)] =
-            encode_a16(&hv_[column(j, c) * intermediate], intermediate, &h16_[h_index(j, c, h_blocks)]);
+            encode_a16(&hv_[column(j, c) * intermediate], intermediate, &h16_[h_index(j, c, h_blocks)],
+                       &h16n_[h_index(j, c, h_blocks)]);
         beat(w);
     }
     barrier();
@@ -211,9 +222,13 @@ void CpuExpertTeam::work_a16(int w) {
          i = next_rows_.fetch_add(1, std::memory_order_relaxed)) {
         const int j = i / down_items, rg = (i % down_items) * kRowsPerItem;
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
-        const canon::A16Block* hb[kMaxColumns];
-        for (int c = 0; c < job.ncols; ++c) { hb[c] = &h16_[h_index(j, c, h_blocks)]; }
-        down_rows_a16(isa_, shape_, job.rg16(), job.scales, hb, &h_exp_[column(j, 0)], job.ncols, rg,
+        const A16CpuBlock* hb[kMaxColumns];
+        const std::uint8_t* hn[kMaxColumns];
+        for (int c = 0; c < job.ncols; ++c) {
+            hb[c] = &h16_[h_index(j, c, h_blocks)];
+            hn[c] = &h16n_[h_index(j, c, h_blocks)];
+        }
+        down_rows_a16(isa_, shape_, job.rg16(), job.scales, hb, hn, &h_exp_[column(j, 0)], job.ncols, rg,
                       rg + kRowsPerItem, job.y, prefetch_bytes_);
         beat(w);
     }
@@ -481,6 +496,10 @@ void CpuExpertTeam::work(int w) {
         }
         return;
     }
+    if (!jobs_.empty() && jobs_.front().a16) { // a W4A4 team's exact W4A16 round (Options::a16_jobs)
+        work_a16(w);
+        return;
+    }
     if (activation_ == ExpertActivation::kA16) {
         // A request on the 8-bit route takes it whatever narrow_a16 says (the call chose it).
         if (!jobs_.empty() && jobs_.front().a8) {
@@ -578,10 +597,12 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
     if (static_cast<int>(jobs.size()) > max_jobs_) { throw std::invalid_argument("CpuExpertTeam: too many jobs"); }
     const bool ggml = jobs.front().ggml.valid();
     const bool a8   = jobs.front().a8;
+    const bool a16  = jobs.front().a16;
     for (const auto& job : jobs) {
         // An 8-bit job: a GGUF pair (not block-FP8) of a team with ggml_a8, or an NVFP4 W4A16 expert of a team
         // with nvfp4_a8 (x8_ is allocated only then).
         if (job.ncols < 1 || job.ncols > kMaxColumns || !job.record || job.ggml.valid() != ggml || job.a8 != a8 ||
+            job.a16 != a16 || (a16 && (!a16_jobs_ || ggml || a8)) ||
             (ggml && job.csf != nullptr) ||
             (ggml && (!ggml_ || !ggml_cpu_supported(job.ggml, shape_))) ||
             (a8 && (ggml ? xa_.empty() || job.ggml.gate_up == QType::FP8_E4M3FN_B128 : x8_.empty()))) {

@@ -83,6 +83,11 @@ infernix_add_test(infernix_serve_options_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_options.cpp"
   LIBRARIES infernix_serve)
 
+# The cross-turn tool-loop guard (--tool-loop-guard): loop counting, back-off and the guarded request (CPU only).
+infernix_add_test(infernix_tool_loop_guard_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tool_loop_guard.cpp"
+  LIBRARIES infernix_serve)
+
 # Inkling 2's launch options: refused by flag, never ignored; the callers' configurations start (CPU only).
 infernix_add_test(infernix_inkling2_options_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_options.cpp"

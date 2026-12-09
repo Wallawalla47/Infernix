@@ -72,6 +72,9 @@ infernix_add_test(infernix_qwen4_ngram_hash_test
 infernix_add_test(infernix_qwen4_expert_activations_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_activations.cpp"
   LIBRARIES infernix_model_loading)
+# TEMPORARY (candidates DP-02): the same resolution with W4A4 banks' 16-bit decode switched on.
+add_test(NAME infernix_qwen4_expert_activations_a16_decode_test COMMAND infernix_qwen4_expert_activations_test)
+set_tests_properties(infernix_qwen4_expert_activations_a16_decode_test PROPERTIES ENVIRONMENT "INFERNIX_TMP_A16_DECODE=1")
 
 # The n-gram volume reader on a synthetic volume (CPU and disk only).
 infernix_add_test(infernix_qwen4_ngram_volume_test
