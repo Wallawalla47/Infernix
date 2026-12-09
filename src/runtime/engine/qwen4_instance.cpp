@@ -1229,9 +1229,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.gate_open_token = one("<|im_start|>");
         program_options.gate_user_token = one("user");
         program_options.gate_end_token  = one("<|im_end|>");
-        // Optional: a tokenizer without it renders no tool result as a user message's own token.
-        const std::vector<TokenId> tool = instance->frontend.tokenize_text("<tool_response>");
-        program_options.gate_tool_token = tool.size() == 1 ? tool.front() : TokenId{-1};
+        // Flash-Next's template renders tool results as user messages of <tool_response> blocks, so its tokenizer
+        // must hold the token (else every tool result would read as a user turn); Qwen4-35B-A3B's renders role `tool`,
+        // where the token is only a further guard.
+        if (model == "Qwen3.8-Flash-Next") {
+            program_options.gate_tool_token = one("<tool_response>");
+        } else {
+            const std::vector<TokenId> tool = instance->frontend.tokenize_text("<tool_response>");
+            program_options.gate_tool_token = tool.size() == 1 ? tool.front() : TokenId{-1};
+        }
     }
     // --dynamic-ablation: the Model's gate.
     if (program_options.ablation_gate != nullptr) {
