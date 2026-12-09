@@ -1,5 +1,5 @@
 import { History } from "lucide-react";
-import type { ComponentProps } from "react";
+import { useMemo, type ComponentProps } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -9,8 +9,6 @@ import type { MetricsRequestRow, MetricsSnapshot } from "@/lib/api-types";
 import { useLive } from "@/lib/events";
 import { formatClock, formatCount, formatMs, formatRatio, formatTokS } from "@/lib/format";
 import { cn } from "@/lib/utils";
-
-const SHOWN = 25;
 
 type AblationMode = NonNullable<MetricsSnapshot["engine"]["ablation"]>;
 
@@ -123,7 +121,8 @@ function ModeBadge({ mode, rows }: { mode: AblationMode; rows: MetricsRequestRow
 
 export function RecentRequests({ className }: { className?: string }) {
   const metrics = useLive((live) => live.metrics);
-  const rows = metrics ? metrics.requests.slice(-SHOWN).reverse() : [];
+  // Every request the server keeps (its last 128), newest first; the table scrolls.
+  const rows = useMemo(() => (metrics ? metrics.requests.slice().reverse() : []), [metrics]);
   const experts = rows.some((row) => row.expert_lookups > 0);
   const mode = metrics?.engine.ablation ?? null;
   const gated = mode === "dynamic";
@@ -135,7 +134,10 @@ export function RecentRequests({ className }: { className?: string }) {
           <History className="size-4 text-muted-foreground" />
           Recent requests
         </CardTitle>
-        <CardDescription>The newest first; the server keeps its last 128.</CardDescription>
+        <CardDescription>
+          The newest first: {rows.length === 1 ? "the one request" : `all ${rows.length} requests`} the server keeps (its
+          last 128).
+        </CardDescription>
         {mode && metrics ? (
           <CardAction>
             <ModeBadge mode={mode} rows={metrics.requests} />

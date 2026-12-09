@@ -1306,6 +1306,14 @@ int test_assistant_continuation() {
                                             options);
                       }),
                       "assistant continuation accepted an ambiguous Thinking opener");
+    // An absent enable_thinking is the template's own default, thinking on.
+    options.enable_thinking.reset();
+    failures += check(throws_invalid_argument([&] {
+                          (void)render_chat({chat_message(infernix::ChatRole::User, "question"),
+                                             chat_message(infernix::ChatRole::Assistant, "prefix")},
+                                            options);
+                      }),
+                      "assistant continuation accepted an absent enable_thinking (the template's default, on)");
     options.enable_thinking = false;
     const auto literal      = render_chat(
         {chat_message(infernix::ChatRole::User, "question"),
@@ -4850,6 +4858,17 @@ int test_checkpoint_template_prepare_lowers_instruction_roles() {
                                                                 infernix::ChatRole::System})) ==
                           data.token_ids.size(),
                       "count_tokens failed where the same guarded generation request succeeded");
+    std::vector<infernix::TokenId> tokenized;
+    try {
+        tokenized = guarded
+                        .tokenize_chat(role_history_input({infernix::ChatRole::System, infernix::ChatRole::User,
+                                                           infernix::ChatRole::Assistant, infernix::ChatRole::System}))
+                        .ids;
+    } catch (const std::exception& error) {
+        std::cerr << "tokenize_chat: " << error.what() << '\n';
+    }
+    failures += check(tokenized == data.token_ids,
+                      "tokenize_chat failed or differed where the same guarded generation request succeeded");
     const auto developer_prepared =
         guarded.prepare(role_history_input({infernix::ChatRole::System, infernix::ChatRole::User,
                                             infernix::ChatRole::Assistant,

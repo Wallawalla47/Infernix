@@ -299,7 +299,11 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
                     turn_index == 0 &&
                     (turn.role == ChatRole::System || turn.role == ChatRole::Developer) &&
                     part.kind == ContentKind::Text;
-                if (leading_instruction) {
+                if (leading_instruction && text_bytes == 0) {
+                    // A boundary before any instruction text (an empty first block, which the Anthropic API
+                    // refuses to mark) has no frontier: ignored, as an unrepresentable advisory boundary is
+                    // (an empty message part's boundary, below, stays a message-part marker).
+                } else if (leading_instruction) {
                     input.context_cache.markers.push_back(infernix::PromptCacheMarker{
                         .kind     = part.cache_boundary_after->kind,
                         .evidence = part.cache_boundary_after->evidence,

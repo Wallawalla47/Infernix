@@ -634,6 +634,14 @@ splits; the gate cut requests at their user turn by probe and by its decision ta
 beside a cut one, cut a restarted engine's repeated request from its saved turn score, and read all 80 user turns of
 one prompt call.
 
+## LoRA adapters
+
+`--lora FOLDER` applies a Hugging Face PEFT LoRA adapter at runtime on every artifact, its experts resident or
+offloaded: the Gated DeltaNet and attention projections (the QSA indexer's `index_qk_proj` included) and the shared
+expert's, up to rank 128, not the router or the routed experts. It runs on every route (`--lossless` computes it as
+PEFT does), with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), at any
+`--concurrency`. The modules, the arithmetic and the memory are in [LoRA adapters](lora.md#qwen4-35b-a3b).
+
 ## Loop adapter
 
 `--loop-adapter` runs Jason Titus's Looped Qwen4-35B-A3B recurrent-depth adapter at runtime: layers 12-27 run
@@ -649,7 +657,7 @@ measured perplexity and speed are in [Looped Qwen4-35B-A3B](looped-qwen.md#loope
   start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
   E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
   8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
-- LoRA adapters, tree verification of MTP drafts (the start refuses both) and GGUF imports.
+- Tree verification of MTP drafts (the start refuses it) and GGUF imports.
 
 ## Performance
 

@@ -196,6 +196,7 @@ Json stats_row(const std::deque<Sample>& samples, std::size_t last) {
             {"decode_s", sum.decode_s},
             {"decode_tok_s", ratio(static_cast<double>(sum.output), sum.decode_s)},
             {"batch", count ? Json(1.0) : Json(nullptr)},
+            {"rounds", sum.drafted / 7},
             {"drafted", sum.drafted},
             {"accepted", sum.accepted},
             {"acceptance", ratio(static_cast<double>(sum.accepted), static_cast<double>(sum.drafted))},

@@ -765,6 +765,21 @@ void undeclared_parameters() {
             "a streamed call's undeclared parameter was not counted as a schema mismatch");
 }
 
+// A strict tool whose root is a reference: its required properties are the referenced object's, as the grammar
+// enforces them, so required_arguments_missing counts them.
+void referenced_required() {
+    const Json root = {{"$ref", "#/$defs/p"},
+                       {"$defs",
+                        {{"p",
+                          {{"type", "object"},
+                           {"properties", {{"value", {{"type", "string"}}}}},
+                           {"required", Json::array({"value"})},
+                           {"additionalProperties", false}}}}}};
+    const auto bound = contract(root, true);
+    require(bound && bound->tools.size() == 1 && bound->tools[0].required == std::vector<std::string>{"value"},
+            "a strict tool's referenced root lost its required properties");
+}
+
 // PromptOptions::withdrawn_tool_names (Anthropic mid-conversation tool changes): a withdrawn listed declaration
 // leaves the contract, a deferred declaration may then take its name (a redefinition), and a contract every
 // declaration of which is withdrawn is none at all.
@@ -1039,6 +1054,7 @@ void run() {
     auto compiled = compiler();
     withdrawn_declarations();
     undeclared_parameters();
+    referenced_required();
     answer_schemas();
     basic_contracts(compiled);
     selected_contracts(compiled);

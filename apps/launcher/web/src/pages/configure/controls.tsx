@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/tooltip";
 import { getFlag, getFlagValues, setFlag, setFlagValues, type TakesValue } from "@/lib/args";
-import { cleanPath, cn } from "@/lib/utils";
+import { baseName, cleanPath, cn } from "@/lib/utils";
 
 export const UNSET = "__unset__";
 
@@ -43,6 +43,28 @@ export interface FormContext {
   args: string[];
   setArgs: (args: string[]) => void;
   takesValue: TakesValue;
+  /** The model's default configuration (its default_args): what a flag's tooltip names beside the server's default. */
+  defaultArgs: string[];
+}
+
+/** What the model's default configuration sets `flag` to ("on" for a switch, a file's name for a path), or null when
+ * it leaves the flag unset, so the server's default (each control's `help` states it) applies. */
+export function configDefault(form: FormContext, flag: string): string | null {
+  const value = getFlag(form.defaultArgs, flag, form.takesValue);
+  if (value === undefined) return null;
+  if (value === true) return "on";
+  return /[\\/]/.test(value) ? baseName(value) : value;
+}
+
+/** The tooltip's line for configDefault: shown only where the model's default configuration sets the flag. */
+export function ConfigDefaultNote({ value }: { value: string | null }) {
+  if (value === null) return null;
+  return (
+    <span className="mt-1.5 block">
+      <span className="font-medium text-foreground">This model's default configuration: </span>
+      <span className="font-mono text-[11px]">{value}</span>
+    </span>
+  );
 }
 
 function Row({
@@ -50,6 +72,7 @@ function Row({
   help,
   usage,
   flag,
+  form,
   children,
   wide = false,
 }: {
@@ -57,9 +80,14 @@ function Row({
   help: string;
   usage?: string;
   flag: string;
+  form: FormContext;
   children: ReactNode;
   wide?: boolean;
 }) {
+  const configured = configDefault(form, flag);
+  const spoken = [help, configured !== null ? `This model's default configuration: ${configured}.` : "", usage ? `When to use: ${usage}` : ""]
+    .filter((part) => part.length > 0)
+    .join(" ");
   return (
     <div className={cn("flex gap-3 py-2.5", wide ? "flex-col" : "flex-col sm:flex-row sm:items-center sm:justify-between")}>
       <div className="min-w-0 sm:max-w-[58%]">
@@ -69,6 +97,7 @@ function Row({
             label={
               <span className="block max-w-sm leading-relaxed">
                 {help}
+                <ConfigDefaultNote value={configured} />
                 {usage ? (
                   <span className="mt-1.5 block text-muted-foreground">
                     <span className="font-medium text-foreground">When to use: </span>
@@ -80,7 +109,7 @@ function Row({
           >
             <CircleHelp
               className="size-3.5 cursor-help text-muted-foreground/70"
-              aria-label={usage ? `${help} When to use: ${usage}` : help}
+              aria-label={spoken}
             />
           </Hint>
         </div>
@@ -189,7 +218,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
   switch (control.kind) {
     case "switch":
       return (
-        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form}>
           <div className="flex sm:justify-end">
             <Switch checked={current !== undefined} onCheckedChange={(checked) => set(checked)} aria-label={control.label} />
           </div>
@@ -197,7 +226,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       );
     case "number":
       return (
-        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form}>
           <CommitInput
             type="number"
             value={typeof current === "string" ? current : ""}
@@ -223,7 +252,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
         />
       );
       return (
-        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} wide={control.wide}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form} wide={control.wide}>
           {control.path ? (
             <div className="flex gap-2">
               {box}
@@ -244,7 +273,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       const value = typeof current === "string" ? current : UNSET;
       const known = control.options.some((option) => option.value === value);
       return (
-        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form}>
           <Select value={value} onValueChange={(next) => set(next === UNSET ? null : next)}>
             <SelectTrigger aria-label={control.label}>
               <SelectValue />
@@ -265,7 +294,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
     case "list": {
       const values = getFlagValues(args, control.flag, takesValue);
       return (
-        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} wide>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form} wide>
           <CommitInput
             value={values.join(" ")}
             placeholder={control.placeholder ?? "none"}
@@ -282,7 +311,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       const text = typeof current === "string" ? current : "";
       const isAuto = text === "auto";
       return (
-        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form}>
           <div className="flex items-center gap-2">
             <CommitInput
               value={isAuto ? "" : text}

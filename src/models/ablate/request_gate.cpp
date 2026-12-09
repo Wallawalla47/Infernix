@@ -32,9 +32,12 @@ RequestGate plan_request_gate(std::vector<GateTurn> turns, bool thinking, const 
     const double threshold = gate.threshold(thinking);
     if (g.first > 0 && g.max >= threshold) {
         g.state = RequestGate::State::Cut;
+        // The first turn that fired, from the table's highest scores through each. A turn the table no longer holds
+        // leaves it unknown (a later turn's highest may be that turn's score): the report's `turn` is then null.
         for (std::size_t t = 0; t < g.first && !g.trigger; ++t) {
             const std::optional<double> score = table.find(g.turns[t].key);
-            if (score && *score >= threshold) { g.trigger = static_cast<std::uint32_t>(t); }
+            if (!score) { break; }
+            if (*score >= threshold) { g.trigger = static_cast<std::uint32_t>(t); }
         }
         return g;
     }

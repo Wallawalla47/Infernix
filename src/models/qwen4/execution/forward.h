@@ -615,17 +615,37 @@ private:
         const LoopVisit& v     = loop.visits[visit];
         return v.layer >= loop.core_begin && v.layer < loop.core_end ? loop.visit_of(v.layer) : visit;
     }
-    // A loop visit's low-rank updates of its projections (LoopVisitUpdates; Flash-Next's adapters): each target's
+    // A loop visit's low-rank updates of its projections (LowRankUpdates; Flash-Next's adapters): each target's
     // update of input x (BF16 [K, T] contiguous) added into its destination (the projection's output, BF16 or the
     // router's FP32 logits, over x's columns). Targets that share a down share its rank rows. Decode and verification
     // calls run slices of at most 64 columns (ops/loop.h), so a column's bytes do not depend on its round's width; a
     // prompt call runs wide slices (the loop's prompt rule, loop_before).
+    // A --lora adapter's updates (the stored layer's, on every call of the layer) come after the loop visit's, through
+    // lora_terms: the targets are one site's modules (LowRankUpdate::site).
     struct LowRankTarget {
-        const std::optional<LoopLowRank>* update;
+        const std::optional<LowRankUpdate>* update;
         Tensor destination;
     };
     template <class A>
     void low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
+    // A --lora site's terms (PEFT's: added after the projection's rounding): U = A x of the site's stacked A
+    // (ops::lora_shrink over all of x's columns), then each target's s B U added into its destination (BF16, or the
+    // shared expert's FP32 score) by ops::lora_term_add, one launch per output type. A column's bits do not depend on
+    // the call's width or its place in it.
+    template <class A>
+    void lora_terms(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
+    // The low-rank updates the current layer's projections take, in the order they add: the loop visit's (updates_),
+    // then the --lora adapter's (`lora`, the mixer's or MoE's parameters'); either may be null.
+    [[nodiscard]] std::array<const LowRankUpdates*, 2> low_ranks(const LowRankUpdates* lora) const noexcept {
+        return {updates_, lora};
+    }
+    template <class Pred>
+    [[nodiscard]] static bool any_low_rank(const std::array<const LowRankUpdates*, 2>& sets, Pred pred) {
+        for (const LowRankUpdates* u : sets) {
+            if (u != nullptr && pred(*u)) { return true; }
+        }
+        return false;
+    }
     template <class A> void layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
                                        Tensor& residual, const ForwardTap* tap);
     template <class A> void layer_mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
@@ -712,6 +732,14 @@ private:
         std::int32_t out_row      = 0;
     };
     void lossless_project_shared(const Tensor& x, std::span<const LosslessPart> parts);
+    // A --lora adapter's updates of projections of x, each added to its rounded output (PEFT's FP32 adapter path, each
+    // operation correctly rounded): one ops::lossless_lora_shrink a down (q_proj's query and gate share one), then
+    // ops::lossless_lora_add each target. Absent updates are skipped.
+    struct LosslessLoraTarget {
+        const std::optional<LowRankUpdate>* update = nullptr;
+        Tensor* destination                        = nullptr;
+    };
+    void lossless_lora(const Tensor& x, std::span<const LosslessLoraTarget> targets);
     Tensor lossless_mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject);
     void lossless_ple(const PleParameters& p, Tensor& residual, const ForwardBatch& batch);
     Tensor lossless_gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch);
@@ -789,7 +817,7 @@ private:
     bool split_call_ = false;
     // The low-rank updates of the visit whose mixer and MoE layer_impl runs (LoopVisitParameters::updates), else null:
     // set around those two calls only, so the MTP block's attention after the last layer never reads them.
-    const LoopVisitUpdates* updates_ = nullptr;
+    const LowRankUpdates* updates_ = nullptr;
     // A prompt call's MoE combine left for the next layer's attention mix (ops::hyper_connection_combine_mix), which
     // folds it into its norm: the residual streams are read and written once. The buffers live for the whole
     // Forward::run_impl call (beyond a layer's workspace scope) and each layer's MoE writes its outputs into them in

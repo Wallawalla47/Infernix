@@ -3905,8 +3905,8 @@ public:
         const std::uint64_t weights = parameters_.model.device_weight_bytes();
         out.weights                 = ArenaMemorySummary{weights, weights, weights};
         out.workspace               = ArenaMemorySummary{work_capacity_, work_capacity_, work_capacity_};
-        // --ablate's direction beside the weights' arena (0 without a sidecar), where a LoRA adapter's factors are counted.
-        out.adapter_bytes           = parameters_.ablate_bytes();
+        // --ablate's direction and a --lora adapter's factors beside the weights' arena (0 without either).
+        out.adapter_bytes           = parameters_.ablate_bytes() + parameters_.lora_bytes();
         // The graphs' share of the frames' sizing reserve, and what their startup capture took (serve warns when it
         // took more).
         out.cuda_graph_allowance_bytes = sizing_.reserve;
@@ -3941,7 +3941,7 @@ public:
         const std::uint64_t draft   = model.draft_device_bytes();
         out.device.weights          = model.device_weight_bytes() - draft;
         out.device.drafter          = draft + plan_.bytes.drafter;
-        out.device.adapter          = parameters_.ablate_bytes(); // --ablate's direction (0 without a sidecar)
+        out.device.adapter          = parameters_.ablate_bytes() + parameters_.lora_bytes(); // --ablate, --lora
         out.device.state            = plan_.bytes.state + plan_.bytes.io - plan_.bytes.drafter;
         out.device.workspace        = work_capacity_;
         out.device.staging          = plan_.bytes.staging + plan_.bytes.residency;
@@ -3983,7 +3983,18 @@ public:
         // The banks' records are among the model's host objects when every expert is loaded into RAM.
         const std::uint64_t host_weights = model.host_weight_bytes();
         out.host.weights = tier_ || !residency_ ? host_weights : host_weights - std::min(host_weights, bank_host_bytes_);
-        out.host.ngram   = volume_.resident() ? NgramVolume::resident_bytes(volume_.table()) : NgramVolume::cache_bytes(volume_.table());
+        // The n-gram table: in RAM whole, or (--ngram-residency volume) on the SSD behind a row cache, whose filled rows
+        // are the table's only part in RAM.
+        const NgramTableConfig& table      = volume_.table();
+        const std::uint64_t table_bytes    = NgramVolume::resident_bytes(table);
+        const std::uint64_t rows_in_ram    = std::min(volume_.rows_in_ram(), table.rows);
+        out.host.ngram      = volume_.resident() ? table_bytes : NgramVolume::cache_bytes(table);
+        out.host.ngram_used = volume_.resident() ? table_bytes : rows_in_ram * table.row_bytes;
+        if (!volume_.resident() && table.rows != 0) {
+            out.ssd.ngram = table_bytes - static_cast<std::uint64_t>(static_cast<double>(table_bytes) *
+                                                                     (static_cast<double>(rows_in_ram) /
+                                                                      static_cast<double>(table.rows)));
+        }
         out.host.staging = kUploadStagingRingBytes + pinned_buffer_bytes();
         out.vram_headroom = sizing_.headroom; // the frames' sizing kept it free
         return out;

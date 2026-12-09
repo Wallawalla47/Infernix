@@ -100,8 +100,11 @@ One page, top to bottom:
   and n-gram traffic of Qwen3.8-Flash-Next shows here); the browser remembers the choice. Everything
   comes from the operating system and the NVIDIA driver; no other software is needed. CPU temperature
   on Windows is the CPU package sensor from HWiNFO or Core Temp when one of them runs (HWiNFO needs
-  *Shared Memory Support* on), otherwise the ACPI thermal zone Windows reports, a motherboard sensor
-  rather than the package; a PC that exposes neither shows no temperature. Linux reads the kernel's
+  *Shared Memory Support* on; the free version turns it off after 12 hours, and the gauge says **HWiNFO not
+  sharing** while HWiNFO runs without it), otherwise the hottest ACPI thermal zone Windows reports, a
+  motherboard sensor rather than the package. A zone counts only once its reading has changed: many boards
+  report one that holds a fixed firmware value (such as 27.85 °C) whatever the load, which is not shown. A
+  PC that exposes neither shows no temperature. Linux reads the kernel's
   hwmon sensors (coretemp, k10temp). With more than one NVIDIA GPU the gauges show the inference GPU,
   taken to be the one with the most VRAM (the first of equals in the driver's order): CUDA numbers the
   fastest device first, so on a PC with a smaller second card `infernix-serve`'s default `--device 0`
@@ -125,16 +128,19 @@ One page, top to bottom:
   VRAM the server's plan keeps for what it allocates later, such as CUDA graphs not yet captured: it is
   still free on the card, so it is drawn faint, counts towards the server's figure and comes out of
   **Free**, which then sits near the headroom. While the server uses an SSD
-  tier (an SSD prefix cache, or experts read from the artifact on the SSD), each part on the SSD is
-  listed with its size. A part keeps its colour in every bar; hovering one gives its exact size and
+  tier (an SSD prefix cache, experts read from the artifact on the SSD, or an n-gram table read from its
+  volume with `--ngram-residency volume`), each part on the SSD is listed with its size; **N-gram table on
+  the SSD** also gives the share of the table left there and how much of it the RAM row cache holds (the
+  RAM bar's n-gram part is that cache, its filled rows solid). A part keeps its colour in every bar; hovering one gives its exact size and
   what it is. The parts come from `memory` in the server's `/metrics?format=json`
   ([serving](serving.md#json-representation)), as do the free VRAM and RAM the other programs' share
   follows from (the server's own readings, which its headroom and reserve are kept against); an older
   `infernix-serve` reports no parts, and the panel says so. Under WSL2 RAM is the Linux VM's.
 - **Inference statistics**: the same figures as `infernix-serve`'s console panel, over the last ten
   requests and the whole session of the loaded model: requests, time to first token, prompt-cache hit
-  rate, prefill and decode tok/s, mean decode batch, drafter acceptance and accepted tokens per
-  round, n-gram acceptance, and the VRAM expert-cache hit rate (Qwen3.8-Flash-Next and the
+  rate, prefill and decode tok/s, mean decode batch, drafter acceptance, drafted and accepted tokens per
+  drafted round (the model's own token each round adds is not counted, and requests that decode together
+  draft fewer tokens a round each), n-gram acceptance, and the VRAM expert-cache hit rate (Qwen3.8-Flash-Next and the
   Qwen3.5-122B-A10B). They come from `session_stats` in the server's `/metrics?format=json`
   ([serving](serving.md#json-representation)); with an older `infernix-serve` the UI derives them
   from its last 128 requests. The drafter's cells read **no drafts** when none of the requests'
@@ -144,7 +150,8 @@ One page, top to bottom:
 - **Requests**: per-request TTFT and decode speed, and the coding tools' requests as the launcher
   routed them (by pin, route, name or as the loaded model), with the client and API key and, while
   a long prompt is processed, its progress (tokens processed of the prompt, from the cache and
-  computed). **Recent requests** lists the server's settled requests with their prompt, the share
+  computed). **Recent requests** lists the server's settled requests (all it keeps, its last 128, the
+  newest first, in a box that scrolls) with their prompt, the share
   the prefix cache supplied (**Cached**) and the tokens the model computed (**Filled**); for a request
   the ablation gate cut, **Filled** counts its stock pass and its cut pass, and hovering it splits the
   two. With an ablation sidecar loaded ([`--ablate`](ablate.md)) the card names the mode: **every
@@ -176,7 +183,8 @@ folder levels deep, reading file headers only:
   `adapter_config.json` and `adapter_model.safetensors`, named by the folder, with the base model,
   rank and modules its config names. It is matched to the models of that base (an adapter of
   `Qwen/Qwen3.8-27B`, or of a repackaging such as `unsloth/Qwen3.8-27B-bnb-4bit`, to the Qwen3.8-27B
-  artifacts; one of `thinkingmachines/Inkling-2-Mini` to the Inkling 2 Mini artifacts); whether `infernix-serve`
+  artifacts; one of `Qwen/Qwen4-35B-A3B` to the Qwen4-35B-A3B artifacts, their experts resident or offloaded; one
+  of `thinkingmachines/Inkling-2-Mini` to the Inkling 2 Mini artifacts); whether `infernix-serve`
   can apply it is the server's to say (below).
 - **Ablation sidecars** ([`--ablate`](ablate.md)): a `.safetensors` file in the `ablate-direction-v3`
   format, named by its file (a `tools/ablate` run's `sidecar.safetensors` by its folder), with the layers
@@ -231,7 +239,7 @@ drafter**, an opt-in for long agent and coding sessions (never a default): namin
 drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spec auto`, with the proposal head where
 the defaults name it (not on the NVFP4 27Bs, whose DFlash2 drafts from the screened full head); the
 **Speculative decoding** select offers DSpine there too. The **LoRA adapter** picker (the dense
-27Bs and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
+27Bs, Qwen4-35B-A3B and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
 picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
 field and every option that names a file or folder (the chat template, log and cache files, the SSD cache folder)
 have **Browse**, a browser of the folders and files of the computer running the launcher (a file the server writes
@@ -255,11 +263,15 @@ only when the installed `infernix-serve` lists its option.
 [`tests/test_launcher_option_coverage.py`](../tests/test_launcher_option_coverage.py) fails when an
 option of the server has no control.
 
-**Help text.** Each control's **?** tooltip says what the option does and what it changes (its default
-included), then, under **When to use:**, how and when to use it: when to turn it on or change it, the
-trade-off, the recommended setting, or that it is for debugging or qualification runs and should stay
-unset. The fields the page draws itself (**Context length**, **Concurrent requests**, the drafter,
-n-gram volume, adapter and sidecar pickers) show the same two parts under their label. The texts are
+**Help text.** Each control's **?** tooltip says what the option does and what it changes, with the
+server's default (what `infernix-serve` does without the option); where the model's default
+configuration sets the option, **This model's default configuration:** gives that value (`int8`, `auto`,
+`on` for a switch). Then, under **When to use:**, it says how and when to use it: when to turn it on or
+change it, the trade-off, the recommended setting, or that it is for debugging or qualification runs and
+should stay unset. The fields the page draws itself (**Context length**, **Concurrent requests**,
+**Speculative decoding**, the drafter, n-gram volume, adapter and sidecar pickers) show the same parts
+under their label. `tests/test_launcher_option_coverage.py` fails a control whose tooltip states no
+default. The texts are
 `help` and `usage` in `apps/launcher/web/src/pages/configure/options.ts`, taken from
 `infernix-serve --help` and these documents; the reference drawer, **All options**, shows the server's
 own text.
@@ -344,6 +356,11 @@ NVFP4 artifacts an expert offload option (`--expert-ram-mib N`, `--expert-csf`, 
 refuses auto there: the launcher leaves `--max-context auto` out of such a launch (the server's default context,
 8,192 tokens, applies) and the preview says so, so give **Context length** a number.
 
+A model whose native context is already the most `infernix-serve` serves (1,048,576 tokens: Qwen4-35B-A3B) has no
+**YaRN factor** field, and a saved `--rope-yarn-factor` is left out of its launches. Qwen4-35B-A3B's artifacts bundle
+their DFlash2 drafter, which `--spec auto` uses, so they have no **DFlash2 drafter** picker either; a Qwen4-35B-A3B
+artifact without a bundled DFlash2 (a bare conversion) takes a drafter artifact there.
+
 The launcher sets `--host`, `--port`, `--model-id` (the model id), `--any-model-name`,
 `--log-stats-panel off` and `--log-colours off` itself; they are removed from saved parameters.
 
@@ -358,7 +375,7 @@ the folder browser; by default each repository gets its own subfolder. Any other
 entered by its `owner/name`.
 
 **Discover → LoRA adapters** asks Hugging Face for the PEFT LoRA adapters of a base model
-(Qwen3.8-27B, Qwen3.6-27B or Inkling 2 Mini) whose repository holds `adapter_config.json` and
+(Qwen3.8-27B, Qwen3.6-27B, Qwen4-35B-A3B or Inkling 2 Mini) whose repository holds `adapter_config.json` and
 `adapter_model.safetensors` at its root, the files [`--lora`](lora.md) reads (GGUF exports and merged
 models are left out): [Harness Hub](https://huggingface.co/harness-hub)'s adapters for agent
 harnesses first (the rank-32 specialists for Pi, OpenCode and Hermes, and the rank-96 super-adapter
@@ -791,5 +808,5 @@ started on a console without a window still stops its server in order. Its `abla
 local wheel, so no network): the GPU taken from a loaded model and given back, a refused configuration, another
 trial of the front kept with `choose`, stop and resume, End now with a tool that ignores the stop, and the last run
 after a restart. Its groups configure the first Qwen3.8-27B in `--models`, for which every check was written, else the
-first supported model; a check of an option that model does not take (`--lora` on a Qwen MoE model, the n-gram archive
+first supported model; a check of an option that model does not take (`--lora` on a Qwen3.5 MoE model, the n-gram archive
 off Qwen3.5) or that needs two models is then skipped by name in its summary.

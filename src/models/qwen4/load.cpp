@@ -566,6 +566,9 @@ struct LoadPlan::Impl {
     std::optional<AblateSidecarBinding> ablate;
     // LoadOptions::loop_adapter: the adapter, read and checked at planning (its config is in config.text.loop).
     std::optional<LoopAdapter> loop;
+    // LoadOptions::lora: the adapter, bound to the stored layers at planning so a refused one fails before the weights
+    // load.
+    std::optional<LoraBinding> lora;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -600,6 +603,7 @@ bool LoadPlan::packed_embedding() const { return !impl_->packed_host_objects.emp
 const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*impl_->ablate : nullptr; }
 
 const LoopAdapter* LoadPlan::loop() const { return impl_->loop ? &*impl_->loop : nullptr; }
+const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora : nullptr; }
 
 std::optional<qwen3_5::execution::VisionPassGeometry> LoadPlan::vision_pass_geometry() const {
     if (!impl_->weights.vision || !impl_->config.vision) { return std::nullopt; }
@@ -734,6 +738,12 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
+    // --lora names the stored layers: bound before a loop adapter makes the text layers its visits (below), every
+    // visit then taking its stored layer's modules (Parameters::prepare_lora).
+    if (!options.lora.empty()) {
+        out->lora                   = bind_lora(options.lora, out->config.text);
+        out->config.text.lora_rank = lora_padded_rank(out->lora->max_rank);
+    }
     if (!options.ablate.empty() && options.loop_adapter.empty()) {
         // With a loop adapter the sidecar is bound once the loop's passes are known (below).
         out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
@@ -1303,6 +1313,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                   resident ? std::move(multipliers) : std::vector<std::vector<float>>{}));
     model->ablate_ = std::move(data->ablate);
     model->loop_   = std::move(data->loop);
+    model->lora_   = std::move(data->lora);
     return model;
 }
 

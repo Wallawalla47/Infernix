@@ -12,11 +12,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace infernix::launcher {
+
+// The most positions infernix-serve serves (a context past it is refused, YaRN or not).
+inline constexpr std::uint64_t kMaxContextPositions = 1048576;
 
 enum class ModelKind {
     Qwen35Dense,        // qwen3_5_text: the 27Bs

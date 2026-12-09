@@ -136,7 +136,7 @@ inline constexpr std::int32_t kPromptHRowBytes = 1152 / 2 + 80;            // 57
 // from a non-finite x, ranks below every other, so the slots always hold kTopK distinct experts); the top
 // kTopK by key, ties to the lower expert index, in slots of descending key; gamma_j = (s_j / sum8(s)) * route_scale
 // over the selected sigmoids s, sum8 the pairwise ((s0 + s2) + (s1 + s3)) + ((s4 + s6) + (s5 + s7)). W: BF16 [E][H]
-// (E <= 256), bias FP32 [E]. The routing lands in the workspace (routed_routing).
+// (kTopK <= E <= 256), bias FP32 [E]. The routing lands in the workspace (routed_routing).
 // `record`, if set, receives the last column's kTopK experts in slot order (relaxed stores: a later call's prefetch
 // hint, moe_prefetch_l2 reads it with relaxed loads, so a record rewritten while it is read is a defined, stale hint).
 void moe_route(const std::uint16_t* x, std::int32_t columns, const std::uint16_t* router, const float* bias,

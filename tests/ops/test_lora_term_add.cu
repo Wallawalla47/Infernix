@@ -1,5 +1,6 @@
-// Inkling 2's LoRA term (include/infernix/ops/inkling2_lora.h, --lora) against an FP64 oracle over the represented BF16
-// factors, U and y: y' = y + s sum_j B[n, j] U[j, t], one BF16 rounding (BF16 outputs) or none (FP32 outputs).
+// The LoRA term added after the projection's rounding (include/infernix/ops/lora_term_add.h, Inkling 2's and
+// Qwen4-35B-A3B's --lora) against an FP64 oracle over the represented BF16 factors, U and y:
+// y' = y + s sum_j B[n, j] U[j, t], one BF16 rounding (BF16 outputs) or none (FP32 outputs).
 //
 // Criterion (pointwise, finite inputs): |y' - ref| <= rounding(ref + d) + d, with d = (rank + 2) 2^-23 |s| sum_j |B U| +
 // 2^-22 |y|: the FP32 term chain over `rank` products, its product with s and the FP32 add; rounding(v) = 2^-8 |v| for a
@@ -10,9 +11,11 @@
 // the model's: K2's outputs (the query's 3072 rows, the sink's 24: a partial 16-row group, the taps' 32), W_o's 2304, a
 // gate's down (64) and its forget and message rows, FP32 in one column of 4608, at ranks 16, 64 and 128, at the narrow
 // (T <= 8) and wide tiles; W_o, the gate and the sink also at the other padded ranks (each k-step count is its own
-// compiled instance).
+// compiled instance). Qwen4-35B-A3B's sites read one stacked U (u_stride): the Gated DeltaNet input's four outputs, the
+// attention input's six (q_proj's query and gate share their rows of U), the shared expert's gate and up and its FP32
+// score, the mixer outputs and the shared down (2048 rows).
 
-#include "infernix/ops/inkling2_lora.h"
+#include "infernix/ops/lora_term_add.h"
 #include "ops/common/canonical_math.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
@@ -28,7 +31,7 @@
 #include <vector>
 
 namespace canon = infernix::ops::canon;
-namespace ik    = infernix::ops::inkling2;
+namespace ops   = infernix::ops;
 using infernix::test::cuda_check;
 
 namespace {
@@ -82,23 +85,27 @@ struct Target {
     Shape shape{};
     int rank    = 0;
     float scale = 0;
+    int u_stride = 0, u_offset = 0; // U's elements a column (a site's stack) and the target's first row in it
     std::vector<std::uint16_t> b, u, y16;
     std::vector<float> y32;
     std::uint16_t *db = nullptr, *du = nullptr, *dy16 = nullptr;
     float* dy32 = nullptr;
 };
 
-Target make_target(const Shape& s, int rank, int T, std::mt19937& gen, bool zero_b) {
+Target make_target(const Shape& s, int rank, int T, std::mt19937& gen, bool zero_b, int u_stride = 0,
+                   int u_offset = 0) {
     Target t;
-    t.shape = s;
-    t.rank  = rank;
+    t.shape    = s;
+    t.rank     = rank;
+    t.u_stride = u_stride != 0 ? u_stride : rank;
+    t.u_offset = u_offset;
     t.scale = std::uniform_real_distribution<float>(0.25F, 4.0F)(gen);
     const std::size_t padded = static_cast<std::size_t>((s.rows + 15) / 16 * 16);
     t.b = zero_b ? std::vector<std::uint16_t>(padded * rank, 0) : random_bf16(padded * rank, 0.2F, gen);
     for (std::size_t r = s.rows; r < padded; ++r) { // the padded rows are zero, as the loader stores them
         std::fill_n(t.b.begin() + static_cast<std::ptrdiff_t>(r * rank), rank, std::uint16_t{0});
     }
-    t.u  = random_bf16(static_cast<std::size_t>(T) * rank, 1.0F, gen);
+    t.u  = random_bf16(static_cast<std::size_t>(T) * t.u_stride, 1.0F, gen); // the other modules' rows: other values
     t.db = dalloc<std::uint16_t>(t.b.size());
     t.du = dalloc<std::uint16_t>(t.u.size());
     up(t.db, t.b);
@@ -118,10 +125,11 @@ Target make_target(const Shape& s, int rank, int T, std::mt19937& gen, bool zero
 
 void reset_y(Target& t) { t.shape.fp32 ? up(t.dy32, t.y32) : up(t.dy16, t.y16); }
 
-ik::LoraTarget op_target(const Target& t, int column0) {
-    ik::LoraTarget o;
+ops::LoraTermTarget op_target(const Target& t, int column0) {
+    ops::LoraTermTarget o;
     o.b = t.db;
-    o.u = t.du + static_cast<std::size_t>(column0) * t.rank;
+    o.u = t.du + static_cast<std::size_t>(column0) * t.u_stride + t.u_offset;
+    o.u_stride = t.u_stride == t.rank ? 0 : t.u_stride;
     o.y = t.shape.fp32 ? static_cast<void*>(t.dy32 + static_cast<std::size_t>(column0) * t.shape.stride + t.shape.first)
                        : static_cast<void*>(t.dy16 + static_cast<std::size_t>(column0) * t.shape.stride + t.shape.first);
     o.rows     = t.shape.rows;
@@ -136,13 +144,17 @@ void free_target(Target& t) {
     if (t.dy32 != nullptr) { cudaFree(t.dy32); }
 }
 
-// One launch over `shapes` (one output type a launch).
-void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t seed) {
+// One launch over `shapes` (one output type a launch). With `u_stride`, target i reads U's rows from u_offsets[i] of a
+// stack of u_stride rows a column (a Qwen4 site's lora_shrink output).
+void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t seed, int u_stride = 0,
+              const std::vector<int>& u_offsets = {}) {
     std::mt19937 gen(seed);
     const bool fp32 = shapes.front().fp32;
     std::vector<Target> targets;
-    for (const Shape& s : shapes) { targets.push_back(make_target(s, rank, T, gen, false)); }
-    ik::LoraTermArgs a;
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+        targets.push_back(make_target(shapes[i], rank, T, gen, false, u_stride, u_offsets.empty() ? 0 : u_offsets[i]));
+    }
+    ops::LoraTermArgs a;
     a.columns  = T;
     a.rank     = rank;
     a.fp32_out = fp32;
@@ -150,7 +162,7 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
         reset_y(t);
         a.targets[a.count++] = op_target(t, 0);
     }
-    ik::lora_term_add(a, nullptr);
+    ops::lora_term_add(a, nullptr);
     cuda_check(cudaDeviceSynchronize(), "lora_term_add");
     const double round_rel = fp32 ? std::ldexp(1.0, -23) : std::ldexp(1.0, -8);
     std::vector<std::vector<std::uint16_t>> got16(targets.size());
@@ -178,7 +190,7 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
                 double sum = 0, magnitude = 0;
                 for (int j = 0; j < rank; ++j) {
                     const double p = bf16_value(t.b[static_cast<std::size_t>(n) * rank + j]) *
-                                     bf16_value(t.u[static_cast<std::size_t>(c) * rank + j]);
+                                     bf16_value(t.u[static_cast<std::size_t>(c) * t.u_stride + t.u_offset + j]);
                     sum += p;
                     magnitude += std::abs(p);
                 }
@@ -194,12 +206,12 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
     // Every column alone (all targets, position 0 of a one-column call) gives its bits in the wide call.
     for (int c = 0; c < T; c += std::max(1, T / 5)) {
         for (Target& t : targets) { reset_y(t); }
-        ik::LoraTermArgs one;
+        ops::LoraTermArgs one;
         one.columns  = 1;
         one.rank     = rank;
         one.fp32_out = fp32;
         for (const Target& t : targets) { one.targets[one.count++] = op_target(t, c); }
-        ik::lora_term_add(one, nullptr);
+        ops::lora_term_add(one, nullptr);
         cuda_check(cudaDeviceSynchronize(), "lora_term_add column");
         for (std::size_t i = 0; i < targets.size(); ++i) {
             const Shape& s = targets[i].shape;
@@ -224,13 +236,13 @@ void zero_b_case(const Shape& shape, int rank, int T, std::uint32_t seed) {
     std::mt19937 gen(seed);
     Target t = make_target(shape, rank, T, gen, true);
     reset_y(t);
-    ik::LoraTermArgs a;
+    ops::LoraTermArgs a;
     a.columns    = T;
     a.rank       = rank;
     a.fp32_out   = shape.fp32;
     a.targets[0] = op_target(t, 0);
     a.count      = 1;
-    ik::lora_term_add(a, nullptr);
+    ops::lora_term_add(a, nullptr);
     cuda_check(cudaDeviceSynchronize(), "lora_term_add");
     if (shape.fp32) {
         const auto got = down(t.dy32, t.y32.size());
@@ -244,7 +256,7 @@ void zero_b_case(const Shape& shape, int rank, int T, std::uint32_t seed) {
 
 } // namespace
 
-INFERNIX_OP_TEST(inkling2_lora) {
+INFERNIX_OP_TEST(lora_term_add) {
     std::uint32_t seed = 20261123;
     const std::vector<Shape> k2 = {{"query", 3072, 3072, 0, false},  {"relative", 384, 384, 0, false},
                                    {"gate", 3072, 3072, 0, false},   {"sink", 24, 24, 0, false},
@@ -275,6 +287,25 @@ INFERNIX_OP_TEST(inkling2_lora) {
         run_case(gate_fg, rank, 100, seed++);
         run_case({k2[3]}, rank, 257, seed++);
     }
+    // Qwen4-35B-A3B's sites, each target reading its rows of the site's stacked U (one rank: the site's padded rank).
+    const std::vector<Shape> gdn_input = {{"gdn qkv", 8192, 8192, 0, false}, {"gdn z", 4096, 4096, 0, false},
+                                          {"gdn a", 32, 64, 0, false},       {"gdn b", 32, 64, 32, false}};
+    const std::vector<Shape> attention_input = {{"query", 4096, 4096, 0, false},     {"query gate", 4096, 4096, 0, false},
+                                                {"key", 512, 512, 0, false},         {"value", 512, 512, 0, false},
+                                                {"index query", 512, 512, 0, false}, {"index key", 128, 128, 0, false}};
+    const std::vector<Shape> shared_input = {{"shared gate", 512, 512, 0, false}, {"shared up", 512, 512, 0, false}};
+    const std::vector<Shape> shared_score = {{"shared score", 1, 1, 0, true}};
+    const std::vector<Shape> output       = {{"out / o / shared down", 2048, 2048, 0, false}};
+    for (const int rank : {16, 32, 64, 128}) {
+        for (const int T : {1, 8, 33, 300}) {
+            run_case(gdn_input, rank, T, seed++, 4 * rank, {0, rank, 2 * rank, 3 * rank});
+            run_case(attention_input, rank, T, seed++, 4 * rank, {0, 0, rank, 2 * rank, 3 * rank, 3 * rank});
+            run_case(shared_input, rank, T, seed++, 3 * rank, {0, rank});
+            run_case(shared_score, rank, T, seed++, 3 * rank, {2 * rank});
+            run_case(output, rank, T, seed++);
+        }
+    }
+    for (const int T : {1, 16}) { zero_b_case(shared_score[0], 32, T, seed++); }
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

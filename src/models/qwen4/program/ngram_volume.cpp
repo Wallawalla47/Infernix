@@ -169,7 +169,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         for (const std::uint64_t miss : misses_) {
             const auto i           = static_cast<std::size_t>(miss & 0xFFFFFFFFULL);
             const std::size_t slot = slot_of(rows[i]);
-            tags_[slot]            = rows[i];
+            fill_slot(slot, rows[i]);
             std::memcpy(cache_.data() + slot * row_bytes, out.data() + i * row_bytes, row_bytes);
         }
         counters_.reads += blocks;
@@ -185,7 +185,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
                 const std::byte* row = block.data() + (rows[i] % table_.rows_per_block) * row_bytes;
                 std::memcpy(out.data() + i * row_bytes, row, row_bytes);
                 const std::size_t slot = slot_of(rows[i]);
-                tags_[slot]            = rows[i];
+                fill_slot(slot, rows[i]);
                 std::memcpy(cache_.data() + slot * row_bytes, row, row_bytes);
             }
         });

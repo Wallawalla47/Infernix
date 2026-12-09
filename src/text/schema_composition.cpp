@@ -159,8 +159,10 @@ private:
     // `refs`: the references on this path (a cycle); `expanded`: every reference this conjunction expanded. A
     // reference's parts do not depend on where it is reached, and join drops repeated parts, so each is expanded
     // once: a schema whose allOf branches share references expands linearly, not once per path (2^depth).
+    // A part's own `$ref` is on the path of its target only: its allOf branches are its siblings, so
+    // {"$ref": A, "allOf": [{"$ref": A}]} names A twice without a cycle.
     void expand(const Part& part, std::vector<Part>& output, std::set<std::string>& expanded,
-                std::set<std::string> refs = {}) {
+                const std::set<std::string>& refs = {}) {
         if (!part.value.is_object()) {
             output.push_back(part);
             return;
@@ -168,10 +170,14 @@ private:
         auto own = part.value;
         if (own.contains("$ref")) {
             const auto ref = own["$ref"].get<std::string>();
-            if (!refs.insert(ref).second)
+            if (refs.contains(ref))
                 fail(part.path, "reference cycle does not descend into a value");
-            if (expanded.insert(ref).second)
-                expand({source_.at(Json::json_pointer(ref.substr(1))), ref.substr(1)}, output, expanded, refs);
+            if (expanded.insert(ref).second) {
+                std::set<std::string> target_refs = refs;
+                target_refs.insert(ref);
+                expand({source_.at(Json::json_pointer(ref.substr(1))), ref.substr(1)}, output, expanded,
+                       target_refs);
+            }
             own.erase("$ref");
         }
         if (own.contains("allOf")) {

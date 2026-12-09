@@ -90,7 +90,15 @@ import { baseName, cn, copyText, readStorage, writeStorage } from "@/lib/utils";
 import { EnvEditor } from "@/pages/configure/EnvEditor";
 import { FitCard } from "@/pages/configure/FitPanel";
 import { IdleUnloadField } from "@/pages/configure/IdleUnloadField";
-import { CommitInput, ControlField, UNSET, type Control, type FormContext } from "@/pages/configure/controls";
+import {
+  CommitInput,
+  ConfigDefaultNote,
+  ControlField,
+  UNSET,
+  configDefault,
+  type Control,
+  type FormContext,
+} from "@/pages/configure/controls";
 import { FORM_FLAGS, FORM_SECTIONS } from "@/pages/configure/options";
 
 /** The unsaved edits; the model id and name are saved on their own. */
@@ -239,12 +247,14 @@ function FieldShell({
   flag,
   help,
   usage,
+  form,
   children,
 }: {
   label: string;
   flag: string;
   help: string;
   usage?: string;
+  form: FormContext;
   children: ReactNode;
 }) {
   return (
@@ -253,6 +263,7 @@ function FieldShell({
         <div className="text-sm font-medium">{label}</div>
         <div className="mt-0.5 text-xs text-muted-foreground">
           <code className="font-mono text-[11px]">{flag}</code> · {help}
+          <ConfigDefaultNote value={configDefault(form, flag)} />
           {usage ? (
             <span className="mt-1 block">
               <span className="font-medium text-foreground/80">When to use: </span>
@@ -272,13 +283,16 @@ function ContextField({ model, form }: { model: ModelArtifact; form: FormContext
   // experts stay in VRAM; offloaded experts share the VRAM with their cache, which it would starve).
   const auto = raw === "auto";
   const value = auto ? Number.NaN : raw.length > 0 ? Number(raw) : 8192;
-  const yarn = getFlagString(form.args, "--rope-yarn-factor", form.takesValue);
+  // A model whose native length is already the server's ceiling (Qwen4-35B-A3B, Inkling 2) takes no YaRN factor.
+  const takesYarn = !model.option_support.unsupported.includes("--rope-yarn-factor");
+  const yarn = takesYarn ? getFlagString(form.args, "--rope-yarn-factor", form.takesValue) : "";
   const factor = yarn.length > 0 ? Number(yarn) : 1;
   const ceiling = model.native_context * (Number.isFinite(factor) ? factor : 1);
   const set = (next: number | "auto" | null) =>
     form.setArgs(setFlag(form.args, "--max-context", next === null ? null : String(next), form.takesValue));
   return (
     <FieldShell
+      form={form}
       label="Context length"
       flag="--max-context"
       help={`The most tokens one request may hold, prompt and output together. The model's native length is ${formatInt(model.native_context)}; without the flag the server uses 8,192.${
@@ -286,7 +300,7 @@ function ContextField({ model, form }: { model: ModelArtifact; form: FormContext
       }`}
       usage={`Set the longest conversation you need. With offloaded experts the KV cache is this length times the concurrency, so a longer context leaves less VRAM for the expert cache.${
         model.option_support.context_auto ? " Auto suits models whose experts stay in VRAM." : ""
-      } Longer than the native length needs a YaRN factor. Will it fit? checks a size before you load.`}
+      }${takesYarn ? " Longer than the native length needs a YaRN factor." : " The native length is the most the server serves."} Will it fit? checks a size before you load.`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
         {!model.option_support.context_auto ? null : (
@@ -334,8 +348,14 @@ function ContextField({ model, form }: { model: ModelArtifact; form: FormContext
       {value > ceiling ? (
         <div className="flex items-center gap-1.5 text-xs text-warning">
           <TriangleAlert className="size-3.5" />
-          Longer than the model's native {formatContext(model.native_context)}: add --rope-yarn-factor{" "}
-          {Math.min(4, Math.ceil((value / model.native_context) * 4) / 4)} (YaRN) or the server refuses it.
+          {takesYarn ? (
+            <>
+              Longer than the model's native {formatContext(model.native_context)}: add --rope-yarn-factor{" "}
+              {Math.min(4, Math.ceil((value / model.native_context) * 4) / 4)} (YaRN) or the server refuses it.
+            </>
+          ) : (
+            <>Longer than the model's native {formatContext(model.native_context)}, the most the server serves: it refuses it.</>
+          )}
         </div>
       ) : null}
     </FieldShell>
@@ -347,6 +367,7 @@ function ConcurrencyField({ form }: { form: FormContext }) {
   const value = raw.length > 0 ? Math.max(1, Math.min(8, Number(raw) || 1)) : 1;
   return (
     <FieldShell
+      form={form}
       label="Concurrent requests"
       flag="--max-concurrency"
       help="Resident execution lanes (1-8; the server's default is 1), fixed at startup. Each lane holds its own context and requests decode together in one batch. Requests beyond the lanes wait in the queue."
@@ -401,7 +422,9 @@ function SpecField({ model, form, specArg }: { model: ModelArtifact; form: FormC
         <div className="text-sm font-medium">Speculative decoding</div>
         <div className="mt-0.5 text-xs text-muted-foreground">
           <code className="font-mono text-[11px]">--spec</code> · Which drafter proposes tokens for the model to verify. Auto
-          picks the one measured fastest for this artifact and reports it at startup; Off decodes plainly.
+          picks the one measured fastest for this artifact and reports it at startup; Off decodes plainly. Auto is the server's
+          default.
+          <ConfigDefaultNote value={configDefault(form, "--spec")} />
           <span className="mt-1 block">
             <span className="font-medium text-foreground/80">When to use: </span>
             Leave on Auto. Name a drafter only to compare them; DSpine, for long agent and coding sessions, is never
@@ -460,12 +483,13 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
   };
   return (
     <FieldShell
+      form={form}
       label={label}
       flag="--draft-model"
       help={
         dspine
-          ? "Tencent's DSpine drafter artifact, verified as DFlash2's drafts. Measured at one request: 12-17 % faster on code, 0-4 % on sampled prose, 5-6 % slower on short chats. Naming it selects --spec dspine (Auto never picks it)."
-          : "Inco AI's DFlash2 drafter, a companion artifact to the model. It is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it."
+          ? "Tencent's DSpine drafter artifact, verified as DFlash2's drafts. Measured at one request: 12-17 % faster on code, 0-4 % on sampled prose, 5-6 % slower on short chats. Naming it selects --spec dspine (Auto never picks it). None by default."
+          : "Inco AI's DFlash2 drafter, a companion artifact to the model. It is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it. None by default: Auto then uses a companion it finds alone beside the model, else the model's own drafter."
       }
       usage={
         dspine
@@ -516,9 +540,10 @@ function NgramVolumeField({ model, form, library }: { model: ModelArtifact; form
   const missing = current.length === 0 && model.own_ngram_volume === null;
   return (
     <FieldShell
+      form={form}
       label="N-gram volume"
       flag="--ngram-volume"
-      help="The model's per-layer (PLE) n-gram embedding table, read from the drive on demand or held in RAM (see N-gram table residency). Any of the published tables runs any Flash-Next conversion."
+      help="The model's per-layer (PLE) n-gram embedding table, read from the drive on demand or held in RAM (see N-gram table residency). Any of the published tables runs any Flash-Next conversion. Default: the artifact's own table beside it (its path + .ngram)."
       usage="The model cannot start without one. Use the FP8 table (recommended), or the artifact's own when it has one beside it."
     >
       <Select
@@ -582,10 +607,11 @@ function AdapterField({ model, form, library }: { model: ModelArtifact; form: Fo
       .join(" · ");
   return (
     <FieldShell
+      form={form}
       label="LoRA adapter"
       flag="--lora"
-      help="A Hugging Face PEFT LoRA adapter (its folder, or its adapter_model.safetensors with adapter_config.json beside it), applied at load on top of the model's weights: plain LoRA on the attention, Gated DeltaNet and MLP projections, up to rank 128. The artifact is unchanged; GGUF adapters are not read. The lossless route computes it as PEFT does."
-      usage="Use it to add a fine-tune, such as a coding-agent adapter, without converting a new artifact. Pick one made for this base model; another base's gives output it was not trained for. Its factors take VRAM (304 MiB for a rank-32 adapter on every projection of a 27B): Will it fit? checks as soon as you pick one."
+      help="A Hugging Face PEFT LoRA adapter (its folder, or its adapter_model.safetensors with adapter_config.json beside it), applied at load on top of the model's weights: plain LoRA on the attention, Gated DeltaNet and MLP projections (on Qwen4-35B-A3B the shared expert's, not the routed experts or the router), up to rank 128. The artifact is unchanged; GGUF adapters are not read. The lossless route computes it as PEFT does. None by default."
+      usage="Use it to add a fine-tune, such as a coding-agent adapter, without converting a new artifact. Pick one made for this base model; another base's gives output it was not trained for. Its factors take VRAM (304 MiB for a rank-32 adapter on every projection of a 27B, 87 MiB for a rank-16 one on every module of Qwen4-35B-A3B): Will it fit? checks as soon as you pick one."
     >
       <div className="flex gap-2">
         <Select
@@ -676,9 +702,10 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
     ].join(" · ");
   return (
     <FieldShell
+      form={form}
       label="Ablation sidecar"
       flag="--ablate"
-      help="An ablation sidecar's .safetensors file: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. docs/ablate.md"
+      help="An ablation sidecar's .safetensors file: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. None by default. docs/ablate.md"
       usage="Make one on the Ablation page. A sidecar is fitted to one artifact's activations: one fitted on another conversion of the same model may load (the geometry matches) but was not measured there, so prefer one fitted on this artifact. The start refuses a malformed sidecar, and the lossless route."
     >
       <div className="flex gap-2">
@@ -921,7 +948,7 @@ export function ModelConfigurePage() {
 
   const args = draft?.args ?? [];
   const setArgs = (next: string[]) => setDraft((old) => (old ? { ...old, args: next } : old));
-  const form: FormContext = { args, setArgs, takesValue };
+  const form: FormContext = { args, setArgs, takesValue, defaultArgs: config?.default_args ?? [] };
   const available = (flag: string) => optionMap === null || optionMap.has(flag);
 
   const debouncedArgs = useDebounced(args, 300);

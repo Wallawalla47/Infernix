@@ -161,8 +161,8 @@ infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkl
   ends. A cut then also discards the stock work on the span's calls after the deciding turn's (at most one span, 65,536
   tokens); a span holds at most 64 unread turn ends, so only a prompt with more than that walks other spans than it does without the option.
 - One prompt call reads at most 64 turn ends (a call holding more reads the first 64 and warns once).
-- `/v1/score` is not gated on these models (their scoring Engine scores every window on the stock model, and its
-  `ablation_gate` is null). For fitting, `/v1/score` takes `"hidden_states_position": "last_user_end"` (with
+- `/v1/score` is not gated on these models (their scoring Engine scores every window on the stock model, and the
+  response has no `ablation_gate`). For fitting, `/v1/score` takes `"hidden_states_position": "last_user_end"` (with
   `hidden_states` and `apply_chat_template` true): the hidden states at the prompt's last user message's end, where
   the gate reads (the Qwen chat-template models only; `tools/ablate` records their gates there).
 
@@ -189,6 +189,8 @@ these differences:
   prefix-cache state on the way.
 - With `--lora` the gate reads the adapted model's rows (the cut acts on each write with the adapter's term in it); a gate
   fitted without the adapter may read them differently.
+- `/v1/score` is not gated, as on the Qwen4 models: its scoring Engine scores every window on the stock model, and the
+  response has no `ablation_gate`.
 
 - The decision is the request's: a pause, a resume or a Replay keeps it. It is a function of the prompt: the highest
   score of its user turns, against the threshold. An agent's tool turns (requests that end in tool results) take the
@@ -204,8 +206,9 @@ these differences:
   2026-11-30, at scores up to 6.4; the user turns those turns followed scored 1.5 to 3.6.)
 - Prompts the gate does not read run stock: raw tokens (no chat template), prompts with no user message, and the
   Engine's idle next-turn history pass.
-  `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the cut, and the
-  response's `ablation_gate` says so); a raw prompt is scored stock.
+  On Inkling 2, `/v1/score` with `apply_chat_template` true is gated the same way (a cut window is scored again with the
+  cut, and the response's `ablation_gate` says so); a raw prompt is scored stock. On the Qwen models `/v1/score` is not
+  gated (above).
 - Speed: a stock request's prompt calls run the plain kernels; decode runs the cut kernels for every lane (one byte a
   lane says whether its columns are cut, so the captured decode graphs serve both, and a stock column skips the cut
   entirely, keeping the plain kernels' bits). A request waits for one stream synchronization at each of its user turns
@@ -214,8 +217,10 @@ these differences:
   request prefills its prompt twice (stock, then cut); the cut pass starts from the deepest cut
   state the prefix cache holds for the prompt (an earlier cut turn of the conversation), so a cut conversation's later
   turns prefill their new tokens twice, not their whole history. The request's `prefill_seconds` counts both passes
-  (the cut pass's positions below the stock pass's reused prefix included) and its prompt progress restarts with the
-  cut pass; its `computed_prefill_tokens` counts the prompt once (as the cut pass completed it), the server's prefill
+  (the cut pass's positions below the stock pass's reused prefix included). Its progress in the request monitor and
+  `/metrics?format=json`'s `requests` restarts with the cut pass, while a stream's `prompt_progress` (Chat Completions'
+  `return_progress`) never moves backwards: it holds the stock pass's frontier until the cut pass passes it; its
+  `computed_prefill_tokens` counts the prompt once (as the cut pass completed it), the server's prefill
   counters count both passes, `ablation_gate.stock_prefill_tokens` is the stock pass's positions past the reused
   prefix and `ablation_gate.cut_prefill_tokens` the cut pass's. A request's prefill rate (the console's done line and
   panel, `/metrics?format=json`'s rows and `session_stats`, the launcher's dashboard) is both passes' positions over
@@ -296,7 +301,7 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
   ([Dynamic ablation](#dynamic-ablation)).
 - The drafters (MTP, DFlash, DFlash2, Inkling 2's DSpark, n-gram) are not cut: they propose and the cut model verifies,
   so the output is the cut model's. A cut that moves the model's choices lowers the acceptance rate.
-- With `--lora` (the Qwen3.5 dense models and Inkling 2) both apply: the adapter's term is part of each lane's write
+- With `--lora` (the Qwen3.5 dense models, Qwen4-35B-A3B and Inkling 2) both apply: the adapter's term is part of each lane's write
   the cut acts on.
 - The saved prefix cache (`--prefix-cache-file`) belongs to the artifact and the sidecar: a cache saved without the
   sidecar, or with another (or a changed one), is not reused.

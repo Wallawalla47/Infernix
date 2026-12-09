@@ -1300,7 +1300,7 @@ experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two c
 
 User-facing contract in [LoRA adapters](../lora.md#inkling-2). Binding: `models/inkling2/lora.h` (Model data, read at
 load planning); operands: `execution/lora_parameters.h` (BF16 factors, or the lossless route's exact form); execution:
-`execution/lora_forward.h` and `ops::inkling2::lora_term_add`.
+`execution/lora_forward.h` and `ops::lora_term_add`.
 
 - **Where the term lands.** After each projection's own rounding, as PEFT adds it. The alternative, fusing it into the
   epilogues of `projections`, `projections_mma`, `projections_dmma` and the a8 kernels, would save a launch per group but
@@ -2097,8 +2097,8 @@ instances only (`Wide` of `entry_emit`, `mlp_emit` and `gate_exit_kernel`), so t
   (one-query) visits of prompt calls over 256 columns, with BF16 gate downs and no LoRA adapter.
 - **Order.** `gate_exit` of a wide call walks (column, kind) flat with a column's kinds adjacent and the columns from the last down, so a column's rows are read once for its kinds and
   the projections' last-written rows first (they are still in L2): 15.87 → 14.97 ms for the message gates, the call -0.9 ms. Its tanh is the
-  straight-line form at every width (since 2026-12-09 in the forget-gain projection's epilogue, §12; in `gate_exit` only
-  beside a LoRA forget or message term).
+  straight-line form at every width: here in `gate_exit` for every prompt call (the projection's epilogue cost more there, §12), and
+  since 2026-12-09 in the forget-gain projection's epilogue for decode and verify calls without a LoRA forget or message term.
 - **Matrix tiles by waves.** W_o (2,304 rows, K 3,072): 128 x 64 tiles make 1,152 CTAs, 3.39 waves of the 340 slots, four in fact;
   `projections_mma` takes 96 x 96 tiles where its tiles' waves cost less (rounds x tile cost over `sm_count()`): 4,032:32,768 W_o 15.25 → 12.88 ms (the call -1.1 %),
   3,968:0 -1.55 %, 3,904:0 -1.7 to -2.7 %. Matrices of few rows (the 64-row gate downs) take 64 x 16 tiles where the 64-column CTAs would fill

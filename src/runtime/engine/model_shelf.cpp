@@ -48,7 +48,12 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
     stamp(load.draft_model, key.files);
     stamp(load.loop_adapter, key.files);
     key.load = load;
-    if (architecture != models::Architecture::Qwen4) {
+    if (architecture == models::Architecture::Qwen4) {
+        // A Qwen4 Model holds the --lora binding and the --ablate sidecar's binding (its Parameters read their files):
+        // a changed adapter or sidecar is another model.
+        stamp(load.lora, key.files);
+        stamp(load.ablate, key.files);
+    } else {
         key.load.lora.clear();
         key.load.ablate.clear();
     }

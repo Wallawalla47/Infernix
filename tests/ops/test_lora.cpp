@@ -93,7 +93,11 @@ int check_shrink() {
     for (const Shape shape : {Shape{96, 5120}, Shape{64, 5120}, Shape{32, 6144}, Shape{32, 17408}, Shape{192, 5120},
                               Shape{128, 17408}, Shape{160, 5120}, Shape{240, 5120}, Shape{256, 5120}, Shape{288, 5120},
                               Shape{384, 5120}, Shape{336, 5120}, Shape{80, 17408}, Shape{112, 6144},
-                              Shape{224, 5120}, Shape{512, 5120}}) {
+                              Shape{224, 5120}, Shape{512, 5120},
+                              // Qwen4-35B-A3B's sites: the mixer and MoE inputs (2048), the mixer outputs (4096) and
+                              // the shared down (512, one partial group: the split schedule at every width).
+                              Shape{64, 2048}, Shape{128, 2048}, Shape{384, 2048}, Shape{512, 2048}, Shape{96, 4096},
+                              Shape{128, 4096}, Shape{16, 512}, Shape{32, 512}, Shape{128, 512}, Shape{48, 768}}) {
         const auto a = random_bf16(static_cast<std::size_t>(shape.rows) * shape.k, 11 + shape.rows, -0.03F, 0.03F);
         // Wide activations with cancellation: alternating large and small values.
         auto x = random_bf16(static_cast<std::size_t>(shape.k) * kMaxT, 7 + shape.k, -2.0F, 2.0F);

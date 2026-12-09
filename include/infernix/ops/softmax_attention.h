@@ -168,8 +168,8 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 /**
  * Append K/V for B independent rows and compute causal grouped-query attention.
  *
- * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6) and [256,16,2] (group 8), with
- * scale=1/sqrt(256). q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
+ * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6), [256,16,2] (group 8) and
+ * [256,32,2] (group 16, the 122B-A10B), with scale=1/sqrt(256). q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
  * [D,Hkv,W,B], positions are contiguous device I32 [W,B], kv_table_rows is contiguous device I32
  * [B], and the cache is BF16, packed BF16, INT8-G64, row-scaled FP8-E4M3FN, NVFP4-G16, or K8V4.
  * valid_columns is
@@ -231,7 +231,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 /**
  * Read-only single-sequence causal attention over an already populated cache.
  *
- * q/out are contiguous BF16 [256,24|16,T], positions is contiguous sequential device I32 [T],
+ * q/out are contiguous BF16 [256,24|16|32,T], positions is contiguous sequential device I32 [T],
  * and cache geometry, visible rows, scale, numerical oracle, envelope, alias, and workspace rules
  * are the same as causal_softmax_attention. The Op accepts no new K/V and leaves every cache byte
  * unchanged; out is completely overwritten.

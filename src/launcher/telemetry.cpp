@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -16,6 +17,7 @@
 #include <windows.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <tlhelp32.h>
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -243,13 +245,33 @@ public:
         return best;
     }
 
+    // HWiNFO runs but shares no sensors: its Shared Memory Support is off (the free version turns it off after
+    // 12 hours). Checked with each retry.
+    bool sharing_off() const { return view_ == nullptr && running_unshared_; }
+
 private:
+    static bool process_running() {
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) { return false; }
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        bool found   = false;
+        for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry)) {
+            for (const wchar_t* name : {L"HWiNFO64.exe", L"HWiNFO32.exe", L"HWiNFO.exe"}) {
+                if (CompareStringOrdinal(entry.szExeFile, -1, name, -1, TRUE) == CSTR_EQUAL) { found = true; }
+            }
+        }
+        CloseHandle(snapshot);
+        return found;
+    }
+
     bool open() {
         // Opening is cheap; retry at most every 10 s while HWiNFO is not sharing.
         const auto now = std::chrono::steady_clock::now();
         if (now < next_try_) { return false; }
         next_try_ = now + std::chrono::seconds(10);
         mapping_  = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Global\\HWiNFO_SENS_SM2");
+        running_unshared_ = mapping_ == nullptr && process_running();
         if (mapping_ == nullptr) { return false; }
         view_ = MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0);
         MEMORY_BASIC_INFORMATION region{};
@@ -272,6 +294,7 @@ private:
     HANDLE mapping_ = nullptr;
     const void* view_ = nullptr;
     std::size_t view_bytes_ = 0;
+    bool running_unshared_  = false;
     std::chrono::steady_clock::time_point next_try_{};
 };
 
@@ -378,19 +401,40 @@ public:
         if (PdhGetFormattedCounterArrayW(counter_, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS) {
             return std::nullopt;
         }
+        // Many boards report a zone that never changes (a firmware constant such as 301.0 K, whatever the load): a
+        // zone counts once its reading has moved, and the hottest of those is the reading.
         std::optional<double> hottest;
+        fixed_ = false;
         for (DWORD i = 0; i < count; ++i) {
             const double kelvin = tenths_ ? items[i].FmtValue.doubleValue / 10.0 : items[i].FmtValue.doubleValue;
             const double celsius = kelvin - 273.15;
-            if (celsius > -40.0 && celsius < 150.0 && (!hottest || celsius > *hottest)) { hottest = celsius; }
+            if (!(celsius > -40.0 && celsius < 150.0)) { continue; }
+            Zone& zone = zones_.try_emplace(items[i].szName != nullptr ? items[i].szName : L"", Zone{celsius}).first->second;
+            zone.moved = zone.moved || std::abs(celsius - zone.first) >= 0.05;
+            if (!zone.moved) {
+                fixed_ = true;
+                continue;
+            }
+            if (!hottest || celsius > *hottest) { hottest = celsius; }
         }
+        if (hottest) { fixed_ = false; }
         return hottest;
     }
 
+    // The last read() found zones, none of which has moved since the launcher started.
+    bool fixed() const { return fixed_; }
+
 private:
+    struct Zone {
+        double first = 0.0;
+        bool moved   = false;
+    };
+
     PDH_HQUERY query_     = nullptr;
     PDH_HCOUNTER counter_ = nullptr;
     bool tenths_          = false;
+    bool fixed_           = false;
+    std::map<std::wstring, Zone> zones_;
 };
 
 std::uint64_t filetime_ticks(const FILETIME& t) {
@@ -502,17 +546,30 @@ struct Telemetry::Sources {
 #endif
     }
 
-    std::pair<std::optional<double>, std::optional<std::string>> cpu_temperature() {
+    struct CpuTemperature {
+        std::optional<double> celsius;
+        std::optional<std::string> source;
+        std::optional<std::string> note;
+    };
+
+    CpuTemperature cpu_temperature() {
 #ifdef _WIN32
-        // A sensor tool's package reading when one shares it; else the zone Windows itself reports.
-        if (const std::optional<double> value = hwinfo.cpu_temperature()) { return {value, "hwinfo"}; }
-        if (const std::optional<double> value = core_temp.cpu_temperature()) { return {value, "coretemp"}; }
+        // A sensor tool's package reading when one shares it; else a zone Windows itself reports that has moved.
+        if (const std::optional<double> value = hwinfo.cpu_temperature()) { return {value, "hwinfo", std::nullopt}; }
+        if (const std::optional<double> value = core_temp.cpu_temperature()) { return {value, "coretemp", std::nullopt}; }
         if (!zones) { zones = std::make_unique<ThermalZones>(); }
-        if (const std::optional<double> value = zones->read()) { return {value, "thermal-zone"}; }
-        return {std::nullopt, std::nullopt};
+        const std::optional<double> zone = zones->read();
+        std::optional<std::string> note;
+        if (hwinfo.sharing_off()) {
+            note = "hwinfo-sharing-off";
+        } else if (!zone && zones->fixed()) {
+            note = "fixed-zone";
+        }
+        if (zone) { return {zone, "thermal-zone", note}; }
+        return {std::nullopt, std::nullopt, note};
 #else
-        if (const std::optional<double> value = hwmon_cpu_temperature()) { return {value, "hwmon"}; }
-        return {std::nullopt, std::nullopt};
+        if (const std::optional<double> value = hwmon_cpu_temperature()) { return {value, "hwmon", std::nullopt}; }
+        return {};
 #endif
     }
 };
@@ -548,7 +605,8 @@ Json to_json(const SystemReading& r) {
             {"cpu",
              {{"usage", r.cpu_usage},
               {"temp_c", opt(r.cpu_temp_c)},
-              {"temp_source", r.cpu_temp_source ? Json(*r.cpu_temp_source) : Json(nullptr)}}},
+              {"temp_source", r.cpu_temp_source ? Json(*r.cpu_temp_source) : Json(nullptr)},
+              {"temp_note", r.cpu_temp_note ? Json(*r.cpu_temp_note) : Json(nullptr)}}},
             {"ram",
              {{"total", r.ram_total}, {"used", r.ram_total - std::min(r.ram_total, r.ram_available)}, {"available", r.ram_available}}},
             {"gpus", gpus},
@@ -581,7 +639,8 @@ Json to_json(const SystemFacts& f) {
             {"ram_total", f.ram_total},
             {"gpus", gpus},
             {"driver_version", f.driver_version ? Json(*f.driver_version) : Json(nullptr)},
-            {"cpu_temp_source", f.cpu_temp_source ? Json(*f.cpu_temp_source) : Json(nullptr)}};
+            {"cpu_temp_source", f.cpu_temp_source ? Json(*f.cpu_temp_source) : Json(nullptr)},
+            {"cpu_temp_note", f.cpu_temp_note ? Json(*f.cpu_temp_note) : Json(nullptr)}};
 }
 
 namespace {
@@ -729,9 +788,10 @@ void Telemetry::run() {
             reading.t         = now_ms();
             reading.cpu_usage = sources_->cpu_usage();
             sources_->memory(reading.ram_total, reading.ram_available);
-            const auto [temperature, source] = sources_->cpu_temperature();
-            reading.cpu_temp_c      = temperature;
-            reading.cpu_temp_source = source;
+            Sources::CpuTemperature temperature = sources_->cpu_temperature();
+            reading.cpu_temp_c      = temperature.celsius;
+            reading.cpu_temp_source = std::move(temperature.source);
+            reading.cpu_temp_note   = std::move(temperature.note);
             for (std::size_t i = 0; i < sources_->nvml.devices.size(); ++i) {
                 reading.gpus.push_back(sources_->nvml.read(sources_->nvml.indices[i], sources_->nvml.devices[i]));
             }
@@ -758,6 +818,7 @@ void Telemetry::run() {
             {
                 std::lock_guard lock(mutex_);
                 if (reading.cpu_temp_source) { facts_.cpu_temp_source = reading.cpu_temp_source; }
+                facts_.cpu_temp_note = reading.cpu_temp_note;
                 history_.push_back(reading);
                 while (history_.size() > kHistory) { history_.pop_front(); }
             }

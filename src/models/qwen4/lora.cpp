@@ -1,0 +1,281 @@
+#include "models/qwen4/lora.h"
+
+#include "artifact/schema.h"
+
+#include <algorithm>
+#include <initializer_list>
+#include <map>
+#include <regex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+namespace infernix::models::qwen4 {
+namespace {
+
+// " (it names <base>)" when the adapter names its base model.
+std::string base_named(const artifact::PeftLoraAdapter& adapter) {
+    return adapter.base_model().empty() ? std::string{} : " (it names " + adapter.base_model() + ")";
+}
+
+// A refusal names the adapter, what it adapts that this model or Infernix cannot, and why.
+[[noreturn]] void refuse(const artifact::PeftLoraAdapter& adapter, const std::string& what) {
+    throw artifact::ArtifactError("LoRA adapter " + adapter.weights_path().parent_path().string() + " is refused: " +
+                                  what);
+}
+
+std::uint64_t aligned(std::uint64_t bytes) { return (bytes + 255) / 256 * 256; }
+
+constexpr const char* kAdapted =
+    "Infernix adapts Qwen4-35B-A3B's linear_attn in_proj_qkv, in_proj_z, in_proj_a, in_proj_b and out_proj, its "
+    "self_attn q_proj, k_proj, v_proj, o_proj and indexer.index_qk_proj, and its mlp.shared_expert gate_proj, up_proj "
+    "and down_proj and mlp.shared_expert_gate";
+
+} // namespace
+
+LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text) {
+    auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path);
+    if (text.architecture_name != "Qwen4MoeForCausalLM") {
+        refuse(*adapter, "Infernix applies LoRA adapters to Qwen4-35B-A3B in the Qwen4 family, not to " +
+                             text.architecture_name + " (Qwen3.8-Flash-Next)");
+    }
+    if (text.loops()) { throw std::logic_error("Qwen4 LoRA: bind the adapter to the stored layers, before the loop"); }
+    LoraBinding binding;
+    binding.lossless = text.lossless;
+    binding.layers.resize(text.num_hidden_layers);
+    // PEFT's module paths: the multimodal model's "model.language_model.layers.N", or a text-only export's
+    // "model.layers.N".
+    static const std::regex kModule(R"(^model\.(language_model\.)?layers\.(\d+)\.(self_attn|mlp|linear_attn)\.(.+)$)");
+    const std::uint64_t H = text.hidden_size;
+    const AttentionConfig& at = text.attention;
+    const GdnConfig& g        = text.gdn;
+    std::string max_rank_module;
+    for (std::size_t index = 0; index < adapter->modules().size(); ++index) {
+        const artifact::PeftLoraModule& m = adapter->modules()[index];
+        std::smatch match;
+        if (!std::regex_match(m.module, match, kModule)) {
+            refuse(*adapter, "it adapts module '" + m.module +
+                                 "', which is not a text layer's attention, linear-attention or MLP projection. " +
+                                 kAdapted + "; not the per-layer embeddings, the hyper-connections, the vision tower, "
+                                            "MTP, the drafter, the embeddings or the head");
+        }
+        const std::uint64_t layer = std::stoull(match[2].str());
+        const std::string block = match[3].str(), leaf = match[4].str();
+        if (layer >= text.num_hidden_layers) {
+            refuse(*adapter, "it adapts module '" + m.module + "' in layer " + std::to_string(layer) +
+                                 ", but this model has " + std::to_string(text.num_hidden_layers) +
+                                 " layers: the adapter was trained for another base model" + base_named(*adapter));
+        }
+        LoraLayer& target = binding.layers[layer];
+        const auto expect = [&](std::uint64_t in, std::uint64_t out) {
+            if (m.in != in || m.out != out) {
+                refuse(*adapter, "its module '" + m.module + "' maps [" + std::to_string(m.in) + "] to [" +
+                                     std::to_string(m.out) + "], but this model's projection maps [" +
+                                     std::to_string(in) + "] to [" + std::to_string(out) +
+                                     "]: the adapter was trained for another base model" + base_named(*adapter));
+            }
+        };
+        const auto place = [&](std::optional<std::size_t>& slot) {
+            if (slot) { refuse(*adapter, "it holds module '" + m.module + "' twice"); }
+            slot = index;
+        };
+        const MixerKind kind = text.layer_types.at(layer);
+        if (block == "linear_attn") {
+            if (kind != MixerKind::Gdn) {
+                refuse(*adapter, "it adapts linear-attention module '" + m.module +
+                                     "', but that layer is a full-attention layer in this model: the adapter was "
+                                     "trained for another base model" + base_named(*adapter));
+            }
+            if (leaf == "in_proj_qkv") {
+                expect(H, g.conv_channels()); // query, key, then value channels
+                place(target.gdn_qkv);
+            } else if (leaf == "in_proj_z") {
+                expect(H, g.value_width());
+                place(target.gdn_z);
+            } else if (leaf == "in_proj_a") {
+                expect(H, g.value_heads);
+                place(target.gdn_a);
+            } else if (leaf == "in_proj_b") {
+                expect(H, g.value_heads);
+                place(target.gdn_b);
+            } else if (leaf == "out_proj") {
+                expect(g.value_width(), H);
+                place(target.gdn_out);
+            } else {
+                refuse(*adapter, "it adapts linear-attention module '" + m.module + "'. " + kAdapted);
+            }
+        } else if (block == "self_attn") {
+            if (kind != MixerKind::Attention) {
+                refuse(*adapter, "it adapts attention module '" + m.module +
+                                     "', but that layer is a linear-attention (Gated DeltaNet) layer in this model: "
+                                     "the adapter was trained for another base model" + base_named(*adapter));
+            }
+            if (leaf == "q_proj") {
+                expect(H, 2ULL * at.query_width()); // each head's query rows, then its output gate's
+                place(target.query);
+            } else if (leaf == "k_proj") {
+                expect(H, at.key_width());
+                place(target.key);
+            } else if (leaf == "v_proj") {
+                expect(H, at.key_width());
+                place(target.value);
+            } else if (leaf == "indexer.index_qk_proj") {
+                // The index query's rows (index_heads x index_head_dim), then the one index key head's.
+                expect(H, std::uint64_t(text.qsa.index_heads) * text.qsa.index_head_dim + text.qsa.index_head_dim);
+                place(target.index_qk);
+            } else if (leaf == "o_proj") {
+                expect(at.query_width(), H);
+                place(target.output);
+            } else {
+                refuse(*adapter, "it adapts attention module '" + m.module + "'. " + kAdapted);
+            }
+        } else {
+            const auto shared = [&](std::optional<std::size_t>& slot) {
+                if (text.moe.shared_bank) {
+                    refuse(*adapter, "it adapts shared-expert module '" + m.module +
+                                         "', but this artifact stores the shared expert in its expert bank, whose "
+                                         "projections Infernix does not adapt");
+                }
+                place(slot);
+            };
+            const std::uint64_t I = text.moe.shared_intermediate;
+            if (leaf == "shared_expert.gate_proj") {
+                expect(H, I);
+                shared(target.shared_gate);
+            } else if (leaf == "shared_expert.up_proj") {
+                expect(H, I);
+                shared(target.shared_up);
+            } else if (leaf == "shared_expert.down_proj") {
+                expect(I, H);
+                shared(target.shared_down);
+            } else if (leaf == "shared_expert_gate") {
+                expect(H, 1);
+                place(target.shared_score);
+            } else if (leaf == "gate") {
+                refuse(*adapter, "it adapts the router ('" + m.module +
+                                     "'), which Infernix does not adapt (a router's update moves which experts every "
+                                     "token reads). " + kAdapted);
+            } else {
+                refuse(*adapter, "it adapts MLP module '" + m.module +
+                                     "': Infernix does not adapt the routed experts. " + kAdapted);
+            }
+        }
+        if (m.rank > binding.max_rank) {
+            binding.max_rank = m.rank;
+            max_rank_module  = m.module;
+        }
+    }
+    if (lora_padded_rank(binding.max_rank) > kLoraMaxRank) {
+        refuse(*adapter, "its rank is " + std::to_string(binding.max_rank) + " (module '" + max_rank_module +
+                             "'), and Infernix currently supports LoRA adapters up to rank " +
+                             std::to_string(kLoraMaxRank));
+    }
+    binding.adapter = std::move(adapter);
+    return binding;
+}
+
+std::uint64_t LoraBinding::device_bytes() const {
+    std::uint64_t bytes = 0;
+    if (!lossless) {
+        (void)site_layout(&bytes);
+        return bytes;
+    }
+    for (const artifact::PeftLoraModule& m : adapter->modules()) {
+        const std::uint64_t r = lora_padded_rank(m.rank);
+        bytes += aligned(r * 3 * m.in * sizeof(std::uint16_t)) + aligned(m.out * r * sizeof(float));
+    }
+    return bytes;
+}
+
+std::vector<LoraSiteLayout> LoraBinding::site_layout(std::uint64_t* bytes) const {
+    std::vector<LoraSiteLayout> sites;
+    std::uint64_t size = 0;
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        const LoraLayer& l = layers[layer];
+        const auto site = [&](LoraSiteKind kind, std::initializer_list<const std::optional<std::size_t>*> slots) {
+            LoraSiteLayout s{.layer = layer, .kind = kind};
+            for (const std::optional<std::size_t>* slot : slots) {
+                if (slot->has_value()) { s.modules.push_back(**slot); }
+            }
+            if (s.modules.empty()) { return; }
+            for (const std::size_t i : s.modules) { s.rank = std::max(s.rank, lora_term_rank(module(i).rank)); }
+            s.in       = module(s.modules.front()).in; // the site's modules read one input (bind_lora's shapes)
+            s.a_offset = size;
+            size += aligned(s.modules.size() * s.rank * s.in * sizeof(std::uint16_t));
+            for (const std::size_t i : s.modules) {
+                s.b_offsets.push_back(size);
+                size += aligned((module(i).out + 15) / 16 * 16 * s.rank * sizeof(std::uint16_t));
+            }
+            sites.push_back(std::move(s));
+        };
+        site(LoraSiteKind::GdnInput, {&l.gdn_qkv, &l.gdn_z, &l.gdn_a, &l.gdn_b});
+        site(LoraSiteKind::AttentionInput, {&l.query, &l.key, &l.value, &l.index_qk});
+        site(LoraSiteKind::MixerOutput, {&l.gdn_out, &l.output}); // a layer's mixer is one or the other
+        site(LoraSiteKind::SharedInput, {&l.shared_gate, &l.shared_up});
+        site(LoraSiteKind::SharedScore, {&l.shared_score});
+        site(LoraSiteKind::SharedDown, {&l.shared_down});
+    }
+    if (bytes != nullptr) { *bytes = size; }
+    return sites;
+}
+
+std::string LoraBinding::describe() const {
+    // Each adapted projection kind, the layers it covers, and the ranks.
+    std::map<std::string, std::uint32_t> kinds; // kind -> layers
+    std::uint32_t adapted = 0, min_rank = max_rank;
+    const auto count = [&](const std::optional<std::size_t>& slot, const char* name) {
+        if (!slot) { return; }
+        kinds[name] += 1;
+        min_rank = std::min(min_rank, module(*slot).rank);
+    };
+    for (const LoraLayer& l : layers) {
+        adapted += l.any() ? 1U : 0U;
+        count(l.gdn_qkv, "in_proj_qkv");
+        count(l.gdn_z, "in_proj_z");
+        count(l.gdn_a, "in_proj_a");
+        count(l.gdn_b, "in_proj_b");
+        count(l.gdn_out, "out_proj");
+        count(l.query, "q_proj");
+        count(l.key, "k_proj");
+        count(l.value, "v_proj");
+        count(l.index_qk, "index_qk_proj");
+        count(l.output, "o_proj");
+        count(l.shared_gate, "shared gate_proj");
+        count(l.shared_up, "shared up_proj");
+        count(l.shared_down, "shared down_proj");
+        count(l.shared_score, "shared_expert_gate");
+    }
+    std::ostringstream out;
+    out << adapter->modules().size() << " modules in " << adapted << " of " << layers.size() << " layers (";
+    bool first = true;
+    for (const auto& [name, n] : kinds) {
+        out << (first ? "" : ", ") << name << " x" << n;
+        first = false;
+    }
+    out << "), rank " << (min_rank == max_rank ? std::to_string(max_rank)
+                                               : std::to_string(min_rank) + "-" + std::to_string(max_rank))
+        << (adapter->rslora() ? " (rsLoRA)" : "") << ", " << adapter->dtype() << " factors";
+    return out.str();
+}
+
+std::vector<float> lora_query_rows(const std::vector<float>& b, std::uint32_t heads, std::uint32_t head_dim,
+                                   std::uint32_t rank) {
+    const std::size_t d = head_dim;
+    if (b.size() != 2 * std::size_t(heads) * d * rank) {
+        throw std::logic_error("Qwen4 LoRA: q_proj's lora_B is not [2 x query width, rank]");
+    }
+    std::vector<float> out(b.size());
+    for (std::size_t head = 0; head < heads; ++head) {
+        for (std::size_t part = 0; part < 2; ++part) {
+            for (std::size_t j = 0; j < d; ++j) {
+                const std::size_t from = (head * 2 * d + part * d + j) * rank;
+                const std::size_t to   = (part * heads * d + head * d + j) * rank;
+                std::copy_n(b.begin() + static_cast<std::ptrdiff_t>(from), rank,
+                            out.begin() + static_cast<std::ptrdiff_t>(to));
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace infernix::models::qwen4

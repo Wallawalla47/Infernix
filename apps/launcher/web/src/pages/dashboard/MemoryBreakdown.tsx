@@ -52,8 +52,9 @@ const KEYS: Record<MemoryPartKey, KeySpec> = {
     },
   },
   drafter: { label: "Drafter", slot: 3, what: { device: "The speculative drafter's weights and buffers (MTP, DFlash or DFlash2)." } },
-  // The adapters take the experts' place and hue, striped: --lora refuses mixture-of-experts models, but an ablation
-  // sidecar's direction (a few KiB, --ablate) can share a bar with a MoE model's experts.
+  // The adapters take the experts' place and hue, striped: the Qwen3.5 MoE models and Flash-Next refuse --lora, but a
+  // Qwen4-35B-A3B adapter's factors (87 MiB at rank 16 on every module) and an ablation sidecar's direction (a few KiB,
+  // --ablate) can share a bar with a MoE model's experts, the stripes telling them apart.
   adapter: {
     label: "Adapters",
     slot: 5,
@@ -119,7 +120,10 @@ const KEYS: Record<MemoryPartKey, KeySpec> = {
     label: "N-gram table",
     slot: 3,
     striped: true,
-    what: { host: "Qwen3.8-Flash-Next's n-gram embedding table in RAM (the whole table or a cache of its rows)." },
+    what: {
+      host: "The Qwen4 family's n-gram embedding table in RAM: the whole table, or a cache of its rows (the solid share holds rows).",
+      ssd: "The n-gram table's rows left on the SSD (--ngram-residency volume), read when a step needs one the RAM row cache lacks.",
+    },
   },
   ngram_archive: {
     label: "N-gram archive",
@@ -145,6 +149,8 @@ export interface Segment {
   /** KeySpec.unallocated. */
   unallocated?: boolean;
   what: string;
+  /** A line after the size (the n-gram table's share left on the SSD). */
+  note?: string;
 }
 
 /** Memory sizes: GiB from 1 GiB, MiB below. */
@@ -410,6 +416,7 @@ function SsdPart({ segment }: { segment: Segment }) {
           {segment.count !== undefined ? ` · ${formatInt(segment.count)} experts` : ""}
         </span>
       </div>
+      {segment.note ? <span className="text-muted-foreground tabular-nums">{segment.note}</span> : null}
       {partial ? (
         <div
           className="h-1.5 w-full overflow-hidden rounded-full"
@@ -478,7 +485,24 @@ export function MemoryBreakdown() {
         free: "Available to programs now (free plus standby memory the system can reclaim).",
       },
     );
-    const ssd = memory.ssd ? partSegments(memory.ssd.parts, "ssd", palette).filter((segment) => segment.bytes > 0) : null;
+    // The n-gram table read from its volume: the rows the RAM cache holds (its used share) and the rest, on the SSD.
+    const inRam = bytesOf(host.parts.find((part) => part.key === "ngram")?.used_bytes);
+    const ssd = memory.ssd
+      ? partSegments(memory.ssd.parts, "ssd", palette)
+          .filter((segment) => segment.bytes > 0)
+          .map((segment) =>
+            segment.id === "ngram"
+              ? {
+                  ...segment,
+                  label: "N-gram table on the SSD",
+                  note:
+                    inRam > 0
+                      ? `${((segment.bytes / (segment.bytes + inRam)) * 100).toFixed(1)} % of the table · ${formatMemory(inRam)} of its rows in RAM`
+                      : "The whole table: no rows in RAM yet",
+                }
+              : segment,
+          )
+      : null;
     return { vram, ram, ssd, headroom };
   }, [memory, gpu, palette]);
 

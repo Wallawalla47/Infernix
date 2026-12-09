@@ -115,7 +115,8 @@ The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
 on its position in the fragment or on which operand role carries its inputs. `infernix_lora_test` checks
 `lora_shrink` against an FP64 oracle and its canonical bits (a column's `U` whatever the call's width and schedule),
-then every adapted Op, format and route at the 27B's shapes on zero base weights, where the output is the term
+at the 27B's and Qwen4-35B-A3B's stacked shapes (the shared down's K of 512, a partial group, included), then every
+adapted Op, format and route at the 27B's shapes on zero base weights, where the output is the term
 alone against its FP64 oracle (through the SwiGLU, the residual add and the four-way attention split; an unadapted
 segment must stay exactly zero; rank 128, the wide instances, on every family; ranks 48, 64, 80 and 96 on the routes
 that stage the term's operands in shared memory), that a rank-32 adapter padded with zeros to 128 gives the narrow
@@ -132,10 +133,11 @@ host, `infernix_artifact_peft_lora_test` covers the safetensors reader and PEFT 
 rsLoRA, every refusal) and `infernix_qwen3_5_lora_binding_test` the module binding (the Gated DeltaNet modules
 included), ranks to 128, its refusals (a rank above 128 by its wording) and the merge with a loop adapter's updates
 (the update's factors bit for bit, the adapter's from the next multiple of 16 with its scale folded, a merged rank
-above 128 refused). On Inkling 2,
-`infernix_inkling2_lora_test` checks the term Op (`lora_term_add`) against an FP64 oracle at the model's output shapes
-(K2's, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink) at ranks 16, 64
-and 128: a zero `B` keeps `y`'s bits, rows outside a target stay, and a column equals the column computed alone;
+above 128 refused). `infernix_lora_term_add_test` checks the term Op that adds after the projection's rounding
+(`lora_term_add`, Inkling 2's and Qwen4-35B-A3B's) against an FP64 oracle at both models' output shapes (Inkling 2's
+K2, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink; Qwen4-35B-A3B's
+sites reading their stacked `U`, the shared expert's one-row FP32 score included) at ranks 16 to 128: a zero `B` keeps
+`y`'s bits, rows outside a target stay, and a column equals the column computed alone. On Inkling 2,
 `infernix_inkling2_lora_binding_test` the PEFT module binding and its refusals (host only);
 `infernix_inkling2_dspark_config_test` (host only) that a DSpark drafter of any geometry or norm epsilon but Inkling 2
 Mini's, which its kernels are built for, is refused at load;

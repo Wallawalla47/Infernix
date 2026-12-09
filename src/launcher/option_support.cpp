@@ -27,7 +27,9 @@ struct Rule {
 // The options that do not apply to every model. Why, for the model types left out:
 constexpr std::array kRules = {
     // Adapters and weights.
-    Rule{"--lora", kDense | kInkling},      // the Qwen MoE models refuse it (validate_engine_options, bind_lora)
+    // The Qwen3.5 MoE models and Flash-Next refuse it (validate_engine_options, bind_lora); Qwen4-35B-A3B takes it
+    // (supports_option).
+    Rule{"--lora", kDense | kFlash | kInkling},
     // The Looped Qwen adapters (Qwen3.8-27B, and Qwen4-35B-A3B's at a fixed depth without LoopCD-Hidden:
     // supports_option): the other models refuse them (validate_engine_options, Inkling 2's normalize,
     // qwen4::read_loop_adapter).
@@ -163,12 +165,20 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (flag == "--dynamic-ablation") {
         return kind == ModelKind::Inkling2 || kind == ModelKind::FlashNext || kind == ModelKind::Qwen35Dense;
     }
-    // The Qwen4 family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
-    // low-rank updates are not implemented, are refused (qwen4::read_loop_adapter).
+    // The Qwen4 family runs Qwen4-35B-A3B's loop adapter and LoRA adapters (any expert placement); Flash-Next's loop
+    // adapters, whose low-rank updates are not implemented, are refused (qwen4::read_loop_adapter), and so is a LoRA
+    // adapter on it (qwen4::bind_lora).
     if (kind == ModelKind::FlashNext &&
-        (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-prompt-split")) {
+        (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-prompt-split" || flag == "--lora")) {
         return model.model_type == "qwen4_moe_text";
     }
+    // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions
+    // (qwen4 TextConfig::context_ceiling): a model whose native length is already that (Qwen4-35B-A3B) has nothing to
+    // gain from it.
+    if (flag == "--rope-yarn-factor" && model.native_context >= kMaxContextPositions) { return false; }
+    // A drafter artifact: what the configure page's drafter field offers (classify_family's accepts_draft_model). A
+    // Qwen4-35B-A3B artifact that bundles its DFlash2 drafter takes none.
+    if (flag == "--draft-model" && !model.accepts_draft_model) { return false; }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one).

@@ -670,10 +670,10 @@ infernix_add_family_op_test(infernix_inkling2_visit_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_visit.cu"
   LIBRARIES infernix_ops)
 
-# Inkling 2's LoRA term (--lora) against an FP64 oracle at the model's output shapes, ranks 16-128, narrow and wide tiles:
-# B = 0 leaves y's bits, a column's bits are its own.
-infernix_add_family_op_test(infernix_inkling2_lora_test FAMILY inkling2
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_lora.cu"
+# The LoRA term added after the projection's rounding (Inkling 2's and Qwen4-35B-A3B's --lora) against an FP64 oracle at
+# both models' output shapes, ranks 16-128, narrow and wide tiles: B = 0 leaves y's bits, a column's bits are its own.
+infernix_add_family_op_test(infernix_lora_term_add_test FAMILY lora
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_term_add.cu"
   LIBRARIES infernix_ops)
 
 # Inkling 2's lane state copy (tree rounds' shadow lanes) byte for byte an exact host model: the model's rings, every copy

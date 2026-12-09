@@ -319,7 +319,7 @@ refuse it. In the launcher: **Configure → Loop adapter folder** ([Looped Qwen]
 #### LoRA adapters
 
 `--lora FOLDER` applies a Hugging Face PEFT adapter (`adapter_model.safetensors` and `adapter_config.json`) to the
-dense 27B models and Inkling 2 Mini, such as [Harness Hub](https://huggingface.co/harness-hub)'s adapters for the Pi,
+dense 27B models, Qwen4-35B-A3B (its experts resident or offloaded) and Inkling 2 Mini, such as [Harness Hub](https://huggingface.co/harness-hub)'s adapters for the Pi,
 OpenCode and Hermes agent harnesses; the launcher lists them under **Discover → LoRA adapters**
 ([LoRA adapters](docs/lora.md)).
 

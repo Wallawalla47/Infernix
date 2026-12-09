@@ -1109,16 +1109,12 @@ std::uint64_t HostExpertTier::shrink(std::uint64_t bytes, HostMemoryWorker& work
 std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWorker& worker) {
     if (!unpinned_) { return 0; }
     const std::uint64_t record = store_.record_bytes();
-    std::vector<std::uint32_t> given; // record indices
-    std::uint64_t released = 0;
-    while (released < bytes && !unpinned_free_.empty()) {
-        given.push_back(unpinned_free_.back());
-        unpinned_free_.pop_back();
-        released += record;
-    }
-    if (released < bytes) {
-        // The lowest-ranked held keys' records, ties to the later filled (the startup fill takes the best first).
-        std::vector<std::uint32_t> held;
+    // Every allocation comes first: one failing (under the very memory pressure a shrink answers) leaves the records
+    // as they were, never one off the free list or its key and not yet decommitted or listed as such.
+    // The lowest-ranked held keys' records, ties to the later filled (the startup fill takes the best first): read only
+    // past the free records.
+    std::vector<std::uint32_t> held;
+    if (static_cast<std::uint64_t>(unpinned_free_.size()) * record < bytes) {
         for (std::uint32_t key = 0; key < keys(); ++key) {
             if (unpinned_of_[key] >= 0) { held.push_back(key); }
         }
@@ -1126,6 +1122,21 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
             const double va = tier_.lfu().value(a), vb = tier_.lfu().value(b);
             return va < vb || (va == vb && unpinned_of_[a] > unpinned_of_[b]);
         });
+    }
+    const std::size_t most = unpinned_free_.size() + held.size();
+    std::vector<std::uint32_t> given; // record indices
+    given.reserve(most);
+    std::vector<std::pair<std::size_t, std::size_t>> ranges;
+    ranges.reserve(most);
+    unpinned_decommitted_.reserve(unpinned_decommitted_.size() + most);
+    releases_.reserve(releases_.size() + 1U);
+    std::uint64_t released = 0;
+    while (released < bytes && !unpinned_free_.empty()) {
+        given.push_back(unpinned_free_.back());
+        unpinned_free_.pop_back();
+        released += record;
+    }
+    if (released < bytes) {
         for (const std::uint32_t key : held) {
             if (released >= bytes) { break; }
             // A key the VRAM policy has queued for a frame, or whose promotion's copy has not been published, keeps
@@ -1139,7 +1150,6 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
     // Neighbouring records are decommitted as one range, on the worker: nothing reads them any more (their keys left
     // the records), and a later growth's commit of the same pages runs after it there.
     std::sort(given.begin(), given.end());
-    std::vector<std::pair<std::size_t, std::size_t>> ranges;
     for (std::size_t i = 0; i < given.size();) {
         std::size_t end = i + 1;
         while (end < given.size() && given[end] == given[end - 1] + 1) { ++end; }

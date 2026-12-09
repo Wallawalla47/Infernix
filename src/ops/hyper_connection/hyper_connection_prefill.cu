@@ -964,7 +964,8 @@ void hc_prefill(Tensor& residual, const Tensor& norm_weight, float eps, const Te
             moe->routed.ne[0] != kHidden || moe->routed.ne[1] != K * T || moe->shared.dtype != DType::BF16 ||
             moe->shared.ne[0] != kHidden || moe->shared.ne[1] != T || moe->weights.dtype != DType::FP32 ||
             moe->weights.numel() != K * T || moe->shared_gate.dtype != DType::FP32 || moe->shared_gate.numel() != T ||
-            !moe->routed.is_contiguous() || !moe->shared.is_contiguous() || !aligned(moe->routed) ||
+            !moe->routed.is_contiguous() || !moe->shared.is_contiguous() || !moe->weights.is_contiguous() ||
+            !moe->shared_gate.is_contiguous() || !aligned(moe->routed) ||
             !aligned(moe->shared)) {
             throw std::invalid_argument("hyper_connection: the prefill route's pending MoE combine disagrees with the call");
         }

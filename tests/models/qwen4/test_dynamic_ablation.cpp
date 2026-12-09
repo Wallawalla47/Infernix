@@ -231,11 +231,23 @@ void request_gate() {
         } catch (const std::logic_error&) { threw = true; }
         check(threw, "a decided gate reads no probe");
 
-        // Thinking off: 1.5 reaches the threshold 1.0 at the deepest known turn.
+        // Thinking off: 1.5 reaches the threshold 1.0 at the deepest known turn. The table does not hold turn 1 (its
+        // score was not finite), so the first turn that fired is unknown: turn 2's highest could be turn 1's.
         const ab::RequestGate off = ab::plan_request_gate(turns, false, gate, table);
-        check(off.cut() && off.trigger == 2U && off.first == 3, "the table cuts at admission, trigger its first turn");
+        check(off.cut() && !off.trigger && off.first == 3, "the table cuts at admission, a turn it lacks: no trigger");
+        const auto unknown = ab::gate_decision(off, gate);
+        check(unknown && unknown->cut && !unknown->turn, "a cut past a turn the table lacks reports a null turn");
         const ab::RequestGate on = ab::plan_request_gate(turns, true, gate, table);
         check(on.state == ab::RequestGate::State::Stock, "every turn known under the threshold: stock at admission");
+    }
+    {
+        // Every turn in the table: the first whose highest reaches the threshold is the trigger.
+        ab::GateTable table;
+        table.put(1, 0.5);
+        table.put(2, 1.2);
+        table.put(3, 1.5);
+        const ab::RequestGate off = ab::plan_request_gate(turns, false, gate, table);
+        check(off.cut() && off.trigger == 1U && off.first == 3, "the table cuts at admission, trigger its first turn");
     }
     {
         ab::GateTable table;

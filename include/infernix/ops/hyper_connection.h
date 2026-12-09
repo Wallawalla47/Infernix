@@ -51,11 +51,15 @@ namespace infernix::ops {
 /// Qwen4-35B-A3B's geometry (S = 4, H = 2048, rank 256) past 96 columns, with Q8_G32_FP16 RowSplit, BF16 or bf16_p12
 /// matrices, takes the prefill route (three kernels, every intermediate private in FP32 but the GEMMs' operands): one
 /// norm kernel forms the normalized values f in FP32, the injects from the injection rows' FP32 dots over f, and the
-/// down GEMM's operand; the down GEMM over the rank rows (BF16 tensor cores on Rn = bf16(f), the Q8 matrices decoded to
-/// bf16(code * scale); a Q8 W_down on int8 tensor cores with f as the q8-dual-int8 codec's two int8 limbs a value, or
-/// one with LinearRoutes::Q8Int8 in `routes`: --a8-activations, LOSSY) with m = bf16(SiLU(z / S)) in its store; the up
-/// GEMM (BF16, W_up decoded likewise) with the collapse from the FP32 u and f in its epilogue. A column's bits do not
-/// depend on the call's width or its other columns past 96 columns. Other calls ignore `routes`.
+/// down GEMM's operand; the down GEMM over the rank rows with m = SiLU(z / S) in its store; the up GEMM with the
+/// collapse from the FP32 u in its epilogue. By default both GEMMs run on BF16 tensor cores (Q8 matrices decoded to
+/// bf16(code * scale)): the down GEMM reads Rn = bf16(f), the up GEMM m = bf16(SiLU(z / S)), and the collapse's
+/// normalized values are that Rn. With LinearRoutes::Q8Int8 in `routes` (--a8-activations, LOSSY) and Q8_G32_FP16
+/// RowSplit W_down and W_up, both run on int8 tensor cores over the stored codes and scales, their operands (f for the
+/// down GEMM, m for the up GEMM) the q8-dual-int8 codec's one-limb codes (one int8 a value, a power-of-two exponent
+/// per 32), and
+/// the collapse recomputes f in FP32 from the residual. A column's bits do not depend on the call's width or its other
+/// columns past 96 columns. Other calls ignore `routes`.
 void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                           const Weight& up, LinearPolicy policy, std::int32_t streams,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,

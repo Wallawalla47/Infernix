@@ -3,6 +3,7 @@
 #include "core/ggml_format.h"
 #include "core/weight_view.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/lossless_lora.h"
 #include "infernix/ops/q8_g32.h"
 
 #include <cuda_runtime.h>
@@ -12,9 +13,11 @@
 #include <vector>
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace infernix::models::qwen4::execution {
 namespace {
@@ -294,6 +297,17 @@ private:
 
     const Model& model_;
 };
+
+// Round to the nearest BF16, ties to even (torch's float32 -> bfloat16 cast); NaN stays NaN.
+std::uint16_t bf16_rn(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7F800000U) == 0x7F800000U && (bits & 0x007FFFFFU) != 0) {
+        return static_cast<std::uint16_t>((bits >> 16) | 0x0040U);
+    }
+    bits += 0x7FFFU + ((bits >> 16) & 1U);
+    return static_cast<std::uint16_t>(bits >> 16);
+}
 
 } // namespace
 
@@ -591,8 +605,186 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool prompt_q8) : model(
     } else {
         ablate = prepare_ablate(source.ablate(), c.num_hidden_layers, c.hidden_size); // nullopt without --ablate
     }
+    // A --lora adapter's updates name the stored layers: set before the loop copies each stored layer to its visits.
+    prepare_lora();
     // Last: every step above reads each stored layer once (the repacks rewrite weights in place).
     prepare_loop();
+}
+
+void Parameters::prepare_lora() {
+    const LoraBinding* binding = model.lora();
+    if (binding == nullptr) { return; }
+    const TextConfig& c = model.config().text;
+    if (layers.size() != binding->layers.size()) {
+        throw std::logic_error("--lora: the adapter is bound to " + std::to_string(binding->layers.size()) +
+                               " stored layers, the text has " + std::to_string(layers.size()));
+    }
+    // The fast routes (Forward::low_rank): each site's stacked BF16 A [modules x R, K] and its modules' BF16 B [N rounded
+    // up to 16, R], R the site's rank padded to kLoraTermRankStep (zero rows of A, zero columns and padded rows of B),
+    // each value rounded to the nearest BF16 (LoraBinding::site_layout). The lossless route (Forward::lossless_lora):
+    // each module's A as its three exact BF16 planes [R, 3 K] (ops::lossless_lora_split3; a factor it cannot split is
+    // refused) and B [N, R] in FP32, R its rank padded to kLoraRankStep, in module order. Every region from a 256-byte
+    // boundary, as LoraBinding::device_bytes counts.
+    const bool lossless = binding->lossless;
+    if (lossless != c.lossless) { throw std::logic_error("--lora: the adapter was bound for another route"); }
+    const auto& modules = binding->adapter->modules();
+    struct Placed {
+        std::uint64_t a = 0, b = 0;    // byte offsets: the module's A (the lossless route's) and B
+        std::uint32_t rank = 0;        // padded: the module's (lossless) or its site's
+        std::int32_t u_offset = 0;     // the module's rows of its site's U
+        const LoraSite* site  = nullptr;
+    };
+    std::vector<Placed> placed(modules.size());
+    std::uint64_t size = 0;
+    std::vector<LoraSiteLayout> sites;
+    const auto aligned = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+    if (lossless) {
+        for (std::size_t i = 0; i < modules.size(); ++i) {
+            const artifact::PeftLoraModule& m = modules[i];
+            placed[i].rank = lora_padded_rank(m.rank);
+            placed[i].a    = size;
+            size += aligned(std::uint64_t(placed[i].rank) * 3 * m.in * sizeof(std::uint16_t));
+            placed[i].b = size;
+            size += aligned(m.out * placed[i].rank * sizeof(float));
+        }
+    } else {
+        sites = binding->site_layout(&size);
+    }
+    if (size != binding->device_bytes()) {
+        throw std::logic_error("--lora: the factors' device layout differs from the bytes the plan counted");
+    }
+    lora_storage_ = DeviceBuffer(size);
+    lora_storage_.fill(0);
+    auto* base = static_cast<std::uint8_t*>(lora_storage_.p);
+    // The q_proj modules, whose B rows go from Hugging Face's per-head order to the converter's parents.
+    std::vector<bool> query(modules.size(), false);
+    for (const LoraLayer& l : binding->layers) {
+        if (l.query) { query[*l.query] = true; }
+    }
+    // Module i's factors as the adapter stores them (FP32 values): A [rank, in], B [out, rank] in the converter's rows.
+    const auto factors = [&](std::size_t i) {
+        const artifact::PeftLoraModule& m = modules[i];
+        std::vector<float> a = binding->adapter->file().read_f32(m.a_tensor);
+        std::vector<float> b = binding->adapter->file().read_f32(m.b_tensor);
+        if (a.size() != std::size_t(m.rank) * m.in || b.size() != std::size_t(m.out) * m.rank) {
+            throw std::logic_error("--lora: module " + m.module + "'s factors are not [rank, in] and [out, rank]");
+        }
+        if (query[i]) { b = lora_query_rows(b, c.attention.heads, c.attention.head_dim, m.rank); }
+        return std::pair{std::move(a), std::move(b)};
+    };
+    if (lossless) {
+        for (std::size_t i = 0; i < modules.size(); ++i) {
+            const artifact::PeftLoraModule& m = modules[i];
+            const std::uint32_t r = m.rank, R = placed[i].rank;
+            auto [a, b]           = factors(i);
+            const auto refuse     = [&](const char* factor) {
+                throw std::invalid_argument("--lora --lossless: " + m.module + "'s " + factor +
+                                            " holds a nonzero value below 2^-110, which the lossless route cannot split "
+                                            "exactly");
+            };
+            // A's rows r.. R stay zero (the buffer is zeroed): its r rows' planes are contiguous.
+            std::vector<std::uint16_t> planes;
+            if (!ops::lossless_lora_split3(a.data(), r, static_cast<std::int64_t>(m.in), planes)) { refuse("lora_A"); }
+            lora_storage_.copy_from_host(planes.data(), planes.size() * sizeof(std::uint16_t), placed[i].a);
+            std::vector<std::uint16_t> check;
+            if (!ops::lossless_lora_split3(b.data(), static_cast<std::int64_t>(m.out), r, check)) { refuse("lora_B"); }
+            std::vector<float> padded(std::size_t(m.out) * R, 0.0F);
+            for (std::uint64_t n = 0; n < m.out; ++n) {
+                std::copy_n(b.begin() + static_cast<std::ptrdiff_t>(n * r), r,
+                            padded.begin() + static_cast<std::ptrdiff_t>(n * R));
+            }
+            lora_storage_.copy_from_host(padded.data(), padded.size() * sizeof(float), placed[i].b);
+        }
+    } else {
+        lora_sites_.clear();
+        lora_sites_.reserve(sites.size()); // the updates point into it
+        for (const LoraSiteLayout& s : sites) {
+            const std::uint32_t R = s.rank;
+            lora_sites_.push_back(LoraSite{
+                .a    = {.a    = base + s.a_offset,
+                         .rows = static_cast<std::int32_t>(s.modules.size() * R),
+                         .k    = static_cast<std::int32_t>(s.in)},
+                .rank = static_cast<std::int32_t>(R)});
+            for (std::size_t j = 0; j < s.modules.size(); ++j) {
+                const std::size_t i               = s.modules[j];
+                const artifact::PeftLoraModule& m = modules[i];
+                auto [a, b]                       = factors(i);
+                // A's rank rows from row j R of the stack (its rows to (j + 1) R stay zero), contiguous.
+                std::vector<std::uint16_t> stage(a.size());
+                for (std::size_t e = 0; e < a.size(); ++e) { stage[e] = bf16_rn(a[e]); }
+                lora_storage_.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t),
+                                             s.a_offset + j * R * s.in * sizeof(std::uint16_t));
+                stage.assign(std::size_t(m.out) * R, 0);
+                for (std::uint64_t n = 0; n < m.out; ++n) {
+                    for (std::uint32_t k = 0; k < m.rank; ++k) { stage[n * R + k] = bf16_rn(b[n * m.rank + k]); }
+                }
+                lora_storage_.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t), s.b_offsets[j]);
+                placed[i] = {.b        = s.b_offsets[j],
+                             .rank     = R,
+                             .u_offset = static_cast<std::int32_t>(j * R),
+                             .site     = &lora_sites_.back()};
+            }
+        }
+    }
+    // Module i's update of B's rows [first, first + rows).
+    const auto update = [&](std::size_t i, std::uint64_t first = 0, std::uint64_t rows = 0) {
+        const artifact::PeftLoraModule& m = modules[i];
+        const auto R                      = static_cast<std::int32_t>(placed[i].rank);
+        const std::uint64_t n             = rows != 0 ? rows : m.out;
+        if (!lossless) {
+            return LowRankUpdate{.gate     = ops::LowRankGate{.scale = m.scale},
+                                 .site     = placed[i].site,
+                                 .b        = base + placed[i].b + first * std::uint64_t(R) * sizeof(std::uint16_t),
+                                 .rows     = static_cast<std::int32_t>(n),
+                                 .u_offset = placed[i].u_offset};
+        }
+        return LowRankUpdate{.up    = Tensor(base + placed[i].b + first * std::uint64_t(R) * sizeof(float), DType::FP32,
+                                             {R, static_cast<std::int32_t>(n)}),
+                             .gate  = ops::LowRankGate{.scale = m.scale},
+                             .down3 = base + placed[i].a};
+    };
+    const std::uint64_t QW = c.attention.query_width(), IQ = std::uint64_t(c.qsa.index_heads) * c.qsa.index_head_dim;
+    lora_layers_.assign(layers.size(), LowRankUpdates{});
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        const LoraLayer& l = binding->layers[layer];
+        if (!l.any()) { continue; }
+        LowRankUpdates& u = lora_layers_[layer];
+        const auto set = [&](const std::optional<std::size_t>& module, std::optional<LowRankUpdate>& into) {
+            if (module) { into = update(*module); }
+        };
+        set(l.gdn_qkv, u.gdn_qkv);
+        set(l.gdn_z, u.gdn_z);
+        set(l.gdn_a, u.gdn_a);
+        set(l.gdn_b, u.gdn_b);
+        set(l.gdn_out, u.gdn_out);
+        if (l.query) {
+            u.query      = update(*l.query, 0, QW);
+            u.query_gate = update(*l.query, QW, QW);
+        }
+        set(l.key, u.key);
+        set(l.value, u.value);
+        if (l.index_qk) {
+            u.index_query = update(*l.index_qk, 0, IQ);
+            u.index_key   = update(*l.index_qk, IQ, c.qsa.index_head_dim);
+        }
+        set(l.output, u.output);
+        set(l.shared_gate, u.shared_gate);
+        set(l.shared_up, u.shared_up);
+        set(l.shared_down, u.shared_down);
+        set(l.shared_score, u.shared_score);
+        BlockParameters& block = layers[layer];
+        if (auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
+            if (u.attention_input() || u.output) { attention->lora = &u; }
+        } else if (auto* gdn = std::get_if<GdnParameters>(&block.mixer)) {
+            if (u.gdn_input() || u.gdn_out) { gdn->lora = &u; }
+        }
+        if (u.shared() || u.shared_score) {
+            if (block.moe.shared_bank != nullptr) {
+                throw std::logic_error("--lora: a shared expert bank's projections take no update (bind_lora)");
+            }
+            block.moe.lora = &u;
+        }
+    }
 }
 
 void Parameters::prepare_loop() {
@@ -652,12 +844,12 @@ void Parameters::prepare_loop() {
     // A visit's low-rank updates: the reference's lora(layer, gates) on a later pass's core visit (gated by the pass's
     // rows where the update has tables), lora(layer, None) on a coda visit (its scale alone).
     const auto low_rank = [&](std::uint32_t layer, std::uint32_t pass, bool gated) {
-        std::optional<LoopVisitUpdates> updates;
-        const auto site = [&](LoopSite which, std::optional<LoopLowRank>& into) {
+        std::optional<LowRankUpdates> updates;
+        const auto site = [&](LoopSite which, std::optional<LowRankUpdate>& into) {
             const LoopUpdateTensors* u = adapter->update(layer, which);
             if (u == nullptr) { return; }
             const auto r = static_cast<std::int32_t>(loop.lowrank_rank);
-            LoopLowRank update{.down = view(u->down, static_cast<std::int32_t>(u->inputs), r),
+            LowRankUpdate update{.down = view(u->down, static_cast<std::int32_t>(u->inputs), r),
                                .up   = view(u->up, r, static_cast<std::int32_t>(u->outputs)),
                                .gate = ops::LowRankGate{.scale = adapter->lowrank_scale}};
             if (gated && !u->pass.empty()) {
@@ -667,7 +859,7 @@ void Parameters::prepare_loop() {
             if (!updates) { updates.emplace(); }
             into = update;
         };
-        LoopVisitUpdates scratch;
+        LowRankUpdates scratch;
         site(LoopSite::GdnQkv, scratch.gdn_qkv);
         site(LoopSite::GdnZ, scratch.gdn_z);
         site(LoopSite::GdnA, scratch.gdn_a);
@@ -767,7 +959,7 @@ void Parameters::prepare_loop() {
             return p;
         };
         for (std::size_t v = 0; v < loop.visits.size(); ++v) {
-            const std::optional<LoopVisitUpdates>& updates = out.visits[v].updates;
+            const std::optional<LowRankUpdates>& updates = out.visits[v].updates;
             MoeParameters& moe = layers[v].moe;
             if (!updates || !updates->shared() || moe.shared_bank == nullptr) { continue; }
             const auto found = split.find(loop.visits[v].layer);

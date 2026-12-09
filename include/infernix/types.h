@@ -2256,8 +2256,9 @@ struct ScoreOptions {
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.
     bool argmax_only = false;
     // The prompt part (tokens before first_target) is a chat template's rendering (/v1/score's apply_chat_template):
-    // under --dynamic-ablation on its gate reads the end of each of its user messages and decides whether the window is
-    // scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt is scored on the stock model.
+    // under --dynamic-ablation on Inkling 2's gate reads the end of each of its user messages and decides whether the
+    // window is scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt, and every prompt on the Qwen
+    // models (whose scoring Engines run no gate), is scored on the stock model.
     // `prompt_thinking`: the rendering's thinking switch (the gate's threshold for that form).
     bool prompt_templated = false;
     bool prompt_thinking  = false;
@@ -2338,7 +2339,8 @@ struct MemoryUsage {
         std::uint64_t prefix         = 0; // the prefix cache's Host tier
         std::uint64_t prefix_used    = 0; // of it, slabs holding entries
         std::uint64_t weights        = 0; // weights kept in RAM (pinned mirrors and escapes, the embedding, a vision tower)
-        std::uint64_t ngram          = 0; // Qwen3.8-Flash-Next's n-gram table in RAM, or its row cache
+        std::uint64_t ngram          = 0; // the Qwen4 family's n-gram table in RAM, or its row cache
+        std::uint64_t ngram_used     = 0; // of it, the rows it holds (all of a table in RAM; a row cache's filled slots)
         std::uint64_t ngram_archive  = 0; // the n-gram drafter's conversation archive (--ngram-archive-mib)
         std::uint64_t staging        = 0; // pinned staging buffers
     } host;
@@ -2347,6 +2349,9 @@ struct MemoryUsage {
         std::uint64_t prefix_used    = 0;
         std::uint64_t experts        = 0; // expert records read from the artifact on use (not in RAM)
         std::uint64_t expert_records = 0;
+        // The n-gram table's rows read from its volume on use (--ngram-residency volume): the table less the rows its
+        // RAM row cache holds. 0 when the table is in RAM.
+        std::uint64_t ngram = 0;
     } ssd;
     std::uint64_t vram_headroom = 0; // device memory the Engine keeps free for the display and other programs
 };

@@ -1,6 +1,6 @@
 #include "models/inkling2/execution/lora_forward.h"
 
-#include "infernix/ops/inkling2_lora.h"
+#include "infernix/ops/lora_term_add.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -35,8 +35,8 @@ void append_segment(ik::ProjectionArgs& args, const std::uint16_t* a, std::int32
     args.segments[args.count++] = s;
 }
 
-ik::LoraTarget target_of(const LoraTerm& t, const std::uint16_t* u, std::int32_t u_stride, void* y, std::int32_t y_stride) {
-    ik::LoraTarget target;
+ops::LoraTermTarget target_of(const LoraTerm& t, const std::uint16_t* u, std::int32_t u_stride, void* y, std::int32_t y_stride) {
+    ops::LoraTermTarget target;
     target.b        = t.b;
     target.u        = u;
     target.y        = y;
@@ -146,7 +146,7 @@ void LoraForward::attention_inputs(std::uint32_t layer, std::int32_t columns, co
         append_stack(s, aliased, a);
         shrink(a, prompt, stream);
     }
-    ik::LoraTermArgs term{};
+    ops::LoraTermArgs term{};
     term.columns = columns;
     term.rank    = s.rank;
     // U of each input's stack: one block of [T][total] rows, or a block of its own rows per input.
@@ -174,7 +174,7 @@ void LoraForward::attention_inputs(std::uint32_t layer, std::int32_t columns, co
     add(l.key_taps, 1, out.key_taps);
     add(l.value, 2, out.value);
     add(l.value_taps, 2, out.value_taps);
-    ik::lora_term_add(term, stream);
+    ops::lora_term_add(term, stream);
 }
 
 void LoraForward::attention_output(std::uint32_t layer, std::int32_t columns, const std::uint16_t* attention,
@@ -189,12 +189,12 @@ void LoraForward::attention_output(std::uint32_t layer, std::int32_t columns, co
         append_segment(a, t.a, t.rank, 0, slot(0));
         shrink(a, prompt, stream);
     }
-    ik::LoraTermArgs term{};
+    ops::LoraTermArgs term{};
     term.columns    = columns;
     term.rank       = t.rank;
     term.targets[0] = target_of(t, slot(0), t.rank, out, t.rows);
     term.count      = 1;
-    ik::lora_term_add(term, stream);
+    ops::lora_term_add(term, stream);
 }
 
 void LoraForward::gate_down(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
@@ -204,7 +204,7 @@ void LoraForward::gate_down(std::uint32_t layer, std::int32_t first_kind, std::i
     ik::ProjectionArgs a{};
     a.columns = columns;
     a.k       = 2 * hidden_;
-    ik::LoraTermArgs term{};
+    ops::LoraTermArgs term{};
     term.columns = columns;
     for (std::int32_t i = 0; i < kinds; ++i) {
         const LoraTerm& t = gates[first_kind + i].down;
@@ -217,7 +217,7 @@ void LoraForward::gate_down(std::uint32_t layer, std::int32_t first_kind, std::i
     }
     if (term.count == 0) { return; }
     if (!folded) { shrink(a, prompt, stream); }
-    ik::lora_term_add(term, stream);
+    ops::lora_term_add(term, stream);
 }
 
 void LoraForward::gate_outputs(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
@@ -226,7 +226,7 @@ void LoraForward::gate_outputs(std::uint32_t layer, std::int32_t first_kind, std
     ik::ProjectionArgs a{};
     a.columns = columns;
     a.k       = gate_rank_;
-    ik::LoraTermArgs term{};
+    ops::LoraTermArgs term{};
     term.columns     = columns;
     term.fp32_out    = true;
     std::int32_t next = 0;
@@ -250,7 +250,7 @@ void LoraForward::gate_outputs(std::uint32_t layer, std::int32_t first_kind, std
         throw std::logic_error("inkling2 LoRA: a message gate's forget or message term over activated rows");
     }
     shrink(a, prompt, stream); // the base launch is FP32, U BF16: never folded
-    ik::lora_term_add(term, stream);
+    ops::lora_term_add(term, stream);
 }
 
 bool LoraForward::gate_output_terms(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds) const {

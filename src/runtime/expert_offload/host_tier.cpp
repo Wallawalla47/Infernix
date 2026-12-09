@@ -75,6 +75,7 @@ HostTier::HostTier(const Config& config)
       key_class_(config.num_keys, 0), slot_of_(config.num_keys, -1), held_(config.num_keys, 0),
       held_pins_(config.num_keys, 0), copying_(config.num_keys, 0), dirty_mark_(config.num_keys, 0) {
     if (config.num_keys == 0) { throw std::invalid_argument("HostTier: no keys"); }
+    dirty_.reserve(config.num_keys); // a key is listed at most once: mark_dirty never allocates (unhold cannot fail)
     for (auto& pos : heap_pos_) { pos.assign(config.slots, -1); }
     for (auto& cls : heap_class_) { cls.assign(config.slots, 0); }
     const std::uint64_t transit = static_cast<std::uint64_t>(config.ring) + config.prefetch;

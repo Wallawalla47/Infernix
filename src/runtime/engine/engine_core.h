@@ -833,10 +833,15 @@ private:
             request->computed_prompt_tokens > begin.prompt_tokens - begin.reused_prompt_tokens) {
             throw std::logic_error("prompt progress exceeds the admitted prompt frontier");
         }
+        // The frontier is cumulative and never moves backwards (docs/serving.md, `prompt_progress`): a prompt a
+        // Program rewinds (--dynamic-ablation: the gated prompt prefilled again with the cut from its root) holds the
+        // published frontier until the cut pass passes it, and completes at the total as any prompt does.
+        request->published_prompt_frontier =
+            std::max(request->published_prompt_frontier, begin.reused_prompt_tokens + request->computed_prompt_tokens);
         const PromptProgress progress{
             .total_prompt_tokens     = begin.prompt_tokens,
             .reused_prompt_tokens    = begin.reused_prompt_tokens,
-            .processed_prompt_tokens = begin.reused_prompt_tokens + request->computed_prompt_tokens,
+            .processed_prompt_tokens = request->published_prompt_frontier,
             .elapsed_ns              = elapsed_ns(*request->admitted_at, Clock::now()),
         };
         {
@@ -1693,8 +1698,9 @@ private:
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
         // A Program that rewinds a prompt after the unit (--dynamic-ablation on Inkling 2 and the 27B: a gated prompt
-        // prefilled again with the cut) takes those positions back, so the prompt's progress, the scheduler's remaining
-        // work and the final computed count follow the pass that completes it.
+        // prefilled again with the cut) takes those positions back, so the monitor's progress, the scheduler's remaining
+        // work and the final computed count follow the pass that completes it (the stream's prompt_progress holds its
+        // frontier instead: publish_prompt_progress).
         bool rewound = false;
         if constexpr (requires { progress.rewound_prompt_tokens; }) {
             if (progress.rewound_prompt_tokens > request->computed_prompt_tokens ||

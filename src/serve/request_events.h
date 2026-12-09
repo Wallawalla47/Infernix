@@ -112,8 +112,8 @@ struct RequestFailure {
     std::string error_type;
     std::string error_code;
     std::string param;
-    // Used only by the independent JSONL measurement writer. Operational rendering never consumes
-    // this field.
+    // The exception's text: the JSONL measurement writer records it, and the operational log's record of an
+    // internal error appends it (one line, at most 240 bytes) after "internal error: ".
     std::string machine_message;
 };
 

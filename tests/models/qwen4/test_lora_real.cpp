@@ -1,0 +1,654 @@
+// --lora on Qwen4-35B-A3B (docs/lora.md), against the same artifact without it. The test writes its own PEFT adapters on
+// every module kind Infernix adapts, on every layer: the Gated DeltaNet layers' in_proj_qkv, in_proj_z, in_proj_a,
+// in_proj_b and out_proj, the attention layers' q_proj, k_proj, v_proj, indexer.index_qk_proj and o_proj, and every
+// layer's shared expert (gate_proj, up_proj, down_proj, shared_expert_gate). Ranks vary by module (4 to 64: each padded
+// to its site's largest, a multiple of 16; the attention input's site stacks four modules at rank 64). A zero adapter
+// has B = 0 (A nonzero), the strong one random factors that move the output clearly. The zero adapter leaves out the shared expert's gate_proj and up_proj:
+// adapted, they project to BF16 and take the SwiGLU after their terms (PEFT's arithmetic), where the unadapted shared
+// expert's fused gate/up SwiGLU (linear_swiglu) reads its FP32 accumulators, so a zero adapter of them changes the bits
+// on the routes that fuse it (docs/lora.md#qwen4-35b-a3b); "zero, all" adds them.
+//
+// Scoring (the first 1,500 tokens of the perplexity corpus's first WikiText stream, and 3,000 for the indexer; the
+// scoring Engine, prefill calls of 512, the lossless route's one call):
+//   1. A zero adapter keeps the plain run's bits (log-probabilities and top tokens) on the reproducible and lossless
+//      routes, the lossless route also with gate_proj and up_proj ("zero, all": it projects them to BF16 unadapted
+//      too); the reproducible route's "zero, all" result is printed (the default route's fused producers give way to
+//      composed ones under an adapter, so it is not compared).
+//   2. The strong adapter moves every route's scores; all finite.
+//   3. Oracle: the lossless route computes PEFT's adapter path exactly (ops::lossless_lora_*, apart from the fast
+//      routes' ops::lora_shrink and ops::lora_term_add over BF16 factors). An adapter's effect on a route is its scores with the adapter less without, token by
+//      token. The routes' own rounding changes discrete choices (routed experts, the indexer's blocks, the sharpest
+//      attention keys) differently with and without an adapter, so every route's effect, an ideal implementation's too,
+//      carries noise of the routes' own error's size (docs/lora.md#qwen4-35b-a3b): the checks compare effects by their
+//      correlation and the ratio of their standard deviations (the deviation ratio).
+//      a. The strong adapter at full depth: each fast route's mean |log-probability error| against the lossless route
+//         with the adapter stays within 1.5 x its error without it + 0.005; its effect's correlation with the lossless
+//         route's is at least 0.6 (every module's factors moved four layers on: 0.11), deviation ratio 0.8-1.25.
+//      b. Each module alone on the last two layers, where little depth is left to amplify the noise, its factors
+//         scaled to lift its effect clear of it (kOracleModules: the bounds and what they separate).
+// Generation (the reproducible route, eight lanes, prefill calls of 512, 24 greedy tokens and the first token's
+// log-probabilities of 64 fixed tokens, compared bit for bit):
+//   4. A zero adapter keeps the plain run's outcome; the strong adapter moves it.
+//   5. Request invariance under the adapter: eight prompts of different lengths submitted together give each one's
+//      outcome alone; a repeated prompt reusing its cached prefix gives its first run's.
+//   6. DFlash2 drafting (INFERNIX_QWEN4_DFLASH2, "bundled" for the artifact's own) gives plain decoding's outcomes.
+//   7. --ablate beside the adapter: a negligible cut (alpha 1e-30) keeps the adapter run's outcome, a strong cut
+//      (alpha 4) moves it. --dynamic-ablation beside it (a synthetic gate: thinking off always cut, on never): an
+//      ungated request gives the adapter run's outcome, a gated one the adapter's with the always-on cut.
+//   8. With INFERNIX_QWEN4_LOOP_ADAPTER (a Looped Qwen4-35B-A3B checkpoint, --loop-adapter): a zero adapter keeps the
+//      loop's outcome, the strong one moves it and stays request-invariant at eight lanes, and a negligible cut beside
+//      both keeps the looped adapter run's outcome.
+//
+// Runs on a resident-expert artifact (Dense8) and an offloaded one (FP8) alike. Skips (77) without
+// INFERNIX_QWEN4_ARTIFACT or when the artifact is not Qwen4-35B-A3B; INFERNIX_QWEN4_NGRAM names the n-gram volume.
+//
+//   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_real_cases lora
+
+#include "artifact/safetensors_writer.h"
+#include "dflash2_drafter.h"
+#include "real_family.h"
+#include "models/resume_cold_probe.h"
+#include "models/engine_host.h"
+#include "infernix/engine.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace {
+
+namespace sw = infernix::test::safetensors_writer;
+
+// Qwen4-35B-A3B's geometry (its config.json): 40 layers of 2,048, full attention every fourth layer (3, 7, ..., 39).
+constexpr std::uint64_t kHidden = 2048, kLayers = 40;
+constexpr std::uint64_t kQueryWidth = 16 * 256, kKeyWidth = 2 * 256, kIndexRows = 4 * 128 + 128;
+constexpr std::uint64_t kConvChannels = 2 * 16 * 128 + 32 * 128, kValueWidth = 32 * 128, kValueHeads = 32;
+constexpr std::uint64_t kShared = 512;
+constexpr std::uint32_t kMaxContext = 8192, kChunk = 512, kDecode = 24, kLanes = 8;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+    if (!ok) { ++failures; }
+}
+
+std::filesystem::path g_dir;
+
+struct DirRemover {
+    ~DirRemover() {
+        std::error_code ignored;
+        if (!g_dir.empty()) { std::filesystem::remove_all(g_dir, ignored); }
+    }
+} dir_remover;
+
+// Uniform values in [-scale, scale) from a 32-bit LCG.
+std::vector<float> uniform(std::size_t count, std::uint32_t seed, float scale) {
+    std::vector<float> out(count);
+    std::uint32_t state = seed * 2654435761U + 1U;
+    for (float& v : out) {
+        state = state * 1664525U + 1013904223U;
+        v     = scale * (static_cast<float>(state >> 8) / static_cast<float>(1U << 23) - 1.0F);
+    }
+    return out;
+}
+
+// Every module Infernix adapts (without `gate_up`, not the shared expert's gate_proj and up_proj), on layers
+// first_layer onwards; with `only`, just the modules whose paths end with one of its suffixes. Ranks by module (r 16 by
+// default; rank_pattern for the others).
+void write_adapter(const std::filesystem::path& dir, bool zero_b, bool gate_up = true,
+                   const std::vector<std::string>& only = {}, std::uint64_t first_layer = 0, float b_scale = 0.08F) {
+    struct Module {
+        std::string path;
+        std::uint64_t in, out;
+        std::uint32_t rank;
+    };
+    std::vector<Module> modules;
+    for (std::uint64_t layer = first_layer; layer < kLayers; ++layer) {
+        const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
+        if (layer % 4 == 3) {
+            modules.push_back({p + "self_attn.q_proj", kHidden, 2 * kQueryWidth, 64});
+            modules.push_back({p + "self_attn.k_proj", kHidden, kKeyWidth, 8});
+            modules.push_back({p + "self_attn.v_proj", kHidden, kKeyWidth, 64});
+            modules.push_back({p + "self_attn.indexer.index_qk_proj", kHidden, kIndexRows, 16});
+            modules.push_back({p + "self_attn.o_proj", kQueryWidth, kHidden, 16});
+        } else {
+            modules.push_back({p + "linear_attn.in_proj_qkv", kHidden, kConvChannels, 16});
+            modules.push_back({p + "linear_attn.in_proj_z", kHidden, kValueWidth, 16});
+            modules.push_back({p + "linear_attn.in_proj_a", kHidden, kValueHeads, 6});
+            modules.push_back({p + "linear_attn.in_proj_b", kHidden, kValueHeads, 16});
+            modules.push_back({p + "linear_attn.out_proj", kValueWidth, kHidden, 16});
+        }
+        if (gate_up) {
+            modules.push_back({p + "mlp.shared_expert.gate_proj", kHidden, kShared, 16});
+            modules.push_back({p + "mlp.shared_expert.up_proj", kHidden, kShared, 16});
+        }
+        modules.push_back({p + "mlp.shared_expert.down_proj", kShared, kHidden, 16});
+        modules.push_back({p + "mlp.shared_expert_gate", kHidden, 1, 4});
+    }
+    if (!only.empty()) {
+        std::erase_if(modules, [&](const Module& m) {
+            return std::none_of(only.begin(), only.end(), [&](const std::string& suffix) {
+                return m.path.size() >= suffix.size() &&
+                       m.path.compare(m.path.size() - suffix.size(), suffix.size(), suffix) == 0;
+            });
+        });
+    }
+    std::vector<sw::TensorSpec> tensors;
+    nlohmann::json ranks = nlohmann::json::object();
+    for (const Module& m : modules) {
+        // Each module's factors from its own path (FNV-1a), so an adapter of fewer modules holds the same factors.
+        std::uint32_t seed = 2166136261U;
+        for (const char c : m.path) { seed = (seed ^ static_cast<unsigned char>(c)) * 16777619U; }
+        // A ~ U(+-1 / sqrt(in)), B ~ U(+-b_scale): at 0.08 each update about a fifth of its projection's output.
+        std::vector<float> a = uniform(m.rank * m.in, seed, 1.0F / std::sqrt(static_cast<float>(m.in)));
+        std::vector<float> b = uniform(m.out * m.rank, seed ^ 0x9E3779B9U, b_scale);
+        if (zero_b) { std::fill(b.begin(), b.end(), 0.0F); }
+        tensors.push_back({"base_model.model." + m.path + ".lora_A.weight", "F32", {m.rank, m.in}, std::move(a)});
+        tensors.push_back({"base_model.model." + m.path + ".lora_B.weight", "F32", {m.out, m.rank}, std::move(b)});
+        if (m.rank != 16) { ranks[m.path] = m.rank; }
+    }
+    std::filesystem::create_directories(dir);
+    sw::write(dir / "adapter_model.safetensors", tensors);
+    sw::write_json(dir / "adapter_config.json", {{"peft_type", "LORA"},
+                                                 {"r", 16},
+                                                 {"lora_alpha", 32},
+                                                 {"rank_pattern", ranks},
+                                                 {"bias", "none"},
+                                                 {"base_model_name_or_path", "Qwen4-35B-A3B"}});
+}
+
+// A unit direction cut from both lanes of every layer at `alpha`; with `gated`, the dynamic gate (thinking off always
+// cut, on never: thresholds -1e30 / +1e30 by form) on three layers.
+void write_sidecar(const std::filesystem::path& path, double alpha, bool gated) {
+    std::vector<float> d = uniform(kHidden, 0x5EED, 1.0F);
+    double norm          = 0.0;
+    for (const float v : d) { norm += static_cast<double>(v) * v; }
+    for (float& v : d) { v = static_cast<float>(v / std::sqrt(norm)); }
+    nlohmann::json all = nlohmann::json::object();
+    for (std::uint64_t l = 0; l < kLayers; ++l) { all[std::to_string(l)] = alpha; }
+    nlohmann::json config = {{"generation", {{"source", "infernix_qwen4_lora_real_test"}}},
+                             {"alpha_attn_per_layer", all},
+                             {"alpha_mlp_per_layer", all}};
+    if (!gated) {
+        sw::write_ablate_sidecar(path, config, d, kHidden);
+        return;
+    }
+    const std::vector<std::uint32_t> layers{8, 20, 39};
+    std::vector<float> rows = uniform(layers.size() * kHidden, 0xD00D, 1.0F);
+    for (std::size_t r = 0; r < layers.size(); ++r) { // each gate row a unit vector
+        double row_norm = 0.0;
+        for (std::size_t i = 0; i < kHidden; ++i) { row_norm += double(rows[r * kHidden + i]) * rows[r * kHidden + i]; }
+        for (std::size_t i = 0; i < kHidden; ++i) {
+            rows[r * kHidden + i] = static_cast<float>(rows[r * kHidden + i] / std::sqrt(row_norm));
+        }
+    }
+    config["gate"]          = {{"layers", layers},
+                               {"weights", {0.75, -1.5, 2.0}},
+                               {"thresholds", {{"off", -1e30}, {"on", 1e30}}},
+                               {"calibration", "synthetic: thinking off always cut, thinking on never"}};
+    sw::write_ablate_sidecar(path, config, d, kHidden, rows);
+}
+
+const char* g_artifact = nullptr;
+
+void common(infernix::EngineOptions& options) {
+    options.artifact_path = g_artifact;
+    if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM"); ngram != nullptr && *ngram != 0) {
+        options.ngram_volume_path = ngram;
+    }
+}
+
+// ---- Scoring ----
+
+struct Scores {
+    std::vector<float> logprobs, top_logprobs;
+    std::vector<infernix::TokenId> top_ids;
+    bool operator==(const Scores& o) const {
+        return std::memcmp(logprobs.data(), o.logprobs.data(), logprobs.size() * 4) == 0 &&
+               logprobs.size() == o.logprobs.size() && top_ids == o.top_ids &&
+               std::memcmp(top_logprobs.data(), o.top_logprobs.data(), top_logprobs.size() * 4) == 0;
+    }
+};
+
+enum class Route { Default, Reproducible, Lossless };
+const char* route_name(Route r) {
+    return r == Route::Default ? "default" : r == Route::Reproducible ? "reproducible" : "lossless";
+}
+
+// The scoring window: the first 1,500 tokens of the perplexity corpus's first WikiText stream, natural text whose
+// tokens the model is unsure of often enough that an adapter's effect shows on many of them (a templated prompt left
+// 97 % of its tokens near-certain, and its log-probability changes to the few uncertain ones, which also carry the
+// routes' own expert-selection flips).
+std::vector<infernix::TokenId> scoring_window(infernix::Engine& tokenizer, std::size_t tokens = 1500) {
+    std::ifstream in(std::filesystem::path(INFERNIX_SOURCE_DIR) / "eval" / "corpora" / "perplexity-1m" / "data" /
+                         "wikitext" / "00.txt",
+                     std::ios::binary);
+    if (!in) { throw std::runtime_error("cannot read the WikiText stream of eval/corpora/perplexity-1m"); }
+    std::string text(tokens * 12, ' ');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+    std::vector<infernix::TokenId> window = tokenizer.tokenize_text(text);
+    if (window.size() < tokens) { throw std::runtime_error("the WikiText stream is shorter than the scoring window"); }
+    window.resize(tokens);
+    return window;
+}
+
+Scores score(Route route, const std::filesystem::path& lora, const std::vector<infernix::TokenId>& tokens) {
+    infernix::EngineOptions options;
+    common(options);
+    options.purpose       = infernix::EnginePurpose::CausalScoring;
+    options.max_context   = tokens.size() < 2048 ? 2048 : 4096;
+    options.prefill_chunk = route == Route::Lossless ? options.max_context : kChunk; // the lossless route: one call
+    options.kv_cache      = infernix::KvCacheStorage::BFloat16;
+    options.fast_paths    = route == Route::Default;
+    options.lossless      = route == Route::Lossless;
+    options.lora_path     = lora;
+    std::printf("engine: scoring, %s route%s\n", route_name(route),
+                lora.empty() ? "" : (", --lora " + lora.filename().string()).c_str());
+    infernix::Engine engine(options, infernix::test::engine_host());
+    const infernix::ScoreResult r = engine.score_tokens(tokens, 1, {.top_k = 4});
+    if (r.logprobs.size() != tokens.size() - 1) { throw std::runtime_error("a score returned the wrong shape"); }
+    return {r.logprobs, r.top_logprobs, r.top_ids};
+}
+
+bool finite(const Scores& s) {
+    return std::all_of(s.logprobs.begin(), s.logprobs.end(), [](float v) { return std::isfinite(v) && v <= 0.0F; });
+}
+
+double mean_gap(const Scores& a, const Scores& b) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < a.logprobs.size(); ++i) { sum += std::abs(double(a.logprobs[i]) - b.logprobs[i]); }
+    return sum / static_cast<double>(a.logprobs.size());
+}
+
+// Section 3b's modules, each adapted alone on the last two layers (38, a Gated DeltaNet layer, and 39, an attention
+// layer; the shared expert's on both), with the scale of its lora_B entries that lifts its effect clear of the routes'
+// own noise (Dense8: effects on the lossless route of 0.012-0.52 a token, correlations 0.71-0.99), and the bounds on
+// the effects' correlation and deviation ratio. Against them, on Dense8: one module's effect against another's
+// correlates at -0.15 to 0.26; q_proj's term in its gate rows at 0.11; a term at half or twice its scale gives deviation
+// ratios of 0.51 and 1.92. index_qk_proj runs on the long window (the indexer selects blocks only past its 2,048-token
+// budget), where its effect is the indexer's block choice: an ideal implementation's (the lossless route's noise twin,
+// docs/maintainer/lossless-route.md section 5) correlates at 0.64 with the lossless route's, deviation ratio 0.76.
+struct OracleModule {
+    const char* name;
+    float b_scale;
+    double min_correlation = 0.5, min_ratio = 0.67, max_ratio = 1.5;
+    bool long_window = false;
+};
+constexpr OracleModule kOracleModules[] = {
+    {"linear_attn.in_proj_qkv", 0.36F},
+    {"linear_attn.in_proj_z", 0.36F},
+    {"linear_attn.in_proj_a", 1.2F},
+    {"linear_attn.in_proj_b", 1.2F},
+    {"linear_attn.out_proj", 0.36F},
+    {"self_attn.q_proj", 0.36F},
+    {"self_attn.k_proj", 0.36F},
+    {"self_attn.v_proj", 0.36F},
+    {"self_attn.o_proj", 0.36F},
+    {"shared_expert.gate_proj", 0.36F},
+    {"shared_expert.up_proj", 0.36F},
+    {"shared_expert.down_proj", 0.36F},
+    {"mlp.shared_expert_gate", 0.36F},
+    {"indexer.index_qk_proj", 4.0F, 0.35, 0.5, 2.0, true},
+};
+
+// A route's effect (with - plain) against the lossless route's, token by token: their Pearson correlation and the ratio
+// of their standard deviations. The routes' own expert-selection flips add noise to both effects alike; a misplaced
+// term correlates near 0 (or below), a wrong sign below 0, a wrong scale moves the deviation ratio.
+struct Agreement {
+    double correlation, deviation_ratio;
+};
+
+Agreement agreement(const Scores& with, const Scores& plain, const Scores& l_with, const Scores& l_plain) {
+    const std::size_t n = with.logprobs.size();
+    std::vector<double> r(n), l(n);
+    double mr = 0.0, ml = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        r[i] = double(with.logprobs[i]) - plain.logprobs[i];
+        l[i] = double(l_with.logprobs[i]) - l_plain.logprobs[i];
+        mr += r[i];
+        ml += l[i];
+    }
+    mr /= static_cast<double>(n);
+    ml /= static_cast<double>(n);
+    double rl = 0.0, rr = 0.0, ll = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        rl += (r[i] - mr) * (l[i] - ml);
+        rr += (r[i] - mr) * (r[i] - mr);
+        ll += (l[i] - ml) * (l[i] - ml);
+    }
+    return {rl / std::sqrt(rr * ll), std::sqrt(rr / ll)};
+}
+
+double top1_agreement(const Scores& a, const Scores& b) {
+    const std::size_t k = 4, n = a.top_ids.size() / k;
+    std::size_t same = 0;
+    for (std::size_t i = 0; i < n; ++i) { same += a.top_ids[i * k] == b.top_ids[i * k] ? 1 : 0; }
+    return static_cast<double>(same) / static_cast<double>(n);
+}
+
+// ---- Generation ----
+
+infernix::ChatMessage message(infernix::ChatRole role, std::string text) {
+    infernix::ChatMessage m;
+    m.role = role;
+    m.parts.push_back({.kind = infernix::MessagePartKind::Text, .text = std::move(text)});
+    return m;
+}
+
+// Eight prompts of 2 to ~1,300 tokens' worth of text (one to three prefill calls), on their own themes.
+infernix::PromptInput prompt(std::uint32_t i, bool thinking = false) {
+    static const char* themes[] = {"lighthouse keepers and their lamps", "tide pools and their inhabitants",
+                                   "harbour pilots and their boats",     "glassblowers and their furnaces",
+                                   "beekeepers and their hives",         "mapmakers and their surveys",
+                                   "clockmakers and their gears",        "orchard keepers and their trees"};
+    static const int sentences[] = {170, 25, 90, 4, 130, 50, 10, 110};
+    infernix::PromptInput input;
+    input.messages.push_back(message(infernix::ChatRole::User,
+                                     infernix::test::resume_probe_text(themes[i], sentences[i]) +
+                                         "\nSummarise this in two sentences."));
+    input.options.enable_thinking = thinking;
+    return input;
+}
+
+infernix::RequestOptions greedy() {
+    infernix::RequestOptions options = infernix::test::resume_probe_request(kDecode, true);
+    for (infernix::TokenId id = 0; id < 64; ++id) { options.execution.readout_tokens.push_back(1000 + 37 * id); }
+    return options;
+}
+
+struct Outcome {
+    std::vector<infernix::TokenId> tokens;
+    std::vector<std::uint32_t> readout; // the first token's log-probabilities' bits
+    std::uint32_t reused = 0;
+    bool operator==(const Outcome& o) const { return tokens == o.tokens && readout == o.readout; }
+};
+
+Outcome outcome(const infernix::GenerationResult& r) {
+    if (r.generated_token_ids.size() != kDecode) { throw std::runtime_error("a request stopped early"); }
+    if (!r.readout || r.readout->logprobs.size() != 64) { throw std::runtime_error("a request returned no readout"); }
+    Outcome out{r.generated_token_ids, {}, r.reused_prompt_tokens};
+    for (const float v : r.readout->logprobs) {
+        if (!std::isfinite(v)) { throw std::runtime_error("a readout log-probability is not finite"); }
+        std::uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        out.readout.push_back(b);
+    }
+    return out;
+}
+
+struct Setup {
+    std::filesystem::path lora, sidecar, loop;
+    bool dynamic = false, drafter = false;
+};
+
+infernix::EngineOptions generation(const Setup& setup) {
+    infernix::EngineOptions options;
+    common(options);
+    options.max_context          = kMaxContext;
+    options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(4 * kMaxContext);
+    options.kv_cache             = infernix::KvCacheStorage::Int8Group64;
+    options.max_concurrency      = kLanes;
+    options.max_pending_requests = kLanes;
+    options.prefill_chunk        = kChunk;
+    options.fast_paths           = false; // the reproducible route
+    options.context_cache.host_capacity_bytes = 1ULL << 30;
+    options.lora_path            = setup.lora;
+    options.ablate_sidecar_path  = setup.sidecar;
+    options.dynamic_ablation     = setup.dynamic;
+    options.loop_adapter_path    = setup.loop;
+    if (setup.drafter) {
+        const char* named = std::getenv("INFERNIX_QWEN4_DFLASH2");
+        options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+        options.speculative.draft_tokens = 7;
+        options.speculative.draft_model  = infernix::test::dflash2_draft_model(named != nullptr ? named : "bundled");
+    }
+    return options;
+}
+
+// Each listed prompt alone (one after another), then every one of `together` at once.
+struct Runs {
+    std::map<std::uint32_t, Outcome> alone, together;
+    std::optional<Outcome> repeat; // the first listed prompt again (its cached prefix reused)
+};
+
+Runs runs(const std::string& name, const Setup& setup, const std::vector<std::uint32_t>& alone,
+          const std::vector<std::uint32_t>& together, bool thinking = false, bool repeat = false) {
+    std::printf("engine: %s\n", name.c_str());
+    infernix::Engine engine(generation(setup), infernix::test::engine_host());
+    Runs out;
+    for (const std::uint32_t i : alone) {
+        out.alone[i] = outcome(engine.generate(engine.prepare(prompt(i, thinking)), greedy()));
+    }
+    if (repeat && !alone.empty()) {
+        out.repeat = outcome(engine.generate(engine.prepare(prompt(alone.front(), thinking)), greedy()));
+    }
+    std::vector<std::pair<std::uint32_t, infernix::GenerationHandle>> handles;
+    for (const std::uint32_t i : together) {
+        handles.emplace_back(i, engine.submit(engine.prepare(prompt(i, thinking)), greedy()));
+    }
+    for (auto& [i, handle] : handles) { out.together[i] = outcome(handle.wait()); }
+    return out;
+}
+
+// The prompts both runs hold, compared: each that differs named with its first differing token and whether the first
+// token's readout (the prompt's last call) differs too.
+struct Comparison {
+    std::size_t compared = 0, same_readouts = 0;
+    std::string differing;
+};
+
+Comparison compare(const std::map<std::uint32_t, Outcome>& reference, const std::map<std::uint32_t, Outcome>& run) {
+    Comparison out;
+    for (const auto& [i, o] : run) {
+        const auto found = reference.find(i);
+        if (found == reference.end()) { continue; }
+        ++out.compared;
+        out.same_readouts += found->second.readout == o.readout ? 1 : 0;
+        if (found->second == o) { continue; }
+        std::size_t t = 0;
+        while (t < o.tokens.size() && o.tokens[t] == found->second.tokens[t]) { ++t; }
+        out.differing += " " + std::to_string(i) + " (readout " +
+                         (found->second.readout == o.readout ? "same" : "differs") + ", tokens from " +
+                         std::to_string(t) + ", reused " + std::to_string(o.reused) + ")";
+    }
+    return out;
+}
+
+// Every compared prompt keeps the reference's outcome.
+bool keeps(const Comparison& c, std::size_t prompts) { return c.compared == prompts && c.differing.empty(); }
+
+// Every compared prompt's first-token readout moved.
+bool moves(const Comparison& c, std::size_t prompts) { return c.compared == prompts && c.same_readouts == 0; }
+
+} // namespace
+
+INFERNIX_REAL_TEST(lora) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    g_artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    if (g_artifact == nullptr || *g_artifact == '\0') {
+        std::printf("SKIP: set INFERNIX_QWEN4_ARTIFACT\n");
+        return 77;
+    }
+    try {
+        {
+            infernix::EngineOptions probe;
+            common(probe);
+            probe.max_context = kMaxContext;
+            const std::string architecture = infernix::Engine::plan(probe).architecture;
+            if (architecture != "Qwen4MoeForCausalLM") {
+                std::printf("SKIP: --lora's Qwen4 real test runs on Qwen4-35B-A3B (this artifact is %s)\n",
+                            architecture.c_str());
+                return 77;
+            }
+        }
+        g_dir = std::filesystem::temp_directory_path() / "infernix_qwen4_lora_real";
+        std::filesystem::remove_all(g_dir);
+        const std::filesystem::path zero = g_dir / "zero", zero_all = g_dir / "zero_all", strong = g_dir / "strong";
+        write_adapter(zero, true, false);
+        write_adapter(zero_all, true);
+        write_adapter(strong, false);
+        write_sidecar(g_dir / "tiny.safetensors", 1e-30, false);
+        write_sidecar(g_dir / "cut.safetensors", 4.0, false);
+        write_sidecar(g_dir / "gated.safetensors", 4.0, true);
+
+        // ---- Scoring: sections 1-3 ----
+        std::vector<infernix::TokenId> window, long_window;
+        {
+            infernix::EngineOptions options;
+            common(options);
+            options.purpose     = infernix::EnginePurpose::CausalScoring;
+            options.max_context = 2048;
+            infernix::Engine tokenizer(options, infernix::test::engine_host());
+            window      = scoring_window(tokenizer);
+            long_window = scoring_window(tokenizer, 3000);
+        }
+        std::printf("scoring windows: %zu and %zu tokens\n", window.size(), long_window.size());
+        std::map<Route, Scores> base, adapted;
+        for (const Route route : {Route::Default, Route::Reproducible, Route::Lossless}) {
+            base[route] = score(route, {}, window);
+            if (route != Route::Default) {
+                check(score(route, zero, window) == base[route],
+                      std::string("1. ") + route_name(route) + ": a zero adapter keeps the plain scores' bits");
+            }
+            if (route == Route::Lossless) {
+                check(score(route, zero_all, window) == base[route],
+                      "1. lossless: a zero adapter with gate_proj and up_proj keeps the plain scores' bits");
+            } else if (route == Route::Reproducible) {
+                const Scores all = score(route, zero_all, window);
+                std::printf("  reproducible, zero adapter with gate_proj and up_proj: %s (mean |dlogp| %.3g)\n",
+                            all == base[route] ? "the plain bits" : "not the plain bits", mean_gap(all, base[route]));
+            }
+            adapted[route] = score(route, strong, window);
+            check(!(adapted[route] == base[route]) && finite(adapted[route]),
+                  std::string("2. ") + route_name(route) + ": the adapter moves the scores, all finite");
+        }
+        // 3a. The strong adapter at full depth: each fast route's error against the lossless route with it, and the
+        // adapter's effect on it against its effect on the lossless route.
+        std::printf("  the strong adapter's effect on the lossless route: mean |dlogp| %.5f, top-1 agreement %.3f\n",
+                    mean_gap(adapted[Route::Lossless], base[Route::Lossless]),
+                    top1_agreement(adapted[Route::Lossless], base[Route::Lossless]));
+        for (const Route route : {Route::Default, Route::Reproducible}) {
+            const double plain = mean_gap(base[route], base[Route::Lossless]);
+            const double with  = mean_gap(adapted[route], adapted[Route::Lossless]);
+            const Agreement a  = agreement(adapted[route], base[route], adapted[Route::Lossless], base[Route::Lossless]);
+            std::printf("  %s against lossless: mean |dlogp| %.5f plain, %.5f with the adapter; the adapter's effect: "
+                        "correlation %.3f, deviation ratio %.3f\n",
+                        route_name(route), plain, with, a.correlation, a.deviation_ratio);
+            check(with <= 1.5 * plain + 0.005, std::string("3a. ") + route_name(route) +
+                                                   ": the adapter adds no error of its own against the lossless route");
+            check(a.correlation >= 0.6 && a.deviation_ratio >= 0.8 && a.deviation_ratio <= 1.25,
+                  std::string("3a. ") + route_name(route) + ": the adapter's effect follows the lossless route's");
+        }
+        // 3b. Each module alone on the last two layers (kOracleModules): each fast route's effect against the lossless
+        // route's.
+        std::map<Route, Scores> long_base;
+        for (const OracleModule& m : kOracleModules) {
+            const std::vector<infernix::TokenId>& tokens = m.long_window ? long_window : window;
+            std::map<Route, Scores>& plain               = m.long_window ? long_base : base;
+            if (plain.empty()) {
+                for (const Route route : {Route::Default, Route::Reproducible, Route::Lossless}) {
+                    plain[route] = score(route, {}, tokens);
+                }
+            }
+            const std::filesystem::path dir = g_dir / ("module_" + std::string(m.name));
+            write_adapter(dir, false, true, {m.name}, kLayers - 2, m.b_scale);
+            const Scores exact = score(Route::Lossless, dir, tokens);
+            for (const Route route : {Route::Default, Route::Reproducible}) {
+                const Agreement a = agreement(score(route, dir, tokens), plain[route], exact, plain[Route::Lossless]);
+                std::printf("  %s, %s: effect %.5f (lossless), correlation %.3f, deviation ratio %.3f\n", m.name,
+                            route_name(route), mean_gap(exact, plain[Route::Lossless]), a.correlation,
+                            a.deviation_ratio);
+                check(a.correlation >= m.min_correlation && a.deviation_ratio >= m.min_ratio &&
+                          a.deviation_ratio <= m.max_ratio,
+                      std::string("3b. ") + m.name + ", " + route_name(route) +
+                          ": the adapter's effect follows the lossless route's");
+            }
+        }
+
+        // ---- Generation: sections 4-7 ----
+        const std::vector<std::uint32_t> every{0, 1, 2, 3, 4, 5, 6, 7};
+        const Runs plain = runs("plain, reproducible", {}, {0, 3}, {});
+        const Runs zeroed = runs("--lora zero, eight lanes", {.lora = zero}, every, every);
+        Comparison c = compare(plain.alone, zeroed.alone);
+        check(keeps(c, 2), "4. a zero adapter keeps the plain outcome" + c.differing);
+        c = compare(zeroed.alone, zeroed.together);
+        check(keeps(c, 8), "5. a zero adapter: eight prompts together give each one's outcome alone" + c.differing);
+        const Runs lora = runs("--lora strong, eight lanes", {.lora = strong}, every, every, false, true);
+        c = compare(plain.alone, lora.alone);
+        check(moves(c, 2), "4. the adapter moves the outcome (prompts 0 and 3)");
+        c = compare(lora.alone, lora.together);
+        check(keeps(c, 8), "5. eight prompts together give each one's outcome alone (request-invariant)" + c.differing);
+        check(lora.repeat && lora.repeat->reused > 0 && *lora.repeat == lora.alone.at(0),
+              "5. a repeated prompt reuses its cached prefix and keeps its outcome");
+        if (std::getenv("INFERNIX_QWEN4_DFLASH2") != nullptr) {
+            const Runs drafted = runs("--lora strong, DFlash2, eight lanes", {.lora = strong, .drafter = true}, {}, every);
+            c = compare(lora.alone, drafted.together);
+            check(keeps(c, 8), "6. DFlash2 drafting under the adapter gives plain decoding's outcomes" + c.differing);
+        } else {
+            std::printf("  (6. skipped: INFERNIX_QWEN4_DFLASH2 is not set)\n");
+        }
+        {
+            const Runs tiny = runs("--lora strong, --ablate 1e-30", {.lora = strong, .sidecar = g_dir / "tiny.safetensors"},
+                                   {0, 3}, {});
+            c = compare(lora.alone, tiny.alone);
+            check(keeps(c, 2), "7. a negligible cut beside the adapter keeps its outcome" + c.differing);
+            // The always-on cut and the dynamic gate's, thinking on (never cut) and off (always cut).
+            const Runs cut_off = runs("--lora strong, --ablate alpha 4", {.lora = strong, .sidecar = g_dir / "cut.safetensors"},
+                                      {0, 3}, {});
+            check(moves(compare(lora.alone, cut_off.alone), 2), "7. a strong cut beside the adapter moves its outcome");
+            const Runs lora_on = runs("--lora strong, thinking on", {.lora = strong}, {0, 3}, {}, true);
+            const Setup dynamic{.lora = strong, .sidecar = g_dir / "gated.safetensors", .dynamic = true};
+            const Runs gated_on  = runs("--lora strong, --dynamic-ablation, thinking on", dynamic, {0, 3}, {}, true);
+            const Runs gated_off = runs("--lora strong, --dynamic-ablation, thinking off", dynamic, {0, 3}, {});
+            c = compare(lora_on.alone, gated_on.alone);
+            check(keeps(c, 2), "7. --dynamic-ablation: an ungated request gives the adapter run's outcome" + c.differing);
+            c = compare(cut_off.alone, gated_off.alone);
+            check(keeps(c, 2),
+                  "7. --dynamic-ablation: a gated request gives the adapter's with the always-on cut" + c.differing);
+        }
+
+        // ---- The loop adapter: section 8 ----
+        if (const char* loop = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
+            // The loop alone at eight lanes: its own low-rank updates run through the hooks the adapter's do.
+            const Runs looped = runs("--loop-adapter, eight lanes", {.loop = loop}, every, every);
+            c = compare(looped.alone, looped.together);
+            check(keeps(c, 8), "8. the loop alone is request-invariant at eight lanes" + c.differing);
+            const Runs looped_zero = runs("--loop-adapter, --lora zero", {.lora = zero, .loop = loop}, {0, 3}, {});
+            c = compare(looped.alone, looped_zero.alone);
+            check(keeps(c, 2), "8. a zero adapter keeps the loop's outcome" + c.differing);
+            const Runs looped_lora =
+                runs("--loop-adapter, --lora strong, eight lanes", {.lora = strong, .loop = loop}, every, every);
+            check(moves(compare(looped.alone, looped_lora.alone), 8), "8. the adapter moves the loop's outcome");
+            c = compare(looped_lora.alone, looped_lora.together);
+            check(keeps(c, 8), "8. the looped adapter run is request-invariant at eight lanes" + c.differing);
+            const Runs all = runs("--loop-adapter, --lora strong, --ablate 1e-30",
+                                  {.lora = strong, .sidecar = g_dir / "tiny.safetensors", .loop = loop}, {0, 3}, {});
+            c = compare(looped_lora.alone, all.alone);
+            check(keeps(c, 2), "8. a negligible cut beside the loop and the adapter keeps their outcome" + c.differing);
+        } else {
+            std::printf("  (8. skipped: INFERNIX_QWEN4_LOOP_ADAPTER is not set)\n");
+        }
+    } catch (const std::exception& error) {
+        std::printf("FAIL: %s\n", error.what());
+        return 1;
+    }
+    std::printf(failures == 0 ? "lora: ok\n" : "lora: %d failure(s)\n", failures);
+    return failures == 0 ? 0 : 1;
+}

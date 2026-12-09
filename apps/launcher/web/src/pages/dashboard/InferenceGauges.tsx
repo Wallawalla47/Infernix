@@ -153,7 +153,7 @@ export function InferenceGauges() {
           <GaugeCard
             title={`${drafter} acceptance`}
             icon={Sparkles}
-            hint="Accepted / drafted tokens of the model drafter (n-gram rounds excluded), last ten requests."
+            hint="Accepted / drafted tokens of the model drafter (n-gram rounds excluded), last ten requests. Beneath: the session's accepted of drafted tokens a drafted round; each round also adds one token of the model's own. Requests that decode together draft fewer tokens a round each."
             value={pct(recent?.acceptance ?? null)}
             max={100}
             unit="%"
@@ -162,7 +162,12 @@ export function InferenceGauges() {
             sub={
               <>
                 <span>Session {session.acceptance !== null ? `${pctText(session.acceptance * 100)}%` : "—"}</span>
-                {session.accepted_per_round !== null ? <span>{session.accepted_per_round.toFixed(2)} per round</span> : null}
+                {session.accepted_per_round !== null ? (
+                  <span>
+                    {session.accepted_per_round.toFixed(2)}
+                    {session.rounds ? ` of ${(session.drafted / session.rounds).toFixed(2)}` : ""} a round
+                  </span>
+                ) : null}
               </>
             }
           />

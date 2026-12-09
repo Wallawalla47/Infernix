@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -25,8 +26,9 @@ using artifact::Json;
 }
 
 std::uint32_t member(const Json& value, const char* key, const std::filesystem::path& source) {
-    if (!value.contains(key) || !value.at(key).is_number_integer() || value.at(key).get<std::int64_t>() < 0) {
-        refuse(source, std::string("its loop_config has no non-negative integer '") + key + "'");
+    if (!value.contains(key) || !value.at(key).is_number_integer() || value.at(key).get<std::int64_t>() < 0 ||
+        value.at(key).get<std::int64_t>() > std::numeric_limits<std::uint32_t>::max()) {
+        refuse(source, std::string("its loop_config has no integer '") + key + "' in [0, 4294967295]");
     }
     return static_cast<std::uint32_t>(value.at(key).get<std::int64_t>());
 }

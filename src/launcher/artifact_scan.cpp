@@ -135,7 +135,9 @@ void classify_family(ScannedModel& model) {
         model.family_label        = "Qwen4-35B-A3B";
         model.offloaded_experts   = lower(model.quantization.value_or("")).starts_with("fp8");
         model.needs_ngram_volume  = true;
-        model.accepts_draft_model = true;
+        // Its artifacts bundle RadixArk's DFlash2 drafter (--spec auto runs it); one converted without it takes a
+        // DFlash2 drafter artifact instead (--spec dflash2 --draft-model).
+        model.accepts_draft_model = !model.has_dflash2;
         return;
     }
     if (model.model_type == "qwen3_5_moe_text") {
@@ -1000,7 +1002,12 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
         const std::string base = lower(*adapter.config.base_model);
         return base.find("inkling-2-mini") != std::string::npos || base.find("inkling2-mini") != std::string::npos;
     }
-    if (model.model_type != "qwen3_5_text" || model.num_experts || !adapter.config.base_model) { return false; }
+    if (!adapter.config.base_model) { return false; }
+    // Qwen4-35B-A3B, its experts resident or offloaded: "Qwen/Qwen4-35B-A3B", "unsloth/Qwen4-35B-A3B-bnb-4bit", ...
+    if (model.model_type == "qwen4_moe_text") {
+        return lower(*adapter.config.base_model).find("qwen4-35b-a3b") != std::string::npos;
+    }
+    if (model.model_type != "qwen3_5_text" || model.num_experts) { return false; }
     if (model.family != "qwen3.8-27b" && model.family != "qwen3.6-27b") { return false; }
     // "Qwen/Qwen3.8-27B", "unsloth/Qwen3.8-27B-bnb-4bit", ...: the family's name in the base model's.
     return lower(*adapter.config.base_model).find(model.family) != std::string::npos;
