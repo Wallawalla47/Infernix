@@ -229,6 +229,20 @@ int test_message_normalization() {
                           translated.context_cache.markers[0].location ==
                               infernix::PromptCacheMarkerLocation::LeadingInstructionBoundary,
                       "assistant continuation or system block cache boundary was lost");
+
+    // A breakpoint on an empty first System block marks no instruction text: it is ignored (a zero-byte
+    // leading-instruction marker would be refused when the prompt is prepared), the blocks still render.
+    Json empty_first      = base_request();
+    empty_first["system"] = Json::array({Json{{"type", "text"},
+                                              {"text", ""},
+                                              {"cache_control", Json{{"type", "ephemeral"}}}},
+                                         Json{{"type", "text"}, {"text", "B"}}});
+    const infernix::PromptInput empty_marked = prompt(parse(empty_first).generation);
+    failures += check(empty_marked.context_cache.markers.empty() && !empty_marked.messages.empty() &&
+                          empty_marked.messages.front().role == infernix::ChatRole::System &&
+                          empty_marked.messages.front().parts.size() == 2 &&
+                          empty_marked.messages.front().parts[1].text == "B",
+                      "an empty System block's breakpoint produced a marker or changed the prompt");
     return failures;
 }
 
@@ -673,6 +687,14 @@ int test_tools() {
     body["tool_choice"] = Json{{"type", "none"}};
     failures += check(api_code([&] { (void)parse(body); }).empty(),
                       "inactive Anthropic-provided tool unnecessarily blocked generation");
+    // A toolset likewise: refused while tools may be called, dropped under tool_choice none (docs/serving.md).
+    body          = base_request();
+    body["tools"] = Json::array({Json{{"type", "toolset"}, {"name", "kit"}}});
+    failures += check(api_code([&] { (void)parse(body); }) == "toolsets_not_supported",
+                      "a toolset was not refused while tools may be called");
+    body["tool_choice"] = Json{{"type", "none"}};
+    failures += check(api_code([&] { (void)parse(body); }).empty() && parse(body).generation.tools.empty(),
+                      "an inactive toolset blocked generation or reached the prompt");
 
     body          = base_request();
     body["tools"] = Json::array({ordinary_tool(), ordinary_tool()});

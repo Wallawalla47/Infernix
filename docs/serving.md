@@ -1775,7 +1775,9 @@ enforces a single-call limit. See the common tool contract above for schema and 
 `defer_loading:true`, the tool search tools (`tool_search_tool_regex_20251119`,
 `tool_search_tool_bm25_20251119`) and `tool_reference` blocks inside a `tool_result` follow
 [Deferred tools and tool search](#deferred-tools-and-tool-search). Tools that exclude direct model
-calls, other Anthropic-provided/server tools, toolsets, MCP, and containers remain unsupported.
+calls, other Anthropic-provided/server tools, toolsets, MCP, and containers remain unsupported: a
+request that declares one is refused, except with `tool_choice` `none`, which drops toolsets and
+Anthropic-provided tools (the model calls no tool) and renders the other declarations as `auto` does.
 `tool_result` preserves text/image order and marks
 `is_error:true` explicitly in the model prompt. For a visible Assistant tool-use turn, the next
 User turn must provide exactly one leading result for every declared ID; valid results are matched
@@ -1790,7 +1792,8 @@ an available fifth slot when four different explicit targets already exist. TTL 
 `1h`; it is a protocol hint, not a wall-clock residency guarantee.
 
 Infernix maps representable boundaries to exact prompt frontiers and ignores a legal but
-unrepresentable advisory boundary without changing the prompt. Reuse still requires exact rendered
+unrepresentable advisory boundary without changing the prompt. A breakpoint on an empty first System
+block, which the Anthropic API refuses, is ignored the same way: it marks no instruction text. Reuse still requires exact rendered
 identity and can read an existing owner without another `cache_control`. Aggregate usage reports
 verified reused tokens in `cache_read_input_tokens` and, with the prefix cache, in
 `cache_creation_input_tokens` the prompt tokens past them whose state this request's snapshots made

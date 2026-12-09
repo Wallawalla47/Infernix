@@ -1916,7 +1916,10 @@ void lower_tools(const Json& body, GenerationRequest& request,
                                        : ToolChoiceMode::Required;
     request.tool_choice.parallel = !selection.disable_parallel;
     if (selection.kind == ToolSelectionKind::None) {
-        // The declarations still render, so the prompt is the one tool_choice:auto would give.
+        // The user-defined and tool-search declarations still render, as tool_choice:auto renders them, so the prompt
+        // keeps the prefix a request of the same conversation with tools has. Toolsets and Anthropic-provided tools,
+        // which every other tool_choice refuses, are dropped instead: with none the model calls no tool, and a client
+        // that declares them on every request (a summary turn with tool_choice:none) is served.
         for (ParsedTool& tool : definitions) {
             if (tool.source == ToolSource::UserDefined || tool.source == ToolSource::ToolSearch) {
                 if (tool.search) { searches.push_back(*tool.search); }
