@@ -1907,8 +1907,10 @@ private:
             const auto control  = std::move(*materializing_);
             const auto& request = control.request;
             if (!progress.published) {
-                complete_detached_cancelled(request);
+                // Cleared first: completing the request publishes the runtime stats, which list materializing_'s
+                // request (moved into `control` above).
                 materializing_.reset();
+                complete_detached_cancelled(request);
                 request_admission_check();
                 return true;
             }
