@@ -39,10 +39,11 @@
 // INFERNIX_QWEN4_TREE_COSTS times DFlash2 tree rounds with their graphs and eagerly beside the chain's (costs;
 // resident experts, a quiet GPU).
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -579,7 +580,7 @@ int costs(const char* artifact, const char* ngram, const char* dflash2) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(ngram_tree) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");

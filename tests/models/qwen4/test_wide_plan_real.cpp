@@ -24,8 +24,10 @@
 // <artifact>.ngram), dflash2 without INFERNIX_QWEN4_DFLASH2, and a4* on an artifact whose experts do not offer 4-bit
 // activations as an option (every one but FP4-Local and Qwen4-35B-A3B).
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "infernix/engine.h"
@@ -302,7 +304,11 @@ int run_scenario(const std::string& scenario, const char* artifact) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(wide_plan) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        infernix::models::qwen4::testing::record_wide_scopes(false);
+    });
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");

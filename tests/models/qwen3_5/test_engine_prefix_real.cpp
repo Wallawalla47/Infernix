@@ -1,5 +1,7 @@
+#include "real_family.h"
 #include "models/qwen3_5/proposal_head.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "graph_prepare_probe.h"
 #include "kv_cache_storage.h"
 
@@ -411,7 +413,7 @@ int exercise_explicit_prefix(const char* artifact) {
     auto options                              = engine_options(artifact);
     options.enable_vision                     = false;
     options.context_cache.host_capacity_bytes = 0;
-    infernix::Engine engine(std::move(options));
+    infernix::Engine engine = infernix::test::start_engine(std::move(options));
     infernix::RequestOptions request;
     request.execution.requested_output_tokens = 3;
     request.execution.sampling.temperature    = 0.0F;
@@ -504,7 +506,7 @@ int exercise_nested_tool_markers(const char* artifact) {
     // the fixed Host pool also retains the completed probe histories for this 27B fixture.
     configured.context_cache.hybrid.device_snapshot_slots  = 4;
     configured.context_cache.host_capacity_bytes = 512ULL << 20;
-    infernix::Engine engine(std::move(configured));
+    infernix::Engine engine = infernix::test::start_engine(std::move(configured));
     const std::string alpha   = nested_tool_definition("alpha", "stable-alpha");
     const std::string bravo   = nested_tool_definition("bravo", "stable-bravo");
     const std::string charlie = nested_tool_definition("charlie", "branch-charlie");
@@ -560,7 +562,7 @@ int exercise_nested_tool_markers(const char* artifact) {
 }
 
 int exercise_anthropic_prefix_regression(const char* artifact) {
-    infernix::Engine engine(anthropic_prefix_regression_engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(anthropic_prefix_regression_engine_options(artifact));
     const auto conversation = [](bool followup, const infernix::GenerationResult* first = nullptr) {
         infernix::PromptInput input;
         input.options.enable_thinking   = true;
@@ -701,7 +703,7 @@ int exercise_anthropic_prefix_regression(const char* artifact) {
 }
 
 int exercise_shared_rewrite_materialization(const char* artifact) {
-    infernix::Engine engine(shared_rewrite_materialization_engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(shared_rewrite_materialization_engine_options(artifact));
 
     std::vector<std::string> tools;
     tools.reserve(40);
@@ -858,7 +860,7 @@ int exercise_shared_rewrite_materialization(const char* artifact) {
 }
 
 int exercise_explicit_anchor_branch(const char* artifact) {
-    infernix::Engine engine(explicit_anchor_engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(explicit_anchor_engine_options(artifact));
 
     const auto input = [](std::vector<std::string> turns,
                           std::optional<std::uint32_t> marker_after) {
@@ -1081,7 +1083,7 @@ int exercise_agent_continuation(const char* artifact, std::uint64_t host_bytes) 
     configured.context_cache.hybrid.device_snapshot_slots  = 4;
     configured.context_cache.host_capacity_bytes = host_bytes;
     configured.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    infernix::Engine engine(std::move(configured));
+    infernix::Engine engine = infernix::test::start_engine(std::move(configured));
     const bool late_system    = accepts_late_instruction(engine, infernix::ChatRole::System);
     const bool late_developer = accepts_late_instruction(engine, infernix::ChatRole::Developer);
     const auto text_message = [](infernix::ChatRole role, std::string text) {
@@ -1262,7 +1264,7 @@ int exercise_rewrite_branch(const char* artifact) {
 
     infernix::EngineOptions configured            = engine_options(artifact);
     configured.context_cache.hybrid.device_snapshot_slots = 2;
-    infernix::Engine engine(std::move(configured));
+    infernix::Engine engine = infernix::test::start_engine(std::move(configured));
     const infernix::GenerationResult source =
         engine.generate(engine.prepare(input(false)), options(true));
     if (source.generated_token_ids.size() != 4 ||
@@ -1291,7 +1293,7 @@ int exercise_rewrite_branch(const char* artifact) {
 int exercise_late_instructions(const char* artifact) {
     auto configured                             = explicit_anchor_engine_options(artifact);
     configured.context_cache.hybrid.device_snapshot_slots = 1;
-    infernix::Engine engine(std::move(configured));
+    infernix::Engine engine = infernix::test::start_engine(std::move(configured));
     const auto text_message = [](infernix::ChatRole role, std::string text) {
         infernix::ChatMessage message;
         message.role = role;
@@ -1554,7 +1556,7 @@ infernix::RequestOptions fixed_output(std::uint32_t tokens, bool reuse = true) {
 }
 
 int exercise_concurrent_resource_settlement(const char* artifact) {
-    infernix::Engine engine(concurrent_engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(concurrent_engine_options(artifact));
 
     constexpr std::string_view kOlderQuestion =
         "Describe deterministic scheduling using exactly one concise paragraph.";
@@ -1627,8 +1629,8 @@ int exercise_concurrent_resource_settlement(const char* artifact) {
 int verify_loaded_product(const infernix::Engine& engine, bool graphs_prepared) {
     const infernix::LoadSummary load = engine.load_summary();
     if (load.architecture != "Qwen3_5ForCausalLM" || load.model_name.empty() ||
-        load.weight_formats.empty() || load.host_to_device_bytes == 0 ||
-        load.artifact_bytes_read < load.host_to_device_bytes) {
+        load.weight_formats.empty() ||
+        (!load.weights_reused && (load.host_to_device_bytes == 0 || load.artifact_bytes_read < load.host_to_device_bytes))) {
         std::cerr << "Engine construction has an invalid load summary: target=" << load.architecture
                   << " weights=" << load.prefill_signature << '\n';
         return 1;
@@ -1659,14 +1661,12 @@ int verify_loaded_product(const infernix::Engine& engine, bool graphs_prepared) 
     return 0;
 }
 
-} // namespace
-
 int exercise_artifact(const char* artifact) {
     {
         infernix::EngineOptions options            = engine_options(artifact);
         options.context_cache.hybrid.device_snapshot_slots = 2;
         const infernix::test::GraphPrepareProbe graphs;
-        infernix::Engine engine(graphs.attached(std::move(options)));
+        infernix::Engine engine = infernix::test::start_engine(graphs.attached(std::move(options)));
         if (const int result = verify_loaded_product(engine, graphs.prepared()); result != 0) { return result; }
         if (const int result = exercise_artifact_frontend(engine); result != 0) { return result; }
         if (const int result = exercise_stream_observations(engine); result != 0) { return result; }
@@ -1680,7 +1680,7 @@ int exercise_artifact(const char* artifact) {
     if (const int result = exercise_rewrite_branch(artifact); result != 0) { return result; }
     if (const int result = exercise_late_instructions(artifact); result != 0) { return result; }
     {
-        infernix::Engine engine(engine_options(artifact));
+        infernix::Engine engine = infernix::test::start_engine(engine_options(artifact));
         if (const int result = exercise_vision(engine); result != 0) { return result; }
     }
     if (const int result = exercise_explicit_prefix(artifact); result != 0) { return result; }
@@ -1730,7 +1730,7 @@ int exercise_attention_integration(const char* artifact) {
     options.speculative.draft_tokens  = backend == infernix::SpeculativeBackend::None ? 0 : drafts;
     options.speculative.proposal_head = infernix::ProposalHead::Full;
     options.fast_path_candidates = {infernix::FastPath::FreeCacheResume};
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     if (engine.memory_summary().kv_cache != storage)
         throw std::runtime_error("attention integration selected the wrong KV dtype");
 
@@ -1820,7 +1820,7 @@ int run_scenarios() {
             return 1;
         }
     } else if (scenario == "vision") {
-        infernix::Engine engine(engine_options(artifact));
+        infernix::Engine engine = infernix::test::start_engine(engine_options(artifact));
         result = exercise_vision(engine);
     } else if (scenario == "all") {
         result = exercise_artifact(artifact);
@@ -1843,14 +1843,14 @@ int run_scenarios() {
     } else if (scenario == "explicit-anchor") {
         result = exercise_explicit_anchor_branch(artifact);
     } else if (scenario == "append") {
-        infernix::Engine engine(engine_options(artifact));
+        infernix::Engine engine = infernix::test::start_engine(engine_options(artifact));
         result = exercise_prefix(engine);
     } else if (scenario == "rewrite-branch") {
         result = exercise_rewrite_branch(artifact);
     } else if (scenario == "rewrite-checkpoint") {
         auto options                             = engine_options(artifact);
         options.context_cache.hybrid.device_snapshot_slots = 2;
-        infernix::Engine engine(std::move(options));
+        infernix::Engine engine = infernix::test::start_engine(std::move(options));
         result = exercise_rewrite_checkpoints(engine);
     } else if (scenario == "stream-observations") {
         auto options          = engine_options(artifact);
@@ -1858,7 +1858,7 @@ int run_scenarios() {
         options.context_cache = infernix::ContextCacheOptions{.enabled = false};
         // free-cache-resume applies only beside a prefix cache: without one the Engine refuses the candidate.
         options.fast_path_candidates.clear();
-        infernix::Engine engine(std::move(options));
+        infernix::Engine engine = infernix::test::start_engine(std::move(options));
         result = exercise_stream_observations(engine);
     } else {
         throw std::invalid_argument("unknown prefix integration scenario");
@@ -1867,7 +1867,9 @@ int run_scenarios() {
     return result;
 }
 
-int main() {
+} // namespace
+
+INFERNIX_REAL_TEST(prefix) {
     // A scenario failure reports its reason instead of terminating the process.
     try {
         return run_scenarios();

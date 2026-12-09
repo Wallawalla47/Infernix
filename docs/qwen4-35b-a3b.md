@@ -236,13 +236,15 @@ run after the update relearning the expert cache at 224 tok/s and left out):
 
 On Dense8 the new heads accept 3.36-4.96 tokens a round where the old ones accepted 2.38-2.87 (part of the speed gain
 is the decode-width fix). DFlash2 still decodes 1.5-2.3 times as fast as MTP on every prompt and artifact, so
-`--spec auto` keeps taking it. Continuing reference text and code (16 passages of 512 + 256 tokens), DFlash2 is as
-fast as MTP or faster on all three artifacts at one, two, four and eight requests at once, greedy and sampled: within
-2 % at one request greedy, sampled 7 % faster on the NVFP4 artifacts and level on FP8, and 2-8 % faster at two. MTP
-drafts for at most two requests at a time, so from four requests on it decodes plain while DFlash2 still drafts
-(16-25 % faster at four); at eight, DFlash2 drafts on FP8 (11-13 % faster) and, like MTP, decodes plain on the NVFP4
-artifacts. A `--spec-min-p` cut on DFlash2 gave no gain; MTP's draft cut refitted to the new heads was up to 4 %
-faster at one request and not at two
+`--spec auto` keeps taking it. Continuing reference text and code (16 passages of 512 + 256 tokens) the two are
+closer: at one request DFlash2 is within 3 % of MTP greedy, 4-5 % faster sampled on the NVFP4 artifacts and 3 %
+slower sampled on FP8. Since 2026-12-08 MTP drafts for two or more requests at a time too (the `mtp-rows` fast path, [Routes and
+precision](#routes-and-precision)), where it used to decode plain from three requests on: against DFlash2 it is 2-6 %
+faster greedy at two to four requests on the NVFP4 artifacts and level on FP8, and sampled 3-6 % slower at two and
+within 2 % from three; at eight both decode plain on the NVFP4 artifacts and draft level on FP8. MTP's draft cut now
+uses rates refitted to the new heads, which Qwen3.8-Flash-Next's heads match: up to 4 % faster at one request, and on
+text it was not fitted to 1-2 % greedy (level sampled) on this model and 3 % on Flash-Next. A `--spec-min-p` cut on
+DFlash2 gave no gain
 ([measurements](maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
 
 On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
@@ -409,6 +411,22 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
 
   Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
   still depend on the requests beside it: see the next point).
+- A sixth, `mtp-rows` (since 2026-12-08), forms the same rounds with the MTP drafter, within the same caps: every
+  row's MTP chain verified in one call, the drafts per request chosen each round from the draft cut's calibrated
+  acceptance against the rounds' measured cost, and a plain round where drafting would not pay. Before it MTP drafted
+  in rounds of one or two requests only. Against MTP without it (16 requests of 512 + 256 tokens, INT8 KV, generated
+  tok/s, two runs each): Dense8 greedy 9 % faster at two lanes, 34 % at three, 26 % at four, 8 % at six, level at
+  eight (rounds of eight requests decode plain at resident experts); sampled 6 %, 28 %, 23 %, 8 % and 1 %; the
+  bit-exact artifact greedy 9 % and 33 % at two and four, at eight 1.1 % slower in one session and level in a rerun
+  (all but 16 of its rounds there plain), sampled 5 %, 28 % and level; FP8 (rounds of up to eight requests) greedy
+  5 %, 21 % and 15 % at two, four and eight, sampled 4 %, 20 % and 12 %. Greedy output is not always plain decoding's:
+  against MTP without it, 14 or 15 of 16 segments equal at two to four lanes on Dense8 and FP8, 12 and 15 on the
+  bit-exact artifact at two and four, all 16 at six and eight resident lanes, and 2 on FP8 at eight (as with
+  `dflash2-rows`: rounds of five to eight requests verify past 8 columns on other kernels). Of the 12 segments parting
+  at two to four lanes, 7 give one-lane decoding's tokens (MTP's batched rounds without the path were the ones apart)
+  and 5 their own, all coherent near-tie word choices. `--reproducible` keeps a request's output independent of the
+  others. Qwen3.8-Flash-Next takes it too since 2026-12-08 (+8-12 % at four lanes there, level at six, and at eight 3 %
+  slower greedy, 3 % faster sampled; the owner's decision).
 - Three kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
   2.5-2.7 % faster). `qsa-prepare-fused`: the QSA decode prepare in one kernel (BF16, INT8, FP8, NVFP4 and K8V4 KV;
   plain decode 1.9 % faster). `q8-dual-int8` (Dense8): the wide Q8 dense projections of prompt calls (the GDN input

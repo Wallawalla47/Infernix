@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <nlohmann/json.hpp>
@@ -142,7 +144,7 @@ void choice_and_regex(infernix::Engine& engine, unsigned concurrency, bool specu
 }
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(grammar) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";
@@ -201,7 +203,7 @@ int main(int argc, char** argv) {
                 options.speculative.draft_tree_nodes.fill(std::stoul(tree));
             }
         }
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         choice_and_regex(engine, options.max_concurrency, backend != "none" && !qwen4);
         const std::string answer =
             "  {\"value\":\"你好\",\"literal\":\"<tool_call>x</tool_call>\"}";

@@ -1075,6 +1075,13 @@ exact, no serial arg-max), γ, and per-expert job lists. Padded rows of a graph 
 
 ### 10.3 Narrow routes (decode, verify)
 
+Since 2026-12-08 every decode and verification call but `--lossless`'s runs the narrow A16 kernels (the BF16 x and h on
+BF16 tensor cores; [§14](#14-prefill), the experts bullet), one-column calls their `moe_single` form. The
+checkpoint-activation narrow kernels this section describes (NVFP4 W4A4 on the native and the exact core, MXFP8 W8A8,
+the `--a8-activations` A8 rows, and their `moe_single` forms) were removed then with their op-test cases and bench
+options; the section keeps their design and measurements. The router, the dispatch, `moe_single`'s grid and the expert
+prefetch ([§10.5](#105-expert-prefetch-decode-and-verification)) carry over to the A16 kernels.
+
 - **NVFP4 W4A4.** Since 2026-11-22 the native block-scaled core (`ops/common/a4_native.cuh`): one `mxf4nvf4`
   m16n8k64 MMA a 64-element K step of a 16-row group (the weights as A, E4M3 block scales applied by the MMA, K slot
   blocks 0, 2, 1, 3; x and h staged once in the core's slot order), an FP32 chain a gate/up K half added half 0 +
@@ -1082,7 +1089,7 @@ exact, no serial arg-max), γ, and per-expert job lists. Padded rows of a graph 
   ([§2.5](#25-rounding-points-pinned-at-m0)). The same chain runs in `single_kernel`, `gate_up_a4` and `down_a4`, the
   only NVFP4 kernels a decode or verify call reaches, so decode = verify and a lane's bits never depend on running
   alone or beside others. It replaced the exact int64 core (`narrow_a4_mma`'s s8 `mma.m16n8k16` on doubled codes,
-  L9), which stays as `Nvfp4Core::Exact` (op test and bench; no CLI): an FP32 chain is no longer the exact sum rounded
+  L9), which stayed as `Nvfp4Core::Exact` (op test and bench; no CLI) until 2026-12-08: an FP32 chain is no longer the exact sum rounded
   once, so the default and `--reproducible` routes' bits may change (deterministic and request-invariant as before);
   on the op test's 589,824 outputs and the forward test's 32-position free-running logits they did not change at all.
   Op test: operand mapping exact on 524,288 one-hot cases, every finite scale-word pair decoding as
@@ -1264,6 +1271,9 @@ experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two c
     (21 KB a CTA, 16 warps an SM, as the native core's), the narrow down runs 8 row groups a CTA over one h staging (8
     warps an SM; 4 before); experts op bench, cold, bytes a second: 1,248 -> 1,332 GB/s at 3 columns, 1,349 -> 1,426
     at 8 (the checkpoint's native core 1,514 / 1,612: A8's two FFMAs a 16-block per output keep it ~12 % below).
+    Since 2026-12-08 decode and verification run the narrow A16 kernels on this route too (§10.3), and the narrow A8
+    kernels, their A8 x rows (mlp_entry / gate_exit's `ExpertRows::a8`) and moe_single's A8 instance were removed;
+    the A8 route keeps the 8-bit dense inputs below and its prompt experts' two terms.
   - Unchanged, as Basalt: the MXFP8 experts (W8A8 already; Basalt requantizes them to Q8_0, a lossy weight change not
     taken here), the message gates and the router (16-bit activations; Basalt FP32), the attention arithmetic.
   - The 8-bit inputs are written by the kernels that produce the BF16 ones, so a call launches no encoder for them:
@@ -1717,12 +1727,12 @@ route.
   Under `--a16-activations` the NVFP4 layers take the BF16 x and h themselves (`b16.cu`, 2026-12-01, the owner's decision on the measurements
   below): a grouped GEMM on BF16 tensor cores whose consumers form the exact weights c·S (2 and 4 significant bits) in BF16 by one packed
   multiply of the code bits, per output one chain over K's 16-blocks in order with FP32 accumulation (FP64 oracle: the op test's bound is half a
-  BF16 ulp plus (K/16 + 5) 2^-23 Σ|wh|, its outputs' rms error within 1.1x of the exact limb route's). Under `--a8-activations` they run
+  BF16 ulp plus (K/16 + 5) 2^-23 Σ|wh|, its outputs' rms error within 1.1x of the exact 21-bit W4A16 arithmetic's). Under `--a8-activations` they run
   as sums of two FP4 terms a value (`wide.cu` two_terms, 2026-12-01): a row's 16-blocks, times fl32(2688 / amax), as two NVFP4 blocks, the second
   encoding what the first left (two E4M3 scales of max|rem| / 6, E2M1 codes), through the block-scaled `mxf4nvf4` GEMM of the checkpoint layers with
   a second term a K64 step, the producer warp's scale table (64-column tiles, two stages) or, up to 128 columns, 16-column tiles
   (four stages, no table). Every width runs one arithmetic (A16: 16-column tiles up to 256 columns, 64-column above; A8: 16 up to 128),
-  the same bits at each, so a prompt column's outputs do not depend on the call; replies keep the exact limbs (A16) or the 8-bit codes (A8), as the
+  the same bits at each, so a prompt column's outputs do not depend on the call; replies run the narrow BF16 kernels (A16, below) or the 8-bit codes (A8), as the
   prompt and decode routes already differ by contract. They replaced the limb and 8-bit grouped GEMMs, which gave the decode kernels' bits.
   Prompt calls (forward test, INT8 pools, ABBA): A16 4,096 columns 386.5 → 280.9 ms, 512 79.5 → 58.8, 64 43.0 → 28.8, 1 10.7 → 10.2, 3,968 after
   32,768 positions 440.1 → 350.3; A8 (two terms against the previous tree's 8-bit experts) 4,096 columns 271.3 → 203.2 ms (-25.1 %), 512 58.4 → 44.2, 64 26.6 → 21.4,
@@ -1734,6 +1744,42 @@ route.
   terms' rms error is 0.85 % of a row (one four-over-six term 8 %, 8-bit codes a 32-slice 0.5-0.7 %). Only the narrow route encodes h now, so a
   4,096-column engine's workspace loses the limb rows (A16: 105 MiB of h rows, 26 of x rows and the 61 MiB of block-scaled planes no A16
   call reads; A8 loses 39 MiB of 8-bit h rows and gains 61 MiB of two-term planes).
+  Decode and verification calls run narrow BF16 kernels on every route but `--lossless` (since 2026-12-08, the owner's
+  decision: before it only under `--a16-activations`, from 2026-12-06, DP-02, in place of the exact 21-bit limb kernels and
+  their one-column `moe_single` form; the default and `--a8-activations` decoded with the checkpoint's 4-bit and 8-bit
+  codes; `--reproducible`'s decode bits changed with it): the prompt route's exact BF16 weights c·S·2^-10 on BF16 tensor
+  cores (m16n8k16: the weights as A, a column's BF16 x or h as B), per output four FP32 chains, chain (q, p) over the 16-blocks
+  of K half q with index parity p in ascending order, acc = ((c00 + c01) + (c10 + c11)); the same bits at every width and
+  position, one column included (decode = verify), and the entry writes no expert rows. Gate/up: 4 row groups × 2 K halves a
+  CTA, each warp's half through its own 3-stage cp.async ring, passes whose n8 tiles share each unit's decoded weights (a
+  pass of one live tile runs a one-tile body), x through L1 at every width, K half 1's sums handed over in the rings' memory
+  so three CTAs fit an SM; down: 8 row groups a CTA, weight rings started before the job's count, the
+  pass's h rows staged once in shared memory. Op test: h within 2^-6 of the FP64 h, outputs within the same bound as the prompt
+  route, rms error against the FP64 expert equal to the exact W4A16 arithmetic's (3.33e-3 both), columns alone / beside others / repeated / graph
+  replays / non-finite isolation bit for bit. Per layer (op bench, cold L2, against the checkpoint's native kernels): 1 / 2 / 4
+  / 8 / 16 / 32 / 64 columns 33.9 / 56.1 / 96.6 / 160.1 / 249.1 / 314.6 / 371.2 µs against 32.3 / 54.3 / 92.8 / 156.8 / 244.2
+  / 306.7 / 369.9 (the limb kernels: verify calls of 8 lanes × 8 columns 44.2 ms against 32.9). Rejected on the way, same
+  arithmetic family: the prompt route's grouped GEMM at decode widths (8 columns 177 µs), one FP32 chain a warp (180 µs), and
+  the down pass reading h from L2 inside its chains (ncu: 108 against the checkpoint's 66 µs, 44 % DRAM, 2 warps a scheduler);
+  the weight decode itself costs about 9 µs at 8 columns (a stub without it ran 179 µs). One-column calls run `moe_single`'s
+  grid with the same four chains per warp (31.8 µs against the default's 30.3; before it, the router and two launches made a
+  captured 1-column round 5.62 against 5.00 ms).
+  Served decode (2026-12-08, RTX 5090, 1-8 requests × 2-8 verify rows, the same bits for every form) chose the gate/up's form
+  and the router's split: x through L1 on the 3-stage, three-CTA form ran 0.7-3.0 % a round faster than x staged from 32
+  columns with two-tile passes on a 4-stage ring below (at 2 columns -2.7 %), though the op bench had staging ahead from 32
+  columns; staging the MXFP8 W8A16 down's h rows in shared memory never helped (+0.0 to +0.5 %); the narrow router takes one
+  column a CTA up to 32 call columns (-0.3 to -1.1 % at 2-28, slower from 40) and 16 above. Against the 4-bit decode
+  (`3677b4f1f`), the 16-bit decode ties or wins up to about 16-24 total columns and stays 0.7-2.1 % slower at 32-64
+  (MXFP8 W8A16 and NVFP4 per-layer costs); quality: certify (611 chunks, BF16 KV, DSpark) mean KLD 0.010691 against the
+  4-bit decode's 0.01376 (paired −0.00307 [−0.00325, −0.00288], top-1 +0.68 points).
+  `expert-a4-residual-3` (2026-12-08, registered for `--a16-activations`; [registry](model-quality.md#67-fast-path-registry)):
+  the NVFP4 layers' prompt experts take the BF16 x and h as three NVFP4 terms (`wide.cu` block_terms<3>: each term encodes
+  what the ones before it left, two-term A8's rule with one more term), the MXFP8 layers W8A16. Schedules by call width,
+  the same bits: narrow terms (16-column tiles) up to 128 columns, the residual schedule to 511, 64-column warp tiles to
+  1,023 (op bench 512 columns -4.4 %, 256 +0.5 %), and from 1,024 the A4 route's 128 × 192 tall tiles with the scale table
+  looped over the terms (forward test 1,024 / 4,096 / 4,096 after 32K -2.9 / -8.3 / -6.0 % against the residual schedule;
+  the 64-column tiles -0.3 / -0.7 / -0.5 % there). Prompt calls 17-22 % faster than BF16 inputs, 17-28 % slower than the
+  default 4-bit codes (numbers in the registry row).
   The grouped GEMMs' tensor maps are one device copy a workspace (2026-12-01, `resident_descriptors`; no staging kernel and no encoding a
   visit; same bits): default route 1 column 10.95 → 10.81 ms (-1.3 %), 64 -0.6 %, 4,096 -0.2 %.
 - **Attention.** `attention_prompt`: the decode route's prologue, then a CTA of 12 warps per (64 columns, KV head) over

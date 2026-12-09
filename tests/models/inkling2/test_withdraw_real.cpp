@@ -15,6 +15,7 @@
 
 #include "test_temp_path.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "runtime/contract/execution.h"
 
 #include <chrono>
@@ -109,7 +110,7 @@ infernix::EngineOptions options(const char* artifact, std::uint32_t lanes) {
 
 int run_alone(const char* artifact) {
     std::printf("== alone\n");
-    infernix::Engine engine(options(artifact, 1));
+    infernix::Engine engine = infernix::test::start_engine(options(artifact, 1));
     const Tokens p    = prompt(engine, 1500, 0);
     const Tokens cold = generate(engine, p, 16, false).tokens;
     int failures      = check(fails_nonfinite(engine, p, 16), "the prompt's first token fails with non-finite logits");
@@ -131,7 +132,7 @@ int run_alone(const char* artifact) {
 
 int run_shared(const char* artifact) {
     std::printf("== shared\n");
-    infernix::Engine engine(options(artifact, 2));
+    infernix::Engine engine = infernix::test::start_engine(options(artifact, 2));
     const Tokens p = prompt(engine, 1500, 100);
     Tokens long_p  = p;
     const Tokens tail = prompt(engine, 5000, 200);
@@ -176,7 +177,7 @@ int run_file(const char* artifact) {
     int failures = 0;
     Tokens p, q, cold_p;
     {
-        infernix::Engine engine(with_file());
+        infernix::Engine engine = infernix::test::start_engine(with_file());
         p      = prompt(engine, 1500, 300);
         q      = prompt(engine, 1500, 400);
         cold_p = generate(engine, p, 16, false).tokens;
@@ -191,7 +192,7 @@ int run_file(const char* artifact) {
     } // the stop saves the Host tier
     failures += check(std::filesystem::exists(file), "the stop saved the Host tier");
     {
-        infernix::Engine engine(with_file());
+        infernix::Engine engine = infernix::test::start_engine(with_file());
         const Run rp = generate(engine, p, 16, true);
         failures += check(rp.reused == 0 && rp.tokens == cold_p,
                           "the failed prompt resumes from nothing after the restart (reused " + std::to_string(rp.reused) + ")");

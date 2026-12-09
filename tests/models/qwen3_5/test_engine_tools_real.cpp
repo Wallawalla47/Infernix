@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <nlohmann/json.hpp>
@@ -423,7 +425,7 @@ void pressure(infernix::Engine& engine, bool cancel) {
 }
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(tools) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";
@@ -461,7 +463,7 @@ int main(int argc, char** argv) {
             options.speculative.draft_tokens  = 3;
             options.speculative.proposal_head = infernix::ProposalHead::Optimized;
         }
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         if (pressure_mode)
             pressure(engine, mode == "cancel");
         else if (mode == "basic")
@@ -472,4 +474,5 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         return 1;
     }
+    return 0;
 }

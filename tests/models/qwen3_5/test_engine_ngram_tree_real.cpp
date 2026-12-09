@@ -16,6 +16,8 @@
 // (INFERNIX_TEST_ARTIFACT; INFERNIX_TEST_MOE_ARTIFACT for dflash) must hold the drafter and verify trees (single
 // FP8, NVFP4 or Q8 GDN input projections).
 
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 #include "kv_cache_storage.h"
 #include "real_test_artifact.h"
@@ -201,7 +203,7 @@ infernix::EngineOptions engine_options(const char* artifact, const std::string& 
 
 // Each arm tokenizes the prompts with its own Engine (one artifact, one tokenizer: no Engine of its own for that).
 Arm run(const infernix::EngineOptions& options) {
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     Arm arm;
     for (int variant = 0; variant < 2; ++variant) { arm.prompts.push_back(engine.tokenize_text(prompt(variant))); }
     std::vector<infernix::GenerationHandle> handles;
@@ -226,7 +228,7 @@ Arm run(const infernix::EngineOptions& options) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(ngram_tree) {
     const std::string drafter = argc > 1 ? argv[1] : "dflash2";
     // DFlash's drafter lives in the MoE artifact (the 35B-A3B), the others in the dense one.
     const char* artifact = infernix::test::real_test_artifact(
@@ -255,7 +257,7 @@ int main(int argc, char** argv) {
         // Started only when a prompt's streams differ (identical streams need no score).
         std::optional<infernix::Engine> scorer_engine;
         const auto scorer = [&]() -> infernix::Engine& {
-            if (!scorer_engine) { scorer_engine.emplace(scoring); }
+            if (!scorer_engine) { scorer_engine.emplace(infernix::test::start_engine(scoring)); }
             return *scorer_engine;
         };
         for (std::size_t p = 0; p < prompts.size(); ++p) {

@@ -23,6 +23,7 @@
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (its DSpark drafter included)
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
 #include "models/inkling2/program/test_taps.h"
 
@@ -301,7 +302,7 @@ int main() {
         const std::vector<Case> all = cases();
         std::vector<Tokens> reference, plain;
         {
-            infernix::Engine engine(engine_options(artifact, false, 1));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, false, 1));
             for (const Case& c : all) {
                 const auto result = engine.generate(engine.prepare(c.prompt), c.options);
                 report("eager " + c.name, result);
@@ -331,7 +332,7 @@ int main() {
                       << "; basic content " << Json(basic_text.content).dump() << '\n';
         }
         {
-            infernix::Engine engine(engine_options(artifact, true, 4));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, true, 4));
             for (std::size_t i = 0; i < all.size(); ++i) {
                 require_same("graphs: " + all[i].name, reference[i],
                              engine.generate(engine.prepare(all[i].prompt), all[i].options).generated_token_ids);
@@ -354,7 +355,7 @@ int main() {
             require_same("C = 4: unconstrained 1", plain[1], handles.back().wait().generated_token_ids);
         }
         for (const bool automatic : {true, false}) {
-            infernix::Engine engine(engine_options(artifact, automatic, 1, true, automatic));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, automatic, 1, true, automatic));
             const std::string label = automatic ? "dspark (auto, graphs)" : "dspark (7 drafts, eager)";
             for (std::size_t i = 0; i < all.size(); ++i) {
                 const auto result = engine.generate(engine.prepare(all[i].prompt), all[i].options);
@@ -371,7 +372,7 @@ int main() {
             const bool skewed    = mode == 1;
             infernix::models::inkling2::testing::set_skewed_dealing(skewed);
             const infernix::models::inkling2::testing::Dealing dealt = infernix::models::inkling2::testing::dealing();
-            infernix::Engine engine(engine_options(artifact, true, 4, true, automatic));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, true, 4, true, automatic));
             const std::string label =
                 skewed ? "dspark rows (auto, skewed deal)" : automatic ? "dspark rows (auto)" : "dspark rows (7 drafts)";
             std::vector<infernix::GenerationHandle> handles;
@@ -406,7 +407,7 @@ int main() {
             // --lm-head-draft shortlists the drafter's proposals only: the masks read the target's whole head.
             infernix::EngineOptions options             = engine_options(artifact, true, 1, true, true);
             options.speculative.proposal_head           = infernix::ProposalHead::Optimized;
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             for (std::size_t i = 0; i < all.size(); ++i) {
                 require_same("dspark + --lm-head-draft: " + all[i].name, reference[i],
                              engine.generate(engine.prepare(all[i].prompt), all[i].options).generated_token_ids);
@@ -419,7 +420,7 @@ int main() {
                                                     "Pick a number between 0 and 9."};
         std::vector<infernix::GenerationResult> token_reference;
         {
-            infernix::Engine engine(engine_options(artifact, false, 1));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, false, 1));
             for (std::size_t i = 0; i < questions.size(); ++i) {
                 const TokenCase c = token_case(engine, questions[i], 40 + i);
                 token_reference.push_back(engine.generate(engine.prepare(c.prompt), c.options));
@@ -436,7 +437,7 @@ int main() {
             }
         };
         for (const bool dspark : {false, true}) {
-            infernix::Engine engine(engine_options(artifact, true, 4, dspark));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, true, 4, dspark));
             const std::string label = dspark ? "token constraint, dspark engine" : "token constraint, graphs";
             for (std::size_t i = 0; i < questions.size(); ++i) {
                 const TokenCase c = token_case(engine, questions[i], 40 + i);
@@ -469,7 +470,7 @@ int main() {
             };
             std::vector<Tokens> full;
             {
-                infernix::Engine engine(engine_options(artifact, false, 1));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, false, 1));
                 for (std::size_t i = 0; i < kTexts.size(); ++i) {
                     full.push_back(engine.generate(engine.prepare(chat(kTexts[i])), whole(i)).generated_token_ids);
                 }
@@ -479,7 +480,7 @@ int main() {
             std::cout << "full vocabulary against top-k 20 (same seed): the first " << same << " of " << full[0].size()
                       << " tokens agree\n";
             {
-                infernix::Engine engine(engine_options(artifact, true, 4));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, true, 4));
                 std::vector<infernix::GenerationHandle> handles;
                 for (std::size_t i = 0; i < kTexts.size(); ++i) {
                     handles.push_back(engine.submit(engine.prepare(chat(kTexts[i])), whole(i)));
@@ -493,7 +494,7 @@ int main() {
                 }
             }
             {
-                infernix::Engine engine(engine_options(artifact, true, 1, true, true));
+                infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, true, 1, true, true));
                 for (std::size_t i = 0; i < kTexts.size(); ++i) {
                     const auto result = engine.generate(engine.prepare(chat(kTexts[i])), whole(i));
                     report("full vocabulary, dspark " + std::to_string(i), result);

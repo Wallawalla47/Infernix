@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 #include "models/resume_cold_probe.h"
@@ -58,7 +60,7 @@ infernix::EngineOptions engine_options(const std::filesystem::path& artifact, st
 }
 
 int run(const std::filesystem::path& artifact, std::string_view drafter, bool fast_paths) {
-    infernix::Engine engine(engine_options(artifact, drafter, fast_paths));
+    infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, drafter, fast_paths));
     const std::string route = fast_paths ? "default" : "reproducible";
     const auto separator    = engine.tokenize_text("\n\n");
     require(!separator.empty(), "the tokenizer encoded no separator");
@@ -96,7 +98,7 @@ int run(const std::filesystem::path& artifact, std::string_view drafter, bool fa
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(resume_cold) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: set INFERNIX_TEST_ARTIFACT to an explicit Qwen3.5 artifact\n";

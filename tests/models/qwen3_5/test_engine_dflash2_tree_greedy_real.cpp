@@ -1,4 +1,6 @@
+#include "real_family.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "kv_cache_storage.h"
 #include "real_test_artifact.h"
 
@@ -66,7 +68,7 @@ infernix::RequestOptions greedy(std::uint32_t outputs) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
     // DFlash's drafter lives in the MoE artifact (the 35B-A3B), the others in the dense one.
     const bool dflash    = argc > 5 && std::string(argv[5]) == "dflash";
     const char* artifact = infernix::test::real_test_artifact(dflash ? infernix::test::kMoeArtifactVariable
@@ -154,7 +156,7 @@ int main(int argc, char** argv) {
         std::vector<std::vector<infernix::TokenId>> prompts;
         std::vector<infernix::GenerationResult> results;
         {
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             if (ngram_auto) {
                 const auto& resolved = engine.options().speculative;
                 std::cout << "ngram auto: window " << resolved.ngram_draft_tokens << ", minimum match "
@@ -197,7 +199,7 @@ int main(int argc, char** argv) {
                 }
             };
             try {
-                infernix::Engine engine(fixed);
+                infernix::Engine engine = infernix::test::start_engine(fixed);
                 const auto& resolved = engine.options().speculative;
                 require(fixed_notice.load() && !resolved.draft_tokens_auto && resolved.draft_tokens != 0,
                         "--no-fast-path adaptive-dflash did not fix the automatic length");
@@ -231,7 +233,7 @@ int main(int argc, char** argv) {
             scoring.purpose       = infernix::EnginePurpose::CausalScoring;
             scoring.max_context   = kContext;
             scoring.kv_cache      = kv;
-            infernix::Engine scorer(scoring);
+            infernix::Engine scorer = infernix::test::start_engine(scoring);
             for (std::size_t p = 0; p < prompts.size(); ++p) {
                 const auto& generated = results[p].generated_token_ids;
                 auto stream           = prompts[p];

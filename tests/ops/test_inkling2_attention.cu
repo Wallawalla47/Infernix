@@ -1,9 +1,10 @@
 // Inkling 2's decode and verify attention (include/infernix/ops/inkling2_attention.h), sliding and full visits.
 //
-// One call of 30 columns: lane 0 at positions 1100-1103 (its window starts inside unit 1), lane 1 at 60-81 (crossing
-// a unit boundary, history from position 0; two attention groups of 16 and 6), a padding column, lane 2 at 5000
-// (sliding: a 17-unit window; full: 79
-// units in 27 splits of 3, so the in-split merge runs) and lane 3 at 9000-9001 with its first position 8013 inside
+// One call of 31 columns: lane 0 at positions 1100-1103 (its window starts inside unit 1), lane 1 at 60-81 (crossing
+// a unit boundary, history from position 0; two attention groups of 16 and 6), a padding column, lane 2 at 4095-4096
+// (sliding: 16- and 17-unit windows; full: rows of 64 units in 32 splits of 2 and of 65 in 22 splits of 3, so the
+// in-split merge runs and one group's rows differ in split count: its upper splits hold row 0 alone) and lane 3 at
+// 9000-9001 with its first position 8013 inside
 // its lowest unit (keys and conv history below it masked; full visits' tau above 1); the full visit again, BF16 and
 // INT8 pools, with lane 3 at 131,000-131,001 (first position 130,013: a row of 2,048 units, 64 a split). Every earlier
 // position of each lane holds random represented
@@ -632,7 +633,7 @@ Call the_call() {
     for (int p = 1100; p < 1104; ++p) { c.lane.push_back(0), c.pos.push_back(p); }
     for (int p = 60; p < 82; ++p) { c.lane.push_back(1), c.pos.push_back(p); } // two groups: 16 + 6 columns
     c.lane.push_back(-1), c.pos.push_back(0);
-    c.lane.push_back(2), c.pos.push_back(5000);
+    for (int p = 4095; p < 4097; ++p) { c.lane.push_back(2), c.pos.push_back(p); }
     const int lane3 = long_keys ? 131000 : 9000;
     for (int p = lane3; p < lane3 + 2; ++p) { c.lane.push_back(3), c.pos.push_back(p); }
     if (long_keys) { c.first[3] = 130013; }
@@ -708,7 +709,7 @@ Problem make_problem(bool full, const Call& call, std::uint32_t seed, ik::KvCode
         for (int i = 0; i < kPoolPages; ++i) { pages[i] = i; }
         std::shuffle(pages.begin(), pages.end(), gen);
         p.block_table.assign(std::size_t(kLanes) * kTableStride, -1);
-        const int need[kLanes] = {1104 / U + 1, 76 / U + 1, 5000 / U + 1, (long_keys ? 131002 : 9002) / U + 1};
+        const int need[kLanes] = {1104 / U + 1, 76 / U + 1, 4097 / U + 1, (long_keys ? 131002 : 9002) / U + 1};
         int next = 0;
         for (int l = 0; l < kLanes; ++l) {
             for (int b = 0; b < need[l]; ++b) { p.block_table[std::size_t(l) * kTableStride + b] = pages[next++]; }
@@ -953,7 +954,8 @@ void prologue_check(const Problem& p, const Call& call, const Outputs& got, cons
                     std::uint8_t* codes = codes_of(pool, form, at);
                     double bound[D];
                     float y[D];
-                    if (!encode_row(form, held, src, codes, side, bound, y)) { flags[lane] = std::min(flags[lane], static_cast<std::uint32_t>(pos)); }
+                    const bool packed = encode_row(form, held, src, codes, side, bound, y);
+                    if (!packed) { flags[lane] = std::min(flags[lane], static_cast<std::uint32_t>(pos)); }
                     if (rotated(form)) {
                         // The rotated row's distortion |S c - y|^2 / |y|^2 (y = 2^-3 H128 x, S c as represented).
                         double err = 0, norm = 0;
@@ -984,7 +986,11 @@ void prologue_check(const Problem& p, const Call& call, const Outputs& got, cons
                         }
                         mean_distortion[form == Form::Vq2 ? 0 : 1] += norm == 0.0 ? 0.0 : err / norm;
                         ++distortion_rows[form == Form::Vq2 ? 0 : 1];
-                    } else {
+                    } else if (packed) {
+                        // (A bf16p row with no packed form represents nothing: its escapes past the record's 14 decode
+                        // with exponent 0; its lane's flag and its exact codes are checked instead. Until 12-08 this
+                        // tally counted that row and passed only under the criterion's 1e-30 floor, its 2^-100 values
+                        // at 0.53-0.67 of it; new draws put one at 1.035.)
                         for (int e = 0; e < D; ++e) {
                             const float rep = decode_value(form, codes, side, e, which == 1);
                             codec.ratio(std::fabs(double{rep} - held[e]) /

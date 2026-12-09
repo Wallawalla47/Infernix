@@ -1050,7 +1050,7 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--a16-activations",
       label: "16-bit activations",
-      help: "Runs 16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts on Flash-Next (Dense8, recipe A, NVFP4-QAD), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, Inkling 2's routed experts and Qwen4-35B-A3B's NVFP4 prompt experts (three A4 terms by default). Changes the output.",
+      help: "Runs 16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts on Flash-Next (Dense8, recipe A, NVFP4-QAD), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, Inkling 2's prompt experts (three A4 terms on its NVFP4 layers by default; its decode runs 16-bit by default) and Qwen4-35B-A3B's NVFP4 prompt experts (three A4 terms by default). Changes the output.",
       usage: "The default follows the checkpoint and is recommended. Use this for precision comparisons: the default reads long prompts faster (Qwen3.8-Flash-Next Dense8, 128K tokens: 12.2 s against 16.7 s).",
     },
     {

@@ -25,8 +25,10 @@
 //   INFERNIX_TEST_ARTIFACT=model.infernix [INFERNIX_PREFILL_GROUP_SPEC=dflash2] [INFERNIX_PREFILL_GROUPS_CANDIDATE=0]
 //   [INFERNIX_PREFILL_GROUPS_OFF=1] infernix_qwen3_5_prefill_group_real_test
 
+#include "real_family.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <algorithm>
 #include <cmath>
@@ -256,14 +258,14 @@ void raw_scenario(const char* artifact) {
     std::vector<Tokens> prompts, readouts;
     std::vector<Run> alone;
     {
-        infernix::Engine engine(engine_options(artifact));
+        infernix::Engine engine = infernix::test::start_engine(engine_options(artifact));
         for (std::size_t i = 0; i < std::size(lengths); ++i) {
             prompts.push_back(synthetic(engine, lengths[i], static_cast<int>(i)));
             readouts.push_back(readout_tokens(prompts.back()));
             alone.push_back(collect(engine.generate(engine.prepare_tokens(prompts.back()), request(readouts.back(), false))));
         }
     }
-    infernix::Engine engine(engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(engine_options(artifact));
     std::vector<infernix::PreparedPrompt> prepared;
     for (const Tokens& p : prompts) { prepared.push_back(engine.prepare_tokens(p)); }
     std::uint64_t shared = 0;
@@ -282,7 +284,7 @@ void chat_scenario(const char* artifact) {
     std::vector<Run> alone, alone_next;
     {
         // The reference: the same submission, prefill groups off.
-        infernix::Engine engine(engine_options(artifact, true));
+        infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, true));
         std::vector<infernix::PreparedPrompt> prepared;
         for (std::size_t i = 0; i < kChats; ++i) {
             prepared.push_back(engine.prepare(chat(chat_text(i))));
@@ -300,7 +302,7 @@ void chat_scenario(const char* artifact) {
                 collect(engine.generate(engine.prepare(chat(chat_text(i), reply, second)), request(readouts[i], true))));
         }
     }
-    infernix::Engine engine(engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(engine_options(artifact));
     {
         std::string paths;
         for (const std::string& path : engine.load_summary().fast_paths) { paths += " " + path; }
@@ -330,7 +332,7 @@ void chat_scenario(const char* artifact) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(prefill_group) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = env("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr) {

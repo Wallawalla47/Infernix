@@ -80,15 +80,20 @@ private:
     friend class Engine;
 };
 
-// What a process keeps between the Engines it starts on one artifact, so a later start skips work an earlier one did:
+// What a process keeps between the Engines it starts, so a later start skips work an earlier one did:
 // Qwen3.8-Flash-Next's SSD expert tier, its page-locked RAM slots and the expert records they hold, and the CPU expert
 // team's settled rates. A later start on the host neither page-locks that memory again nor reads those records from
 // the artifact (in their place it reads only the records the slots do not hold), and a start of the same CPU
-// configuration takes those rates instead of measuring them; every other part of a start runs as without the host,
-// and an artifact of another architecture starts as without it. Engines on one host may run one after another or side by side: each
-// start takes what is idle, and an Engine gives its slots back when it ends. What the host keeps stays page-locked
-// until a start takes it, release() frees it or the host and every Engine that took from it are gone. The real-model
-// tests start their Engines on one host per process (docs/maintainer/engine-architecture.md, EngineHost).
+// configuration takes those rates instead of measuring them. Inkling 2, the Qwen3.5 family's resident models and
+// Qwen4: the last Engine's loaded model, its weights in device memory, which the next start of the same artifact whose
+// weights would be the same takes instead of reading and uploading them (Inkling 2 and Qwen3.5 bind their own --lora
+// and --ablate; a Qwen4 start plans as if the model were not kept and takes it when the plan places the experts as it
+// did; LoadSummary::weights_reused); a start of other weights frees it first, so the device holds one model. Every other
+// part of a start runs as without the host. Engines on one host may run one after another or side by side: each
+// start takes what is idle, and an Engine gives what it took back when it ends. What the host keeps stays allocated
+// until a start takes it, release() frees it or the host and every Engine that took from it are gone (Engine::plan
+// and an Engine not on the host read the free memory with it allocated: release it first). The real-model tests
+// start their Engines on one host per process (docs/maintainer/engine-architecture.md, EngineHost).
 class EngineHost {
 public:
     EngineHost();
@@ -98,7 +103,7 @@ public:
     EngineHost(const EngineHost&)            = delete;
     EngineHost& operator=(const EngineHost&) = delete;
 
-    // Frees what it keeps now (an Engine running on it keeps its slots, and gives them back when it ends).
+    // Frees what it keeps now (an Engine running on it keeps its slots and model, and gives them back when it ends).
     void release() noexcept;
     // Page-locked bytes it keeps now (none of an Engine's while it runs).
     [[nodiscard]] std::uint64_t kept_bytes() const noexcept;

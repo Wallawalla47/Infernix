@@ -71,10 +71,13 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
 
 // The fast paths registered for this configuration (docs/maintainer/model-quality.md 6.7): prompt-int8-scores on the default route
 // over INT8 KV (2026-12-02: paired mean KLD -1.3e-4 [-3.6e-4, +7.3e-5], 32K-context perplexity +0.015 % [-0.034, +0.065]; a 32K prompt
-// call -7 %). The 16-bit, 8-bit and Q8-weight routes and the lossless and reference routes register none.
+// call -7 %); expert-a4-residual-3 on the 16-bit route (--a16-activations without --q8-weights; 2026-12-08: paired mean KLD against
+// the A16 prompt experts -1.39e-4 [-2.26e-4, -5.8e-5], perplexity and same-top not distinguishable; prompt calls 17-22 % faster). The
+// 8-bit and Q8-weight routes and the lossless and reference routes register none.
 bool registered(const EngineOptions& options, FastPath path) {
-    return path == FastPath::PromptInt8Scores && options.kv_cache == KvCacheStorage::Int8Group64 && !options.lossless &&
-           !options.reference && !options.a8_activations && !options.expert_a16_activations && !options.q8_weights;
+    if (options.lossless || options.reference || options.a8_activations || options.q8_weights) { return false; }
+    if (path == FastPath::ExpertA4Residual3) { return options.expert_a16_activations; }
+    return path == FastPath::PromptInt8Scores && options.kv_cache == KvCacheStorage::Int8Group64 && !options.expert_a16_activations;
 }
 
 bool listed(const std::vector<FastPath>& paths, FastPath path) {
@@ -149,6 +152,7 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .tree_paths         = tree_paths(options),
             .shortlist_head    = options.speculative.proposal_head == ProposalHead::Optimized,
             .expert_a16        = options.expert_a16_activations,
+            .prompt_a4r3       = selects(options, FastPath::ExpertA4Residual3),
             .a8                = options.a8_activations,
             .prompt_pv16        = selects(options, FastPath::PromptPv16),
             .prompt_int8_scores = selects(options, FastPath::PromptInt8Scores),
@@ -347,27 +351,41 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     refuse_option(options.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB, "--prefill-split-workspace-mib",
                   "sizes the Qwen3.5 prompt-attention split; Inkling 2's prompt attention takes no split workspace");
     for (const FastPath path : options.fast_path_candidates) {
-        refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores, "--fast-path",
-                      "names a path of another model; Inkling 2's are prompt-pv16 and prompt-int8-scores (and its approximate "
-                      "routes --q8-weights and --a8-activations)");
+        refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores && path != FastPath::ExpertA4Residual3,
+                      "--fast-path",
+                      "names a path of another model; Inkling 2's are prompt-pv16, prompt-int8-scores and (with --a16-activations) "
+                      "expert-a4-residual-3 (and its approximate routes --q8-weights and --a8-activations)");
         if (path == FastPath::PromptInt8Scores && options.kv_cache != KvCacheStorage::Int8Group64) {
             throw std::invalid_argument("--fast-path prompt-int8-scores needs --kv-dtype int8: its scores read the pool's key codes");
+        }
+        if (path == FastPath::ExpertA4Residual3 && !options.expert_a16_activations) {
+            throw std::invalid_argument("--fast-path expert-a4-residual-3 is the 16-bit prompt experts' faster form: it needs "
+                                        "--a16-activations");
         }
         report(options, path == FastPath::PromptPv16
                             ? "Inkling 2: --fast-path prompt-pv16: prompts accumulate attention's P x V in FP16 over each 64-key unit "
                               "(changes the output; perplexity +0.06 % [+0.02, +0.11] at 32K contexts measured with it alone)"
-                            : "Inkling 2: --fast-path prompt-int8-scores: prompts compute full attention's scores on the INT8 KV pool's "
-                              "own key codes with the queries rounded to 8 bits (changes the output; no measurable quality change)");
+                        : path == FastPath::PromptInt8Scores
+                            ? "Inkling 2: --fast-path prompt-int8-scores: prompts compute full attention's scores on the INT8 KV pool's "
+                              "own key codes with the queries rounded to 8 bits (changes the output; no measurable quality change)"
+                            : "Inkling 2: --fast-path expert-a4-residual-3: the NVFP4 layers' prompt experts take their BF16 x and h "
+                              "as three 4-bit terms each (a value's error about 0.08 % rms, under BF16 rounding's 0.17 %) on the FP4 "
+                              "tensor cores instead of BF16 ones; the MXFP8 layers keep --a16-activations' W8A16 (changes the output)");
     }
     for (const FastPath path : options.fast_path_exclusions) {
         refuse_option(!options.fast_paths || !registered(options, path) || listed(options.fast_path_candidates, path), "--no-fast-path",
                       "leaves out a fast path this configuration registers; Inkling 2 registers prompt-int8-scores on the default route "
-                      "with --kv-dtype int8");
+                      "with --kv-dtype int8 and expert-a4-residual-3 with --a16-activations");
     }
     if (selects(options, FastPath::PromptInt8Scores) && !listed(options.fast_path_candidates, FastPath::PromptInt8Scores)) {
         report(options, "Inkling 2: prompt-int8-scores (registered for --kv-dtype int8): prompts compute full attention's scores on the "
                         "INT8 KV pool's own key codes with the queries rounded to 8 bits (no measurable quality change; --reproducible or "
                         "--no-fast-path prompt-int8-scores leave it out)");
+    }
+    if (selects(options, FastPath::ExpertA4Residual3) && !listed(options.fast_path_candidates, FastPath::ExpertA4Residual3)) {
+        report(options, "Inkling 2: expert-a4-residual-3 (registered for --a16-activations): the NVFP4 layers' prompt experts take "
+                        "their BF16 x and h as three 4-bit terms each on the FP4 tensor cores (KLD slightly below the BF16 A16 "
+                        "experts'; --reproducible or --no-fast-path expert-a4-residual-3 leave it out)");
     }
     refuse_option(options.expert_tail_skip != 0, "--expert-tail-skip", kResidentExperts);
     refuse_option(options.expert_ram_bytes.has_value(), "--expert-ram-mib", kResidentExperts);
@@ -396,16 +414,16 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                "--a16-activations runs with 16-bit activations: it excludes --a8-activations");
         options.q8_weights = true;
         report(options, "Inkling 2: --a8-activations: 8-bit activations (int8 codes with an FP32 scale per 32 values, as "
-                        "llama.cpp's Q8_1) in every call: the attention input and output projections and the head (on "
-                        "8-bit weights, --q8-weights) and the NVFP4 layers' routed experts (instead of the checkpoint's "
-                        "4-bit activations; two 4-bit terms a value in prompts); the MXFP8 experts keep their 8-bit arithmetic, the "
-                        "message gates and the router 16-bit activations, as Basalt runs them (approximate: changes the "
-                        "output)");
+                        "llama.cpp's Q8_1) in prompt calls: the attention input and output projections and the head (on "
+                        "8-bit weights, --q8-weights) and the NVFP4 layers' routed experts (two 4-bit terms a value "
+                        "instead of the checkpoint's 4-bit activations); the MXFP8 experts keep their 8-bit arithmetic, "
+                        "the message gates and the router 16-bit activations, as Basalt runs them. Decode and "
+                        "verification keep 16-bit activations, as by default (approximate: changes the output)");
     }
     if (options.expert_a16_activations) {
-        report(options, "Inkling 2: --a16-activations: the routed experts take 16-bit activations instead of the "
-                        "checkpoint's four-over-six NVFP4 and MXFP8 ones (changes the output; the default follows the "
-                        "trained arithmetic and is recommended)");
+        report(options, "Inkling 2: --a16-activations: the routed experts' prompt calls take 16-bit activations instead "
+                        "of the checkpoint's four-over-six NVFP4 and MXFP8 ones, as decode and verification do by "
+                        "default (changes the output; the default prompts follow the trained arithmetic)");
     }
     if (options.q8_weights && !options.fast_paths) {
         throw std::invalid_argument("--q8-weights is approximate; the reproducible route (--reproducible) refuses it");
@@ -716,7 +734,11 @@ Inkling2Instance::Inkling2Instance(std::unique_ptr<models::inkling2::Model> sour
     : model(std::move(source)), parameters(*model), frontend(model->resources(), frontend_options(*model, options)),
       capacity(options.max_context) {}
 
-Inkling2Instance::~Inkling2Instance() = default;
+Inkling2Instance::~Inkling2Instance() {
+    // The Program first (it reads the Model's weights until it ends), then the Model back to the host's shelf.
+    program.reset();
+    if (shelf && shelf_key && model) { shelf->keep(std::move(*shelf_key), std::move(model)); }
+}
 
 namespace {
 
@@ -748,20 +770,43 @@ std::optional<std::uint32_t> largest_context(const EngineOptions& options, const
 
 } // namespace
 
-ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned) {
+ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned,
+                                       const std::shared_ptr<ModelShelf>& shelf) {
     const auto start = std::chrono::steady_clock::now();
     const artifact::Reader reader(requested.artifact_path);
     if (!models::inkling2::is_inkling2(reader)) { throw std::invalid_argument("artifact is not Inkling2LoopForCausalLM"); }
     EngineOptions options    = requested; // --max-context auto resolves below
     models::LoadOptions load = models::load_options(options, models::Architecture::Inkling2Loop);
-    auto plan                = models::inkling2::plan_load(reader, load);
+    // A start on an EngineHost takes the Model the host kept for these weights (model_shelf.h), before the free memory
+    // is read (a kept Model of other weights is freed there), and binds its own --lora and --ablate to it. A start that
+    // fails before its instance holds the Model gives it back.
+    std::optional<ModelKey> key;
+    std::unique_ptr<models::inkling2::Model> kept;
+    if (shelf && planned == nullptr) {
+        key  = model_key(models::Architecture::Inkling2Loop, options, load, reader);
+        kept = shelf->take_inkling2(*key);
+    }
+    struct GiveBack {
+        const std::shared_ptr<ModelShelf>& shelf;
+        std::optional<ModelKey>& key;
+        std::unique_ptr<models::inkling2::Model>& model;
+        ~GiveBack() {
+            if (model && shelf && key) { shelf->keep(*key, std::move(model)); }
+        }
+    } give_back{shelf, key, kept};
+    if (kept) { models::inkling2::adopt_options(*kept, load); }
+    const bool reused = kept != nullptr;
+    std::optional<models::inkling2::LoadPlan> load_plan;
+    if (!reused) { load_plan.emplace(models::inkling2::plan_load(reader, load)); }
     const VramSnapshot vram  = open_vram_budget_source(device.device, options.vram_past_budget)->query();
     const std::uint64_t headroom =
         expert_offload::display_headroom(vram.display, false, options.vram_headroom_bytes);
     // --lora's factors and --ablate's direction, allocated with the Parameters after the free memory is read below.
-    const std::uint32_t lora_rank = plan.lora() != nullptr ? plan.lora()->padded_rank : 0;
-    const std::uint64_t adapter_bytes = (plan.lora() != nullptr ? plan.lora()->device_bytes(options.lossless) : 0) +
-                                        (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0);
+    const models::inkling2::LoraBinding* lora_binding = reused ? kept->lora() : load_plan->lora();
+    const models::AblateSidecarBinding* ablate_binding = reused ? kept->ablate() : load_plan->ablate();
+    const std::uint32_t lora_rank = lora_binding != nullptr ? lora_binding->padded_rank : 0;
+    const std::uint64_t adapter_bytes = (lora_binding != nullptr ? lora_binding->device_bytes(options.lossless) : 0) +
+                                        (ablate_binding != nullptr ? ablate_binding->device_bytes() : 0);
     // What the pool and --max-context auto size in, as the Qwen3.5 family's start reads it (kv_sizing_bytes): an
     // automatic capacity's headroom off free device memory and the budget margin off the OS budget, not stacked; less
     // the adapters, allocated with the Parameters. `retry`: the startup retry's extra headroom.
@@ -770,6 +815,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         return inkling2_kv_fit_bytes(s, automatic, headroom, retry, adapter_bytes);
     };
     if (planned != nullptr) {
+        const models::inkling2::LoadPlan& plan = *load_plan;
         // Engine::plan: the memory a start reads after its weights (their allocations in whole pages, and the kernel
         // images), so the largest context and the pool are the start's.
         const std::vector<std::uint64_t> allocations = plan.device_allocations();
@@ -838,10 +884,27 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     // template that does not parse still fails when the frontend is built, after the load).
     std::string template_override;
     if (!options.chat_template_path.empty()) { template_override = read_text(options.chat_template_path); }
-    const std::uint64_t pinned_bytes = plan.materialization().pinned_capacity_bytes;
+    const std::uint64_t pinned_bytes =
+        reused ? kept->storage_stats().pinned_bytes : load_plan->materialization().pinned_capacity_bytes;
     // The kernel images load beside the weights: the RAM plan above counted them as the process's growth.
     ops::KernelImagesLoad kernel_images(device.device);
-    auto model = models::inkling2::materialize_model(std::move(plan), device, &options.startup_observer);
+    std::unique_ptr<models::inkling2::Model> model;
+    if (reused) {
+        model = std::move(kept);
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Debug,
+                           "Inkling 2: weights kept on the EngineHost by an earlier Engine (%.1f GiB), not read again",
+                           static_cast<double>(model->device_weight_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    } else {
+        model = models::inkling2::materialize_model(std::move(*load_plan), device, &options.startup_observer);
+    }
+    struct GiveBackLoaded { // a Model loaded on the host goes to its shelf too if the start fails from here
+        const std::shared_ptr<ModelShelf>& shelf;
+        std::optional<ModelKey>& key;
+        std::unique_ptr<models::inkling2::Model>& model;
+        ~GiveBackLoaded() {
+            if (model && shelf && key) { shelf->keep(*key, std::move(model)); }
+        }
+    } give_back_loaded{shelf, key, model};
     device.synchronize();
     report_kernel_images(options, kernel_images.finish());
     const auto* vision_host = model->vision_host() ? &*model->vision_host() : nullptr;
@@ -925,6 +988,10 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     }
     EngineOptions resolved = options;
     auto instance          = std::make_unique<Inkling2Instance>(std::move(model), resolved);
+    if (key) {
+        instance->shelf     = shelf;
+        instance->shelf_key = key;
+    }
     // --lora / --ablate: what the start applied (the factors and the direction were allocated with the Parameters).
     if (const auto* lora = instance->model->lora()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
@@ -1036,12 +1103,18 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         instance->kv_capacity_resolution.automatic_headroom_bytes = static_cast<std::size_t>(pool_headroom);
     }
     // --prefix-cache-file: the Host tier restored from a file written for this artifact and these options (the KV
-    // format, the drafter, the 8-bit weights and 16-bit expert activations change what the cache holds).
+    // format, the drafter, the 8-bit weights and the experts' prompt activations change what the cache holds).
     LoadSummary::PrefixCacheRestore restore;
     if (program.prefix_cache && !options.context_cache.hybrid.persistent_file.empty()) {
         std::string signature = "inkling2";
         signature += ";q8=" + std::to_string(options.q8_weights ? 1 : 0);
-        signature += ";a16=" + std::to_string(options.expert_a16_activations ? 1 : 0);
+        // The experts' prompt arithmetic, and since 2026-12-05 decode and verification's A16 under every option (states
+        // saved before it, when decode followed the checkpoint, read as another configuration).
+        signature += options.a8_activations                                ? ";experts=a8"
+                     : options.expert_a16_activations && program.prompt_a4r3 ? ";experts=a4r3"
+                     : options.expert_a16_activations                        ? ";experts=a16"
+                                                                             : ";experts=checkpoint";
+        signature += ";decode_experts=a16";
         signature += ";vision=" + std::to_string(options.enable_vision ? 1 : 0);
         // The prompt attention's paths change the KV and state that prompts write.
         signature += ";prompt=" + std::to_string(program.prompt_pv16 ? 1 : 0) + std::to_string(program.prompt_int8_scores ? 1 : 0);
@@ -1084,10 +1157,12 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     summary.architecture         = std::string(models::architecture_name(models::Architecture::Inkling2Loop));
     summary.model_name           = instance->model->info().name;
     summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    // A start that took a kept Model read and uploaded nothing.
+    summary.weights_reused       = reused;
+    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds;
+    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes;
+    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes;
+    summary.peak_staging_bytes   = reused ? 0U : stats.peak_staging_bytes;
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul", "fp8_e4m3fn_g32_e8m0"};

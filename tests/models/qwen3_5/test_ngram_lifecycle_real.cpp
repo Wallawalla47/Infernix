@@ -1,5 +1,7 @@
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "speculative_page_boundary.h"
 
 #include <algorithm>
@@ -57,7 +59,7 @@ struct Sink : infernix::OutputSink {
 };
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(ngram_lifecycle) {
     const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
     if (!artifact || !*artifact) { artifact = std::getenv("INFERNIX_QWEN3_8_27B_DFLASH2_WEIGHTS"); }
     if (!artifact || !*artifact) { return 77; }
@@ -118,7 +120,7 @@ int main(int argc, char** argv) {
                 require(ngram_k == 0, "multi-slot regression must leave ngram disabled");
                 const bool canonical    = std::string(argv[9]) == "concurrency";
                 options.max_concurrency = 2;
-                infernix::Engine engine(options);
+                infernix::Engine engine = infernix::test::start_engine(options);
                 std::vector<std::vector<infernix::TokenId>> prompts, references;
                 std::vector<infernix::PromptInput> chat_prompts;
                 std::vector<std::string> reference_texts;
@@ -196,7 +198,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
             require(std::string(argv[9]) == "sanitizer-smoke", "unsupported fixture mode");
-            infernix::Engine engine(options);
+            infernix::Engine engine = infernix::test::start_engine(options);
             const auto prompt = engine.tokenize_text(
                 copy_prefill(source, "def transform_0(value):\n    offset = 17"));
             // One prefill-sampled token must leave room for every draft plus its bonus.
@@ -231,7 +233,7 @@ int main(int argc, char** argv) {
             auto control_options                                 = options;
             control_options.context_cache.hybrid.device_snapshot_slots     = 2;
             control_options.context_cache.host_capacity_bytes = 0;
-            infernix::Engine control(control_options);
+            infernix::Engine control = infernix::test::start_engine(control_options);
             auto control_prompt = control.tokenize_text(text);
             device_retained =
                 control.generate(control.prepare_tokens(control_prompt), request(256, true))
@@ -253,7 +255,7 @@ int main(int argc, char** argv) {
                       << " equals_fresh=" << (device_restored == control_fresh.generated_token_ids)
                       << std::endl;
         }
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         const auto prompt = engine.tokenize_text(text);
         require(prompt.size() > 2048 && prompt.size() + 512 < 4096,
                 "pressure fixture size invalid");
@@ -454,4 +456,5 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << std::endl;
         return 1;
     }
+    return 0;
 }

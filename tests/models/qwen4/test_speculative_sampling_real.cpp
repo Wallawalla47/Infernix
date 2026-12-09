@@ -28,18 +28,21 @@
 //                 restores the drafter's context ring: its tokens and drafted and accepted counts
 //                 equal a cold run's.
 //
-//   infernix_qwen4_speculative_sampling_real_test [--greedy-only] [--trials N] [--tokens G]
-//                                                     [--concurrency C]
+//   infernix_qwen4_real_cases speculative_sampling [--greedy-only] [--trials N] [--tokens G]
+//                                                      [--concurrency C]
 //
-// N = 2000, G = 8, C = 8 by default. Each request has its own seed, so batching does not change an
+// N = 1000, G = 8, C = 8 by default: the power checks keep a wide margin there (2026-12-02 release run on
+// QAD Dense8: plain T 0.8's least p 9e-36 at 2,000 requests and 8.5e-16 at 1,000, against 1.1e-4), and every
+// arm costs time in proportion to N. Each request has its own seed, so batching does not change an
 // arm's distribution, but only one-row rounds (two-row with a pairs fast path) draft: rounds of more
 // rows decode plain. So the plain arms run C in flight and each speculative arm runs on the lanes its
 // rounds draft with, and must draft at least one token per request on average. Each section prints
 // its time.
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -495,7 +498,7 @@ int dflash2(const Setup& setup, const Reference& ref, bool greedy_only, std::uin
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(speculative_sampling) {
     // Unbuffered, so the sections printed so far survive a CUDA_CHECK abort (an exit without flushing stdout).
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
@@ -507,7 +510,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     bool greedy_only     = false;
-    std::uint32_t trials = 2000, tokens = 8, concurrency = 8;
+    std::uint32_t trials = 1000, tokens = 8, concurrency = 8;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--greedy-only") { greedy_only = true; }

@@ -19,9 +19,11 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram]
 //   [INFERNIX_QWEN4_DFLASH2=out.dflash2.ninfer] infernix_qwen4_expert_fault_real_test
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "runtime/expert_offload/expert_offload.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <cstdint>
@@ -178,7 +180,11 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(expert_fault) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        infernix::runtime::expert_offload::testing::set_expert_fault(0);
+    });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

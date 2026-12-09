@@ -7,7 +7,8 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_media_reask_real_test
 
-#include "engine_host.h"
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <cstdint>
@@ -63,7 +64,7 @@ int check(bool ok, const std::string& what) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(media_reask) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

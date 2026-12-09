@@ -131,7 +131,7 @@ std::size_t a8_column_words() {
 
 template <class Add>
 void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capacity, bool features,
-                  moe::ExpertActivation activation, bool a8, ik::KvCodec window, ForwardBuffers& b, std::uint8_t*& moe_base,
+                  moe::ExpertActivation activation, bool a8, ik::KvCodec window, ForwardBuffers& b, std::uint8_t*& moe_base, std::uint8_t*& moe_decode_base,
                   std::uint8_t*& attention_base, std::uint8_t*& guess_base, Add&& add) {
     const std::size_t T = static_cast<std::size_t>(capacity);
     const std::size_t V = c.vocab_size, rank = c.loop.message_rank, lanes = static_cast<std::size_t>(max_lanes);
@@ -157,15 +157,17 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     add(b.q, T * kQ * 2), add(b.r, T * kR * 2), add(b.gate, T * kQ * 2), add(b.k, T * kKv * 2);
     add(b.v, T * kKv * 2), add(b.sink, T * ik::kHeads * 2), add(b.key_taps, T * kTaps * 2);
     add(b.value_taps, T * kTaps * 2), add(b.attention, T * kQ * 2), add(b.o, row16), add(b.xm, row16);
-    const bool a16 = activation == moe::ExpertActivation::A16;
-    const bool a8x = activation == moe::ExpertActivation::A8;
-    // The experts' rows: the checkpoint's at any width, A16's limb rows and A8's rows in decode and verify calls alone (a prompt call's
-    // NVFP4 experts take the BF16 x under A16 and A8 (A8's two-term rows are made from it), and A16's MXFP8 experts in every call).
-    const std::size_t checkpoint_row = static_cast<std::size_t>(std::max(
-        moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH), moe::row_bytes(moe::ExpertFormat::Mxfp8, kH)));
-    const std::size_t narrow_row = a16 ? moe::kA16XRowBytes : a8x ? moe::kA8XRowBytes : 0;
-    add(b.rows, std::max(a16 ? 0 : T * checkpoint_row, std::size_t{kMaxForwardColumns} * narrow_row));
-    add(b.amax, T * 4), add(b.emax, T * 4), add(b.experts, T * moe::kTopK * kH * 2);
+    // The experts' rows: a prompt call's checkpoint rows, at any width: every layer's under the checkpoint's activations,
+    // the MXFP8 layers' under A8 (they keep their W8A8). Every other call's experts take the BF16 x: A16 in decode and
+    // verify calls and under --a16-activations, A8's and A4R3's NVFP4 prompt experts (their term rows are made from it),
+    // and A4R3's MXFP8 ones (A16's W8A16).
+    const std::size_t checkpoint_row = static_cast<std::size_t>(
+        activation == moe::ExpertActivation::Checkpoint
+            ? std::max(moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH), moe::row_bytes(moe::ExpertFormat::Mxfp8, kH))
+        : activation == moe::ExpertActivation::A8 ? moe::row_bytes(moe::ExpertFormat::Mxfp8, kH)
+                                                  : 0);
+    add(b.rows, checkpoint_row > 0 ? T * checkpoint_row : 16); // decode and verify calls run A16 (the BF16 x)
+    add(b.amax, T * 4), add(b.experts, T * moe::kTopK * kH * 2);
     // The message mixes: a narrow call's rows, a wide call's scales (gate_exit recomputes the mixes).
     const std::size_t narrow = std::min<std::size_t>(T, ik::kNarrowColumns);
     add(b.mixed, 3 * T * kH * 4), add(b.message, 3 * narrow * kH * 4), add(b.message_scales, 3 * T * 4 * 4);
@@ -176,6 +178,12 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     if (features) { add(b.features, 4 * row16); }
     add(moe_base, moe::workspace_bytes(static_cast<std::int32_t>(c.experts), static_cast<std::int32_t>(c.intermediate),
                                        capacity, activation));
+    // Decode and verify calls' A16 workspace (ForwardBuffers::moe_decode), its own unless prompts run A16 too.
+    add(moe_decode_base, activation == moe::ExpertActivation::A16
+                             ? 0
+                             : moe::workspace_bytes(static_cast<std::int32_t>(c.experts),
+                                                    static_cast<std::int32_t>(c.intermediate), kMaxForwardColumns,
+                                                    moe::ExpertActivation::A16));
     add(attention_base, ik::attention_workspace_bytes(capacity));
     // The expert prefetch's: guessing calls' MLP inputs a visit, guesses, the last verification call's records, the
     // guesses' router workspace.
@@ -191,9 +199,9 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
 std::size_t Forward::device_bytes(const TextConfig& config, std::int32_t max_lanes, std::int32_t capacity, bool features,
                                   moe::ExpertActivation activation, bool a8, ik::KvCodec window_codec) {
     ForwardBuffers b;
-    std::uint8_t *moe_base = nullptr, *attention_base = nullptr, *guess_base = nullptr;
+    std::uint8_t *moe_base = nullptr, *moe_decode_base = nullptr, *attention_base = nullptr, *guess_base = nullptr;
     std::size_t at = 0;
-    walk_buffers(config, max_lanes, capacity, features, activation, a8, window_codec, b, moe_base, attention_base, guess_base,
+    walk_buffers(config, max_lanes, capacity, features, activation, a8, window_codec, b, moe_base, moe_decode_base, attention_base, guess_base,
                  [&](auto*&, std::size_t bytes) { at = align(at + bytes); });
     return at;
 }
@@ -252,9 +260,10 @@ Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int3
     std::size_t at = 0;
     std::vector<std::pair<void**, std::size_t>> slots;
     std::uint8_t* moe_base       = nullptr;
+    std::uint8_t* moe_decode_base = nullptr;
     std::uint8_t* attention_base = nullptr;
     std::uint8_t* guess_base     = nullptr;
-    walk_buffers(c_, max_lanes, capacity, p_.dspark.has_value() || p_.dflash2.has_value(), activation, a8, window_codec, b_, moe_base, attention_base, guess_base,
+    walk_buffers(c_, max_lanes, capacity, p_.dspark.has_value() || p_.dflash2.has_value(), activation, a8, window_codec, b_, moe_base, moe_decode_base, attention_base, guess_base,
                  [&](auto*& pointer, std::size_t bytes) {
         slots.emplace_back(reinterpret_cast<void**>(&pointer), at);
         at = align(at + bytes);
@@ -266,6 +275,12 @@ Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int3
     b_.moe          = moe::carve_workspace(moe_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), capacity, activation);
     moe::moe_fill_swiglu_tables(b_.moe, nullptr);
+    b_.moe_decode = activation == moe::ExpertActivation::A16
+                        ? b_.moe
+                        : moe::carve_workspace(moe_decode_base, static_cast<std::int32_t>(c_.experts),
+                                               static_cast<std::int32_t>(c_.intermediate), kMaxForwardColumns,
+                                               moe::ExpertActivation::A16);
+    if (activation != moe::ExpertActivation::A16) { moe::moe_fill_swiglu_tables(b_.moe_decode, nullptr); }
     b_.attention_ws = ik::carve_attention_workspace(attention_base, capacity);
     b_.guess        = moe::carve_workspace(guess_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), kGuessColumns);
@@ -313,8 +328,8 @@ std::vector<std::int32_t> Forward::layout_call(const CallPlan& call) {
         call.position.size() != call.tokens.size()) {
         throw std::invalid_argument("inkling2 forward: a call of 1..capacity columns over the forward's lanes");
     }
-    if (!call.prompt && activation_ != moe::ExpertActivation::Checkpoint && T > kMaxForwardColumns) { // its experts' rows
-        throw std::invalid_argument("inkling2 forward: a decode or verify call takes at most 128 columns under A16 and A8");
+    if (!call.prompt && T > kMaxForwardColumns) { // its experts' A16 rows
+        throw std::invalid_argument("inkling2 forward: a decode or verify call takes at most 128 columns");
     }
     std::vector<CallLane> lanes;
     std::vector<std::int32_t> starts(static_cast<std::size_t>(B), -1);
@@ -587,6 +602,7 @@ std::uint16_t* Forward::tail_out(std::uint32_t visit) const {
 
 void Forward::clear_moe_counters(cudaStream_t stream) const {
     moe::moe_clear_counters(b_.moe, stream);
+    if (activation_ != moe::ExpertActivation::A16) { moe::moe_clear_counters(b_.moe_decode, stream); }
     moe::moe_clear_counters(b_.guess, stream);
 }
 
@@ -618,6 +634,10 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     const VisitState& vs      = layout_.visits.at(v);
     const bool messages       = op.messages && pass > 0;
     const std::int32_t T      = columns_;
+    // --a8-activations' 8-bit projection inputs and the experts' activation are a prompt call's; decode and verify
+    // calls run 16-bit projections and A16 experts (owner, 2026-12-05).
+    const bool a8                    = a8_ && prompt_;
+    const moe::ExpertActivation call = prompt_ ? activation_ : moe::ExpertActivation::A16;
     // A wide call's message mixes are recomputed by gate_exit from their scales and sources.
     const bool wide_messages  = messages && T > ik::kNarrowColumns;
     // A wide sliding visit's gates: their shared x half is written once (projections' halved inputs; BF16 down weights, no --lora term on them).
@@ -689,7 +709,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     // a8: K2's 8-bit inputs written beside its BF16 inputs (by the entry, or the gates in a message visit).
     const std::int32_t k2_words = ik::projection_a8_column_words(kH);
     const auto k2_x8 = [&](int i) { return b_.x8 + static_cast<std::size_t>(i) * k2_words * T; };
-    if (a8_ && !messages) {
+    if (a8 && !messages) {
         e.x8_stride = k2_words;
         for (int i = 0; i < 3; ++i) { e.x8[i] = e.x[i] != nullptr ? k2_x8(i) : nullptr; }
     }
@@ -739,7 +759,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         pass_messages(g);
         g.fg       = b_.fg;
         for (int k = 0; k < 3; ++k) { g.norms[k] = op.norms[k], g.x[k] = b_.x[k]; }
-        if (a8_) {
+        if (a8) {
             g.x8_stride = k2_words;
             for (int k = 0; k < 3; ++k) { g.x8[k] = k2_x8(k); }
         }
@@ -767,7 +787,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         add_segment(k2, a.key_taps, 1, b_.key_taps);
         add_segment(k2, a.value_taps, 2, b_.value_taps);
     }
-    if (a8_) { // the inputs' codes, written by their producers (aliased inputs share the first one's)
+    if (a8) { // the inputs' codes, written by their producers (aliased inputs share the first one's)
         for (int i = 0; i < 3; ++i) { k2.x8[i] = k2_x8(i); }
         k2.x8_encoded = true;
     }
@@ -835,10 +855,6 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     at.out = b_.attention;
     at.pv16        = prompt_ && prompt_pv16_;
     at.int8_scores = prompt_ && prompt_int8_scores_;
-    if (a8_ && !prompt_) { // the decode route's attention writes W_o's 8-bit inputs (over K2's, read by now)
-        at.out8        = b_.x8;
-        at.out8_stride = ik::projection_a8_column_words(kQ);
-    }
     // The decode route's prologue inside attention's launch, for one lane of at most 4 columns (2026-11-21, against the
     // prologue kernel: the decode round at 4K -0.44 % at one column, -0.17 % at two, -0.09 % at four, +0.25 % at eight;
     // infernix_bench C = 4 -0.8 %, C = 8 -1.3 %). Padding columns need the prologue's zeros, and a lane in two groups
@@ -862,29 +878,22 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     wo.k       = kQ;
     wo.x[0]    = b_.attention;
     add_segment(wo, a.output, 0, b_.o);
-    if (a8_) {
-        wo.x8[0]      = b_.x8;
-        wo.x8_encoded = !prompt_; // attention() wrote them; a prompt call encodes them here (the same bits)
-    }
+    if (a8) { wo.x8[0] = b_.x8; } // encoded here
     const bool lora_wo = lora_ && lora_->fold_output(layer, wo);
     project_fused(prompt_, wo, stream);
     mark("w_o");
     if (lora_) { lora_->attention_output(layer, T, b_.attention, b_.o, prompt_, lora_wo, stream); }
-    // The experts' x: the checkpoint's rows, or under A16 an MXFP8 layer's BF16 x alone, or on an NVFP4 layer under A16 and
-    // A8 the BF16 x in prompt calls and in decode and verify calls its limb rows (A16) or A8 rows, written by the entry from
-    // the BF16 x.
-    const bool a16   = activation_ == moe::ExpertActivation::A16;
-    const bool nvfp4 = op.format == moe::ExpertFormat::Nvfp4FourOverSix;
-    const bool a8x   = activation_ == moe::ExpertActivation::A8 && nvfp4;
-    const bool x16   = (a16 && !nvfp4) || ((a16 || a8x) && prompt_); // the BF16 x alone
-    const ik::ExpertRows rows = x16   ? ik::ExpertRows{op.format, nullptr, nullptr, nullptr}
-                              : a8x   ? ik::ExpertRows{op.format, b_.rows, nullptr, nullptr, true}
-                              : a16   ? ik::ExpertRows{op.format, b_.rows, nullptr, b_.emax}
-                                      : ik::ExpertRows{op.format, b_.rows, b_.amax};
-    moe::Activations experts_x{x16 ? nullptr : b_.rows, a8x ? nullptr : b_.amax, T};
-    if (a16 || a8x) {
-        experts_x.activation = activation_;
-        experts_x.emax       = a16 && !x16 ? b_.emax : nullptr;
+    // The experts' x: a checkpoint-activation prompt call's rows, or the BF16 x alone (A16 in every decode and verify
+    // call; A8 and A4R3 prompt calls, whose term rows the experts make from it). A4R3's MXFP8 layers run A16's W8A16.
+    const bool nvfp4                       = op.format == moe::ExpertFormat::Nvfp4FourOverSix;
+    const moe::ExpertActivation layer_call = call == moe::ExpertActivation::A4R3 && !nvfp4 ? moe::ExpertActivation::A16 : call;
+    const bool a16                         = layer_call == moe::ExpertActivation::A16;
+    const bool a8x                         = layer_call == moe::ExpertActivation::A8 && nvfp4;
+    const bool x16                         = a16 || a8x || layer_call == moe::ExpertActivation::A4R3; // the BF16 x alone
+    const ik::ExpertRows rows = x16 ? ik::ExpertRows{op.format, nullptr, nullptr} : ik::ExpertRows{op.format, b_.rows, b_.amax};
+    moe::Activations experts_x{x16 ? nullptr : b_.rows, x16 ? nullptr : b_.amax, T};
+    if (x16) {
+        experts_x.activation = layer_call;
         experts_x.x16        = xm;
     }
     ik::MlpEntryArgs m;
@@ -985,13 +994,14 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
             moe::moe_experts_prompt(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
         }
     } else if (T == 1 && moe::moe_single_supported(op.bank.format, experts_x.activation)) {
-        // One column: the router and the experts in one launch (the same bits).
-        moe::moe_single(xm, experts_x, op.router, op.router_bias, c_.route_scale, op.bank, b_.moe, b_.experts, stream);
+        // One column: the router and the experts in one launch (the same bits), on the decode calls' A16 workspace.
+        moe::moe_single(xm, experts_x, op.router, op.router_bias, c_.route_scale, op.bank, b_.moe_decode, b_.experts,
+                        stream);
     } else {
-        moe::moe_route(xm, T, op.router, op.router_bias, op.bank.experts, kH, c_.route_scale, b_.moe, stream,
+        moe::moe_route(xm, T, op.router, op.router_bias, op.bank.experts, kH, c_.route_scale, b_.moe_decode, stream,
                        reading ? b_.expert_record + static_cast<std::size_t>(v) * moe::kTopK : nullptr);
         mark("router");
-        moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        moe::moe_experts(experts_x, moe::routed_routing(b_.moe_decode), op.bank, b_.moe_decode, b_.experts, stream);
     }
     mark("experts");
 }
@@ -1047,7 +1057,7 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
         h.x[0]     = x;
         h.fp32_out = true;
         add_segment(h, p_.head, 0, b_.logits);
-        if (a8_) { // 8-bit inputs (the head's rows are Q8 under a8)
+        if (a8_ && prompt_) { // a prompt call's 8-bit inputs (the head's rows are Q8 under a8); decode keeps 16-bit ones
             h.x8[0] = b_.x8;
             ik::projections_mma(h, stream);
         } else {

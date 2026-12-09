@@ -1,6 +1,8 @@
+#include "real_family.h"
 #include "models/qwen3_5/proposal_head.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "graph_prepare_probe.h"
 #include "real_test_artifact.h"
 
@@ -72,7 +74,7 @@ std::vector<std::uint8_t> gradient_ppm() {
 int verify_loaded_product(const infernix::Engine& engine, bool graphs_prepared) {
     const infernix::LoadSummary load = engine.load_summary();
     if (load.architecture != "Qwen3_5MoeForCausalLM" || load.model_name.empty() ||
-        load.host_to_device_bytes == 0 || load.artifact_bytes_read < load.host_to_device_bytes) {
+        (!load.weights_reused && (load.host_to_device_bytes == 0 || load.artifact_bytes_read < load.host_to_device_bytes))) {
         std::cerr << "35B Engine construction has an invalid load summary: target="
                   << load.architecture << " weights=" << load.prefill_signature << '\n';
         return 1;
@@ -232,7 +234,7 @@ int exercise_vision(infernix::Engine& engine) {
 }
 
 int exercise_maximum_configuration(const char* artifact) {
-    infernix::Engine engine(maximum_engine_options(artifact));
+    infernix::Engine engine = infernix::test::start_engine(maximum_engine_options(artifact));
     const infernix::MemorySummary memory = engine.memory_summary();
     const auto* vision = memory.vision_workspace ? &*memory.vision_workspace : nullptr;
     if (memory.max_context != 262144 || memory.kv_cache != infernix::KvCacheStorage::Int8Group64 ||
@@ -342,7 +344,7 @@ int exercise_maximum_configuration(const char* artifact) {
 
 // `offloaded` runs the 122B-A10B's entry (INFERNIX_TEST_OFFLOADED_ARTIFACT); without it the resident MoE
 // artifact's (INFERNIX_TEST_MOE_ARTIFACT, the 35B-A3B).
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(moe) {
     const bool offloaded = argc > 1 && std::string(argv[1]) == "offloaded";
     const char* artifact = infernix::test::real_test_artifact(offloaded ? infernix::test::kOffloadedArtifactVariable
                                                                         : infernix::test::kMoeArtifactVariable);
@@ -351,7 +353,7 @@ int main(int argc, char** argv) {
     try {
         {
             const infernix::test::GraphPrepareProbe graphs;
-            infernix::Engine engine(graphs.attached(engine_options(artifact)));
+            infernix::Engine engine = infernix::test::start_engine(graphs.attached(engine_options(artifact)));
             if (const int result = verify_loaded_product(engine, graphs.prepared()); result != 0) { return result; }
             if (const int result = exercise_text_mtp_and_prefix(engine); result != 0) { return result; }
             if (const int result = exercise_vision(engine); result != 0) { return result; }

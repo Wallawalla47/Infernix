@@ -110,6 +110,35 @@ std::span<const WeightUse> LoadPlan::uses(WeightId id) const {
     return impl_->pending.at(id.index).uses;
 }
 
+namespace {
+
+// Infernix applies LoRA adapters to the dense models' text projections only.
+void refuse_moe_lora(const TextConfig& text, const LoadOptions& options) {
+    if (!options.lora.empty() && !std::holds_alternative<DenseConfig>(text.ffn)) {
+        throw artifact::ArtifactError("LoRA adapter " + options.lora.string() +
+                                      " is refused: this artifact's MLPs are mixtures of experts, and Infernix "
+                                      "applies LoRA adapters to the dense Qwen3.5-family models (the 27B) and "
+                                      "Inkling 2 only");
+    }
+}
+
+} // namespace
+
+void adopt_options(Model& model, const LoadOptions& options) {
+    if (!options.loop_adapter.empty() || model.loop_) {
+        throw std::logic_error("a Model with a loop adapter is not kept between Engines");
+    }
+    refuse_moe_lora(model.config_.text, options);
+    model.lora_.reset();
+    model.ablate_.reset();
+    if (!options.lora.empty()) { model.lora_ = bind_lora(options.lora, model.config_.text); }
+    if (!options.ablate.empty()) {
+        model.ablate_ = bind_ablate(options.ablate, static_cast<std::uint32_t>(model.config_.text.num_hidden_layers),
+                                    static_cast<std::uint32_t>(model.config_.text.hidden_size));
+    }
+    model.options_ = options;
+}
+
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
@@ -267,12 +296,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             compute_vision_overlay_layout(out->weights, out->pending, out->materialization);
     }
     // A LoRA adapter adapts a dense model's text projections, alone or beside a loop adapter.
-    if (!options.lora.empty() && !std::holds_alternative<DenseConfig>(out->config.text.ffn)) {
-        throw artifact::ArtifactError("LoRA adapter " + options.lora.string() +
-                                      " is refused: this artifact's MLPs are mixtures of experts, and Infernix "
-                                      "applies LoRA adapters to the dense Qwen3.5-family models (the 27B) and "
-                                      "Inkling 2 only");
-    }
+    refuse_moe_lora(out->config.text, options);
     if (!options.loop_adapter.empty()) {
         // The loop adapter (docs/looped-qwen.md): the layers above stay bound as stored; from here on the text
         // configuration's layers are the visits, each with its own KV or Gated DeltaNet state, and its low-rank

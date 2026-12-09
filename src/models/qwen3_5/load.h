@@ -53,6 +53,11 @@ private:
     friend std::unique_ptr<Model> plan_model(LoadPlan&&);
 };
 
+// A resident Model an EngineHost kept (runtime/engine/model_shelf.h; no loop adapter), taken by a start that loads the
+// same weights with `options`: its --lora adapter and --ablate sidecar are read again from options' files (host data;
+// null without one), and its options are `options`. A LoRA adapter on a mixture-of-experts model is refused, as at load.
+void adopt_options(Model& model, const LoadOptions& options);
+
 [[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {});
 [[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                        const StartupObserver* observer = nullptr);

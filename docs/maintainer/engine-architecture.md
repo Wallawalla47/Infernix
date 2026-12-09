@@ -198,8 +198,25 @@ workers, CPUs, arithmetic, records): a later start of the same configuration tak
 settling them again. Everything else (the Model, the RAM plan, the VRAM expert cache and its warm
 start, KV, prefix cache, the link and volume probes, graphs) is established per start as without
 the host. On Dense8 a start spends about 7 s page-locking those slots, 11 s reading 51 GiB of
-records and 4-8 s settling the CPU rates, of about 30-34 s. Qwen3.5-family artifacts start as
-without a host.
+records and 4-8 s settling the CPU rates, of about 30-34 s.
+For Inkling 2, the Qwen3.5 family's resident models (no offloaded experts, vision ladder, loop
+adapter or MTP expert pool) and Qwen4 (no loop adapter) the host keeps the last Engine's immutable
+Model, its weights in device memory (`runtime/engine/model_shelf.h`): the instance gives it back
+when it ends, after its Program, and the next start whose key matches (architecture, device, every
+file of the artifact and its companions' files by path, size and modification time, and the load
+options that change the device weights: `models::LoadOptions`, on Inkling and Qwen3.5 without
+`--lora` and `--ablate`, and on Inkling without the purpose when no drafter is bound) takes it
+instead of reading and uploading the artifact (about 3 s of an 18-21 GiB model). An Inkling or
+Qwen3.5 start reads its own adapter and sidecar into the Model (host data; their device factors are
+the Parameters' own); a Qwen4 Model holds its sidecar, so `--ablate` stays in its key. Each start
+builds its own Parameters, Program and frontend; its `LoadSummary` reports `weights_reused` and no
+bytes read or uploaded. A Qwen4 start decides the experts' placement (`stream_experts`, the SSD
+tier) from the free memory, so it plans with a kept Model of its key but for that placement counted
+as free (its device weights, host objects and page-locked bytes, `ModelShelf::peek_qwen4`) and
+takes it only when the plan chose the same placement: its RAM plan and expert cache are a fresh
+start's. Any start on the host whose key differs, or of another architecture, frees the kept Model
+before it reads the device's free memory, so the device holds one model; Engine::plan and an Engine
+not on the host read the free memory with a kept Model allocated (`EngineHost::release` first).
 
 Model code maintains the finite call forms, cross-Op fusion and phase relationships. For example, when
 Q/K are one Q4 parent and gate/V are one Q5 parent, the Attention projection uses two weight

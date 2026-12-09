@@ -19,10 +19,11 @@
 // INFERNIX_QWEN4_NGRAM names its n-gram volume (default <artifact>.ngram), INFERNIX_QWEN4_KV the KV storage (default
 // int8), INFERNIX_QWEN4_DFLASH2 the DFlash2 drafter ("bundled": the artifact's own; its arms skip without it).
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -231,7 +232,7 @@ int compare(const ArmOptions& options, const Arm& arm, const Arm& reference, boo
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(thinking_budget) {
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");

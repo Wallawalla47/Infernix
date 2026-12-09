@@ -14,8 +14,10 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer infernix_qwen4_finish_beside_binding_real_test
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "models/qwen4/program/prefix/test_taps.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <atomic>
@@ -152,7 +154,11 @@ std::vector<infernix::TokenId> next_turn(std::vector<infernix::TokenId> prompt, 
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(finish_beside_binding) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        infernix::models::qwen4::testing::set_binding_hold(std::chrono::milliseconds(0));
+    });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

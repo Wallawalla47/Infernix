@@ -45,6 +45,7 @@ namespace {
 
 constexpr int H = ik::kHidden, K = moe::kTopK, R = ik::kRingPositions;
 constexpr int kLanes = 3;
+constexpr int kA8Row = H + H / 8; // an A8 row of K = H (a8_encode_columns' column: 2,304 codes, 72 FP32 scales)
 int g_failures = 0;
 
 void check(bool ok, const char* what) {
@@ -283,28 +284,11 @@ void conv_host(const std::vector<std::uint16_t>& taps, const std::vector<std::ve
 
 // ---------------------------------------------------------------------------- the experts' rows (host)
 
-// The A16 limb row of a BF16 row (--a16-activations' encoding, Flash-Next design §16.2.1): the exponent
-// canon::a16_column_exponent, X_j = a16_value, per 64-element tile 64 H1 = X >> 14, 64 L1 = (X >> 3) & 255 and
-// 64 H0 | L0 << 4 bytes.
-std::vector<std::uint8_t> limbs_host(const std::uint16_t* x, std::int32_t* emax_out) {
-    std::vector<std::uint8_t> row(moe::kA16XRowBytes, 0);
-    const int e = canon::a16_column_exponent(x, H);
-    *emax_out   = e;
-    for (int j = 0; j < H; ++j) {
-        const std::int32_t v = e == canon::kA16NonFinite ? 0 : canon::a16_value(x[j], e);
-        std::uint8_t* at     = row.data() + (j / 64) * 192 + j % 64;
-        at[0]                = static_cast<std::uint8_t>(v >> 14);
-        at[64]               = static_cast<std::uint8_t>((v >> 3) & 255);
-        at[128]              = static_cast<std::uint8_t>(((v >> 11) & 7) | ((v & 7) << 4));
-    }
-    return row;
-}
-
 // The A8 row of a BF16 row (--a8-activations: ops/ggml/ggml_a8.h's codec by its definition): per 32-slice the scale of
 // its largest magnitude and the codes, 2,304 codes then 72 FP32 scales.
 std::vector<std::uint8_t> a8_host(const std::uint16_t* x) {
     namespace a8 = infernix::ggml::a8;
-    std::vector<std::uint8_t> row(moe::kA8XRowBytes, 0);
+    std::vector<std::uint8_t> row(kA8Row, 0);
     for (int s = 0; s < H / 32; ++s) {
         unsigned key = 0;
         for (int j = 0; j < 32; ++j) { key = std::max(key, static_cast<unsigned>(x[32 * s + j] & 0x7FFFU)); }
@@ -499,9 +483,9 @@ EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns&
     }
     std::uint8_t* d_x8[3] = {};
     if (!cfg.messages) { // the x outputs' A8 rows beside them
-        a.x8_stride = moe::kA8XRowBytes / 4;
+        a.x8_stride = kA8Row / 4;
         for (int i = 0; i < 3; ++i) {
-            d_x8[i] = dalloc<std::uint8_t>(static_cast<std::size_t>(T) * moe::kA8XRowBytes);
+            d_x8[i] = dalloc<std::uint8_t>(static_cast<std::size_t>(T) * kA8Row);
             a.x8[i] = reinterpret_cast<std::int32_t*>(d_x8[i]);
         }
     }
@@ -512,7 +496,7 @@ EntryResult run_entry(const EntryConfig& cfg, const EntryData& d, const Columns&
     for (int i = 0; i < 3; ++i) { r.x[i] = download(d_x[i], static_cast<std::size_t>(T) * H); }
     for (int i = 0; i < 3; ++i) {
         if (d_x8[i] != nullptr) {
-            r.x8[i] = download(d_x8[i], static_cast<std::size_t>(T) * moe::kA8XRowBytes);
+            r.x8[i] = download(d_x8[i], static_cast<std::size_t>(T) * kA8Row);
             cudaFree(d_x8[i]);
         }
     }
@@ -689,7 +673,7 @@ void entry_case(const EntryConfig& cfg, std::uint32_t seed) {
         for (int i = 0; i < 3; ++i) {
             for (int t = 0; t < T; ++t) {
                 const auto q = a8_host(got.x[i].data() + std::size_t(t) * H);
-                exact(a8t, got.x8[i].data() + std::size_t(t) * moe::kA8XRowBytes, q.data(), q.size());
+                exact(a8t, got.x8[i].data() + std::size_t(t) * kA8Row, q.data(), q.size());
             }
         }
         a8t.report();
@@ -787,8 +771,6 @@ struct MlpConfig {
     int blocks;
     bool messages;
     moe::ExpertFormat format;
-    bool a16 = false; // the experts' rows as A16 limb rows and exponents
-    bool a8  = false; // the experts' rows as A8 rows
 };
 
 void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
@@ -805,8 +787,7 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
     const auto ms0 = rng.bf16(static_cast<std::size_t>(T) * H, 1.5F), ms1 = rng.bf16(static_cast<std::size_t>(T) * H, 1.5F);
     const HostRing ring0 = rng.bf16(static_cast<std::size_t>(kLanes) * R * H, 0.5F);
 
-    const int rb = cfg.a16 ? moe::kA16XRowBytes : cfg.a8 ? moe::kA8XRowBytes : moe::row_bytes(cfg.format, H);
-    auto* d_emax = dalloc<std::int32_t>(T);
+    const int rb = moe::row_bytes(cfg.format, H);
     DeviceMap map(call);
     auto* d_o = upload(o);
     auto* d_conv = upload(conv);
@@ -849,9 +830,7 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
     } else {
         a.norm = d_norm;
         a.x    = d_x;
-        a.rows = cfg.a16  ? ik::ExpertRows{cfg.format, d_rows, nullptr, d_emax}
-                 : cfg.a8 ? ik::ExpertRows{cfg.format, d_rows, nullptr, nullptr, true}
-                          : ik::ExpertRows{cfg.format, d_rows, d_amax};
+        a.rows = ik::ExpertRows{cfg.format, d_rows, d_amax};
     }
     ik::mlp_entry(a, nullptr);
     cuda_check(cudaDeviceSynchronize(), "mlp_entry");
@@ -859,7 +838,6 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
     const auto x = download(d_x, static_cast<std::size_t>(T) * H);
     const auto rows = download(d_rows, static_cast<std::size_t>(T) * rb);
     const auto amax = download(d_amax, T);
-    const auto emax = download(d_emax, T);
     const auto mixed = download(d_mixed, static_cast<std::size_t>(T) * H);
     const auto message = download(d_message, static_cast<std::size_t>(T) * H);
     const auto gate = download(d_gate, static_cast<std::size_t>(T) * 2 * H);
@@ -887,7 +865,7 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
     }
 
     Tally tally{cfg.name}, ftally{"  (FP32 outputs)"},
-        qtally{cfg.a16 ? "  A16 limb rows and exponents (exact encoder)" : "  experts' rows (exact encoders)"};
+        qtally{"  experts' rows (exact encoders)"};
     HostRing before = ring0, after = ring0;
     std::vector<std::vector<float>> raw(T, std::vector<float>(H));
     for (int t = 0; t < T; ++t) {
@@ -938,20 +916,10 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
             std::vector<double> r(H);
             norm64(mm64.data(), norm.data(), r.data());
             bf16_criterion(tally, x.data() + std::size_t(t) * H, r.data());
-            if (cfg.a16) {
-                std::int32_t e = 0;
-                const auto q   = limbs_host(x.data() + std::size_t(t) * H, &e);
-                exact(qtally, rows.data() + std::size_t(t) * rb, q.data(), q.size());
-                exact(qtally, &emax[t], &e, 1);
-            } else if (cfg.a8) {
-                const auto q = a8_host(x.data() + std::size_t(t) * H);
-                exact(qtally, rows.data() + std::size_t(t) * rb, q.data(), q.size());
-            } else {
-                float am = 0;
-                const auto q = quantize_host(x.data() + std::size_t(t) * H, cfg.format, &am);
-                exact(qtally, rows.data() + std::size_t(t) * rb, q.data(), q.size());
-                if (cfg.format == moe::ExpertFormat::Nvfp4FourOverSix) { exact(qtally, &amax[t], &am, 1); }
-            }
+            float am = 0;
+            const auto q = quantize_host(x.data() + std::size_t(t) * H, cfg.format, &am);
+            exact(qtally, rows.data() + std::size_t(t) * rb, q.data(), q.size());
+            if (cfg.format == moe::ExpertFormat::Nvfp4FourOverSix) { exact(qtally, &amax[t], &am, 1); }
         } else {
             exact(tally, mixed.data() + std::size_t(t) * H, mm.data(), H);
             f32_criterion(ftally, mixed.data() + std::size_t(t) * H, mm64.data());
@@ -981,13 +949,13 @@ void mlp_case(const MlpConfig& cfg, std::uint32_t seed, int columns = 0) {
         qtally.report();
     }
     std::vector<void*> frees = {d_o, d_conv, d_h, d_norm, d_q, d_mq, d_ring, d_ms0, d_ms1, d_cand, d_x, d_rows,
-                                d_amax, d_mixed, d_message, d_gate, d_emax};
+                                d_amax, d_mixed, d_message, d_gate};
     for (auto* p : d_blocks) { frees.push_back(p); }
     for (void* p : frees) { cudaFree(p); }
 }
 
 void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format, const char* name, std::uint32_t seed,
-               bool a16 = false, bool a8x = false, int T = 7, bool from_scales = false) {
+               int T = 7, bool from_scales = false) {
     Rng rng(seed);
     const int planes = shared_x ? 1 : kinds;
     const auto mixed = rng.f32(static_cast<std::size_t>(planes) * T * H, 1.0F);
@@ -1007,8 +975,7 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
     const auto fg = rng.f32(static_cast<std::size_t>(kinds) * T * 2 * H, 1.2F);
     std::vector<std::uint16_t> norms[3];
     for (auto& n : norms) { n = rng.bf16(H, 0.2F, 1.0F); }
-    const int rb = a16 ? moe::kA16XRowBytes : a8x ? moe::kA8XRowBytes : moe::row_bytes(format, H);
-    auto* d_emax = dalloc<std::int32_t>(T);
+    const int rb = moe::row_bytes(format, H);
     auto* d_mixed = upload(mixed);
     auto* d_message = upload(message);
     auto* d_fg = upload(fg);
@@ -1035,30 +1002,27 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
     a.fg       = d_fg;
     for (int k = 0; k < kinds; ++k) { a.norms[k] = d_norms[k], a.x[k] = d_x[k]; }
     std::uint8_t* d_x8[3] = {};
-    a.x8_stride           = moe::kA8XRowBytes / 4;
+    a.x8_stride           = kA8Row / 4;
     for (int k = 0; k < kinds; ++k) { // each kind's x as A8 rows too (K2's 8-bit inputs)
-        d_x8[k] = dalloc<std::uint8_t>(static_cast<std::size_t>(T) * moe::kA8XRowBytes);
+        d_x8[k] = dalloc<std::uint8_t>(static_cast<std::size_t>(T) * kA8Row);
         a.x8[k] = reinterpret_cast<std::int32_t*>(d_x8[k]);
     }
     if (rows_too) {
-        a.rows = a16   ? ik::ExpertRows{format, d_rows, nullptr, d_emax}
-                 : a8x ? ik::ExpertRows{format, d_rows, nullptr, nullptr, true}
-                       : ik::ExpertRows{format, d_rows, d_amax};
+        a.rows = ik::ExpertRows{format, d_rows, d_amax};
     }
     ik::gate_exit(a, nullptr);
     cuda_check(cudaDeviceSynchronize(), "gate_exit");
-    Tally tally{name}, qtally{a16 ? "  A16 limb rows and exponents (exact encoder)" : "  experts' rows (exact encoders)"};
+    Tally tally{name}, qtally{"  experts' rows (exact encoders)"};
     const auto rows = download(d_rows, static_cast<std::size_t>(T) * rb);
     const auto amax = download(d_amax, T);
-    const auto emax = download(d_emax, T);
     Tally a8t{"  x's A8 rows (exact encoder)"};
     for (int k = 0; k < kinds; ++k) {
         const auto x = download(d_x[k], static_cast<std::size_t>(T) * H);
-        const auto x8 = download(d_x8[k], static_cast<std::size_t>(T) * moe::kA8XRowBytes);
+        const auto x8 = download(d_x8[k], static_cast<std::size_t>(T) * kA8Row);
         cudaFree(d_x8[k]);
         for (int t = 0; t < T; ++t) {
             const auto q8 = a8_host(x.data() + std::size_t(t) * H);
-            exact(a8t, x8.data() + std::size_t(t) * moe::kA8XRowBytes, q8.data(), q8.size());
+            exact(a8t, x8.data() + std::size_t(t) * kA8Row, q8.data(), q8.size());
         }
         for (int t = 0; t < T; ++t) {
             const float* xv = mixed.data() + (std::size_t(shared_x ? 0 : k) * T + t) * H;
@@ -1076,15 +1040,7 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
             exact(tally, x.data() + std::size_t(t) * H, want.data(), H);
             norm64(g64.data(), norms[k].data(), r.data());
             bf16_criterion(tally, x.data() + std::size_t(t) * H, r.data());
-            if (rows_too && k == 0 && a16) {
-                std::int32_t e = 0;
-                const auto q   = limbs_host(x.data() + std::size_t(t) * H, &e);
-                exact(qtally, rows.data() + std::size_t(t) * rb, q.data(), q.size());
-                exact(qtally, &emax[t], &e, 1);
-            } else if (rows_too && k == 0 && a8x) {
-                const auto q = a8_host(x.data() + std::size_t(t) * H);
-                exact(qtally, rows.data() + std::size_t(t) * rb, q.data(), q.size());
-            } else if (rows_too && k == 0) {
+            if (rows_too && k == 0) {
                 float am = 0;
                 const auto q = quantize_host(x.data() + std::size_t(t) * H, format, &am);
                 exact(qtally, rows.data() + std::size_t(t) * rb, q.data(), q.size());
@@ -1095,7 +1051,7 @@ void gate_case(int kinds, bool shared_x, bool rows_too, moe::ExpertFormat format
     tally.report();
     if (rows_too) { qtally.report(); }
     a8t.report();
-    std::vector<void*> frees = {d_mixed, d_message, d_fg, d_rows, d_amax, d_emax, d_scales, d_src0, d_src1};
+    std::vector<void*> frees = {d_mixed, d_message, d_fg, d_rows, d_amax, d_scales, d_src0, d_src1};
     for (int k = 0; k < 3; ++k) { frees.push_back(d_norms[k]), frees.push_back(d_x[k]); }
     for (void* p : frees) { cudaFree(p); }
 }
@@ -1179,28 +1135,22 @@ INFERNIX_OP_TEST(inkling2_visit) {
     gate_case(3, true, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, shared x", 42);
     gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4", 43);
     gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8", 44);
-    mlp_case({"mlp_entry NVFP4 A16, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix, true}, 34);
     // Calls of more than 256 columns take the kernels' other scalar forms (kFastColumns).
     mlp_case({"mlp_entry NVFP4, 2 blocks, 300 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 36, 300);
     mlp_case({"mlp_entry messages, 4 blocks, 300 columns", false, 4, true, moe::ExpertFormat::Nvfp4FourOverSix}, 37, 300);
-    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 300 columns", 47, false, false, 300);
-    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4, 300 columns", 48, false, false, 300);
-    gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8, 300 columns", 49, false, false, 300);
-    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds from scales, 300 columns", 50, false, false, 300, true);
-    gate_case(3, true, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, shared x, from scales, 300 columns", 51, false, false,
-              300, true);
-    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 300 columns", 52, false, false, 300, true);
-    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16 from scales, 300 columns", 53, true, false, 300, true);
-    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8 from scales, 300 columns", 54, false, true, 300, true);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 300 columns", 47, 300);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4, 300 columns", 48, 300);
+    gate_case(1, false, true, moe::ExpertFormat::Mxfp8, "gate_exit mlp MXFP8, 300 columns", 49, 300);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds from scales, 300 columns", 50, 300, true);
+    gate_case(3, true, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, shared x, from scales, 300 columns", 51, 300,
+              true);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 300 columns", 52, 300, true);
     // Either side of the split: 256 columns is the widest call the narrow forms take, 257 the narrowest wide call.
     mlp_case({"mlp_entry NVFP4, 2 blocks, 256 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 38, 256);
     mlp_case({"mlp_entry NVFP4, 2 blocks, 257 columns", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix}, 39, 257);
-    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 256 columns", 55, false, false, 256);
-    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 257 columns", 56, false, false, 257);
-    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 257 columns", 57, false, false, 257, true);
-    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A16", 45, true);
-    mlp_case({"mlp_entry NVFP4 A8, 2 blocks", false, 2, false, moe::ExpertFormat::Nvfp4FourOverSix, false, true}, 35);
-    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 A8", 46, false, true);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 256 columns", 55, 256);
+    gate_case(3, false, false, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit 3 kinds, 257 columns", 56, 257);
+    gate_case(1, false, true, moe::ExpertFormat::Nvfp4FourOverSix, "gate_exit mlp NVFP4 from scales, 257 columns", 57, 257, true);
     gate_halves_refusal_case();
     softcap_case();
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);

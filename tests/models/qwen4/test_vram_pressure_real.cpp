@@ -10,9 +10,10 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram] infernix_qwen4_vram_pressure_real_test
 
+#include "real_family.h"
 #include "core/vram_budget.h"
 #include "runtime/expert_offload/vram_monitor.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <atomic>
@@ -88,7 +89,7 @@ void check(bool ok, const std::string& what) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(vram_pressure) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

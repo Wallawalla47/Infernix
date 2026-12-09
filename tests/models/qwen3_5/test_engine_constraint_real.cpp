@@ -6,8 +6,10 @@
 // A request the Program refuses to plan on the worker fails alone, and the Engine serves on.
 // Requires INFERNIX_TEST_ARTIFACT (an artifact with a DFlash2 drafter).
 
+#include "real_family.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <algorithm>
 #include <cmath>
@@ -99,7 +101,7 @@ void check_run(const std::string& label, const Run& run) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(constraint) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_TEST_ARTIFACT is not set\n";
@@ -111,7 +113,7 @@ int main() {
              {infernix::SpeculativeBackend::None, infernix::SpeculativeBackend::DFlash2}) {
             const std::string name =
                 backend == infernix::SpeculativeBackend::None ? "plain" : "dflash2";
-            infernix::Engine engine(engine_options(artifact, backend));
+            infernix::Engine engine = infernix::test::start_engine(engine_options(artifact, backend));
             std::vector<infernix::TokenId> digits;
             for (char c = '0'; c <= '9'; ++c) { digits.push_back(single(engine, std::string(1, c)).front()); }
             const infernix::TokenId brace = single(engine, "}").front();
@@ -209,7 +211,7 @@ int main() {
         scoring.purpose       = infernix::EnginePurpose::CausalScoring;
         scoring.max_context   = kMaxContext;
         scoring.kv_cache      = infernix::KvCacheStorage::BFloat16;
-        infernix::Engine oracle(scoring);
+        infernix::Engine oracle = infernix::test::start_engine(scoring);
         double worst = 0.0;
         for (const Run& run : greedy_runs) {
             std::vector<infernix::TokenId> tokens = run.prompt;

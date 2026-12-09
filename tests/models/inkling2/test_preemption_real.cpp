@@ -28,6 +28,7 @@
 //   INFERNIX_INKLING2_ONLY_CANCEL_CASE                                    run 8 alone
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
 #include "models/inkling2/program/test_taps.h"
 
@@ -177,10 +178,10 @@ Totals pressure(const std::filesystem::path& artifact, const std::vector<Job>& j
     const auto lanes = static_cast<std::uint32_t>(jobs.size());
     std::vector<Tokens> reference;
     {
-        infernix::Engine engine(options_for(artifact, lanes, lanes * setup.context, setup));
+        infernix::Engine engine = infernix::test::start_engine(options_for(artifact, lanes, lanes * setup.context, setup));
         reference = solo(engine, jobs);
     }
-    infernix::Engine engine(options_for(artifact, lanes, setup.context, setup));
+    infernix::Engine engine = infernix::test::start_engine(options_for(artifact, lanes, setup.context, setup));
     const Totals totals = together(engine, jobs, reference, label);
     require(totals.preemptions != 0, label + ": the requests never outgrew the pool (no preemption)");
     return totals;
@@ -219,7 +220,7 @@ void trees_under_pressure(const std::filesystem::path& artifact, const std::vect
 
 void cancelled_while_paused(const std::filesystem::path& artifact, const std::vector<Job>& jobs) {
     const Setup setup;
-    infernix::Engine engine(options_for(artifact, 2, setup.context, setup));
+    infernix::Engine engine = infernix::test::start_engine(options_for(artifact, 2, setup.context, setup));
     std::atomic<bool> cancel{false};
     const infernix::CancellationView cancellation([&cancel] { return cancel.load(); });
     std::array<std::string, 2> outcomes;
@@ -268,11 +269,13 @@ void owner_configuration(const std::filesystem::path& artifact) {
     options.speculative.backend_auto      = true;
     options.speculative.draft_tokens_auto = true;
     options.speculative.proposal_head     = infernix::ProposalHead::Optimized;
+    // The model the host kept is freed first: Engine::plan reads the free memory as a start does.
+    infernix::test::engine_host().release();
     const infernix::EnginePlan plan = infernix::Engine::plan(options);
     std::cout << "owner configuration: plan " << (plan.fits ? "fits" : "refused: " + plan.error) << ", KV pool "
               << plan.vram.kv_tokens << " tokens, " << (plan.vram.left_bytes >> 20U) << " MiB left\n";
     require(plan.fits && plan.vram.kv_tokens >= 240000, "owner configuration: the plan does not fit one 240,000-token context");
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const auto result = engine.generate(engine.prepare_tokens(prompt(engine, 200, 9)), greedy(32));
     require(result.generated_token_ids.size() == 32, "owner configuration: the request did not complete");
     std::cout << "owner configuration: started and served a request\n";
@@ -291,7 +294,7 @@ int main() {
         {
             Setup probe;
             probe.cache = false;
-            infernix::Engine engine(options_for(artifact, 1, probe.context, probe));
+            infernix::Engine engine = infernix::test::start_engine(options_for(artifact, 1, probe.context, probe));
             // 1,500-token prompts and 900-token replies: two lanes hold ~4,800 positions of a 4,096-token pool.
             two   = {{prompt(engine, 1500, 0), greedy(900)}, {prompt(engine, 1500, 1), greedy(900)}};
             three = {{prompt(engine, 1100, 2), sampled(700, 7001)},

@@ -5,9 +5,10 @@
 // - the reproducible route (fast paths off), the prompts one at a time and then one request a lane together (the
 //   prompts in turn): the generated ids must be equal, since a startup-captured graph holds the same kernels over
 //   the same addresses, and each request's must equal its prompt's alone (the route is request-invariant);
-// - the default route, the same runs (two rows together take pair rounds there): every graph the rounds launched
-//   must come from the startup set (no "captured at its first use" warning). Its ids are reported, not required
-//   equal: the drafter pool's swaps and pair rounds make its drafts, and so its verified widths, depend on timing.
+// - the default route, the same runs on the startup-capture Engine alone (two rows together take pair rounds there):
+//   every graph the rounds launched must come from the startup set (no "captured at its first use" warning). No
+//   first-use Engine runs there: its ids could not be required equal (the drafter pool's swaps and pair rounds make
+//   its drafts, and so its verified widths, depend on timing), and the reproducible route checks the first-use arm.
 // INFERNIX_QWEN4_LANES (2 to 8, default 2) sets the lanes: from three, rounds of three or more rows decode plain
 // beside verification records sized for two rows (candidates VM-02).
 // Each Engine's construction time, the startup line and free VRAM after construction are printed (the set's cost).
@@ -16,10 +17,11 @@
 //   INFERNIX_QWEN4_ARTIFACT=out.infernix [INFERNIX_QWEN4_NGRAM=out.ngram] [INFERNIX_QWEN4_DFLASH2=drafter.infernix]
 //   [INFERNIX_QWEN4_KV=int8] [INFERNIX_QWEN4_LANES=4] infernix_qwen4_startup_capture_real_test plain mtp dflash2
 
+#include "real_family.h"
 #include "kv_cache_storage.h"
 #include "models/qwen4/program/graph_set.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <cuda_runtime.h>
@@ -167,7 +169,8 @@ std::size_t first_difference(const std::vector<infernix::TokenId>& a, const std:
 
 int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
     const std::string name = std::string(drafter) + (fast_paths ? " default route" : " reproducible route");
-    const Arm first   = run_arm(setup, drafter, fast_paths, false);
+    // The first-use arm on the reproducible route only, where its ids must equal the startup arm's.
+    const Arm first   = fast_paths ? Arm{} : run_arm(setup, drafter, fast_paths, false);
     const Arm startup = run_arm(setup, drafter, fast_paths, true);
     int failures      = 0;
     const auto check  = [&](bool condition, const std::string& what) {
@@ -177,9 +180,10 @@ int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
         }
     };
     check(!startup.startup_line.empty(), "the startup-capture Engine logged no startup capture");
-    check(first.startup_line.empty(), "the first-use Engine captured at startup");
     check(startup.late_captures == 0,
           std::to_string(startup.late_captures) + " graphs were captured at first use after the startup capture");
+    if (fast_paths) { return failures; }
+    check(first.startup_line.empty(), "the first-use Engine captured at startup");
     for (const bool together : {false, true}) {
         const auto& a = together ? first.together : first.alone;
         const auto& b = together ? startup.together : startup.alone;
@@ -188,17 +192,12 @@ int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
             const std::string what = std::string(together ? "together" : "alone") + " prompt " + std::to_string(p) +
                                      ": " + std::to_string(a[p].size()) + " / " + std::to_string(b[p].size()) +
                                      " tokens, first difference at " + std::to_string(first_difference(a[p], b[p]));
-            if (fast_paths) {
-                std::printf("  %s ids %s (%s; not required on the default route)\n", name.c_str(),
-                            equal ? "equal" : "differ", what.c_str());
-            } else {
-                check(equal, "ids differ, " + what);
-            }
+            check(equal, "ids differ, " + what);
         }
     }
     // The reproducible route is request-invariant: every request together gives its prompt's ids alone.
     for (const Arm* arm : {&first, &startup}) {
-        for (std::size_t i = 0; !fast_paths && i < arm->together.size() && arm->alone.size() == 2; ++i) {
+        for (std::size_t i = 0; i < arm->together.size() && arm->alone.size() == 2; ++i) {
             const auto& alone = arm->alone[i % 2];
             check(arm->together[i] == alone,
                   std::string(arm == &first ? "first-use" : "startup") + " request " + std::to_string(i) +
@@ -212,7 +211,7 @@ int run(const Setup& setup, std::string_view drafter, bool fast_paths) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(startup_capture) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Setup setup;
     setup.artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");

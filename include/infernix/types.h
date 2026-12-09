@@ -163,7 +163,9 @@ enum class FastPath : std::uint8_t {
     ExpertA4Residual,
     // The more precise form of expert-a4-residual: three NVFP4 terms per x and h row instead of two,
     // about a quarter of the two-term activation error for roughly a quarter of its prefill gain. It
-    // takes precedence where both are selected.
+    // takes precedence where both are selected. Inkling 2 (with --a16-activations): its NVFP4 layers'
+    // prompt experts take each column's BF16 x and h as three NVFP4 terms with that row's own scale
+    // (request-invariant) instead of BF16 tensor-core inputs; its MXFP8 layers keep W8A16.
     ExpertA4Residual3,
     // Qwen4-35B-A3B's prompt experts between the two: expert-a4-residual-3's three NVFP4 terms per x row
     // with two per h row (the down GEMM's third term and its encode go). An opt-in candidate, registered
@@ -204,6 +206,12 @@ enum class FastPath : std::uint8_t {
     // measured cost of such rounds (none, a plain round, where drafting does not pay). It takes over two-row rounds
     // from dflash2-pairs. The shared width couples the rows. Without it rounds of three or more rows decode plain.
     DFlash2Rows,
+    // The qwen4 family with its MTP drafter (--spec mtp): rounds of two or more decoding rows speculate within
+    // dflash2-rows' row and column bounds, every row drafting one chain length chosen before drafting from the rows'
+    // per-position acceptance against the measured cost of such rounds (none, a plain round, where drafting does not
+    // pay); greedy rows keep their cumulative cut. It takes over two-row rounds from adaptive-speculation. The shared
+    // length couples the rows. Without it rounds of three or more rows decode plain.
+    MtpRows,
     // The prefix cache resumes from any tap or endpoint and splits prefill at taps and sibling
     // boundaries. Without it prefill splits and the cache publishes and resumes only on the
     // prefill chunk grid, and decode-computed endpoints are not published.
@@ -316,7 +324,7 @@ enum class FastPath : std::uint8_t {
     ExpertFp8Pair,
 };
 
-inline constexpr std::array<FastPath, 46> kFastPaths{
+inline constexpr std::array<FastPath, 47> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -333,6 +341,7 @@ inline constexpr std::array<FastPath, 46> kFastPaths{
     FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
     FastPath::AdaptiveMtp,         FastPath::AdaptiveDFlash,
     FastPath::DFlash2Pairs,        FastPath::DFlash2Rows,
+    FastPath::MtpRows,
     FastPath::FreeCacheResume,
     FastPath::Preemption,          FastPath::IdleWidePrefill,
     FastPath::GgmlBf16Prefill,     FastPath::F16AccumulatePrefill,
@@ -364,6 +373,7 @@ inline constexpr std::array<FastPath, 46> kFastPaths{
     case FastPath::AdaptiveDFlash: return "adaptive-dflash";
     case FastPath::DFlash2Pairs: return "dflash2-pairs";
     case FastPath::DFlash2Rows: return "dflash2-rows";
+    case FastPath::MtpRows: return "mtp-rows";
     case FastPath::FreeCacheResume: return "free-cache-resume";
     case FastPath::Preemption: return "preemption";
     case FastPath::Q8SlicedK: return "q8-sliced-k";
@@ -2842,6 +2852,9 @@ struct LoadSummary {
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
+    // A start on an EngineHost that took the model an earlier Engine on the host kept (Inkling 2, the Qwen3.5 family's
+    // resident models and Qwen4; EngineHost): no artifact bytes read or uploaded, so the counts below are 0.
+    bool weights_reused                = false;
     double load_seconds                = 0.0;
     double upload_seconds              = 0.0;
     std::uint64_t artifact_bytes_read  = 0;

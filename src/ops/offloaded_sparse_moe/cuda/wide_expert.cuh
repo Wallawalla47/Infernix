@@ -576,26 +576,31 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                     }
                 }
                 // A tall tile (kMmaRows 8): a row group's B fragments and MMAs together, so one group's are live, not four's.
+                // Each accumulator still takes the step's terms in order (the K order of Schedule's MMA chain).
                 if constexpr (S::kMmaRows > 4) {
 #pragma unroll
                     for (int g = 0; g < S::kMmaRows / 2; ++g) {
                         unsigned b_fragments[2][2], b_scales[2];
                         const std::uint8_t* units = shared.b_units[stage] + ((S::kMmaRows / 2) * ctx.warp_n + g) * S::kUnitRunBytes +
                                                     local_k64 * 4 * static_cast<int>(kUnitBytes);
-                        static_assert(S::kScaleTable && S::kTerms == 1, "the tall tiles take the scale table and one term");
+                        static_assert(S::kScaleTable, "the tall tiles take the scale table");
                         rg16_codes(units, ctx.group, ctx.tig, b_fragments[0], b_fragments[1]);
                         const std::uint32_t* words = table->words[stage][(S::kMmaRows / 2) * ctx.warp_n + g][local_k64];
                         b_scales[0] = words[ctx.group];
                         b_scales[1] = words[ctx.group + 8];
 #pragma unroll
-                        for (int mma_m = 0; mma_m < S::kMmaTokens; ++mma_m) {
-                            if (mma_m >= live_mma) { continue; }
+                        for (int term = 0; term < S::kTerms; ++term) {
 #pragma unroll
-                            for (int r = 0; r < 2; ++r) {
-                                mma_nvfp4_e4m3(acc[mma_m][2 * g + r][0], acc[mma_m][2 * g + r][1], acc[mma_m][2 * g + r][2],
-                                               acc[mma_m][2 * g + r][3], a_fragments[0][mma_m][0], a_fragments[0][mma_m][1],
-                                               a_fragments[0][mma_m][2], a_fragments[0][mma_m][3], b_fragments[r][0],
-                                               b_fragments[r][1], a_scales[0][mma_m], b_scales[r]);
+                            for (int mma_m = 0; mma_m < S::kMmaTokens; ++mma_m) {
+                                if (mma_m >= live_mma) { continue; }
+#pragma unroll
+                                for (int r = 0; r < 2; ++r) {
+                                    mma_nvfp4_e4m3(acc[mma_m][2 * g + r][0], acc[mma_m][2 * g + r][1], acc[mma_m][2 * g + r][2],
+                                                   acc[mma_m][2 * g + r][3], a_fragments[term][mma_m][0],
+                                                   a_fragments[term][mma_m][1], a_fragments[term][mma_m][2],
+                                                   a_fragments[term][mma_m][3], b_fragments[r][0], b_fragments[r][1],
+                                                   a_scales[term][mma_m], b_scales[r]);
+                                }
                             }
                         }
                     }

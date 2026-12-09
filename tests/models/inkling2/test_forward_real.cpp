@@ -50,7 +50,8 @@
 // INFERNIX_INKLING2_PREFILL_PROFILE = width (one prompt call, each Op's time, after INFERNIX_INKLING2_CONTEXT
 // positions, default 0, and a hash of its bits; INFERNIX_INKLING2_PREFILL_DECODE runs it on the decode route instead,
 // for comparison); INFERNIX_INKLING2_LANES_PROFILE = n (captured rounds of n lanes x 1-8 columns after
-// INFERNIX_INKLING2_CONTEXT positions a lane, default 4096: the cost of a batched verification's columns);
+// INFERNIX_INKLING2_CONTEXT positions a lane, default 4096: the cost of a batched verification's columns; with
+// INFERNIX_INKLING2_SKELETON other than names, each round's skeleton too);
 // INFERNIX_INKLING2_PROMPT_LANES_PROFILE = n (one prompt call of n lanes x INFERNIX_INKLING2_PROMPT_WIDTH columns,
 // default 32, after INFERNIX_INKLING2_CONTEXT positions a lane, default 2048, against each lane's call alone: what
 // joining the Engine's prefill companions saves). The profiles' pools are BF16, or INT8 with INFERNIX_INKLING2_KV = int8.
@@ -216,10 +217,13 @@ ik::KvCodec window_from_env() {
 
 // ---------------------------------------------------------------------------- state
 
-// The experts' activations: INFERNIX_INKLING2_A8 (--a8-activations, with the 8-bit weights it implies: an approximate
-// route, see the header) or INFERNIX_INKLING2_A16 (--a16-activations: the routed experts on 16-bit activations).
+// The experts' prompt activations: INFERNIX_INKLING2_A8 (--a8-activations, with the 8-bit weights it implies: an
+// approximate route, see the header), INFERNIX_INKLING2_A16 (--a16-activations: the routed experts on 16-bit
+// activations) or INFERNIX_INKLING2_A4R3 (--a16-activations --fast-path expert-a4-residual-3: the NVFP4 layers' prompt
+// experts on three 4-bit terms). Decode and verify calls run A16 under each.
 ops::w4a4_moe::ExpertActivation activation_from_env() {
     if (std::getenv("INFERNIX_INKLING2_A8") != nullptr) { return ops::w4a4_moe::ExpertActivation::A8; }
+    if (std::getenv("INFERNIX_INKLING2_A4R3") != nullptr) { return ops::w4a4_moe::ExpertActivation::A4R3; }
     if (std::getenv("INFERNIX_INKLING2_A16") != nullptr) { return ops::w4a4_moe::ExpertActivation::A16; }
     return ops::w4a4_moe::ExpertActivation::Checkpoint;
 }
@@ -448,6 +452,7 @@ void teacher_forced(const m::Parameters& p, m::Forward& fw, State& state, const 
     const auto& c  = p.model.config().text;
     state.reset();
     const auto& b  = fw.buffers();
+    const auto& mw = prompt ? b.moe : b.moe_decode; // decode and verify calls route on their own workspace
     const char* dump_dir = std::getenv("INFERNIX_INKLING2_DUMP");
     TailDump dump(dump_dir != nullptr ? c.visits() : 0);
     DeviceRows input(static_cast<std::size_t>(kT) * H), tail(static_cast<std::size_t>(kT) * H);
@@ -505,7 +510,7 @@ void teacher_forced(const m::Parameters& p, m::Forward& fw, State& state, const 
             if (dump_dir != nullptr) {
                 dump.rows(dump.xm, v, c0, bf16_values(fw.mlp_input(v), TH));
                 dump.rows(dump.cand, v, c0, f32_values(b.cand, TH));
-                const auto routed = download(b.moe.routed, static_cast<std::size_t>(kT) * 8);
+                const auto routed = download(mw.routed, static_cast<std::size_t>(kT) * 8);
                 std::copy(routed.begin(), routed.end(), dump.routed.begin() + (std::size_t{v} * kPositions + c0) * 8);
             }
             const bool three = op.full || (op.messages && pass > 0);
@@ -527,8 +532,8 @@ void teacher_forced(const m::Parameters& p, m::Forward& fw, State& state, const 
             compare("cand", f32_values(b.cand, TH), ref, pre + "cand", c0, kT, H, none);
             compare("x_mlp", bf16_values(fw.mlp_input(v), TH), ref, pre + "xm", c0, kT, H, none);
             // Routing: the experts in slot order, and gamma.
-            const auto routed = download(b.moe.routed, static_cast<std::size_t>(kT) * 8);
-            const auto gamma  = download(b.moe.gamma, static_cast<std::size_t>(kT) * 8);
+            const auto routed = download(mw.routed, static_cast<std::size_t>(kT) * 8);
+            const auto gamma  = download(mw.gamma, static_cast<std::size_t>(kT) * 8);
             const std::int32_t* rr = ref.get<std::int32_t>(pre + "routed") + c0 * 8;
             const float* rg        = ref.get<float>(pre + "gamma") + c0 * 8;
             for (int t = 0; t < kT; ++t) {
@@ -759,6 +764,32 @@ bool graph_replay(const m::Parameters& p, m::Forward& fw, State& state, const Re
 // position captured; 200 replays timed by events (after 20 warm-up replays), then 50 between cudaProfilerStart and
 // cudaProfilerStop for `nsys profile --capture-range=cudaProfilerApi --cuda-graph-trace=node`. The replays repeat the
 // same positions (the state they write is the step's own).
+// Attribution of a captured round (INFERNIX_INKLING2_SKELETON = serial, trigger, or kernel-name parts "a|b": only those
+// kernels emptied): the same graph with those kernels empty ones of their grid, block and shared memory (the edges,
+// programmatic ones included, unchanged), timed as the round was.
+void time_skeleton(cudaGraph_t graph, double round_ms, cudaStream_t stream, cudaEvent_t start, cudaEvent_t stop, int runs) {
+    cudaGraph_t skeleton = nullptr;
+    cudaGraphExec_t skeleton_exec = nullptr;
+    cuda(cudaGraphClone(&skeleton, graph), "clone");
+    const std::string mode   = std::getenv("INFERNIX_INKLING2_SKELETON");
+    const bool trigger       = mode == "trigger";
+    const std::string filter = mode == "serial" || mode == "trigger" ? std::string() : mode;
+    const int kernels        = skeletonize_graph(skeleton, trigger, filter);
+    cuda(cudaGraphInstantiate(&skeleton_exec, skeleton, 0), "instantiate");
+    for (int i = 0; i < 20; ++i) { cuda(cudaGraphLaunch(skeleton_exec, stream), "warm"); }
+    cuda(cudaEventRecord(start, stream), "event");
+    for (int i = 0; i < runs; ++i) { cuda(cudaGraphLaunch(skeleton_exec, stream), "time"); }
+    cuda(cudaEventRecord(stop, stream), "event");
+    cuda(cudaEventSynchronize(stop), "event");
+    float skeleton_ms = 0;
+    cuda(cudaEventElapsedTime(&skeleton_ms, start, stop), "event");
+    std::printf("skeleton (%s): %d kernels, %.4f ms a round (%.1f %% of the round)\n",
+                filter.empty() ? (trigger ? "triggering at entry" : "serialized") : filter.c_str(), kernels,
+                skeleton_ms / runs, 100.0 * skeleton_ms / runs / round_ms);
+    cuda(cudaGraphExecDestroy(skeleton_exec), "destroy");
+    cuda(cudaGraphDestroy(skeleton), "destroy");
+}
+
 void profile_rounds(const m::Parameters& p, m::Forward& fw, State& state, const Reference& ref, int width,
                     int context) {
     const auto& c = p.model.config().text;
@@ -807,29 +838,7 @@ void profile_rounds(const m::Parameters& p, m::Forward& fw, State& state, const 
     if (skeleton_mode != nullptr && std::string(skeleton_mode) == "names") {
         print_graph_kernels(graph);
     } else if (skeleton_mode != nullptr) {
-        // Attribution: the same graph with every kernel an empty one of its grid, block and shared memory (the edges,
-        // programmatic ones included, unchanged): the chain of launches and dependency waits alone.
-        cudaGraph_t skeleton = nullptr;
-        cudaGraphExec_t skeleton_exec = nullptr;
-        cuda(cudaGraphClone(&skeleton, graph), "clone");
-        // INFERNIX_INKLING2_SKELETON = serial, trigger, or kernel-name parts ("a|b"): only those kernels emptied.
-        const std::string mode = std::getenv("INFERNIX_INKLING2_SKELETON");
-        const bool trigger     = mode == "trigger";
-        const std::string filter = mode == "serial" || mode == "trigger" ? std::string() : mode;
-        const int kernels  = skeletonize_graph(skeleton, trigger, filter);
-        cuda(cudaGraphInstantiate(&skeleton_exec, skeleton, 0), "instantiate");
-        for (int i = 0; i < 20; ++i) { cuda(cudaGraphLaunch(skeleton_exec, stream), "warm"); }
-        cuda(cudaEventRecord(start, stream), "event");
-        for (int i = 0; i < kRuns; ++i) { cuda(cudaGraphLaunch(skeleton_exec, stream), "time"); }
-        cuda(cudaEventRecord(stop, stream), "event");
-        cuda(cudaEventSynchronize(stop), "event");
-        float skeleton_ms = 0;
-        cuda(cudaEventElapsedTime(&skeleton_ms, start, stop), "event");
-        std::printf("skeleton (%s): %d kernels, %.4f ms a round (%.1f %% of the round)\n",
-                    filter.empty() ? (trigger ? "triggering at entry" : "serialized") : filter.c_str(), kernels,
-                    skeleton_ms / kRuns, 100.0 * skeleton_ms / ms);
-        cuda(cudaGraphExecDestroy(skeleton_exec), "destroy");
-        cuda(cudaGraphDestroy(skeleton), "destroy");
+        time_skeleton(graph, ms / kRuns, stream, start, stop, kRuns);
     }
     cuda(cudaProfilerStart(), "profiler");
     for (int i = 0; i < 50; ++i) { cuda(cudaGraphLaunch(exec, stream), "replay"); }
@@ -1371,6 +1380,8 @@ void profile_lanes(const m::Parameters& p, const Reference& ref, int lanes, int 
         const double per_column = K == 1 ? 0.0 : (round / one - 1.0) / (static_cast<double>(lanes) * (K - 1));
         std::printf("timing: %d lanes x %d columns at context %d: %.4f ms a round (%.3f a column in plain rounds; "
                     "%.1f columns/s)\n", lanes, K, context, round, per_column, 1000.0 * lanes * K / round);
+        const char* skeleton_mode = std::getenv("INFERNIX_INKLING2_SKELETON");
+        if (skeleton_mode != nullptr && std::string(skeleton_mode) != "names") { time_skeleton(graph, round, stream, start, stop, kRuns); }
         cuda(cudaGraphExecDestroy(exec), "destroy");
         cuda(cudaGraphDestroy(graph), "destroy");
     }

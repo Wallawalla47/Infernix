@@ -361,12 +361,18 @@ struct ProgramOptions {
     std::uint32_t ngram_tree_nodes = 0;
     std::uint32_t draft_tree_nodes = 0;
     std::uint32_t tree_paths       = kMaxTreePaths;
-    // --a16-activations: the routed experts on 16-bit activations (w4a4_sparse_moe.h's ExpertActivation::A16).
     // --lm-head-draft: the drafts read the shortlist head (DFlash2's workspace holds its logits, not the vocabulary's).
     bool shortlist_head         = false;
+    // --a16-activations: the routed experts' prompt calls on 16-bit activations (w4a4_sparse_moe.h's
+    // ExpertActivation::A16; with prompt_a4r3, A4R3 on the NVFP4 layers); decode and verify calls run A16 whatever the
+    // options (Forward).
     bool expert_a16             = false;
-    // --a8-activations (with the 8-bit weights it implies): 8-bit activations in the attention projections, the head
-    // and the NVFP4 layers' routed experts (Forward's a8; the experts' ExpertActivation::A8, two-term 4-bit rows in prompt calls).
+    // --fast-path expert-a4-residual-3 (with expert_a16): the NVFP4 layers' prompt experts on three 4-bit terms of their
+    // BF16 x and h (ExpertActivation::A4R3, 16-bit class); the MXFP8 layers' stay on A16's W8A16.
+    bool prompt_a4r3            = false;
+    // --a8-activations (with the 8-bit weights it implies): prompt calls' 8-bit activations in the attention projections,
+    // the head and the NVFP4 layers' routed experts (Forward's a8; the experts' ExpertActivation::A8, two-term 4-bit rows);
+    // decode and verify calls keep 16-bit activations on the same weights.
     bool a8                     = false;
     // --fast-path prompt-pv16 and prompt-int8-scores (Forward::set_prompt_paths).
     bool prompt_pv16            = false;

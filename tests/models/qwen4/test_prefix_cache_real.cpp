@@ -50,10 +50,12 @@
 //   infernix_qwen4_prefix_cache_real_test [--mtp] [--plain] [--next-turn] [--ssd] [--ssd-scale] [--small-tier]
 //   (default: all but --ssd-scale)
 
+#include "real_family.h"
+#include "scope_exit.h"
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
 #include "dflash2_drafter.h"
-#include "engine_host.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 
@@ -744,8 +746,6 @@ int run_next_turn(const char* artifact, const char* ngram, bool reproducible) {
     return failures;
 }
 
-} // namespace
-
 // The SSD tier's directory: INFERNIX_TEST_SSD_DIR (a drive to measure), else a temporary one, which goes when the
 // scenario ends (declared before its Engines, it is destroyed after their stops).
 struct SsdDirectory {
@@ -1051,7 +1051,13 @@ int run_capture_growth(const char* artifact, const char* ngram) {
                                                   std::to_string(after_sixteen) + ")");
 }
 
-int main(int argc, char** argv) {
+} // namespace
+
+INFERNIX_REAL_TEST(prefix_cache) {
+    // The next case of the family runs in this process: no switch of this test outlives it.
+    const infernix::test::ScopeExit clear_switches([] {
+        (void)infernix::models::qwen4::testing::take_restore_fault();
+    });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
     if (artifact == nullptr) {

@@ -1,11 +1,13 @@
 // Real-artifact scenarios for the hybrid prefix cache (docs/maintainer/hybrid-prefix-cache-spec.md
 // §13.3). Requires INFERNIX_TEST_ARTIFACT; INFERNIX_HYBRID_REAL_SCENARIO selects one scenario.
 
+#include "real_family.h"
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
 #include "runtime/contract/execution.h"
 #include "models/qwen3_5/program/prefix/test_seams.h"
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 
 #include <algorithm>
 #include <array>
@@ -153,7 +155,7 @@ Observed device_restore_reference(const char* artifact, infernix::SpeculativeBac
     const auto prompts = restore_prompts();
     const std::vector<infernix::TokenId>& first  = prompts.first;
     const std::vector<infernix::TokenId>& second = prompts.second;
-    infernix::Engine engine(hybrid_options(artifact, backend, 16384, 1ULL << 30, 8));
+    infernix::Engine engine = infernix::test::start_engine(hybrid_options(artifact, backend, 16384, 1ULL << 30, 8));
     (void)engine.generate(engine.prepare_tokens(first), greedy(8));
     const infernix::GenerationResult result = engine.generate(engine.prepare_tokens(second), greedy(24));
     runs.emplace_back(backend, Observed{result.generated_token_ids, result.reused_prompt_tokens, engine.runtime_stats()});
@@ -178,7 +180,7 @@ int exercise_issue29(const char* artifact) {
     options.kv_capacity   = infernix::KvCapacityPolicy::automatic();
     options.max_context   = 65536;
     options.prefill_chunk = 4096;
-    infernix::Engine engine(std::move(options));
+    infernix::Engine engine = infernix::test::start_engine(std::move(options));
     int failures = 0;
     const std::array<std::pair<std::size_t, std::uint32_t>, 3> ladder{{{37000, 11}, {15000, 12}, {25000, 13}}};
     for (const auto& [tokens, seed] : ladder) {
@@ -257,7 +259,7 @@ int exercise_restore_exact(const char* artifact, infernix::SpeculativeBackend ba
 
     const Observed device = device_restore_reference(artifact, backend);
     const Observed host   = [&] {
-        infernix::Engine engine(hybrid_options(artifact, backend, 4096, 1ULL << 30, 1));
+        infernix::Engine engine = infernix::test::start_engine(hybrid_options(artifact, backend, 4096, 1ULL << 30, 1));
         (void)engine.generate(engine.prepare_tokens(first), greedy(8));
         (void)engine.generate(engine.prepare_tokens(pressure), greedy(4));
         const infernix::GenerationResult result = engine.generate(engine.prepare_tokens(second), greedy(24));
@@ -350,14 +352,14 @@ int exercise_ssd_restore(const char* artifact, infernix::SpeculativeBackend back
         std::error_code ignored;
         std::filesystem::remove(persistent, ignored);
         {
-            infernix::Engine engine(ssd_options(persistent));
+            infernix::Engine engine = infernix::test::start_engine(ssd_options(persistent));
             (void)engine.generate(engine.prepare_tokens(first), greedy(8));
             pressure(engine);
         }
         // The restore refills the Host tier with entries the SSD does not hold yet; the promotion waits for their
         // write-back to land (SsdTier::Promotion::Pending) rather than falling back to a cold prefill.
         std::optional<infernix::Engine> holder;
-        holder.emplace(ssd_options(persistent));
+        holder.emplace(infernix::test::start_engine(ssd_options(persistent)));
         infernix::Engine& restarted = *holder;
         const infernix::LoadSummary::PrefixCacheRestore restore = restarted.load_summary().prefix_cache;
         std::cout << "ssd-restore (restart): restored " << restore.blocks << " blocks and " << restore.snapshots
@@ -397,7 +399,7 @@ int exercise_ssd_restore(const char* artifact, infernix::SpeculativeBackend back
             std::filesystem::remove(entry.path(), ignored);
         }
     }
-    infernix::Engine engine(ssd_options({}));
+    infernix::Engine engine = infernix::test::start_engine(ssd_options({}));
     (void)engine.generate(engine.prepare_tokens(first), greedy(8));
     pressure(engine);
     const infernix::RuntimeStats before   = engine.runtime_stats();
@@ -454,7 +456,7 @@ int exercise_persist(const char* artifact) {
 
     std::vector<infernix::TokenId> reference;
     {
-        infernix::Engine engine(options(nullptr));
+        infernix::Engine engine = infernix::test::start_engine(options(nullptr));
         (void)engine.generate(engine.prepare_tokens(first), greedy(8));
         reference = engine.generate(engine.prepare_tokens(second), greedy(24)).generated_token_ids;
     }
@@ -464,7 +466,7 @@ int exercise_persist(const char* artifact) {
         // The Engine stops the way infernix-serve does: stop() while a generation is still far from
         // its output limit. It fails as Unavailable instead of running on, new work is refused,
         // and the Host tier is still saved.
-        infernix::Engine saver(options("persist-test"));
+        infernix::Engine saver = infernix::test::start_engine(options("persist-test"));
         (void)saver.generate(saver.prepare_tokens(first), greedy(8));
         // A retry resumes from the tap the first request captured, and its endpoint supersedes
         // that tap: the file must still keep it (issue #59), or `second` below and a retry after
@@ -542,7 +544,7 @@ int exercise_persist(const char* artifact) {
     std::uint64_t saved_snapshots     = 0;
     {
         const std::uint64_t file_bytes = std::filesystem::file_size(file);
-        infernix::Engine loader(observed("persist-test"));
+        infernix::Engine loader = infernix::test::start_engine(observed("persist-test"));
         if (!one_phase(file_bytes)) {
             std::cerr << "persist: the file read was not published as one complete phase ("
                       << load_events.size() << " events)\n";
@@ -580,7 +582,7 @@ int exercise_persist(const char* artifact) {
         }
     }
     {
-        infernix::Engine foreign(observed("another-build"));
+        infernix::Engine foreign = infernix::test::start_engine(observed("another-build"));
         const infernix::LoadSummary summary = foreign.load_summary();
         if (!load_events.empty()) {
             std::cerr << "persist: a file from another build published a load phase\n";
@@ -604,7 +606,7 @@ int exercise_persist(const char* artifact) {
         small.context_cache.hybrid.persistent_file     = partial;
         small.context_cache.hybrid.persistent_identity = "persist-test";
         const std::uint64_t file_bytes                 = std::filesystem::file_size(partial);
-        infernix::Engine engine(std::move(small));
+        infernix::Engine engine = infernix::test::start_engine(std::move(small));
         const infernix::LoadSummary::PrefixCacheRestore cache = engine.load_summary().prefix_cache;
         if (!cache.restored || cache.snapshots == 0 || cache.snapshots >= cache.saved_snapshots ||
             cache.blocks > cache.saved_blocks || cache.required_host_bytes <= cache.host_bytes) {
@@ -636,7 +638,7 @@ int exercise_persist(const char* artifact) {
         const infernix::PrefixCacheSaveControl control = writing.context_cache.hybrid.persistent_save;
         std::optional<Abandon> result;
         {
-            infernix::Engine engine(std::move(writing));
+            infernix::Engine engine = infernix::test::start_engine(std::move(writing));
             (void)engine.generate(engine.prepare_tokens(first), greedy(8));
             std::thread interrupt([&] {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -659,7 +661,7 @@ int exercise_persist(const char* artifact) {
         const infernix::PrefixCacheSaveControl control = early.context_cache.hybrid.persistent_save;
         Abandon result                               = Abandon::StillWriting;
         {
-            infernix::Engine engine(std::move(early));
+            infernix::Engine engine = infernix::test::start_engine(std::move(early));
             (void)engine.generate(engine.prepare_tokens(first), greedy(8));
             result = control.abandon(std::chrono::milliseconds(0));
         }
@@ -700,10 +702,10 @@ int exercise_coalesce(const char* artifact, std::uint32_t shared_tokens, bool co
     if (shared_tokens + leader_suffix + 64U > options.max_context) { options.max_context = 8192; }
     std::vector<infernix::TokenId> reference;
     if (compare_output) {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         reference = engine.generate(engine.prepare_tokens(second), greedy(16)).generated_token_ids;
     }
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     infernix::GenerationHandle leader    = engine.submit(engine.prepare_tokens(first), greedy(1));
     infernix::GenerationHandle follower  = engine.submit(engine.prepare_tokens(second), greedy(16));
     const infernix::GenerationResult led = leader.wait();
@@ -754,10 +756,10 @@ int exercise_identical_burst(const char* artifact) {
     options.fast_path_candidates.clear();
     std::vector<infernix::TokenId> alone;
     {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         alone = engine.generate(engine.prepare_tokens(prompt), greedy(32)).generated_token_ids;
     }
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     int failures = 0;
     for (int round = 0; round < 4; ++round) {
         std::vector<infernix::GenerationHandle> burst;
@@ -793,12 +795,12 @@ int exercise_interleaved(const char* artifact) {
     std::vector<infernix::TokenId> first_alone;
     std::vector<infernix::TokenId> second_alone;
     {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         first_alone = engine.generate(engine.prepare_tokens(first), greedy(16)).generated_token_ids;
         second_alone =
             engine.generate(engine.prepare_tokens(second), greedy(1)).generated_token_ids;
     }
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     infernix::GenerationHandle a = engine.submit(engine.prepare_tokens(first), greedy(16));
     infernix::GenerationHandle b = engine.submit(engine.prepare_tokens(second), greedy(1));
     const infernix::GenerationResult first_together  = a.wait();
@@ -859,7 +861,7 @@ int exercise_decision_lanes(const char* artifact) {
     options.max_concurrency      = 3;
     options.decision_lanes       = 1;
     options.max_pending_requests = 4;
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     DiscardOutput sink;
     std::atomic<bool> stop{false};
     const infernix::CancellationView stopped([&stop] { return stop.load(); });
@@ -951,13 +953,13 @@ int exercise_cancel_prefill(const char* artifact, infernix::SpeculativeBackend b
     std::vector<infernix::TokenId> extended_uncached;
     std::vector<infernix::TokenId> unrelated_alone;
     {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         extended_uncached =
             engine.generate(engine.prepare_tokens(extended), greedy(16)).generated_token_ids;
         unrelated_alone =
             engine.generate(engine.prepare_tokens(unrelated), greedy(16)).generated_token_ids;
     }
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     CancelAfterFirstChunk sink;
     infernix::GenerationHandle handle =
         engine.submit(engine.prepare_tokens(prompt), greedy(16),
@@ -1037,7 +1039,7 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
     infernix::EngineOptions options =
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, host_bytes, 0);
     options.context_cache.hybrid.device_snapshot_slots.reset();
-    infernix::Engine engine(std::move(options));
+    infernix::Engine engine = infernix::test::start_engine(std::move(options));
 
     std::string system = "You are a careful assistant for a small engineering team.";
     for (int sentence = 0; sentence < 60; ++sentence) {
@@ -1150,7 +1152,7 @@ int exercise_pair_window(const char* artifact, infernix::SpeculativeBackend back
         qwen_testing::set_pair_windows(pair);
         infernix::EngineOptions options = hybrid_options(artifact, backend, 8192, 1ULL << 30, 0);
         options.context_cache.hybrid.device_snapshot_slots.reset();
-        infernix::Engine engine(std::move(options));
+        infernix::Engine engine = infernix::test::start_engine(std::move(options));
         Arm arm;
         const auto passes = [] {
             std::vector<std::uint32_t> bases;
@@ -1258,7 +1260,7 @@ int exercise_pair_window(const char* artifact, infernix::SpeculativeBackend back
     // tries again).
     const std::uint32_t tail = cut.first_tokens - opener;
     infernix::EngineOptions faulted = hybrid_options(artifact, backend, 8192, 1ULL << 30, 2);
-    infernix::Engine engine(std::move(faulted));
+    infernix::Engine engine = infernix::test::start_engine(std::move(faulted));
     const auto turn = [&](const std::string& text) {
         return conversation({system, text_message(infernix::ChatRole::User, text)});
     };
@@ -1332,7 +1334,7 @@ int exercise_pair_window_restore(const char* artifact) {
     };
     const auto run = [&](bool pair) {
         qwen_testing::set_pair_windows(pair);
-        infernix::Engine engine(hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 1));
+        infernix::Engine engine = infernix::test::start_engine(hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 1));
         Arm arm;
         const infernix::GenerationResult first =
             engine.generate(engine.prepare(conversation({conv.system, conv.first_user})), greedy(8));
@@ -1423,7 +1425,7 @@ int exercise_vision(const char* artifact) {
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
     options.context_cache.hybrid.device_snapshot_slots.reset();
     options.enable_vision = true;
-    infernix::Engine engine(std::move(options));
+    infernix::Engine engine = infernix::test::start_engine(std::move(options));
 
     std::string system = "You describe images for an accessibility service.";
     for (int sentence = 0; sentence < 30; ++sentence) {
@@ -1519,7 +1521,7 @@ int exercise_vision_resume(const char* artifact) {
     std::vector<infernix::TokenId> cold;
     std::uint32_t prompt_tokens = 0;
     {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         const infernix::GenerationResult result = engine.generate(engine.prepare(conversation(second_turn())), greedy(24));
         cold          = result.generated_token_ids;
         prompt_tokens = result.prompt.prompt_tokens;
@@ -1528,7 +1530,7 @@ int exercise_vision_resume(const char* artifact) {
             return 1;
         }
     }
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     (void)engine.generate(engine.prepare(conversation(first_turn())), greedy(4));
     const infernix::GenerationResult resumed = engine.generate(engine.prepare(conversation(second_turn())), greedy(24));
     std::cout << "vision-resume: turn 2 reused " << resumed.reused_prompt_tokens << " of " << prompt_tokens
@@ -1556,7 +1558,7 @@ int exercise_coalesce_vision(const char* artifact) {
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 16384, 1ULL << 30, 8);
     options.max_concurrency = 2;
     options.enable_vision   = true;
-    infernix::Engine engine(std::move(options));
+    infernix::Engine engine = infernix::test::start_engine(std::move(options));
 
     std::string system = "You inspect screenshots for a test automation service.";
     for (int sentence = 0; sentence < 60; ++sentence) {
@@ -1680,7 +1682,7 @@ int exercise_nonfinite_withdraw(const char* artifact) {
     const std::uint64_t grid_blocks = (1500 / kPrefillChunk) * kPrefillChunk / kBlock;
     int failures = 0;
     {
-        infernix::Engine engine(options());
+        infernix::Engine engine = infernix::test::start_engine(options());
         (void)engine.generate(engine.prepare_tokens(clean_prompt), greedy(8));
         bool saved = false;
         for (int i = 0; i < 300 && !saved; ++i) {
@@ -1707,7 +1709,7 @@ int exercise_nonfinite_withdraw(const char* artifact) {
         return failures + 1;
     }
     {
-        infernix::Engine engine(options());
+        infernix::Engine engine = infernix::test::start_engine(options());
         const infernix::LoadSummary::PrefixCacheRestore restore = engine.load_summary().prefix_cache;
         if (!restore.restored || restore.snapshots == 0) {
             std::cerr << "nonfinite: Engine 2 restored nothing (" << restore.message << ")\n";
@@ -1753,8 +1755,6 @@ int exercise_nonfinite_withdraw(const char* artifact) {
     if (failures == 0) { std::cout << "nonfinite: withdrawal checks passed\n"; }
     return failures;
 }
-
-} // namespace
 
 // Waits until the Engine has ended the next-turn pass started after `before` (run to its end,
 // yielded, skipped or dropped); false after a minute.
@@ -1829,7 +1829,7 @@ int exercise_next_turn(const char* artifact, bool reproducible) {
     std::vector<infernix::ChatMessage> turn1, turn2;
     infernix::PromptInput rendered;
     {
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         // Turn 1's prompt ends 32-92 tokens before a chunk boundary, so on the reproducible route the
         // reply (at least 100 tokens) crosses one and the pass has a grid position to publish.
         for (int pad = 0; pad < 600; ++pad) {
@@ -1889,7 +1889,7 @@ int exercise_next_turn(const char* artifact, bool reproducible) {
         // One Engine at a time: the control replaces the pass by the ordinary request it stands for.
         infernix::EngineOptions control_options                      = options;
         control_options.context_cache.hybrid.next_turn_prefill_quiet = std::chrono::milliseconds{0};
-        infernix::Engine control(std::move(control_options));
+        infernix::Engine control = infernix::test::start_engine(std::move(control_options));
         const infernix::GenerationResult control_first =
             control.generate(control.prepare(chat(turn1)), request(160, true));
         (void)control.generate(control.prepare(rendered), request(1, true));
@@ -1974,7 +1974,9 @@ int exercise_next_turn_yield(infernix::Engine& engine, const std::string& name, 
     return failures;
 }
 
-int main() {
+} // namespace
+
+INFERNIX_REAL_TEST(hybrid_prefix) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";

@@ -10,9 +10,11 @@
 #include "models/qwen4/program/program.h"
 #include "infernix/types.h"
 #include "runtime/contract/resources.h"
+#include "runtime/engine/model_shelf.h"
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace infernix {
@@ -34,6 +36,10 @@ struct Qwen4Instance {
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;
     std::unique_ptr<models::qwen4::Program> program;
+    // A start on an EngineHost: the host's shelf, to which the instance gives its Model back when it ends (after its
+    // Program), and the key it is kept under.
+    std::shared_ptr<ModelShelf> shelf;
+    std::optional<ModelKey> shelf_key;
 
     Qwen4Instance(std::unique_ptr<models::qwen4::Model> model, const EngineOptions& options);
     ~Qwen4Instance();
@@ -65,8 +71,13 @@ struct ConstructedQwen4 {
 // With `slot_pool` (an EngineHost's) the RAM plan counts its idle page-locked chunks as free and pinnable, and the
 // SSD expert tier takes them and the records they hold (ProgramOptions::expert_slot_pool); a start with every
 // expert in the model's own pinned banks releases them before the weights are read.
+// With `shelf` (an EngineHost's, model_shelf.h) the start plans with a Model the shelf kept for its weights counted as
+// free memory, takes it when the plan chose its experts' placement too instead of loading the artifact, and its
+// instance gives its Model back when it ends (a Model with a loop adapter is not kept); any other kept Model is freed
+// before the start reads the free memory.
 [[nodiscard]] ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& device,
                                                       EnginePlan* plan = nullptr,
-                                                      std::shared_ptr<expert_offload::HostSlotPool> slot_pool = nullptr);
+                                                      std::shared_ptr<expert_offload::HostSlotPool> slot_pool = nullptr,
+                                                      const std::shared_ptr<ModelShelf>& shelf = nullptr);
 
 } // namespace infernix::runtime
