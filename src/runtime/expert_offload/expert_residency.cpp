@@ -231,6 +231,17 @@ std::uint64_t ExpertResidency::pool_bytes() const noexcept {
     return bytes;
 }
 
+std::uint64_t ExpertResidency::bytes_for_frames(std::uint32_t frames) const {
+    const auto targets  = split_frames(std::min(frames, frame_limit()));
+    std::uint64_t bytes = 0;
+    for (std::size_t p = 0; p < pools_.size(); ++p) {
+        const std::uint64_t need = std::uint64_t{targets[p]} * pools_[p].pitch;
+        const std::uint64_t unit = pools_[p].arena ? pools_[p].arena->chunk_bytes() : 1;
+        bytes += (need + unit - 1) / unit * unit;
+    }
+    return bytes;
+}
+
 std::vector<std::uint32_t> ExpertResidency::split_frames(std::uint32_t frames) const {
     std::vector<std::uint32_t> layers(pools_.size()), limits(pools_.size());
     for (std::size_t p = 0; p < pools_.size(); ++p) {
@@ -261,9 +272,13 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
     for (std::size_t p = 0; p < pools_.size(); ++p) {
         if (targets[p] < pools_[p].frames) { resize_pool(pools_[p], targets[p], compute, vram, limit, out); }
     }
-    for (std::size_t p = 0; p < pools_.size(); ++p) {
-        if (targets[p] > pools_[p].frames && !out.refused && out.spilled == 0 && !out.short_of_room) {
-            resize_pool(pools_[p], targets[p], compute, vram, limit, out);
+    if (elastic()) {
+        grow_pools(targets, compute, vram, limit, out);
+    } else {
+        for (std::size_t p = 0; p < pools_.size(); ++p) {
+            if (targets[p] > pools_[p].frames && !out.refused && out.spilled == 0 && !out.short_of_room) {
+                resize_pool(pools_[p], targets[p], compute, vram, limit, out);
+            }
         }
     }
     if (table_dirty_) { upload_table(compute); }
@@ -351,7 +366,6 @@ void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t
         }
         return;
     }
-    auto* base = pool.base();
     if (frames < pool.frames) {
         // With the SSD tier, experts that keep a RAM copy leave first (report_evictions demotes nothing; as lend).
         pool.controller->resize(frames, commands, tier_ != nullptr ? &admissible_ : nullptr);
@@ -363,35 +377,77 @@ void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t
         const std::size_t keep = static_cast<std::size_t>(frames) * pool.pitch;
         while (pool.arena->mapped_bytes() >= keep + pool.arena->chunk_bytes()) { pool.arena->unmap_chunk(); }
         pool.frames = frames;
-    } else if (frames > pool.frames) {
-        const std::size_t need = static_cast<std::size_t>(frames) * pool.pitch;
-        while (pool.arena->mapped_bytes() < need) {
-            guard.begin();
-            if (room() < static_cast<std::int64_t>(pool.arena->chunk_bytes())) {
-                out.short_of_room = true; // free memory went since sizing: stop before the chunk, not after it
-                break;
-            }
-            if (!pool.arena->map_chunk()) {
-                out.refused = true;
-                break;
-            }
-            // Touch the chunk so its memory is resident before free memory is read again.
-            CUDA_CHECK(cudaMemsetAsync(base + pool.arena->mapped_bytes() - pool.arena->chunk_bytes(), 0,
-                                       pool.arena->chunk_bytes(), compute));
-            CUDA_CHECK(cudaStreamSynchronize(compute));
-            if (const std::uint64_t spilled = guard.end(pool.arena->chunk_bytes()); spilled != 0) {
-                out.spill_readings = guard.readings(pool.arena->chunk_bytes());
-                pool.arena->unmap_chunk();
-                out.spilled = spilled;
-                break;
-            }
+    }
+}
+
+void ExpertResidency::grow_pools(const std::vector<std::uint32_t>& targets, cudaStream_t compute,
+                                 VramBudgetSource& vram, const std::optional<GrowthLimit>& limit, Resize& out) {
+    SpillGuard guard(vram);
+    // The bytes the reading guard.begin() just took leaves a grow (growth_room); without a limit, no bound.
+    const auto room = [&]() -> std::int64_t {
+        return limit ? growth_room(guard.before(), *limit) : std::numeric_limits<std::int64_t>::max();
+    };
+    // Maps one chunk of `pool`; false (out.* says why) when the grow must stop: the device has no more memory for any
+    // pool.
+    const auto map_one = [&](Pool& pool) -> bool {
+        guard.begin();
+        if (room() < static_cast<std::int64_t>(pool.arena->chunk_bytes())) {
+            out.short_of_room = true; // free memory went since sizing: stop before the chunk, not after it
+            return false;
         }
-        const auto backed =
-            static_cast<std::uint32_t>(std::min<std::uint64_t>(frames, pool.arena->mapped_bytes() / pool.pitch));
+        if (!pool.arena->map_chunk()) {
+            out.refused = true;
+            return false;
+        }
+        // Touch the chunk so its memory is resident before free memory is read again.
+        CUDA_CHECK(cudaMemsetAsync(pool.base() + pool.arena->mapped_bytes() - pool.arena->chunk_bytes(), 0,
+                                   pool.arena->chunk_bytes(), compute));
+        CUDA_CHECK(cudaStreamSynchronize(compute));
+        if (const std::uint64_t spilled = guard.end(pool.arena->chunk_bytes()); spilled != 0) {
+            out.spill_readings = guard.readings(pool.arena->chunk_bytes());
+            pool.arena->unmap_chunk();
+            out.spilled = spilled;
+            return false;
+        }
+        return true;
+    };
+    const auto stopped = [&] { return out.refused || out.spilled != 0 || out.short_of_room; };
+    // The pools rise together through even levels (frames a layer, as split_frames gives them), each level at most one
+    // chunk above the last for the widest pool, so a stop leaves every pool at the last level's share (a pool
+    // within one chunk past it), and a pool above a level (an earlier uneven grow) waits until the levels reach it.
+    std::uint64_t widest = 0, level = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t p = 0; p < pools_.size(); ++p) {
+        const std::uint64_t layers = pools_[p].layers.size();
+        widest = std::max(widest, pools_[p].pitch * layers);
+        if (targets[p] > pools_[p].frames && layers != 0) { level = std::min(level, pools_[p].frames / layers); }
+    }
+    if (level != std::numeric_limits<std::uint64_t>::max()) {
+        const std::uint64_t step = std::max<std::uint64_t>(1, kChunkBytes / std::max<std::uint64_t>(1, widest));
+        for (bool below = true; below;) {
+            level += step;
+            below = false;
+            for (std::size_t p = 0; p < pools_.size() && !stopped(); ++p) {
+                Pool& pool = pools_[p];
+                const std::uint64_t share = std::min<std::uint64_t>(level * pool.layers.size(), targets[p]);
+                below = below || share < targets[p];
+                while (pool.arena->mapped_bytes() < share * pool.pitch && map_one(pool)) {}
+            }
+            if (stopped()) { break; }
+        }
+    }
+    // Each pool takes the frames its chunks back, up to its share of the level reached: a stop keeps them even (a pool's
+    // chunk slack past its share waits for a later level, as the frames that fit in no level did before).
+    for (std::size_t p = 0; p < pools_.size(); ++p) {
+        Pool& pool               = pools_[p];
+        const std::uint64_t cap  = level == std::numeric_limits<std::uint64_t>::max()
+                                       ? targets[p]
+                                       : std::min<std::uint64_t>(targets[p], level * pool.layers.size());
+        const auto backed = static_cast<std::uint32_t>(std::min<std::uint64_t>(cap, pool.arena->mapped_bytes() / pool.pitch));
         if (backed > pool.frames) {
-            pool.controller->resize(backed, commands);
+            pool.commands.clear();
+            pool.controller->resize(backed, pool.commands);
             pool.frames = backed;
-            take_loads(commands);
+            take_loads(pool.commands);
         }
     }
 }

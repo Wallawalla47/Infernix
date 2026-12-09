@@ -26,9 +26,13 @@ constexpr std::size_t kNgramHeaderBytes   = 68;
 constexpr std::uint64_t kMaxAdapterConfigBytes = 4ull << 20; // a PEFT adapter_config.json is about 1 kB
 constexpr const char* kAdapterConfig  = "adapter_config.json";
 constexpr const char* kAdapterWeights = "adapter_model.safetensors";
-constexpr const char* kSidecarFile    = "sidecar.json";
-constexpr std::uint64_t kMaxSidecarBytes = 1ull << 20; // a sidecar.json is a few kB
-constexpr const char* kSidecarFormat  = "ablate-direction-v2";
+constexpr std::uint64_t kMaxRunJsonBytes = 1ull << 20; // a tools/ablate run.json is a few kB
+// A sidecar's safetensors header is its config and two tensor entries: a few kB (its gate's fit record included). A
+// larger header is some other safetensors file (a checkpoint shard), not read.
+constexpr std::uint64_t kMaxSidecarHeaderBytes = 1ull << 20;
+constexpr const char* kSidecarFormat  = "ablate-direction-v3";
+// The file name tools/ablate gives the sidecars inside its run folders: such a sidecar takes its folder's name.
+constexpr const char* kRunSidecarFile = "sidecar.safetensors";
 
 // NVIDIA's published FP8 table records no scale in its header; infernix-serve knows it by id.
 constexpr const char* kKnownFp8Volumes[] = {"59e5d77e802ac95d8faf0a800b8f2301"};
@@ -207,20 +211,26 @@ std::optional<ScannedAdapter> read_adapter(const std::filesystem::path& config_p
     return adapter;
 }
 
-// A sidecar.json in the folders: nothing when it is another file of that name or a sidecar cutting no layer.
+// A .safetensors file in the folders: a sidecar when its header's metadata names the sidecar format; nothing for any
+// other safetensors file (an adapter's weights, a checkpoint shard) or a sidecar cutting no layer.
 std::optional<ScannedSidecar> read_sidecar(const std::filesystem::path& path, std::optional<std::string>& issue) {
     const std::uint64_t bytes = file_size_or_zero(path);
-    if (bytes == 0 || bytes > kMaxSidecarBytes) { return std::nullopt; }
+    if (bytes < 8) { return std::nullopt; }
     std::ifstream in(path, std::ios::binary);
-    std::string text(static_cast<std::size_t>(bytes), '\0');
+    char length[8];
+    if (!in.read(length, sizeof(length))) { return std::nullopt; }
+    const std::uint64_t header_bytes = read_le<std::uint64_t>(length);
+    if (header_bytes == 0 || header_bytes > kMaxSidecarHeaderBytes || header_bytes > bytes - 8) { return std::nullopt; }
+    std::string text(static_cast<std::size_t>(header_bytes), '\0');
     if (!in.read(text.data(), static_cast<std::streamsize>(text.size()))) { return std::nullopt; }
-    Json sidecar;
+    if (text.find(kSidecarFormat) == std::string::npos) { return std::nullopt; } // not a sidecar: skip the parse
+    Json header;
     try {
-        sidecar = Json::parse(text);
+        header = Json::parse(text);
     } catch (const Json::exception&) {
         return std::nullopt;
     }
-    return parse_sidecar(path, sidecar, issue);
+    return parse_sidecar(path, header, bytes - 8 - header_bytes, issue);
 }
 
 // A tools/ablate run directory's fit/ folder (one trial sidecar per trial): not walked.
@@ -228,7 +238,7 @@ bool ablate_run_fit_folder(const std::filesystem::path& dir) {
     if (!iequals(path_utf8(dir.filename()), "fit")) { return false; }
     const std::filesystem::path run = dir.parent_path() / "run.json";
     const std::uint64_t bytes       = file_size_or_zero(run);
-    if (bytes == 0 || bytes > kMaxSidecarBytes) { return false; }
+    if (bytes == 0 || bytes > kMaxRunJsonBytes) { return false; }
     std::ifstream in(run, std::ios::binary);
     std::string text(static_cast<std::size_t>(bytes), '\0');
     if (!in.read(text.data(), static_cast<std::streamsize>(text.size()))) { return false; }
@@ -616,7 +626,7 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
             }
             if (!entry.is_regular_file(status_error)) { continue; }
             const std::filesystem::path& path = entry.path();
-            if (iequals(path_utf8(path.filename()), kSidecarFile)) {
+            if (has_extension(path, ".safetensors") && !iequals(path_utf8(path.filename()), kAdapterWeights)) {
                 const std::string id = path_utf8(std::filesystem::weakly_canonical(path, status_error));
                 if (!visited_files.insert(id).second) { continue; }
                 std::optional<std::string> issue;
@@ -625,6 +635,13 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                     scan.sidecars.push_back(std::move(*sidecar));
                 }
                 if (issue) { scan.issues.push_back({path, *issue}); }
+                continue;
+            }
+            if (iequals(path_utf8(path.filename()), "sidecar.json")) {
+                // An old-format sidecar: listed for the launcher's Convert, never offered to --ablate.
+                const std::string id = path_utf8(std::filesystem::weakly_canonical(path, status_error));
+                if (!visited_files.insert(id).second) { continue; }
+                if (std::optional<OldSidecar> old = read_old_sidecar(path)) { scan.old_sidecars.push_back(std::move(*old)); }
                 continue;
             }
             if (iequals(path_utf8(path.filename()), kAdapterConfig)) {
@@ -749,6 +766,9 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
         }
     }
     std::sort(scan.sidecars.begin(), scan.sidecars.end(), [](const ScannedSidecar& a, const ScannedSidecar& b) {
+        return std::tie(a.name, a.key) < std::tie(b.name, b.key);
+    });
+    std::sort(scan.old_sidecars.begin(), scan.old_sidecars.end(), [](const OldSidecar& a, const OldSidecar& b) {
         return std::tie(a.name, a.key) < std::tie(b.name, b.key);
     });
     std::sort(scan.models.begin(), scan.models.end(), [](const ScannedModel& a, const ScannedModel& b) {
@@ -882,6 +902,18 @@ Json to_json(const LibraryScan& scan) {
             {"modified", c.modified},
         });
     }
+    Json old_sidecars = Json::array();
+    for (const OldSidecar& o : scan.old_sidecars) {
+        old_sidecars.push_back({
+            {"key", o.key},
+            {"name", o.name},
+            {"path", path_utf8(o.path)},
+            {"dir", path_utf8(o.path.parent_path())},
+            {"target", path_utf8(o.target)},
+            {"bytes", o.bytes},
+            {"problem", optional_text(o.problem)},
+        });
+    }
     Json issues = Json::array();
     for (const ScanIssue& issue : scan.issues) {
         issues.push_back({{"path", path_utf8(issue.path)}, {"message", issue.message}});
@@ -894,6 +926,7 @@ Json to_json(const LibraryScan& scan) {
             {"ngram_volumes", volumes},
             {"adapters", adapters},
             {"sidecars", sidecars},
+            {"old_sidecars", old_sidecars},
             {"issues", issues}};
 }
 
@@ -973,56 +1006,80 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
     return lower(*adapter.config.base_model).find(model.family) != std::string::npos;
 }
 
-std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, const Json& sidecar,
-                                            std::optional<std::string>& issue) {
-    if (!sidecar.is_object()) { return std::nullopt; }
-    const auto format = sidecar.find("format");
-    if (format == sidecar.end() || !format->is_string() || format->get<std::string>() != kSidecarFormat) {
-        return std::nullopt;
-    }
+std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, const Json& header,
+                                            const std::uint64_t data_bytes, std::optional<std::string>& issue) {
+    if (!header.is_object()) { return std::nullopt; }
+    const auto metadata = header.find("__metadata__");
+    if (metadata == header.end() || !metadata->is_object()) { return std::nullopt; }
     const auto text = [](const Json& object, const char* key) -> std::optional<std::string> {
         if (!object.is_object()) { return std::nullopt; }
         const auto it = object.find(key);
         return it != object.end() && it->is_string() ? std::optional<std::string>(it->get<std::string>()) : std::nullopt;
     };
+    if (text(*metadata, "format") != kSidecarFormat) { return std::nullopt; }
     ScannedSidecar result;
     result.path = path;
     result.key  = sha256_hex(path_utf8(path)).substr(0, 32);
-    result.name = path_utf8(path.parent_path().filename());
-    const auto dim = sidecar.find("direction_dim");
-    if (dim == sidecar.end() || !dim->is_number_unsigned() || dim->get<std::uint64_t>() == 0) {
-        issue = "ablation sidecar: direction_dim is not a positive integer";
+    result.name = iequals(path_utf8(path.filename()), kRunSidecarFile) ? path_utf8(path.parent_path().filename())
+                                                                       : path_utf8(path.stem());
+    Json sidecar;
+    try {
+        sidecar = Json::parse(text(*metadata, "config").value_or(""));
+    } catch (const Json::exception&) {
+        issue = "ablation sidecar: its metadata's config is not JSON";
         return std::nullopt;
     }
-    result.direction_dim            = dim->get<std::uint64_t>();
-    const std::optional<std::string> file = text(sidecar, "direction_file");
-    if (!file || !safe_relative(*file)) {
-        issue = "ablation sidecar: no direction_file beside it";
+    if (!sidecar.is_object()) {
+        issue = "ablation sidecar: its metadata's config is not a JSON object";
         return std::nullopt;
     }
-    result.direction_file           = path.parent_path() / utf8_path(*file);
-    result.bytes                    = file_size_or_zero(result.direction_file);
-    const std::uint64_t row_bytes   = result.direction_dim * 4;
-    const bool per_layer            = text(sidecar, "direction_layout").value_or("shared") == "per_layer";
-    if (result.bytes == 0 || result.bytes % row_bytes != 0 || (!per_layer && result.bytes != row_bytes)) {
-        issue = "ablation sidecar: " + *file + " is not " + (per_layer ? "whole rows" : "one row") + " of " +
-                std::to_string(result.direction_dim) + " float32 values";
+    // The direction: an F32 [rows, hidden size] tensor inside the file's data.
+    const auto direction = header.find("direction");
+    const bool shaped    = direction != header.end() && direction->is_object() &&
+                        direction->value("dtype", std::string{}) == "F32" && direction->contains("shape") &&
+                        (*direction)["shape"].is_array() && (*direction)["shape"].size() == 2 &&
+                        (*direction)["shape"][0].is_number_unsigned() && (*direction)["shape"][1].is_number_unsigned() &&
+                        direction->contains("data_offsets") && (*direction)["data_offsets"].is_array() &&
+                        (*direction)["data_offsets"].size() == 2 &&
+                        (*direction)["data_offsets"][0].is_number_unsigned() &&
+                        (*direction)["data_offsets"][1].is_number_unsigned();
+    if (shaped) {
+        result.rows          = (*direction)["shape"][0].get<std::uint64_t>();
+        result.direction_dim = (*direction)["shape"][1].get<std::uint64_t>();
+    }
+    const std::uint64_t begin = shaped ? (*direction)["data_offsets"][0].get<std::uint64_t>() : 0;
+    const std::uint64_t end   = shaped ? (*direction)["data_offsets"][1].get<std::uint64_t>() : 0;
+    if (!shaped || result.rows == 0 || result.direction_dim == 0 || result.rows > (1ull << 20) ||
+        result.direction_dim > (1ull << 20) || end < begin || end > data_bytes ||
+        end - begin != result.rows * result.direction_dim * 4) {
+        issue = "ablation sidecar: no F32 [rows, hidden size] direction tensor inside the file";
         return std::nullopt;
     }
-    result.rows = result.bytes / row_bytes;
-    // The lanes' tables: alpha_attn_per_layer and alpha_mlp_per_layer, or alpha_per_layer for both.
+    result.bytes = file_size_or_zero(path);
+    // The lanes' tables: alpha_attn_per_layer and alpha_mlp_per_layer, or alpha_per_layer for both. A layer's value is
+    // one alpha, or (a layer the model runs more than once) a list of one a pass; the layer is cut when one is above 0.
     const auto lane = [&](const char* key, std::uint64_t& cut) -> bool {
         const auto table = sidecar.find(key);
         if (table == sidecar.end()) { return true; }
         if (!table->is_object()) { return false; }
         for (const auto& [layer, alpha] : table->items()) {
-            if (!alpha.is_number() || layer.empty() ||
-                !std::all_of(layer.begin(), layer.end(), [](char c) { return c >= '0' && c <= '9'; }) ||
+            if (layer.empty() || !std::all_of(layer.begin(), layer.end(), [](char c) { return c >= '0' && c <= '9'; }) ||
                 layer.size() > 6) {
                 return false;
             }
+            bool cuts = false;
+            if (alpha.is_number()) {
+                cuts = alpha.get<double>() > 0.0;
+            } else if (alpha.is_array() && !alpha.empty()) {
+                for (const Json& pass : alpha) {
+                    if (!pass.is_number()) { return false; }
+                    cuts = cuts || pass.get<double>() > 0.0;
+                }
+            } else {
+                return false;
+            }
             result.layer_bound = std::max<std::uint64_t>(result.layer_bound, std::stoull(layer) + 1);
-            if (alpha.get<double>() > 0.0) { ++cut; }
+            if (cuts) { ++cut; }
         }
         return true;
     };
@@ -1037,7 +1094,7 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
     if (result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
     result.artifact_id = text(sidecar, "artifact_id");
     const auto gate    = sidecar.find("gate");
-    result.gated       = gate != sidecar.end() && gate->is_object();
+    result.gated       = gate != sidecar.end() && gate->is_object() && header.contains("gate");
     const auto generation  = sidecar.find("generation");
     if (generation != sidecar.end()) {
         result.source = text(*generation, "source");

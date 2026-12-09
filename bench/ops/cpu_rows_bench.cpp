@@ -8,6 +8,7 @@
 // FNV-1a hash of the outputs (equal across ISAs and builds: the sums are exact integers).
 //
 //   infernix_cpu_rows_bench [--format a16|w4a4|fp8] [--reps 200] [--trials 7] [--columns 1,2,3,4,5,6,7,8]
+//                           [--isa avxvnni]
 //
 // --records K (a16 or w4a4): whole experts instead (expert_forward_a16 / expert_forward, as a CPU-served miss runs
 // one), over K Flash-Next records with converted experts' scale statistics (each row's scales near a row level, a
@@ -19,9 +20,14 @@
 //                           [--isa avxvnni]
 //
 // --csf 0|1 (a16, w4a4, without --records): the gate/up matrix of one record with those scale statistics, expanded (0)
-// or as a CSF record (1), in place of random units. --decode-only: the CSF scale decode alone (csf::unit_scales_sse,
-// the CPU walks' per-unit decode) over that record's gate/up row groups, in ns a unit; run it pinned to a P-core and an
-// E-core to compare them.
+// or as a CSF record (1), in place of random units. --activations uniform|normal|spread|narrow|wide: the activations'
+// distribution (default uniform); a16 prints its share of narrow blocks. --matrix down: the down matrix with h-length
+// columns (--activations swiglu: silu(N(0, 4)) * N(0, 1), h-like) instead of gate/up. --isa NAME: that ISA only.
+// --call-rgs K (a16): K row groups a kernel call, as the CPU engine calls it (2: a gate/up unit, 1: a down row group),
+// instead of every row group in one call.
+// --encode: encode_a16 of one column alone, in ns a column. --decode-only: the CSF scale decode alone
+// (csf::unit_scales_sse, the CPU walks' per-unit decode) over that record's gate/up row groups, in ns a unit; run it
+// pinned to a P-core and an E-core to compare them.
 
 #include "ops/offloaded_sparse_moe/cpu/fp8_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
@@ -43,6 +49,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace moe   = infernix::ops::offloaded_moe;
@@ -91,10 +98,58 @@ struct Kernel {
     std::function<std::uint64_t()> hash;
 };
 
+// --activations: uniform (-2, 2); normal N(0, 1); spread, N(0, 1) times a per-element 2^N(0, 1.5) (channels of
+// unequal magnitude, as hidden states have); narrow, every element in [1, 2) (every A16 block narrow); wide, N(0, 1)
+// with each block's last element 2^-9 of its largest and an odd mantissa (every A16 block wide, w4a16_expert.h): the
+// share of narrow blocks depends on it, so do the A16 kernels' times.
+std::string g_activations = "uniform";
+
+// The A16 block type encode_a16 writes. The bench builds against either form of the kernel: with per-block narrow
+// flags beside the blocks (encode_a16's fourth argument, rg16_row_sums_a16's `narrow`) or without (flags stay 0).
+template <class B>
+B* a16_block_pointer(int (*)(const std::uint16_t*, int, B*));
+template <class B>
+B* a16_block_pointer(int (*)(const std::uint16_t*, int, B*, std::uint8_t*));
+using A16Blk = std::remove_pointer_t<decltype(a16_block_pointer(&moe::encode_a16))>;
+template <class B>
+int encode_a16_any(const std::uint16_t* v, int n, B* out, std::uint8_t* narrow) {
+    if constexpr (requires { moe::encode_a16(v, n, out, narrow); }) { return moe::encode_a16(v, n, out, narrow); }
+    else { return moe::encode_a16(v, n, out); }
+}
+template <class B>
+void row_sums_a16_any(moe::CpuIsa isa, const moe::Rg16Matrix& m, int rg_begin, int rg_end, const B* const* acts,
+                      const std::uint8_t* const* narrow, int n, std::int64_t* out) {
+    if constexpr (requires { moe::rg16_row_sums_a16(isa, m, rg_begin, rg_end, acts, narrow, n, out); }) {
+        moe::rg16_row_sums_a16(isa, m, rg_begin, rg_end, acts, narrow, n, out);
+    } else {
+        moe::rg16_row_sums_a16(isa, m, rg_begin, rg_end, acts, n, out);
+    }
+}
+
 std::vector<std::uint16_t> random_bf16(std::mt19937_64& rng, int n) {
     std::uniform_real_distribution<float> value(-2.0f, 2.0f);
+    std::normal_distribution<float> normal(0.0f, 1.0f), level(0.0f, 1.5f), gate(0.0f, 2.0f);
     std::vector<std::uint16_t> x(static_cast<std::size_t>(n));
-    for (auto& v : x) { v = bf16_bits(value(rng)); }
+    std::uniform_real_distribution<float> one_two(1.0f, 2.0f);
+    for (auto& v : x) {
+        const float f = g_activations == "uniform"  ? value(rng)
+                      : g_activations == "normal"   ? normal(rng)
+                      : g_activations == "narrow"   ? one_two(rng) * (rng() & 1 ? -1.0f : 1.0f)
+                      : g_activations == "spread"   ? normal(rng) * std::exp2(level(rng))
+                      : g_activations == "swiglu"   ? [&] {
+                            const float a = gate(rng);
+                            return a / (1.0f + std::exp(-a)) * normal(rng);
+                        }()
+                                                    : normal(rng);
+        v = bf16_bits(f);
+    }
+    if (g_activations == "wide") {
+        for (int b = 0; b + 16 <= n; b += 16) {
+            int top = 0;
+            for (int j = 0; j < 15; ++j) { top = std::max(top, (x[static_cast<std::size_t>(b + j)] >> 7) & 0xFF); }
+            if (top > 10) { x[static_cast<std::size_t>(b + 15)] = static_cast<std::uint16_t>(((top - 9) << 7) | 1); }
+        }
+    }
     return x;
 }
 
@@ -276,11 +331,18 @@ int run_decode_only(int reps, int trials) {
 }
 
 int main(int argc, char** argv) {
-    int reps = 200, trials = 7, records = 0, threads = 1, hot_csf = -1;
-    std::string format       = "a16", isa;
+    int reps = 200, trials = 7, records = 0, threads = 1, hot_csf = -1, call_rgs = 0;
+    std::string format       = "a16", isa, which = "gate_up";
+    bool encode_only         = false;
     std::vector<int> columns = {1, 2, 3, 4, 5, 6, 7, 8};
-    for (int i = 1; i + 1 < argc; i += 2) {
-        const std::string key = argv[i], value = argv[i + 1];
+    bool decode_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string key = argv[i];
+        // Bare flags anywhere; every other option takes the next argument.
+        if (key == "--decode-only") { decode_only = true; continue; }
+        if (key == "--encode") { encode_only = true; continue; }
+        if (i + 1 >= argc) { break; }
+        const std::string value = argv[++i];
         if (key == "--reps") { reps = std::stoi(value); }
         else if (key == "--trials") { trials = std::stoi(value); }
         else if (key == "--columns") { columns = parse_list(value); }
@@ -289,10 +351,11 @@ int main(int argc, char** argv) {
         else if (key == "--threads") { threads = std::stoi(value); }
         else if (key == "--isa") { isa = value; }
         else if (key == "--csf") { hot_csf = std::stoi(value); }
+        else if (key == "--activations") { g_activations = value; }
+        else if (key == "--matrix") { which = value; }
+        else if (key == "--call-rgs") { call_rgs = std::stoi(value); }
     }
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--decode-only") { return run_decode_only(reps, trials); }
-    }
+    if (decode_only) { return run_decode_only(reps, trials); }
     if (records > 0) {
         if (format != "a16" && format != "w4a4") {
             std::fprintf(stderr, "--records: --format a16 or w4a4\n");
@@ -301,19 +364,48 @@ int main(int argc, char** argv) {
         return run_records(format, records, std::max(threads, 1), reps, trials, columns, isa);
     }
     const moe::ExpertShape shape = moe::kFlashNextShape;
-    const int rgs = shape.gate_up_row_groups(), blocks = shape.gate_up_blocks();
+    // --matrix down: the down matrix (row groups of hidden rows, intermediate / 16 blocks a row) and h-length columns.
+    const bool down = which == "down";
+    const int rgs = down ? shape.down_row_groups() : shape.gate_up_row_groups();
+    const int blocks = down ? shape.down_blocks() : shape.gate_up_blocks();
+    const int length = 16 * blocks;
     std::mt19937_64 rng(7);
     constexpr int kMaxColumns = 8;
+    if (encode_only) {
+        // --encode: encode_a16 of one column of `length` elements (the x or h of a CPU job), ns a call, eight columns
+        // in turn.
+        std::vector<std::vector<std::uint16_t>> xs(kMaxColumns);
+        for (auto& x : xs) { x = random_bf16(rng, length); }
+        std::vector<A16Blk> out(static_cast<std::size_t>(blocks));
+        std::vector<std::uint8_t> flags(static_cast<std::size_t>(blocks));
+        std::vector<double> ns;
+        int sink = 0;
+        for (int t = 0; t < trials; ++t) {
+            const auto begin = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) {
+                sink += encode_a16_any(xs[r % kMaxColumns].data(), length, out.data(), flags.data());
+            }
+            const auto elapsed = std::chrono::steady_clock::now() - begin;
+            ns.push_back(std::chrono::duration<double, std::nano>(elapsed).count() / reps);
+        }
+        std::sort(ns.begin(), ns.end());
+        std::printf("encode %s activations, %d elements: median %.1f ns a column (min %.1f) | %.2f ns a block"
+                    " | sink %d\n",
+                    g_activations.c_str(), length, ns[ns.size() / 2], ns.front(), ns[ns.size() / 2] / blocks, sink);
+        return 0;
+    }
 
     // Every format's state lives here; the kernel closures refer to it.
     std::vector<std::uint8_t> matrix;
-    std::vector<std::vector<canon::A16Block>> a16(kMaxColumns);
+    std::vector<std::vector<A16Blk>> a16(kMaxColumns);
+    std::vector<std::vector<std::uint8_t>> a16_flags(kMaxColumns);
     std::vector<std::vector<canon::A4Block>> a4(kMaxColumns);
     std::vector<std::vector<moe::CpuLimbSlice>> limbs(kMaxColumns);
     std::vector<int> emax(kMaxColumns);
     std::vector<std::int64_t> sums;
     std::vector<std::vector<std::uint16_t>> h(kMaxColumns, std::vector<std::uint16_t>(static_cast<std::size_t>(moe::kIntermediate)));
-    std::vector<const canon::A16Block*> a16_ptrs;
+    std::vector<const A16Blk*> a16_ptrs;
+    std::vector<const std::uint8_t*> a16_flag_ptrs;
     std::vector<const canon::A4Block*> a4_ptrs;
     std::vector<const moe::CpuLimbSlice*> limb_ptrs;
     std::vector<std::uint16_t*> h_ptrs;
@@ -323,7 +415,7 @@ int main(int argc, char** argv) {
     // --csf 0 / 1 (a16, w4a4): the gate/up matrix of a record with converted experts' scale statistics, expanded (0) or
     // as a CSF record (1); otherwise random units.
     std::vector<std::uint32_t> table;
-    if ((format == "a16" || format == "w4a4") && hot_csf >= 0) {
+    if ((format == "a16" || format == "w4a4") && hot_csf >= 0 && !down) {
         matrix = realistic_record(rng, shape);
         if (hot_csf == 1) {
             table.resize(static_cast<std::size_t>(moe::csf::Geometry::of(shape).table_words()));
@@ -332,24 +424,47 @@ int main(int argc, char** argv) {
     }
     if (format == "a16" || format == "w4a4") {
         if (hot_csf < 0) { matrix = random_units(rng, rgs, blocks); }
+        int narrow_blocks = 0;
         for (int c = 0; c < kMaxColumns; ++c) {
-            const auto x = random_bf16(rng, shape.hidden);
+            const auto x = random_bf16(rng, length);
             if (format == "a16") {
                 a16[c].resize(static_cast<std::size_t>(blocks));
-                (void)moe::encode_a16(x.data(), shape.hidden, a16[c].data());
+                a16_flags[c].assign(static_cast<std::size_t>(blocks), 0);
+                (void)encode_a16_any(x.data(), length, a16[c].data(), a16_flags[c].data());
                 a16_ptrs.push_back(a16[c].data());
+                a16_flag_ptrs.push_back(a16_flags[c].data());
+                narrow_blocks += static_cast<int>(std::count(a16_flags[c].begin(), a16_flags[c].end(), 1));
             } else {
                 a4[c].resize(static_cast<std::size_t>(blocks));
-                moe::quantize_a4(moe::CpuIsa::kScalar, x.data(), shape.hidden, 1.0f, a4[c].data());
+                moe::quantize_a4(moe::CpuIsa::kScalar, x.data(), length, 1.0f, a4[c].data());
                 a4_ptrs.push_back(a4[c].data());
             }
+        }
+        if (format == "a16") {
+            // The share a call takes narrow: blocks whose first n columns are all narrow.
+            std::printf("# %s activations: %d of %d A16 blocks narrow; taken narrow by width:", g_activations.c_str(),
+                        narrow_blocks, kMaxColumns * blocks);
+            for (int n = 1; n <= kMaxColumns; ++n) {
+                int taken = 0;
+                for (int b = 0; b < blocks; ++b) {
+                    bool all = true;
+                    for (int c = 0; c < n; ++c) { all = all && a16_flags[c][static_cast<std::size_t>(b)] != 0; }
+                    taken += all;
+                }
+                std::printf(" %d: %.3f", n, static_cast<double>(taken) / blocks);
+            }
+            std::printf("\n");
         }
         kernel.weight_bytes = matrix.size();
         kernel.call = [&](moe::CpuIsa isa, int n) {
             sums.resize(static_cast<std::size_t>(rgs) * 16 * n);
             if (format == "a16") {
-                moe::rg16_row_sums_a16(isa, {matrix.data(), blocks, table.empty() ? nullptr : table.data(), 0}, 0, rgs,
-                                       a16_ptrs.data(), n, sums.data());
+                const moe::Rg16Matrix m{matrix.data(), blocks, table.empty() ? nullptr : table.data(), 0};
+                const int step = call_rgs > 0 ? call_rgs : rgs;
+                for (int rg = 0; rg < rgs; rg += step) {
+                    row_sums_a16_any(isa, m, rg, std::min(rg + step, rgs), a16_ptrs.data(), a16_flag_ptrs.data(), n,
+                                     sums.data() + static_cast<std::size_t>(rg) * 16 * n);
+                }
             } else {
                 moe::rg16_row_sums(isa, {matrix.data(), blocks, table.empty() ? nullptr : table.data(), 0}, 0, rgs,
                                    a4_ptrs.data(), n, sums.data());
@@ -393,8 +508,9 @@ int main(int argc, char** argv) {
 
     std::printf("# %s CPU kernel: %.2f MB of weights a call, one thread\n", format.c_str(),
                 static_cast<double>(kernel.weight_bytes) / 1e6);
+    const std::string wanted = isa; // --isa: that ISA only
     for (const moe::CpuIsa isa : {moe::CpuIsa::kAvx512Vnni, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx2}) {
-        if (!moe::cpu_isa_supported(isa)) { continue; }
+        if (!moe::cpu_isa_supported(isa) || (!wanted.empty() && wanted != isa_name(isa))) { continue; }
         for (const int n : columns) {
             if (n < 1 || n > kMaxColumns) { throw std::invalid_argument("--columns: 1 to 8"); }
             if (format == "fp8") {

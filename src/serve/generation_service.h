@@ -8,6 +8,7 @@
 #include "serve/request.h"
 #include "serve/score.h"
 #include "serve/serve_options.h"
+#include "serve/tool_loop_guard.h"
 
 #include <algorithm>
 #include <chrono>
@@ -183,6 +184,8 @@ struct PreparedRequest {
     std::optional<infernix::PromptInput> next_turn;
     // The request's citable sources (documents.h), for the response's cite tags; null without one.
     std::shared_ptr<const CitationRegistry> citations;
+    // The tool loop the cross-turn guard fired on (--tool-loop-guard; tool_loop_guard.h): repeats 0 when it did not.
+    ToolLoop tool_loop;
 };
 
 // The Engine's options for serving with `options`: the one mapping a start (GenerationService) and

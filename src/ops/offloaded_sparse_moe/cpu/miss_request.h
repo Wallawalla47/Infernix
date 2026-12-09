@@ -22,13 +22,15 @@ inline constexpr int kMaxLandingSlots   = 32;  // landing frames of one call (Mo
 // word after every output is written. With `tiered` set, record[j] is job j's host record (the
 // source's host_table entry); otherwise the service reads its own layer bank. With `a8` set (a GGUF
 // bank's call on the 8-bit activation route, MoeGgmlBank::a8), the jobs take the CPU route's 8-bit
-// functions.
+// functions. With `a16` set (the call's experts on 16-bit activations, MoeExpertSource::activation), a W4A4
+// service's jobs take the exact W4A16 route over the layer's decode scalars (CpuMissService::Layer::decode_scales).
 struct alignas(64) MissRequest {
     std::uint32_t sequence;
     std::int32_t layer;
     std::int32_t jobs;
     std::int32_t tiered;
     std::int32_t a8;
+    std::int32_t a16;
     std::uint64_t record[kMaxCpuJobs];
     std::int32_t expert[kMaxCpuJobs];
     std::int32_t ncols[kMaxCpuJobs];

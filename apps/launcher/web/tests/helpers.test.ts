@@ -70,7 +70,7 @@ export function run(): string[] {
   // U-8: a path box's text: Windows Explorer's "Copy as path" wraps the path in double quotes, which the server
   // would take as part of the name ("sidecar not found: \"E:\...\""); only one surrounding pair goes.
   const paths: [string, string][] = [
-    ['"E:\\Infernix-deploy\\ablation\\sidecar.json"', "E:\\Infernix-deploy\\ablation\\sidecar.json"],
+    ['"E:\\Infernix-deploy\\ablation\\refusal-cut.safetensors"', "E:\\Infernix-deploy\\ablation\\refusal-cut.safetensors"],
     ['  "D:\\My Models\\adapter_model.safetensors"  ', "D:\\My Models\\adapter_model.safetensors"],
     ['" E:\\models "', "E:\\models"],
     ["E:\\models", "E:\\models"],

@@ -6,6 +6,7 @@
 // the core three times in order, the coda once); for every visit, the cut prepared for it (models::ablate_visit_alphas
 // over inkling2::ablate_visits) must be exactly that layer's alpha on that pass, in both lanes.
 
+#include "artifact/safetensors_writer.h"
 #include "models/ablate/binding.h"
 #include "models/ablate/parameters.h"
 #include "models/inkling2/config.h"
@@ -69,12 +70,8 @@ int main() {
         const std::filesystem::path dir = std::filesystem::temp_directory_path() / "inkling2-ablate-visits";
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
-        {
-            std::vector<float> d(kH, 0.0F);
-            d[0] = 1.0F;
-            std::ofstream out(dir / "d.f32.bin", std::ios::binary);
-            out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * sizeof(float)));
-        }
+        std::vector<float> d(kH, 0.0F);
+        d[0] = 1.0F;
         Json tables[2] = {Json::object(), Json::object()};
         for (int lane = 0; lane < 2; ++lane) {
             for (std::uint32_t l = 0; l < kLayers; ++l) {
@@ -87,16 +84,13 @@ int main() {
                 }
             }
         }
-        {
-            std::ofstream out(dir / "sidecar.json");
-            out << Json{{"format", "ablate-direction-v2"},   {"direction_dtype", "float32"},
-                        {"direction_dim", kH},                {"direction_file", "d.f32.bin"},
-                        {"alpha_attn_per_layer", tables[0]}, {"alpha_mlp_per_layer", tables[1]},
-                        {"generation", {{"source", "test_ablate_visits"}}}}
-                       .dump();
-        }
+        test::safetensors_writer::write_ablate_sidecar(dir / "sidecar.safetensors",
+                                                       {{"alpha_attn_per_layer", tables[0]},
+                                                        {"alpha_mlp_per_layer", tables[1]},
+                                                        {"generation", {{"source", "test_ablate_visits"}}}},
+                                                       d, kH);
         const models::AblateSidecarBinding binding =
-            models::bind_ablate(dir / "sidecar.json", kLayers, kH, c.layer_passes());
+            models::bind_ablate(dir / "sidecar.safetensors", kLayers, kH, c.layer_passes());
         const std::vector<std::array<float, 2>> alphas = models::ablate_visit_alphas(binding.sidecar, visits);
         require(alphas.size() == order.size(), "one pair of alphas a visit");
         for (std::size_t v = 0; v < order.size(); ++v) {
@@ -113,7 +107,7 @@ int main() {
         // Without pass counts (as a model without a loop binds it) the same lists are refused by name.
         bool refused = false;
         try {
-            (void)models::bind_ablate(dir / "sidecar.json", kLayers, kH);
+            (void)models::bind_ablate(dir / "sidecar.safetensors", kLayers, kH);
         } catch (const std::runtime_error& e) {
             refused = std::string(e.what()).find("runs once") != std::string::npos;
         }

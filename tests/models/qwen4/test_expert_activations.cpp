@@ -6,9 +6,12 @@
 // and verification (MoeConfig::a4_prompts; not under --lossless, whose kernels are its own). Every other artifact
 // refuses the option, and so does the design reference (--reference) off Flash-Next's experts.
 // W4A4 banks run W4A16 when --a16-activations (or --a8-activations, through the same load option) asks for it; it
-// leaves the other banks unchanged. Host only, on a synthetic directory (hidden 64, intermediate 32).
+// leaves the other banks unchanged. With INFERNIX_TMP_A16_DECODE=1 (candidates DP-02; CTest runs this test with and
+// without it) a W4A4 bank by its checkpoint, run W4A4, decodes on 16-bit activations (MoeConfig::a16_decode), except
+// on the lossless route; without it never. Host only, on a synthetic directory (hidden 64, intermediate 32).
 
 #include "artifact/schema.h"
+#include "core/temporary_switches.h"
 #include "models/qwen4/config.h"
 
 #include <cstdint>
@@ -72,6 +75,7 @@ struct Case {
 int main() {
     const Case cases[] = {
         {"W4A4 bank", std::nullopt, true, false, 0},
+        {"W4A4 bank, lossless", std::nullopt, true, false, 0, "", false, false, false, true},
         {"weight-only bank", std::nullopt, false, false, 1},
         {"W4A4 bank, option", std::nullopt, true, true, -1, "--expert-a4-activations"},
         {"weight-only bank, option", std::nullopt, false, true, -1, "--expert-a4-activations"},
@@ -86,6 +90,7 @@ int main() {
         {"optional bank, 16-bit activations", "optional", true, false, 1, "", true},
         {"optional bank, option, design reference", "optional", true, true, -1, "design reference", false, true},
     };
+    const bool a16_decode_switch = temporary_switches::flag("INFERNIX_TMP_A16_DECODE");
     int failures = 0;
     for (const Case& c : cases) {
         artifact::Directory directory;
@@ -109,8 +114,11 @@ int main() {
                                                        : (parsed.text.moe.a16_experts ? 1 : 0);
             // A bank is W4A4 by its checkpoint when it carries scales that are not optional, whatever ran.
             const bool native = c.scales && c.marker != "optional";
+            // A W4A4 bank by its checkpoint, run W4A4, decodes on 16-bit activations (MoeConfig::a16_decode) off the
+            // lossless route, with the switch only.
+            const bool a16_decode = a16_decode_switch && native && got == 0 && !options.lossless;
             if (got != c.expected || parsed.text.moe.a4_optional != (c.marker == "optional") ||
-                parsed.text.moe.a4_native != native) {
+                parsed.text.moe.a4_native != native || parsed.text.moe.a16_decode != a16_decode) {
                 std::fprintf(stderr, "FAIL %s: resolved %d\n", c.name, got);
                 ++failures;
             }
@@ -121,7 +129,7 @@ int main() {
             }
         }
     }
-    std::printf("%s routed-expert activation resolution (%zu cases)\n", failures ? "FAIL" : "PASS",
-                sizeof(cases) / sizeof(cases[0]));
+    std::printf("%s routed-expert activation resolution (%zu cases%s)\n", failures ? "FAIL" : "PASS",
+                sizeof(cases) / sizeof(cases[0]), a16_decode_switch ? ", INFERNIX_TMP_A16_DECODE=1" : "");
     return failures ? 1 : 0;
 }

@@ -1070,8 +1070,12 @@ oracle of [§16.3](#163-op-oracles).
 
 K5 produces the normalized x and its quantized form (codes, block scales, outer scale) once per column (L10). K6 runs
 the 128-row FP32 router with the few-row mapping and its weights fetched before the PDL wait, then a one-CTA tail
-(≤ 32 columns, L14): sigmoid, bias, top-8 by rank counts (each candidate counts the scores above it; ties by index:
-exact, no serial arg-max), γ, and per-expert job lists. Padded rows of a graph batch route no expert (L12).
+(≤ 32 columns, L14): sigmoid, bias, top-8, γ, and per-expert job lists. Padded rows of a graph batch route no expert
+(L12). A column's top 8 is a warp's: each lane keeps its experts' keys and sigmoids in registers, and eight rounds of a
+warp arg-max under the selection order (descending key, ties to the lower index) fill the slots in that order, the set
+and slots rank counts give (since 2026-12-09: the tail's rank counts, every expert against all 128 through shared memory
+and the selected logits read again, made it ~3 µs of a ~11 µs launch; the arg-max took route_kernel from 10.85 / 11.44
+to 7.87 / 8.80 µs at two / three columns, bit-identical). `moe_single` keeps rank counts, a thread an expert.
 
 ### 10.3 Narrow routes (decode, verify)
 

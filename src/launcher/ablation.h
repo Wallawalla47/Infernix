@@ -8,7 +8,7 @@
 // `ablate-python` beside the launcher), installs the tool's packages (numpy and optuna, from PyPI) into
 // <data>/ablation/packages, downloads public prompt sets (the tool's `datasets fetch`, pinned files checked by
 // their SHA-256) into <data>/ablation/prompts, and runs one fit at a time: `init` with the configuration's command
-// line, then `auto`, whose sidecar lands in <data>/ablation/sidecars/<name>. After a run, `choose` keeps another
+// line, then `auto`, whose sidecar lands in <data>/ablation/sidecars/<name>.safetensors. After a run, `choose` keeps another
 // trial of its study (a point of the front its progress shows) as a sidecar of its own.
 //
 // A fit starts its own infernix-serve engines on the whole card, so the launcher unloads its model first and loads
@@ -42,7 +42,7 @@ struct AblationRun {
     EnvOverlay env;
     std::string preset;
     int trials = 300;
-    std::string name; // the sidecar's folder name
+    std::string name; // the sidecar's name: <data>/ablation/sidecars/<name>.safetensors
     bool gate = true; // the exported sidecar carries the run's refusal gate (tools/ablate's default); false passes --no-gate
 };
 
@@ -118,7 +118,7 @@ private:
     };
     struct Choice {
         int trial = 0;
-        std::string name; // the sidecar's folder name
+        std::string name; // the sidecar's name: <data>/ablation/sidecars/<name>.safetensors
     };
     struct Job {
         AblationRun run;
@@ -131,7 +131,7 @@ private:
         std::int64_t ended   = 0;
         Json progress        = nullptr; // the run's progress.json
         std::deque<std::string> log;
-        std::optional<std::string> exported; // the sidecar.json written
+        std::optional<std::string> exported; // the sidecar file written
     };
 
     // Looks for a Python if nothing has yet (state() does on its first call): a request that comes before the page's

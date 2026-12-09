@@ -1371,71 +1371,87 @@ void test_scan_folder() {
     std::filesystem::remove_all(dir, ignored);
 }
 
-// Ablation sidecars (--ablate) in the model folders: an ablate-direction-v2 sidecar.json with its direction file, the
-// models whose geometry it fits and the one it was fitted on; a base direction (no cut), another program's
-// sidecar.json and a tools/ablate run's trial sidecars are not listed.
+// Ablation sidecars (--ablate) in the model folders: a .safetensors file whose metadata names ablate-direction-v3, the
+// models whose geometry it fits and the one it was fitted on; a base direction (no cut), another program's safetensors
+// file, an adapter's weights and a tools/ablate run's trial sidecars are not listed.
 void test_library_sidecars() {
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "infernix-launcher-test-sidecars";
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
-    const auto write = [](const std::filesystem::path& path, const std::string& text) {
+    // A safetensors file: `config` as its metadata's config (format `format`), a [rows, 4] F32 direction (its data
+    // `data_floats` long, to build a short one) and, with `gate_rows`, a [gate_rows, 4] gate.
+    const auto write = [](const std::filesystem::path& path, const Json& config, std::uint64_t rows = 1,
+                          std::uint64_t gate_rows = 0, const std::string& format = "ablate-direction-v3",
+                          std::uint64_t data_floats = 0) {
         std::filesystem::create_directories(path.parent_path());
-        std::ofstream(path, std::ios::binary) << text;
+        Json header = {{"__metadata__", {{"format", format}, {"config", config.dump()}}},
+                       {"direction", {{"dtype", "F32"}, {"shape", {rows, 4}}, {"data_offsets", {0, rows * 16}}}}};
+        if (gate_rows != 0) {
+            header["gate"] = {{"dtype", "F32"}, {"shape", {gate_rows, 4}}, {"data_offsets", {rows * 16, (rows + gate_rows) * 16}}};
+        }
+        std::string text = header.dump();
+        while (text.size() % 8 != 0) { text.push_back(' '); }
+        std::string bytes(8, '\0');
+        for (int i = 0; i < 8; ++i) { bytes[i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
+        bytes += text + std::string((data_floats != 0 ? data_floats : (rows + gate_rows) * 4) * 4, '\0');
+        std::ofstream(path, std::ios::binary) << bytes;
     };
     const std::string id = "00112233445566778899aabbccddeeff";
-    const Json cut = {{"format", "ablate-direction-v2"},
-                      {"direction_dtype", "float32"},
-                      {"direction_dim", 4},
-                      {"direction_file", "d.f32.bin"},
-                      {"default_alpha", 0.0},
-                      {"alpha_attn_per_layer", {{"1", 1.0}, {"2", 0.0}}},
-                      {"alpha_mlp_per_layer", {{"3", 0.5}}},
+    const Json cut = {{"alpha_attn_per_layer", {{"1", 1.0}, {"2", 0.0}}},
+                      {"alpha_mlp_per_layer", {{"3", 0.5}, {"2", {0.0, 0.0, 0.0}}}},
                       {"artifact_id", id},
                       {"generation", {{"source", "test prompts"}, {"fitted_under", {{"artifact", "M-00001-of-00001.infernix"}}}}}};
-    write(root / "refusal-cut" / "sidecar.json", cut.dump());
-    write(root / "refusal-cut" / "d.f32.bin", std::string(16, '\0'));
+    write(root / "refusal-cut.safetensors", cut);
     Json base = cut;
     base["alpha_attn_per_layer"] = Json::object();
     base["alpha_mlp_per_layer"]  = Json::object();
-    write(root / "base" / "sidecar.json", base.dump());
-    write(root / "base" / "d.f32.bin", std::string(16, '\0'));
-    Json short_file = cut;
-    short_file["direction_layout"] = "per_layer";
-    write(root / "short" / "sidecar.json", short_file.dump());
-    write(root / "short" / "d.f32.bin", std::string(10, '\0'));
-    write(root / "other-tool" / "sidecar.json", Json{{"format", "something-else"}}.dump());
-    // A tools/ablate run directory: its trial sidecars stay out of the library, its export does not.
-    write(root / "run" / "run.json", Json{{"schema", "infernix-ablate-run-2"}}.dump());
-    write(root / "run" / "fit" / "s1" / "t0" / "sidecar.json", cut.dump());
-    write(root / "run" / "fit" / "s1" / "t0" / "d.f32.bin", std::string(16, '\0'));
+    write(root / "base.safetensors", base);
+    write(root / "short.safetensors", cut, 4, 0, "ablate-direction-v3", 10);
+    write(root / "other-tool" / "model.safetensors", cut, 1, 0, "pt");
+    write(root / "adapter" / "adapter_model.safetensors", cut);
+    // A per-pass list (a looped model's layer) counts as a cut when one of its passes is.
+    Json looped = base;
+    looped["alpha_per_layer"] = {{"2", {0.0, 0.0, 1.5}}};
+    write(root / "looped.safetensors", looped);
+    // A tools/ablate run directory: its trial sidecars stay out of the library; its candidates (named by their folder)
+    // and its export do not.
+    std::filesystem::create_directories(root / "run");
+    std::ofstream(root / "run" / "run.json", std::ios::binary) << Json{{"schema", "infernix-ablate-run-2"}}.dump();
+    write(root / "run" / "fit" / "s1" / "t0" / "sidecar.safetensors", cut);
+    write(root / "run" / "candidates" / "mine" / "sidecar.safetensors", cut);
     Json gated = cut;
-    gated["gate"] = {{"layer", 3}, {"threshold", 0.5}, {"direction_file", "gate.f32.bin"}, {"calibration", "text"}};
-    write(root / "run" / "export" / "share" / "sidecar.json", gated.dump());
-    write(root / "run" / "export" / "share" / "d.f32.bin", std::string(16, '\0'));
+    gated["gate"] = {{"layers", {3}}, {"weights", {1.0}}, {"thresholds", {{"off", 0.5}, {"on", 0.6}}}, {"calibration", "text"}};
+    write(root / "run" / "export" / "share.safetensors", gated, 1, 1);
 
     const LibraryScan scan = scan_library({root}, 5);
     std::vector<std::string> names;
     for (const ScannedSidecar& sidecar : scan.sidecars) { names.push_back(sidecar.name); }
-    check(names == std::vector<std::string>{"refusal-cut", "share"},
-          "a sidecar that cuts, and a run's export, are listed; a base direction, another file and trials are not");
-    check(scan.dirs.size() == 1 && scan.dirs[0].sidecars == 2, "the folder counts its sidecars");
+    check(names == std::vector<std::string>{"looped", "mine", "refusal-cut", "share"},
+          "sidecars that cut, a run's candidates and export are listed; a base direction, other files and trials are not");
+    check(scan.dirs.size() == 1 && scan.dirs[0].sidecars == 4, "the folder counts its sidecars");
     check(std::any_of(scan.issues.begin(), scan.issues.end(),
-                      [](const ScanIssue& issue) { return issue.path.parent_path().filename() == "short"; }),
-          "a direction file of the wrong size is a scan issue");
+                      [](const ScanIssue& issue) { return issue.path.filename() == "short.safetensors"; }),
+          "a direction tensor that does not fit in the file is a scan issue");
     check(std::none_of(scan.issues.begin(), scan.issues.end(),
-                       [](const ScanIssue& issue) { return issue.path.parent_path().filename() == "other-tool"; }),
-          "another program's sidecar.json is no issue");
-    if (!scan.sidecars.empty()) {
-        const ScannedSidecar& sidecar = scan.sidecars[0];
+                       [](const ScanIssue& issue) {
+                           return issue.path.parent_path().filename() == "other-tool" ||
+                                  issue.path.parent_path().filename() == "adapter";
+                       }),
+          "another program's safetensors file and an adapter's weights are no issue");
+    if (scan.sidecars.size() == 4) {
+        const ScannedSidecar& sidecar = scan.sidecars[2];
         check(sidecar.direction_dim == 4 && sidecar.rows == 1 && sidecar.attn_layers == 1 && sidecar.mlp_layers == 1 &&
-                  sidecar.layer_bound == 4 && sidecar.bytes == 16 && sidecar.artifact_id == id &&
+                  sidecar.layer_bound == 4 && sidecar.bytes == std::filesystem::file_size(sidecar.path) &&
+                  sidecar.path == root / "refusal-cut.safetensors" && sidecar.artifact_id == id &&
                   sidecar.fitted_artifact == "M-00001-of-00001.infernix" && sidecar.source == "test prompts",
               "a sidecar's geometry, cut layers and provenance");
+        check(scan.sidecars[0].attn_layers == 1 && scan.sidecars[0].mlp_layers == 1,
+              "a per-pass list with a pass above 0 cuts its layer");
         const Json json = to_json(scan)["sidecars"];
-        check(json.size() == 2 && json[0]["direction_dim"] == 4 && json[0]["artifact_id"] == id,
+        check(json.size() == 4 && json[2]["direction_dim"] == 4 && json[2]["artifact_id"] == id,
               "the library lists the sidecars");
-        check(json.size() == 2 && json[0]["gated"] == false && json[1]["gated"] == true,
-              "a sidecar.json with a gate object is gated; one without is not");
+        check(json.size() == 4 && json[2]["gated"] == false && json[3]["gated"] == true,
+              "a sidecar with a gate is gated; one without is not");
 
         ScannedModel model;
         model.key         = id;
@@ -1452,6 +1468,135 @@ void test_library_sidecars() {
         stack.rows           = 2;
         check(!sidecar_fits(model, stack), "a per-layer stack needs one row a layer");
     }
+    std::filesystem::remove_all(root, ignored);
+}
+
+// Old-format sidecars (a folder's sidecar.json, ablate-direction-v2) are listed for Convert, never as sidecars; Convert
+// writes the one-file sidecar with the old files' bytes and fields, keeps the old files (sidecar.json renamed), and
+// refuses what it cannot convert.
+void test_old_sidecar_conversion() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "infernix-launcher-test-old-sidecars";
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    const auto write = [](const std::filesystem::path& path, const std::string& bytes) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream(path, std::ios::binary) << bytes;
+    };
+    const auto floats = [](std::size_t n, float base) {
+        std::string out(n * 4, '\0');
+        for (std::size_t i = 0; i < n; ++i) {
+            const float v = base + static_cast<float>(i) * 0.25F;
+            std::memcpy(out.data() + i * 4, &v, 4);
+        }
+        return out;
+    };
+    const Json generation = {{"source", "test prompts"}, {"notes", "n"}};
+    const Json shared = {{"format", "ablate-direction-v2"},   {"direction_dtype", "float32"},
+                         {"direction_dim", 4},                {"direction_layout", "shared"},
+                         {"direction_file", "d.f32.bin"},     {"default_alpha", 0.0},
+                         {"alpha_attn_per_layer", {{"1", 1.5}}}, {"artifact_id", "00112233445566778899aabbccddeeff"},
+                         {"generation", generation}};
+    write(root / "shared" / "sidecar.json", shared.dump());
+    write(root / "shared" / "d.f32.bin", floats(4, 1.0F));
+    Json stack = shared;
+    stack["direction_layout"] = "per_layer";
+    stack.erase("artifact_id");
+    write(root / "stack" / "sidecar.json", stack.dump());
+    write(root / "stack" / "d.f32.bin", floats(12, -1.0F));
+    Json gated = shared;
+    gated["gate"] = {{"layers", {1, 2}}, {"weights", {1.0, 0.5}}, {"thresholds", {{"off", 0.4}, {"on", 0.5}}},
+                     {"calibration", "text"}, {"direction_file", "gate.f32.bin"}};
+    write(root / "gated" / "sidecar.json", gated.dump());
+    write(root / "gated" / "d.f32.bin", floats(4, 2.0F));
+    write(root / "gated" / "gate.f32.bin", floats(8, 3.0F));
+    write(root / "gated" / "gate-calibration.json", Json{{"scores", {{"off", {0.5, 0.6}}}}, {"rank", 4}}.dump());
+    write(root / "gated" / "README.md", "measurements");
+    Json escape = shared;
+    escape["direction_file"] = "../shared/d.f32.bin";
+    write(root / "escape" / "sidecar.json", escape.dump());
+    Json base = shared;
+    base["alpha_attn_per_layer"] = Json::object();
+    write(root / "base" / "sidecar.json", base.dump());
+    write(root / "base" / "d.f32.bin", floats(4, 1.0F));
+    // An old tools/ablate run's export: converted to sidecar.safetensors in its folder (named by the folder).
+    write(root / "run" / "run.json", Json{{"schema", "infernix-ablate-run-2"}}.dump());
+    write(root / "run" / "export" / "share" / "sidecar.json", shared.dump());
+    write(root / "run" / "export" / "share" / "d.f32.bin", floats(4, 1.0F));
+
+    LibraryScan scan = scan_library({root}, 5);
+    std::vector<std::string> names;
+    for (const OldSidecar& old : scan.old_sidecars) { names.push_back(old.name); }
+    check(names == std::vector<std::string>{"escape", "gated", "share", "shared", "stack"},
+          "old sidecars that cut are listed for Convert (a base direction is not)");
+    check(scan.sidecars.empty(), "and none of them as a sidecar --ablate takes");
+    for (const OldSidecar& old : scan.old_sidecars) {
+        if (old.name == "escape") {
+            check(old.problem && old.problem->find("not a file name") != std::string::npos,
+                  "a direction file named outside its folder cannot be converted");
+        }
+        if (old.name == "share") {
+            check(old.target == root / "run" / "export" / "share" / "sidecar.safetensors",
+                  "a run's sidecar converts to its folder's sidecar.safetensors");
+        }
+    }
+
+    for (const char* name : {"shared", "stack", "gated"}) {
+        const std::filesystem::path folder = root / name;
+        const SidecarConversion done       = convert_old_sidecar(folder / "sidecar.json");
+        check(done.target == folder / (std::string(name) + ".safetensors"), (std::string(name) + ": <folder>/<name>.safetensors").c_str());
+        check(!std::filesystem::exists(folder / "sidecar.json") && std::filesystem::exists(folder / "sidecar.v2.json") &&
+                  std::filesystem::exists(folder / "d.f32.bin"),
+              (std::string(name) + ": the old files are kept, sidecar.json as sidecar.v2.json").c_str());
+        const std::string bytes = *read_file(done.target);
+        std::uint64_t n         = 0;
+        for (int i = 0; i < 8; ++i) { n |= static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i])) << (8 * i); }
+        const Json header = Json::parse(bytes.substr(8, n));
+        std::optional<std::string> issue;
+        const std::optional<ScannedSidecar> parsed = parse_sidecar(done.target, header, bytes.size() - 8 - n, issue);
+        check(n % 8 == 0 && parsed && !issue && parsed->direction_dim == 4 && parsed->attn_layers == 1,
+              (std::string(name) + ": the new file is a sidecar the library reads").c_str());
+        const Json config = Json::parse(header["__metadata__"]["config"].get<std::string>());
+        const std::string direction = *read_file(folder / "d.f32.bin");
+        check(bytes.compare(8 + n, direction.size(), direction) == 0 && config["generation"] == generation &&
+                  config["alpha_attn_per_layer"] == shared["alpha_attn_per_layer"] && !config.contains("direction_file") &&
+                  !config.contains("format") && !config.contains("default_alpha"),
+              (std::string(name) + ": the direction's bytes and the cut's fields, without v2's layout fields").c_str());
+        if (std::string(name) == "stack") {
+            check(header["direction"]["shape"] == Json{3, 4} && !config.contains("artifact_id"), "stack: [3, 4] rows");
+        }
+        if (std::string(name) == "gated") {
+            const std::string rows = *read_file(folder / "gate.f32.bin");
+            check(bytes.compare(8 + n + direction.size(), std::string::npos, rows) == 0 &&
+                      header["gate"]["shape"] == Json{2, 4} && parsed && parsed->gated &&
+                      config["gate"] == Json{{"layers", {1, 2}}, {"weights", {1.0, 0.5}},
+                                             {"thresholds", {{"off", 0.4}, {"on", 0.5}}}, {"calibration", "text"}} &&
+                      config["gate_fit"]["rank"] == 4 && std::filesystem::exists(folder / "README.md"),
+                  "gated: the gate's rows as its tensor, its calibration report as gate_fit");
+        }
+    }
+    bool refused = false;
+    try {
+        (void)convert_old_sidecar(root / "escape" / "sidecar.json");
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && !std::filesystem::exists(root / "escape" / "escape.safetensors"), "Convert refuses what it cannot convert");
+    write(root / "stack2" / "sidecar.json", stack.dump());
+    write(root / "stack2" / "d.f32.bin", floats(12, -1.0F));
+    write(root / "stack2" / "stack2.safetensors", "someone else's");
+    refused = false;
+    try {
+        (void)convert_old_sidecar(root / "stack2" / "sidecar.json");
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && *read_file(root / "stack2" / "stack2.safetensors") == "someone else's" &&
+              std::filesystem::exists(root / "stack2" / "sidecar.json"),
+          "Convert never overwrites a file of the new file's name");
+
+    scan = scan_library({root}, 5);
+    names.clear();
+    for (const ScannedSidecar& sidecar : scan.sidecars) { names.push_back(sidecar.name); }
+    check(names == std::vector<std::string>{"gated", "shared", "stack"}, "the converted sidecars are listed as sidecars");
+    names.clear();
+    for (const OldSidecar& old : scan.old_sidecars) { names.push_back(old.name); }
+    check(names == std::vector<std::string>{"escape", "share", "stack2"}, "and no longer as old ones");
     std::filesystem::remove_all(root, ignored);
 }
 
@@ -2007,6 +2152,7 @@ int main(int argc, char** argv) {
     test_scan_folder();
     test_library_adapters();
     test_library_sidecars();
+    test_old_sidecar_conversion();
     test_router();
     test_router_cancel();
     test_load_advice();

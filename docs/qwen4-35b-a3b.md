@@ -265,6 +265,30 @@ INT8 KV, wall seconds, two runs an arm: the bit-exact artifact plain at one lane
 requests (verify calls of at most 8 columns; the FP8 artifact's rounds of five to seven requests, up to 14
 columns, were not compared against the exact head). The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
 
+Resident experts' `dflash2-rows` rounds of five and six requests (one draft a request, since 2026-12-08), against
+rounds of at most four requests (five or more decoding plain), Dense8, `decode_quality_gen` 16 x (512 + 256), DFlash2
+with `--draft-tokens auto`, sampled at temperature 1, A B B A on one build, tok/s with the prompts (decode-phase
+seconds summed over the lanes in brackets):
+
+| Lanes | Rounds of up to four | Rounds of up to six | Rounds of up to eight (not taken) |
+|---:|---|---|---|
+| 5 | 793.2-809.4 (20.59 s) | 823.2-826.5 (19.99 s), +2.9 % | the same rounds as six |
+| 6 | 908.3-908.4 (21.07 s) | 909.7-910.1 (21.10 s), level | the same rounds as six |
+| 7 | 957.7-959.8 (22.43 s) | 956.7-960.2 (22.42 s), level | 930.4-941.4 (23.41 s), -2.3 % |
+| 8 | 1,049.4-1,053.8 (25.53-25.54 s) | 1,048.3-1,049.5 (25.50 s), level | 985.8 (27.20 s, one run), -6.2 % |
+
+(The rows at five and six lanes and the eight-row column ran in one window, the six-row column at seven and eight lanes
+in another, each against its own rounds of up to four.) At seven and eight lanes rounds of five and six requests form
+only while fewer requests decode (a lane prefilling, the last requests finishing). Rounds of seven and
+eight requests drafted about as much as without the per-row-count gate (2,532 against 2,607 drafts at seven lanes),
+so the measured round costs did not stop them; the loss there is not explained. The bit-exact artifact gained with
+rounds of up to eight (807.4 -> 823.4 tok/s at seven lanes, +2.0 %; 883.2 -> 907.1 at eight, +2.7 %) and was level with
+rounds of up to six at eight lanes (an earlier build of the gate); one ceiling serves both artifacts, so it gives up
+those 2-3 %. The bit-exact artifact at five and six lanes and greedy output at five and six lanes were not measured
+with this build. `--reproducible` gave the same tokens with rounds of up to eight as with rounds of up to four at
+eight lanes on both artifacts. The rounds of five and six rows cost, at eight lanes, 8 more startup graphs (64 -> 72,
+106 -> 120 MiB) and 2 MiB more workspace: 34 MiB less VRAM free after startup, which an automatic KV capacity gives up.
+
 On the FP8 artifact (experts in RAM; the Run command of [Experts in RAM](#experts-in-ram), INT8 KV, its own FP8
 n-gram volume, `--draft-tokens auto` and the proposal head), 16 segments of 512 prompt + 256 new tokens of English
 text and Infernix code, sampled at temperature 1, each run a fresh process starting from the built-in expert order,
@@ -371,8 +395,12 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
 - A fifth, `dflash2-rows`, drafts rounds of two to four requests with DFlash2: one proposal for all of them and one
   verify call of at most 8 columns (a ninth column costs about four times another: the calls leave the narrow decode
   routes), the drafts per request chosen each round from their calibrated probabilities against the rounds'
-  measured cost, and a plain round where drafting would not pay. With resident experts rounds of five or more
-  requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
+  measured cost, and a plain round where drafting would not pay. With resident experts (Dense8, the bit-exact
+  artifact) and `--draft-tokens auto`, since 2026-12-08 rounds of five and six requests take one draft a request (10
+  and 12 columns), each row count drafting only once its own measured plain rounds say it pays; rounds of seven or more
+  requests decode plain (drafting them lost on Dense8: 0.977 of the speed of rounds of at most four at seven lanes,
+  0.938 at eight; the timings are in [Drafting](#drafting)). With a fixed `--draft-tokens`, or MTP as the drafter,
+  rounds of five or more requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
   the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
   than plain rounds of five to seven, while a single 16-column cap for every row count (more drafts a request at four
   or fewer) lost 1.3 % at four lanes. Since 2026-12-06 its experts' narrow kernels take calls of up to 16 columns, and
@@ -590,7 +618,7 @@ reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-
 
 ## Ablation sidecars
 
-`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (`direction_dim` 2,048)
+`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (a direction 2,048 wide)
 inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
 sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
 fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate

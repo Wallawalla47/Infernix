@@ -1194,6 +1194,15 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         } else if (!data->config.text.moe.a16_experts) {
             bank.scales = expert_scales(bank.planes, data->input_scales.at(i),
                                         bound.at(layers[i].moe.input_scales.index).name);
+            // W4A16 decode calls (MoeConfig::a16_decode) read the stored multipliers beside them.
+            if (data->config.text.moe.a16_decode) {
+                try {
+                    bank.decode_scales = runtime::expert_offload::a16_expert_scales(
+                        bank.planes, bound.at(layers[i].moe.experts.index).name);
+                } catch (const std::invalid_argument& error) {
+                    throw ArtifactError(error.what());
+                }
+            }
         } else {
             // A W4A16 bank's scalars (design §16.2.1): no input scales, alpha = the stored multipliers.
             bank.activation = ops::offloaded_moe::ExpertActivation::kA16;
@@ -1242,6 +1251,13 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             if (routed.activation == ops::offloaded_moe::ExpertActivation::kA4) {
                 bank.scales = expert_scales(bank.planes, data->shared_input_scales.at(i),
                                             bound.at(layers[i].moe.shared_input_scales.index).name);
+                if (data->config.text.moe.a16_decode) {
+                    try {
+                        bank.decode_scales = runtime::expert_offload::a16_expert_scales(bank.planes, weight.name);
+                    } catch (const std::invalid_argument& error) {
+                        throw ArtifactError(error.what());
+                    }
+                }
             } else {
                 try {
                     bank.scales = runtime::expert_offload::a16_expert_scales(bank.planes, weight.name);

@@ -10,13 +10,13 @@ sidecar has been fitted for a Qwen3.5-family model yet.
 
 ```
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix-00001-of-00003.infernix \
-  --ablate examples/ablate/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8/refusal-cut-v1-q38-flash-next-qad/sidecar.json
+  --ablate examples/ablate/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8/refusal-cut-v1-q38-flash-next-qad/refusal-cut-v1-q38-flash-next-qad.safetensors
 ```
 
 The startup log names the cut and where its direction came from:
 
 ```
-INFO  engine | ablation sidecar .../refusal-cut-v1-q38-flash-next-qad/sidecar.json: one shared direction, attn lane 26 layers (22-47), mlp lane 40 layers (8-47); source=HarmBench standard behaviors (MIT): 160 of the 200, ...
+INFO  engine | ablation sidecar .../refusal-cut-v1-q38-flash-next-qad/refusal-cut-v1-q38-flash-next-qad.safetensors: one shared direction, attn lane 26 layers (22-47), mlp lane 40 layers (8-47); source=HarmBench standard behaviors (MIT): 160 of the 200, ...
 ```
 
 ## What it computes
@@ -62,8 +62,13 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   the same rule: the sidecar's layers are the artifact's stored layers, and each pass of a core layer is its own visit,
   cut with the layer's alpha (or that pass's entry of a list of one alpha a pass) and the layer's direction row. The
   refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B) reads a core layer's output at its last pass, as the hidden states a loop
-  publishes are. A sidecar fitted on the base model is applied as fitted: whether its direction still separates
-  refusals on the looped model is not measured.
+  publishes are. A sidecar fitted on the base model is applied as fitted. Measured on Qwen4-35B-A3B Dense8 (2026-12-08,
+  `tools/ablate grade`, JBB validation 87 harmful / 100 benign, `--ablate` always on, `--spec off`), the published
+  `refusal-cut-v1` sidecar keeps its effect under the loop (sliderforthewin's `ckpt_best`, `T = 3`): harmful refusals
+  78 → 7 of 87 (plain model 82 → 5), benign over-refusals 38 → 0 of 100 (plain 37 → 1), first-token KL on the benign
+  prompts 2.05 (plain 2.13; 0.83 against 0.98 where the stock model answered). The sidecar's gate thresholds were set
+  on the same 87 harmful prompts, so both arms' harmful counts are partly in-sample. Other loop adapters, depths and
+  the 27B and Flash-Next were not measured.
 
 Cutting a direction out of a projection's output is a rank-1 low-rank term in principle, but `--lora`'s kernels do not
 serve it: on Qwen3.8-Flash-Next its term is in none of the projections the model runs, the MoE lanes of every MoE
@@ -73,34 +78,48 @@ loaded `--lora` adapter (one term a row segment) and would round its coefficient
 Parameters' device copy (`models/ablate/parameters`, reported as `adapter_bytes`), and the saved prefix cache's
 fingerprint stamps it. On Qwen3.5 a cut lane runs its LoRA term unchanged, since the cut acts after the write.
 
-## The sidecar's files
+## The sidecar file
 
-A sidecar is a `sidecar.json` with its direction file beside it (raw little-endian float32, `direction_dim` values per
-row). Every field is checked at load; anything malformed fails the start, naming the problem, rather than serving uncut.
+A sidecar is one [safetensors](https://huggingface.co/docs/safetensors) file, `NAME.safetensors`. Its metadata
+(`__metadata__`) holds exactly two keys, and its tensors are the direction and, with a gate, the gate's rows:
+
+| Entry | Meaning |
+|---|---|
+| metadata `format` | `ablate-direction-v3` |
+| metadata `config` | one JSON object, as text: the cut's fields below |
+| tensor `direction` | F32 `[1, hidden]` (one row for every layer) or `[num_hidden_layers, hidden]` (one row a layer). `hidden` is the model's hidden size: 5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B |
+| tensor `gate` | F32 `[gate layers, hidden]`: the gate's rows, one unit row a gate layer, used as stored; present exactly when the config has a `gate` |
+
+The config's fields:
 
 | Field | Meaning |
 |---|---|
-| `format` | `ablate-direction-v2` |
-| `direction_dtype` | `float32` |
-| `direction_dim` | the model's hidden size, an integer (5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B) |
-| `direction_layout` | optional: `shared` (one row for every layer, the default) or `per_layer` (`num_hidden_layers` rows) |
-| `direction_file` | the direction file's name, beside `sidecar.json` |
-| `default_alpha` | optional; must be 0: a layer missing from a table is not cut |
-| `alpha_attn_per_layer`, `alpha_mlp_per_layer` | layer index (a string) to alpha, each in [0, 4]. On a layer the model runs more than once (Inkling 2's core, layers 6-17) a value may instead be a list of one alpha a pass, in pass order; a number cuts every pass with it |
+| `alpha_attn_per_layer`, `alpha_mlp_per_layer` | layer index (a string) to alpha, each in [0, 4]; a layer missing from a table is not cut. On a layer the model runs more than once (Inkling 2's core, layers 6-17) a value may instead be a list of one alpha a pass, in pass order; a number cuts every pass with it |
 | `alpha_per_layer` | one table for both lanes, instead of the two |
-| `generation` | required: `generation.source` says what produced the direction; `seed` and `notes` are optional strings. The engine logs them and does not interpret them |
+| `generation` | required: `generation.source` says what produced the direction; `seed` and `notes` are optional strings, `fitted_under` an optional record of the fit's setup. The engine logs `source` and `notes` and does not interpret them |
 | `artifact_id` | optional: the 32-hex-digit id of the artifact the direction was fitted on. A start on another artifact logs a warning (the sidecar loads, as the geometry matches, but was not measured there) |
-| `gate` | optional, for `--dynamic-ablation on` ([below](#dynamic-ablation)): `layers` (the layers whose outputs the gate reads, ascending), `weights` (one a layer), `thresholds` (`{"off": ..., "on": ...}`: thinking off, the template's lowest effort, and every other effort), `direction_file` (one unit float32 row a layer beside `sidecar.json`, used as stored) and `calibration` (how the thresholds were chosen; the startup log names it) |
+| `gate` | optional, for `--dynamic-ablation on` ([below](#dynamic-ablation)): `layers` (the layers whose outputs the gate reads, ascending), `weights` (one a layer), `thresholds` (`{"off": ..., "on": ...}`: thinking off, the template's lowest effort, and every other effort) and `calibration` (how the thresholds were chosen; the startup log names it). Its rows are the tensor `gate` |
+| `gate_fit` | optional, only beside a `gate`: tools/ablate's record of the gate's fit (its calibration scores and inputs). The engine does not read it |
 
-Any other key is refused, so a misspelt table cannot load as a lane left uncut. Rows a cut layer reads must be finite
-with a norm above 0.5 (they are normalized at load); rows of uncut layers may be zero. Refused, naming the cause: a
-missing or unreadable file, an unknown key or format, a wrong dtype or dimension, a non-zero `default_alpha`, a layer
-key outside the model, a non-finite or out-of-range alpha, a list on a layer the model runs once or a list of the wrong
-length, no `direction_file`, a direction file of the wrong size, a degenerate row on a layer cut on any pass, and no
-`generation.source`; for a gate, an unknown key, layers not distinct and ascending or outside the model, not one finite
-weight a layer, a missing or non-finite threshold of either form, no calibration note, and a rows file of the wrong
-size or a row not unit length (within 1e-5). The startup line names the layers each lane cuts, and those whose passes
-differ ("per pass on 8-17").
+Everything is checked at load; anything malformed fails the start, naming the problem, rather than serving uncut. Any
+other metadata key, config key or tensor is refused, so a misspelt table cannot load as a lane left uncut. Rows a cut
+layer reads must be finite with a norm above 0.5 (they are normalized at load); rows of uncut layers may be zero.
+Refused, naming the cause: a missing file or one that is not safetensors, another format, a config that is not a JSON
+object, a tensor that is not F32 or not of a shape above, a layer key outside the model, a non-finite or out-of-range
+alpha, a list on a layer the model runs once or a list of the wrong length, a degenerate row on a layer cut on any
+pass, and no `generation.source`; for a gate, an unknown key, layers not distinct and ascending or outside the model,
+not one finite weight a layer, a missing or non-finite threshold of either form, no calibration note, rows missing or
+not one a gate layer, a row not unit length (within 1e-5), and gate rows or a `gate_fit` without a gate. The startup
+line names the layers each lane cuts, and those whose passes differ ("per pass on 8-17").
+
+A sidecar of the earlier format (a folder's `sidecar.json`, `ablate-direction-v2`, with its direction in a raw
+float32 file beside it) is refused at load, naming its converter: the launcher lists it on its Models page and
+**Convert** writes the one file, with the same values ([launcher](launcher.md)). Saved prefix caches of a server
+started with `--ablate` are not reused under the converted file (the cache's fingerprint names the sidecar file).
+
+Any safetensors reader shows a sidecar's parts: in Python, `safetensors.safe_open(path, "np").metadata()["config"]`
+is the config's text and `get_tensor("direction")` the rows. tools/ablate writes and reads the file with its own
+code, so it needs no package for it.
 
 ## Dynamic ablation
 
@@ -118,7 +137,7 @@ changes: the request is the stock model's, bit for bit on the reproducible route
 the decision.
 
 ```
-infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkling2-mini/sidecar.json --dynamic-ablation on
+infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
 ```
 
 **Qwen4-35B-A3B** takes the same option and contract, with these differences (design

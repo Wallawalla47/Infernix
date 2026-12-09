@@ -1,8 +1,7 @@
 #pragma once
 
 // Ablation sidecar (`--ablate`, docs/ablate.md): one write direction d plus a per-layer, per-lane alpha table, read
-// from sidecar.json and the float32 direction file beside it. A model that takes it cuts, at each hooked lane of
-// layer L and per token column:
+// from one safetensors file. A model that takes it cuts, at each hooked lane of layer L and per token column:
 //     y -= alpha * dot(d, y_col) * d
 // Two lanes are cut independently: `attn` is the attention (mixer) output before it is added to the residual, `mlp`
 // the MLP output before it is added.
@@ -10,18 +9,21 @@
 // This is the format reader and its validation, host only. A model binds a sidecar to its own geometry and owns the
 // device copy (models/ablate/binding.h and parameters.h).
 //
-// FORMAT "ablate-direction-v2": a shared unit direction or a per-layer stack, alpha_attn_per_layer /
-// alpha_mlp_per_layer (or alpha_per_layer for both lanes), a REQUIRED "generation" block saying where the direction
-// came from (the engine logs it, so a running server names the cut it applies) and an optional "artifact_id" naming
-// the artifact it was fitted on. Every other key is refused, so a misspelt table cannot load as an uncut lane.
+// FORMAT "ablate-direction-v3": a safetensors file whose __metadata__ holds exactly "format" (this name) and "config"
+// (one JSON object, as text: safetensors metadata values are strings), and whose tensors are "direction" (F32,
+// [1, H] for a shared unit direction or [n_layers, H] for a per-layer stack) and, with a gate, "gate". The config holds
+// alpha_attn_per_layer / alpha_mlp_per_layer (or alpha_per_layer for both lanes), a REQUIRED "generation" block saying
+// where the direction came from (the engine logs it, so a running server names the cut it applies), an optional
+// "artifact_id" naming the artifact it was fitted on, and an optional "gate_fit" (the fitter's record of the gate's
+// calibration, not read). Every other key or tensor is refused, so a misspelt table cannot load as an uncut lane.
 //
 // A table's value for a layer is one alpha, the cut on every pass of that layer; on a layer the model runs more than
 // once (Inkling 2's looped core) it may instead be a list of one alpha per pass, in pass order. A list on a layer the
 // model runs once, or of another length, is refused.
 //
 // An optional "gate" object (--dynamic-ablation on, docs/ablate.md): {"layers": [L...], "weights": [w...],
-// "thresholds": {"off": tau_off, "on": tau_on}, "direction_file": one unit FP32 row a layer beside sidecar.json,
-// "calibration": how the thresholds were chosen}. A request is cut when sum_i w_i dot(row_i, layer L_i's output at the
+// "thresholds": {"off": tau_off, "on": tau_on}, "calibration": how the thresholds were chosen}, with its rows in the
+// "gate" tensor (F32 [layers, H], each row unit length). A request is cut when sum_i w_i dot(row_i, layer L_i's output at the
 // end of one of its user messages, on the layer's last visit) reaches the threshold of its form (and every later
 // request of the conversation is cut too); the rows are the gate's own (the cut's direction may be one shared vector),
 // used as stored.
@@ -71,19 +73,16 @@ public:
     };
     std::optional<Gate> gate;
 
-    // Reads and validates `json_path` against a model's geometry: its layer count, write width and, for a model that
-    // runs some layers more than once, each layer's pass count (`layer_passes`, one entry per layer; empty when every
-    // layer runs once). Any contract violation (missing file, an unknown key, unsupported or missing format,
-    // dtype/dim/layout mismatch, a non-zero default_alpha, a non-finite or out-of-range alpha, an out-of-range layer
-    // key, a per-pass list on a layer run once or of the wrong length, a degenerate direction on a cut layer, no
-    // `generation.source`; for a gate, its own violations) throws std::runtime_error. Never a silent no-op: a flag
-    // pointing at a broken sidecar must fail the boot, not serve uncut.
-    [[nodiscard]] static AblateSidecar load(const std::filesystem::path& json_path, std::uint32_t n_layers,
+    // Reads and validates the sidecar file `path` against a model's geometry: its layer count, write width and, for a
+    // model that runs some layers more than once, each layer's pass count (`layer_passes`, one entry per layer; empty
+    // when every layer runs once). Any contract violation (missing file, not safetensors, an unknown metadata key,
+    // config key or tensor, unsupported or missing format, a tensor not F32 or of the wrong shape, a non-finite or
+    // out-of-range alpha, an out-of-range layer key, a per-pass list on a layer run once or of the wrong length, a
+    // degenerate direction on a cut layer, no `generation.source`; for a gate, its own violations) throws
+    // std::runtime_error. Never a silent no-op: a flag pointing at a broken sidecar must fail the boot, not serve uncut.
+    [[nodiscard]] static AblateSidecar load(const std::filesystem::path& path, std::uint32_t n_layers,
                                             std::uint32_t hidden_size,
                                             std::span<const std::uint32_t> layer_passes = {});
-    // The direction file `json_path` names, beside it (for the saved prefix cache's fingerprint); empty when the JSON
-    // cannot be read or names none. Refusing a broken sidecar is load()'s job.
-    [[nodiscard]] static std::filesystem::path direction_path(const std::filesystem::path& json_path) noexcept;
 
     // The alpha a lane cuts with on `pass` (0-based) of `layer`; 0 outside the tables.
     [[nodiscard]] float alpha_for(const std::uint32_t layer, const Lane lane, const std::uint32_t pass = 0) const noexcept {

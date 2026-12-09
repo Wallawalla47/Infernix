@@ -678,7 +678,7 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
     <FieldShell
       label="Ablation sidecar"
       flag="--ablate"
-      help="An ablation sidecar's sidecar.json, with the direction file it names beside it: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. docs/ablate.md"
+      help="An ablation sidecar's .safetensors file: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. docs/ablate.md"
       usage="Make one on the Ablation page. A sidecar is fitted to one artifact's activations: one fitted on another conversion of the same model may load (the geometry matches) but was not measured there, so prefer one fitted on this artifact. The start refuses a malformed sidecar, and the lossless route."
     >
       <div className="flex gap-2">
@@ -699,14 +699,14 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
                 {label(sidecar)}
               </SelectItem>
             ))}
-            <SelectItem value={OTHER_SIDECAR}>A sidecar.json elsewhere…</SelectItem>
+            <SelectItem value={OTHER_SIDECAR}>A sidecar file elsewhere…</SelectItem>
           </SelectContent>
         </Select>
         <BrowseButton
           value={current}
           title="Ablation sidecar"
-          description="The sidecar's sidecar.json (its direction file beside it), on the computer running the launcher."
-          files={{ extensions: [".json"] }}
+          description="The sidecar's .safetensors file, on the computer running the launcher."
+          files={{ extensions: [".safetensors"] }}
           onSelect={(path) => {
             setTyping(false);
             set(path);
@@ -717,7 +717,7 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
         <CommitInput
           value={listed ? "" : current}
           onCommit={(text) => set(text.length > 0 ? text : null)}
-          placeholder="The sidecar's sidecar.json"
+          placeholder="The sidecar's .safetensors file"
           mono
           path
           ariaLabel="Ablation sidecar path"

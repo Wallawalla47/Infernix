@@ -997,6 +997,30 @@ penalties do not catch because every pass varies a little.
   numbers and a word or two, for a loop; keep it off where the thinking legitimately repeats whole
   passages or enumerates hundreds of such lines.
 
+`--tool-loop-guard on|off` (default `off`) guards agent conversations against a client that keeps re-running the same
+failing tool call: the model, shown the same history, keeps choosing it. It reads the history every protocol sends.
+- **Check.** A step is one assistant turn's tool calls with the tool results that answer them. Two steps are equal when
+  they call the same functions with the same arguments (compared as parsed JSON, so key order and spacing do not
+  count; call ids never count; parallel calls in any order are one step) and got the same results (text and error
+  flag). The guard counts the conversation's trailing run of equal steps, or of a cycle of up to 4 steps, when the
+  conversation ends in a tool step. The text turns that come with a step's results belong to it and count in the
+  comparison: Anthropic tool results sent with text beside them (Claude Code attaches its reminders so; they lower to
+  the tool results and then a user turn) and mid-conversation system messages; a new instruction from the user
+  therefore ends a loop. A call whose result changes (a poll that is making progress) is a different step, and a
+  result or text turn with an image or video ends the count (screenshots are not compared).
+- **Fires** on the turn a run completes its 3rd, 6th or 12th repeat, then every 24 more (36, 60, ...).
+- **Changes, on that turn only:** a note is appended to the latest tool result saying how many times that result has
+  come back unchanged and asking for a different approach; thinking is turned on where the request left it to the
+  server's default (an explicit `enable_thinking`, `chat_template_kwargs.enable_thinking` or reasoning effort stands);
+  and the presence penalty is raised to at least 1.5. Requests with a token constraint (`/v1/decide`) are left alone.
+  The note goes on the latest tool result, before the text turns that came with it. It is not part of the conversation
+  the client keeps, so the next turn counts from the same history and the prefix cache reuses everything before the
+  note (the turn takes no idle-time prefill of its conversation, whose note the next turn lacks). Anthropic Count
+  Tokens counts the note where Messages would add it.
+- The request log records each firing (`request.tool_loop_guard`: `{"period", "repeats"}`, else null) and the server
+  configuration (`tool_loop_guard`). Token penalties and lookup drafts are otherwise unchanged: Infernix's drafts are
+  verified against the request's own sampler, so the reply keeps the sampler's distribution with or without them.
+
 `--end-in-thinking refuse|allow` (default `refuse`): while a reply's thinking is open, the model's end-of-turn
 tokens (`generation_config.json`'s first two stop tokens) get no probability, greedy and sampled, in decode and in
 speculative verification (a drafted end before the drafted `</think>` is rejected), so a turn cannot end inside its
@@ -2298,7 +2322,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15), for requests that think; a request with thinking off runs without it and shares no cached prefix with one that runs with it ([Looped Qwen3.8-27B](looped-qwen.md)) | 0 (off) |
 | `--loop-prompt-split` | prompt chunks run the loop's core once and give the later passes that state; decode and verification run every pass. Faster prompts, changed output. Qwen4-35B-A3B only ([Prompt split](looped-qwen.md#prompt-split---loop-prompt-split)) | off |
 | `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |
-| `--ablate FILE` | apply an ablation sidecar at runtime: `sidecar.json` and the direction file it names, cutting one direction from the residual writes of the layers and lanes it lists. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
+| `--ablate FILE` | apply an ablation sidecar at runtime: its `.safetensors` file, cutting one direction from the residual writes of the layers and lanes it lists. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
 | `--dynamic-ablation on\|off` | `on` (Inkling 2, with `--ablate` and a sidecar that has a `gate`): each request runs on the stock model unless the gate, read at the end of each of its user messages, sends it to the cut, which it then prefills again with, and its conversation's later requests stay cut ([Dynamic ablation](ablate.md#dynamic-ablation)); `off`: `--ablate` cuts every request | `off` |
 | `--claude-code-prompt as-sent\|local` | Anthropic Messages from Claude Code: use its System prompt as sent, or replace its Claude-specific parts with a short local-agent preamble ([Anthropic Messages](#anthropic-messages)) | `as-sent` |
 | `--rope-yarn-factor F` | startup-fixed runtime YaRN factor, finite `[1,4]`; extends allowed ceiling only; Inkling 2 refuses it (no RoPE: it reaches 1,048,576 positions natively) | `1` |
@@ -2378,6 +2402,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-thinking-answer-room` | thinking may use all of the output limit (by default, from an output limit of 1,024, it closes early enough to leave a quarter for the answer: with no budget, under `--default-thinking-budget`, or with a request budget at or above the limit or too close below it to close the thinking; the limit is `max_tokens` or the context the prompt leaves, whichever is less). On Inkling 2 the answer room applies to every request, `--no-thinking` included | answer room on |
 | `--thinking-budget-message S` | text committed when a thinking budget ends thinking, replacing Qwen's early-close guidance; `S` is closed as the chat template closes thinking (a close it already ends with gives way to the template's), and `S` may contain `</think>` only as that final close and no `<tool_call>` token. Inkling 2: `S`, then the `<|end_message|>` that alone closes its block without one | Qwen guidance |
 | `--reasoning-loop MODE` | `off`, `stop` or `conclude` (Inkling 2 has no guard and refuses the last two at startup): reasoning-loop guard for thinking requests without a token constraint (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
+| `--tool-loop-guard on\|off` | when a conversation ends in the same tool call and result (or a cycle of up to 4 steps) 3, 6 or 12 times in a row, then every 24 more, that turn gets a note on the latest tool result, thinking on (unless the request chose) and a presence penalty of at least 1.5 (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
 | `--end-in-thinking MODE` | `refuse` or `allow`: whether a reply may end, or with tools open a call, while its thinking is open (`refuse`: the end-of-turn tokens, and `<tool_call>` when tools are declared, get no probability until the thinking closes; details under [OpenAI Chat Completions](#openai-chat-completions)). On Inkling 2 it applies to every request, `--no-thinking` included (its lowest effort still thinks) | `refuse` |
 | `--vision` | enable media input and load Vision GPU allocations. Inkling 2: images (no video) from an artifact converted with `--components text,dspark,vision`; its tower stays resident (0.63 GB of weights and 1.31 GiB of buffers at the default `--vision-max-merged`; [options](cli.md)) | off |
 | `--vision-offload auto\|on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision`. `auto` is on for artifacts with offloaded experts, Qwen3.8-Flash-Next and Qwen3.5-122B-A10B (the expert cache lends the encode memory), and off for the other Qwen3.5 artifacts; for Inkling 2 `auto` is off and `on` streams its tower from pinned RAM through ~0.1 GiB of Device slots per image ([CLI](cli.md)) | `auto` |

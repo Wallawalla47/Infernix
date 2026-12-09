@@ -885,7 +885,7 @@ void Ablation::start(const AblationRun& request) {
         !fs::is_regular_file(prompts / "harmless.txt", error)) {
         throw std::invalid_argument("download the prompt set " + request.preset + " first");
     }
-    if (fs::exists(sidecars_ / utf8_path(request.name), error)) {
+    if (fs::exists(sidecars_ / utf8_path(request.name + ".safetensors"), error)) {
         throw std::invalid_argument("a sidecar named " + request.name + " exists in " + path_utf8(sidecars_) +
                                     ": choose another name (or delete that one on the Models page)");
     }
@@ -981,7 +981,7 @@ void Ablation::choose(int trial, const std::string& name) {
                                     "letter or digit");
     }
     std::error_code error;
-    if (fs::exists(sidecars_ / utf8_path(name), error)) {
+    if (fs::exists(sidecars_ / utf8_path(name + ".safetensors"), error)) {
         throw std::invalid_argument("a sidecar named " + name + " exists in " + path_utf8(sidecars_) +
                                     ": choose another name (or delete that one on the Models page)");
     }
@@ -1090,7 +1090,7 @@ void Ablation::finish_job(const std::string& state, const std::string& message) 
                                                       : "the ablation run of " + model + " failed: " + message;
     if (hooks_.event) { hooks_.event(state == "failed" ? "error" : state == "no_sidecar" ? "warn" : "info", what); }
     if (hooks_.toast) { hooks_.toast(level, what); }
-    if (state == "done" && hooks_.exported) { hooks_.exported(sidecars_ / utf8_path(name)); }
+    if (state == "done" && hooks_.exported) { hooks_.exported(sidecars_ / utf8_path(name + ".safetensors")); }
     publish();
 }
 

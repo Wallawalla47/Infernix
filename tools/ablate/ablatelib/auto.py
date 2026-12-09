@@ -40,7 +40,7 @@ RUN/progress.json says where it is, for a program watching it:
   gate         the refusal gate the export carries (gate.py, --dynamic-ablation on): {"state": "included", "layers",
                "thresholds": {"off", "on"}, "prompts", "n", "rank"}, or {"state": "skipped" | "off", "reason"} (off:
                --no-gate; skipped: it does not apply, e.g. Flash-Next)
-  export      the exported sidecar.json
+  export      the exported sidecar file (<out>/<name>.safetensors)
   started, updated   ISO times
 """
 
@@ -305,6 +305,7 @@ def keep(run, p: Progress, study: str, trial: int, why: str, *, test_harmful: Pa
     `gate` is false), export the trial as out/name with the gate, finish the progress."""
     from . import candidates as CD
     from . import gate as G
+    from . import sidecar as SC
 
     candidate = f"{study}-t{trial}"
     if not (run.dir / "candidates" / candidate).is_dir():
@@ -338,22 +339,22 @@ def keep(run, p: Progress, study: str, trial: int, why: str, *, test_harmful: Pa
     p.update(gate=status)
 
     p.phase("export", "exporting the sidecar")
-    dest = Path(out) / name
-    if (dest / "sidecar.json").is_file():
-        if not CD.same_cut(CD.candidate_sidecar(run, candidate), dest / "sidecar.json"):
+    dest = CD.export_path(Path(out), name)
+    if dest.is_file():
+        if not CD.same_cut(CD.candidate_sidecar(run, candidate), dest):
             raise SystemExit(f"{dest} holds another cut: choose another name")
         # The cut is exported already; its gate follows this run's choice (an export made before the gate, or
         # with another one, gets the run's; --no-gate takes it out).
-        if status["state"] == "included" and not G.has_gate(dest / "sidecar.json", run):
-            G.apply(run, dest / "sidecar.json")
-            log(f"already exported: {dest / 'sidecar.json'}; the run's gate added")
-        elif status["state"] != "included" and "gate" in json.loads((dest / "sidecar.json").read_text(encoding="utf-8")):
-            G.remove(dest / "sidecar.json")
-            log(f"already exported: {dest / 'sidecar.json'}; its gate taken out")
+        if status["state"] == "included" and not G.has_gate(dest, run):
+            G.apply(run, dest)
+            log(f"already exported: {dest}; the run's gate added")
+        elif status["state"] != "included" and "gate" in SC.read(dest):
+            G.remove(dest)
+            log(f"already exported: {dest}; its gate taken out")
         else:
-            log(f"already exported: {dest / 'sidecar.json'}")
+            log(f"already exported: {dest}")
     else:
         dest = CD.export(run, candidate, name, source, out, gate=status)
-        log(f"exported {dest / 'sidecar.json'}")
-    p.finish("done", f"sidecar exported {G.shown(status)}: {why}", export=str(dest / "sidecar.json"))
+        log(f"exported {dest}")
+    p.finish("done", f"sidecar exported {G.shown(status)}: {why}", export=str(dest))
     return 0

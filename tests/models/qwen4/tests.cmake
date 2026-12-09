@@ -72,6 +72,9 @@ infernix_add_test(infernix_qwen4_ngram_hash_test
 infernix_add_test(infernix_qwen4_expert_activations_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_activations.cpp"
   LIBRARIES infernix_model_loading)
+# TEMPORARY (candidates DP-02): the same resolution with W4A4 banks' 16-bit decode switched on.
+add_test(NAME infernix_qwen4_expert_activations_a16_decode_test COMMAND infernix_qwen4_expert_activations_test)
+set_tests_properties(infernix_qwen4_expert_activations_a16_decode_test PROPERTIES ENVIRONMENT "INFERNIX_TMP_A16_DECODE=1")
 
 # The n-gram volume reader on a synthetic volume (CPU and disk only).
 infernix_add_test(infernix_qwen4_ngram_volume_test
@@ -295,7 +298,7 @@ infernix_add_real_case(infernix_qwen4_prefill_group_candidate_real_test FAMILY q
 infernix_add_real_case(infernix_qwen4_ablate_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ablate_real.cpp"
-  LIBRARIES infernix_engine)
+  LIBRARIES infernix_engine infernix::json)
 
 # --dynamic-ablation on Qwen4-35B-A3B (docs/ablate.md#dynamic-ablation), reproducible route, a synthetic gate split by
 # form: stock requests keep the plain run's bits, cut ones (probed or decided by the table) the always-on sidecar's,
@@ -305,7 +308,7 @@ infernix_add_real_case(infernix_qwen4_dynamic_ablation_real_test
   FAMILY qwen4
   SOLO
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_ablation_real.cpp"
-  LIBRARIES infernix_engine)
+  LIBRARIES infernix_engine infernix::json)
 
 # Startup capture (candidates §23 NU-04; tests turn it off through testing::set_startup_capture): the graph set captured at startup against
 # capture at first use, plain, MTP and DFlash2 (INFERNIX_QWEN4_DFLASH2): reproducible-route ids equal, and no graph

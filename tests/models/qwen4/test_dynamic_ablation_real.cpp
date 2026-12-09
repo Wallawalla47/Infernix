@@ -23,6 +23,7 @@
 //
 //   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_dynamic_ablation_real_test
 
+#include "artifact/safetensors_writer.h"
 #include "real_family.h"
 #include "scope_exit.h"
 #include "dflash2_drafter.h"
@@ -85,39 +86,28 @@ std::vector<float> unit_rows(std::uint32_t rows, std::uint32_t seed) {
     return out;
 }
 
-void write_floats(const std::filesystem::path& path, const std::vector<float>& v) {
-    std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(float)));
-}
-
-// The sidecar (sidecar.json, its direction and the gate's rows) in its own directory.
+// The sidecar (its direction and the gate's rows in one file) and an ungated one, in their own directory.
 std::filesystem::path write_sidecar() {
+    namespace sw = infernix::test::safetensors_writer;
     g_dir = std::filesystem::temp_directory_path() / "infernix_dynamic_ablation_real";
     std::filesystem::remove_all(g_dir);
     std::filesystem::create_directories(g_dir);
-    write_floats(g_dir / "d.f32.bin", unit_rows(1, 0x5EEDU));
+    const std::vector<float> d = unit_rows(1, 0x5EEDU);
     g_gate_rows = unit_rows(static_cast<std::uint32_t>(kGateLayers.size()), 0xD00DU);
-    write_floats(g_dir / "gate.f32.bin", g_gate_rows);
-    std::string mlp;
-    for (std::uint32_t l = 0; l < kLayers; ++l) { mlp += (l ? ",\"" : "\"") + std::to_string(l) + "\":4.0"; }
-    std::string layers, weights;
-    for (std::size_t i = 0; i < kGateLayers.size(); ++i) {
-        layers += (i ? "," : "") + std::to_string(kGateLayers[i]);
-        char w[32];
-        std::snprintf(w, sizeof(w), "%s%.17g", i ? "," : "", kGateWeights[i]);
-        weights += w;
-    }
-    std::ofstream(g_dir / "sidecar.json")
-        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":" << kHidden
-        << ",\"direction_file\":\"d.f32.bin\",\"generation\":{\"source\":\"infernix_qwen4_dynamic_ablation_real_test\"},"
-        << "\"alpha_attn_per_layer\":{" << mlp << "},\"alpha_mlp_per_layer\":{" << mlp << "},\"gate\":{\"layers\":[" << layers << "],\"weights\":[" << weights
-        << "],\"thresholds\":{\"off\":-1e30,\"on\":1e30},\"direction_file\":\"gate.f32.bin\","
-        << "\"calibration\":\"synthetic: thinking off always cut, thinking on never\"}}";
-    std::ofstream(g_dir / "ungated.json")
-        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":" << kHidden
-        << ",\"direction_file\":\"d.f32.bin\",\"generation\":{\"source\":\"infernix_qwen4_dynamic_ablation_real_test\"},"
-        << "\"alpha_mlp_per_layer\":{" << mlp << "}}";
-    return g_dir / "sidecar.json";
+    nlohmann::json all = nlohmann::json::object();
+    for (std::uint32_t l = 0; l < kLayers; ++l) { all[std::to_string(l)] = 4.0; }
+    const nlohmann::json generation = {{"source", "infernix_qwen4_dynamic_ablation_real_test"}};
+    const nlohmann::json gated = {
+        {"generation", generation},
+        {"alpha_attn_per_layer", all},
+        {"alpha_mlp_per_layer", all},
+        {"gate",
+         {{"layers", kGateLayers}, {"weights", kGateWeights}, {"thresholds", {{"off", -1e30}, {"on", 1e30}}},
+          {"calibration", "synthetic: thinking off always cut, thinking on never"}}}};
+    sw::write_ablate_sidecar(g_dir / "sidecar.safetensors", gated, d, kHidden, g_gate_rows);
+    sw::write_ablate_sidecar(g_dir / "ungated.safetensors", {{"generation", generation}, {"alpha_mlp_per_layer", all}}, d,
+                             kHidden);
+    return g_dir / "sidecar.safetensors";
 }
 
 struct DirRemover {
@@ -322,7 +312,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                 }
                 return false;
             };
-            check(refused(engine_options(artifact, g_dir / "ungated.json", true, 1), "gate"),
+            check(refused(engine_options(artifact, g_dir / "ungated.safetensors", true, 1), "gate"),
                   "--dynamic-ablation with a sidecar that has no gate is refused, naming the gate");
             infernix::EngineOptions lossless = engine_options(artifact, sidecar, true, 1);
             lossless.lossless                = true;

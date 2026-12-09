@@ -169,7 +169,7 @@ its quality stays the stock model's.
 
 ```bat
 hf download wallawalla47/Inkling-2-Mini-Infernix --include "ablation/refusal-cut-v1-inkling2-mini/*" --local-dir .
-infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\sidecar.json --dynamic-ablation on
+infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
 ```
 
 It needs Infernix `main` at `a8c28618b` or later, or a Windows release after `windows-2026.11.27`: that release and

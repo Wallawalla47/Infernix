@@ -90,6 +90,11 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
     if (options_.nvfp4_a8 && options_.activation != ExpertActivation::kA16) {
         throw std::invalid_argument("CPU miss service: 8-bit NVFP4 jobs need banks without activation scales (kA16)");
     }
+    if (options_.a16_requests &&
+        (options_.activation != ExpertActivation::kA4 || options_.narrow_a16 != NarrowA16::kExact || options_.nvfp4_a8 ||
+         std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.ggml.valid() || l.decode_scales == nullptr; }))) {
+        throw std::invalid_argument("CPU miss service: W4A16 requests on W4A4 banks need every layer's decode scalars");
+    }
     for (const auto& layer : layers_) {
         // Without a bank (the SSD tier) every request is tiered: it carries its records' addresses.
         // A GGUF or block-FP8 bank's records are their own size (ggml_expert.h) and carry no per-expert scalars; a
@@ -265,6 +270,7 @@ void CpuMissService::serve() {
                             .ggml       = ggml,
                             .ggml_a8    = ggml && options_.ggml_a8,
                             .nvfp4_a8   = options_.nvfp4_a8,
+                            .a16_jobs   = options_.a16_requests,
                             .shape      = options_.shape,
                             .cpus       = options_.cpus});
         const std::size_t hidden = static_cast<std::size_t>(options_.shape.hidden);
@@ -360,12 +366,18 @@ void CpuMissService::serve() {
                 // The 8-bit activation route: a GGUF bank's jobs take ggml_expert.h's a8 functions (a block-FP8
                 // bank keeps its exact route), an NVFP4 bank's w4a8_expert.h's.
                 job.a8            = r.a8 != 0 && (!layer.ggml.valid() || layer.ggml.gate_up != QType::FP8_E4M3FN_B128);
-                job.scales        = layer.ggml.valid() ? ExpertScales{} : layer.scales[expert];
+                // A W4A4 service's 16-bit request (Options::a16_requests): the exact W4A16 route over the decode
+                // scalars; a W4A16 service's requests are all 16-bit (its own scales).
+                job.a16           = r.a16 != 0 && options_.activation == ExpertActivation::kA4;
+                job.scales        = layer.ggml.valid() ? ExpertScales{}
+                                    : job.a16          ? (layer.decode_scales != nullptr ? layer.decode_scales[expert] : ExpertScales{})
+                                                       : layer.scales[expert];
                 job.ncols         = r.ncols[j];
                 // The device publishes 1..kMaxCpuColumns columns (cpu_plan_body); any other count
                 // would index past the job's x/y and the kernels' accumulators. An 8-bit request for an
                 // NVFP4 bank this service was not set up for (Options::nvfp4_a8) has no route here.
-                if (job.ncols < 1 || job.ncols > kMaxCpuColumns || (job.a8 && !layer.ggml.valid() && !options_.nvfp4_a8)) {
+                if (job.ncols < 1 || job.ncols > kMaxCpuColumns || (job.a8 && !layer.ggml.valid() && !options_.nvfp4_a8) ||
+                    (job.a16 && !options_.a16_requests)) {
                     job.ncols = 0;
                     status    = EINVAL;
                     continue;

@@ -58,7 +58,8 @@ constexpr auto kRetryBudget  = std::chrono::seconds(20);
 
 } // namespace
 
-std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_rate(std::uint64_t record_stride) {
+std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_rate(std::uint64_t record_stride,
+                                                                                      bool decode_class) {
     namespace moe      = ops::offloaded_moe;
     const std::vector<const execution::BlockParameters*> layers = stored_layer_parameters();
     const auto L       = static_cast<std::uint32_t>(layers.size());
@@ -81,15 +82,21 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
         measured = !held[l].empty();
     }
     if (!measured) { return std::nullopt; }
-    // The service's team and placement (its worker 0, the service thread, is this thread here).
     const moe::ExpertShape shape = layers.front()->moe.bank->shape(); // Flash-Next's, or Qwen4-35B-A3B's
+    // The service's team and placement (its worker 0, the service thread, is this thread here), on the arithmetic of
+    // the class measured: prompt calls' (the bank's, or its 8-bit route), or decode and verification calls' where
+    // theirs differs (split_cpu_rate_classes: a W4A4 bank's W4A16 decode, or 8-bit routes in prompt calls alone).
+    const bool a16_jobs = decode_class && c_.moe.a16_decode;
+    const bool a8_jobs  = (cpu_ggml_a8() || cpu_narrow_a16() == moe::NarrowA16::kA8) &&
+                         !(decode_class && options_.fast_paths.a8_experts_prompts_only);
     moe::CpuExpertTeam team({.workers    = static_cast<int>(cpu_workers()),
                              .max_jobs   = kRateJobs,
                              .activation = layers.front()->moe.bank->activation,
                              .narrow_a16 = cpu_narrow_a16(), // the service's arithmetic sets its rates
                              .ggml       = ggml_format(*layers.front()->moe.bank).valid(),
-                             .ggml_a8    = cpu_ggml_a8(), // decode's misses take the 8-bit route
+                             .ggml_a8    = cpu_ggml_a8(), // the team's 8-bit route; each job's class picks it
                              .nvfp4_a8   = cpu_narrow_a16() == moe::NarrowA16::kA8, // likewise
+                             .a16_jobs   = a16_jobs,
                              .shape      = shape,
                              .cpus       = placement_.cpus});
     // The engine thread's CPUs and the probe's stream come back on every way out (a CUDA error or a team failure
@@ -121,8 +128,9 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
                          : tier_                        ? tier_->record_csf(tier_->key(layer, expert))
                                                         : nullptr;
             job.ggml   = ggml_format(bank);
-            job.a8     = cpu_ggml_a8() || cpu_narrow_a16() == moe::NarrowA16::kA8;
-            job.scales = job.ggml.valid() ? moe::ExpertScales{} : bank.scales[expert];
+            job.a8     = a8_jobs;
+            job.a16    = a16_jobs;
+            job.scales = job.ggml.valid() ? moe::ExpertScales{} : a16_jobs ? bank.decode_scales[expert] : bank.scales[expert];
             job.ncols  = columns;
             for (int c = 0; c < columns; ++c) {
                 job.x[c] = x.data() + static_cast<std::size_t>(c) * H;
@@ -192,18 +200,17 @@ std::optional<runtime::expert_offload::CpuRateReading> ProgramImpl::measure_cpu_
     return reading;
 }
 
-// The settled rates (settle_cpu_rates) the decode miss split and the prefill CPU split take, and their report. With
-// an EngineHost's pool, a previous start's quiet rates for the same configuration stand instead (HostSlotPool::
-// cpu_rates): the same machine, artifact, team, CPUs, arithmetic and records.
-void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
-    namespace moe = ops::offloaded_moe;
+// One call class's settled rates (settle_cpu_rates): with an EngineHost's pool, a previous start's quiet rates for the
+// same configuration stand instead (HostSlotPool::cpu_rates): the same machine, artifact, team, CPUs, arithmetic and
+// records.
+runtime::expert_offload::SettledCpuRates ProgramImpl::settle_cpu_rates_for(std::uint64_t record_stride, bool decode_class) {
     // What the rates depend on besides the machine: the artifact, the team's workers and CPUs, its arithmetic and the
     // records it reads.
     std::string pool_key = pool_identity() + "|workers " + std::to_string(cpu_workers()) + "|cpus";
     for (const auto cpu : placement_.cpus) { pool_key += " " + std::to_string(cpu); }
     pool_key += "|narrow " + std::to_string(static_cast<int>(cpu_narrow_a16())) + "|ggml-a8 " +
                 std::to_string(cpu_ggml_a8() ? 1 : 0) + "|stride " + std::to_string(record_stride) +
-                (tier_ ? "|tier" : "|banks");
+                (tier_ ? "|tier" : "|banks") + (decode_class ? "|decode" : "");
     std::optional<runtime::expert_offload::HostSlotPool::CpuRates> carried;
     if (options_.expert_slot_pool) { carried = options_.expert_slot_pool->cpu_rates(pool_key); }
     SettledCpuRates rates;
@@ -216,7 +223,9 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
         // An earlier start's settled reading of this machine and configuration, beside the saved expert state: this
         // start's readings, taken as ever, end without the settling pause when they agree with it (settle_cpu_rates).
         std::filesystem::path reference_path;
-        if (!options_.expert_state.empty()) { (reference_path = options_.expert_state) += ".cpu-rates"; }
+        if (!options_.expert_state.empty()) {
+            (reference_path = options_.expert_state) += decode_class ? ".cpu-rates-decode" : ".cpu-rates";
+        }
         const std::string reference_key = runtime::expert_offload::cpu_rate_machine_key() + " | " + pool_key;
         std::optional<runtime::expert_offload::CpuRateReference> reference;
         if (!reference_path.empty()) { reference = runtime::expert_offload::load_cpu_rate_reference(reference_path, reference_key); }
@@ -232,7 +241,8 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
             rates.note      = "saved from a quiet start on " + reference->when + " (" + reference_path.filename().string() + ")";
             rates.confirmed = *reference;
         } else {
-            rates = settle_cpu_rates([&] { return measure_cpu_rate(record_stride); }, {}, reference ? &*reference : nullptr);
+            rates = settle_cpu_rates([&] { return measure_cpu_rate(record_stride, decode_class); }, {},
+                                     reference ? &*reference : nullptr);
         }
         if (!reference_path.empty()) { runtime::expert_offload::save_cpu_rate_reference(reference_path, reference_key, rates); }
         if (options_.expert_slot_pool && !rates.readings.empty() && rates.busy_share < 0.0) {
@@ -241,14 +251,35 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
                                                                  .note    = rates.note + rates.readings_text()});
         }
     }
+    return rates;
+}
+
+// The settled rates the prefill CPU split takes (prompt calls' arithmetic) and, where decode and verification calls'
+// arithmetic differs, the decode miss split's own; their report.
+void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
+    namespace moe       = ops::offloaded_moe;
+    const auto rates    = settle_cpu_rates_for(record_stride, false);
     const bool measured = !rates.readings.empty();
     if (measured) {
         cpu_expert_rate_ = rates.experts;
         cpu_column_rate_ = rates.columns;
     }
-    // The team's run-time speed is read against the rates the splits take (CpuMissService::speed_ratio).
-    if (cpu_service_) { cpu_service_->set_reference_rates(cpu_expert_rate(), cpu_column_rate()); }
-    const std::string how = measured ? rates.note + rates.readings_text() : "reference: no expert records in RAM yet";
+    std::string decode_how;
+    if (split_cpu_rate_classes()) {
+        const auto decode = settle_cpu_rates_for(record_stride, true);
+        if (!decode.readings.empty()) {
+            cpu_decode_expert_rate_ = decode.experts;
+            cpu_decode_column_rate_ = decode.columns;
+        }
+        char line[256];
+        std::snprintf(line, sizeof(line), "; decode and verification misses (%s): %.0f experts/s and %.0f expert columns/s",
+                      c_.moe.a16_decode ? "W4A16" : "16-bit", cpu_decode_expert_rate(), cpu_decode_column_rate());
+        decode_how = line;
+    }
+    // The team's run-time speed is read against the rates the decode split takes (CpuMissService::speed_ratio).
+    if (cpu_service_) { cpu_service_->set_reference_rates(cpu_decode_expert_rate(), cpu_decode_column_rate()); }
+    const std::string how =
+        (measured ? rates.note + rates.readings_text() : std::string("reference: no expert records in RAM yet")) + decode_how;
     char kept[160];
     const bool switched = temporary_switches::offload().link_share != temporary_switches::OffloadSwitches::LinkShare::kDivisor;
     if (const int share = pcie_share(); share > 0) {
@@ -261,7 +292,7 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
         const std::size_t used = std::strlen(kept);
         std::snprintf(kept + used, sizeof(kept) - used, ", %d/256 from %d columns", wide_share, wide_from);
     }
-    char text[640];
+    char text[896];
     std::snprintf(text, sizeof(text),
                   "CPU expert team: %u workers%s, %.0f experts/s and %.0f expert columns/s (%s); decode misses kept on "
                   "the link: %s",

@@ -15,6 +15,7 @@
 //
 //   INFERNIX_INKLING2_VISION_ARTIFACT  the artifact converted with the vision component
 
+#include "artifact/safetensors_writer.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "media/decode/decode.h"
@@ -109,19 +110,17 @@ std::filesystem::path write_gated_sidecar(const std::filesystem::path& dir) {
         norm += static_cast<double>(d[i]) * d[i];
     }
     for (float& v : d) { v = static_cast<float>(v / std::sqrt(norm)); }
-    std::ofstream(dir / "direction.f32", std::ios::binary)
-        .write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * 4));
-    std::string table = "{";
-    for (int l = 0; l < 24; ++l) { table += (l ? ",\"" : "\"") + std::to_string(l) + "\":1.0"; }
-    table += "}";
-    std::ofstream(dir / "sidecar.json")
-        << "{\"format\":\"ablate-direction-v2\",\"direction_dtype\":\"float32\",\"direction_dim\":2304,"
-           "\"direction_file\":\"direction.f32\",\"alpha_attn_per_layer\":"
-        << table << ",\"alpha_mlp_per_layer\":" << table
-        << ",\"generation\":{\"source\":\"test_engine_vision_real\"},\"gate\":{\"layers\":[13],\"weights\":[1.0],"
-           "\"thresholds\":{\"off\":1e30,\"on\":1e30},\"direction_file\":\"direction.f32\","
-           "\"calibration\":\"test_engine_vision_real\"}}";
-    return dir / "sidecar.json";
+    nlohmann::json table = nlohmann::json::object();
+    for (int l = 0; l < 24; ++l) { table[std::to_string(l)] = 1.0; }
+    const nlohmann::json config = {
+        {"alpha_attn_per_layer", table},
+        {"alpha_mlp_per_layer", table},
+        {"generation", {{"source", "test_engine_vision_real"}}},
+        {"gate",
+         {{"layers", {13}}, {"weights", {1.0}}, {"thresholds", {{"off", 1e30}, {"on", 1e30}}},
+          {"calibration", "test_engine_vision_real"}}}};
+    infernix::test::safetensors_writer::write_ablate_sidecar(dir / "sidecar.safetensors", config, d, 2304, d);
+    return dir / "sidecar.safetensors";
 }
 
 std::vector<std::uint8_t> stripes() { // 300 x 90: 8 x 3 cells

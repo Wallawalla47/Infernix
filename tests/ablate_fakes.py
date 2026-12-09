@@ -83,7 +83,9 @@ def _arg(argv: list[str], flag: str) -> str | None:
 def strength(sidecar: str | None) -> float:
     if not sidecar:
         return 0.0
-    cfg = json.loads(Path(sidecar).read_text(encoding="utf-8"))
+    data = Path(sidecar).read_bytes()   # a v3 sidecar: the config is its safetensors metadata's "config"
+    n = int.from_bytes(data[:8], "little")
+    cfg = json.loads(json.loads(data[8:8 + n])["__metadata__"]["config"])
     # A looped layer's list of one alpha a pass counts as its mean (the same alpha on every pass is that number's cut).
     values = [*cfg.get("alpha_attn_per_layer", {}).values(), *cfg.get("alpha_mlp_per_layer", {}).values()]
     return float(sum(sum(v) / len(v) if isinstance(v, list) else v for v in values))

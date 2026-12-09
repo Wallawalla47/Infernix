@@ -82,6 +82,9 @@ struct MoeParameters {
     // MoeConfig::a4_prompts: the W4A4 scalars a prompt call of the 16-bit bank reads (ExpertBank::prompt_scales,
     // laid out as device_scales); null otherwise.
     const ops::offloaded_moe::ExpertScales* prompt_scales = nullptr;
+    // MoeConfig::a16_decode: the W4A16 scalars a decode or verification call of the W4A4 bank reads
+    // (ExpertBank::decode_scales, laid out as device_scales); null otherwise.
+    const ops::offloaded_moe::ExpertScales* decode_scales = nullptr;
     // The bank's W4A4 scalars (a W4A4 bank's, or its prompt calls') have equal gate and up input scales for every
     // expert (MoeExpertSource::a4_shared_input).
     bool a4_shared_input = false;
@@ -253,6 +256,7 @@ private:
     // Device copy of every layer's ExpertScales, [layers][E], and the lossless route's.
     DeviceBuffer scales_;
     DeviceBuffer prompt_scales_; // MoeConfig::a4_prompts: the W4A4 prompt calls' scalars, laid out as scales_
+    DeviceBuffer decode_scales_; // MoeConfig::a16_decode: the W4A16 decode calls' scalars, laid out as scales_
     DeviceBuffer lossless_scales_;
     // A GGUF import's GDN output permutation: input block j of the output projection is value head
     // gdn_value_perm_[j] (ggml's tiled order).

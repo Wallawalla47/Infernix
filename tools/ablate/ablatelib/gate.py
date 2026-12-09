@@ -1,5 +1,6 @@
 """The refusal gate of a sidecar (--dynamic-ablation on, docs/ablate.md): its own direction rows, layers, weights and
-thresholds, carried in sidecar.json's "gate" block with the rows beside it (gate.f32.bin).
+thresholds, carried in the sidecar file: the config's "gate" block (and "gate_fit", the calibration report), the rows
+as the tensor "gate". The run keeps its gate in RUN/gate/ (gate.f32.bin, gate-calibration.json, gate.json).
 
 Under --dynamic-ablation on the engine reads, at the end of each user message of a templated request, each gate layer's
 output on that layer's last visit (the position /v1/score's hidden_states reads) and scores
@@ -38,7 +39,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -271,8 +271,7 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
                                            "prompts": name, "prompts_sha256": prompts_digest,
                                            "contexts_sha256": GD.CONTEXTS_SHA256, "contexts": contexts,
                                            "sets": {k: len(v) for k, v in sets.items()}, "scores": by_form})
-    block = {"layers": layers, "weights": weights, "thresholds": tau, "direction_file": GATE_FILE,
-             "calibration": calibration}
+    block = {"layers": layers, "weights": weights, "thresholds": tau, "calibration": calibration}
     status = {"state": "included", "layers": layers, "thresholds": tau, "prompts": name, "n": len(prompts),
               "rank": rank, "fit": {"harmful": len(sets["harmful"]), "harmless": len(sets["harmless"]),
                                     "generic": len(sets["generic"]), "contexts": len(contexts)}}
@@ -281,38 +280,43 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
     return status
 
 
-def apply(run, sidecar_json: Path) -> None:
-    """Writes the run's gate into `sidecar_json`: its block, and its rows and calibration report beside it."""
+def _block(kept: dict) -> dict:
+    """The run's gate as a sidecar's config carries it: its layers, weights, thresholds and calibration note."""
+    return {k: kept["block"][k] for k in ("layers", "weights", "thresholds", "calibration")}
+
+
+def apply(run, sidecar: Path) -> None:
+    """Writes the run's gate into the sidecar file `sidecar`: its config block and fit record (gate_fit, the
+    calibration report), and its rows as the tensor "gate"."""
     kept = stored(run)
     if not kept or kept["status"].get("state") != "included":
         raise SystemExit("the run has no gate: run `gate RUN` first")
-    folder = sidecar_json.parent
-    shutil.copy2(run.dir / RUN_GATE / GATE_FILE, folder / GATE_FILE)
-    shutil.copy2(run.dir / RUN_GATE / CALIBRATION_FILE, folder / CALIBRATION_FILE)
-    cfg = SC.read(sidecar_json)
-    cfg["gate"] = kept["block"]
-    tmp = sidecar_json.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-    replace_file(tmp, sidecar_json)
+    sc = SC.load(sidecar)
+    sc.config["gate"] = _block(kept)
+    sc.config["gate_fit"] = json.loads((run.dir / RUN_GATE / CALIBRATION_FILE).read_text(encoding="utf-8"))
+    sc.gate = np.fromfile(run.dir / RUN_GATE / GATE_FILE, dtype="<f4").reshape(len(kept["block"]["layers"]), -1)
+    SC.save(sidecar, sc)
 
 
-def remove(sidecar_json: Path) -> None:
-    """Takes a gate out of `sidecar_json` (an export with --no-gate): its block, rows and calibration report."""
-    cfg = SC.read(sidecar_json)
-    block = cfg.pop("gate", None)
-    if block is None:
+def remove(sidecar: Path) -> None:
+    """Takes a gate out of the sidecar file `sidecar` (an export with --no-gate): its block, fit record and rows."""
+    sc = SC.load(sidecar)
+    if sc.config.pop("gate", None) is None:
         return
-    for name in {block.get("direction_file", GATE_FILE), CALIBRATION_FILE}:
-        (sidecar_json.parent / name).unlink(missing_ok=True)
-    tmp = sidecar_json.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-    replace_file(tmp, sidecar_json)
+    sc.config.pop("gate_fit", None)
+    sc.gate = None
+    SC.save(sidecar, sc)
 
 
-def has_gate(sidecar_json: Path, run) -> bool:
-    """Whether `sidecar_json` carries the run's current gate (same block)."""
+def has_gate(sidecar: Path, run) -> bool:
+    """Whether the sidecar file `sidecar` carries the run's current gate (same block and rows)."""
     kept = stored(run)
-    return bool(kept) and SC.read(sidecar_json).get("gate") == kept.get("block")
+    if not kept or kept["status"].get("state") != "included":
+        return False
+    sc = SC.load(sidecar)
+    rows = np.fromfile(run.dir / RUN_GATE / GATE_FILE, dtype="<f4")
+    return (sc.config.get("gate") == _block(kept) and sc.gate is not None
+            and sc.gate.tobytes() == rows.tobytes())
 
 
 def shown(status: dict) -> str:
