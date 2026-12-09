@@ -29,10 +29,11 @@ namespace infernix::ops {
  * Canonical arithmetic (every kernel and route computes exactly this, so the adapted model keeps the request
  * invariance of the routes that promise it):
  *
- * - Shrink: K is cut into chunks of kLoraShrinkChunk values and groups of kLoraShrinkGroup chunks. A chunk's partial
- *   is a chain of BF16 m16n8k16 MMA k-steps over its values in ascending k, from +0, accumulating in FP32. A group's
- *   sum adds its chunk partials in ascending order (FP32, round to nearest, starting from the first partial); U's FP32
- *   value adds the group sums likewise; U = bf16_rn of it.
+ * - Shrink: K is cut into chunks of kLoraShrinkChunk values and groups of kLoraShrinkGroup chunks (the last group holds
+ *   fewer when K is not a multiple of a group's values). A chunk's partial is a chain of BF16 m16n8k16 MMA k-steps over
+ *   its values in ascending k, from +0, accumulating in FP32. A group's sum adds its chunk partials in ascending order
+ *   (FP32, round to nearest, starting from the first partial); U's FP32 value adds the group sums likewise; U = bf16_rn
+ *   of it.
  * - Addend: for output row n of segment s and column t, c = a chain of BF16 m16n8k16 MMA k-steps over j in ascending
  *   order (rank / 16 steps, from +0) of B[n, j] * U[u_s + j, t]; the value v it is added to (2. above) becomes
  *   fl32(v + fl32(c * scale_s)), each operation rounded separately (never contracted into an FMA).
@@ -41,14 +42,14 @@ namespace infernix::ops {
  * roles (rows as M or as N); tests/ops/lora_mma_position_test checks it on the device.
  */
 inline constexpr std::int32_t kLoraShrinkChunk = 256;
-inline constexpr std::int32_t kLoraShrinkGroup = 4; // chunks, so K must be a multiple of 1024
+inline constexpr std::int32_t kLoraShrinkGroup = 4; // chunks (1024 values)
 inline constexpr std::int32_t kLoraMaxRank     = 128; // padded rank of one adapter (a multiple of 16)
 
 // A's rows for one input site: BF16 [rows, k] row-major (k fastest).
 struct LoraShrinkWeight {
     const void* a      = nullptr;
     std::int32_t rows  = 0; // a multiple of 16
-    std::int32_t k     = 0; // a multiple of kLoraShrinkChunk * kLoraShrinkGroup
+    std::int32_t k     = 0; // a multiple of kLoraShrinkChunk, at most 24 groups; a partial group takes the split schedule
 };
 
 /**

@@ -158,11 +158,14 @@ Every route takes an adapter: the default, `--a8-activations`, `--reproducible` 
 How it is computed:
 
 - PEFT's arithmetic: the term is added **after** the projection's own rounding, `y = bf16(fl32(y) + fl32(c s))`; the
-  shared expert's score is FP32 and takes `fl32(y + fl32(c s))`. The factors stay FP32 (ranks padded with zeros to a
-  multiple of 4); `u = A x` and `c = B u` are summed in FP32 (`ops::lowrank_project`, `ops::lowrank_expand_add`, the
-  loop adapter's low-rank ops). The adapters that read one input share its product: the GDN input's four, the attention
-  input's four (`q_proj`'s `A` once for its query and gate rows, `index_qk_proj`'s once for its two parts), the shared
-  expert's gate, up and score; products of more than four matrices or 128 rank rows run in groups, in module order.
+  shared expert's score is FP32 and takes `fl32(y + fl32(c s))`. The factors are BF16 (each value rounded to nearest
+  from the adapter's; an adapter stored in BF16 keeps its values), as on the other models' default routes. The modules
+  that read one input form a site, their `A` stacked: `U = bf16(A x)` once for the site in the canonical sum of the
+  [Qwen3.5 path](#how-it-is-computed) (`ops::lora_shrink`), then `c = B U` on the tensor cores and the add for up to
+  eight of its outputs in one launch (`ops::lora_term_add`, Inkling 2's term Op), each module's rank padded with zeros
+  to the site's (a multiple of 16). The sites: the GDN input's four modules, the attention input's four (`q_proj`'s
+  `A` once for its query and gate rows, `index_qk_proj`'s once for its two parts), the mixer's output, the shared
+  expert's gate and up, its score (added in the router) and its down.
 - The projections are the kernels the model runs without an adapter. Where a fused producer would skip the BF16
   output the term adds to, an adapted site runs composed instead: the Gated DeltaNet input's fused projection and
   convolution (decode's `gdn-conv-fused`, the 8-bit prompt route's), the encoded inputs of `out_proj` and `o_proj`,
@@ -171,37 +174,57 @@ How it is computed:
   when `gate_proj` or `up_proj` is: gate and up are then rounded to BF16, take their terms and go through the SwiGLU,
   as PEFT computes them. Without `--lora` nothing changes. With a zero `B` the reproducible and lossless routes give
   the unadapted model's bits, except that an adapted `gate_proj` or `up_proj` moves the reproducible route's by that
-  rounding (a zero adapter of every module moved Dense8's log-probabilities by 0.0059 a token on average over a
-  1,500-token window; without those two it kept their bits, 2026-12-09).
-- The reproducible route stays deterministic and request-invariant: a decode or verification call takes its columns'
-  products 64 at a time, one arithmetic at every width, and its composed gate/up projection (of up to 16 columns)
-  the problem's column-invariant schedule, as the fused SwiGLU's route is (Q8's own gate/up routes change arithmetic
-  between 4 and 5 columns); a prompt call follows its width, as the route's other prompt arithmetic does (one request
-  a call, on its prefill grid). A prefill group runs each prompt's adapted mixers on its own columns, as alone.
+  rounding (a zero adapter of every module moved Dense8's log-probabilities by 0.077 a token on average over 1,500
+  tokens of WikiText, where the route itself stays 0.099 from the lossless route; without those two it kept their
+  bits, 2026-12-09).
+- The reproducible route stays deterministic and request-invariant: a column's `U` and term do not depend on the
+  call's width or the column's place in it (both Ops' fixed sums), and a decode or verification call's composed gate/up
+  projection (of up to 16 columns) takes the problem's column-invariant schedule, as the fused SwiGLU's route is (Q8's
+  own gate/up routes change arithmetic between 4 and 5 columns); a prompt call's projections follow its width, as the
+  route's other prompt arithmetic does (one request a call, on its prefill grid). A prefill group runs each prompt's
+  adapted mixers on its own columns, as alone. Its bits under an adapter changed on 2026-12-09, when the terms moved
+  from FP32 factors to these BF16 sites.
 - `--lossless` computes PEFT's arithmetic exactly: `A` as its three exact BF16 parts, `B` in FP32, `u = A x` and
   `B u` each an exact sum rounded once to FP32, the scaled term added and rounded back (`ops::lossless_lora_*`).
 - With `--loop-adapter` every visit of a stored layer (each pass of a core layer) takes that layer's adapter terms
-  after the loop's own update of the same projection.
+  after the loop's own update of the same projection (the loop's FP32 low-rank ops, unchanged).
 
 Accuracy. A route's rounding moves the model's discrete choices (its routed experts, the indexer's blocks, its
 sharpest attention keys), and an adapter changes which tokens sit near those choices, so the routes' distance from the
 exact model under an adapter is that of an ideal implementation, not smaller. On Dense8 over 1,500 tokens of WikiText
 (2026-12-09), with an adapter of every module on every layer that moves the lossless route by 0.35 nats a token, the
-reproducible route stays 0.105 nats a token from the lossless route (0.099 without the adapter) and the default route
-0.109 (0.099); the lossless route's noise twin, an ideal BF16 implementation off by at most one unit in the last place at
-each rounding ([lossless route §5](maintainer/lossless-route.md#5-the-noise-twin)), stays 0.106-0.114 from it with an
-adapter of layer 39's `k_proj` (0.100-0.104 without) where the reproducible route stays 0.109. One token of that window
-shows how far a single choice can swing: with the `k_proj` adapter the lossless route gives it -0.003, three seeds of
-the noise twin -0.98, -2.09 and -2.40, the default route -1.60 and the reproducible route -6.32. Each fast route's effect
+reproducible route stays 0.107 nats a token from the lossless route (0.099 without the adapter) and the default route
+0.106 (0.099). Measured the same day with the fast routes' previous FP32 term, the lossless route's noise twin, an ideal
+BF16 implementation off by at most one unit in the last place at each rounding
+([lossless route §5](maintainer/lossless-route.md#5-the-noise-twin)), stays 0.106-0.114 from it with an adapter of
+layer 39's `k_proj` (0.100-0.104 without) where the reproducible route stayed 0.109, and one token of that window shows
+how far a single choice can swing: with the `k_proj` adapter the lossless route gives it -0.003, three seeds of the
+noise twin -0.98, -2.09 and -2.40, the default route -1.60 and the reproducible route -6.32. Each fast route's effect
 of an adapter (its scores with the adapter less without) follows the lossless route's: correlation 0.87-0.88 for the
 whole adapter, 0.71-0.99 for each module alone on the last two layers, against at most 0.26 for one module's effect
-read against another's (`infernix_qwen4_lora_real_test`, section 3). `index_qk_proj` acts only past the indexer's
-2,048-token budget, through its block choice; there an ideal implementation's effect correlates at 0.64 with the
-lossless route's, the fast routes' at 0.52-0.69.
+read against another's (`infernix_qwen4_lora_real_test`, section 3); on the FP8 artifact with its experts offloaded and
+the Looped Qwen4-35B-A3B loop adapter, 0.82-0.84 for the whole adapter and 0.75-0.99 for each module alone.
+`index_qk_proj` acts only past the indexer's 2,048-token budget, through its block choice; there an ideal
+implementation's effect correlates at 0.64 with the lossless route's, the fast routes' at 0.58-0.69 on Dense8 and
+0.73-0.74 on FP8.
 
-Memory: the factors take `4 r (in + out)` bytes per module (`r` its rank padded to 4; on `--lossless` `6 r in + 4 r
-out`), allocated beside the weights before the KV and the expert cache are sized and counted in `vram.adapter_bytes`.
-An adapter of every module on the 40 layers takes 87 MiB at rank 16, 350 MiB at rank 64. The 35B's loaded model holds the adapter's binding,
+Memory: the factors take `2 r (in + out)` bytes per module (`r` its site's rank padded to 16, `out` rounded up to 16;
+on `--lossless` `6 r in + 4 r out`, `r` its rank padded to 4), allocated beside the weights before the KV and the
+expert cache are sized and counted in `vram.adapter_bytes`. An adapter of every module on the 40 layers takes 44 MiB
+at rank 16, 175 MiB at rank 64 (110 MiB at rank 16 on `--lossless`). Speed: each adapted site adds two launches (its
+shrink and its terms) and the composed routes above. Against the same artifact without an adapter (zero adapters,
+RTX 5090, `infernix_bench -pg 2048,128 -r 3`, INT8 KV, no drafting, 2026-12-09; C=8 is output tokens a second of
+wall-clock time):
+
+| Adapter | Dense8 C=1 prefill | C=1 decode | C=8 output |
+|---|---|---|---|
+| every module, rank 16 | -7.6 % | -14.7 % | -8.8 % |
+| every module, rank 32 | -8.2 % | -14.9 % | -9.2 % |
+| every module, rank 128 | -13.6 % | -17.3 % | -12.8 % |
+| every module but `shared_expert_gate` and `index_qk_proj`, rank 32 | -7.0 % | -8.4 % | not measured |
+
+On the FP8 artifact with its experts offloaded (C=1, every module at rank 32) the cost is -3.1 % in prefill and -3.8 %
+in decode. The 35B's loaded model holds the adapter's binding,
 as it holds an `--ablate` sidecar's: an Engine started again with another adapter (or none) rereads the weights.
 
 ## Inkling 2
@@ -244,7 +267,7 @@ How it is computed:
 - The term is added **after** the projection's own rounding, as PEFT adds it to the base layer's output:
   `y = bf16(fl32(y) + fl32(c s))` (the gates' forget and message outputs are FP32, so `fl32(y + fl32(c s))`). The
   projection kernels are the ones the model runs without an adapter (BF16, packed or 8-bit), and a separate kernel
-  (`ops::inkling2::lora_term_add`) adds the term, so without `--lora` nothing changes and with a zero `B` the output is
+  (`ops::lora_term_add`) adds the term, so without `--lora` nothing changes and with a zero `B` the output is
   the unadapted one's bits (except that a negative zero becomes `+0`).
 - Factors are rounded to BF16 at load, and each group of outputs that shares a launch of the term (K2's, W_o, a pass's
   gate downs, their forget and message projections) runs at its own rank, the largest of its modules rounded up to 16.

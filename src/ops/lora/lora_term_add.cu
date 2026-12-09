@@ -1,11 +1,12 @@
-// Inkling 2's LoRA term (include/infernix/ops/inkling2_lora.h). A CTA owns kWarps row groups of 16 of one target and a
-// column tile (MN fragments of 8 columns); a warp computes its 16 rows' term with the canonical MMA chain of
-// include/infernix/ops/lora.h (the k-steps over j ascending, from +0) on top of the y it loaded and writes y back.
+// The LoRA term added after its projection's rounding (include/infernix/ops/lora_term_add.h). A CTA owns kWarps row
+// groups of 16 of one target and a column tile (MN fragments of 8 columns); a warp computes its 16 rows' term with the
+// canonical MMA chain of include/infernix/ops/lora.h (the k-steps over j ascending, from +0) on top of the y it loaded
+// and writes y back.
 // B is immutable, so a lane loads its operands before the PDL wait and only U and y follow it. Separate instances per
 // k-step count (a compile-time loop, no branch a step), column tile and output type; nothing here is shared with the
 // base projections.
 
-#include "infernix/ops/inkling2_lora.h"
+#include "infernix/ops/lora_term_add.h"
 
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -15,7 +16,7 @@
 
 #include <stdexcept>
 
-namespace infernix::ops::inkling2 {
+namespace infernix::ops {
 namespace {
 
 constexpr int kWarps    = 8;
@@ -24,8 +25,8 @@ constexpr int kNarrowT  = 8; // calls of at most this many columns: one fragment
 constexpr int kWideMN   = 4; // wider calls: four fragments a warp, the rows' B held for all of them
 
 struct TermParams {
-    LoraTarget targets[kMaxLoraTargets];
-    std::int32_t cta_begin[kMaxLoraTargets]; // the target's first CTA (blockIdx.x)
+    LoraTermTarget targets[kMaxLoraTermTargets];
+    std::int32_t cta_begin[kMaxLoraTermTargets]; // the target's first CTA (blockIdx.x)
     std::int32_t count;
     std::int32_t columns;
 };
@@ -60,10 +61,10 @@ __device__ __forceinline__ void term_body(const TermParams& a) {
     const int cta = static_cast<int>(blockIdx.x);
     // The CTA's target by selection over compile-time indices: a run-time index into the by-value parameters would
     // copy them to local memory.
-    LoraTarget t = a.targets[0];
+    LoraTermTarget t = a.targets[0];
     int begin    = 0;
 #pragma unroll
-    for (int i = 1; i < kMaxLoraTargets; ++i) {
+    for (int i = 1; i < kMaxLoraTermTargets; ++i) {
         if (i < a.count && cta >= a.cta_begin[i]) {
             t     = a.targets[i];
             begin = a.cta_begin[i];
@@ -167,20 +168,20 @@ void launch_steps(const TermParams& p, int steps, unsigned rows_grid, int column
 } // namespace
 
 void lora_term_add(const LoraTermArgs& a, cudaStream_t stream) {
-    if (a.columns <= 0 || a.count <= 0 || a.count > kMaxLoraTargets || a.rank <= 0 || a.rank % 16 != 0 ||
+    if (a.columns <= 0 || a.count <= 0 || a.count > kMaxLoraTermTargets || a.rank <= 0 || a.rank % 16 != 0 ||
         a.rank > kLoraMaxRank) {
-        throw std::invalid_argument("inkling2 lora_term_add: 1-8 targets, positive columns, a padded rank of at most 128");
+        throw std::invalid_argument("lora_term_add: 1-8 targets, positive columns, a padded rank of at most 128");
     }
     TermParams p{};
     p.count   = a.count;
     p.columns = a.columns;
     int ctas  = 0;
     for (int i = 0; i < a.count; ++i) {
-        const LoraTarget& t = a.targets[i];
+        const LoraTermTarget& t = a.targets[i];
         if (t.b == nullptr || t.u == nullptr || t.y == nullptr || t.rows <= 0 || t.y_stride < t.rows ||
             (t.u_stride != 0 && t.u_stride < a.rank) || reinterpret_cast<std::uintptr_t>(t.b) % 16 != 0 ||
             reinterpret_cast<std::uintptr_t>(t.u) % 4 != 0) {
-            throw std::invalid_argument("inkling2 lora_term_add: a target's B (16-byte aligned), U, y, rows or strides");
+            throw std::invalid_argument("lora_term_add: a target's B (16-byte aligned), U, y, rows or strides");
         }
         p.targets[i]          = t;
         p.targets[i].u_stride = t.u_stride != 0 ? t.u_stride : a.rank;
@@ -195,4 +196,4 @@ void lora_term_add(const LoraTermArgs& a, cudaStream_t stream) {
     }
 }
 
-} // namespace infernix::ops::inkling2
+} // namespace infernix::ops

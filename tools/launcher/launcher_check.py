@@ -221,19 +221,15 @@ def serve_log(port: int) -> str:
 
 
 # The launcher's families (src/launcher/artifact_scan.cpp) and which of them take the options some checks exercise
-# (src/launcher/option_support.cpp): --lora on the dense Qwen3.5 models and Inkling 2, --ngram-native-sessions on the
-# Qwen3.5 models.
+# (src/launcher/option_support.cpp): --lora on the dense Qwen3.5 models, Qwen4-35B-A3B and Inkling 2,
+# --ngram-native-sessions on the Qwen3.5 models.
 QWEN35_DENSE = {"qwen3.8-27b", "qwen3.6-27b", "qwen3.5"}
 QWEN35 = QWEN35_DENSE | {"qwen3.6-35b-a3b", "qwen3.5-122b-a10b"}
 
 
 def takes_lora(model: dict) -> bool:
-    return model["family"] in QWEN35_DENSE or model["family"] == "inkling2-mini"
+    return model["family"] in QWEN35_DENSE or model["family"] in ("qwen4-35b-a3b", "inkling2-mini")
 
-
-def takes_ablate(model: dict) -> bool:
-    # The models with a fitted sidecar and its gate (docs/ablate.md): the dense 27Bs, Inkling 2 and Qwen4-35B-A3B.
-    return takes_lora(model) or model["family"] == "qwen4-35b-a3b"
 
 
 def first_model(port: int) -> dict:
@@ -545,8 +541,8 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         status_lora, adapted = call(port, "POST", f"{cfg}/plan",
                                     {"args": fast + ["--max-context", "65536", "--lora", str(adapter_dir)]})
         labels = [part.get("label") for part in (adapted.get("vram") or {}).get("parts", [])]
-        # The launcher leaves --lora out for a model that does not take it (the MoE models): there the LoRA checks are
-        # skipped by name, and the sidecar's alone on a model that takes --ablate (Qwen4-35B-A3B).
+        # The launcher leaves --lora out for a model that does not take it (the MoE models but Qwen4-35B-A3B): there the
+        # LoRA checks are skipped by name, and so is the sidecar's, whose 20 KiB is checked on the same models.
         lora = takes_lora(model)
         no_lora = f"{model['family']} does not take --lora"
         if lora:
@@ -574,13 +570,9 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
                   status_cut == 200 and status_both == 200 and adapters(cut) == 20480 and adapters(both) == 318767104 + 20480
                   and planned(cut) - planned(plain) == 20480 and planned(both) - planned(adapted) == 20480,
                   f"{adapters(cut)} {adapters(both)} {planned(cut) - planned(plain)} {planned(both) - planned(adapted)}")
-        elif takes_ablate(model):
-            check("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
-                  status_cut == 200 and adapters(cut) == 20480 and planned(cut) - planned(plain) == 20480,
-                  f"{adapters(cut)} {planned(cut) - planned(plain)}")
         else:
             skip("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
-                 f"{model['family']} does not take --ablate")
+                 f"checked on the models that take --lora; {model['family']} does not")
         status, plan = call(port, "POST", f"{cfg}/plan", {"args": fast + ["--max-context", "250000"]})
         suggestions = plan.get("suggestions", [])
         first = suggestions[0] if suggestions and isinstance(suggestions[0], dict) else {}
@@ -611,6 +603,12 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             # The preview leaves an option the model does not take out (named in its warnings) instead.
             alone = [(extra, want) for extra, want in alone if extra[0] != "--ngram-native-sessions"]
             skip("the preview names --ngram-native-sessions alone", f"{model['family']} does not take it")
+        if any("does not take" in w and "--max-context" in w for w in warned(["--max-context", "auto"])):
+            # A model that does not take --max-context auto (an offloaded Qwen4-35B-A3B) leaves it out, so a scoring
+            # launch takes the server's default context and the pair has nothing to name.
+            alone = [(extra, want) for extra, want in alone if extra[0] != "--causal-scoring"]
+            skip("the preview names --causal-scoring with --max-context auto",
+                 f"{model['family']} does not take --max-context auto here")
         if "--dynamic-ablation" in model["option_support"]["unsupported"]:
             # A model without the refusal gate (all but Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next) leaves the
             # option out.

@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <iostream>
@@ -136,16 +137,37 @@ void binds_every_projection() {
                 described.find("in_proj_qkv x2") != std::string::npos &&
                 described.find("rank 3-16") != std::string::npos,
             "the description: " + described);
-    // Each module's A [padded rank, in] and B [out, padded rank] in FP32 (ranks 3 and 6 pad to 4 and 8); the lossless
-    // route's A as three BF16 planes [padded rank, 3 in].
-    std::uint64_t fp32 = 0, lossless = 0;
+    // The fast routes: each site (the modules that read one input) as its stacked A [modules x R, in] and each module's
+    // B [out rounded up to 16, R] in BF16, R the site's largest rank padded to 16. The lossless route: each module's A
+    // as three BF16 planes [rank padded to 4, 3 in] (ranks 3 and 6 pad to 4 and 8) and B [out, padded rank] in FP32.
+    const std::vector<std::vector<std::size_t>> sites = {
+        {14},         // layer 0: in_proj_qkv
+        {0, 1, 2, 3}, // layer 1: in_proj_qkv, z, a and b read the layer's input
+        {4},          // out_proj
+        {5, 6, 7, 8}, // layer 3: q_proj, k_proj, v_proj and index_qk_proj
+        {9},          // o_proj
+        {10, 11},     // the shared expert's gate_proj and up_proj
+        {13},         // shared_expert_gate (added in the router)
+        {12}};        // the shared expert's down_proj
+    std::uint64_t fast = 0, lossless = 0;
+    for (const std::vector<std::size_t>& site : sites) {
+        std::uint64_t R = 0;
+        for (const std::size_t i : site) { R = std::max<std::uint64_t>(R, (modules[i].rank + 15) / 16 * 16); }
+        fast += aligned(site.size() * R * modules[site.front()].in * 2);
+        for (const std::size_t i : site) { fast += aligned((modules[i].out + 15) / 16 * 16 * R * 2); }
+    }
     for (const Module& m : modules) {
         const std::uint64_t r = (m.rank + 3) / 4 * 4;
-        fp32 += aligned(r * m.in * 4) + aligned(m.out * r * 4);
         lossless += aligned(r * 3 * m.in * 2) + aligned(m.out * r * 4);
     }
-    require(b.device_bytes() == fp32, "the device bytes: " + std::to_string(b.device_bytes()) + " vs " +
-                                          std::to_string(fp32));
+    require(b.device_bytes() == fast, "the device bytes: " + std::to_string(b.device_bytes()) + " vs " +
+                                          std::to_string(fast));
+    const std::vector<LoraSiteLayout> layout = b.site_layout();
+    require(layout.size() == sites.size() && layout[1].kind == LoraSiteKind::GdnInput && layout[1].modules.size() == 4 &&
+                layout[3].kind == LoraSiteKind::AttentionInput && layout[3].modules.size() == 4 &&
+                layout[5].kind == LoraSiteKind::SharedInput && layout[6].kind == LoraSiteKind::SharedScore &&
+                layout[7].kind == LoraSiteKind::SharedDown && layout[3].rank == 16,
+            "the sites");
     text.lossless             = true;
     const LoraBinding exact   = bind_lora(dir.path, text);
     require(exact.lossless && exact.device_bytes() == lossless, "the lossless route's device bytes");

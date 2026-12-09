@@ -15,6 +15,7 @@
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "infernix/ops/lora_term_add.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/q8_encode.h"
@@ -539,17 +540,15 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
                   ? std::max(experts_ws(ops::offloaded_moe::ExpertActivation::kA16), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
                                : experts_ws(expert_activation(c)));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
-    // A --lora adapter's low-rank updates (Forward::low_rank): u of one product (up to four downs, 128 rank rows) over a
-    // slice of the columns; the loop's and the adapter's run one after the other, each in its own scope.
-    const std::size_t lora_rows = std::min<std::size_t>(128, 4 * std::size_t(c.lora_rank));
-    if (lora_rows != 0 && !(c.loop && c.loop->looping() && c.loop->lowrank_rank != 0)) {
-        bytes += lora_rows * std::min<std::size_t>(t, 1024) * 4 + 512;
-    }
-    // A loop visit's low-rank updates (Forward::low_rank): u of up to four downs over a slice of the columns.
-    if (c.loop && c.loop->looping() && c.loop->lowrank_rank != 0) {
-        bytes += std::max<std::size_t>(4 * std::size_t(c.loop->lowrank_rank), lora_rows) *
-                     std::min<std::size_t>(t, 1024) * 4 +
-                 512;
+    // A --lora adapter's terms (Forward::lora_terms): one site's U, BF16 [its modules (at most four) x the site's padded
+    // rank, T]; a loop visit's low-rank updates (Forward::low_rank): u of up to four downs over a slice of the columns.
+    // They run one after the other, each in its own scope.
+    const bool loop_updates  = c.loop && c.loop->looping() && c.loop->lowrank_rank != 0;
+    const std::size_t lora_u = c.lora_rank != 0 ? 4 * std::size_t(lora_term_rank(c.lora_rank)) * t * bf + 512 : 0;
+    const std::size_t loop_u =
+        loop_updates ? 4 * std::size_t(c.loop->lowrank_rank) * std::min<std::size_t>(t, 1024) * 4 + 512 : 0;
+    bytes += std::max(lora_u, loop_u);
+    if (loop_updates) {
         // A shared expert bank's layer whose visit updates it runs dense (MoeParameters::shared_up): its output and
         // the W4A16 projections' encoded activations.
         if (c.moe.shared_bank) {
@@ -747,14 +746,74 @@ void Forward::loop_before(A& a, std::uint32_t visit, Tensor& residual, const Loo
 }
 
 template <class A>
+void Forward::lora_terms(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s) {
+    const LoraSite* site = nullptr;
+    for (const LowRankTarget& t : targets) {
+        if (!t.update->has_value()) { continue; }
+        if ((*t.update)->site == nullptr || (site != nullptr && (*t.update)->site != site)) {
+            throw std::logic_error("Qwen4 LoRA: a call's targets are one site's modules");
+        }
+        site = (*t.update)->site;
+    }
+    if (site == nullptr) { return; }
+    // U over the call's every column: lora_shrink's and lora_term_add's bits for a column do not depend on the call's
+    // width or the column's place in it (no slices).
+    const std::int32_t T = x.ne[1];
+    auto scope           = a.scope();
+    Tensor u             = a.alloc(DType::BF16, {site->a.rows, T});
+    if constexpr (kRuns<A>) {
+        ops::lora_shrink(x, site->a, u, s);
+        // One launch per output type and eight targets (one rank: the site's).
+        for (const bool fp32 : {false, true}) {
+            ops::LoraTermArgs args{};
+            args.columns  = T;
+            args.rank     = site->rank;
+            args.fp32_out = fp32;
+            for (const LowRankTarget& t : targets) {
+                if (!t.update->has_value() || (t.destination.dtype == DType::FP32) != fp32) { continue; }
+                const LowRankUpdate& m = **t.update;
+                const Tensor& y        = t.destination;
+                const std::int64_t elem = fp32 ? 4 : 2;
+                if ((!fp32 && y.dtype != DType::BF16) || y.ne[0] != m.rows || y.ne[1] != T || y.nb[1] % elem != 0) {
+                    throw std::logic_error("Qwen4 LoRA: a term's destination is not its rows over the call's columns");
+                }
+                args.targets[args.count++] = {.b        = static_cast<const std::uint16_t*>(m.b),
+                                              .u        = static_cast<const std::uint16_t*>(u.data) + m.u_offset,
+                                              .y        = y.data,
+                                              .rows     = m.rows,
+                                              .y_stride = static_cast<std::int32_t>(y.nb[1] / elem),
+                                              .scale    = m.gate.scale,
+                                              .u_stride = site->a.rows};
+                if (args.count == ops::kMaxLoraTermTargets) {
+                    ops::lora_term_add(args, s);
+                    args.count = 0;
+                }
+            }
+            if (args.count != 0) { ops::lora_term_add(args, s); }
+        }
+    } else {
+        (void)u, (void)s;
+    }
+}
+
+template <class A>
 void Forward::low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s) {
+    // A --lora adapter's modules on the fast routes: their site's shrink and terms.
+    for (const LowRankTarget& t : targets) {
+        if (!t.update->has_value()) { continue; }
+        if ((*t.update)->site != nullptr) {
+            lora_terms(a, x, targets, s);
+            return;
+        }
+        break;
+    }
     constexpr std::size_t kMaxTargets = 8;
     constexpr std::int32_t kMaxRank   = 128; // ops::lowrank_project's product
     if (targets.size() > kMaxTargets) { throw std::logic_error("Qwen4 low-rank: too many targets"); }
     // loop_before's slices: 64 columns in decode and verification calls, wide ones in a prompt call.
     const std::int32_t T = x.ne[1], kSlice = eager_chunk_ ? 1024 : 64;
     // The targets in order, in groups whose distinct downs (q_proj's query and gate updates share one) fit one product:
-    // at most four downs and 128 rank rows (a --lora adapter's q, k, v and index downs may not). Each group is one
+    // at most four downs and 128 rank rows (a loop's q, k and v downs of rank above 42 may not). Each group is one
     // product and its expansions.
     std::size_t begin = 0;
     while (begin < targets.size()) {

@@ -1,9 +1,9 @@
 // --lora on Qwen4-35B-A3B (docs/lora.md), against the same artifact without it. The test writes its own PEFT adapters on
 // every module kind Infernix adapts, on every layer: the Gated DeltaNet layers' in_proj_qkv, in_proj_z, in_proj_a,
 // in_proj_b and out_proj, the attention layers' q_proj, k_proj, v_proj, indexer.index_qk_proj and o_proj, and every
-// layer's shared expert (gate_proj, up_proj, down_proj, shared_expert_gate). Ranks vary by module (4 to 64: padding to
-// four, and the attention input's downs past one 128-row product). A zero adapter has B = 0 (A nonzero), the strong one
-// random factors that move the output clearly. The zero adapter leaves out the shared expert's gate_proj and up_proj:
+// layer's shared expert (gate_proj, up_proj, down_proj, shared_expert_gate). Ranks vary by module (4 to 64: each padded
+// to its site's largest, a multiple of 16; the attention input's site stacks four modules at rank 64). A zero adapter
+// has B = 0 (A nonzero), the strong one random factors that move the output clearly. The zero adapter leaves out the shared expert's gate_proj and up_proj:
 // adapted, they project to BF16 and take the SwiGLU after their terms (PEFT's arithmetic), where the unadapted shared
 // expert's fused gate/up SwiGLU (linear_swiglu) reads its FP32 accumulators, so a zero adapter of them changes the bits
 // on the routes that fuse it (docs/lora.md#qwen4-35b-a3b); "zero, all" adds them.
@@ -16,7 +16,7 @@
 //      composed ones under an adapter, so it is not compared).
 //   2. The strong adapter moves every route's scores; all finite.
 //   3. Oracle: the lossless route computes PEFT's adapter path exactly (ops::lossless_lora_*, apart from the fast
-//      routes' ops::lowrank_*). An adapter's effect on a route is its scores with the adapter less without, token by
+//      routes' ops::lora_shrink and ops::lora_term_add over BF16 factors). An adapter's effect on a route is its scores with the adapter less without, token by
 //      token. The routes' own rounding changes discrete choices (routed experts, the indexer's blocks, the sharpest
 //      attention keys) differently with and without an adapter, so every route's effect, an ideal implementation's too,
 //      carries noise of the routes' own error's size (docs/lora.md#qwen4-35b-a3b): the checks compare effects by their

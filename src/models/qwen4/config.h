@@ -274,8 +274,8 @@ struct TextConfig {
     // Set by the load plan with --loop-adapter: num_hidden_layers and the per-layer vectors above (layer_types,
     // compact_layer_indices) are then its visits once it loops, the artifact's own layers its stored layers.
     std::optional<LoopConfig> loop;
-    // Set by the load plan with --lora: the adapter's largest rank padded to four (LoraBinding::max_rank), whose
-    // low-rank products the Forward's workspace holds (Forward::workspace_bytes); 0 without an adapter.
+    // Set by the load plan with --lora: the adapter's largest rank padded to four (LoraBinding::max_rank), whose U the
+    // Forward's workspace holds (Forward::workspace_bytes: the fast routes pad it to 16); 0 without an adapter.
     std::uint32_t lora_rank = 0;
 
     [[nodiscard]] bool loops() const noexcept { return loop && loop->looping(); }

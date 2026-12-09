@@ -3,6 +3,7 @@
 #include "artifact/schema.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <regex>
 #include <sstream>
@@ -175,12 +176,47 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
 
 std::uint64_t LoraBinding::device_bytes() const {
     std::uint64_t bytes = 0;
+    if (!lossless) {
+        (void)site_layout(&bytes);
+        return bytes;
+    }
     for (const artifact::PeftLoraModule& m : adapter->modules()) {
         const std::uint64_t r = lora_padded_rank(m.rank);
-        bytes += aligned(lossless ? r * 3 * m.in * sizeof(std::uint16_t) : r * m.in * sizeof(float)) +
-                 aligned(m.out * r * sizeof(float));
+        bytes += aligned(r * 3 * m.in * sizeof(std::uint16_t)) + aligned(m.out * r * sizeof(float));
     }
     return bytes;
+}
+
+std::vector<LoraSiteLayout> LoraBinding::site_layout(std::uint64_t* bytes) const {
+    std::vector<LoraSiteLayout> sites;
+    std::uint64_t size = 0;
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        const LoraLayer& l = layers[layer];
+        const auto site = [&](LoraSiteKind kind, std::initializer_list<const std::optional<std::size_t>*> slots) {
+            LoraSiteLayout s{.layer = layer, .kind = kind};
+            for (const std::optional<std::size_t>* slot : slots) {
+                if (slot->has_value()) { s.modules.push_back(**slot); }
+            }
+            if (s.modules.empty()) { return; }
+            for (const std::size_t i : s.modules) { s.rank = std::max(s.rank, lora_term_rank(module(i).rank)); }
+            s.in       = module(s.modules.front()).in; // the site's modules read one input (bind_lora's shapes)
+            s.a_offset = size;
+            size += aligned(s.modules.size() * s.rank * s.in * sizeof(std::uint16_t));
+            for (const std::size_t i : s.modules) {
+                s.b_offsets.push_back(size);
+                size += aligned((module(i).out + 15) / 16 * 16 * s.rank * sizeof(std::uint16_t));
+            }
+            sites.push_back(std::move(s));
+        };
+        site(LoraSiteKind::GdnInput, {&l.gdn_qkv, &l.gdn_z, &l.gdn_a, &l.gdn_b});
+        site(LoraSiteKind::AttentionInput, {&l.query, &l.key, &l.value, &l.index_qk});
+        site(LoraSiteKind::MixerOutput, {&l.gdn_out, &l.output}); // a layer's mixer is one or the other
+        site(LoraSiteKind::SharedInput, {&l.shared_gate, &l.shared_up});
+        site(LoraSiteKind::SharedScore, {&l.shared_score});
+        site(LoraSiteKind::SharedDown, {&l.shared_down});
+    }
+    if (bytes != nullptr) { *bytes = size; }
+    return sites;
 }
 
 std::string LoraBinding::describe() const {

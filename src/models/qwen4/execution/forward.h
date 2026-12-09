@@ -620,14 +620,20 @@ private:
     // router's FP32 logits, over x's columns). Targets that share a down share its rank rows. Decode and verification
     // calls run slices of at most 64 columns (ops/loop.h), so a column's bytes do not depend on its round's width; a
     // prompt call runs wide slices (the loop's prompt rule, loop_before).
-    // A --lora adapter's updates (the stored layer's, on every call of the layer) take the same path after the loop
-    // visit's; targets whose downs exceed one product (four downs, 128 rank rows) run as several products in order.
+    // A --lora adapter's updates (the stored layer's, on every call of the layer) come after the loop visit's, through
+    // lora_terms: the targets are one site's modules (LowRankUpdate::site).
     struct LowRankTarget {
         const std::optional<LowRankUpdate>* update;
         Tensor destination;
     };
     template <class A>
     void low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
+    // A --lora site's terms (PEFT's: added after the projection's rounding): U = A x of the site's stacked A
+    // (ops::lora_shrink over all of x's columns), then each target's s B U added into its destination (BF16, or the
+    // shared expert's FP32 score) by ops::lora_term_add, one launch per output type. A column's bits do not depend on
+    // the call's width or its place in it.
+    template <class A>
+    void lora_terms(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
     // The low-rank updates the current layer's projections take, in the order they add: the loop visit's (updates_),
     // then the --lora adapter's (`lora`, the mixer's or MoE's parameters'); either may be null.
     [[nodiscard]] std::array<const LowRankUpdates*, 2> low_ranks(const LowRankUpdates* lora) const noexcept {

@@ -13,15 +13,25 @@
 
 namespace infernix::models::qwen4 {
 
-// A rank's step on the device: each module's rank is padded with zeros to a multiple of it (ops::lowrank_expand_add
-// reads rank values four at a time).
+// The lossless route's rank step: each module's rank is padded with zeros to a multiple of it (its FP32 B columns).
 inline constexpr std::uint32_t kLoraRankStep = 4;
-// The largest rank (padded) one module may have: ops::lowrank_project's product.
+// The fast routes' rank step: a site's modules share one rank padded to a multiple of 16 (ops::lora_shrink's row tiles,
+// ops::lora_term_add's k-steps).
+inline constexpr std::uint32_t kLoraTermRankStep = 16;
+// The largest rank (padded) one module may have: ops::lora_term_add's and the lossless Ops'.
 inline constexpr std::uint32_t kLoraMaxRank = 128;
 
 [[nodiscard]] constexpr std::uint32_t lora_padded_rank(std::uint32_t rank) noexcept {
     return (rank + kLoraRankStep - 1) / kLoraRankStep * kLoraRankStep;
 }
+[[nodiscard]] constexpr std::uint32_t lora_term_rank(std::uint32_t rank) noexcept {
+    return (rank + kLoraTermRankStep - 1) / kLoraTermRankStep * kLoraTermRankStep;
+}
+
+// The fast routes' sites (every route but --lossless): the modules that read one input share one ops::lora_shrink
+// (their A stacked) and one ops::lora_term_add launch per output type. The shared expert's score is added in the router
+// (its FP32 logit row), so it is a site of its own.
+enum class LoraSiteKind : std::uint8_t { GdnInput, AttentionInput, MixerOutput, SharedInput, SharedScore, SharedDown };
 
 // The PEFT modules (indices into the adapter's modules()) an adapter targets in one stored text layer.
 struct LoraLayer {
@@ -38,6 +48,19 @@ struct LoraLayer {
         return gdn_qkv || gdn_z || gdn_a || gdn_b || gdn_out || query || key || value || index_qk || output ||
                shared_gate || shared_up || shared_down || shared_score;
     }
+};
+
+// One site's factors on the fast routes, in the device buffer Parameters uploads: A BF16 [modules x rank, in] (module j's
+// rows from j x rank, its rank's rows then zeros) and, per module, B BF16 [out rounded up to 16, rank] (its rank's
+// columns then zeros; padded rows zero), each region from a 256-byte boundary.
+struct LoraSiteLayout {
+    std::size_t layer = 0;
+    LoraSiteKind kind = LoraSiteKind::GdnInput;
+    std::vector<std::size_t> modules;     // the binding's module indices, in U's order
+    std::uint32_t rank = 0;               // the modules' largest rank, padded to kLoraTermRankStep
+    std::uint64_t in   = 0;               // the input's width (K)
+    std::uint64_t a_offset = 0;           // bytes
+    std::vector<std::uint64_t> b_offsets; // bytes, one per module
 };
 
 // A PEFT LoRA adapter (`--lora`, docs/lora.md) bound to a Qwen4-35B-A3B text configuration: every module mapped to its
@@ -58,10 +81,12 @@ struct LoraBinding {
     }
     // The adapter's directory (the startup log and the load summary).
     [[nodiscard]] std::filesystem::path source() const { return adapter->weights_path().parent_path(); }
-    // The device bytes of the factors as Parameters uploads them: each module's A [padded rank, in] in FP32 (on the
-    // lossless route its three BF16 planes [padded rank, 3 in]) and B [out, padded rank] in FP32, each from a 256-byte
-    // boundary.
+    // The device bytes of the factors as Parameters uploads them: on the fast routes the sites' BF16 factors
+    // (site_layout); on the lossless route each module's A as its three BF16 planes [padded rank, 3 in] and B [out,
+    // padded rank] in FP32, each from a 256-byte boundary.
     [[nodiscard]] std::uint64_t device_bytes() const;
+    // The fast routes' sites, layer by layer in LoraSiteKind order, and (bytes) the buffer's size.
+    [[nodiscard]] std::vector<LoraSiteLayout> site_layout(std::uint64_t* bytes = nullptr) const;
     // A one-line description for the startup log: modules, layers, ranks, the factors' stored type.
     [[nodiscard]] std::string describe() const;
 };

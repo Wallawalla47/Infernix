@@ -11,6 +11,7 @@
 #include "models/qwen4/model.h"
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
+#include "infernix/ops/lora.h"
 #include "infernix/ops/loop.h"
 #include "infernix/ops/rope.h"
 #include "infernix/ops/weight_input.h"
@@ -43,6 +44,13 @@ struct HyperConnectionParameters {
     std::optional<LinearParameters> inject;
 };
 
+// A --lora site on the fast routes (every route but --lossless; LoraSiteLayout): the stacked BF16 A of the modules that
+// read one input, which one ops::lora_shrink applies; U's rows are the modules', `rank` each, in the site's order.
+struct LoraSite {
+    ops::LoraShrinkWeight a;
+    std::int32_t rank = 0; // the site's padded rank (a multiple of 16)
+};
+
 // One low-rank update of a projection's output (Forward::low_rank): down FP32 [K, R], up FP32 [R, N] (views of
 // Parameters' loop or LoRA storage) and its gate (a loop core visit's pass rows of its tables and the scale; a loop
 // coda visit's or a --lora module's scale alone).
@@ -53,6 +61,12 @@ struct LowRankUpdate {
     // (ops::lossless_lora_split3) in place of `down` (empty then), read by ops::lossless_lora_shrink; `up` holds B as
     // ever (FP32, each value exactly split).
     const void* down3 = nullptr;
+    // A --lora module on the fast routes: its site (whose shrink computes U), its rows of U from u_offset, and B BF16
+    // [rows rounded up to 16, the site's rank] (`down` and `up` empty then); ops::lora_term_add adds gate.scale B U to
+    // the projection's rounded output.
+    const LoraSite* site = nullptr;
+    const void* b        = nullptr;
+    std::int32_t rows = 0, u_offset = 0;
 };
 
 // The low-rank updates of one layer's projections by site: a loop visit's (LoopSite: a later pass's core visit or, with
@@ -286,9 +300,11 @@ private:
     DeviceBuffer prompt_q8_; // the prompt_q8 copies' codes and scales, one allocation (kPromptQ8Alignment)
     DeviceBuffer loop_storage_; // the loop adapter's FP32 entry, mixer and low-rank operands
     DeviceBuffer loop_shared_;  // LoopAdapter::shared_split_layers' gate and up planes
-    // --lora: the adapter's FP32 factors (LoraBinding::device_bytes' layout) and each stored layer's updates, which
-    // the layers' mixer and MoE parameters point to (their `lora`). Sized once (the pointers stay valid).
+    // --lora: the adapter's factors (LoraBinding::device_bytes' layout: the sites' BF16 factors, or the lossless route's
+    // planes and FP32 B), the fast routes' sites, and each stored layer's updates, which the layers' mixer and MoE
+    // parameters point to (their `lora`). Sized once (the pointers stay valid).
     DeviceBuffer lora_storage_;
+    std::vector<LoraSite> lora_sites_;
     std::vector<LowRankUpdates> lora_layers_;
 
     void prepare_lora();

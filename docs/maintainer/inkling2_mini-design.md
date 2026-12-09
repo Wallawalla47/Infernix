@@ -1300,7 +1300,7 @@ experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two c
 
 User-facing contract in [LoRA adapters](../lora.md#inkling-2). Binding: `models/inkling2/lora.h` (Model data, read at
 load planning); operands: `execution/lora_parameters.h` (BF16 factors, or the lossless route's exact form); execution:
-`execution/lora_forward.h` and `ops::inkling2::lora_term_add`.
+`execution/lora_forward.h` and `ops::lora_term_add`.
 
 - **Where the term lands.** After each projection's own rounding, as PEFT adds it. The alternative, fusing it into the
   epilogues of `projections`, `projections_mma`, `projections_dmma` and the a8 kernels, would save a launch per group but

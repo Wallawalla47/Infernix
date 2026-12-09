@@ -2,7 +2,7 @@
 
 // --lora on the fast routes (docs/lora.md, design docs/maintainer/inkling2_mini-design.md §11.1): after a Forward's
 // projections have written their outputs, the adapter's term for each group: U = bf16(A x), then
-// ops::inkling2::lora_term_add over the group's outputs. Owns U's workspace.
+// ops::lora_term_add over the group's outputs. Owns U's workspace.
 //
 // U comes out of the base projection launch where that gives the bits of a launch of its own (the fold_* calls, which
 // append A's rows as segments before the base launch): BF16 storage (Q8 cannot share a launch with BF16), a segment
