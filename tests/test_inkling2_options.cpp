@@ -120,8 +120,23 @@ void test_refused_options() {
     refused({"--spec", "mtp", "--draft-tokens", "auto"}, "--spec");
     refused({"--draft-tree-paths", "4"}, "--draft-tree-paths");
     refused({"--ngram-residency", "ram"}, "--ngram-residency");
-    refused({"--ngram-min-match", "8"}, "--ngram-min-match");
+    refused({"--ngram-min-match", "8"}, "--ngram-min-match"); // tunes copies this start does not draft
     refused({"--ngram-session-mib", "64"}, "--ngram-session-mib");
+    // N-gram copies: 1-15 drafts from the request's own history, verified as a chain, for generation only.
+    refused({"--ngram-draft-tokens", "16"}, "--ngram-draft-tokens");
+    refused({"--ngram-draft-tokens", "auto"}, "--ngram-draft-tokens auto");
+    refused({"--lossless", "--ngram-draft-tokens", "8"}, "--ngram-draft-tokens");
+    // Trees: one-row rounds, each path on a lane of its own (a shadow lane past --max-concurrency), DFlash2's drafts or
+    // n-gram copies, on a storage whose rows the shadow lanes copy. (The serve parser's shared checks refuse sizes out of
+    // range first: the Engine's own refusals of them are checked below through the API.)
+    refused({"--draft-tree-nodes", "16"}, "--draft-tree-nodes"); // the bundled DSpark drafter's chains
+    refused({"--draft-tree-nodes", "0,16"}, "--draft-tree-nodes");
+    refused({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--max-concurrency", "8"}, "--max-concurrency");
+    for (const char* kv : {"bf16p", "vq2", "k4v2"}) {
+        refused({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--kv-dtype", kv}, "--kv-dtype");
+    }
+    refused({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--kv-window-dtype", "bf16p"}, "--kv-window-dtype");
+    refused({"--causal-scoring", "--spec", "off", "--ngram-draft-tokens", "8"}, "--ngram-draft-tokens");
     refused({"--lm-head-draft"}, "--lm-head-draft", false); // --spec auto finds no bundled drafter
     refused({"--lossless", "--lm-head-draft"}, "--lm-head-draft");
     // The lossless route keeps its sliding windows BF16.
@@ -151,7 +166,25 @@ void test_refused_options() {
     check(engine_error(api).find("--spec-min-p") != std::string::npos, "the API's draft_min_p is refused");
     api = {};
     api.speculative.ngram_tree_nodes = 8;
-    check(engine_error(api).find("--ngram-tree-nodes") != std::string::npos, "the API's ngram_tree_nodes is refused");
+    check(engine_error(api).find("--ngram-tree-nodes") != std::string::npos,
+          "the API's ngram_tree_nodes without copies is refused");
+    api.speculative.ngram_draft_tokens = 8;
+    api.speculative.ngram_tree_nodes   = 40;
+    check(engine_error(api).find("--ngram-tree-nodes") != std::string::npos, "the API's 40-column n-gram trees are refused");
+    api.speculative.ngram_tree_nodes = 16;
+    api.speculative.draft_tree_paths = 1;
+    check(engine_error(api).find("--draft-tree-paths") != std::string::npos, "the API's one-path trees are refused");
+    api                                     = {};
+    api.speculative.backend                 = SpeculativeBackend::DFlash2;
+    api.speculative.draft_model             = "companion.infernix";
+    api.speculative.draft_tokens            = 7;
+    api.speculative.draft_tree_nodes        = {8, 8, 8, 8, 8, 8, 8, 8};
+    check(engine_error(api).find("--draft-tree-nodes") != std::string::npos,
+          "the API's DFlash2 trees narrower than --draft-tokens + 2 are refused");
+    api.speculative.draft_tree_nodes = {16, 16, 16, 16, 16, 16, 16, 16};
+    api.speculative.draft_tree_auto  = true;
+    check(engine_error(api).find("--draft-tree-nodes auto") != std::string::npos,
+          "the API's automatic trees beside a column table are refused");
     api = {};
     api.speculative.ngram_archive_bytes = 64ULL << 20;
     check(engine_error(api).find("--ngram-archive-mib") != std::string::npos, "the API's archive is refused");
@@ -260,6 +293,61 @@ void test_accepted_starts() {
     accepted({"--no-thinking-answer-room"});
     accepted({"--no-thinking", "--end-in-thinking", "allow", "--default-thinking-budget", "2048"});
     accepted({"--reasoning-loop", "off", "--draft-tree-paths", "8", "--ngram-min-match", "12"}); // the defaults, given
+    // Trees: n-gram trees, DFlash2 trees, both; a tree's paths resolve to min(--draft-tree-paths, 3,
+    // 9 - --max-concurrency), and a start from the resolved options is the same start.
+    for (const char* kv : {"bf16", "int8", "fp8", "nvfp4", "k8v4"}) {
+        accepted({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--kv-dtype", kv, "--kv-window-dtype", "int8"});
+    }
+    accepted({"--spec", "dflash2", "--draft-tokens", "7", "--draft-model", "companion.infernix", "--draft-tree-nodes", "16"});
+    accepted({"--spec", "dflash2", "--draft-tokens", "auto", "--draft-model", "companion.infernix", "--draft-tree-nodes",
+              "9", "--ngram-draft-tokens", "15", "--ngram-tree-nodes", "32", "--draft-tree-paths", "2"});
+    // --draft-tree-nodes auto: DFlash2 trees of 16 columns where a start verifies trees (the resolved options keep auto
+    // and the resolved paths); elsewhere chains, with a warning, and resolved options without auto or the paths it would
+    // have bounded (start() also starts from them).
+    const auto warned_chains = [](const Start& result) {
+        bool warned = false;
+        for (const std::string& line : result.reports) {
+            warned = warned || line.find("--draft-tree-nodes auto: rounds verify chains here") != std::string::npos;
+        }
+        return warned;
+    };
+    const std::vector<std::string> companion = {"--spec", "dflash2", "--draft-tokens", "7", "--draft-model",
+                                                "companion.infernix"};
+    {
+        std::vector<std::string> arguments = companion;
+        arguments.insert(arguments.end(), {"--draft-tree-nodes", "auto"});
+        const Start trees = start(arguments);
+        bool sized = false;
+        for (const std::string& line : trees.reports) {
+            sized = sized || (line.find("DFlash2 trees of up to 16 columns") != std::string::npos &&
+                              line.find("--draft-tree-nodes auto") != std::string::npos);
+        }
+        check(trees.error.empty() && trees.speculative.draft_tree_auto && trees.speculative.draft_tree_paths == 3U &&
+                  sized && !warned_chains(trees),
+              "--draft-tree-nodes auto with the DFlash2 companion verifies trees of 16 columns: " + trees.error);
+        arguments.insert(arguments.end(), {"--max-concurrency", "8"});
+        const Start full = start(arguments);
+        check(full.error.empty() && !full.speculative.draft_tree_auto && full.speculative.draft_tree_paths == 8U &&
+                  warned_chains(full),
+              "--draft-tree-nodes auto at --max-concurrency 8 verifies chains: " + full.error);
+    }
+    for (const std::vector<std::string>& chains :
+         {std::vector<std::string>{"--draft-tree-nodes", "auto"}, // --spec auto keeps the bundled DSpark drafter
+          std::vector<std::string>{"--draft-tree-nodes", "auto", "--draft-tree-paths", "2"},
+          std::vector<std::string>{"--spec", "dflash2", "--draft-tokens", "7", "--draft-model", "companion.infernix",
+                                   "--draft-tree-nodes", "auto", "--kv-dtype", "vq2"}}) {
+        const Start result = start(chains);
+        check(result.error.empty() && !result.speculative.draft_tree_auto &&
+                  result.speculative.draft_tree_paths == 8U && warned_chains(result),
+              joined(chains) + ": chains with a warning: " + result.error);
+    }
+    const std::pair<const char*, std::uint32_t> resolved_paths[] = {{"1", 3U}, {"2", 3U}, {"7", 2U}};
+    for (const auto& [concurrency, paths] : resolved_paths) {
+        const Start trees = start({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--max-concurrency", concurrency});
+        check(trees.error.empty() && trees.speculative.draft_tree_paths == paths,
+              std::string("--max-concurrency ") + concurrency + ": a tree's paths resolve to " +
+                  std::to_string(trees.speculative.draft_tree_paths) + " (" + trees.error + ")");
+    }
 
     // A scoring start with a generation configuration: what it leaves unused is reported, not refused (the launcher's
     // and tools/ablate's scoring starts carry their generation options).

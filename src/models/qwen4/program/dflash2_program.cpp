@@ -10,7 +10,12 @@
 
 #include "models/qwen4/program/program_impl.h"
 
+#include "models/qwen4/program/ngram_tree_testing.h"
+
+#include "core/dtype.h"
+
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace infernix::models::qwen4::detail {
@@ -49,7 +54,8 @@ std::int32_t ProgramImpl::proposal_drafts(std::int32_t batch) const noexcept {
 execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t batch) {
     const std::int32_t K = proposal_drafts(batch), W = K + 1;
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
-    return {.anchors       = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {batch}),
+    execution::DFlash2ProposalCall call{
+            .anchors       = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {batch}),
             .frontiers     = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {batch}),
             .valid_columns = Tensor(dflash_device(dflash_io_.valid), DType::I32, {batch}),
             .slots         = Tensor(dflash_device(dflash_io_.slots), DType::I32, {batch}),
@@ -62,6 +68,76 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
             .candidates    = Tensor(dflash_device(dflash_io_.candidates), DType::I32, {C, K, batch}),
             .proposal_q    = Tensor(dflash_device(dflash_io_.q), DType::FP32, {C, K, batch}),
             .confidence    = Tensor(dflash_device(dflash_io_.confidence), DType::FP32, {K, batch})};
+    // With DFlash2 trees a one-row proposal keeps its lattice for dflash2_tree (its proposal graph keeps it in
+    // place of the workspace; the other graphs are unchanged).
+    if (batch == 1 && plan_.neural_tree_paths != 0) {
+        call.lattice_scores    = Tensor(dflash_device(dflash_io_.lattice_scores), DType::FP32, {C, K, 1});
+        call.lattice_projected = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
+                                        {dim(plan_.dflash2_config->selector_rank), K, 1});
+    }
+    return call;
+}
+
+qwen3_5::detail::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, std::int32_t extent, NeuralTreeShape shape) {
+    const cudaStream_t s     = device_.stream;
+    const Lane& lane         = lanes_[index];
+    constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
+    const std::int32_t D = extent, N = shape.nodes, K = proposal_drafts(1);
+    if (D < 1 || D > K || N < D + 2 || N > plan_.tree_nodes || shape.paths < 2 || shape.paths > plan_.neural_tree_paths ||
+        static_cast<std::int32_t>(drafts_[0].size()) != D) {
+        throw std::logic_error("Qwen4: a DFlash2 tree is outside its plan");
+    }
+    const TreeIo& io     = plan_.tree_io;
+    auto* host_words     = static_cast<std::int32_t*>(tree_host_.data());
+    const auto tree_word = [&](std::size_t offset) { return static_cast<std::int32_t*>(tree_device_.p) + offset; };
+    // The proposal's sampler (dflash2_propose's: no mask, no failure word), so the tree's main chain is the
+    // proposal's; and the row's extent, a tree row's.
+    auto* configs = static_cast<ops::SamplingConfig*>(host_configs_.data());
+    configs[0]           = lane.sampling;
+    configs[0].mask      = {};
+    configs[0].nonfinite = nullptr;
+    upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig), s);
+    host_words[io.current] = N - 1;
+    upload_pinned(tree_word(io.current), host_words + io.current, 4, s);
+    // The lattice of the proposal's first D positions (row 0's: position j's candidates at j * C).
+    const execution::DFlash2TreeCall call{
+        .candidates        = Tensor(dflash_device(dflash_io_.candidates), DType::I32, {C, D, 1}),
+        .scores            = Tensor(dflash_device(dflash_io_.lattice_scores), DType::FP32, {C, D, 1}),
+        .projected         = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
+                                    {dim(plan_.dflash2_config->selector_rank), D, 1}),
+        .anchors           = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {1}),
+        .frontiers         = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {1}),
+        .current_extents   = Tensor(tree_word(io.current), DType::I32, {1}),
+        .configs           = static_cast<const ops::SamplingConfig*>(configs_.p),
+        .shape             = {.nodes = N, .main_depth = D, .paths = shape.paths, .transport = false},
+        .drafts            = Tensor(tree_word(io.drafts), DType::I32, {N - 1, 1}),
+        .column_candidates = Tensor(tree_word(io.candidates), DType::I32, {C, N - 1, 1}),
+        .proposal_q        = Tensor(tree_word(io.q), DType::FP32, {C, N - 1, 1}),
+        .tree_rows         = Tensor(tree_word(io.row), DType::I32, {ops::kSpeculativeTreeRowWords, 1}),
+        .tree_masks        = Tensor(tree_word(io.masks), DType::I32, {N, 1}),
+        .valid_columns     = Tensor(tree_word(io.valid), DType::I32, {1})};
+    drafter_->build_tree(call);
+    CUDA_CHECK(cudaMemcpyAsync(host_words + io.drafts, tree_word(io.drafts), 4ULL * static_cast<std::size_t>(N - 1),
+                               cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(host_words + io.row, tree_word(io.row), sizeof(ops::SpeculativeTreeRow),
+                               cudaMemcpyDeviceToHost, s));
+    device_.synchronize();
+    check_device_error();
+    qwen3_5::detail::NgramTree tree;
+    std::memcpy(&tree.row, host_words + io.row, sizeof(ops::SpeculativeTreeRow));
+    tree.columns = static_cast<std::uint32_t>(tree.row.nodes);
+    if (tree.row.nodes < 1 || tree.row.nodes > N || tree.row.paths < 1 || tree.row.paths > shape.paths ||
+        tree.row.main_depth != D) {
+        throw std::logic_error("Qwen4: the DFlash2 tree builder returned a row outside its shape");
+    }
+    tree.drafts.assign(host_words + io.drafts, host_words + io.drafts + (tree.columns - 1));
+    // The main chain (columns 1..D) is the proposal's first D drafts, bit for bit (candidate_selector_tree).
+    for (std::int32_t j = 0; j < D && j + 1 < static_cast<std::int32_t>(tree.columns); ++j) {
+        if (tree.drafts[static_cast<std::size_t>(j)] != drafts_[0][static_cast<std::size_t>(j)]) {
+            throw std::logic_error("Qwen4: a DFlash2 tree's main chain differs from its proposal");
+        }
+    }
+    return tree;
 }
 
 void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting) {

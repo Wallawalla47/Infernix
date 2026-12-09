@@ -339,9 +339,13 @@ implementation is independent of the adapter's authors and not endorsed by them.
 - **Ablation:** `--ablate FILE` and `--dynamic-ablation on` (a sidecar's cut applied only to the requests its gate
   sends to it) run on this artifact as on the NVFP4 ones, with the sidecar in [Ablation sidecar](#ablation-sidecar).
 - **Loop adapter:** `--loop-adapter` runs on this artifact's offloaded experts too ([Looping](#looping)).
+- **DFlash2 trees** (`--draft-tree-nodes auto`, opt-in): a one-request round may verify a tree of the drafter's
+  branches in place of its chain when the request's learned gain and the measured round times make it faster. On
+  this artifact's offloaded experts a tree round verifies at most 8 columns, so a second branch fits only beside a
+  chain of at most 3 drafts (`--draft-tokens auto`; a fixed length above 3 verifies chains); its speed here is not
+  measured.
 - Not supported: 4-bit expert activations (`--expert-a4-activations`): the FP4 tensor-core rate needs both operands in
-  FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. Not supported yet: LoRA adapters, tree
-  verification of neural drafts (`--draft-tree-nodes`).
+  FP4, and on FP8 weights a 4-bit activation runs at the 8-bit rate. Not supported yet: LoRA adapters.
 
 ## What is stored
 

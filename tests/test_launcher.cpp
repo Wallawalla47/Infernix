@@ -727,8 +727,12 @@ void test_option_support() {
     row("--device-snapshot-slots", true, true, true, false, false);
     row("--cache-next-turn-ms", true, true, true, true, true);
     row("--draft-model", true, false, false, true, true); // dense: a DSpine drafter (the Qwen3.8-27B)
-    row("--draft-tree-nodes", true, true, true, false, false);
-    row("--ngram-draft-tokens", true, true, true, true, false);
+    // DFlash2 trees in one-row rounds (Qwen4, Inkling 2), and their paths.
+    row("--draft-tree-nodes", true, true, true, true, true);
+    row("--draft-tree-paths", true, true, true, true, true);
+    row("--ngram-draft-tokens", true, true, true, true, true); // Inkling: copies of 1-15 drafts
+    row("--ngram-min-match", true, true, true, true, true);
+    row("--ngram-tree-nodes", true, true, true, true, true);
     row("--ngram-archive-mib", true, true, true, false, false);
     row("--ngram-volume", false, false, false, true, false);
     row("--preserve-thinking", true, true, true, true, false);
@@ -760,12 +764,15 @@ void test_option_support() {
     const std::vector<std::string> specs = spec_values(inkling);
     check(specs == std::vector<std::string>{"off", "auto", "dflash2", "dspark"}, "Inkling's --spec values");
 
-    // A saved configuration: what the model does not take is gone, and its neighbours and values stay.
-    Args saved = {"--kv-dtype", "int8", "--preserve-thinking", "--ngram-draft-tokens", "12", "--spec", "mtp",
-                  "--ablate",   "x.json", "--rope-yarn-factor=1.5", "--temperature", "0.7"};
+    // A saved configuration: what the model does not take is gone, and its neighbours and values stay (Inkling takes
+    // n-gram copies and their trees).
+    Args saved = {"--kv-dtype", "int8", "--preserve-thinking", "--ngram-tree-nodes", "16", "--spec", "mtp",
+                  "--ablate",   "x.json", "--rope-yarn-factor=1.5", "--ngram-draft-tokens", "12", "--temperature", "0.7"};
     const std::vector<std::string> removed = strip_unsupported_options(saved, inkling);
-    check(saved == Args{"--kv-dtype", "int8", "--ablate", "x.json", "--temperature", "0.7"}, "unsupported options leave the list");
-    check(removed.size() == 4 && removed.back() == "--spec", "the removed options are named");
+    check(saved == Args{"--kv-dtype", "int8", "--ngram-tree-nodes", "16", "--ablate", "x.json", "--ngram-draft-tokens",
+                        "12", "--temperature", "0.7"},
+          "unsupported options leave the list");
+    check(removed.size() == 3 && removed.back() == "--spec", "the removed options are named");
     Args auto_context = {"--max-context", "auto", "--spec", "dflash2"};
     check(strip_unsupported_options(auto_context, next).size() == 1 && !has_flag(auto_context, "--max-context") &&
               has_flag(auto_context, "--spec"),

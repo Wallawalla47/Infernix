@@ -322,8 +322,10 @@ implementation is independent of the adapter's authors and not endorsed by them.
   checkpoint's ModelOpt export specifies; decode stays 16-bit.
 - **`--dynamic-ablation on`** with the sidecar: see [Ablation sidecar](#ablation-sidecar).
 - **`--lossless`:** every operation correctly rounded (text, `--kv-dtype bf16`, no drafter; much slower).
-- Not supported yet: LoRA adapters, tree verification of neural drafts (`--draft-tree-nodes`), int8 (W4A8) expert
-  activations. Rounds of five or more requests
+- **DFlash2 trees** (`--draft-tree-nodes auto`, opt-in): a one-request round may verify a tree of the drafter's
+  branches in place of its chain when the request's learned gain and the measured round times make it faster;
+  measured no faster than chains on this model, so off by default.
+- Not supported yet: LoRA adapters, int8 (W4A8) expert activations. Rounds of five or more requests
   decode without drafting.
 
 The [guide's routes section](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md#routes-and-precision)

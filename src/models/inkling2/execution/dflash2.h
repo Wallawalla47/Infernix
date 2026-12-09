@@ -23,6 +23,7 @@
 #include "core/tensor.h"
 #include "infernix/ops/inkling2_dspark.h"
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/speculative_tree.h"
 #include "models/inkling2/execution/dspark.h"
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/parameters.h"
@@ -32,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -40,17 +42,22 @@ namespace infernix::models::inkling2 {
 class DFlash2Drafter {
 public:
     // The block: the anchor and kDrafts masks (the drafter's trained block of 8).
-    static constexpr std::int32_t kWidth  = 8;
-    static constexpr std::int32_t kDrafts = kWidth - 1;
+    static constexpr std::int32_t kWidth      = 8;
+    static constexpr std::int32_t kDrafts     = kWidth - 1;
+    static constexpr std::int32_t kCandidates = 16; // the selector's lattice: the head's 16 candidates a position
 
-    DFlash2Drafter(const Parameters& parameters, const Forward& forward, std::int32_t lanes, std::uint32_t max_context);
+    // `tree_nodes` (DFlash2 trees, ProgramOptions::draft_tree_nodes; 0: none): a one-row draft keeps its lattice (the
+    // head's candidates, their scores and the selector's projections) for build_tree, whose io holds trees of up to that
+    // many columns.
+    DFlash2Drafter(const Parameters& parameters, const Forward& forward, std::int32_t lanes, std::uint32_t max_context,
+                   std::int32_t tree_nodes = 0);
     ~DFlash2Drafter();
     DFlash2Drafter(const DFlash2Drafter&)            = delete;
     DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;
 
     // The device memory a drafter of these lanes and context allocates: the rings, the io words and the workspace.
     [[nodiscard]] static std::size_t device_bytes(const Config& config, std::int32_t lanes, std::uint32_t max_context,
-                                                  bool shortlist);
+                                                  bool shortlist, std::int32_t tree_nodes = 0);
 
     // The lane state a prefix-cache snapshot copies with the target's image: every layer's K and V ring.
     [[nodiscard]] std::vector<DSparkStatePart> snapshot_parts() const;
@@ -63,6 +70,10 @@ public:
     // positions [count] and lanes [count] (one lane).
     void context(const std::uint16_t* features, const std::int32_t* positions, const std::int32_t* lanes,
                  std::int32_t count, cudaStream_t stream);
+    // The forward's last call's columns [first, first + count) (sequential positions) into the ring of the lane `lanes`
+    // names (device [count] ids, all one lane), whatever lane the call ran them on: a tree round's accepted path,
+    // verified on a shadow lane, into its row's lane. Eager.
+    void context_into(std::int32_t first, std::int32_t count, const std::int32_t* lanes, cudaStream_t stream);
     // A plain round of `rows` lanes, one column each (column r is lane fb.lane[r]'s at fb.position[r]). Captured or eager.
     void context_columns(std::int32_t rows, cudaStream_t stream);
     // A verify call's committed columns: row r's counts[r] columns from column firsts[r] (sequential positions, at
@@ -97,6 +108,20 @@ public:
     [[nodiscard]] const float* host_probabilities(std::int32_t row = 0) const noexcept {
         return host_confidence_ + static_cast<std::size_t>(row) * kDrafts;
     }
+    // The last draft's head candidates of row `row` at draft `step` (kCandidates ids into `out`), synchronously: the tree
+    // probe's (program/test_taps.h), never a round's.
+    void download_candidates(std::int32_t row, std::int32_t step, std::int32_t* out, cudaStream_t stream) const;
+
+    // ---- trees (tree_nodes != 0) ----
+    // After a one-row draft (its lattice kept), the tree of `nodes` columns (anchor included) and at most `paths`
+    // root-to-leaf paths over the lattice's first `depth` positions (ops::candidate_selector_tree with the drafts'
+    // softcap and couple_draws, the row's staged draw): its main chain is the draft's first `depth` drafts, bit for bit;
+    // its side children a sampled whole-vocabulary row's likeliest target draws (the untaken ranks of the highest
+    // edge/temperature + the draw's Gumbel noise), a greedy row's best untaken ranks. The row and drafts are copied to
+    // pinned memory (host_tree_row, host_tree_drafts) after the build, on the same stream. Eager.
+    void build_tree(std::int32_t depth, std::int32_t nodes, std::int32_t paths, cudaStream_t stream);
+    [[nodiscard]] const ops::SpeculativeTreeRow& host_tree_row() const noexcept { return *host_tree_row_; }
+    [[nodiscard]] const std::int32_t* host_tree_drafts() const noexcept { return host_tree_drafts_; }
 
 private:
     // The materializer over [features * H, width, rows] features (row r's columns at r * width), positions [width,
@@ -137,6 +162,18 @@ private:
     std::int32_t* host_drafts_     = nullptr;
     float* host_confidence_        = nullptr;
     std::int32_t* host_commit_     = nullptr;
+    // Trees: the one-row draft's kept lattice (scores FP32 [16][kDrafts], projections BF16 [rank][kDrafts]) and the
+    // tree io (the extent [1], drafts [nodes - 1], column candidates and q [16][nodes - 1], the row, the masks [nodes]
+    // and the valid count [1]); pinned, the row and drafts.
+    std::int32_t tree_nodes_         = 0;
+    std::optional<PinnedHostBuffer> tree_pinned_;
+    float* lattice_scores_           = nullptr;
+    std::uint16_t* lattice_projected_ = nullptr;
+    std::int32_t *tree_extent_ = nullptr, *tree_drafts_ = nullptr, *tree_candidates_ = nullptr, *tree_row_ = nullptr;
+    std::int32_t *tree_masks_ = nullptr, *tree_valid_ = nullptr;
+    float* tree_q_            = nullptr;
+    ops::SpeculativeTreeRow* host_tree_row_ = nullptr;
+    std::int32_t* host_tree_drafts_         = nullptr;
 };
 
 } // namespace infernix::models::inkling2

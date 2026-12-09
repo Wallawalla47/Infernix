@@ -1,0 +1,276 @@
+// Qwen4 thinking budgets in drafted rounds (docs/qwen4-35b-a3b.md, "Reasoning and tools"; the budget enters a
+// round through RoundBudget::generated_tokens_remaining). A chat turn that opens in thinking runs under budgets of
+// 1 to 39 tokens, greedy, on one Engine per arm:
+//
+//   plain       no drafter, Qwen's early-close guidance (no --thinking-budget-message);
+//   message     no drafter, a custom --thinking-budget-message (the reference of the arms below);
+//   mtp         MTP, --draft-tokens auto;           mtp-pairs   the same at two lanes (seven requests at once);
+//   dflash2     DFlash2, --draft-tokens auto;       dflash2-rows the same at four lanes (rows rounds);
+//   trees       DFlash2, 7 drafts, --draft-tree-nodes 16, every eligible round a tree (testing::
+//               set_neural_tree_policy(Always)), so the budget cuts tree rounds' depth and closes after them; its
+//               thinking-only requests (budgets of 15 to 39, output capped at the budget, the control and the one
+//               model token a budgeted request must leave room for) must verify trees inside the thinking itself.
+//
+// Every request: the budget is applied after exactly `budget` model tokens of thinking; the next tokens are the
+// control, the message (or the guidance) closed by the template's own close (Qwen4's tight `</think>`), token for
+// token; no close follows in the answer. One-request chain arms (mtp, dflash2) give the message arm's tokens
+// (every decode and verification width computes a column alike on this model); the tree arm and the arms of several
+// requests report their first difference from it. Skips unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact;
+// INFERNIX_QWEN4_NGRAM names its n-gram volume (default <artifact>.ngram), INFERNIX_QWEN4_KV the KV storage (default
+// int8), INFERNIX_QWEN4_DFLASH2 the DFlash2 drafter ("bundled": the artifact's own; its arms skip without it).
+
+#include "real_family.h"
+#include "kv_cache_storage.h"
+#include "models/qwen4/program/ngram_tree_testing.h"
+#include "dflash2_drafter.h"
+#include "models/engine_host.h"
+#include "infernix/engine.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Tokens = std::vector<infernix::TokenId>;
+using infernix::models::qwen4::testing::NeuralTreePolicy;
+
+constexpr std::array<std::uint32_t, 7> kBudgets{1, 4, 9, 15, 22, 30, 39};
+constexpr std::uint32_t kAnswer = 96; // output tokens past the budget and the control
+
+// Qwen's early-close guidance (docs/qwen4-35b-a3b.md: committed when no message is given), and the message arms' own.
+constexpr const char* kGuidance =
+    "\n\n Considering the limited time by the user, I have to give the solution based on the thinking directly now.";
+constexpr const char* kMessage = " Time is up, so I will answer now with what I have.";
+
+int check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "  ok  " : "  FAIL", what.c_str());
+    return ok ? 0 : 1;
+}
+
+std::size_t common_prefix(const Tokens& a, const Tokens& b) {
+    std::size_t n = 0;
+    while (n < a.size() && n < b.size() && a[n] == b[n]) { ++n; }
+    return n;
+}
+
+infernix::PreparedPrompt turn(const infernix::Engine& engine) {
+    infernix::PromptInput input;
+    infernix::ChatMessage user;
+    user.role = infernix::ChatRole::User;
+    user.parts.push_back(infernix::MessagePart{
+        .kind  = infernix::MessagePartKind::Text,
+        .text  = "A train leaves Leeds at 3:15 pm and travels 210 km at 84 km/h. A second train leaves the same station "
+                 "40 minutes later on the same line at 105 km/h. Where and when does the second train catch the first, "
+                 "and which arrives first if the line is 210 km long?",
+        .media = {}});
+    input.messages.push_back(std::move(user));
+    input.options.enable_thinking = true;
+    return engine.prepare(std::move(input));
+}
+
+enum class Drafter { None, Mtp, DFlash2 };
+
+struct ArmOptions {
+    const char* name;
+    Drafter drafter         = Drafter::None;
+    const char* draft_model = nullptr;
+    bool message            = true;
+    std::uint32_t lanes     = 1;
+    bool trees              = false;
+};
+
+constexpr std::array<std::uint32_t, 4> kThinkingOnly{15, 22, 30, 39};
+
+struct Arm {
+    std::vector<infernix::GenerationResult> results;       // by kBudgets entry
+    std::vector<infernix::GenerationResult> thinking_only; // trees arm: by kThinkingOnly entry
+    Tokens control;                                        // the control's tokens as this Engine encodes them
+};
+
+Arm run(const char* artifact, const char* ngram, const ArmOptions& arm_options) {
+    infernix::EngineOptions options;
+    options.artifact_path = artifact;
+    if (ngram != nullptr) { options.ngram_volume_path = ngram; }
+    const char* kv          = std::getenv("INFERNIX_QWEN4_KV");
+    options.kv_cache        = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
+    options.max_context     = 4096;
+    options.max_concurrency = arm_options.lanes;
+    if (arm_options.message) { options.thinking_budget_message = kMessage; }
+    if (arm_options.drafter == Drafter::Mtp) {
+        options.speculative.backend           = infernix::SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens      = 0; // --draft-tokens auto: the Engine's block of 7
+        options.speculative.draft_tokens_auto = true;
+    } else if (arm_options.drafter == Drafter::DFlash2) {
+        options.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
+        options.speculative.draft_model       = infernix::test::dflash2_draft_model(arm_options.draft_model);
+        options.speculative.draft_tokens      = 7;
+        options.speculative.draft_tokens_auto = !arm_options.trees;
+        if (arm_options.trees) { options.speculative.draft_tree_nodes.fill(16); }
+    }
+    struct PolicyOverride {
+        explicit PolicyOverride(bool trees) {
+            infernix::models::qwen4::testing::set_neural_tree_policy(trees ? NeuralTreePolicy::Always
+                                                                                : NeuralTreePolicy::Cost);
+        }
+        ~PolicyOverride() { infernix::models::qwen4::testing::set_neural_tree_policy(NeuralTreePolicy::Cost); }
+        PolicyOverride(const PolicyOverride&)            = delete;
+        PolicyOverride& operator=(const PolicyOverride&) = delete;
+    } override_policy(arm_options.trees);
+    infernix::Engine engine(options, infernix::test::engine_host());
+    Arm arm;
+    arm.control = engine.tokenize_text(std::string(arm_options.message ? kMessage : kGuidance) + "</think>");
+    std::vector<infernix::GenerationHandle> handles;
+    for (const std::uint32_t budget : kBudgets) {
+        infernix::RequestOptions request;
+        request.execution.requested_output_tokens = budget + static_cast<std::uint32_t>(arm.control.size()) + kAnswer;
+        request.execution.sampling.temperature    = 0.0F;
+        request.execution.allow_prefix_reuse      = false;
+        request.execution.thinking.budget         = budget;
+        handles.push_back(engine.submit(turn(engine), request));
+        // One-lane arms decode one request at a time, so each request's rounds are its own.
+        if (arm_options.lanes == 1) { arm.results.push_back(handles.back().wait()); }
+    }
+    if (arm_options.lanes > 1) {
+        for (infernix::GenerationHandle& handle : handles) { arm.results.push_back(handle.wait()); }
+    }
+    for (const std::uint32_t budget : arm_options.trees ? std::span<const std::uint32_t>(kThinkingOnly)
+                                                        : std::span<const std::uint32_t>()) {
+        infernix::RequestOptions request;
+        // The least a budgeted request may ask for: the budget, the control and one model token after the close
+        // (thinking_close_tokens; validate_generation_capacity refuses less).
+        request.execution.requested_output_tokens = budget + static_cast<std::uint32_t>(arm.control.size()) + 1U;
+        request.execution.sampling.temperature    = 0.0F;
+        request.execution.allow_prefix_reuse      = false;
+        request.execution.thinking.budget         = budget;
+        arm.thinking_only.push_back(engine.submit(turn(engine), request).wait());
+    }
+    return arm;
+}
+
+// The budget's semantics on every request of an arm.
+int check_arm(const ArmOptions& options, const Arm& arm) {
+    int failures = 0;
+    std::uint64_t trees = 0, sides = 0, rounds = 0;
+    for (std::size_t i = 0; i < kBudgets.size(); ++i) {
+        const std::uint32_t budget             = kBudgets[i];
+        const infernix::GenerationResult& r    = arm.results[i];
+        const Tokens& out                      = r.generated_token_ids;
+        const std::string name                 = std::string(options.name) + " budget " + std::to_string(budget);
+        trees += r.speculative.tree_rounds;
+        sides += r.speculative.tree_side_rounds;
+        rounds += r.speculative.rounds;
+        const bool at = out.size() >= budget + arm.control.size() &&
+                        std::equal(arm.control.begin(), arm.control.end(), out.begin() + budget);
+        failures += check(r.thinking.applied && r.thinking.model_thinking_tokens == budget &&
+                              r.thinking.injected_tokens == arm.control.size() && at,
+                          name + ": closed after exactly the budget's tokens by the control (model tokens " +
+                              std::to_string(r.thinking.model_thinking_tokens) + ", injected " +
+                              std::to_string(r.thinking.injected_tokens) + " of " + std::to_string(arm.control.size()) +
+                              ", control at the budget: " + (at ? "yes" : "no") + ")");
+        if (at) {
+            const infernix::TokenId close = arm.control.back();
+            const auto answer             = out.begin() + static_cast<std::ptrdiff_t>(budget + arm.control.size());
+            failures += check(std::find(answer, out.end(), close) == out.end(),
+                              name + ": no close in the answer (" + std::to_string(out.end() - answer) + " tokens)");
+        }
+    }
+    std::printf("  %s: %llu rounds, %llu tree rounds, %llu took a side branch\n", options.name,
+                static_cast<unsigned long long>(rounds), static_cast<unsigned long long>(trees),
+                static_cast<unsigned long long>(sides));
+    if (options.trees) { failures += check(trees > 0, std::string(options.name) + ": tree rounds ran"); }
+    std::uint64_t thinking_trees = 0, thinking_sides = 0;
+    for (std::size_t i = 0; i < arm.thinking_only.size(); ++i) {
+        const std::uint32_t budget          = kThinkingOnly[i];
+        const infernix::GenerationResult& r = arm.thinking_only[i];
+        const Tokens& out                   = r.generated_token_ids;
+        thinking_trees += r.speculative.tree_rounds;
+        thinking_sides += r.speculative.tree_side_rounds;
+        // At most one model token follows the close (the request's capacity; an end of turn may stop it sooner).
+        const std::size_t closed = budget + arm.control.size();
+        const bool at = out.size() >= closed && out.size() <= closed + 1U &&
+                        std::equal(arm.control.begin(), arm.control.end(), out.begin() + budget) &&
+                        (out.size() == closed || out.back() != arm.control.back());
+        failures += check(r.thinking.applied && r.thinking.model_thinking_tokens == budget && at,
+                          std::string(options.name) + " thinking only, budget " + std::to_string(budget) +
+                              ": the budget's tokens, then the control, and at most one token after it (" +
+                              std::to_string(out.size()) + " tokens)");
+    }
+    if (!arm.thinking_only.empty()) {
+        std::printf("  %s thinking only: %llu tree rounds, %llu took a side branch\n", options.name,
+                    static_cast<unsigned long long>(thinking_trees), static_cast<unsigned long long>(thinking_sides));
+        failures += check(thinking_trees > 0, std::string(options.name) + ": tree rounds ran inside the thinking");
+    }
+    return failures;
+}
+
+// Against the message arm: `require` holds the arm to its tokens, otherwise the first difference is reported.
+int compare(const ArmOptions& options, const Arm& arm, const Arm& reference, bool require) {
+    int failures = 0;
+    for (std::size_t i = 0; i < kBudgets.size(); ++i) {
+        const Tokens& a      = arm.results[i].generated_token_ids;
+        const Tokens& b      = reference.results[i].generated_token_ids;
+        const std::string what = std::string(options.name) + " budget " + std::to_string(kBudgets[i]) +
+                                 ": the message arm's tokens (first difference at " +
+                                 std::to_string(common_prefix(a, b)) + " of " + std::to_string(a.size()) + "/" +
+                                 std::to_string(b.size()) + ")";
+        if (require) {
+            failures += check(a == b, what);
+        } else {
+            std::printf("  info %s%s\n", what.c_str(), a == b ? ": identical" : "");
+        }
+    }
+    return failures;
+}
+
+} // namespace
+
+INFERNIX_REAL_TEST(thinking_budget) {
+    const char* artifact = std::getenv("INFERNIX_QWEN4_ARTIFACT");
+    if (artifact == nullptr || *artifact == '\0') {
+        std::printf("skip: INFERNIX_QWEN4_ARTIFACT is not set\n");
+        return 77;
+    }
+    const char* ngram   = std::getenv("INFERNIX_QWEN4_NGRAM");
+    const char* dflash2 = std::getenv("INFERNIX_QWEN4_DFLASH2");
+    if (dflash2 != nullptr && *dflash2 == '\0') { dflash2 = nullptr; }
+    try {
+        int failures = 0;
+        const ArmOptions plain{.name = "plain", .message = false};
+        const ArmOptions message{.name = "message"};
+        const Arm guidance  = run(artifact, ngram, plain);
+        failures += check_arm(plain, guidance);
+        const Arm reference = run(artifact, ngram, message);
+        failures += check_arm(message, reference);
+        std::vector<std::pair<ArmOptions, bool>> arms{
+            {ArmOptions{.name = "mtp", .drafter = Drafter::Mtp}, true},
+            {ArmOptions{.name = "mtp-pairs", .drafter = Drafter::Mtp, .lanes = 2}, false},
+        };
+        if (dflash2 != nullptr) {
+            arms.push_back({ArmOptions{.name = "dflash2", .drafter = Drafter::DFlash2, .draft_model = dflash2}, true});
+            arms.push_back(
+                {ArmOptions{.name = "dflash2-rows", .drafter = Drafter::DFlash2, .draft_model = dflash2, .lanes = 4}, false});
+            arms.push_back(
+                {ArmOptions{.name = "trees", .drafter = Drafter::DFlash2, .draft_model = dflash2, .trees = true}, false});
+        } else {
+            std::printf("skip: the DFlash2 arms (INFERNIX_QWEN4_DFLASH2 is not set)\n");
+        }
+        for (const auto& [options, require] : arms) {
+            const Arm arm = run(artifact, ngram, options);
+            failures += check_arm(options, arm);
+            failures += compare(options, arm, reference, require);
+        }
+        std::printf("%s: %d failure(s)\n", failures == 0 ? "PASS" : "FAIL", failures);
+        return failures == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::printf("FAIL: %s\n", e.what());
+        return 1;
+    }
+}

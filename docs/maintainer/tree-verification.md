@@ -17,7 +17,9 @@ configuration. [DFlash](dflash.md) owns the drafter and the chain round it exten
 ## Scope
 
 - DFlash2, DFlash and MTP neural rounds, and n-gram copy rounds whose copy sources continue
-  differently ([N-gram trees](#n-gram-trees), `--ngram-tree-nodes`, also on Qwen3.8-Flash-Next).
+  differently ([N-gram trees](#n-gram-trees), `--ngram-tree-nodes`, also on Qwen3.8-Flash-Next and
+  Qwen4-35B-A3B). On those two, DFlash2 rounds of one request only, as path rows
+  ([Qwen4 DFlash2 trees](#qwen4-dflash2-trees)).
   MTP neural trees need `--fast-path sampled-mtp-drafts` with resident experts (see [MTP](#mtp));
   n-gram trees do not.
 - Every KV storage (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`): each format's grouped
@@ -56,8 +58,8 @@ a chain.
 | Option | Meaning | Default |
 |---|---|---|
 | `--draft-tree-nodes auto` | every all-neural round of up to four rows chooses chain verification or a tree of K+5 or K+9 columns from measured round time and acceptance ([Automatic widths](#automatic-widths)) | off |
-| `--draft-tree-nodes LIST` | fixed columns per tree row by batch size: entry c applies to rounds of c rows and the last entry to every larger batch; `0` keeps that batch size on chain verification; nonzero entries are `draft tokens + 2 .. 32`; refused under fixed speculation (`--reproducible`, or a configuration without `adaptive-speculation`), which plans no tree family | off |
-| `--draft-tree-paths N` | most root-to-leaf paths per tree row, `2..8` (n-gram trees too; Qwen3.8-Flash-Next at most 3) | `8` |
+| `--draft-tree-nodes LIST` | fixed columns per tree row by batch size: entry c applies to rounds of c rows and the last entry to every larger batch; `0` keeps that batch size on chain verification; nonzero entries are `draft tokens + 2 .. 32`; refused under fixed speculation (`--reproducible`, or a configuration without `adaptive-speculation`), which plans no tree family. Qwen4-35B-A3B and Qwen3.8-Flash-Next: DFlash2 only, the first entry sizes one-request rounds' trees, verified as path rows (16 columns with the experts in VRAM, 8 offloaded) when measured faster ([Qwen4 DFlash2 trees](#qwen4-dflash2-trees)); Inkling 2: the first entry, each path on a lane of its own ([Inkling 2 trees](#inkling-2-trees)). On these `auto` sizes the one-request tree instead (the most the paths hold; Inkling 2 16) | off |
+| `--draft-tree-paths N` | most root-to-leaf paths per tree row, `2..8` (n-gram trees too; Qwen3.8-Flash-Next and Qwen4-35B-A3B at most 3) | `8` |
 | `--ngram-tree-nodes N` | with `--ngram-draft-tokens`: a copy round in which a row's copy sources continue differently verifies them as one tree of at most N columns, `4..32` and, with several requests, at least a batched round's neural draft tokens + 2 (Qwen3.8-Flash-Next 4..32, verified as at most 3 path rows whose columns together fit a one-row round's 16, when they beat the copy by expected tokens per measured round time) ([N-gram trees](#n-gram-trees)); `0` keeps copies on chain verification | `0` |
 
 A tree widens every target projection, the LM head, attention, the GDN replay and the per-column
@@ -484,8 +486,9 @@ pages and table rows.
    64-position pages) to two pages of its own through a table row of its own: the lane's mapping
    copied on the device, with the lane's last pages copied into its own first (copy-on-write, one
    batched copy of every plane).
-2. The forward runs R rows x W columns, as a chain round of R rows, uncaptured, through a view of
-   the GDN records of R rows of W columns a layer (within a one-row round's storage). Each tree
+2. The forward runs R rows x W columns, as a chain round of R rows, through a view of the GDN
+   records of R rows of W columns a layer (within a one-row round's storage): on resident experts as
+   its shape's CUDA Graph, on offloaded experts uncaptured (below). Each tree
    column's target is the logits column of the first path holding it, gathered into a [vocab, N]
    workspace buffer; `speculative_accept_sparse_tree` verifies the tree as above.
 3. The row of the first path through the accepted path's last column becomes row 0 of an ordinary
@@ -499,8 +502,13 @@ every column routes its own experts, so a tree round costs about its path count'
 verifies a tree only when it beats the round's copy by expected tokens per measured round time
 (the copy's tokens at its bucket's acceptance times the request's learned tree gain, over the tree
 round's estimated cycle; the copy choice and its measurements are in [Measurements](#n-gram-trees-1)),
-so on an offloaded artifact it rarely does. Tree rounds run uncaptured: graphs of every row count and
-width captured at startup cost every round (below). KV storages with a per-lane exact window
+so on an offloaded artifact it rarely does. There tree rounds run uncaptured: graphs of every row count
+and width captured at startup cost every round, as their memory takes expert frames (below). On
+resident experts (Qwen4-35B-A3B in VRAM) a tree option adds a graph per shape the plan allows (R = 2..3
+paths, R x W <= 16 columns: 11, and 11 more for the screened head's rounds), captured at startup and
+counted in the plan's graph bound. On the NVFP4 Dense8 (one greedy request, every round a DFlash2 tree of two paths,
+two repetitions, 2026-12-08) a captured tree round took 11.6 ms, an eager one 15.8 ms and a chain round 6.3 ms; the
+captured and eager arms gave the same tokens. KV storages with a per-lane exact window
 (`vq2`, `k4v2`) or per-row packed flags (`bf16p`) are refused, as is the lossless route.
 
 **Qwen3.5 family gain gate.** A request learns its tree rounds' tokens over its copies' alone (the
@@ -508,6 +516,131 @@ copy stops where the accepted path left it, or goes on past the tree's main chai
 copy acceptance; weight 0.25 from 1.1); below 1 it verifies its copies as chains, with a tree every
 8th eligible round. NVFP4 27B, one request: single-source copies with trees of 16 +0.6 % -> +0.2 %
 against chains, two versions unchanged (-15.4 %).
+
+## Qwen4 DFlash2 trees
+
+Qwen4 (`program/ngram_tree_program.cpp`, `program/dflash2_program.cpp`; Qwen4-35B-A3B and Qwen3.8-Flash-Next) verifies
+DFlash2 trees with the n-gram trees' path rows ([above](#n-gram-trees)), since QSA has no tree form.
+`--draft-tree-nodes N` (one size: the first entry, one-request rounds; rounds of several requests verify chains) or
+`auto` with the DFlash2 drafter (`--spec dflash2`, the artifact's own or `--draft-model`):
+
+1. **Shape.** The round drafts and cuts as a chain round does (`--spec-min-p`, `--draft-tokens auto`'s calibrated
+   length, the output budget and a thinking budget's remaining tokens), giving the chain of e drafts it would verify.
+   The tree has that chain as its main chain, R = min(`--draft-tree-paths` (at most 3), C / (e + 1)) leaves and at most
+   min(N, 1 + R e, C - 1) columns, where a tree round verifies C columns at most (`DeviceLayout::neural_tree_columns`):
+   16 with the routed experts in VRAM (two paths at e = 5..7, three at e <= 4) and 8 with them offloaded
+   (`kOffloadedTreeColumns`, DFlash2's widest chain verification: two paths at e = 2..3, three at e = 1, and a chain
+   from e = 4). Every path is at most e + 1 long, so the round verifies R x (e + 1) <= C columns. `auto` takes N = 32,
+   of which the plan keeps what its paths hold: 15 for the 7-draft block in VRAM (the plan and rounds an N of 16 gives),
+   7 offloaded.
+2. **Build.** A one-request proposal of an engine with trees keeps its lattice (the candidates' head scores and the
+   selector projection, opt-in planes of the drafter io) in place of the workspace; once the host has chosen a tree,
+   `DFlash2::build_tree` runs `ops::candidate_selector_tree` over the lattice's first e positions as its own launch,
+   writing drafts, candidates, laws and the tree row straight into the tree round's acceptance io. Its main chain is the
+   proposal's first e drafts, bit for bit (checked on the host); side columns are drawn as in [Tree builder](#tree-builder),
+   so a branch continues under the lattice's conditional laws after its alternative. The host reads back the row and
+   drafts (one synchronization) to stage the path rows.
+3. **Verification.** As for n-gram trees: each path a row over the lane's state, side rows on copy-on-write pages,
+   its shape's CUDA Graph (captured at startup; offloaded experts uncaptured), the gathered columns accepted by
+   `speculative_accept_sparse_tree`. The row is not a transport row: a
+   sampled row accepts by recursive rejection without replacement with the drafter's laws ([Exactness](#exactness)),
+   a greedy row takes the child equal to the target's argmax. The accepted path's row then becomes a one-row round's.
+4. **Policy.** A tree round is taken when the request's learned gain (a tree round's tokens over its main chain's:
+   L / (1 + the main drafts taken before the path left them), weight 0.25, starting from the process's) times the
+   chain's estimated cycle beats the tree's estimated cycle by 5 %, each a one-row round's start-to-start time measured
+   by kind and columns (DFlash2 tree rounds are their own kind: proposal, build, path rows); and on a probe, so the
+   gain and the tree cycle stay measured: while the estimates decline trees, the first probe comes 32 eligible rounds
+   (over all the engine's requests) after the last tree they took, each later one twice as many rounds after the last, up
+   to 1024. A probe every 32nd eligible round (as first built) verified 24 trees in 948 rounds of copy-heavy greedy
+   prompts on the NVFP4 Dense8, each (eager, before the tree graphs) about 11 ms over a chain round's 5.9 ms, with 3
+   side wins in all: decode 3.2 % slower than chains. With the backoff and the tree graphs (one greedy run each,
+   2026-12-08) the estimates took no tree and the probes verified 4 in 953 rounds of those prompts (1 side win, the
+   chains' text, decode 0.35 % slower, against 3.5 % before in the same decode phase and text) and 4 in 811 of prose
+   continuations (2 side wins, decode 5.2 % slower: the greedy text differed from the chains' in 3 of 8 segments, which
+   accepted fewer drafts, at the chains' time per step). Only the chain's drafts and confidences
+   enter the choice, so the tree's shape never depends on a side column's draw. Tree rounds teach the drafter's
+   calibration their main chain's outcome, as its chain round would have.
+
+Copies and n-gram trees keep the chains' widest round (`chain_width`, 1 + the most drafts); trees on resident experts
+widen the verification storage to their 16 columns (records, logits, io and per-lane reservations: `--plan` shows the
+cost) and add the tree io, two pages a side row and a graph per tree shape; on offloaded experts their 8 columns stay
+within the chains' widest round, and only the tree io, the kept lattice and the side rows' pages are added. Without the
+option the plan, graphs and rounds are unchanged. Grammar- and token-constrained rows keep chains.
+
+**Offloaded experts** (Qwen3.8-Flash-Next; a Qwen4-35B-A3B whose experts stay in RAM: the FP8 artifact, an offload
+option, too little VRAM). Tree rounds run uncaptured (graphs' memory would take expert frames from every round) and
+verify at most 8 columns. 16 columns failed the tree test's quality bounds on Flash-Next's NVIDIA Dense8 (2026-12-08):
+every-tree arms put 7 more tokens above 1 nat of regret than the chain arms on one prompt (20 against 13) and a tree
+token 7.2 nats below the exact model's choice, and the cost-policy arm's first difference from its chain (a tree round
+without a side win, so its main path's 16-column call) took a token 7.2 nats below it where the chain stayed within 3.2
+on that prompt. Past 8 columns the dense routes leave their column-invariant SIMT instances (design 11.3), so the
+variant built verifies within the widths DFlash2's chains already verify (1 + 7 drafts); a second path then fits only
+beside a chain of at most 3 drafts (`--draft-tokens auto`'s shorter cuts, `--spec-min-p`'s, or a block of 3 or fewer). A
+fixed block of more without `--spec-min-p` never leaves that room, so there a table is refused and `auto` verifies chains
+with a warning, and the plan reserves nothing for trees.
+
+**`auto` and refusals.** `--draft-tree-nodes auto` gives each tree the most columns its paths hold (above) where trees
+can run; elsewhere the start verifies chains with a warning (the resolved options report `draft_tree_auto` false),
+where an N is refused: a first entry of 0, MTP (its trees are leaves only, each a whole path row), the reproducible
+route (a tree round follows measured times), `vq2`, `k4v2` and `bf16p` KV, and the lossless route. Request statistics
+count `tree_rounds`, `tree_side_rounds` and `tree_side_accepted_tokens`.
+
+## Inkling 2 trees
+
+Inkling 2 Mini (`models/inkling2/program/program.cpp`, "trees, one row") verifies n-gram trees (`--ngram-tree-nodes N`
+with `--ngram-draft-tokens`) and DFlash2 trees (`--draft-tree-nodes N`, the first entry, with `--spec dflash2`) in
+one-request rounds. Its attention has no tree form (a column's conv taps, sliding window and pages follow its own
+path), so each root-to-leaf path verifies as a row of its own, as on Qwen4, but on a lane of its own:
+
+1. **Shadow lanes.** A start with a tree option holds P - 1 shadow lanes past `--max-concurrency`, P = min(
+   `--draft-tree-paths`, 3, 9 - `--max-concurrency`) (`ProgramOptions::tree_paths`; the start refuses P < 2). Each has a
+   state image (conv rings and BF16 windows, or quantized window planes), DSpark rings when DSpark is loaded, a
+   block-table row and two KV pages of its own; the Forward and DSpark are sized for every physical lane, DFlash2 for
+   the logical ones. The shadows' pages leave the shared pool (`--plan`'s KV pages exclude them).
+2. **Sync.** Before a tree round of lane L at frontier F, shadow s takes L's ring rows of the positions it wrote
+   since s's last sync for that binding (`ops::inkling2::copy_lane_positions`; every slot for another lane or binding),
+   L's block-table row through the round's last page, and its own copies of the round's (at most two) pages, which
+   its row maps in their place. Rows of positions F and past are the shadow's own: the round writes each before a
+   column reads it, and the positions a round writes alias in the rings only positions older than any column reads
+   (the conv rings' 29 columns of slack, the windows' 64 positions).
+3. **Verification.** Path 0 (the main chain) on L, path r on shadow r - 1, each padded with its last token to the
+   round's width W (its longest path, at most 16 columns; a DFlash2 tree's at most 8), all in one call through the
+   rounds of several rows' graphs (`rows_verify_graph(R, W)`); DSpark appends every column's context rows on its lane.
+   Every column samples as L's plain decoding samples its position (L's config, the draw keyed by position, under the
+   reasoning ban), and a path's draft stands while it equals the target's draw at the column before it. The decode
+   route is lane- and width-invariant, so a path's draws are L's plain decoding's while its drafts match: the longest
+   matching path (path 0 on a tie) commits plain decoding's tokens, greedy or sampled, with any tree. No transport rows
+   or recursive rejection are needed (the drafter's laws do not enter acceptance).
+4. **Promotion.** A side path's committed positions move to L: the rings' rows of positions F .. F + accepted (DSpark's
+   too) and the shadow's pages over L's. DFlash2 writes its context of the committed columns at the commit, into L's
+   rings (`context_into` with L's id for an n-gram tree; the commit gather's lane for a DFlash2 tree).
+5. **Shapes.** An n-gram tree: the round's copy as its main chain and the history's other sources
+   (`qwen3_5::detail::build_ngram_tree`), at most the copy deep, of 2..P paths, the one with the most expected tokens
+   per estimated round time. A DFlash2 tree: the draft's k verified drafts as its main chain (`DFlash2Drafter::build_tree`
+   over the kept lattice with the drafts' softcap and the row's coupled draw, so the main chain is the draft's bit for
+   bit, checked on the host; a sampled whole-vocabulary row's side children are its likeliest target draws), P paths and
+   min(N, 1 + P k) columns.
+6. **Policy.** As the copy policy: a tree is taken where its main chain's expected tokens times the request's learned
+   gain (tokens over the main chain's alone, weight 0.1 from 1.1) over the tree round's time by columns (paths x
+   width, measured per context bucket; interpolated, else extrapolated from the copies' or DFlash2 rounds' costs) beats
+   the copy alone, or DFlash2's chain by 5 %; a probe takes the other choice, so the gain and both round times stay
+   measured (as the copy policy probes the drafter): while the estimates' choice stays the same, the first probe comes
+   32 offers (over all the engine's requests) after the choice last went the other way, each later one twice as many
+   offers after the last, up to 1024. A probe every 32nd offer (as first built) verified 28 DFlash2 trees in 1030
+   rounds of copy-heavy greedy prompts, each about 7.6 ms over a chain round's 10.1 ms with 2 side wins in all: decode
+   1.2-1.4 % slower than chains. With the backoff (one run each, 2026-12-08) the probes verified 5 trees in 1030 rounds
+   of those prompts (1 side win, decode 0.1 % slower; 1.6 % faster than before on the same text) and 4 in 724 of prose
+   continuations (2 side wins, 0.7 % faster, not resolved: one run, the chain first), each with the chains' text. With DFlash2 trees on, the chain rounds are timed by
+   width as with copies on; tree rounds keep their own times, and the copy policy weighs a copy against the chain.
+
+A tree round's output equals the chain's and plain decoding's, so the route stays reproducible with trees. Without a
+tree option nothing changes: no shadow lanes, rings, pages or graphs are allocated and the rounds are the chains'.
+Grammar- and token-constrained rows, rows with penalties and rounds of several requests verify chains.
+`--draft-tree-nodes auto` takes N = 16, the size measured (three full-depth paths of the 7-draft block would hold 22,
+unmeasured). Refused: a first entry of 0, and DFlash2 trees with DSpark, `--max-concurrency 8`, `--lossless`,
+`--dynamic-ablation` (a lane's gate byte is not copied), and `bf16p`, `vq2` and `k4v2` KV and `bf16p` windows (their
+per-row flags and windows are not copied), where `auto` verifies chains with a startup warning instead. Request statistics count `tree_rounds`, `tree_side_rounds`,
+`tree_side_accepted_tokens` and the `ngram_tree_*` equivalents.
 
 ## Measurements
 
@@ -737,7 +870,9 @@ bucket's acceptance) per estimated cycle, when they beat by 5 % the drafter's ro
 was available (its tokens and columns learned in such rounds: copied text is text the drafter
 predicts well); every 8th eligible round runs the drafter instead and every 8th, offset, one draft
 more, so both estimates stay current. Copy widths past the drafter's are captured at their first
-use. Two runs each (the choices follow measured times, so runs differ), against DFlash2 alone:
+use, and a cycle that captured a graph samples no estimate: seeded by one, a width's mean stayed
+far above its rounds (Qwen4-35B-A3B Dense8, 2026-12-09: 16-column copy rounds of 9.8 ms after a
+first cycle of about 18.5 ms read 13.9 ms after eight cycles). Two runs each (the choices follow measured times, so runs differ), against DFlash2 alone:
 
 | Workload | Copies of 15 enabled, never taken | + copies of 15 | + copies of 15, trees of 16 |
 |---|---:|---:|---:|

@@ -45,8 +45,10 @@ constexpr const char* kQwenPromptKernel =
     "selects a Qwen3.5 prompt-attention kernel; Inkling 2 has its own prompt route for every KV format";
 constexpr const char* kQwenMedia =
     "sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it";
-constexpr const char* kNoNgrams =
-    "configures n-gram drafting, which Inkling 2 does not have (its drafters are DSpark and a DFlash2 companion)";
+constexpr const char* kNgramVolume = "configures Qwen3.8-Flash-Next's n-gram embedding volume";
+constexpr const char* kNoNgramArchive =
+    "sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own "
+    "history: --ngram-draft-tokens)";
 // The idle next-turn prefill's default quiet period (--cache-next-turn-ms; see normalize's note).
 constexpr std::chrono::milliseconds kInkling2NextTurnPrefillQuiet{1000};
 
@@ -106,6 +108,25 @@ const char* window_name(ops::inkling2::KvCodec codec) {
     }
 }
 
+// --draft-tree-nodes auto's DFlash2 trees (SpeculativeOptions::draft_tree_auto): 16 columns, the size measured
+// (docs/inkling2-mini.md "Trees": the companion's 7-draft block, 3 paths, 2026-12-08). Three full-depth paths would
+// hold 22; that tree is unmeasured.
+constexpr std::uint32_t kAutoTreeNodes = 16;
+
+// A one-row DFlash2 round's tree columns (ProgramOptions::draft_tree_nodes): the first --draft-tree-nodes entry, or
+// kAutoTreeNodes under auto.
+std::uint32_t dflash2_tree_nodes(const SpeculativeOptions& speculative) {
+    return speculative.draft_tree_auto ? kAutoTreeNodes : speculative.draft_tree_nodes[0];
+}
+
+// A tree round's paths (ProgramOptions::tree_paths): --draft-tree-paths, at most kMaxTreePaths and the lanes
+// --max-concurrency leaves free (each side path verifies on a shadow lane of its own).
+std::uint32_t tree_paths(const EngineOptions& options) {
+    const auto lanes = static_cast<std::uint32_t>(models::inkling2::kMaximumConcurrency);
+    const std::uint32_t free = lanes + 1U - std::min(std::max(options.max_concurrency, 1U), lanes);
+    return std::min({options.speculative.draft_tree_paths, models::inkling2::kMaxTreePaths, free});
+}
+
 models::inkling2::ProgramOptions program_options(const EngineOptions& options, std::uint32_t lora_rank) {
     return {.max_context     = options.max_context,
             .max_concurrency = options.max_concurrency,
@@ -121,6 +142,14 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
                        options.purpose == EnginePurpose::Generation,
             .draft_tokens      = options.speculative.draft_tokens == 0 ? 7U : options.speculative.draft_tokens,
             .draft_tokens_auto = options.speculative.draft_tokens_auto,
+            .ngram_draft_tokens = options.purpose == EnginePurpose::Generation ? options.speculative.ngram_draft_tokens : 0U,
+            .ngram_min_match    = options.speculative.ngram_min_match,
+            .ngram_tree_nodes   = options.purpose == EnginePurpose::Generation ? options.speculative.ngram_tree_nodes : 0U,
+            .draft_tree_nodes   = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                                        options.purpose == EnginePurpose::Generation
+                                    ? dflash2_tree_nodes(options.speculative)
+                                    : 0U,
+            .tree_paths         = tree_paths(options),
             .shortlist_head    = options.speculative.proposal_head == ProposalHead::Optimized,
             .expert_a16        = options.expert_a16_activations,
             .prompt_a4r3       = selects(options, FastPath::ExpertA4Residual3),
@@ -445,25 +474,48 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     }
     const SpeculativeOptions defaults;
     const SpeculativeOptions& asked = options.speculative;
-    refuse_option(!options.ngram_volume_path.empty(), "--ngram-volume", kNoNgrams);
-    refuse_option(options.ngram_residency != NgramResidency::Auto, "--ngram-residency", kNoNgrams);
-    refuse_option(asked.ngram_draft_tokens != 0 || asked.ngram_draft_tokens_auto, "--ngram-draft-tokens", kNoNgrams);
-    refuse_option(asked.ngram_min_match != defaults.ngram_min_match, "--ngram-min-match", kNoNgrams);
-    refuse_option(asked.ngram_tree_nodes != 0, "--ngram-tree-nodes", kNoNgrams);
-    refuse_option(asked.ngram_batch_draft_tokens != 0, "ngram_batch_draft_tokens", kNoNgrams);
-    refuse_option(asked.ngram_archive_bytes != 0, "--ngram-archive-mib", kNoNgrams);
+    refuse_option(!options.ngram_volume_path.empty(), "--ngram-volume", kNgramVolume);
+    refuse_option(options.ngram_residency != NgramResidency::Auto, "--ngram-residency", kNgramVolume);
+    // N-gram copies (--ngram-draft-tokens N, ProgramOptions::ngram_draft_tokens): proposals from the request's own
+    // history, verified as a drafter's are. No measured configuration enables them, so auto is refused.
+    refuse_option(asked.ngram_draft_tokens_auto, "--ngram-draft-tokens auto",
+                  "applies to Qwen3.8-27B / Qwen3.6-35B-A3B; name a copy window of 1-15 drafts");
+    refuse(asked.ngram_draft_tokens > models::inkling2::kMaxCopyDrafts, "--ngram-draft-tokens copies 1-15 drafts a round");
+    refuse(asked.ngram_draft_tokens != 0 && (asked.ngram_min_match < 4 || asked.ngram_min_match > 64),
+           "--ngram-min-match must be 4-64 tokens");
+    refuse_option(asked.ngram_draft_tokens == 0 && asked.ngram_min_match != defaults.ngram_min_match, "--ngram-min-match",
+                  "tunes --ngram-draft-tokens' copies, which this start does not draft");
+    refuse(asked.ngram_draft_tokens != 0 && options.purpose != EnginePurpose::Generation,
+           "--ngram-draft-tokens: the n-gram copies draft for generation only");
+    refuse(asked.ngram_draft_tokens != 0 && options.lossless, "--lossless has no speculation (no --ngram-draft-tokens)");
+    // N-gram trees (--ngram-tree-nodes N, ProgramOptions::ngram_tree_nodes): a copy round whose history holds other
+    // sources may verify them as one tree (each path on a lane of its own: checked below with DFlash2's trees).
+    refuse(asked.ngram_tree_nodes != 0 && asked.ngram_draft_tokens == 0,
+           "--ngram-tree-nodes needs n-gram copies (--ngram-draft-tokens)");
+    refuse(asked.ngram_tree_nodes != 0 && (asked.ngram_tree_nodes < 4 || asked.ngram_tree_nodes > 32),
+           "--ngram-tree-nodes must be 0 or in [4,32]");
+    refuse_option(asked.ngram_batch_draft_tokens != 0, "ngram_batch_draft_tokens",
+                  "is --ngram-draft-tokens auto's batch window, which Inkling 2 does not have");
+    refuse_option(asked.ngram_archive_bytes != 0, "--ngram-archive-mib", kNoNgramArchive);
     // The resolved options carry 0 (below), and a start from them is the same start.
     refuse_option(asked.ngram_session_bytes != defaults.ngram_session_bytes && asked.ngram_session_bytes != 0,
-                  "--ngram-session-mib", kNoNgrams);
+                  "--ngram-session-mib", kNoNgramArchive);
     refuse_option(!asked.draft_model.empty() && asked.backend != SpeculativeBackend::DFlash2 && !asked.backend_auto,
                   "--draft-model", "names the DFlash2 drafter's companion artifact (--spec dflash2 or --spec auto)");
     refuse_option(asked.draft_min_p.has_value(), "--spec-min-p",
                   "tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens");
-    refuse(asked.draft_tree_auto ||
-               std::any_of(asked.draft_tree_nodes.begin(), asked.draft_tree_nodes.end(),
-                           [](std::uint32_t nodes) { return nodes != 0; }) ||
-               asked.draft_tree_paths != defaults.draft_tree_paths,
-           "Inkling 2's drafters verify their drafts as a chain (no --draft-tree-nodes or --draft-tree-paths)");
+    // DFlash2 trees (--draft-tree-nodes, ProgramOptions::draft_tree_nodes): a one-row DFlash2 round may verify its
+    // lattice's tree; the first entry sizes it (rounds of several rows verify chains), and auto takes kAutoTreeNodes
+    // where trees run. Checked with the drafter below.
+    const bool tree_table = std::any_of(asked.draft_tree_nodes.begin(), asked.draft_tree_nodes.end(),
+                                        [](std::uint32_t nodes) { return nodes != 0; });
+    refuse(tree_table && asked.draft_tree_auto, "--draft-tree-nodes auto takes no column table");
+    refuse(tree_table && asked.draft_tree_nodes[0] == 0,
+           "Inkling 2 verifies DFlash2 trees in one-row rounds only: the first --draft-tree-nodes entry sizes them");
+    refuse_option(!tree_table && !asked.draft_tree_auto && asked.ngram_tree_nodes == 0 &&
+                      asked.draft_tree_paths != defaults.draft_tree_paths,
+                  "--draft-tree-paths", "bounds the paths of --draft-tree-nodes' and --ngram-tree-nodes' trees, which this "
+                  "start verifies none of");
     refuse(options.max_context_auto && options.purpose != EnginePurpose::Generation,
            "--max-context auto sizes a generation server: causal scoring takes N");
     refuse(options.max_concurrency == 0 || options.max_concurrency > models::inkling2::kMaximumConcurrency,
@@ -604,6 +656,76 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                       spec.backend != SpeculativeBackend::DSpark && spec.backend != SpeculativeBackend::DFlash2,
                   "--lm-head-draft", "shortlists the drafts: this start runs no drafter (--spec auto finds none, or the "
                   "route has no speculation)");
+    // Trees: each path of a one-row round's tree verifies on a lane of its own (the row's, or a shadow lane past
+    // --max-concurrency), so a tree holds 2 .. min(--draft-tree-paths, 3, 9 - --max-concurrency) paths. The shadow lanes
+    // copy the row's conv rings, windows and last pages, which the packed and vector-quantized storages' per-row flags
+    // and windows do not follow. Whichever path a round keeps, its tokens are plain decoding's.
+    using ops::inkling2::KvCodec;
+    const KvCodec pool = models::inkling2::kv_codec(options.kv_cache).value_or(KvCodec::Bf16);
+    const bool tree_storage = !(pool == KvCodec::Bf16Packed || pool == KvCodec::Vq2 || pool == KvCodec::Q4KeyVq2V ||
+                                window_codec(options) == KvCodec::Bf16Packed);
+    // --draft-tree-nodes auto (SpeculativeOptions::draft_tree_auto): DFlash2 trees of kAutoTreeNodes columns where a
+    // start can verify them; elsewhere its rounds verify chains (a warning says why), and the resolved options carry
+    // neither auto nor the paths it would have bounded, so a start from them is the same start.
+    if (spec.draft_tree_auto) {
+        const char* why = nullptr;
+        if (options.purpose != EnginePurpose::Generation) {
+            why = "causal scoring runs no speculation";
+        } else if (spec.backend != SpeculativeBackend::DFlash2) {
+            why = "trees verify a DFlash2 companion's drafts only (--spec dflash2 --draft-model FILE); DSpark's drafts "
+                  "and plain decoding verify chains";
+        } else if (tree_paths(options) < 2) {
+            why = "a tree's side paths take lanes past --max-concurrency, and 8 leaves none";
+        } else if (options.dynamic_ablation) {
+            why = "--dynamic-ablation takes no trees";
+        } else if (!tree_storage) {
+            why = "trees need a KV storage without packed rows or vector codes (--kv-dtype bf16, int8, fp8, nvfp4 or "
+                  "k8v4; --kv-window-dtype bf16 or int8)";
+        }
+        if (why != nullptr) {
+            spec.draft_tree_auto = false;
+            if (spec.ngram_tree_nodes == 0) { spec.draft_tree_paths = defaults.draft_tree_paths; }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                               "Inkling 2: --draft-tree-nodes auto: rounds verify chains here (%s)", why);
+        }
+    }
+    const bool draft_trees = tree_table || spec.draft_tree_auto;
+    if (draft_trees || spec.ngram_tree_nodes != 0) {
+        refuse(draft_trees && spec.backend != SpeculativeBackend::DFlash2,
+               "--draft-tree-nodes verifies trees of DFlash2 drafts only (--spec dflash2): DSpark's drafts verify as "
+               "chains");
+        if (tree_table && (spec.draft_tree_nodes[0] < spec.draft_tokens + 2U || spec.draft_tree_nodes[0] > 32U)) {
+            throw std::invalid_argument("Inkling 2: --draft-tree-nodes must be --draft-tokens + 2 (" +
+                                        std::to_string(spec.draft_tokens + 2U) + ") to 32");
+        }
+        refuse(spec.draft_tree_paths < 2 || spec.draft_tree_paths > 8, "--draft-tree-paths must be 2..8");
+        refuse(tree_paths(options) < 2, "a tree's side paths take lanes past --max-concurrency: trees need "
+                                        "--max-concurrency 7 or less");
+        refuse(options.dynamic_ablation, "--dynamic-ablation takes no trees (--draft-tree-nodes, --ngram-tree-nodes)");
+        refuse(!tree_storage, "trees need a KV storage without packed rows or vector codes (--kv-dtype bf16, int8, fp8, "
+                              "nvfp4 or k8v4; --kv-window-dtype bf16 or int8)");
+        const std::uint32_t paths = tree_paths(options);
+        spec.draft_tree_paths     = paths; // resolved (Engine::options(), the server's log); a start from it is the same
+        std::string what;
+        if (spec.ngram_tree_nodes != 0) { what = "n-gram trees of up to " + std::to_string(spec.ngram_tree_nodes); }
+        if (draft_trees) {
+            what += (what.empty() ? "DFlash2 trees of up to " : " and DFlash2 trees of up to ") +
+                    std::to_string(dflash2_tree_nodes(spec));
+        }
+        report(options, "Inkling 2: a one-row round may verify " + what + " columns (" + std::to_string(paths) +
+                            " paths at most, each on a lane of its own: " + std::to_string(paths - 1U) +
+                            " shadow lane" + (paths == 2U ? "" : "s") + " past --max-concurrency) when its measured "
+                            "cost per expected token is lower; the output is plain decoding's" +
+                            (spec.draft_tree_auto ? "; --draft-tree-nodes auto: 16 columns, the size measured" : ""));
+    }
+    if (spec.ngram_draft_tokens != 0) {
+        report(options, "Inkling 2: --ngram-draft-tokens " + std::to_string(spec.ngram_draft_tokens) +
+                            ": a one-row round may verify a copy of up to that many drafts from the request's own "
+                            "history (minimum match " + std::to_string(spec.ngram_min_match) + " tokens) " +
+                            (spec.backend == SpeculativeBackend::None ? "instead of a plain round"
+                                                                      : "instead of the drafter's block") +
+                            ", when its measured cost per expected token is lower");
+    }
     options.speculative.ngram_session_bytes = 0;
     return options;
 }

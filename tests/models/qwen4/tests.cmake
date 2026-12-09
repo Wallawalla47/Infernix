@@ -372,6 +372,14 @@ infernix_add_real_case(infernix_qwen4_ngram_tree_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_tree_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# Thinking budgets in drafted rounds: a reached budget commits the control (Qwen's guidance or
+# --thinking-budget-message, closed by the template's close) after exactly the budget's model tokens, in plain,
+# MTP, DFlash2, pair, rows and DFlash2 tree rounds.
+infernix_add_real_case(infernix_qwen4_thinking_budget_real_test
+  FAMILY qwen4
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_thinking_budget_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+
 infernix_add_real_case(infernix_qwen4_decide_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decide_real.cpp"
@@ -414,7 +422,8 @@ infernix_add_real_group(infernix_qwen4_core_group_real_test FAMILY qwen4 CASES
   lossless
   queued_growth
   media_reask
-  vision_lend)
+  vision_lend
+  thinking_budget)
 # Test switches that stall, fail or squeeze the Engine (each case clears its own when it ends).
 infernix_add_real_group(infernix_qwen4_hooks_group_real_test FAMILY qwen4 CASES
   vram_pressure

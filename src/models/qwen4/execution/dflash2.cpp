@@ -282,9 +282,17 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
     ops::rmsnorm_pack_tail(residual, p_.final_norm, hidden, s);
     Tensor candidates = call.candidates;
     Tensor ids_flat   = candidates.view({kCandidates, K * B});
-    Tensor scores     = work_.alloc(DType::FP32, {kCandidates, K * B});
+    // A tree engine's one-row proposal keeps its lattice (scores, projection) for build_tree.
+    const bool kept   = call.lattice_scores.data != nullptr;
+    if (kept != (call.lattice_projected.data != nullptr) ||
+        (kept && (call.lattice_scores.numel() != static_cast<std::int64_t>(kCandidates) * K * B ||
+                  call.lattice_projected.numel() != static_cast<std::int64_t>(config_.selector_rank) * K * B))) {
+        throw std::invalid_argument("Qwen4 DFlash2: a proposal's kept lattice does not match its block");
+    }
+    Tensor scores = kept ? call.lattice_scores.view({kCandidates, K * B}) : work_.alloc(DType::FP32, {kCandidates, K * B});
     head_candidates(hidden, ids_flat, scores);
-    Tensor projected = work_.alloc(DType::BF16, {dim(config_.selector_rank), K * B});
+    Tensor projected = kept ? call.lattice_projected.view({dim(config_.selector_rank), K * B})
+                            : work_.alloc(DType::BF16, {dim(config_.selector_rank), K * B});
     project(hidden, p_.selector_hidden, projected, work_, s);
     Tensor drafts     = call.drafts;
     Tensor q          = call.proposal_q;
@@ -295,8 +303,30 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
                                  confidence.data != nullptr ? &confidence : nullptr, work_, s);
 }
 
+void DFlash2::build_tree(const DFlash2TreeCall& call) {
+    const cudaStream_t s = device_.stream;
+    const std::int32_t D = call.shape.main_depth;
+    if (call.configs == nullptr || D < 1 || call.candidates.numel() != static_cast<std::int64_t>(kCandidates) * D ||
+        call.scores.numel() != static_cast<std::int64_t>(kCandidates) * D ||
+        call.projected.numel() != static_cast<std::int64_t>(config_.selector_rank) * D) {
+        throw std::invalid_argument("Qwen4 DFlash2: a tree's lattice does not match its depth");
+    }
+    auto scope       = work_.scope();
+    Tensor drafts    = call.drafts;
+    Tensor columns   = call.column_candidates;
+    Tensor q         = call.proposal_q;
+    Tensor rows      = call.tree_rows;
+    Tensor masks     = call.tree_masks;
+    Tensor valid     = call.valid_columns;
+    ops::candidate_selector_tree(call.candidates.view({kCandidates, D, 1}), call.scores.view({kCandidates, D, 1}),
+                                 call.projected.view({dim(config_.selector_rank), D, 1}), call.anchors,
+                                 p_.predecessor_codebook, p_.successor_codebook, call.frontiers, call.current_extents,
+                                 call.configs, call.shape, drafts, columns, q, rows, masks, valid, work_, s);
+}
+
 std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config& config, std::int32_t max_batch,
-                                     std::int32_t max_width, std::int32_t context_columns, std::uint32_t max_context) {
+                                     std::int32_t max_width, std::int32_t context_columns, std::uint32_t max_context,
+                                     bool trees) {
     constexpr auto kQ8           = QType::Q8_G32_FP16;
     constexpr auto kA16          = ops::LinearPolicy::A16Only;
     constexpr std::size_t kSlack = 256; // per allocation
@@ -364,7 +394,10 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     const std::size_t tail = (H * masks * 2 + kSlack) + (kCandidates * masks * 4 + kSlack) +
                              (config.selector_rank * masks * 2 + kSlack) + std::max(head, selector);
     const std::size_t propose = (H * cells * 2 + kSlack) + std::max({attention, mlp, tail});
-    return std::max(context, propose) + (1ULL << 20); // alignment slack
+    // build_tree: one row's selector tree over the block's positions, the only allocation in its scope.
+    const std::size_t tree =
+        trees ? ops::candidate_selector_tree_workspace_capacity_bytes(max_width - 1, 1, 1) + kSlack : std::size_t{0};
+    return std::max({context, propose, tree}) + (1ULL << 20); // alignment slack
 }
 
 } // namespace infernix::models::qwen4::execution

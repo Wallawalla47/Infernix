@@ -239,6 +239,26 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     });
 }
 
+// Why DFlash2 trees (--draft-tree-nodes) cannot run on this start, or nullptr. A tree round is chosen from measured
+// round times, so the reproducible route, whose output may not depend on them, verifies chains; side rows write
+// their KV into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
+// storage's per-row flags do not follow.
+const char* dflash2_tree_obstacle(const EngineOptions& options) {
+    if (options.purpose != EnginePurpose::Generation) { return "causal scoring runs no speculation"; }
+    if (options.speculative.backend != SpeculativeBackend::DFlash2) {
+        return "trees verify DFlash2's drafts only (--spec dflash2); MTP's drafts and plain decoding verify chains";
+    }
+    if (options.lossless) { return "the lossless route verifies no trees"; }
+    if (!options.fast_paths) {
+        return "a tree round is chosen from measured round times, and the reproducible route verifies chains";
+    }
+    if (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
+        options.kv_cache == KvCacheStorage::Bf16Packed) {
+        return "trees need a KV storage without per-lane windows or packed rows (bf16, int8, fp8, nvfp4 or k8v4)";
+    }
+    return nullptr;
+}
+
 void validate(const EngineOptions& options, const std::string& label) {
     if (options.purpose != EnginePurpose::Generation && options.purpose != EnginePurpose::CausalScoring) {
         throw std::invalid_argument(label + " serves generation and causal scoring");
@@ -253,11 +273,31 @@ void validate(const EngineOptions& options, const std::string& label) {
         (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 7)) {
         throw std::invalid_argument(label + " DFlash2 drafts 1-7 tokens per round (--draft-tokens)");
     }
-    if (options.speculative.draft_tree_auto ||
-        std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
-                    [](std::uint32_t nodes) { return nodes != 0; })) {
-        throw std::invalid_argument(label + " verifies neural drafts as chains: --draft-tree-nodes is not "
-                                    "supported (--ngram-tree-nodes verifies n-gram copies as trees)");
+    // DFlash2 trees (docs/maintainer/tree-verification.md, "Qwen4 DFlash2 trees"): a one-row DFlash2 round may
+    // verify its drafter's tree as path rows (the n-gram trees' verification below, with the same storages); the
+    // first --draft-tree-nodes entry sizes them and rounds of several rows verify chains. Where they cannot run a
+    // table is refused here; --draft-tree-nodes auto verifies chains there instead (construct_qwen4).
+    if (std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
+                    [](std::uint32_t n) { return n != 0; })) {
+        const std::uint32_t nodes = options.speculative.draft_tree_nodes[0];
+        if (nodes == 0) {
+            throw std::invalid_argument(label + " verifies DFlash2 trees in one-row rounds only: the first "
+                                        "--draft-tree-nodes entry sizes them");
+        }
+        if (const char* why = dflash2_tree_obstacle(options); why != nullptr) {
+            throw std::invalid_argument(label + " --draft-tree-nodes: " + why);
+        }
+        const std::uint32_t drafts = options.speculative.draft_tokens;
+        if (nodes < drafts + 2U || nodes > 32U) {
+            throw std::invalid_argument(label + " --draft-tree-nodes must be draft tokens + 2 (" +
+                                        std::to_string(drafts + 2U) + ") to 32");
+        }
+        if (options.speculative.draft_tree_paths < 2) {
+            throw std::invalid_argument("--draft-tree-paths must be 2..8");
+        }
+    }
+    if (options.speculative.draft_tree_auto && options.speculative.draft_tree_paths < 2) {
+        throw std::invalid_argument("--draft-tree-paths must be 2..8");
     }
     // N-gram trees verify each root-to-leaf path as its own row over the lane's state: side rows write their KV
     // into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
@@ -434,6 +474,47 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
+    // DFlash2 trees: with the experts resident a tree round's paths verify up to 16 columns together and replay CUDA
+    // Graphs captured at startup; on offloaded banks (Flash-Next; a Qwen4-35B-A3B kept off the card) up to 8, DFlash2's
+    // widest chain verification (models::qwen4::kOffloadedTreeColumns), launched eagerly, so a second path fits only
+    // beside a chain of at most 3 drafts. --draft-tree-nodes auto (SpeculativeOptions::draft_tree_auto) gives each
+    // tree as many nodes as its paths hold within those columns where trees run, and verifies chains elsewhere; the
+    // resolved options (Engine::options()) keep auto where trees run.
+    // A fixed draft length past that (no --spec-min-p cut shortens a chain) leaves no tree round room for a second
+    // path: a table is refused and auto verifies chains.
+    const char* const offloaded_obstacle =
+        !resident_experts && options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                !options.speculative.draft_tokens_auto && options.speculative.draft_min_p.value_or(0.0F) <= 0.0F &&
+                options.speculative.draft_tokens > static_cast<std::uint32_t>(models::qwen4::kOffloadedTreeColumns / 2 - 1)
+            ? "offloaded experts verify a tree round in at most 8 columns, so a second path fits only beside a chain of "
+              "at most 3 drafts, and a fixed --draft-tokens past 3 verifies all of its drafts (--draft-tokens auto or "
+              "--spec-min-p shortens them)"
+            : nullptr;
+    if (options.speculative.draft_tree_nodes[0] != 0 && offloaded_obstacle != nullptr) {
+        throw std::invalid_argument(label + " --draft-tree-nodes: " + offloaded_obstacle);
+    }
+    if (options.speculative.draft_tree_auto) {
+        const char* why = dflash2_tree_obstacle(options);
+        if (why == nullptr) { why = offloaded_obstacle; }
+        if (why != nullptr) {
+            options.speculative.draft_tree_auto = false;
+            report(options, DiagnosticLevel::Warning,
+                   "--draft-tree-nodes auto: " + label + " verifies chains here (" + why + ")");
+        }
+    }
+    const bool dflash2_trees = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                               (options.speculative.draft_tree_auto || options.speculative.draft_tree_nodes[0] != 0);
+    if (dflash2_trees) {
+        const std::uint32_t paths = std::min<std::uint32_t>(options.speculative.draft_tree_paths,
+                                                            models::qwen4::kNgramTreeMaximumPaths);
+        report(options, DiagnosticLevel::Info,
+               std::string("DFlash2 trees") + (options.speculative.draft_tree_auto ? " (--draft-tree-nodes auto)" : "") +
+                   ": a one-row round may verify its drafter's tree, up to " + std::to_string(paths) + " paths of " +
+                   (resident_experts ? "at most 16 columns together (CUDA Graphs captured at startup)"
+                                     : "at most 8 columns together (offloaded experts: a second path fits beside a "
+                                       "chain of at most 3 drafts)") +
+                   ", when its measured cost per expected token is lower than the chain's");
+    }
     // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
     // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
     if (const auto& moe = plan.config().text.moe; !resident_experts && moe.a4_prompts) {
@@ -634,6 +715,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2
                                                ? options.speculative.draft_tokens
                                                : 0U;
+    // DFlash2 trees (validate): the first --draft-tree-nodes entry, one-row rounds' trees; auto the most the option
+    // takes, of which the plan keeps what its paths hold within a tree round's columns (Qwen4-35B-A3B's 7-draft block
+    // in VRAM: 15, as an entry of 16; offloaded: 7).
+    if (program_options.dflash2_draft_tokens != 0 && dflash2_trees) {
+        program_options.draft_tree_nodes =
+            options.speculative.draft_tree_auto ? 32U : options.speculative.draft_tree_nodes[0];
+        program_options.draft_tree_paths = std::min<std::uint32_t>(options.speculative.draft_tree_paths,
+                                                                    models::qwen4::kNgramTreeMaximumPaths);
+    }
     // A fixed draft length verifies every draft unless --spec-min-p asks for the cut.
     program_options.auto_draft_length = options.speculative.draft_tokens_auto;
     // MTP's automatic length cuts by its drafts' cumulative acceptance (MtpCumulative) and DFlash2's
