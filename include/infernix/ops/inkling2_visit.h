@@ -215,6 +215,9 @@ struct GateExitArgs {
     std::int32_t* x8[3]    = {};
     std::int32_t x8_stride = 0;
     ExpertRows rows;                    // the mlp kind: the experts' rows of x[0] (rows.rows null: none)
+    // fg holds the activations tanh(f), tanh(g) (the canonical tanh_c: the projection's ProjectionArgs::tanh_out) instead
+    // of f and g: the gate only blends (the same bits).
+    bool fg_activated = false;
 };
 void gate_exit(const GateExitArgs& args, cudaStream_t stream);
 

@@ -994,12 +994,12 @@ stream scored on its own prefix, the tree arm may have at most two more tokens t
 whose regret exceeds 1 nat, and none above 5 nats (FP4-Local's fast route flips near-ties of up to
 2.2 nats between verification widths, beyond the 1.5-nat bound). With `INFERNIX_QWEN4_DFLASH2` it also runs DFlash2
 trees (`--draft-tree-nodes`, path rows) without copies against DFlash2 chains under the same criteria: a fixed block of
-`INFERNIX_QWEN4_TREE_DRAFTS` drafts (default 7: two paths of 8 with the experts in VRAM) and `--draft-tokens auto` (up
+`INFERNIX_QWEN4_TREE_DRAFTS` drafts (default 7, two paths of 8, with the experts in VRAM; 3 with offloaded experts) and `--draft-tokens auto` (up
 to three paths), each verifying every eligible tree (`testing::set_neural_tree_policy`); trees enabled but never chosen
 must give the chain arm's streams token for token; and a seeded sampled tree arm (temperature 0.8) must verify trees and
 accept side branches, its mean regret reported beside a sampled chain arm's. An offloaded artifact (Flash-Next) verifies
-at most 8 columns in a tree round, so a 7-draft block forms no tree there: run it with `INFERNIX_QWEN4_TREE_DRAFTS=3`
-(two paths of 4) and `INFERNIX_QWEN4_TREE_NEURAL_ONLY=1` (the DFlash2 tree sections alone).
+at most 8 columns in a tree round and the Engine refuses a fixed block past 3 beside `--draft-tree-nodes` there, so the
+test takes 3 drafts (two paths of 4) on it; `INFERNIX_QWEN4_TREE_NEURAL_ONLY=1` runs the DFlash2 tree sections alone.
 `INFERNIX_QWEN4_TREE_CHECK=1` (resident experts) runs the path-row check
 instead (`testing::set_path_row_check`): every tree round first verifies each path as a one-row call of its W
 columns and again padded to the tree call's R x W columns. Each tree row must equal its path's padded call bit for

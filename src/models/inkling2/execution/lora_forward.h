@@ -54,10 +54,14 @@ public:
     // gate i of the call reads gate_input + i T 2H and writes z + i T rank (rank = the gates' rank).
     void gate_down(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
                    const std::uint16_t* gate_input, std::uint16_t* z, bool prompt, bool folded, cudaStream_t stream) const;
-    // Their forget and message projections: gate i reads z + i T rank and writes the forget rows of fg + i T 2H (its
-    // first H rows a column) and the message rows after them (FP32).
+    // Their forget and message projections: gate i reads z + i T rank and adds into the forget rows of fg + i T 2H (its
+    // first H rows a column) and the message rows after them (FP32). `activated`: the base projection wrote fg as its
+    // activations (ProjectionArgs::tanh_out), where no term may be added (std::logic_error).
     void gate_outputs(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,
-                      const std::uint16_t* z, float* fg, bool prompt, cudaStream_t stream) const;
+                      const std::uint16_t* z, float* fg, bool activated, bool prompt, cudaStream_t stream) const;
+    // Whether gate_outputs adds anything to those gates' forget and message rows (then the base projection writes them
+    // raw, not as their activations).
+    [[nodiscard]] bool gate_output_terms(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds) const;
 
 private:
     // K2's A rows by input: x_q's, x_k's, x_v's, one contiguous stack (LoraBinding::fast_layout).

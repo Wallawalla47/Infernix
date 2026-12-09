@@ -31,6 +31,8 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace canon = infernix::ops::canon;
@@ -650,6 +652,104 @@ void run_case(const Case& c, int columns, std::uint32_t seed, bool packed) {
     for (auto* p : wants) { cudaFree(p); }
 }
 
+// tanh_out (the message gates' forget and gain as their activations, GateExitArgs::fg_activated): every output exactly
+// canon::tanh_c of the same call's plain FP32 output (an exact transform of the plain route, whose arithmetic the cases
+// above qualify), on the route a forget-gain decode or verify call takes (BF16 storage, projections_dmma). The weights
+// spread the outputs over tanh's series and exponential ranges and, with the 3e4 entries, its saturation.
+// tanh_refusal: every other use is refused.
+void run_tanh(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn, const char* label) {
+    std::mt19937 gen(seed);
+    std::uint16_t* x[3];
+    for (auto& p : x) {
+        p = dalloc<std::uint16_t>(static_cast<std::size_t>(columns) * c.k);
+        const auto host = random_bf16(static_cast<std::size_t>(columns) * c.k, 1.0F, gen);
+        cuda_check(cudaMemcpy(p, host.data(), host.size() * 2, cudaMemcpyHostToDevice), "upload");
+    }
+    ik::ProjectionArgs plain, act;
+    plain.columns = columns;
+    plain.k       = c.k;
+    plain.fp32_out = true;
+    for (int i = 0; i < 3; ++i) { plain.x[i] = x[i]; }
+    act          = plain;
+    act.tanh_out = true;
+    std::vector<std::uint16_t*> weights;
+    std::vector<float*> outs, acts;
+    for (const auto& [rows, input] : c.segments) {
+        auto* w   = dalloc<std::uint16_t>(static_cast<std::size_t>(rows) * c.k);
+        auto host = random_bf16(static_cast<std::size_t>(rows) * c.k, 0.2F, gen);
+        for (std::size_t i = 0; i < host.size(); i += 997) {
+            host[i] = (i / 997) % 3 == 0 ? std::uint16_t{0} : canon::f32_to_bf16_rn((i / 997) % 3 == 1 ? 3.0e4F : 1.0e-9F);
+        }
+        cuda_check(cudaMemcpy(w, host.data(), host.size() * 2, cudaMemcpyHostToDevice), "upload");
+        weights.push_back(w);
+        outs.push_back(dalloc<float>(static_cast<std::size_t>(columns) * rows));
+        acts.push_back(dalloc<float>(static_cast<std::size_t>(columns) * rows));
+        ik::ProjectionSegment seg;
+        seg.rows  = rows;
+        seg.input  = input;
+        seg.weight = w;
+        seg.out                       = outs.back();
+        plain.segments[plain.count++] = seg;
+        seg.out                       = acts.back();
+        act.segments[act.count++]     = seg;
+    }
+    fn(plain, nullptr);
+    fn(act, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "projections tanh_out");
+    long differ = 0, total = 0, saturated = 0, series = 0;
+    for (std::size_t s = 0; s < outs.size(); ++s) {
+        const std::size_t n = static_cast<std::size_t>(columns) * c.segments[s].first;
+        std::vector<float> got(n), raw(n);
+        cuda_check(cudaMemcpy(raw.data(), outs[s], n * 4, cudaMemcpyDeviceToHost), "download");
+        cuda_check(cudaMemcpy(got.data(), acts[s], n * 4, cudaMemcpyDeviceToHost), "download");
+        for (std::size_t i = 0; i < n; ++i) {
+            const float want = canon::tanh_c(raw[i]);
+            differ += std::memcmp(&got[i], &want, 4) != 0 ? 1 : 0;
+            saturated += std::fabs(want) == 1.0F ? 1 : 0;
+            series += std::fabs(raw[i]) < 0.5F ? 1 : 0;
+        }
+        total += static_cast<long>(n);
+    }
+    std::printf("%-44s %s tanh_out T = %3d: %ld of %ld outputs differ from tanh_c(plain) (%ld below 0.5, %ld saturated)\n",
+                c.name, label, columns, differ, total, series, saturated);
+    if (differ != 0 || series == 0 || saturated == 0) { ++g_failures; }
+    for (auto* p : x) { cudaFree(p); }
+    for (auto* p : weights) { cudaFree(p); }
+    for (auto* p : outs) { cudaFree(p); }
+    for (auto* p : acts) { cudaFree(p); }
+}
+
+// A tanh_out call the op refuses before any launch (host-only arguments): `what` names the case, `expected` a part of
+// the message.
+void tanh_refusal(ProjectionsFn fn, const char* what, bool fp32, bool q8, bool x8, const char* expected) {
+    alignas(16) static std::uint16_t words[16];
+    alignas(16) static std::int32_t ints[16];
+    ik::ProjectionArgs a;
+    a.columns           = 1;
+    a.k                 = 64;
+    a.count             = 1;
+    a.x[0]              = words;
+    a.segments[0].rows  = 16;
+    a.segments[0].out   = ints;
+    a.fp32_out          = fp32;
+    a.tanh_out          = true;
+    if (q8) {
+        a.segments[0].codes     = words;
+        a.segments[0].q8_scales = words;
+        a.segments[0].q8_stride = 128;
+    } else {
+        a.segments[0].weight = words;
+    }
+    if (x8) { a.x8[0] = ints; }
+    std::string message = "no refusal";
+    try {
+        fn(a, nullptr);
+    } catch (const std::invalid_argument& e) { message = e.what(); }
+    const bool ok = message.find(expected) != std::string::npos;
+    std::printf("tanh_out refused, %-36s: %s%s\n", what, message.c_str(), ok ? "" : "  FAILED");
+    if (!ok) { ++g_failures; }
+}
+
 // Halved inputs (ProjectionArgs::x_tail; the sliding visits' gate downs [64, 4608] x 3, whose inputs share their first half): the same
 // bits as whole [T][K] inputs, at widths of every wide tile shape of few rows. kK 384 (an odd multiple of 128): halves of 192, not whole
 // 128-wide K tiles, so calls of at most 256 columns take a 64-wide schedule instead of the 128-wide one.
@@ -780,6 +880,18 @@ INFERNIX_OP_TEST(inkling2_projections) {
         // sum |w x|, lies inside this criterion, and its narrow and wide kernels give a column's bits alone.
         for (const int columns : {1, 3, 16, 17, 40, 300}) { run_mma(c, columns, seed++, ik::projections, "SIMT"); }
     }
+    // tanh_out on the forget-gain decode and verify calls' route: three kinds (the attention gates') and one (the mlp's),
+    // at decode and verify widths (projections_dmma: launches of 16).
+    const Case mlp_fg = {"forget and gain [4608, 64], FP32 out", 64, true, {{4608, 0}}};
+    for (const Case* c : {&cases[2], &mlp_fg}) {
+        for (const int columns : {1, 3, 8, 9, 16, 17, 40, 64}) {
+            run_tanh(*c, columns, seed++, ik::projections_dmma, "DMMA");
+        }
+    }
+    tanh_refusal(ik::projections, "projections (any storage)", true, false, false, "projections_dmma's");
+    tanh_refusal(ik::projections_mma, "projections_mma (any storage)", true, false, false, "projections_dmma's");
+    tanh_refusal(ik::projections_dmma, "projections_dmma, BF16 outputs", false, false, false, "needs FP32 outputs");
+    tanh_refusal(ik::projections_dmma, "projections_dmma, Q8 storage", true, true, false, "BF16 storage");
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

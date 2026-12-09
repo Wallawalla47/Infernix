@@ -1353,6 +1353,73 @@ one BF16 rounding; the rings keep the uncut inputs. `prompt_hidden_states` retur
 last visit (the core's third pass), captured from `in.tail_out` (at a pass restart `h` is `h6`, not the previous
 visit's output). `--lossless` refuses `--ablate`, as on every model.
 
+**The mixes' scalars, once a warp (2026-12-09).** The visit glue (`visit.cu`) computes each column's scalars, the
+sources' and outputs' RMS factors (two `div_rn` and a `sqrt_rn` each) and the softmax weights (an `exp` and a
+`div_rn` each), on one lane each: `cta_rms_factors` (lane n's factor) and `mix_weight` (lane i's score; its query's
+maximum and denominator gathered by shuffles in source order). Shuffles then hand them to every lane. Before, every thread
+computed all of them: an entry with messages did 7 factors, 21 exponentials and 21 divisions a thread. The operations
+and orders are unchanged, so the bits are too: the narrow and wide kernels, the op test's emulation and a 2048-column
+prompt's logits-and-pools hash all match. Measured on the RTX 5090 (INT8 pools, context 2048, A/B/B/A against the
+same build without it):
+
+| Measure | Before | After |
+|---|---|---|
+| Captured decode round, 1 / 4 / 8 columns | 4.698 / 7.144 / 8.961 ms | 4.649 / 7.102 / 8.914 ms (−1.0 / −0.6 / −0.5 %) |
+| DSpark verify call, prose / conv | 5.989 / 6.829 ms | 5.945 / 6.786 ms (−0.7 / −0.6 %) |
+| Decode, prose / conv | 238.4 / 332.5 t/s | 239.9 / 334.3 t/s (+0.6 / +0.5 %) |
+| 2048-column prompt call | 87.51 ms (entry 4.88, mlp_entry 2.52) | 87.29 ms (entry 4.74, mlp_entry 2.45) |
+
+In every row, both of the new build's runs beat both of the old build's.
+
+A cycle-stamped copy of `mlp_entry`'s narrow chain (one column; mlp_entry's 288-thread CTA) puts it at 9,200 cycles
+before and 8,600 after. Decode skips the last 1,800 of them (the experts' NVFP4 rows; A16 decode builds none).
+
+Basalt's post-attention mix serves in about 2.2 µs; ours serves in 4.0-5.3 µs. Two further levers were measured on that
+copy and not taken:
+
+- **One reduction of the sums of squares and the raw scores** (Basalt's form: score = fl(dot · r), not the dot of the
+  normalized sources). It saves 250 more cycles, about 0.1 µs a launch. It changes the bits, so it would need a re-pin
+  of both twins and the emulation.
+- **The sources read before the PDL wait.** This saves about 1,250 cycles, but it is safe only once the producers
+  trigger after their own waits. Basalt's kernels wait and then trigger; ours trigger first for small grids (L7;
+  [op development §4.3](op-development.md#43-kernel-and-common-facilities)).
+
+Doubling the threads (576 at 4 values each) made the chain 8 % slower.
+
+**The message gates' tanh, in the forget-gain projection (2026-12-09).** A message gate's activations tanh(f) and
+tanh(g) (`canon::tanh_c`, about 50 instructions each) were computed in `gate_exit`, two a value on its 288 threads:
+about half its narrow chain (a cycle-stamped copy at one column: 4,625 cycles, 2,360 without them). In decode and
+verify calls, the forget-gain projection that produces f and g ([4608, 64] a kind, BF16, FP32 outputs) now stores
+their tanh instead (`ProjectionArgs::tanh_out`), spread over its CTAs, and `gate_exit` only blends
+(`GateExitArgs::fg_activated`). Prompt calls keep the raw route: there the tanh in `projections_mma`'s epilogue cost
+more than it saved in `gate_exit` (below), so it was removed from that kernel.
+
+The tanh is the same function, so the bits are unchanged. The projection's outputs equal `tanh_c` of its plain outputs
+at every decode and verify width, over both of the tanh's ranges and its saturation. The activated gates match the
+raw-fg emulation. A forward pass, the 128- and 1024-column logits-and-pools hashes and DSpark's tokens on two fixtures
+match the build without the change.
+
+`tanh_out` lives only in `projections_dmma`'s store, compiled into its BF16-storage instances (fg's decode route). The
+other projection kernels, the head's, `--q8-weights`' and `--a8-activations`' among them, compile to the same SASS as
+before and refuse it. A LoRA forget or message term adds to the raw f and g after the projection, so a gate that has
+one keeps the raw route (`gate_outputs` refuses activated rows).
+
+Measured on the RTX 5090 (INT8 pools, context 2048, A/B/B/A against the same build without it):
+
+| Measure | Before | After |
+|---|---|---|
+| Captured decode round, 1 / 4 / 8 columns | 4.639 / 7.080 / 8.904 ms | 4.618 / 7.063 / 8.879 ms (−0.46 / −0.24 / −0.28 %) |
+| DSpark verify call, prose / conv | 5.976 / 6.813 ms | 5.955 / 6.794 ms (−0.35 / −0.28 %) |
+| Decode, prose / conv | 238.8 / 333.0 t/s | 239.5 / 333.8 t/s (+0.29 / +0.24 %) |
+
+In every row, both of the new build's runs beat both of the old build's. With the tanh in prompt calls too, a
+2048-column prompt call's message gates took 7.117 / 7.124 → 7.424 / 7.435 ms (+0.31 ms in both runs; the call 87.35
+→ 87.53 ms), so prompt calls keep the raw route: 7.192 / 7.193 → 7.186 / 7.179 ms, the call 87.24 → 87.22 ms. A round
+saves about 21 µs of the 45 µs the copy puts on `gate_exit`'s tanh; the rest is presumably spent in the projection's
+epilogue (not measured kernel by kernel). Basalt's controllers take `ctrl_up_rows` 3.2 µs a launch and `ctrl_blend`
+1.2 µs, against `gate_exit`'s 4.1 µs before this change (not re-measured after it); they filter by the approximate
+`tanh.approx`, ours keeps the canonical tanh.
+
 ---
 
 ## 13. Speculative decoding: DSpark
@@ -2030,7 +2097,8 @@ instances only (`Wide` of `entry_emit`, `mlp_emit` and `gate_exit_kernel`), so t
   (one-query) visits of prompt calls over 256 columns, with BF16 gate downs and no LoRA adapter.
 - **Order.** `gate_exit` of a wide call walks (column, kind) flat with a column's kinds adjacent and the columns from the last down, so a column's rows are read once for its kinds and
   the projections' last-written rows first (they are still in L2): 15.87 → 14.97 ms for the message gates, the call -0.9 ms. Its tanh is the
-  straight-line form at every width.
+  straight-line form at every width (since 2026-12-09 in the forget-gain projection's epilogue, §12; in `gate_exit` only
+  beside a LoRA forget or message term).
 - **Matrix tiles by waves.** W_o (2,304 rows, K 3,072): 128 x 64 tiles make 1,152 CTAs, 3.39 waves of the 340 slots, four in fact;
   `projections_mma` takes 96 x 96 tiles where its tiles' waves cost less (rounds x tile cost over `sm_count()`): 4,032:32,768 W_o 15.25 → 12.88 ms (the call -1.1 %),
   3,968:0 -1.55 %, 3,904:0 -1.7 to -2.7 %. Matrices of few rows (the 64-row gate downs) take 64 x 16 tiles where the 64-column CTAs would fill

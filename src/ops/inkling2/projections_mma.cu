@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "core/tensor.h"
+#include "ops/common/canonical_fast.cuh"
 #include "ops/common/dynamic_shared.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/ggml/ggml_a8.h"
@@ -63,7 +64,19 @@ struct MmaParams {
     std::int32_t columns;
     std::int32_t x8_stride = 0; // A8: words between encoded columns
     bool q8_tiles          = false; // projections_dmma: Q8 storage in q8_tiles16 order
+    bool tanh_out          = false; // projections_dmma: ProjectionArgs::tanh_out (BF16 storage: the Tanh instances)
 };
+
+// projections_dmma's FP32 output as stored: with Tanh (compiled into the BF16-storage instances, the forget-gain decode
+// calls'), its canonical tanh when the call asks (ProjectionArgs::tanh_out); every other instance stores the value.
+template <bool Tanh>
+__device__ __forceinline__ float stored(float v, bool tanh_out) {
+    if constexpr (Tanh) {
+        return tanh_out ? canon::tanh_fast(v) : v;
+    } else {
+        return v;
+    }
+}
 
 template <int BM, int BN, int WM, int WN, int S, int MinBlocks, int BK = 64>
 using Schedule = d::Bf16A16MmaSchedule<BM, BN, BK, WM, WN, S, MinBlocks, Cache::cg, Cache::cg,
@@ -920,7 +933,7 @@ __global__ void __launch_bounds__(Splits * 32, Q8 ? 16 / Splits : 1) projections
             const int row = m0 + g + (e >= 2 ? 8 : 0), col = 8 * n + 2 * t + (e & 1);
             if (row >= M || col >= T) { continue; }
             if constexpr (std::is_same_v<Out, float>) {
-                out[static_cast<std::size_t>(col) * M + row] = v;
+                out[static_cast<std::size_t>(col) * M + row] = stored<!Q8>(v, p.tanh_out);
             } else {
                 out[static_cast<std::size_t>(col) * M + row] = __float2bfloat16_rn(v);
             }
@@ -985,10 +998,14 @@ MmaParams mma_params(const ProjectionArgs& a, int k_multiple, const char* what) 
         throw std::invalid_argument(std::string("inkling2 ") + what + ": 1-8 segments, positive columns, K a multiple of " +
                                     std::to_string(k_multiple));
     }
+    if (a.tanh_out && (!a.fp32_out || a.segments[0].q8_scales != nullptr)) {
+        throw std::invalid_argument(std::string("inkling2 ") + what + ": tanh_out needs FP32 outputs and BF16 storage");
+    }
     MmaParams p{};
-    p.count   = a.count;
-    p.k       = a.k;
-    p.columns = a.columns;
+    p.count    = a.count;
+    p.k        = a.k;
+    p.columns  = a.columns;
+    p.tanh_out = a.tanh_out;
     // One storage for the call: BF16, Q8 rows (codes 8-byte aligned a row, stride a multiple of 128), or Q8 tiles
     // (q8_tiles16: rows a multiple of 16, stride K, scales 4-byte aligned).
     const bool q8 = a.segments[0].q8_scales != nullptr;
@@ -1050,6 +1067,7 @@ void projections_mma(const ProjectionArgs& a, cudaStream_t stream) {
     if (a.columns <= 0 || a.k <= 0 || a.k % 64 != 0 || a.count <= 0 || a.count > kMaxProjectionSegments) {
         throw std::invalid_argument("inkling2 projections_mma: 1-8 segments, positive columns, K a multiple of 64");
     }
+    if (a.tanh_out) { throw std::invalid_argument("inkling2 projections_mma: tanh_out is projections_dmma's"); }
     MmaParams p{};
     p.count   = a.count;
     p.k       = a.k;

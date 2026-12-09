@@ -60,6 +60,10 @@ struct ProjectionArgs {
     // wrote them there (the same codec of the same BF16 inputs), so the call encodes nothing.
     std::int32_t* x8[3] = {};
     bool x8_encoded     = false;
+    // Every output written as its canonical tanh (canon::tanh_c's bits; the loop message gates' forget and gain
+    // activations, GateExitArgs::fg_activated): projections_dmma with BF16 storage and fp32_out (the forget-gain decode
+    // and verify calls' route); refused otherwise.
+    bool tanh_out = false;
 };
 
 // The words of one 8-bit input column of K = k (ops/ggml/ggml_a8.h's codec: K int8 codes, then K / 32 FP32 slice
