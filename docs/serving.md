@@ -1181,7 +1181,8 @@ chunks:
 
 The initial event has `processed == cache`. Later cumulative events are published only after the
 corresponding prefill unit commits, may be coalesced when the consumer is slower than prefill, and
-never move backwards. The final event has `processed == total` and precedes the first output delta.
+never move backwards (a prompt that [`--dynamic-ablation`](ablate.md#dynamic-ablation) prefills again with the cut
+holds its frontier until the cut pass passes it). The final event has `processed == total` and precedes the first output delta.
 For an exact full-prefix hit, the initial event already has `cache == processed == total` and no
 synthetic prompt work is reported. `time_ms` is elapsed wall time since committed admission;
 clients may calculate actual suffix progress as `(processed-cache)/(total-cache)` when the

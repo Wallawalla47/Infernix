@@ -247,6 +247,9 @@ struct RequestRecord {
     std::uint64_t paused_ns                = 0;
     std::optional<Clock::time_point> paused_at;
     std::uint32_t computed_prompt_tokens = 0;
+    // The prompt frontier the stream's PromptProgress last carried (Engine thread). Cumulative: a rewound prompt
+    // (--dynamic-ablation's cut pass) holds it until the new pass passes it.
+    std::uint32_t published_prompt_frontier = 0;
     GenerationTimings generation_timings;
     RequestHostTiming host_timing;
     std::uint64_t initial_binding_ns = 0;

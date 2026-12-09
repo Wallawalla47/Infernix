@@ -212,8 +212,10 @@ these differences:
   request prefills its prompt twice (stock, then cut); the cut pass starts from the deepest cut
   state the prefix cache holds for the prompt (an earlier cut turn of the conversation), so a cut conversation's later
   turns prefill their new tokens twice, not their whole history. The request's `prefill_seconds` counts both passes
-  (the cut pass's positions below the stock pass's reused prefix included) and its prompt progress restarts with the
-  cut pass; its `computed_prefill_tokens` counts the prompt once (as the cut pass completed it), the server's prefill
+  (the cut pass's positions below the stock pass's reused prefix included). Its progress in the request monitor and
+  `/metrics?format=json`'s `requests` restarts with the cut pass, while a stream's `prompt_progress` (Chat Completions'
+  `return_progress`) never moves backwards: it holds the stock pass's frontier until the cut pass passes it; its
+  `computed_prefill_tokens` counts the prompt once (as the cut pass completed it), the server's prefill
   counters count both passes, `ablation_gate.stock_prefill_tokens` is the stock pass's positions past the reused
   prefix and `ablation_gate.cut_prefill_tokens` the cut pass's. A request's prefill rate (the console's done line and
   panel, `/metrics?format=json`'s rows and `session_stats`, the launcher's dashboard) is both passes' positions over
