@@ -49,6 +49,31 @@ namespace {
 
 unsigned long long mib(std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20); }
 
+// The device's readings with a Model the EngineHost kept counted as free (ModelShelf::peek_qwen4): its weights' device
+// memory, and its page-locked host memory in the shared system memory use, until clear(). The plan a start makes with
+// it is the plan of a start without the kept Model.
+class CreditedVramSource final : public VramBudgetSource {
+public:
+    CreditedVramSource(std::unique_ptr<VramBudgetSource> source, const KeptMemory& kept)
+        : source_(std::move(source)), kept_(kept) {}
+    VramSnapshot query() override {
+        VramSnapshot reading = source_->query();
+        const auto less      = [](std::uint64_t value, std::uint64_t bytes) { return value - std::min(value, bytes); };
+        reading.device_free += kept_.device_bytes;
+        reading.local_usage    = less(reading.local_usage, kept_.device_bytes);
+        reading.physical_used  = less(reading.physical_used, kept_.device_bytes);
+        if (reading.physical_free != 0) { reading.physical_free += kept_.device_bytes; }
+        reading.nonlocal_usage = less(reading.nonlocal_usage, kept_.pinned_bytes);
+        return reading;
+    }
+    void* change_event() override { return source_->change_event(); }
+    void clear() noexcept { kept_ = {}; }
+
+private:
+    std::unique_ptr<VramBudgetSource> source_;
+    KeptMemory kept_;
+};
+
 // The fixed device allocations, largest first in the order a user can act on them.
 std::string device_contributors(std::uint64_t dense, const models::qwen4::ProgramDevicePlan& plan) {
     char kv[64];
@@ -331,7 +356,11 @@ Qwen4Instance::Qwen4Instance(std::unique_ptr<models::qwen4::Model> source, const
           model->resources(), frontend_options(options, model->loop() != nullptr ? model->loop()->config.passes : 0))),
       capacity(options.max_context) {}
 
-Qwen4Instance::~Qwen4Instance() = default;
+Qwen4Instance::~Qwen4Instance() {
+    // The Program first (it reads the Model's weights until it ends), then the Model back to the host's shelf.
+    program.reset();
+    if (shelf && shelf_key && model) { shelf->keep(std::move(*shelf_key), std::move(model)); }
+}
 
 // Whether a Qwen4 artifact's routed expert banks stay resident (LoadOptions::resident_experts): they fit the card
 // beside the dense weights and kResidentExpertMarginBytes for the KV pool, workspace and graphs, and no offload option
@@ -365,7 +394,8 @@ std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::u
 } // namespace
 
 ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned,
-                                        std::shared_ptr<expert_offload::HostSlotPool> slot_pool) {
+                                        std::shared_ptr<expert_offload::HostSlotPool> slot_pool,
+                                        const std::shared_ptr<ModelShelf>& shelf) {
     EngineOptions options = requested; // --max-context auto resolves below (resident experts)
     const bool plan_only  = planned != nullptr;
     // An EngineHost's idle page-locked chunks are this start's to take: the plan counts them as free and pinnable.
@@ -433,6 +463,19 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                 : resident_experts                                                   ? 4096U
                                                                                                      : 16384U;
     }
+    // A start on an EngineHost (model_shelf.h): a Model kept for these weights counts as free memory until the plan
+    // has chosen the experts' placement (stream_experts), which decides below whether the start takes it; a Model of
+    // other weights is freed here, before any reading. A loop adapter's Model is never kept.
+    std::optional<ModelKey> shelf_key;
+    KeptMemory kept_memory;
+    if (shelf && !plan_only) {
+        if (plan.loop() == nullptr) {
+            shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader);
+            kept_memory = shelf->peek_qwen4(*shelf_key);
+        } else {
+            shelf->release();
+        }
+    }
     // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7) and
     // --a8-activations' routes (LOSSY, opt-in; design §19.3.31; models::qwen4::A8Routes), from the stored
     // formats: a --fast-path candidate or an --a8-activations that does not apply is refused before any weight
@@ -451,7 +494,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
-    auto vram = open_vram_budget_source(device.device, options.vram_past_budget);
+    auto credited = std::make_unique<CreditedVramSource>(open_vram_budget_source(device.device, options.vram_past_budget),
+                                                         kept_memory);
+    CreditedVramSource& credit             = *credited;
+    std::unique_ptr<VramBudgetSource> vram = std::move(credited);
     // Engine::plan: the readings a start plans against, before anything is planned, and the dense weights
     // (which a refusal below still reports).
     if (plan_only) {
@@ -467,7 +513,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     auto demand = expert_ram_demand(
         options, {.expert_banks = plan.pinned_expert_bytes(), .other_pinned = plan.pinned_other_bytes()}, prefix_bytes,
         vram->query());
-    if (demand.pin_room) { *demand.pin_room += pooled; }
+    if (demand.pin_room) { *demand.pin_room += pooled + kept_memory.pinned_bytes; }
     // Resident experts keep no RAM bank (an MTP drafter's pooled bank at most), so the full layout's margin has nothing
     // to cover.
     if (resident_experts) { demand.full_margin = 0; }
@@ -685,8 +731,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // shrink evict shadowed experts first (ExpertResidency::lend), so nothing leaves both tiers. What it frees stays
     // for the n-gram table (its auto rule) and the Host tier.
     auto snapshot = host_memory_snapshot();
-    snapshot.available_physical += pooled;
-    snapshot.available_commit += pooled;
+    snapshot.available_physical += pooled + kept_memory.host_bytes;
+    snapshot.available_commit += pooled + kept_memory.host_bytes;
     bool exclusive = false;
     if (!resident_experts && options.expert_ram_layout.value_or(ExpertRamLayout::Exclusive) == ExpertRamLayout::Exclusive &&
         !options.expert_ram_bytes) {
@@ -998,20 +1044,47 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                 elastic_frames, device_contributors(dense, device_plan));
     }
 
+    // The Model the EngineHost kept, when the plan chose its placement too (a kept Model of another placement is freed
+    // here, before the weights are read). From here the readings are the device's own: a kept Model in use holds this
+    // start's weights, as a loaded one does.
+    std::unique_ptr<models::qwen4::Model> model;
+    if (shelf_key) {
+        shelf_key->load.stream_experts = tier;
+        model                          = shelf->take_qwen4(*shelf_key);
+    }
+    credit.clear();
+    const bool reused = model != nullptr;
+    struct GiveBack { // a kept Model goes back to the shelf if the start fails before its instance holds it
+        const std::shared_ptr<ModelShelf>& shelf;
+        std::optional<ModelKey>& key;
+        std::unique_ptr<models::qwen4::Model>& model;
+        bool reused;
+        ~GiveBack() {
+            if (reused && model) { shelf->keep(*key, std::move(model)); }
+        }
+    } give_back{shelf, shelf_key, model, reused};
     // The kernel images load beside the weights: the RAM plan above counted them as the process's growth.
     ops::KernelImagesLoad kernel_images(device.device);
     // The dense arena must land in device memory (WDDM can place it in system memory silently).
     SpillGuard guard(*vram);
-    guard.begin();
-    auto model = models::qwen4::materialize_model(std::move(plan), device, &options.startup_observer);
+    if (reused) {
+        char line[160];
+        std::snprintf(line, sizeof(line), "weights kept on the EngineHost by an earlier Engine (%.1f GiB), not read again",
+                      static_cast<double>(model->device_weight_bytes()) / (1024.0 * 1024.0 * 1024.0));
+        report(options, DiagnosticLevel::Debug, line);
+    } else {
+        guard.begin();
+        model = models::qwen4::materialize_model(std::move(plan), device, &options.startup_observer);
+    }
     device.synchronize();
     report_kernel_images(options, kernel_images.finish());
     // What the weights hold once loaded: packed projections replace the estimate with their size.
     const std::uint64_t loaded = model->device_weight_bytes();
     // The load page-locks tens of GiB inside the guarded step (the pinned block with the expert banks, a packed
     // embedding's own block, the CSF tables, the upload staging of the artifact and of a DFlash2 companion), which
-    // the guard takes off the shared system memory use it reads (Model::load_pinned_bytes).
-    if (const std::uint64_t spilled = guard.end(loaded, model->load_pinned_bytes()); spilled != 0) {
+    // the guard takes off the shared system memory use it reads (Model::load_pinned_bytes). A kept Model was checked
+    // by the start that loaded it.
+    if (const std::uint64_t spilled = reused ? 0 : guard.end(loaded, model->load_pinned_bytes()); spilled != 0) {
         throw std::runtime_error(std::to_string(mib(spilled)) +
                                  " MiB of the dense weights were placed in shared system memory by the driver's "
                                  "sysmem fallback: free VRAM and start again (" + guard.readings(loaded) + ")");
@@ -1033,6 +1106,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4Instance>(std::move(model), options);
+    if (shelf_key) {
+        instance->shelf     = shelf;
+        instance->shelf_key = shelf_key;
+    }
     frontend.complete();
     // The VRAM checks above counted the prompt copies the plan predicted (LoadPlan::prompt_q8_bytes); a difference is
     // a planning defect, which this start reports rather than hides.
@@ -1323,10 +1400,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
     }
     summary.load_seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.weights_reused       = reused;
+    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds;
+    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes;
+    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes;
+    summary.peak_staging_bytes   = reused ? 0U : stats.peak_staging_bytes;
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};

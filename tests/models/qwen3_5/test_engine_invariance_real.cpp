@@ -1,3 +1,4 @@
+#include "real_family.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 
@@ -150,7 +151,7 @@ infernix::SpeculativeBackend backend_of(std::string_view name) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(invariance) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: set INFERNIX_TEST_ARTIFACT to an explicit Qwen3.5 artifact\n";

@@ -8,6 +8,8 @@
 //   B  on a new host (nothing kept: every record read): the same tokens; then a 4,000-token prompt moves the RAM tier.
 //   C  on the host with other options (two lanes, MTP 3): it keeps most of B's records and serves a request.
 //   D  on the host with A's options: it keeps most records, reads the rest, and gives A's tokens.
+//   E  on the host with D's options again: it takes D's model (LoadSummary::weights_reused; B, C and D, each after
+//      other weights, load theirs), sizes D's expert cache, and gives A's tokens.
 // Between Engines the host keeps their slots (EngineHost::kept_bytes), none while an Engine runs, and release() frees
 // them. Each start's time and the records it read and kept are printed. Skips (77) without the artifact.
 
@@ -89,14 +91,20 @@ Outputs run(infernix::Engine& engine, const Tokens& prompt) {
 
 struct Start {
     std::uint64_t read = 0, kept = 0;
+    bool reused         = false; // LoadSummary::weights_reused
+    bool offloaded      = false; // the start has an expert cache (offloaded experts)
+    std::uint32_t frames = 0;    // the expert cache's frames the start sized (0: resident experts)
 };
 
-Start report(const char* name, const infernix::Engine& engine) {
+Start report(const char* name, infernix::Engine& engine) {
     const infernix::LoadSummary load = engine.load_summary();
-    std::printf("  %s: started in %.1f s; expert records read %llu, kept %llu\n", name, load.load_seconds,
-                static_cast<unsigned long long>(load.expert_ram_records_read),
-                static_cast<unsigned long long>(load.expert_ram_records_kept));
-    return {load.expert_ram_records_read, load.expert_ram_records_kept};
+    const auto cache                 = engine.memory_summary().expert_cache;
+    const Start start{load.expert_ram_records_read, load.expert_ram_records_kept, load.weights_reused, cache.has_value(),
+                      cache ? static_cast<std::uint32_t>(cache->startup_frames) : 0U};
+    std::printf("  %s: started in %.1f s; weights %s; expert records read %llu, kept %llu; expert cache %u frames\n",
+                name, load.load_seconds, start.reused ? "kept by the host" : "loaded",
+                static_cast<unsigned long long>(start.read), static_cast<unsigned long long>(start.kept), start.frames);
+    return start;
 }
 
 } // namespace
@@ -132,6 +140,7 @@ INFERNIX_REAL_TEST(engine_host) {
             (void)engine.generate(engine.prepare_tokens(synthetic_tokens(4000, 22)), request(0.0F, 0, 8));
         }
         if (offloaded) { check(b.read > 0 && b.kept == 0, "B on a new host reads every record"); }
+        check(!b.reused, "B on a new host loads its weights");
         // Without a host the start's own pool (HostExpertTier::fill_pool) reads most records while their slots are
         // page-locked, and the tier keeps them: A reads as many records in its start as B does.
         const std::uint64_t a_total = fresh.read + fresh.kept;
@@ -146,13 +155,16 @@ INFERNIX_REAL_TEST(engine_host) {
             options.speculative.draft_tokens       = 3;
             infernix::Engine engine(std::move(options), host);
             const Start c = report("C (two lanes, MTP)", engine);
+            check(!c.reused, "C (other load options: MTP) loads its weights");
             check(!offloaded || 2 * c.kept > b.read, "C keeps most of B's records (" + std::to_string(c.kept) + " of " + std::to_string(b.read) + ")");
             const Tokens out = engine.generate(engine.prepare_tokens(prompt), request(0.0F, 0, 16)).generated_token_ids;
             check(out.size() == 16, "C serves a request");
         }
+        Start d;
         {
             infernix::Engine engine(base_options(artifact), host);
-            const Start d = report("D (A's options)", engine);
+            d = report("D (A's options)", engine);
+            check(!d.reused, "D (after C's weights) loads its weights");
             check(!offloaded || (2 * d.kept > b.read && d.read < d.kept),
                   "D keeps most records and reads fewer (" + std::to_string(d.kept) + " kept, " + std::to_string(d.read) + " read)");
             const Outputs got = run(engine, prompt);
@@ -161,6 +173,27 @@ INFERNIX_REAL_TEST(engine_host) {
                   "D's sampled tokens equal A's (" + first_difference(got.sampled, reference.sampled) + ")");
         }
         check(!offloaded || host.kept_bytes() > 0, "the host keeps D's slots");
+        {
+            infernix::Engine engine(base_options(artifact), host);
+            const Start e = report("E (D's options again)", engine);
+            check(e.reused, "E takes the model D left on the host");
+            // The start plans with the kept model's memory counted as free, so its RAM tier and expert cache are a
+            // fresh start's (D's): the same records, and the frames within the drift of two fresh starts of the same
+            // options (B and D) and 4 frames (about 10 MiB on Dense8) of the device's free memory between starts.
+            const auto apart          = [](std::uint32_t a, std::uint32_t b) { return a > b ? a - b : b - a; };
+            const std::uint32_t fresh = apart(b.frames, d.frames);
+            check(!d.offloaded || d.frames != 0, "D sized an expert cache (" + std::to_string(d.frames) + " frames)");
+            check(apart(e.frames, d.frames) <= fresh + 4,
+                  "E's expert cache has D's frames (" + std::to_string(e.frames) + " against " + std::to_string(d.frames) +
+                      "; B " + std::to_string(b.frames) + ")");
+            check(e.read + e.kept == d.read + d.kept, "E's RAM tier holds D's records (" +
+                                                          std::to_string(e.read + e.kept) + " against " +
+                                                          std::to_string(d.read + d.kept) + ")");
+            const Outputs got = run(engine, prompt);
+            check(got.greedy == reference.greedy, "E's greedy tokens equal A's (" + first_difference(got.greedy, reference.greedy) + ")");
+            check(got.sampled == reference.sampled,
+                  "E's sampled tokens equal A's (" + first_difference(got.sampled, reference.sampled) + ")");
+        }
         host.release();
         check(host.kept_bytes() == 0, "release() frees them");
     } catch (const std::exception& error) {

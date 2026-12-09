@@ -421,9 +421,7 @@ public:
             return;
         }
         if (architecture == models::Architecture::Qwen4) {
-            // A model another architecture's start kept on the host is freed before this start reads the device.
-            if (shelf) { shelf->release(); }
-            auto constructed  = runtime::construct_qwen4(options, device, nullptr, std::move(slot_pool));
+            auto constructed  = runtime::construct_qwen4(options, device, nullptr, std::move(slot_pool), shelf);
             options           = std::move(constructed.options);
             qwen4             = std::move(constructed.instance);
             load              = std::move(constructed.load);

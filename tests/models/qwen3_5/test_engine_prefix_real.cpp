@@ -1,3 +1,4 @@
+#include "real_family.h"
 #include "models/qwen3_5/proposal_head.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -1660,8 +1661,6 @@ int verify_loaded_product(const infernix::Engine& engine, bool graphs_prepared) 
     return 0;
 }
 
-} // namespace
-
 int exercise_artifact(const char* artifact) {
     {
         infernix::EngineOptions options            = engine_options(artifact);
@@ -1868,7 +1867,9 @@ int run_scenarios() {
     return result;
 }
 
-int main() {
+} // namespace
+
+INFERNIX_REAL_TEST(prefix) {
     // A scenario failure reports its reason instead of terminating the process.
     try {
         return run_scenarios();

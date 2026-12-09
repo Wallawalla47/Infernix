@@ -661,7 +661,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     std::optional<ModelKey> key;
     std::unique_ptr<models::inkling2::Model> kept;
     if (shelf && planned == nullptr) {
-        key  = model_key(models::Architecture::Inkling2Loop, options, load);
+        key  = model_key(models::Architecture::Inkling2Loop, options, load, reader);
         kept = shelf->take_inkling2(*key);
     }
     struct GiveBack {

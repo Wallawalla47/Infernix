@@ -6,6 +6,7 @@
 // A request the Program refuses to plan on the worker fails alone, and the Engine serves on.
 // Requires INFERNIX_TEST_ARTIFACT (an artifact with a DFlash2 drafter).
 
+#include "real_family.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -100,7 +101,7 @@ void check_run(const std::string& label, const Run& run) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(constraint) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_TEST_ARTIFACT is not set\n";

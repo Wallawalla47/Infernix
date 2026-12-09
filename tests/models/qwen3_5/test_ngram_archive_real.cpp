@@ -1,3 +1,6 @@
+#include "real_family.h"
+#include "models/engine_host.h"
+
 #include <infernix/engine.h>
 
 #include <algorithm>
@@ -90,7 +93,7 @@ struct Sink : infernix::OutputSink {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(ngram_archive) {
     const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
     if (!artifact || !*artifact) { return 77; }
     try {
@@ -132,7 +135,7 @@ int main(int argc, char** argv) {
         options.speculative.ngram_archive_bytes = 16ULL << 20;
         options.speculative.ngram_session_bytes = 4ULL << 20;
         options.fast_paths                      = !reproducible;
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         infernix::RequestOptions request;
         request.execution.requested_output_tokens    = 1024;
         request.execution.sampling.temperature       = 0.0f;

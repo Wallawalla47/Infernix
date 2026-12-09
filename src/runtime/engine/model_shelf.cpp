@@ -2,6 +2,7 @@
 
 #include "models/inkling2/model.h"
 #include "models/qwen3_5/model.h"
+#include "models/qwen4/model.h"
 
 #include <cuda_runtime.h>
 
@@ -38,16 +39,19 @@ void stamp(const std::filesystem::path& path, std::vector<FileStamp>& out) {
 
 } // namespace
 
-ModelKey model_key(models::Architecture architecture, const EngineOptions& options, const models::LoadOptions& load) {
+ModelKey model_key(models::Architecture architecture, const EngineOptions& options, const models::LoadOptions& load,
+                   const artifact::Reader& reader) {
     ModelKey key;
     key.architecture = architecture;
     key.device       = options.device;
-    stamp(options.artifact_path, key.files);
+    for (std::size_t file = 0; file < reader.directory().files.size(); ++file) { stamp(reader.file_path(file), key.files); }
     stamp(load.draft_model, key.files);
     stamp(load.loop_adapter, key.files);
-    key.load        = load;
-    key.load.lora.clear();
-    key.load.ablate.clear();
+    key.load = load;
+    if (architecture != models::Architecture::Qwen4) {
+        key.load.lora.clear();
+        key.load.ablate.clear();
+    }
     if (architecture == models::Architecture::Inkling2Loop && !load.speculative_enabled()) {
         key.load.purpose = EnginePurpose::Generation;
     }
@@ -76,6 +80,34 @@ std::unique_ptr<models::qwen3_5::Model> ModelShelf::take_qwen3_5(const ModelKey&
     return nullptr;
 }
 
+KeptMemory ModelShelf::peek_qwen4(const ModelKey& key) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (key_ && qwen4_) {
+        ModelKey kept       = *key_;
+        kept.load.stream_experts = key.load.stream_experts;
+        if (kept == key) {
+            const auto& stats = qwen4_->storage_stats();
+            KeptMemory memory;
+            memory.device_bytes = qwen4_->device_weight_bytes();
+            memory.host_bytes   = qwen4_->host_weight_bytes();
+            memory.pinned_bytes = stats.pinned_bytes + qwen4_->packed().host_bytes;
+            return memory;
+        }
+    }
+    release_locked();
+    return {};
+}
+
+std::unique_ptr<models::qwen4::Model> ModelShelf::take_qwen4(const ModelKey& key) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (key_ && *key_ == key && qwen4_) {
+        key_.reset();
+        return std::move(qwen4_);
+    }
+    release_locked();
+    return nullptr;
+}
+
 void ModelShelf::keep(ModelKey key, std::unique_ptr<models::inkling2::Model> model) noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
     release_locked();
@@ -92,6 +124,14 @@ void ModelShelf::keep(ModelKey key, std::unique_ptr<models::qwen3_5::Model> mode
     qwen3_5_ = std::move(model);
 }
 
+void ModelShelf::keep(ModelKey key, std::unique_ptr<models::qwen4::Model> model) noexcept {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    release_locked();
+    if (!model) { return; }
+    key_   = std::move(key);
+    qwen4_ = std::move(model);
+}
+
 void ModelShelf::release() noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
     release_locked();
@@ -101,6 +141,7 @@ void ModelShelf::release_locked() noexcept {
     if (key_) { (void)cudaSetDevice(key_->device); } // the weights are freed on their device
     inkling2_.reset();
     qwen3_5_.reset();
+    qwen4_.reset();
     key_.reset();
 }
 
@@ -108,6 +149,7 @@ std::uint64_t ModelShelf::kept_device_bytes() const noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (inkling2_) { return inkling2_->device_weight_bytes(); }
     if (qwen3_5_) { return qwen3_5_->storage_stats().device_capacity_bytes + qwen3_5_->draft_artifact_device_bytes(); }
+    if (qwen4_) { return qwen4_->device_weight_bytes(); }
     return 0;
 }
 

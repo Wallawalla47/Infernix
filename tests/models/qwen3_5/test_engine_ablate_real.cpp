@@ -34,6 +34,7 @@
 //
 //   INFERNIX_TEST_ARTIFACT=27b.ninfer infernix_qwen3_5_ablate_real_test dense mtp dflash2
 
+#include "real_family.h"
 #include "artifact/safetensors_writer.h"
 #include "models/resume_cold_probe.h"
 #include "real_test_artifact.h"
@@ -322,7 +323,7 @@ std::vector<float> forced_logprobs(infernix::Engine& engine, const std::vector<i
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(ablate) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         if (argc < 2) { throw std::invalid_argument("usage: infernix_qwen3_5_ablate_real_test dense|moe|offloaded [mtp|dflash|dflash2]..."); }

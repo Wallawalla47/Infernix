@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <algorithm>
@@ -65,7 +67,7 @@ infernix::PromptInput prompt(const std::string& source,
 }
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(ngram_stop_chat) {
     const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
     if (!artifact || !*artifact) { return 77; }
     try {
@@ -111,7 +113,7 @@ int main(int argc, char** argv) {
         options.speculative.proposal_head                       = infernix::ProposalHead::Optimized;
         options.context_cache.hybrid.device_snapshot_slots                = 1;
         options.context_cache.host_capacity_bytes = 1ULL << 30;
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         std::string source;
         for (unsigned i = 0; i < 20; ++i) {
             source += "def transform_" + std::to_string(i) +

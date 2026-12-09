@@ -1,6 +1,7 @@
 // Real-artifact scenarios for the hybrid prefix cache (docs/maintainer/hybrid-prefix-cache-spec.md
 // §13.3). Requires INFERNIX_TEST_ARTIFACT; INFERNIX_HYBRID_REAL_SCENARIO selects one scenario.
 
+#include "real_family.h"
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
 #include "runtime/contract/execution.h"
@@ -1755,8 +1756,6 @@ int exercise_nonfinite_withdraw(const char* artifact) {
     return failures;
 }
 
-} // namespace
-
 // Waits until the Engine has ended the next-turn pass started after `before` (run to its end,
 // yielded, skipped or dropped); false after a minute.
 bool await_next_turn(infernix::Engine& engine, const infernix::RuntimeStats& before) {
@@ -1975,7 +1974,9 @@ int exercise_next_turn_yield(infernix::Engine& engine, const std::string& name, 
     return failures;
 }
 
-int main() {
+} // namespace
+
+INFERNIX_REAL_TEST(hybrid_prefix) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";
