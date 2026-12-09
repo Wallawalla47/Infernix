@@ -170,6 +170,26 @@ void contracts(infernix::text::GrammarCompiler& compiler) {
     const bool admitted = accepts(compiler, shared, "\"ok\"") && !accepts(compiler, shared, "1");
     check(admitted && std::chrono::steady_clock::now() - started < std::chrono::seconds(10),
           "allOf branches sharing references expanded once per path");
+    // A part's own reference is on its target's path, not its allOf siblings': naming the same definition beside
+    // it (directly or through an alias) is a repeated conjunct, and only a reference reached from its own target is
+    // a cycle.
+    const Json number = {{"type", "integer"}, {"minimum", 2}};
+    for (const Json& root :
+         {Json{{"$ref", "#/$defs/n"}, {"allOf", Json::array({Json{{"$ref", "#/$defs/n"}}})}},
+          Json{{"$ref", "#/$defs/n"}, {"allOf", Json::array({Json{{"$ref", "#/$defs/alias"}}})}}}) {
+        Json document     = root;
+        document["$defs"] = {{"n", number}, {"alias", {{"$ref", "#/$defs/n"}}}};
+        const auto repeated = Constraint::json_schema(document.dump());
+        check(accepts(compiler, repeated, "3") && !accepts(compiler, repeated, "1"),
+              "a reference repeated beside itself in allOf was refused as a cycle");
+    }
+    const auto cyclic = Constraint::json_schema(
+        R"({"$defs":{"a":{"allOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"})");
+    bool refused = false;
+    try {
+        (void)accepts(compiler, cyclic, "1");
+    } catch (const infernix::RequestError&) { refused = true; }
+    check(refused, "a reference reached from its own target was not refused as a cycle");
 }
 } // namespace
 
