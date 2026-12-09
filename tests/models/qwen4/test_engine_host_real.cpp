@@ -92,14 +92,15 @@ Outputs run(infernix::Engine& engine, const Tokens& prompt) {
 struct Start {
     std::uint64_t read = 0, kept = 0;
     bool reused         = false; // LoadSummary::weights_reused
-    std::uint32_t frames = 0;    // the expert cache's frames after the start (0: resident experts)
+    bool offloaded      = false; // the start has an expert cache (offloaded experts)
+    std::uint32_t frames = 0;    // the expert cache's frames the start sized (0: resident experts)
 };
 
 Start report(const char* name, infernix::Engine& engine) {
     const infernix::LoadSummary load = engine.load_summary();
-    const auto cache                 = engine.runtime_stats().expert_cache;
-    const Start start{load.expert_ram_records_read, load.expert_ram_records_kept, load.weights_reused,
-                      cache ? cache->frames : 0U};
+    const auto cache                 = engine.memory_summary().expert_cache;
+    const Start start{load.expert_ram_records_read, load.expert_ram_records_kept, load.weights_reused, cache.has_value(),
+                      cache ? static_cast<std::uint32_t>(cache->startup_frames) : 0U};
     std::printf("  %s: started in %.1f s; weights %s; expert records read %llu, kept %llu; expert cache %u frames\n",
                 name, load.load_seconds, start.reused ? "kept by the host" : "loaded",
                 static_cast<unsigned long long>(start.read), static_cast<unsigned long long>(start.kept), start.frames);
@@ -181,6 +182,7 @@ INFERNIX_REAL_TEST(engine_host) {
             // options (B and D) and 4 frames (about 10 MiB on Dense8) of the device's free memory between starts.
             const auto apart          = [](std::uint32_t a, std::uint32_t b) { return a > b ? a - b : b - a; };
             const std::uint32_t fresh = apart(b.frames, d.frames);
+            check(!d.offloaded || d.frames != 0, "D sized an expert cache (" + std::to_string(d.frames) + " frames)");
             check(apart(e.frames, d.frames) <= fresh + 4,
                   "E's expert cache has D's frames (" + std::to_string(e.frames) + " against " + std::to_string(d.frames) +
                       "; B " + std::to_string(b.frames) + ")");

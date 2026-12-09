@@ -124,11 +124,18 @@ INFERNIX_REAL_TEST_REPEATABLE(dflash2) {
             const infernix::MemorySummary memory = engine.memory_summary();
             std::cout << "CUDA Graph memory " << memory.cuda_graph_measured_bytes << " of its allowance "
                       << memory.cuda_graph_allowance_bytes << " bytes\n";
-            require(memory.cuda_graph_measured_bytes != 0 &&
-                        memory.cuda_graph_measured_bytes <= memory.cuda_graph_allowance_bytes,
+            require(memory.cuda_graph_measured_bytes <= memory.cuda_graph_allowance_bytes,
                     ("CUDA Graph memory " + std::to_string(memory.cuda_graph_measured_bytes) +
                      " exceeds its allowance " + std::to_string(memory.cuda_graph_allowance_bytes))
                         .c_str());
+            // The measurement is what graph preparation newly takes from the device, so it includes the modules
+            // that the warm launches load. Only the process's first graph preparation is sure to take something:
+            // later Engines in a family group find the modules loaded and the driver's graph memory reserved,
+            // and may read 0.
+            static bool first_graphs = true;
+            require(!first_graphs || memory.cuda_graph_measured_bytes != 0,
+                    "the process's first CUDA Graph preparation measured no memory");
+            first_graphs = false;
         }
         const auto prompt = engine.tokenize_text("Count from one to twenty: one, two, three,");
         infernix::test::speculative_page_boundary(engine);
