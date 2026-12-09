@@ -1,9 +1,11 @@
+#include "real_family.h"
 #include "core/device.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/program/execution_context.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "runtime/engine/model_instance.h"
+#include "models/engine_host.h"
 
 #include <algorithm>
 #include <array>
@@ -112,6 +114,8 @@ void require_full_positions(qwen::detail::ProgramImpl& program, std::int32_t row
 }
 
 void run(const char* artifact, SpeculativeBackend backend) {
+    // The model an earlier case left on the host is freed first: this check loads its own beside no other.
+    infernix::test::engine_host().release();
     DeviceContext device;
     models::LoadOptions selected;
     selected.speculative   = backend;
@@ -253,7 +257,7 @@ void run(const char* artifact, SpeculativeBackend backend) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST(dflash_prefill) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";

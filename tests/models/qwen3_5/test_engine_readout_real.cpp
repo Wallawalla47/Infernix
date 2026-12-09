@@ -6,6 +6,7 @@
 // hidden), and cost nothing on requests that name no tokens.
 // Requires INFERNIX_TEST_ARTIFACT.
 
+#include "real_family.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -60,7 +61,7 @@ std::vector<infernix::TokenId> prompt_tokens(infernix::Engine& engine) {
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(readout) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_TEST_ARTIFACT is not set\n";

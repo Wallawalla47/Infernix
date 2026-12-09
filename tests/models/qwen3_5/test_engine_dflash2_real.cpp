@@ -1,3 +1,5 @@
+#include "real_family.h"
+#include "models/engine_host.h"
 #include "real_test_artifact.h"
 #include "infernix/engine.h"
 #include "speculative_page_boundary.h"
@@ -66,7 +68,7 @@ infernix::PromptInput media_prompt(infernix::MediaKind kind) {
 // supplies the actual weight representations. A tree table ("16" or "16,12,10", see
 // --draft-tree-nodes) runs every round family through DFlash2 tree verification; "auto" lets the
 // automatic widths choose.
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(dflash2) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: INFERNIX_TEST_ARTIFACT is not set\n";
@@ -115,18 +117,25 @@ int main(int argc, char** argv) {
         // fast paths; the exact route verifies fixed chains and resumes on the chunk grid.
         options.fast_path_candidates = {infernix::FastPath::AdaptiveSpeculation,
                                         infernix::FastPath::FreeCacheResume};
-        infernix::Engine engine(options);
+        infernix::Engine engine = infernix::test::start_engine(options);
         require(engine.memory_summary().kv_cache == options.kv_cache,
                 "Engine did not select the requested KV dtype");
         if (graph) {
             const infernix::MemorySummary memory = engine.memory_summary();
             std::cout << "CUDA Graph memory " << memory.cuda_graph_measured_bytes << " of its allowance "
                       << memory.cuda_graph_allowance_bytes << " bytes\n";
-            require(memory.cuda_graph_measured_bytes != 0 &&
-                        memory.cuda_graph_measured_bytes <= memory.cuda_graph_allowance_bytes,
+            require(memory.cuda_graph_measured_bytes <= memory.cuda_graph_allowance_bytes,
                     ("CUDA Graph memory " + std::to_string(memory.cuda_graph_measured_bytes) +
                      " exceeds its allowance " + std::to_string(memory.cuda_graph_allowance_bytes))
                         .c_str());
+            // The measurement is what graph preparation newly takes from the device, so it includes the modules
+            // that the warm launches load. Only the process's first graph preparation is sure to take something:
+            // later Engines in a family group find the modules loaded and the driver's graph memory reserved,
+            // and may read 0.
+            static bool first_graphs = true;
+            require(!first_graphs || memory.cuda_graph_measured_bytes != 0,
+                    "the process's first CUDA Graph preparation measured no memory");
+            first_graphs = false;
         }
         const auto prompt = engine.tokenize_text("Count from one to twenty: one, two, three,");
         infernix::test::speculative_page_boundary(engine);
@@ -287,4 +296,5 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         return 1;
     }
+    return 0;
 }

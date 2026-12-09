@@ -13,9 +13,21 @@
 namespace infernix::test {
 namespace {
 
-std::vector<std::pair<std::string_view, RealTestEntry>>& registry() {
-    static std::vector<std::pair<std::string_view, RealTestEntry>> tests;
+struct Member {
+    std::string_view name;
+    RealTestEntry entry = nullptr;
+    bool repeatable     = false; // INFERNIX_REAL_TEST_REPEATABLE
+};
+
+std::vector<Member>& registry() {
+    static std::vector<Member> tests;
     return tests;
+}
+
+const Member* find_member(std::string_view name) {
+    const auto found = std::find_if(registry().begin(), registry().end(),
+                                    [&](const Member& member) { return member.name == name; });
+    return found == registry().end() ? nullptr : &*found;
 }
 
 enum class Verdict { Passed, Skipped, Failed };
@@ -36,10 +48,8 @@ struct Case {
 };
 
 Verdict run_case(const Case& c) {
-    const std::string_view member = c.argv.front();
-    const auto found = std::find_if(registry().begin(), registry().end(),
-                                    [&](const auto& entry) { return entry.first == member; });
-    if (found == registry().end()) {
+    const Member* found = find_member(c.argv.front());
+    if (found == nullptr) {
         std::printf("FAIL: no case %s in this executable (--list names them)\n", c.label.c_str());
         return Verdict::Failed;
     }
@@ -49,7 +59,7 @@ Verdict run_case(const Case& c) {
     // A case's throw (a refused option, a CUDA error) is a failure with its message, not a silent abort, and the cases
     // after it still run.
     try {
-        code = found->second(static_cast<int>(argv.size() - 1), argv.data());
+        code = found->entry(static_cast<int>(argv.size() - 1), argv.data());
     } catch (const std::exception& error) {
         std::printf("FAIL: %s: %s\n", c.label.c_str(), error.what());
         code = 1;
@@ -64,15 +74,15 @@ Verdict run_case(const Case& c) {
 
 } // namespace
 
-RealTestRegistration::RealTestRegistration(const char* name, RealTestEntry entry) {
-    registry().emplace_back(name, entry);
+RealTestRegistration::RealTestRegistration(const char* name, RealTestEntry entry, bool repeatable) {
+    registry().push_back(Member{name, entry, repeatable});
 }
 
 int run_real_cases(int argc, char** argv) {
     auto& tests = registry();
-    std::sort(tests.begin(), tests.end());
+    std::sort(tests.begin(), tests.end(), [](const Member& a, const Member& b) { return a.name < b.name; });
     if (argc >= 2 && std::strcmp(argv[1], "--list") == 0) {
-        for (const auto& [name, entry] : tests) { std::printf("%s\n", std::string(name).c_str()); }
+        for (const Member& member : tests) { std::printf("%s\n", std::string(member.name).c_str()); }
         return 0;
     }
     // Split "<member> [arguments...] [+ <member> [arguments...]]..." into cases.
@@ -92,8 +102,11 @@ int run_real_cases(int argc, char** argv) {
                      argc > 0 ? argv[0] : "real test family");
         return 2;
     }
-    // A member runs at most once a process: its file-scope state (counters, probed options) is set for one run.
+    // A member runs at most once a process: its file-scope state (counters, probed options) is set for one run. A
+    // repeatable member keeps none.
     for (std::size_t i = 0; i < cases.size(); ++i) {
+        const Member* member = find_member(cases[i].argv.front());
+        if (member != nullptr && member->repeatable) { continue; }
         for (std::size_t j = 0; j < i; ++j) {
             if (std::strcmp(cases[i].argv.front(), cases[j].argv.front()) == 0) {
                 std::fprintf(stderr, "FAIL: %s runs twice in one process (%s, %s)\n", cases[i].argv.front(),

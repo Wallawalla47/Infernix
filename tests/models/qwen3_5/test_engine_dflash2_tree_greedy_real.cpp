@@ -1,3 +1,4 @@
+#include "real_family.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 #include "kv_cache_storage.h"
@@ -67,7 +68,7 @@ infernix::RequestOptions greedy(std::uint32_t outputs) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(dflash2_tree_greedy) {
     // DFlash's drafter lives in the MoE artifact (the 35B-A3B), the others in the dense one.
     const bool dflash    = argc > 5 && std::string(argv[5]) == "dflash";
     const char* artifact = infernix::test::real_test_artifact(dflash ? infernix::test::kMoeArtifactVariable

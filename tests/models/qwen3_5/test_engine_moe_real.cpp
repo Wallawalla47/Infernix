@@ -1,3 +1,4 @@
+#include "real_family.h"
 #include "models/qwen3_5/proposal_head.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "infernix/engine.h"
@@ -343,7 +344,7 @@ int exercise_maximum_configuration(const char* artifact) {
 
 // `offloaded` runs the 122B-A10B's entry (INFERNIX_TEST_OFFLOADED_ARTIFACT); without it the resident MoE
 // artifact's (INFERNIX_TEST_MOE_ARTIFACT, the 35B-A3B).
-int main(int argc, char** argv) {
+INFERNIX_REAL_TEST_REPEATABLE(moe) {
     const bool offloaded = argc > 1 && std::string(argv[1]) == "offloaded";
     const char* artifact = infernix::test::real_test_artifact(offloaded ? infernix::test::kOffloadedArtifactVariable
                                                                         : infernix::test::kMoeArtifactVariable);

@@ -6,6 +6,7 @@
 //    difference) give the same tokens alone, concurrently in another order, with another prefill chunk
 //    and resumed from the prefix cache.
 
+#include "real_family.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
 
@@ -146,7 +147,7 @@ void diagnose(const char* artifact, const std::vector<infernix::TokenId>& prompt
 
 } // namespace
 
-int main() {
+INFERNIX_REAL_TEST(lossless_generation) {
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_TEST_ARTIFACT is not set\n";
