@@ -260,7 +260,8 @@ infernix_add_real_case(infernix_qwen4_prefix_cache_real_test
   LIBRARIES infernix_engine)
 
 # A continuation resumed after speculative decoding against a cold run, MTP and DFlash2 (INFERNIX_QWEN4_DFLASH2),
-# on the reproducible route (bit-identical) and the default route (a teacher-forced log-probability bound).
+# on the reproducible route (bit-identical) and the default route (the resumed continuation no further from the
+# lossless route's exact model than the cold one, within max(1.5 x, 0.05)).
 # The DFlash2 case is an entry of its own (as in every test here that has one): it skips without
 # INFERNIX_QWEN4_DFLASH2, and inside the MTP entry that skip read as a pass.
 infernix_add_real_case(infernix_qwen4_resume_cold_real_test
