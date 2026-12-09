@@ -1,4 +1,4 @@
-// --dynamic-ablation on Qwen4-35B-A3B (docs/ablate.md#dynamic-ablation; design §15A.2), on the reproducible route
+// --dynamic-ablation on Qwen4-35B-A3B and Qwen3.8-Flash-Next (docs/ablate.md#dynamic-ablation; design §15A.2), on the reproducible route
 // (fast paths off), against the same artifact without --ablate and with the sidecar always on. The test writes its own
 // sidecar: a unit direction cut from both lanes of every layer (alpha 4), and a gate (three layers, unit rows) whose
 // thresholds split by form: thinking off -1e30 (every templated thinking-off request is cut), thinking on +1e30 (none
@@ -18,7 +18,7 @@
 //   returns at its last user message's end (ScoreOptions::hidden_states_at_last_user_end), with the gate's rows and
 //   weights.
 //
-// Skips (77) without INFERNIX_QWEN4_ARTIFACT or when the artifact is not Qwen4-35B-A3B; INFERNIX_QWEN4_KV names the KV
+// Skips (77) without INFERNIX_QWEN4_ARTIFACT or when the artifact is neither Qwen4-35B-A3B nor Flash-Next; INFERNIX_QWEN4_KV names the KV
 // format (default int8).
 //
 //   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_dynamic_ablation_real_test
@@ -52,12 +52,13 @@
 
 namespace {
 
-constexpr std::uint32_t kLayers     = 40;
-constexpr std::uint32_t kHidden     = 2048;
+// The artifact's shape (main, from its architecture): the 35B's 40 layers of 2,048, Flash-Next's 48 of 2,560.
+std::uint32_t kLayers               = 40;
+std::uint32_t kHidden               = 2048;
 constexpr std::uint32_t kMaxContext = 8192;
 constexpr std::uint32_t kChunk      = 512; // several prompt calls a prompt: turn ends in different calls
 constexpr std::uint32_t kDecode     = 24;
-const std::vector<std::uint32_t> kGateLayers{8, 20, 39};
+std::vector<std::uint32_t> kGateLayers{8, 20, 39};
 const std::vector<double> kGateWeights{0.75, -1.5, 2.0};
 
 int failures = 0;
@@ -297,10 +298,16 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         return 77;
     }
     try {
-        if (infernix::Engine::plan(engine_options(artifact, {}, false, 1)).architecture != "Qwen4MoeForCausalLM") {
-            std::printf("SKIP: --dynamic-ablation's real test runs on Qwen4-35B-A3B\n");
+        const std::string architecture = infernix::Engine::plan(engine_options(artifact, {}, false, 1)).architecture;
+        if (architecture == "Qwen4ExpForCausalLM") {
+            kLayers     = 48;
+            kHidden     = 2560;
+            kGateLayers = {8, 24, 47};
+        } else if (architecture != "Qwen4MoeForCausalLM") {
+            std::printf("SKIP: --dynamic-ablation's real test runs on Qwen4-35B-A3B and Qwen3.8-Flash-Next\n");
             return 77;
         }
+        std::printf("artifact: %s, %u layers of %u\n", architecture.c_str(), kLayers, kHidden);
         const std::filesystem::path sidecar = write_sidecar();
         {
             // Refusals before anything loads: a sidecar without a gate, and the lossless route.
