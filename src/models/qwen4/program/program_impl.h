@@ -4177,6 +4177,7 @@ private:
         if (residency_->elastic()) {
             control_.emplace(demand, ExpertResidency::kChunkBytes, now.local_usage, residency_->pool_bytes(),
                              options_.vram_grow_delay_seconds);
+            control_->set_frame_sizing([this](std::uint32_t frames) { return residency_->bytes_for_frames(frames); });
         }
         frames_now_     = residency_->frames();
         pool_now_       = residency_->pool_bytes();
@@ -4923,10 +4924,12 @@ public:
         }
         if (!control_) { return; }
         const std::lock_guard<std::mutex> lock(vram_mutex_);
-        const auto d = control_->decide(monitor_->latest(), pool_now_, frames_now_, vram_seconds(), idle);
-        if (d.frames == frames_now_) { return; }
+        const VramSnapshot reading = monitor_->latest();
+        const auto d               = control_->decide(reading, pool_now_, frames_now_, vram_seconds(), idle);
+        if (!d.grow && !d.shrink) { return; } // a grow may keep the count: an uneven pool evened at more bytes
         const std::uint32_t before = frames_now_;
         const auto resized         = residency_->resize(d.frames, device_.stream, *vram_, growth_limit());
+        if (resized.spilled != 0) { control_->note_spill(reading, pool_now_); }
         frames_now_                = resized.frames;
         pool_now_                  = residency_->pool_bytes();
         const VramSnapshot after   = monitor_->refresh();

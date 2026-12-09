@@ -8358,7 +8358,14 @@ change at merge time.
   RT9) shrinks at once when free memory is below half the headroom or usage exceeds the OS budget,
   to one chunk below the sizing function's target; grows once the target has stayed two chunks
   above the pool for 30 s, by at most four chunks per round boundary while requests run and to the
-  target when idle. The reserve is the sizing reserve less this process's usage growth other than
+  target when idle. It sizes in the pools' exact bytes (`ExpertResidency::bytes_for_frames`: each
+  pool's even share at its own pitch, whole chunks), so the target is the most frames whose pools
+  fit the room and an unevenly mapped pool counts as the frames its bytes hold evenly (GitHub #92).
+  A grow whose chunk spilled holds the target at the pool's bytes until the room the readings give
+  rises two chunks above the reading it was decided against, so the same spill is not offered again
+  at every boundary and the KV pool sees no spare in the meantime. A grow raises the pools through
+  even levels together (`grow_pools`, at most a chunk a level for the widest pool), so a grow that
+  stops leaves them even. The reserve is the sizing reserve less this process's usage growth other than
   the pool's (DXGI usage counts CUDA, RM0a). The D3DKMT `Demoted` trigger is not used: on this
   driver free memory is the budget less usage, so budget pressure already shows as low free
   memory.
