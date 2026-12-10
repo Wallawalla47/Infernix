@@ -1960,6 +1960,25 @@ All decided 2026-12-04.
 | A persistent decode megakernel as the first implementation | L17: Infernix's prototype lost in the model; it comes after the per-kernel route, measured |
 | Taking the 4-stream residual as the DFlash2 tap (E2's reading) | the drafter's `fc.weight` is [2,048, 10,240]: five 2,048-wide taps |
 
+**Speed experiments rejected during the 2026-12-04..07 campaign.** Recorded from the campaign log
+(`.local/qwen4-35b/OPT_PLAN.md`), RTX 5090. Read this list before proposing a variant.
+
+| Experiment | Result |
+|---|---|
+| q8-dual-int8: group scale applied by an IMAD exponent add on the integer pipe | rejected twice: T1 (12-05) +0.7-1.6 % slower; EX1 on the TMA ring (12-06) slower at every shape. IMAD shares the FMA-heavy pipe beside the MMAs |
+| q8-dual-int8: ping-pong warpgroups turned by named barriers | at [12288,2048] × 4,096: chained limbs 924-930 µs, separate limbs 1,001, against the route's 825-841. `mma.sync` is synchronous, so the turns serialize the MMA phases |
+| q8-dual-int8: 8-bit form through the accumulator bias (magic float) on both limbs | slower than I2F on the two-limb form; kept for the 8-bit form only (`b19b3981b`) |
+| A 640-thread CTA at `setmaxnreg` 120/24 | deadlocked: the allocation waits for registers the producers never release. There is now a static assert on the budget |
+| Q8 GDN input projection schedule variants 2/3 | 21 µs against 19.04 µs (variants 0/1) |
+| Expert gate/up as a PDL dependent | +0.4-0.6 % slower |
+| BF16 prompt experts on a 64×128 3-stage 2-CTA shape | +19 % slower (1,904 against 1,594 µs) |
+| MA1: unordered FP32 atomic routed-expert sum (NInfer's form) against MC1's exact combine fold | net +28-37 µs a layer slower |
+| A gather of the routed rows in the wide A4-residual expert kernels | rejected after two designs:<br>- bulk copies: +12-29 % slower (same hashes, 64 small copies a stage)<br>- 16-byte `cp.async` producer copies: still slower |
+| A 2:4-sparse third A4 term | rejected after a ptxas probe: the sparse block-scaled MMA takes at most one scale per 32 K, and the NVFP4 weights carry one per 16 |
+| Three A4 terms under `--a8-activations` (a8r3) | −6.04 % against two terms |
+| Four-over-six scales for the two-term route | would cut the error by 10-16 % (simulated; ceiling 21 %): not worth four encoders and requalification |
+| A launch-time FP8 repack of the dense weights under A4 | estimated +5-11 % prefill for ~1.2-1.4 GB of VRAM and 3.7× the weight error; the owner chose the exact levers (`d77afeccb`) |
+
 ## 22. Qwen4-27B: deferred
 
 All 27B work waits until the model is released (owner, 2026-12-04). What carries over then:

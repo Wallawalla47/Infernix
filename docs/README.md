@@ -65,6 +65,7 @@ other references own narrower contracts:
 | [Hybrid prefix cache](maintainer/hybrid-prefix-cache-spec.md) | the prefix cache: block tree, sparse state snapshots, tap placement, Host slab tier, eviction and automatic configuration |
 | [Paged KV context store](maintainer/paged-kv-cache.md) | typed pools, pages, replicas, address spaces, reservations and consumer views |
 | [ReplaySSM GDN](maintainer/replayssm-gdn.md) | raw transition records and faithful commitment of the verified state prefix |
+| [Model bring-up playbook](maintainer/model-bring-up-playbook.md) | the phased, gated order for adding the next model with full features and optimised kernels from the start: the complete inventory of features, routes and optimisations Infernix runs on Qwen4-35B-A3B as the default scope, intake, per-op targets from byte floors and a reference-engine profile, a one-sitting precision and envelope decision register, the shape census, Ops at target, the whole-model profile gate; lessons from the Qwen4-35B and Inkling 2 bring-ups |
 | [Op development](maintainer/op-development.md) | semantic boundaries, source ownership, numerical qualification and performance evidence |
 | [Model-level numerical quality](maintainer/model-quality.md) | rounding noise at model scale, the lossless-route reference, Infernix-versus-NInfer prefill and decode results, Flash-Next NVFP4 against Unsloth UD-Q4_K_XL |
 | [Basalt port assessment](maintainer/basalt-port-assessment.md) | which mechanisms of Basalt (a Strata fork for Flash-Next) are adopted, candidates, parked or rejected, and why |
