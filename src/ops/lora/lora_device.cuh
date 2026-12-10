@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 
 namespace infernix::ops::detail {
@@ -407,13 +408,69 @@ __device__ __forceinline__ float lora_warp_row_tokens_staged(const P& p, int row
     return mine;
 }
 
+// B's rows alone staged (lora_stage_warp_b into it, before the PDL wait), U's columns read where they lie (the shrink's
+// output, still in L2): for a kernel whose shared memory cannot hold a stage of U's columns for every warp.
+template <int Rows, int MaxRank = kLoraNarrowRank>
+struct LoraWarpStageB {
+    static constexpr int kStride = 2 * MaxRank + 16;
+    alignas(16) unsigned char b[Rows][kStride];
+};
+
+template <int Rows, class P, int MaxRank>
+__device__ __forceinline__ void lora_stage_warp_b(const P& p, const int (&rows)[Rows], LoraWarpStageB<Rows, MaxRank>& stage) {
+    static_assert(MaxRank == P::kMaxRank, "the stage is sized for the addend's class");
+    const int lane = threadIdx.x & 31, pieces = p.rank >> 3, stride = 2 * p.rank + 16;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        if (lane < pieces && rows[r] >= 0) {
+            cp_async<16>(&stage.b[0][0] + r * stride + lane * 16, lora_b_row(p, rows[r]).at(lane * 8));
+        }
+    }
+    cp_commit();
+}
+
+// The warp's addend (as lora_warp_rows_with describes) on B's rows staged in `stage` and U's columns in global memory
+// (columns token0 .. token0 + Tokens - 1 of the call; >= live: none). Waits for the warp's copies. Warp-wide.
+template <int Rows, int Tokens, class P, int MaxRank>
+__device__ __forceinline__ void lora_warp_rows_b_staged(const P& p, const int (&rows)[Rows], int token0, int live,
+                                                        float (&add)[Rows][Tokens], bool (&has)[Rows],
+                                                        const LoraWarpStageB<Rows, MaxRank>& stage) {
+    static_assert(MaxRank == P::kMaxRank, "the stage is sized for the addend's class");
+    cp_wait<0>();
+    __syncwarp();
+    const int q = threadIdx.x & 3, stride = 2 * p.rank + 16;
+    lora_warp_rows_with<Rows, Tokens>(
+        p, rows, token0, live, add, has,
+        [&](int s, int local_lo, int local_hi, int, int, int token_g, float (&c)[4]) {
+            const unsigned char* b_lo = &stage.b[0][0] + (local_lo < 0 ? 0 : local_lo) * stride;
+            const unsigned char* b_hi = &stage.b[0][0] + (local_hi < 0 ? 0 : local_hi) * stride;
+            const __nv_bfloat16* u_col =
+                p.u + static_cast<std::int64_t>(token_g < 0 ? 0 : token_g) * p.u_rows + p.offset_of(s);
+            c[0] = c[1] = c[2] = c[3] = 0.0F;
+            for (int k = 0; k < p.rank; k += 16) {
+                const int at      = (k + 2 * q) * 2;
+                const unsigned a0 = local_lo < 0 ? 0U : *reinterpret_cast<const unsigned*>(b_lo + at);
+                const unsigned a1 = local_hi < 0 ? 0U : *reinterpret_cast<const unsigned*>(b_hi + at);
+                const unsigned a2 = local_lo < 0 ? 0U : *reinterpret_cast<const unsigned*>(b_lo + at + 16);
+                const unsigned a3 = local_hi < 0 ? 0U : *reinterpret_cast<const unsigned*>(b_hi + at + 16);
+                const unsigned b0 = token_g < 0 ? 0U : lora_load_pair(u_col + k + 2 * q);
+                const unsigned b1 = token_g < 0 ? 0U : lora_load_pair(u_col + k + 2 * q + 8);
+                mma_bf16(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
+            }
+        });
+}
+
 // Row orientation tile: acc[MM][MN][4] are MMA C fragments whose rows are weight rows row_of(mm, i) (i in 0..15) and
 // whose columns are tokens token_of(mn, j) (j in 0..7; < 0 past the call). Each element must already hold the
 // kernel's scaled value; the canonical term is added to the elements of adapted rows. Rows 0-7 and 8-15 of a fragment
 // may lie in different segments (paired gate/up rows); each 8-row half lies in one. Warp-wide.
-template <int MM, int MN, class P, class RowOf, class TokenOf>
-__device__ __forceinline__ void lora_add_rows_tile(const P& p, float (&acc)[MM][MN][4], RowOf row_of,
-                                                   TokenOf token_of) {
+//
+// The chains run in lora_rows_tile_chains, which hands each fragment's products to emit(mm, mn, use_lo, use_hi, c,
+// scale) (use_lo: elements 0 and 1 take c * scale, use_hi: elements 2 and 3); lora_add_rows_tile adds them in place,
+// lora_rows_tile_terms keeps them for an add after the kernel's main loop (lora_add_rows_tile_terms): the same chains
+// and products, so the same bits.
+template <int MM, int MN, class P, class RowOf, class TokenOf, class Emit>
+__device__ __forceinline__ void lora_rows_tile_chains(const P& p, RowOf row_of, TokenOf token_of, Emit&& emit) {
     constexpr int kLoraMaxSteps = kLoraSteps<P>;
     const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
     const int steps = p.rank >> 4;
@@ -484,14 +541,109 @@ __device__ __forceinline__ void lora_add_rows_tile(const P& p, float (&acc)[MM][
                         mma_bf16(c[0], c[1], c[2], c[3], a[ks][0], a[ks][1], a[ks][2], a[ks][3], b0, b1);
                     }
                 }
-                if (use_lo) {
-                    acc[mm][mn][0] = __fadd_rn(acc[mm][mn][0], __fmul_rn(c[0], scale));
-                    acc[mm][mn][1] = __fadd_rn(acc[mm][mn][1], __fmul_rn(c[1], scale));
-                }
-                if (use_hi) {
-                    acc[mm][mn][2] = __fadd_rn(acc[mm][mn][2], __fmul_rn(c[2], scale));
-                    acc[mm][mn][3] = __fadd_rn(acc[mm][mn][3], __fmul_rn(c[3], scale));
-                }
+                emit(mm, mn, use_lo, use_hi, c, scale);
+            }
+        }
+    }
+}
+
+template <int MM, int MN, class P, class RowOf, class TokenOf>
+__device__ __forceinline__ void lora_add_rows_tile(const P& p, float (&acc)[MM][MN][4], RowOf row_of,
+                                                   TokenOf token_of) {
+    lora_rows_tile_chains<MM, MN>(p, row_of, token_of,
+                                  [&](int mm, int mn, bool use_lo, bool use_hi, const float (&c)[4], float scale) {
+                                      if (use_lo) {
+                                          acc[mm][mn][0] = __fadd_rn(acc[mm][mn][0], __fmul_rn(c[0], scale));
+                                          acc[mm][mn][1] = __fadd_rn(acc[mm][mn][1], __fmul_rn(c[1], scale));
+                                      }
+                                      if (use_hi) {
+                                          acc[mm][mn][2] = __fadd_rn(acc[mm][mn][2], __fmul_rn(c[2], scale));
+                                          acc[mm][mn][3] = __fadd_rn(acc[mm][mn][3], __fmul_rn(c[3], scale));
+                                      }
+                                  });
+}
+
+// lora_add_rows_tile's terms, computed ahead of the values they add to (a kernel's main loop between): `term` holds
+// each adapted element's fl32(c * scale), lo[mm] / hi[mm] whether rows 0-7 / 8-15 of fragment row block mm are adapted.
+// The chains need U complete (after the kernel's wait for its producer). Warp-wide.
+template <int MM, int MN>
+struct LoraRowsTileTerms {
+    float term[MM][MN][4];
+    bool lo[MM];
+    bool hi[MM];
+};
+
+template <int MM, int MN, class P, class RowOf, class TokenOf>
+__device__ __forceinline__ void lora_rows_tile_terms(const P& p, LoraRowsTileTerms<MM, MN>& t, RowOf row_of,
+                                                     TokenOf token_of) {
+#pragma unroll
+    for (int mm = 0; mm < MM; ++mm) {
+        t.lo[mm] = false;
+        t.hi[mm] = false;
+#pragma unroll
+        for (int mn = 0; mn < MN; ++mn) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) { t.term[mm][mn][e] = 0.0F; }
+        }
+    }
+    lora_rows_tile_chains<MM, MN>(p, row_of, token_of,
+                                  [&](int mm, int mn, bool use_lo, bool use_hi, const float (&c)[4], float scale) {
+                                      if (use_lo) {
+                                          t.lo[mm]          = true;
+                                          t.term[mm][mn][0] = __fmul_rn(c[0], scale);
+                                          t.term[mm][mn][1] = __fmul_rn(c[1], scale);
+                                      }
+                                      if (use_hi) {
+                                          t.hi[mm]          = true;
+                                          t.term[mm][mn][2] = __fmul_rn(c[2], scale);
+                                          t.term[mm][mn][3] = __fmul_rn(c[3], scale);
+                                      }
+                                  });
+}
+
+// The BF16 value an FP32 one rounds to, as FP32.
+__device__ __forceinline__ float lora_bf16_value(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+// PEFT's term after the projection's rounding (include/infernix/ops/lora_term_add.h) on a row-orientation tile, for an
+// epilogue whose first step rounds each value to BF16 (LoraRoundedEpilogue): each element of an adapted row becomes
+// fl32(bf16(v)) + fl32(c * scale), whose BF16 rounding is lora_term_add's output on the projection's stored y, bit for
+// bit (lora_rows_tile_chains' chain is lora_term_add's: the same operands, k-steps and order). Rows and tokens as
+// lora_add_rows_tile takes them. Warp-wide.
+template <int MM, int MN, class P, class RowOf, class TokenOf>
+__device__ __forceinline__ void lora_add_rows_tile_rounded(const P& p, float (&acc)[MM][MN][4], RowOf row_of,
+                                                           TokenOf token_of) {
+    static_assert(!kLoraSplit<P>, "one rounding a term: a two-part B is two terms after the rounding");
+    lora_rows_tile_chains<MM, MN>(p, row_of, token_of,
+                                  [&](int mm, int mn, bool use_lo, bool use_hi, const float (&c)[4], float scale) {
+                                      if (use_lo) {
+                                          acc[mm][mn][0] =
+                                              __fadd_rn(lora_bf16_value(acc[mm][mn][0]), __fmul_rn(c[0], scale));
+                                          acc[mm][mn][1] =
+                                              __fadd_rn(lora_bf16_value(acc[mm][mn][1]), __fmul_rn(c[1], scale));
+                                      }
+                                      if (use_hi) {
+                                          acc[mm][mn][2] =
+                                              __fadd_rn(lora_bf16_value(acc[mm][mn][2]), __fmul_rn(c[2], scale));
+                                          acc[mm][mn][3] =
+                                              __fadd_rn(lora_bf16_value(acc[mm][mn][3]), __fmul_rn(c[3], scale));
+                                      }
+                                  });
+}
+
+// Adds lora_rows_tile_terms' terms: lora_add_rows_tile's result.
+template <int MM, int MN>
+__device__ __forceinline__ void lora_add_rows_tile_terms(const LoraRowsTileTerms<MM, MN>& t, float (&acc)[MM][MN][4]) {
+#pragma unroll
+    for (int mm = 0; mm < MM; ++mm) {
+#pragma unroll
+        for (int mn = 0; mn < MN; ++mn) {
+            if (t.lo[mm]) {
+                acc[mm][mn][0] = __fadd_rn(acc[mm][mn][0], t.term[mm][mn][0]);
+                acc[mm][mn][1] = __fadd_rn(acc[mm][mn][1], t.term[mm][mn][1]);
+            }
+            if (t.hi[mm]) {
+                acc[mm][mn][2] = __fadd_rn(acc[mm][mn][2], t.term[mm][mn][2]);
+                acc[mm][mn][3] = __fadd_rn(acc[mm][mn][3], t.term[mm][mn][3]);
             }
         }
     }
@@ -1328,9 +1480,11 @@ __device__ __forceinline__ void lora_add_tokens_tile_staged(const P& p, float (&
 // (token_of >= 0) becomes the inner epilogue's FP32 result of that expression, the no-adapter kernel's arithmetic,
 // and the term is added to it; lora_store_rows_tile then stores the tile. With B = 0 the output is the no-adapter
 // kernel's bits. Warp-wide (the term's MMA chains).
+// `terms`: the tile's terms computed ahead (lora_rows_tile_terms), in place of the chains here.
 template <int MM, int MN, class Epilogue, class RowOf, class TokenOf, class Value>
 __device__ __forceinline__ void lora_finish_rows_tile(const Epilogue& epilogue, float (&acc)[MM][MN][4], RowOf row_of,
-                                                      TokenOf token_of, Value value) {
+                                                      TokenOf token_of, Value value,
+                                                      const LoraRowsTileTerms<MM, MN>* terms = nullptr) {
     const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
 #pragma unroll
     for (int mm = 0; mm < MM; ++mm) {
@@ -1348,7 +1502,11 @@ __device__ __forceinline__ void lora_finish_rows_tile(const Epilogue& epilogue, 
             }
         }
     }
-    lora_add_rows_tile<MM, MN>(epilogue.lora, acc, row_of, token_of);
+    if (terms != nullptr) {
+        lora_add_rows_tile_terms(*terms, acc);
+    } else {
+        lora_add_rows_tile<MM, MN>(epilogue.lora, acc, row_of, token_of);
+    }
 }
 
 // Stores a tile lora_finish_rows_tile finished: each element of a live column at its row and token.
@@ -1412,6 +1570,23 @@ __device__ __forceinline__ void lora_prefetch_warp(const P& p, const int (&rows)
     }
 }
 
+// L2 prefetch, by `threads` threads from `thread`, of the B rows row_of(i) for i < count that lie in adapted segments
+// (every line of a row): B is immutable, so a kernel may issue this before its PDL wait.
+template <class P, class RowOf>
+__device__ __forceinline__ void lora_prefetch_b_rows(const P& p, int count, RowOf row_of, int thread, int threads) {
+    constexpr int kLineValues = 64; // 128-byte lines of BF16
+    const int lines           = (p.rank + kLineValues - 1) / kLineValues;
+    for (int i = thread; i < count * lines; i += threads) {
+        const int row = row_of(i / lines), at = (i % lines) * kLineValues;
+        if (p.offset_of(p.segment_of(row)) < 0) { continue; }
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(lora_b_row(p, row).at(at)));
+        if constexpr (kLoraSplit<P>) {
+            // b2's row starts a line of its own.
+            if (at == 0) { asm volatile("prefetch.global.L2 [%0];" ::"l"(lora_b_row(p, row).at(p.split))); }
+        }
+    }
+}
+
 // L2 prefetch, by `threads` threads from `thread`, of the B rows row_of(i) for i < count and of U's columns
 // [token0, token0 + tokens): a tile kernel's term, issued before its main loop.
 template <class P, class RowOf>
@@ -1453,6 +1628,34 @@ struct LoraEpilogueSplit : Inner {
     LoraDeviceAddendSplit lora;
 };
 
+// A prompt call's adapter form (lora_term_add's arithmetic, after the projection's rounding): the inner epilogue
+// unchanged, whose first step must round each value to BF16 (the identity's store, the GDN convolution's tile), plus
+// the term, which the kernel adds to the accumulators with lora_add_rows_tile_rounded before the inner epilogue runs.
+// `P`: LoraDeviceAddend or LoraDeviceAddendWide (a narrow and a wide adapter's instances).
+template <class Inner, class P>
+struct LoraRoundedEpilogue : Inner {
+    P lora_rounded;
+};
+
+template <class E>
+inline constexpr bool kLoraRoundedEpilogue = false;
+template <class Inner, class P>
+inline constexpr bool kLoraRoundedEpilogue<LoraRoundedEpilogue<Inner, P>> = true;
+
+// Calls launch(addend) with the device form of `lora` (narrow or wide; a two-part B is refused) for a
+// LoraRoundedEpilogue.
+template <class Launch>
+void with_lora_rounded_term(const LoraAddend& lora, Launch&& launch) {
+    if (lora_split(lora)) {
+        throw std::invalid_argument("LoRA after the rounding: a two-part B is two terms (one each)");
+    }
+    if (lora_narrow(lora)) {
+        launch(lora_device_addend<LoraDeviceAddend>(lora));
+    } else {
+        launch(lora_device_addend<LoraDeviceAddendWide>(lora));
+    }
+}
+
 template <class E>
 inline constexpr bool kLoraEpilogue = false;
 template <class Inner>
@@ -1490,6 +1693,19 @@ constexpr int lora_launch_min_blocks(int threads, int blocks) {
     return !kLoraEpilogue<Epilogue>                       ? blocks
            : kLoraStageRank<Epilogue> > kLoraNarrowRank ? lora_min_blocks(threads, blocks, 16)
                                                           : lora_min_blocks(threads, blocks);
+}
+
+// Calls launch(epilogue) with the adapter form of `inner` for the rank's class (adapter-only launchers: no
+// no-adapter instance is instantiated).
+template <class Inner, class Launch>
+void with_lora_adapter_epilogue(const LoraAddend& lora, const Inner& inner, Launch&& launch) {
+    if (lora_split(lora)) {
+        launch(LoraEpilogueSplit<Inner>{inner, lora_device_addend<LoraDeviceAddendSplit>(lora)});
+    } else if (lora_narrow(lora)) {
+        launch(LoraEpilogue<Inner>{inner, lora_device_addend<LoraDeviceAddend>(lora)});
+    } else {
+        launch(LoraEpilogueWide<Inner>{inner, lora_device_addend<LoraDeviceAddendWide>(lora)});
+    }
 }
 
 // Calls launch(epilogue) with `inner`, or with its adapter form of the rank's class when `lora` is given.

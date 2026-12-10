@@ -137,24 +137,46 @@ void binds_every_projection() {
                 described.find("in_proj_qkv x2") != std::string::npos &&
                 described.find("rank 3-16") != std::string::npos,
             "the description: " + described);
-    // The fast routes: each site (the modules that read one input) as its stacked A [modules x R, in] and each module's
-    // B [out rounded up to 16, R] in BF16, R the site's largest rank padded to 16. The lossless route: each module's A
-    // as three BF16 planes [rank padded to 4, 3 in] (ranks 3 and 6 pad to 4 and 8) and B [out, padded rank] in FP32.
-    const std::vector<std::vector<std::size_t>> sites = {
-        {14},         // layer 0: in_proj_qkv
-        {0, 1, 2, 3}, // layer 1: in_proj_qkv, z, a and b read the layer's input
-        {4},          // out_proj
-        {5, 6, 7, 8}, // layer 3: q_proj, k_proj, v_proj and index_qk_proj
-        {9},          // o_proj
-        {10, 11},     // the shared expert's gate_proj and up_proj
-        {13},         // shared_expert_gate (added in the router)
-        {12}};        // the shared expert's down_proj
+    // The fast routes: each site (the modules that read one input) as its stacked A [modules x R, in] and, for each
+    // parent projection a module of it adapts, B [the parent's rows, R] in BF16 (its modules' rows in order, each
+    // rounded up to 16, zero where the adapter leaves a module out), R the site's largest rank padded to 16. The
+    // lossless route: each module's A as three BF16 planes [rank padded to 4, 3 in] (ranks 3 and 6 pad to 4 and 8) and
+    // B [out, padded rank] in FP32.
+    struct Part {
+        int module;         // -1: left out
+        std::uint64_t rows; // 0: the module's out rounded up to 16
+    };
+    using Parent = std::vector<Part>;
+    // The geometry's parents are 16 rows a module: in_proj_qkv's 8 channels, z's 4, a's and b's 2, q_proj's 8,
+    // k_proj's and v_proj's 2, index_qk_proj's 6, the shared expert's 4 a half.
+    const std::vector<std::vector<Parent>> sites = {
+        {{{14, 16}, {-1, 16}}},                // layer 0: in_proj_qkv (its parent: z's rows too)
+        {{{0, 16}, {1, 16}}, {{2, 16}, {3, 16}}}, // layer 1: in_proj_qkv and z, a and b: the layer's input
+        {{{4, 0}}},                            // out_proj
+        {{{5, 16}, {6, 16}, {7, 16}, {8, 16}}}, // layer 3: q_proj, k_proj, v_proj and index_qk_proj
+        {{{9, 0}}},                            // o_proj
+        {{{10, 16}, {11, 16}}, {{13, 0}}},     // the shared expert's gate_proj and up_proj, and shared_expert_gate
+        {{{12, 0}}}};                          // the shared expert's down_proj
     std::uint64_t fast = 0, lossless = 0;
-    for (const std::vector<std::size_t>& site : sites) {
-        std::uint64_t R = 0;
-        for (const std::size_t i : site) { R = std::max<std::uint64_t>(R, (modules[i].rank + 15) / 16 * 16); }
-        fast += aligned(site.size() * R * modules[site.front()].in * 2);
-        for (const std::size_t i : site) { fast += aligned((modules[i].out + 15) / 16 * 16 * R * 2); }
+    for (const std::vector<Parent>& site : sites) {
+        std::uint64_t R = 0, count = 0, in = 0;
+        for (const Parent& parent : site) {
+            for (const Part& part : parent) {
+                if (part.module < 0) { continue; }
+                const Module& m = modules[static_cast<std::size_t>(part.module)];
+                R               = std::max<std::uint64_t>(R, (m.rank + 15) / 16 * 16);
+                in              = m.in;
+                ++count;
+            }
+        }
+        fast += aligned(count * R * in * 2);
+        for (const Parent& parent : site) {
+            std::uint64_t rows = 0;
+            for (const Part& part : parent) {
+                rows += part.rows != 0 ? part.rows : (modules[static_cast<std::size_t>(part.module)].out + 15) / 16 * 16;
+            }
+            fast += aligned(rows * R * 2);
+        }
     }
     for (const Module& m : modules) {
         const std::uint64_t r = (m.rank + 3) / 4 * 4;
@@ -165,8 +187,10 @@ void binds_every_projection() {
     const std::vector<LoraSiteLayout> layout = b.site_layout();
     require(layout.size() == sites.size() && layout[1].kind == LoraSiteKind::GdnInput && layout[1].modules.size() == 4 &&
                 layout[3].kind == LoraSiteKind::AttentionInput && layout[3].modules.size() == 4 &&
-                layout[5].kind == LoraSiteKind::SharedInput && layout[6].kind == LoraSiteKind::SharedScore &&
-                layout[7].kind == LoraSiteKind::SharedDown && layout[3].rank == 16,
+                layout[5].kind == LoraSiteKind::SharedInput && layout[5].modules.size() == 3 &&
+                layout[6].kind == LoraSiteKind::SharedDown && layout[3].rank == 16 &&
+                layout[1].parent_rows == std::vector<std::uint32_t>{0, 16, 0, 16} &&
+                layout[5].parent_rows == std::vector<std::uint32_t>{0, 16, 0},
             "the sites");
     text.lossless             = true;
     const LoraBinding exact   = bind_lora(dir.path, text);

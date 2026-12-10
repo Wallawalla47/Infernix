@@ -157,37 +157,66 @@ Every route takes an adapter: the default, `--a8-activations`, `--reproducible` 
 
 How it is computed:
 
-- PEFT's arithmetic: the term is added **after** the projection's own rounding, `y = bf16(fl32(y) + fl32(c s))`; the
-  shared expert's score is FP32 and takes `fl32(y + fl32(c s))`. The factors are BF16 (each value rounded to nearest
-  from the adapter's; an adapter stored in BF16 keeps its values), as on the other models' default routes. The modules
-  that read one input form a site, their `A` stacked: `U = bf16(A x)` once for the site in the canonical sum of the
+- Prompt calls compute PEFT's arithmetic: the term is added **after** the projection's own rounding,
+  `y = bf16(fl32(y) + fl32(c s))`; the shared expert's score is FP32 and takes `fl32(y + fl32(c s))`. The factors are
+  BF16 (each value rounded to nearest from the adapter's; an adapter stored in BF16 keeps its values), as on the
+  other models' default routes. The modules that read one input form a site, their `A` stacked: `U = bf16(A x)` once
+  for the site in the canonical sum of the
   [Qwen3.5 path](#how-it-is-computed) (`ops::lora_shrink`), then `c = B U` on the tensor cores and the add for up to
   eight of its outputs in one launch (`ops::lora_term_add`, Inkling 2's term Op), each module's rank padded with zeros
   to the site's (a multiple of 16). The sites: the GDN input's four modules, the attention input's four (`q_proj`'s
   `A` once for its query and gate rows, `index_qk_proj`'s once for its two parts), the mixer's output, the shared
-  expert's gate and up, its score (added in the router) and its down.
+  expert's gate, up and score (one input, one shrink; the score's term added in the router) and its down.
+- Decode and verification calls (up to 16 columns) on Dense8's 8-bit (Q8) projections take the term **in the
+  projection's epilogue, before its rounding**: `y = bf16(fl32(p + fl32(c s)))`, `p` the projection's FP32 sum, the
+  same `c` (the canonical `B U` chain) and one rounding instead of PEFT's two. The sites: the Gated DeltaNet input's
+  q/k/v and z rows, `out_proj` and `o_proj`, the shared expert's gate and up (in the fused SwiGLU's column-invariant
+  route: each FP32 sum takes its term, then SiLU(gate) up with gate and up never rounded, as that route computes
+  them without an adapter), its down, and the score row of the router's FP32 projection. Each of these kernels
+  streams its first weights and prefetches its rows of `B` before it waits for its input, so the term costs little
+  beyond `U`'s own shrink. A decode call so differs from PEFT's arithmetic by at most one BF16 rounding of `y` where
+  PEFT rounds twice; the prompt calls, the attention input (q/k/v and the indexer), the control rows (`a`, `b`), and
+  the FP8 and NVFP4 artifacts' projections keep PEFT's order above.
+- Dense8's prompt calls take that term **in the projection's epilogue, after its rounding**, at sites of rank up to
+  64, where the projection runs on `q8-dual-int8`'s two-limb route (the default prompt route) or, for the shared
+  expert's down from 2,048 columns, on the staging ring (a wider site's prompt calls run the projection and
+  `lora_term_add`, measured faster there: the epilogue cost 2.0 % of prefill at rank 96 and 3.5 % at 128, and saved
+  1.9 % at rank 32 and 0.6 % at 64): each output's FP32 sum is rounded to BF16, takes `fl32(c s)` and is rounded again,
+  `lora_term_add`'s arithmetic on the same `c`, so the bits are the composed route's without its pass that reads and
+  rewrites `y`. The sites: the Gated DeltaNet input's q/k/v and z rows (inside its fused projection and convolution,
+  which so keeps running under an adapter; on the plain projection when a loop checkpoint's nonzero input updates
+  keep that composed), `out_proj` and `o_proj`, the shared expert's gate and up, and its down. The attention input
+  (a BF16 parent on Dense8's default route), the control rows, the down below 2,048 columns, the one-limb prompt route
+  (`--a8-activations`, `--expert-a4-activations`) and the FP8 and NVFP4 artifacts add the term after the projection
+  (`lora_term_add`).
 - The projections are the kernels the model runs without an adapter. Where a fused producer would skip the BF16
-  output the term adds to, an adapted site runs composed instead: the Gated DeltaNet input's fused projection and
-  convolution (decode's `gdn-conv-fused`, the 8-bit prompt route's), the encoded inputs of `out_proj` and `o_proj`,
-  the 8-bit shared expert's encoded down input when `down_proj` is adapted, the shared expert's early fork in decode
-  when `shared_expert_gate` is, and its fused gate/up SwiGLU (`linear_swiglu`, which reads its FP32 accumulators)
-  when `gate_proj` or `up_proj` is: gate and up are then rounded to BF16, take their terms and go through the SwiGLU,
-  as PEFT computes them. Without `--lora` nothing changes. With a zero `B` the reproducible and lossless routes give
-  the unadapted model's bits, except that an adapted `gate_proj` or `up_proj` moves the reproducible route's by that
-  rounding (a zero adapter of every module moved Dense8's log-probabilities by 0.077 a token on average over 1,500
-  tokens of WikiText, where the route itself stays 0.099 from the lossless route; without those two it kept their
-  bits, 2026-12-09).
-- The reproducible route stays deterministic and request-invariant: a column's `U` and term do not depend on the
-  call's width or the column's place in it (both Ops' fixed sums), and a decode or verification call's composed gate/up
-  projection (of up to 16 columns) takes the problem's column-invariant schedule, as the fused SwiGLU's route is (Q8's
-  own gate/up routes change arithmetic between 4 and 5 columns); a prompt call's projections follow its width, as the
-  route's other prompt arithmetic does (one request a call, on its prefill grid). A prefill group runs each prompt's
-  adapted mixers on its own columns, as alone. Its bits under an adapter changed on 2026-12-09, when the terms moved
-  from FP32 factors to these BF16 sites.
+  output a prompt call's term adds to and does not take the term itself, an adapted site runs composed instead: the
+  Gated DeltaNet input's fused projection and convolution in decode (`gdn-conv-fused`) and on the one-limb prompt
+  route, the encoded inputs of `out_proj` and `o_proj`, the 8-bit shared expert's encoded down input when `down_proj`
+  is adapted, the shared expert's early fork in a call whose last layer reads trimmed routes when `shared_expert_gate`
+  is, and in prompt calls (and on the FP8 and NVFP4 artifacts) its fused gate/up SwiGLU (`linear_swiglu`, which reads
+  its FP32 accumulators) when `gate_proj` or `up_proj` is: gate and up are then rounded to BF16, take their terms and
+  go through the SwiGLU, as PEFT computes them. Without `--lora`
+  nothing changes. With a zero `B` the reproducible and lossless routes give the unadapted model's bits (a decode
+  call's epilogue adds an exact zero before the rounding), except that an adapted `gate_proj` or `up_proj` moves the
+  reproducible route's prompt calls, and so what follows them, by that rounding (a zero adapter of every module moved
+  Dense8's log-probabilities by 0.077 a token on average over 1,500 tokens of WikiText, where the route itself stays
+  0.099 from the lossless route; without those two it kept their bits, 2026-12-09).
+- The reproducible route stays deterministic and request-invariant: a column's `U` and prompt-call term do not depend
+  on the call's width or the column's place in it (both Ops' fixed sums), and a decode or verification call's
+  epilogue terms keep a column's bits at every width of 1 to 8 columns, the widths of the route's calls that hold
+  several requests (a plain decode round's one column a request; a verification call holds one request). Q8's
+  `out_proj` / `o_proj` adapter reduces K over 16 warps at 1-8 columns and over 8 from 9, as its plain route does, so
+  9-16-column calls (one request's verification) take another sum. A prompt call's projections follow its width, as
+  the route's other prompt arithmetic does (one request a call, on its prefill grid). A prefill group runs each
+  prompt's adapted mixers on its own columns, as alone. Its bits under an adapter changed on 2026-12-09, when the
+  terms moved from FP32 factors to these BF16 sites, and again on 2026-12-10, when Dense8's decode terms moved into the
+  epilogues and the adapter's terms moved before a loop visit's updates (below).
 - `--lossless` computes PEFT's arithmetic exactly: `A` as its three exact BF16 parts, `B` in FP32, `u = A x` and
   `B u` each an exact sum rounded once to FP32, the scaled term added and rounded back (`ops::lossless_lora_*`).
 - With `--loop-adapter` every visit of a stored layer (each pass of a core layer) takes that layer's adapter terms
-  after the loop's own update of the same projection (the loop's FP32 low-rank ops, unchanged).
+  before the loop's own update of the same projection (the loop's FP32 low-rank ops, unchanged), so a decode call's
+  term can ride in the projection's epilogue (after the loop's update until 2026-12-10).
 
 Accuracy. A route's rounding moves the model's discrete choices (its routed experts, the indexer's blocks, its
 sharpest attention keys), and an adapter changes which tokens sit near those choices, so the routes' distance from the
@@ -211,21 +240,28 @@ implementation's effect correlates at 0.64 with the lossless route's, the fast r
 Memory: the factors take `2 r (in + out)` bytes per module (`r` its site's rank padded to 16, `out` rounded up to 16;
 on `--lossless` `6 r in + 4 r out`, `r` its rank padded to 4), allocated beside the weights before the KV and the
 expert cache are sized and counted in `vram.adapter_bytes`. An adapter of every module on the 40 layers takes 44 MiB
-at rank 16, 175 MiB at rank 64 (110 MiB at rank 16 on `--lossless`). Speed: each adapted site adds two launches (its
-shrink and its terms) and the composed routes above. Against the same artifact without an adapter (zero adapters,
-RTX 5090, `infernix_bench -pg 2048,128 -r 3`, INT8 KV, no drafting, 2026-12-09; C=8 is output tokens a second of
-wall-clock time):
+at rank 16, 175 MiB at rank 64 (110 MiB at rank 16 on `--lossless`). Speed: each adapted site adds its shrink, and a
+term launch where its projection does not take the term (above). Against the same artifact without an adapter (zero
+adapters, RTX 5090, `infernix_bench -pg 2048,128 -r 3`, INT8 KV, no drafting, mean of two rounds, 2026-12-10; C=8 is
+output tokens a second of wall-clock time, whose rounds spread up to 2 %):
 
 | Adapter | Dense8 C=1 prefill | C=1 decode | C=8 output |
 |---|---|---|---|
-| every module, rank 16 | -7.6 % | -14.7 % | -8.8 % |
-| every module, rank 32 | -8.2 % | -14.9 % | -9.2 % |
-| every module, rank 128 | -13.6 % | -17.3 % | -12.8 % |
-| every module but `shared_expert_gate` and `index_qk_proj`, rank 32 | -7.0 % | -8.4 % | not measured |
+| every module, rank 16 | -4.7 % | -4.9 % | -5.1 % |
+| every module, rank 32 | -5.9 % | -5.7 % | -5.7 % |
+| every module, rank 128 | -13.4 % | -10.3 % | -10.5 % |
+| every module but `shared_expert_gate` and `index_qk_proj`, rank 32 | -5.1 % | -3.8 % | -6.5 % |
 
-On the FP8 artifact with its experts offloaded (C=1, every module at rank 32) the cost is -3.1 % in prefill and -3.8 %
-in decode. The 35B's loaded model holds the adapter's binding,
-as it holds an `--ablate` sidecar's: an Engine started again with another adapter (or none) rereads the weights.
+On 2026-12-09, before the epilogue terms, the same rows cost -7.6 / -14.7 / -8.8 %, -8.2 / -14.9 / -9.2 %,
+-13.6 / -17.3 / -12.8 % and -7.0 / -8.4 % (C=8 not measured). What decode still pays is the shrinks: an experiment build
+that skipped them (`U` read as zeros) decoded at the speed without an adapter with the last row's adapter. With the
+Looped Qwen4-35B-A3B loop adapter, whose three passes run 72 layer visits a token against 40, the loop alone costs
+-46.0 % in prefill and -44.4 % in decode at C=1; the last row's adapter with the loop, the refusal-cut sidecar and
+`--dynamic-ablation` costs -4.9 % in prefill and -3.7 % in decode against the loop alone (-48.7 % and -46.5 % against
+none of them). On the FP8 artifact with its experts offloaded (C=1, every module at rank 32, 2026-12-09; its
+projections keep the composed term) the cost is -3.1 % in prefill and -3.8 % in decode. The 35B's loaded model holds
+the adapter's binding, as it holds an `--ablate` sidecar's: an Engine started again with another adapter (or none)
+rereads the weights.
 
 ## Inkling 2
 

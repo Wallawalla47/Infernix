@@ -1214,6 +1214,13 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                "loop adapter " + loop->source.string() + ": " + loop->describe() + "; " +
                    std::to_string((loop->device_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM");
     }
+    if (const auto* lora = instance->model->lora()) {
+        report(options, DiagnosticLevel::Info,
+               "LoRA adapter " + lora->source().string() + ": " + lora->describe() + "; " +
+                   std::to_string((instance->parameters.lora_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM" +
+                   (instance->model->loop() != nullptr ? "; on every visit of its layers, before the loop's updates"
+                                                       : ""));
+    }
     // The chat template's tokens that open and end a user message, and <tool_response>, which marks Flash-Next's tool
     // results (rendered as user messages; models/ablate/turns.h): --dynamic-ablation's gate reads the user messages'
     // ends, and causal scoring offers the hidden states there (ScoreOptions::hidden_states_at_last_user_end).

@@ -40,4 +40,15 @@ void launch_q8_a16_stream_linear(const Tensor& x, const Weight& weight, Tensor& 
                                    LinearIdentityEpilogue{}, stream);
 }
 
+// The adapter instance of launch_q8_a16_stream_linear (a Q8LoraLaunch): the same arithmetic, the term added last.
+template <class Schedule>
+void launch_q8_a16_stream_lora(const Tensor& x, const Weight& weight, Tensor& out, const LoraAddend& lora,
+                               cudaStream_t stream) {
+    with_lora_adapter_epilogue(lora, LinearIdentityEpilogue{}, [&](auto epilogue) {
+        launch_q8_a16_stream<Schedule>(q8_linear_operands(x, weight),
+                                       LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]}, epilogue,
+                                       stream);
+    });
+}
+
 } // namespace infernix::ops::detail

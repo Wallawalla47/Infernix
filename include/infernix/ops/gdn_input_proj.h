@@ -53,9 +53,12 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
  * projected value p becomes fl32(p + fl32(c * s)) before its BF16 store or the convolution reads it (the canonical
  * addend), the term's rows in the single parent's q/k/value/z order [16384 rows] (the two-parent form takes them as
  * the q/k parent's 4096 rows, then the value/z parent's 12288). U covers the call's columns (W * B for the batched
- * forms). NVFP4 and row-scaled FP8 [16384,5120] parents and the two-parent Q4/Q5 form
- * (gdn_input_proj_lora_supported); every other parent throws std::invalid_argument with a term. Every policy and T of
- * the projection takes the term on its own route, so a zero B gives the no-term call's bits. The snapshot and record
+ * forms). NVFP4 and row-scaled FP8 [16384,5120] parents, Qwen4-35B-A3B's Q8 [12288,2048] parent and the two-parent
+ * Q4/Q5 form (gdn_input_proj_lora_supported); every other parent throws std::invalid_argument with a term. Every
+ * policy and T of the projection takes the term on its own route, so a zero B gives the no-term call's bits, except
+ * the Q8 [12288,2048] parent, whose term runs its column-invariant route's adapter instances under every policy (a zero
+ * B gives the A16ColumnInvariant call's bits; the model adapts its decode and verification calls, which take that
+ * policy). The snapshot and record
  * forms with a term run the materialized projection at every B and W, the projection Op with the term and the same
  * policy over the call's W * B columns, then the convolution over its BF16 values (their capacity queries take
  * `lora`); widths whose no-term call runs a fused projection and convolution (which convolves the FP32 projected
@@ -66,7 +69,7 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
                     const LoraAddend* lora = nullptr);
 
 // Whether a single parent takes a LoRA term in every form above (NVFP4 and row-scaled FP8 [16384,5120], either row
-// word); the two-parent Q4/Q5 form always does.
+// word, and Q8 [12288,2048]); the two-parent Q4/Q5 form always does.
 [[nodiscard]] bool gdn_input_proj_lora_supported(QType parent_qtype, std::int32_t parent_rows,
                                                  std::int32_t input_rows) noexcept;
 
@@ -145,6 +148,19 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
                     cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 
 /**
+ * The Q8_G32_FP16 RowSplit [12288,2048] parent (Qwen4-35B-A3B) on q8-dual-int8's two limbs (its prompt calls'
+ * route) with a LoRA term of the parent's rows after the projection's BF16 rounding: the bits of gdn_input_proj under
+ * A16Only and the same routes, then lora_term_add on its qkv and z (linear_lora_rounded's arithmetic,
+ * include/infernix/ops/linear.h), without the term's pass over them. One adapter's term (a one-part B); the workspace
+ * gdn_input_proj_workspace_capacity_bytes gives under A16Only. `_supported` says where it is registered.
+ */
+[[nodiscard]] bool gdn_input_proj_lora_rounded_supported(QType parent_qtype, std::int32_t parent_rows,
+                                                         std::int32_t input_rows, LinearRoutes routes) noexcept;
+void gdn_input_proj_lora_rounded(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
+                                 WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes,
+                                 const LoraAddend& lora);
+
+/**
  * Op: gdn_input_proj_conv_prefill
  *
  * The q8-dual-int8 / a8-activations projection of the Q8_G32_FP16 RowSplit [12288,2048] parent
@@ -156,10 +172,18 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
  * with its SiLU, and the new state), without writing qkv. Operands, outputs and the live workspace must not
  * overlap, except for the state alias. T is at most gdn_input_proj_conv_prefill's launch limit (8,388,480);
  * `_supported` is false and the workspace query throws std::invalid_argument where the problem is not admitted.
+ *
+ * `lora` (where `_lora_supported`: q8-dual-int8's two limbs): a LoRA term of the parent's 12,288 rows added after the
+ * projection's BF16 rounding (lora_term_add's arithmetic, include/infernix/ops/lora_term_add.h) and before the
+ * convolution reads it: the bits of gdn_input_proj, lora_term_add on its qkv and z, then causal_conv1d_silu_split.
+ * One adapter's term (a one-part B); the same workspace.
  */
 [[nodiscard]] bool gdn_input_proj_conv_prefill_supported(QType parent_qtype, std::int32_t parent_rows,
                                                          std::int32_t input_rows, std::int32_t tokens,
                                                          LinearRoutes routes) noexcept;
+[[nodiscard]] bool gdn_input_proj_conv_prefill_lora_supported(QType parent_qtype, std::int32_t parent_rows,
+                                                              std::int32_t input_rows, std::int32_t tokens,
+                                                              LinearRoutes routes) noexcept;
 
 [[nodiscard]] std::size_t gdn_input_proj_conv_prefill_workspace_capacity_bytes(
     QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows, std::int32_t max_tokens,
@@ -169,7 +193,7 @@ void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_
                                  const Tensor& conv_weight, const Tensor& conv_state_in,
                                  Tensor& conv_state_out, Tensor& query, Tensor& key, Tensor& value,
                                  Tensor& z, LinearRoutes routes, WorkspaceArena& workspace,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream, const LoraAddend* lora = nullptr);
 
 /**
  * Returns the transient capacity required by the registered two-parent Q4/Q5 or single-parent Q8

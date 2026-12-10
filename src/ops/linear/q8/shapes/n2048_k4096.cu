@@ -37,4 +37,17 @@ Q8Launch select_q8_n2048_k4096(std::int32_t tokens) {
     return launch_q8_a16_wide_t128;
 }
 
+// The same routes' adapter instances (the sliced-K schedules up to 128 columns; none past them).
+Q8LoraLaunch select_q8_lora_n2048_k4096(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_sliced_lora<Geometry, 4, C4>;
+    if (tokens <= 8) return launch_q8_a16_sliced_lora<Geometry, 8, C8>;
+    if (tokens <= 32) return launch_q8_a16_sliced_lora<Geometry, 0, q8_instances::SlicedR16T16W8S2>;
+    if (tokens <= 40) return launch_q8_a16_sliced_lora<Geometry, 40, C40>;
+    if (tokens <= 48) return launch_q8_a16_sliced_lora<Geometry, 48, C48>;
+    if (tokens <= 56) return launch_q8_a16_sliced_lora<Geometry, 56, C56>;
+    if (tokens <= 64) return launch_q8_a16_sliced_lora<Geometry, 64, C64>;
+    if (tokens <= 128) return launch_q8_a16_sliced_lora<Geometry, 0, q8_instances::SlicedR16T16W8S2>;
+    return nullptr;
+}
+
 } // namespace infernix::ops::detail

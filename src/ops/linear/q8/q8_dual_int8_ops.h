@@ -7,6 +7,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/lora.h"
 #include "ops/linear/qsa_group.h"
 
 #include <cuda_runtime.h>
@@ -40,14 +41,23 @@ namespace infernix::ops::detail {
 void q8_dual_int8_linear(const Tensor& x, const Weight& weight, Tensor& out, int limbs, WorkspaceArena& workspace,
                          cudaStream_t stream);
 
+// q8_dual_int8_linear then a LoRA term after its BF16 rounding (lora_term_add's bits on that output, in the GEMM's
+// epilogue: include/infernix/ops/linear.h, linear_lora_rounded) where q8_dual_int8_lora_rounded_admits: two limbs and
+// rows a multiple of 128 (the ring's whole row tiles). `lora`: a one-part B (validated by the caller).
+[[nodiscard]] bool q8_dual_int8_lora_rounded_admits(std::int32_t rows, std::int32_t k, std::int32_t padded_k,
+                                                    int limbs) noexcept;
+void q8_dual_int8_linear_lora_rounded(const Tensor& x, const Weight& weight, Tensor& out, int limbs,
+                                      const LoraAddend& lora, WorkspaceArena& workspace, cudaStream_t stream);
+
 // The same GEMM over activations a producer already encoded (q8_dual_int8_encode.cuh's planes of `tokens` columns of the
 // weight's padded K at `planes`, 256-byte aligned; include/infernix/ops/q8_encode.h): no encoding launch, no workspace.
 void q8_dual_int8_linear_encoded(const void* planes, std::int32_t tokens, const Weight& weight, Tensor& out, int limbs,
                                  cudaStream_t stream);
 
-// The Q8 [12288,2048] GDN projection (rows [0, 8192) to qkv, [8192, 12288) to z) through the route.
+// The Q8 [12288,2048] GDN projection (rows [0, 8192) to qkv, [8192, 12288) to z) through the route. `lora_rounded`: a
+// term of the parent's rows after the rounding, as q8_dual_int8_linear_lora_rounded's (two limbs).
 void q8_dual_int8_gdn_input(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, int limbs,
-                            WorkspaceArena& workspace, cudaStream_t stream);
+                            WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora_rounded = nullptr);
 
 // The Q8 [9856,2048] QSA group projection (Qwen4-35B-A3B; kQsaGroupRows9856's six segments, ops/linear/qsa_group.h)
 // through the route, each segment [rows, T] contiguous BF16.

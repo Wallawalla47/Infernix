@@ -632,7 +632,8 @@ add_test(NAME infernix_offloaded_moe_layer_idle_test COMMAND ${infernix_offloade
 set_tests_properties(infernix_offloaded_moe_layer_idle_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
 # LoRA (include/infernix/ops/lora.h): the MMA element assumption the canonical arithmetic rests on; the shrink against
-# its oracle and its canonical bits; every adapted Op's term on zero base weights at the 27B shapes and routes; and
+# its oracle and its canonical bits; every adapted Op's term on zero base weights at the 27B shapes and routes and at
+# Qwen4-35B-A3B's Dense8 decode instances (GDN input, output, shared gate/up and down, the router's score row); and
 # A16ColumnInvariant column bits with the term.
 infernix_add_family_op_test(infernix_lora_mma_position_test FAMILY lora
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_mma_position.cu"

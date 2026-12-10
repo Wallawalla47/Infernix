@@ -628,16 +628,43 @@ private:
     };
     template <class A>
     void low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
-    // A --lora site's terms (PEFT's: added after the projection's rounding): U = A x of the site's stacked A
-    // (ops::lora_shrink over all of x's columns), then each target's s B U added into its destination (BF16, or the
-    // shared expert's FP32 score) by ops::lora_term_add, one launch per output type. A column's bits do not depend on
-    // the call's width or its place in it.
+    // A --lora site's terms where the projection took none in its epilogue (added after the projection's rounding):
+    // U = A x of the site's stacked A (lora_shrink_site), then lora_add_terms. A column's bits do not depend on the
+    // call's width or its place in it.
     template <class A>
     void lora_terms(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s);
-    // The low-rank updates the current layer's projections take, in the order they add: the loop visit's (updates_),
-    // then the --lora adapter's (`lora`, the mixer's or MoE's parameters'); either may be null.
+    // The --lora site of the targets' fast-route modules (LowRankUpdate::site), or null where none is one.
+    [[nodiscard]] static const LoraSite* lora_site_of(std::span<const LowRankTarget> targets);
+    // A --lora site's U = A x (ops::lora_shrink over all of x's columns, BF16 [site rows, T]) in `a`'s current scope.
+    template <class A>
+    Tensor lora_shrink_site(A& a, const Tensor& x, const LoraSite& site, cudaStream_t s);
+    // Each target's s B U over `u` (lora_shrink_site's) added into its destination (BF16, or the shared expert's FP32
+    // score) by ops::lora_term_add, one launch per output type and eight targets.
+    static void lora_add_terms(const Tensor& u, const LoraSite& site, std::span<const LowRankTarget> targets,
+                               cudaStream_t s);
+    // One module part of an adapted parent projection: its update (none: rows the adapter leaves alone) and its rows.
+    struct LoraPart {
+        const std::optional<LowRankUpdate>* update;
+        std::int32_t rows;
+    };
+    // The term (ops::LoraAddend: the projection adds it in its epilogue, before its BF16 rounding) of a parent made of
+    // `parts` in row order over `u` (lora_shrink_site's): a segment a part, adjacent parts of one U range and scale
+    // merged; B from the parent's first row (a parent's B holds all of its rows: LoraSiteLayout). None when no part is
+    // a fast-route module or the parts need more than the addend's four segments.
+    [[nodiscard]] static std::optional<ops::LoraAddend> lora_parent(const Tensor& u, std::span<const LoraPart> parts);
+    // An output projection (out_proj, o_proj, the shared expert's down) of x into y with its updates: a --lora
+    // module's term in the projection's epilogue on a decode or verification call (at most kInvariantCallColumns
+    // columns) where linear() has an adapter instance for it (linear_lora_supported), else after the projection
+    // (lora_terms); then a loop visit's update (low_rank). Either update may be null or empty.
+    template <class A>
+    void project_output(A& a, const Tensor& x, const LinearParameters& p, Tensor& y,
+                        const std::optional<LowRankUpdate>* lora, const std::optional<LowRankUpdate>* loop,
+                        cudaStream_t s);
+    // The low-rank updates the current layer's projections take, in the order they add: the --lora adapter's (`lora`,
+    // the mixer's or MoE's parameters': in the projection's epilogue where it has an adapter instance, so first), then
+    // the loop visit's (updates_); either may be null.
     [[nodiscard]] std::array<const LowRankUpdates*, 2> low_ranks(const LowRankUpdates* lora) const noexcept {
-        return {updates_, lora};
+        return {lora, updates_};
     }
     template <class Pred>
     [[nodiscard]] static bool any_low_rank(const std::array<const LowRankUpdates*, 2>& sets, Pred pred) {

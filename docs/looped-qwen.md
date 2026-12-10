@@ -234,8 +234,9 @@ that leaves each stored layer it taps (a core layer's last pass), as NInfer's lo
 experts do not stream their experts ahead of the layers (the prompt expert stream plans each stored layer once a
 chunk; a loop visits the core's layers once a pass). The FP8 checks below ran with every expert in RAM; the SSD tier
 was not exercised with a loop. A [LoRA adapter](lora.md#qwen4-35b-a3b) (`--lora`) runs beside it: every visit of a
-stored layer (each pass of a core layer) takes that layer's adapter terms after the loop's own update of the same
-projection, the two kept as separate updates (no shared rank limit).
+stored layer (each pass of a core layer) takes that layer's adapter terms before the loop's own update of the same
+projection (the adapter's term is in the projection's epilogue on decode and verification calls), the two kept as
+separate updates (no shared rank limit).
 
 ### What it computes
 

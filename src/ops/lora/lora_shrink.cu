@@ -1349,7 +1349,8 @@ LoraAddend lora_row_range(const LoraAddend& addend, std::int32_t first_row, std:
     return out;
 }
 
-void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, std::int32_t tokens) {
+void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, std::int32_t tokens,
+                          std::int32_t row_step) {
     const auto fail = [](const std::string& what) { throw std::invalid_argument("LoRA addend: " + what); };
     if (addend.b == nullptr || addend.u == nullptr) { fail("B and U are required"); }
     // The terms copy B's rows and U's columns in 16-byte pieces (8 values).
@@ -1373,7 +1374,9 @@ void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, st
     std::int32_t begin = 0;
     for (int s = 0; s < addend.segments; ++s) {
         const LoraSegment& seg = addend.segment[s];
-        if (seg.row_end <= begin || seg.row_end % 16 != 0) { fail("segment ends must increase in steps of 16 rows"); }
+        if (seg.row_end <= begin || seg.row_end % row_step != 0) {
+            fail("segment ends must increase in steps of " + std::to_string(row_step) + " rows");
+        }
         if (seg.u_offset >= 0 && (seg.u_offset + addend.rank > addend.u_rows)) { fail("a segment's U rows overrun U"); }
         if (seg.u_offset >= 0 && seg.u_offset % 8 != 0) { fail("a segment's U offset must be a multiple of 8"); }
         begin = seg.row_end;

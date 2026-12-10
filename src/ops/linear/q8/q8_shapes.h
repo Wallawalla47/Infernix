@@ -38,6 +38,9 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n1024_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n1024_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2048_k4096(std::int32_t tokens);
+// The adapter instance of select_q8_n2048_k4096's route, or null where that route has none (T > 128).
+[[nodiscard]] Q8LoraLaunch select_q8_lora_n2048_k4096(std::int32_t tokens);
+[[nodiscard]] Q8LoraLaunch select_q8_lora_n2048_k512(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2048_k4608(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2048_k16384(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2560_k6144(std::int32_t tokens);

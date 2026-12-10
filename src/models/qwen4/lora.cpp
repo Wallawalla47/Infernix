@@ -49,6 +49,16 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
     const std::uint64_t H = text.hidden_size;
     const AttentionConfig& at = text.attention;
     const GdnConfig& g        = text.gdn;
+    const auto rows16         = [](std::uint64_t n) { return static_cast<std::uint32_t>((n + 15) / 16 * 16); };
+    binding.rows              = {.gdn_qkv     = rows16(g.conv_channels()),
+                                 .gdn_z       = rows16(g.value_width()),
+                                 .gdn_control = rows16(g.value_heads),
+                                 .query       = rows16(2ULL * at.query_width()),
+                                 .key         = rows16(at.key_width()),
+                                 .value       = rows16(at.key_width()),
+                                 .index_qk    = rows16(std::uint64_t(text.qsa.index_heads) * text.qsa.index_head_dim +
+                                                       text.qsa.index_head_dim),
+                                 .shared      = rows16(text.moe.shared_intermediate)};
     std::string max_rank_module;
     for (std::size_t index = 0; index < adapter->modules().size(); ++index) {
         const artifact::PeftLoraModule& m = adapter->modules()[index];
@@ -192,28 +202,59 @@ std::vector<LoraSiteLayout> LoraBinding::site_layout(std::uint64_t* bytes) const
     std::uint64_t size = 0;
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
         const LoraLayer& l = layers[layer];
-        const auto site = [&](LoraSiteKind kind, std::initializer_list<const std::optional<std::size_t>*> slots) {
+        // A slot of a parent: the module (if the adapter has it) and its rows in the parent (0: its own out).
+        struct Slot {
+            const std::optional<std::size_t>* module;
+            std::uint32_t rows;
+        };
+        using Parent = std::initializer_list<Slot>;
+        const auto site = [&](LoraSiteKind kind, std::initializer_list<Parent> parents) {
             LoraSiteLayout s{.layer = layer, .kind = kind};
-            for (const std::optional<std::size_t>* slot : slots) {
-                if (slot->has_value()) { s.modules.push_back(**slot); }
+            for (const Parent& parent : parents) {
+                for (const Slot& slot : parent) {
+                    if (slot.module->has_value()) { s.modules.push_back(**slot.module); }
+                }
             }
             if (s.modules.empty()) { return; }
             for (const std::size_t i : s.modules) { s.rank = std::max(s.rank, lora_term_rank(module(i).rank)); }
             s.in       = module(s.modules.front()).in; // the site's modules read one input (bind_lora's shapes)
             s.a_offset = size;
             size += aligned(s.modules.size() * s.rank * s.in * sizeof(std::uint16_t));
-            for (const std::size_t i : s.modules) {
-                s.b_offsets.push_back(size);
-                size += aligned((module(i).out + 15) / 16 * 16 * s.rank * sizeof(std::uint16_t));
+            for (const Parent& parent : parents) {
+                bool any            = false;
+                std::uint32_t total = 0;
+                for (const Slot& slot : parent) {
+                    any |= slot.module->has_value();
+                    total += slot.rows != 0 ? slot.rows
+                             : slot.module->has_value() ? static_cast<std::uint32_t>((module(**slot.module).out + 15) / 16 * 16)
+                                                         : 0;
+                }
+                if (!any) { continue; }
+                std::uint32_t row = 0;
+                for (const Slot& slot : parent) {
+                    const std::uint32_t n =
+                        slot.rows != 0 ? slot.rows
+                        : slot.module->has_value() ? static_cast<std::uint32_t>((module(**slot.module).out + 15) / 16 * 16)
+                                                    : 0;
+                    if (slot.module->has_value()) {
+                        s.b_offsets.push_back(size + std::uint64_t(row) * s.rank * sizeof(std::uint16_t));
+                        s.parent_rows.push_back(row);
+                    }
+                    row += n;
+                }
+                size += aligned(std::uint64_t(total) * s.rank * sizeof(std::uint16_t));
             }
             sites.push_back(std::move(s));
         };
-        site(LoraSiteKind::GdnInput, {&l.gdn_qkv, &l.gdn_z, &l.gdn_a, &l.gdn_b});
-        site(LoraSiteKind::AttentionInput, {&l.query, &l.key, &l.value, &l.index_qk});
-        site(LoraSiteKind::MixerOutput, {&l.gdn_out, &l.output}); // a layer's mixer is one or the other
-        site(LoraSiteKind::SharedInput, {&l.shared_gate, &l.shared_up});
-        site(LoraSiteKind::SharedScore, {&l.shared_score});
-        site(LoraSiteKind::SharedDown, {&l.shared_down});
+        site(LoraSiteKind::GdnInput, {{{&l.gdn_qkv, rows.gdn_qkv}, {&l.gdn_z, rows.gdn_z}},
+                                      {{&l.gdn_a, rows.gdn_control}, {&l.gdn_b, rows.gdn_control}}});
+        site(LoraSiteKind::AttentionInput, {{{&l.query, rows.query},
+                                             {&l.key, rows.key},
+                                             {&l.value, rows.value},
+                                             {&l.index_qk, rows.index_qk}}});
+        site(LoraSiteKind::MixerOutput, {{{&l.gdn_out, 0}}, {{&l.output, 0}}}); // a layer's mixer is one or the other
+        site(LoraSiteKind::SharedInput, {{{&l.shared_gate, rows.shared}, {&l.shared_up, rows.shared}}, {{&l.shared_score, 0}}});
+        site(LoraSiteKind::SharedDown, {{{&l.shared_down, 0}}});
     }
     if (bytes != nullptr) { *bytes = size; }
     return sites;

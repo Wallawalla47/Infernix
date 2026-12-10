@@ -7,6 +7,7 @@
 #include "ops/common/memory.cuh"
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "ops/lora/lora_device.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -86,9 +87,12 @@ __device__ __forceinline__ void load_row(const Segments& segments, int row, int 
 // RowsPerWarp = 1: 129 CTAs for a 513-row router instead of 17), so a router's latency is one DRAM
 // round trip instead of ~40; wider calls keep four rows per warp, which stages x in fewer CTAs. Both
 // mappings produce the same bits.
-template <int Threads, int RowsPerWarp>
+// The adapter instance (Lora a device addend, one row a warp) adds the canonical term to its adapted rows' sums: the
+// warp stages its row's B before the PDL wait (rows of unadapted segments none) and reads U's columns at the end.
+template <int Threads, int RowsPerWarp, class Lora = detail::LoraNone>
 __global__ void __launch_bounds__(Threads)
-    projection_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments, float* __restrict__ out) {
+    projection_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments, float* __restrict__ out,
+                      Lora lora = {}) {
     constexpr int Warps = Threads / 32;
     // 16-byte x chunks of the CTA's columns, as one unrolled batch of at most this many per thread.
     constexpr int kStagePerThread = (kColumns * kMaxK / 8 + Threads - 1) / Threads;
@@ -101,6 +105,15 @@ __global__ void __launch_bounds__(Threads)
     const int first_row    = blockIdx.x * (Warps * RowsPerWarp) + threadIdx.x / 32;
     uint4 loaded[kMaxLaneChunks];
     if (first_row < rows) { load_row(segments, first_row, k, chunks, lane, loaded); }
+    [[maybe_unused]] int term_rows[1] = {-1};
+    [[maybe_unused]] detail::LoraWarpStageB<1, detail::kLoraStageRank<Lora>>* lora_stage = nullptr;
+    if constexpr (detail::kLoraTerm<Lora>) {
+        static_assert(RowsPerWarp == 1, "the adapter instance has one row a warp");
+        __shared__ detail::LoraWarpStageB<1, detail::kLoraStageRank<Lora>> lora_stages[Warps];
+        lora_stage = &lora_stages[threadIdx.x / 32];
+        if (first_row < rows && lora.offset_of(lora.segment_of(first_row)) >= 0) { term_rows[0] = first_row; }
+        detail::lora_stage_warp_b(lora, term_rows, *lora_stage);
+    }
     // Launched as a programmatic dependent: the weights are immutable, so their loads precede the wait.
     pdl::enter();
     // The CTA's columns of x are contiguous, so chunk i of the staging is chunk i of x from there.
@@ -137,9 +150,16 @@ __global__ void __launch_bounds__(Threads)
                 }
             }
         }
+        [[maybe_unused]] float add[1][kColumns];
+        [[maybe_unused]] bool has[1];
+        if constexpr (detail::kLoraTerm<Lora>) {
+            detail::lora_warp_rows_b_staged<1, kColumns>(lora, term_rows, first_column, first_column + count, add, has,
+                                                         *lora_stage);
+        }
         for (int column = 0; column < kColumns; ++column) {
             float v = sums[column];
             for (int offset = 16; offset > 0; offset >>= 1) { v += __shfl_xor_sync(0xFFFFFFFFU, v, offset); }
+            if constexpr (detail::kLoraTerm<Lora>) { v = detail::lora_add(v, add[0][column], has[0]); }
             if (lane == 0 && column < count) {
                 out[static_cast<std::size_t>(first_column + column) * rows + row] = v;
             }
@@ -639,6 +659,53 @@ void detail::projection_fp32_route(const Tensor& x, const Weight& weight, Tensor
     }
 }
 
+void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Tensor& out, const LoraAddend& lora,
+                     cudaStream_t stream) {
+    if (!lora.present()) {
+        projection_fp32(x, weights, out, stream);
+        return;
+    }
+    require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[2] == 1 && x.ne[3] == 1,
+            "x must be contiguous BF16 [K, T]");
+    require(out.data != nullptr && out.dtype == DType::FP32 && out.is_contiguous(), "out must be contiguous FP32");
+    const int k = x.ne[0], columns = x.ne[1];
+    require(k > 0 && k % 8 == 0 && k <= kMaxK && columns > 0 && columns <= kProjectionFp32LoraMaxColumns,
+            "a LoRA term needs K a multiple of 8 up to 3072 and 1-16 columns");
+    require(!weights.empty() && weights.size() <= kMaxSegments, "between one and four weights");
+    require(aligned16(x.data), "x must be 16-byte aligned");
+    Segments segments{};
+    segments.count = static_cast<int>(weights.size());
+    int rows       = 0;
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        const Tensor& w = *weights[i];
+        require(w.data != nullptr && w.dtype == DType::BF16 && w.is_contiguous() && w.ne[0] == k && w.ne[1] > 0 &&
+                    w.ne[2] == 1 && w.ne[3] == 1 && aligned16(w.data),
+                "each weight must be contiguous, 16-byte aligned BF16 [K, N]");
+        segments.data[i]  = static_cast<const bf16*>(w.data);
+        segments.begin[i] = rows;
+        rows += w.ne[1];
+    }
+    segments.begin[segments.count] = rows;
+    require(out.ne[0] == rows && out.ne[1] == columns && out.ne[2] == 1 && out.ne[3] == 1,
+            "out must be FP32 [sum N, T]");
+    // The calls projection_fp32 runs on the one-row-per-warp mapping (no tall or MMA route at these rows).
+    require(rows < kTallMinRows && !(segments.count == 1 && detail::projection_fp32_bf16_mma_supported(rows, k, columns)),
+            "a LoRA term's rows must take the one-row-per-warp mapping");
+    validate_lora_addend(lora, rows, columns, 1); // a row a warp: any segment boundary (the router's score row 256)
+    const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
+    constexpr int threads = 128, rows_per_cta = threads / 32;
+    detail::with_lora_term(&lora, 0, [&](auto term) {
+        CUDA_CHECK(pdl::launch_consumer({dim3((rows + rows_per_cta - 1) / rows_per_cta, (columns + kColumns - 1) / kColumns),
+                                         dim3(threads), staged, stream},
+                                        projection_kernel<threads, 1, decltype(term)>, static_cast<const bf16*>(x.data),
+                                        k, columns, segments, static_cast<float*>(out.data), term));
+    });
+    const cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string("projection_fp32 (LoRA): ") + cudaGetErrorString(error));
+    }
+}
+
 void detail::projection_fp32_route(const Tensor& x, std::span<const Tensor* const> weights, Tensor& out,
                                    ProjectionRoute route, cudaStream_t stream) {
     require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[2] == 1 && x.ne[3] == 1,
@@ -684,12 +751,12 @@ void detail::projection_fp32_route(const Tensor& x, std::span<const Tensor* cons
         CUDA_CHECK(pdl::launch_consumer({dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups.y), dim3(threads),
                                          staged, stream},
                                         projection_kernel<threads, rows_per_warp>, static_cast<const bf16*>(x.data), k,
-                                        columns, segments, static_cast<float*>(out.data)));
+                                        columns, segments, static_cast<float*>(out.data), detail::LoraNone{}));
     } else {
         CUDA_CHECK(pdl::launch_consumer({dim3((rows + kRowsPerCta - 1) / kRowsPerCta, column_groups.y), dim3(kThreads),
                                          staged, stream},
                                         projection_kernel<kThreads, kRowsPerWarp>, static_cast<const bf16*>(x.data), k,
-                                        columns, segments, static_cast<float*>(out.data)));
+                                        columns, segments, static_cast<float*>(out.data), detail::LoraNone{}));
     }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {

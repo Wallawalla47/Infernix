@@ -70,7 +70,8 @@ struct LoraSegment {
 /**
  * The low-rank term of one adapted parent weight. B is BF16 [parent rows, rank] row-major (rank fastest), in the
  * parent's physical row order; U is the lora_shrink output of the parent's input (BF16 [u rows, T], the Op's T).
- * Segments cover the parent's rows in order, at most four; every segment boundary is a multiple of 16.
+ * Segments cover the parent's rows in order, at most four; every segment boundary is a multiple of 16 (an Op that adds
+ * the term a row at a time, projection_fp32, takes any boundary: the router's 256 expert rows and its score row).
  *
  * A two-part B (split > 0, a multiple of 16 below rank) holds B's columns [0, split) in `b` ([parent rows, split]) and
  * [split, rank) in `b2` ([parent rows, rank - split]), so one part can be shared by several terms (a loop adapter's
@@ -98,8 +99,10 @@ struct LoraSite {
 };
 
 // Throws std::invalid_argument when `addend` does not describe a term for a parent of `parent_rows` rows over a U of T
-// columns (rank, segments, pointers, U shape).
-void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, std::int32_t tokens);
+// columns (rank, segments, pointers, U shape). `row_step`: the Op's segment boundary granularity (16; 1 for an Op that
+// adds the term a row at a time).
+void validate_lora_addend(const LoraAddend& addend, std::int32_t parent_rows, std::int32_t tokens,
+                          std::int32_t row_step = 16);
 
 // The term for a call over U's columns from `first_column` (a launcher that splits its columns into separate calls).
 [[nodiscard]] inline LoraAddend lora_columns_from(const LoraAddend& addend, std::int32_t first_column) {

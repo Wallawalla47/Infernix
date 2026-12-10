@@ -169,6 +169,11 @@ struct Q8A16SlicedKMmaSchedule {
         Q8A16SlicedKMmaSchedule<BlockTokens, KWarps, Stages, MinBlocksPerSm, ScaleAccess,
                                 ActivationCache, WeightCache, ActivationStage, K, Capacity, Exact,
                                 RowTiles>;
+    // The same schedule under another blocks-per-SM bound (an adapter instance's register cap: same arithmetic).
+    template <int Blocks>
+    using with_min_blocks =
+        Q8A16SlicedKMmaSchedule<BlockTokens, KWarps, Stages, Blocks, ScaleAccess, ActivationCache, WeightCache,
+                                ActivationStage, StaticK, TokenCapacity, ExactTokens, RowTiles>;
     static constexpr int kRowTiles          = RowTiles;
     static constexpr int kBlockRows         = 16 * RowTiles;
     static constexpr int kBlockTokens       = BlockTokens;

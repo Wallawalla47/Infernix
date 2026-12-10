@@ -2,11 +2,14 @@
 
 #include "core/weight.h"
 #include "core/tensor.h"
+#include "infernix/ops/lora.h"
 #include <cuda_runtime.h>
 
 namespace infernix::ops::detail {
 
 using Q8Launch = void (*)(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+// A route's adapter instance (include/infernix/ops/lora.h): the term before the BF16 rounding, B = 0 the route's bits.
+using Q8LoraLaunch = void (*)(const Tensor&, const Weight&, Tensor&, const LoraAddend&, cudaStream_t);
 
 void launch_q8_a16_gemv_r4_w1_k16384(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_simt_r8_t4(const Tensor&, const Weight&, Tensor&, cudaStream_t);
@@ -19,6 +22,11 @@ void launch_q8_a16_mma_r32_t128(const Tensor&, const Weight&, Tensor&, cudaStrea
 void launch_q8_a16_mma_r48_t64(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_mma_r64_t96(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_wide_t128(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+// launch_q8_a16_wide_t128's staging ring (T >= q8_ring_min_tokens(), BF16 output, rows a multiple of its 128-row tile)
+// with a LoRA term after the BF16 rounding (LoraRoundedEpilogue: lora_term_add's bits on that output).
+[[nodiscard]] std::int32_t q8_ring_min_tokens() noexcept;
+void launch_q8_a16_wide_t128_lora_rounded(const Tensor& x, const Weight& w, Tensor& out, const LoraAddend& lora,
+                                          cudaStream_t stream);
 void launch_q8_a16_mma_r96_t96(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_mma_r128_t64(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_mma_r128_t80(const Tensor&, const Weight&, Tensor&, cudaStream_t);

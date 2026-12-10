@@ -672,8 +672,7 @@ int check_refusals(const Term& term) {
         QType qtype;
         std::int32_t rows, k;
     };
-    for (const Unsupported& u : {Unsupported{"q8 [12288,2048]", QType::Q8_G32_FP16, 12288, 2048},
-                                 Unsupported{"q8 [16384,2560]", QType::Q8_G32_FP16, 16384, 2560},
+    for (const Unsupported& u : {Unsupported{"q8 [16384,2560]", QType::Q8_G32_FP16, 16384, 2560},
                                  Unsupported{"mxfp8 [16384,2560]", QType::FP8_E4M3FN_G32_E8M0, 16384, 2560},
                                  Unsupported{"fp8 f32 [20480,3072]", QType::FP8_E4M3FN_ROW_F32, 20480, 3072}}) {
         if (ops::gdn_input_proj_lora_supported(u.qtype, u.rows, u.k)) {
@@ -702,17 +701,34 @@ int check_refusals(const Term& term) {
             });
         }
     }
-    expect_refusal("q8 [12288,2048] row-profile snapshot capacity", [&] {
-        (void)ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, P::A16Only, 1, 1, 4, true);
-    });
-    expect_refusal("q8 [12288,2048] row-profile record capacity", [&] {
-        (void)ops::gdn_input_proj_conv_record_workspace_capacity_bytes(2048, 2048, 4096, P::A16Only, 1, 2, 4, true);
-    });
     for (const QType qtype : {QType::NVFP4, QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_F32}) {
         if (!ops::gdn_input_proj_lora_supported(qtype, kRows, kHidden)) {
             std::cerr << "qtype " << static_cast<int>(qtype) << " [16384,5120]: reported as taking no term\n";
             ++failures;
         }
+    }
+    // Qwen4-35B-A3B's Q8 [12288,2048] parent takes a term (its column-invariant route's adapter instances, every
+    // policy), and its row-profile snapshot and record forms size the composed projection for one
+    // (test_lora's qwen4-35b section checks the term's values).
+    if (!ops::gdn_input_proj_lora_supported(QType::Q8_G32_FP16, 12288, 2048)) {
+        std::cerr << "q8 [12288,2048]: reported as taking no term\n";
+        ++failures;
+    }
+    const auto expect_capacity = [&](const std::string& label, const auto& query) {
+        try {
+            (void)query();
+        } catch (const std::exception& error) {
+            std::cerr << label << ": refused a term (" << error.what() << ")\n";
+            ++failures;
+        }
+    };
+    for (const P policy : {P::A16Only, P::A16ColumnInvariant}) {
+        expect_capacity("q8 [12288,2048] row-profile snapshot capacity", [&] {
+            return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, policy, 1, 1, 4, true);
+        });
+        expect_capacity("q8 [12288,2048] row-profile record capacity", [&] {
+            return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(2048, 2048, 4096, policy, 1, 2, 4, true);
+        });
     }
     return failures;
 }

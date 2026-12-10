@@ -7,6 +7,7 @@
 #include "ops/linear/common/epilogue.cuh"
 #include "ops/linear/q8/q8_schedule.cuh"
 #include "ops/linear/q8/q8_shared.cuh"
+#include "ops/lora/lora_device.cuh"
 
 namespace infernix::ops::detail {
 
@@ -23,6 +24,10 @@ namespace infernix::ops::detail {
 //
 // Columns are taken in passes of kColsPerPass over the register-resident weights, so one launch
 // covers up to kMaxCols columns per CTA (grid.y slices beyond that).
+//
+// The adapter instance (a LoraEpilogue of a single-value epilogue, one K warp a row) adds each row's canonical term to
+// the epilogue's FP32 result (lora_epilogue_apply): the warp stages its rows of B before the PDL wait and reads U's
+// columns (the shrink's fresh output) at each pass's end.
 template <class S, bool FullRows, class Output, class Epilogue>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void q8_a16_stream_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
@@ -49,6 +54,16 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void q8_a16_stream
     const int col0    = static_cast<int>(blockIdx.y) * S::kMaxCols;
     const int live    = min(S::kMaxCols, tokens - col0);
     const auto* x_cta = x + static_cast<std::int64_t>(col0) * K;
+    [[maybe_unused]] int term_rows[R];
+    [[maybe_unused]] LoraWarpStageB<R, kLoraStageRank<Epilogue>>* lora_stage = nullptr;
+    if constexpr (kLoraEpilogue<Epilogue>) {
+        static_assert(KS == 1, "the adapter instance has one K warp a row");
+        __shared__ LoraWarpStageB<R, kLoraStageRank<Epilogue>> lora_stages[S::kWarps];
+        lora_stage = &lora_stages[warp];
+#pragma unroll
+        for (int r = 0; r < R; ++r) { term_rows[r] = FullRows || row0 + r < rows ? row0 + r : -1; }
+        lora_stage_warp_b(epilogue.lora, term_rows, *lora_stage); // B is immutable: before the PDL wait
+    }
 
     // 1. Weights first: every code and scale of the warp's rows, before any x or FMA.
     uint2 code[R][C];
@@ -185,6 +200,32 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void q8_a16_stream
         }
 
         // 5. Epilogue: lane 0 of the row group's first warp finishes its rows.
+        if constexpr (kLoraEpilogue<Epilogue>) {
+            // The rows' terms over this pass's columns (warp-wide, eight columns a chain).
+            constexpr int kTermCols = CP < 8 ? CP : 8;
+#pragma unroll
+            for (int c0 = 0; c0 < CP; c0 += kTermCols) {
+                float add[R][kTermCols];
+                bool has[R];
+                const int first = token_begin + col0 + pass_col;
+                lora_warp_rows_b_staged<R, kTermCols>(epilogue.lora, term_rows, first + c0, first + pass_live, add,
+                                                      has, *lora_stage);
+                if (lane == 0) {
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+#pragma unroll
+                        for (int c = 0; c < kTermCols; ++c) {
+                            if (term_rows[r] >= 0 && c0 + c < pass_live) {
+                                output.store(term_rows[r], first + c0 + c,
+                                             lora_epilogue_apply(epilogue, term_rows[r], first + c0 + c, acc[r][c0 + c],
+                                                                 add[r][c], has[r]));
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if (split == 0 && lane == 0) {
 #pragma unroll
             for (int r = 0; r < R; ++r) {

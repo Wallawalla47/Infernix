@@ -54,6 +54,8 @@ enum class OutputFormat { Table, Json, Csv };
 struct BenchOptions {
     std::string artifact_path;
     std::string lora_path; // --lora: EngineOptions::lora_path
+    std::string loop_adapter_path;   // --loop-adapter: EngineOptions::loop_adapter_path
+    std::uint32_t loop_passes = 0;   // --loop-passes: EngineOptions::loop_passes (0: the adapter's own)
     std::string ablate_sidecar_path; // --ablate: EngineOptions::ablate_sidecar_path
     bool dynamic_ablation = false;   // --dynamic-ablation on: EngineOptions::dynamic_ablation
     std::string ngram_volume_path;

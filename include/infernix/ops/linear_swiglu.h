@@ -40,7 +40,8 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
                                        LinearRoutes routes = LinearRoutes::Exact);
 
 /**
- * Whether the registered profile has a dedicated column-invariant route (Q4, NVFP4 and FP8).
+ * Whether the registered profile has a dedicated column-invariant route (Q4, NVFP4, FP8, and the Qwen4 shared experts'
+ * Q8 [1280,2560] and [1024,2048]: their register-streamed route at every width, a column's bits as at 1-16 columns).
  * Without one, LinearPolicy::A16ColumnInvariant runs the exact A16 route once per column.
  */
 [[nodiscard]] bool linear_swiglu_column_invariant_route(QType qtype, std::int32_t gate_up_rows,
@@ -104,7 +105,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
 /**
  * Whether linear_swiglu takes a LoRA term (include/infernix/ops/lora.h) for this parent and policy at every T: each
  * gate and up value p becomes fl32(p + fl32(c * s)) before the SwiGLU (the canonical addend), every route of the
- * format and policy. NVFP4 [34816,5120], row-scaled FP8 [34816,5120] and groupwise Q4 [34816,5120] parents.
+ * format and policy. NVFP4 [34816,5120], row-scaled FP8 [34816,5120] and groupwise Q4 [34816,5120] parents, and the
+ * Qwen4 shared experts' Q8 [1280,2560] and [1024,2048] under LinearPolicy::A16ColumnInvariant (their column-invariant
+ * route).
  */
 [[nodiscard]] bool linear_swiglu_lora_supported(QType qtype, std::int32_t gate_up_rows, std::int32_t input_rows,
                                                 LinearPolicy policy);

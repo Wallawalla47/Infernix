@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -28,6 +29,18 @@ namespace infernix::ops {
  * sum_k |w x| * K * 2^-24.
  */
 void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Tensor& out,
+                     cudaStream_t stream);
+
+// The widest call projection_fp32 takes a LoRA term at.
+inline constexpr std::int32_t kProjectionFp32LoraMaxColumns = 16;
+
+/**
+ * The BF16 projection above with a LoRA term (include/infernix/ops/lora.h) over the concatenated rows, at 1 ..
+ * kProjectionFp32LoraMaxColumns columns: each output v of an adapted segment's rows becomes fl32(v + fl32(c * s)) with
+ * c the canonical chain (a router's expert rows unadapted beside its shared expert's adapted score row). Every other
+ * output keeps projection_fp32's bits; with B = 0 every output does. B is read for the adapted segments' rows only.
+ */
+void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Tensor& out, const LoraAddend& lora,
                      cudaStream_t stream);
 
 /**

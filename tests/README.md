@@ -137,7 +137,14 @@ above 128 refused). `infernix_lora_term_add_test` checks the term Op that adds a
 (`lora_term_add`, Inkling 2's and Qwen4-35B-A3B's) against an FP64 oracle at both models' output shapes (Inkling 2's
 K2, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink; Qwen4-35B-A3B's
 sites reading their stacked `U`, the shared expert's one-row FP32 score included) at ranks 16 to 128: a zero `B` keeps
-`y`'s bits, rows outside a target stay, and a column equals the column computed alone. On Inkling 2,
+`y`'s bits, rows outside a target stay, and a column equals the column computed alone. For Qwen4-35B-A3B's Dense8
+routes, `infernix_lora_test` also checks the decode and verification adapter instances that add the term before the
+projection's rounding (the Q8 GDN input, `out_proj` / `o_proj`, the shared expert's gate/up SwiGLU and down, the
+router's score row) against the FP64 oracle on zero weights, a zero `B`'s bits, a column's bits at 1-8 columns and
+the instance classes; and the prompt calls' term after the rounding in the projection's epilogue (`linear_lora_rounded`
+on q8-dual-int8's two limbs and on the staging ring, `gdn_input_proj_lora_rounded`) bit for bit against `linear()` then
+`lora_term_add`, at ranks 16 to 128, widths across the tail tiles, an Inf column and a zero `B`. `infernix_q8_gdn_conv_prefill_test` checks the fused projection and convolution with that term bit for
+bit against the projection, `lora_term_add` on q/k/v and z, then the convolution. On Inkling 2,
 `infernix_inkling2_lora_binding_test` the PEFT module binding and its refusals (host only);
 `infernix_inkling2_dspark_config_test` (host only) that a DSpark drafter of any geometry or norm epsilon but Inkling 2
 Mini's, which its kernels are built for, is refused at load;

@@ -457,6 +457,11 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         detail::q8_dual_int8_gdn_input(x, weight, qkv, z, limbs, *workspace, stream);
         return;
     }
+    if (lora != nullptr) {
+        // A term runs the column-invariant route's adapter instances under every policy (gdn_input_proj_lora_supported).
+        detail::q8_gdn_input_column_invariant_lora_launch(x, weight, qkv, z, *lora, stream);
+        return;
+    }
     detail::q8_gdn_input_dispatch(x, weight, qkv, z, stream, column_invariant(policy));
 }
 
@@ -643,13 +648,14 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
     require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
                         "z");
     // Batched rows and the column-invariant policy compose the projection and the convolution.
-    if (geometry.batch > 1 || column_invariant(policy)) {
+    if (geometry.batch > 1 || column_invariant(policy) || lora != nullptr) {
+        // A term: the projection Op with it, then the convolution (as every parent's).
         compose_batched_snapshot(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                                  snapshot_base_slots, query, key, value, z, kQueryRows, kKeyRows,
                                  kValueRows, geometry, workspace, stream,
                                  [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
                                      gdn_input_proj(x_flat, weight, projected, z_flat, policy,
-                                                    workspace, stream);
+                                                    workspace, stream, LinearRoutes::Exact, lora);
                                  });
         return;
     }
@@ -831,18 +837,18 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
         Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
         Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
-        gdn_input_proj(x_flat, weight, record_flat, z_flat, policy, workspace, stream);
+        gdn_input_proj(x_flat, weight, record_flat, z_flat, policy, workspace, stream, LinearRoutes::Exact, lora);
         detail::gdn_projected_conv_record_tree_launch(conv_record, conv_weight, conv_states,
                                                       valid_columns, initial_state_slots,
                                                       *tree_rows, query, key, value, stream);
         return;
     }
-    if (geometry.batch > 1 || geometry.width > 16 || column_invariant(policy)) {
+    if (geometry.batch > 1 || geometry.width > 16 || column_invariant(policy) || lora != nullptr) {
         compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                        query, key, value, z, geometry, workspace, stream,
                        [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
                            gdn_input_proj(x_flat, weight, record_flat, z_flat, policy, workspace,
-                                          stream);
+                                          stream, LinearRoutes::Exact, lora);
                        });
         return;
     }
@@ -887,7 +893,8 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
 }
 
 bool gdn_input_proj_lora_supported(QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows) noexcept {
-    return parent_rows == 16384 && input_rows == 5120 && (parent_qtype == QType::NVFP4 || is_fp8_row(parent_qtype));
+    return (parent_rows == 16384 && input_rows == 5120 && (parent_qtype == QType::NVFP4 || is_fp8_row(parent_qtype))) ||
+           (parent_rows == 12288 && input_rows == 2048 && parent_qtype == QType::Q8_G32_FP16);
 }
 
 bool gdn_input_proj_column_invariant_route(QType parent_qtype, std::int32_t parent_rows,
@@ -960,6 +967,30 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
                            stream);
 }
 
+bool gdn_input_proj_lora_rounded_supported(QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows,
+                                           LinearRoutes routes) noexcept {
+    return valid_linear_routes(routes) && parent_qtype == QType::Q8_G32_FP16 && parent_rows == 12288 &&
+           input_rows == 2048 &&
+           detail::q8_dual_int8_lora_rounded_admits(parent_rows, input_rows, input_rows, detail::q8_dual_int8_limbs(routes));
+}
+
+void gdn_input_proj_lora_rounded(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
+                                 WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes,
+                                 const LoraAddend& lora) {
+    const Weight& weight = query_key_value_z_weight;
+    if (!gdn_input_proj_lora_rounded_supported(weight.qtype, weight.n, weight.k, routes)) {
+        throw std::invalid_argument("gdn_input_proj_lora_rounded: the parent and routes take no term after the rounding");
+    }
+    const std::int32_t cols = x.ne[1];
+    require_matrix(x, 2048, cols, "x");
+    require_matrix(qkv, 8192, cols, "qkv");
+    require_matrix(z, 4096, cols, "z");
+    require_single_parent_nonoverlap(x, qkv, z);
+    require_q8_rowsplit(weight, 12288, "query/key/value/z weight");
+    validate_lora_addend(lora, weight.n, cols);
+    detail::q8_dual_int8_gdn_input(x, weight, qkv, z, detail::q8_dual_int8_limbs(routes), workspace, stream, &lora);
+}
+
 bool gdn_input_proj_conv_prefill_supported(QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows,
                                            std::int32_t tokens, LinearRoutes routes) noexcept {
     return parent_qtype == QType::Q8_G32_FP16 && detail::q8_gdn_conv_prefill_admits(parent_rows, input_rows, input_rows,
@@ -975,16 +1006,30 @@ std::size_t gdn_input_proj_conv_prefill_workspace_capacity_bytes(QType parent_qt
     return detail::q8_gdn_conv_prefill_workspace_bytes(parent_rows, input_rows, input_rows, max_tokens, routes);
 }
 
+bool gdn_input_proj_conv_prefill_lora_supported(QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows,
+                                                std::int32_t tokens, LinearRoutes routes) noexcept {
+    return gdn_input_proj_conv_prefill_supported(parent_qtype, parent_rows, input_rows, tokens, routes) &&
+           detail::q8_dual_int8_limbs(routes) == 2;
+}
+
 void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_z_weight, const Tensor& conv_weight,
                                  const Tensor& conv_state_in, Tensor& conv_state_out, Tensor& query, Tensor& key,
                                  Tensor& value, Tensor& z, LinearRoutes routes, WorkspaceArena& workspace,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, const LoraAddend* lora) {
     constexpr std::int32_t kHidden = 2048, kChannels = 8192, kZRows = 4096;
     const std::int32_t cols = x.ne[1];
     if (!valid_linear_routes(routes) ||
         !gdn_input_proj_conv_prefill_supported(query_key_value_z_weight.qtype, query_key_value_z_weight.n,
                                                query_key_value_z_weight.k, cols, routes)) {
         throw std::invalid_argument("gdn_input_proj_conv_prefill: the problem is not admitted");
+    }
+    const bool adapted = lora != nullptr && lora->present();
+    if (adapted) {
+        if (!gdn_input_proj_conv_prefill_lora_supported(query_key_value_z_weight.qtype, query_key_value_z_weight.n,
+                                                        query_key_value_z_weight.k, cols, routes)) {
+            throw std::invalid_argument("gdn_input_proj_conv_prefill: a LoRA term takes q8-dual-int8's two limbs");
+        }
+        validate_lora_addend(*lora, query_key_value_z_weight.n, cols);
     }
     require_q8_rowsplit(query_key_value_z_weight, kChannels + kZRows, "query/key/value/z weight");
     require_matrix(x, kHidden, cols, "x");
@@ -1018,7 +1063,7 @@ void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_
         }
     }
     detail::q8_gdn_conv_prefill(x, query_key_value_z_weight, conv_weight, conv_state_in, conv_state_out, query, key, value,
-                                z, routes, workspace, stream);
+                                z, routes, workspace, stream, adapted ? lora : nullptr);
 }
 
 std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
@@ -1039,13 +1084,11 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     if (!q4_q5 && !q8) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot workspace: unregistered shape");
     }
-    if (lora && !q4_q5) {
-        throw std::invalid_argument("gdn_input_proj_conv_snapshot workspace: the Q8 parent takes no LoRA term");
-    }
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
     const std::int32_t channels = query_rows + key_rows + value_rows;
-    if (column_invariant(policy)) {
-        // Every width composes the invariant projection (no workspace) and the convolution.
+    if (column_invariant(policy) || (q8 && lora)) {
+        // Every width composes the invariant projection (no workspace; the Q8 parent's term takes its column-invariant
+        // route at every policy) and the convolution.
         if (q4_q5) {
             (void)resolve_q4_q5_conv_plan(min_width, batch_size, true);
             (void)resolve_q4_q5_conv_plan(max_width, batch_size, true);
@@ -1136,15 +1179,13 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     if (!q4_q5 && !q8) {
         throw std::invalid_argument("gdn_input_proj_conv_record workspace: unregistered shape");
     }
-    if (lora && !q4_q5) {
-        throw std::invalid_argument("gdn_input_proj_conv_record workspace: the Q8 parent takes no LoRA term");
-    }
     require_record_capacity_domain(batch_size, min_width, max_width);
     if (q4_q5) {
         // The materialized projection (every width with a term) writes directly to the caller's conv_record.
         (void)resolve_q4_q5_conv_plan(min_width, batch_size, column_invariant(policy));
         (void)resolve_q4_q5_conv_plan(max_width, batch_size, column_invariant(policy));
-    } else if (column_invariant(policy)) {
+    } else if (column_invariant(policy) || lora) {
+        // A term composes the projection into the caller's record (no workspace), as the column-invariant policy.
         (void)resolve_q8_conv_plan(min_width, batch_size, true);
         (void)resolve_q8_conv_plan(max_width, batch_size, true);
     } else {

@@ -108,6 +108,20 @@ Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
     return select_q8_a16_launch(n, k, t, routes);
 }
 
+Q8LoraLaunch select_q8_lora_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy,
+                                   LinearRoutes routes) noexcept {
+    if (t <= 0 || !valid_linear_policy(policy) || column_invariant(policy)) return nullptr;
+    // The shape's own selection: a route flag that swaps it (Q8SlicedK's fast table) has no adapter instance.
+    for (const auto& entry : kShapes) {
+        if (entry.n != n || entry.k != k) continue;
+        if (has_route(routes, LinearRoutes::Q8SlicedK) && entry.fast != nullptr) return nullptr;
+        if (n == Q8N2048K4096::kOutputRows && k == Q8N2048K4096::kInputRows) return select_q8_lora_n2048_k4096(t);
+        if (n == 2048 && k == 512) return select_q8_lora_n2048_k512(t);
+        return nullptr;
+    }
+    return nullptr;
+}
+
 namespace {
 // FP32 output (a vocabulary head's logits): the [248320, 5120] head's own family, else the
 // runtime-shape schedules; only those launches write FP32.

@@ -7,6 +7,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/lora.h"
 #include "ops/linear/q8/q8_operands.h"
 
 #include <cuda_bf16.h>
@@ -39,13 +40,15 @@ struct Q8GdnConvPrefillBuffers {
 
 // The projection of `operands` (x [K, T] activations, the [12288, K] weights) through the route of `limbs` and the
 // convolution, into `buffers`, with the encoded activations and the rim in `workspace` (q8_gdn_conv_prefill_workspace_bytes
-// of one call, used within it).
+// of one call, used within it). `lora` (two limbs only): a LoRA term of the parent's rows after the projection's
+// rounding (lora_term_add's bits on the projected qkv and z), which the convolution then reads.
 void q8_gdn_conv_prefill(const Q8LinearOperands& operands, int limbs, const Q8GdnConvPrefillBuffers& buffers,
-                         void* workspace, std::size_t workspace_bytes, cudaStream_t stream, int forced_tail = -1);
+                         void* workspace, std::size_t workspace_bytes, cudaStream_t stream, int forced_tail = -1,
+                         const LoraAddend* lora = nullptr);
 
 // The Op's entry: the workspace from the arena.
 void q8_gdn_conv_prefill(const Tensor& x, const Weight& weight, const Tensor& conv_weight, const Tensor& conv_state_in,
                          Tensor& conv_state_out, Tensor& query, Tensor& key, Tensor& value, Tensor& z, LinearRoutes routes,
-                         WorkspaceArena& workspace, cudaStream_t stream);
+                         WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora = nullptr);
 
 } // namespace infernix::ops::detail

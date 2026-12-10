@@ -11,14 +11,17 @@
 //      represented inputs) and the incoming state: every q/k/v value within 0.5 BF16 ulp of the ideal plus 2^-20 of
 //      sum |w x| + |ideal| (the FP32 four-tap sum and the SiLU's exp and division), the new state exactly the last
 //      three projected values.
+//   L  with a LoRA term (two limbs): the composed adapter route (the GEMM, lora_term_add on qkv and z, the convolution)
+//      bit for bit, as verify_lora_cases describes.
 // --bench: CUDA-event timings of the composed route against the fused one at 4,096 and 2,048 columns, arms rotated over
-// five rounds, the first round discarded.
+// five rounds, the first round discarded; and the same with a rank-32 LoRA term.
 
 #include "ops/op_family.h"
 
 #include "core/device.h"
 #include "core/tensor.h"
 #include "infernix/ops/causal_conv1d_silu.h"
+#include "infernix/ops/lora_term_add.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_conv_prefill.h"
 #include "ops/linear/common/epilogue.cuh"
 #include "ops/linear/common/output.cuh"
@@ -285,6 +288,128 @@ void verify_widths(const Problem& p, Buffers& b) {
     verify<Limbs>(p, b, 300, 172, true, false);
 }
 
+// L: a LoRA term of the parent's rows after the projection's rounding (two limbs, the Op's `lora`): the composed route
+// with lora_term_add on qkv and z between the GEMM and the convolution, bit for bit (q, k, v, z and the state), on the
+// planner's tilings and forced ones, narrow (16, 32) and wide (128) ranks, the q/k/v and z modules in two segments of
+// their own U slots and scales or q/k/v unadapted, and with an Inf token.
+struct LoraCase {
+    const char* name;
+    int rank;
+    bool qkv_adapted;
+};
+
+struct LoraTerm {
+    __nv_bfloat16* b = nullptr; // [kN][rank]
+    __nv_bfloat16* u = nullptr; // [kMaxT][2 rank]: slot 0 the q/k/v module's, slot 1 z's
+    ops::LoraAddend addend{};
+    static constexpr float kQkvScale = 2.0F, kZScale = 0.5F;
+};
+
+LoraTerm make_lora(const LoraCase& c, std::uint32_t seed) {
+    LoraTerm term;
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> bd(-0.05F, 0.05F), ud(-3.0F, 3.0F);
+    std::vector<__nv_bfloat16> b(static_cast<std::size_t>(kN) * c.rank), u(static_cast<std::size_t>(kMaxT) * 2 * c.rank);
+    for (auto& v : b) v = __float2bfloat16_rn(bd(rng));
+    for (auto& v : u) v = __float2bfloat16_rn(ud(rng));
+    CUDA_CHECK(cudaMalloc(&term.b, b.size() * 2));
+    CUDA_CHECK(cudaMalloc(&term.u, u.size() * 2));
+    CUDA_CHECK(cudaMemcpy(term.b, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(term.u, u.data(), u.size() * 2, cudaMemcpyHostToDevice));
+    ops::LoraAddend& a = term.addend;
+    a.b                = term.b;
+    a.rank             = c.rank;
+    a.u                = term.u;
+    a.u_rows           = 2 * c.rank;
+    a.segments         = 2;
+    a.segment[0]       = {kC, c.qkv_adapted ? 0 : -1, c.qkv_adapted ? LoraTerm::kQkvScale : 0.0F};
+    a.segment[1]       = {kN, c.rank, LoraTerm::kZScale};
+    return term;
+}
+
+void verify_lora(const Problem& p, Buffers& b, const LoraCase& c, const LoraTerm& term, int t, int forced_tail,
+                 bool inf_token) {
+    const std::string tag = std::string("[LoRA ") + c.name + ", T " + std::to_string(t) + ", tail " +
+                            (forced_tail < 0 ? "planner" : std::to_string(forced_tail)) + (inf_token ? ", Inf" : "") + "]";
+    cudaStream_t s = nullptr;
+    const std::size_t inf_at = static_cast<std::size_t>(std::min(40, t - 1)) * kK + 77;
+    __nv_bfloat16 saved{};
+    if (inf_token) {
+        CUDA_CHECK(cudaMemcpy(&saved, p.dx + inf_at, 2, cudaMemcpyDeviceToHost));
+        const __nv_bfloat16 inf = __float2bfloat16_rn(INFINITY);
+        CUDA_CHECK(cudaMemcpy(p.dx + inf_at, &inf, 2, cudaMemcpyHostToDevice));
+    }
+    // Composed: the GEMM, lora_term_add on qkv and z, then the convolution.
+    poison(b, t);
+    reset_state(p, b);
+    {
+        const Q8DualInt8Planes planes = carve_q8_dual_int8_planes(b.workspace, kK, t, 2);
+        launch_q8_dual_int8_encode<2>(p.dx, kK, kK, t, planes, s);
+        launch_q8_dual_int8_linear<2>(operands(p, t), planes.view(), LinearBf16SegmentedOutput<8192, 4096>{b.qkv, b.z},
+                                      LinearIdentityEpilogue{}, s);
+        ops::LoraTermArgs args{};
+        args.columns = t;
+        args.rank    = c.rank;
+        const auto* bb = reinterpret_cast<const std::uint16_t*>(term.b);
+        const auto* uu = reinterpret_cast<const std::uint16_t*>(term.u);
+        if (c.qkv_adapted) {
+            args.targets[args.count++] = {.b = bb, .u = uu, .y = b.qkv, .rows = kC, .y_stride = kC,
+                                          .scale = LoraTerm::kQkvScale, .u_stride = 2 * c.rank};
+        }
+        args.targets[args.count++] = {.b = bb + static_cast<std::size_t>(kC) * c.rank, .u = uu + c.rank, .y = b.z,
+                                      .rows = 4096, .y_stride = 4096, .scale = LoraTerm::kZScale, .u_stride = 2 * c.rank};
+        ops::lora_term_add(args, s);
+        Tensor qkv(b.qkv, DType::BF16, {kC, t}), conv(p.dconv, DType::BF16, {kC, 4}), state(b.state, DType::BF16, {kC, 3});
+        Tensor q(b.q, DType::BF16, {2048, t}), k(b.k, DType::BF16, {2048, t}), v(b.v, DType::BF16, {4096, t});
+        ops::causal_conv1d_silu_split(qkv, conv, state, state, q, k, v, s);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const Result composed = snapshot(b, t, false);
+    poison(b, t);
+    reset_state(p, b);
+    q8_gdn_conv_prefill(operands(p, t), 2, {p.dconv, b.state, b.state, b.q, b.k, b.v, b.z}, b.workspace,
+                        b.workspace_bytes, s, forced_tail, &term.addend);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const Result fused = snapshot(b, t, false);
+    if (inf_token) CUDA_CHECK(cudaMemcpy(p.dx + inf_at, &saved, 2, cudaMemcpyHostToDevice));
+    const std::size_t dq = differing(composed.q, fused.q), dk = differing(composed.k, fused.k),
+                      dv = differing(composed.v, fused.v), dz = differing(composed.z, fused.z),
+                      ds = differing(composed.state, fused.state);
+    check(dq + dk + dv + dz + ds == 0,
+          tag + " L: fused differs from the composed route (q " + std::to_string(dq) + ", k " + std::to_string(dk) +
+              ", v " + std::to_string(dv) + ", z " + std::to_string(dz) + ", state " + std::to_string(ds) + " values)");
+    // The term moved the outputs (a check that the comparison is not of two unadapted calls).
+    if (!inf_token && t == 300 && forced_tail < 0) {
+        poison(b, t);
+        reset_state(p, b);
+        run_fused<2>(p, b, t, -1, s);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const Result plain = snapshot(b, t, false);
+        check(differing(plain.z, fused.z) > 0 && (!c.qkv_adapted || differing(plain.q, fused.q) > 0),
+              tag + " L: the term changed no output");
+        check(c.qkv_adapted || differing(plain.q, fused.q) + differing(plain.k, fused.k) +
+                                       differing(plain.v, fused.v) + differing(plain.state, fused.state) ==
+                                   0,
+              tag + " L: an unadapted q/k/v segment changed");
+    }
+}
+
+void verify_lora_cases(const Problem& p, Buffers& b) {
+    const LoraCase cases[] = {{"rank 16", 16, true}, {"rank 32", 32, true}, {"rank 128 (wide)", 128, true},
+                              {"rank 32, q/k/v unadapted", 32, false}};
+    std::uint32_t seed = 20261210;
+    for (const LoraCase& c : cases) {
+        LoraTerm term = make_lora(c, seed++);
+        for (const int t : {1, 2, 37, 300, 2000, 4096}) verify_lora(p, b, c, term, t, -1, false);
+        for (const auto [t, tail] : {std::pair{300, 172}, std::pair{2000, 464}, std::pair{4096, 1024}, std::pair{37, 37}}) {
+            verify_lora(p, b, c, term, t, tail, false);
+        }
+        verify_lora(p, b, c, term, 300, -1, true);
+        cudaFree(term.b), cudaFree(term.u);
+    }
+    std::printf("L: LoRA after the rounding checked (%zu cases)\n", std::size(cases));
+}
+
 // The timings.
 struct Arm {
     const char* name;
@@ -338,6 +463,70 @@ void bench(const Problem& p, Buffers& b, int t, int limbs) {
     std::printf("   fused - composed: %+.1f us\n", (sum[1] - sum[0]) / (kRounds - 1));
 }
 
+// A rank-32 LoRA term (both segments adapted): the composed adapter route (GEMM, lora_term_add, convolution) against the
+// fused one, with the unadapted routes beside them; arms rotated over five rounds, the first discarded.
+void bench_lora(const Problem& p, Buffers& b, int t) {
+    cudaStream_t s          = nullptr;
+    const LoraCase c        = {"rank 32", 32, true};
+    LoraTerm term           = make_lora(c, 20261211);
+    const auto* bb          = reinterpret_cast<const std::uint16_t*>(term.b);
+    const auto* uu          = reinterpret_cast<const std::uint16_t*>(term.u);
+    const auto composed_lora = [&] {
+        const Q8DualInt8Planes planes = carve_q8_dual_int8_planes(b.workspace, kK, t, 2);
+        launch_q8_dual_int8_encode<2>(p.dx, kK, kK, t, planes, s);
+        launch_q8_dual_int8_linear<2>(operands(p, t), planes.view(), LinearBf16SegmentedOutput<8192, 4096>{b.qkv, b.z},
+                                      LinearIdentityEpilogue{}, s);
+        ops::LoraTermArgs args{};
+        args.columns               = t;
+        args.rank                  = c.rank;
+        args.targets[args.count++] = {.b = bb, .u = uu, .y = b.qkv, .rows = kC, .y_stride = kC,
+                                      .scale = LoraTerm::kQkvScale, .u_stride = 2 * c.rank};
+        args.targets[args.count++] = {.b = bb + static_cast<std::size_t>(kC) * c.rank, .u = uu + c.rank, .y = b.z,
+                                      .rows = 4096, .y_stride = 4096, .scale = LoraTerm::kZScale, .u_stride = 2 * c.rank};
+        ops::lora_term_add(args, s);
+        Tensor qkv(b.qkv, DType::BF16, {kC, t}), conv(p.dconv, DType::BF16, {kC, 4}), state(b.state, DType::BF16, {kC, 3});
+        Tensor q(b.q, DType::BF16, {2048, t}), k(b.k, DType::BF16, {2048, t}), v(b.v, DType::BF16, {4096, t});
+        ops::causal_conv1d_silu_split(qkv, conv, state, state, q, k, v, s);
+    };
+    const auto fused_lora = [&] {
+        q8_gdn_conv_prefill(operands(p, t), 2, {p.dconv, b.state, b.state, b.q, b.k, b.v, b.z}, b.workspace,
+                            b.workspace_bytes, s, -1, &term.addend);
+    };
+    const auto fused = [&] { run_fused<2>(p, b, t, -1, s); };
+    const auto composed = [&] { run_composed<2>(p, b, t, s); };
+    reset_state(p, b);
+    const Arm arms[] = {{"composed + LoRA (GEMM, term pass, conv)", composed_lora},
+                        {"fused + LoRA (term in the epilogue)", fused_lora},
+                        {"fused, no adapter", fused},
+                        {"composed, no adapter", composed}};
+    constexpr int kArms = 4, kRounds = 5, kCalls = 20;
+    float sum[kArms] = {}, lo[kArms], hi[kArms];
+    for (int a = 0; a < kArms; ++a) lo[a] = 1e30f, hi[a] = 0;
+    for (int r = 0; r < kRounds; ++r) {
+        for (int i = 0; i < kArms; ++i) {
+            const int a = (i + r) % kArms;
+            for (int w = 0; w < 3; ++w) arms[a].run();
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0), cudaEventCreate(&e1);
+            cudaEventRecord(e0, s);
+            for (int k = 0; k < kCalls; ++k) arms[a].run();
+            cudaEventRecord(e1, s);
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            cudaEventDestroy(e0), cudaEventDestroy(e1);
+            const float us = ms * 1000.0f / kCalls;
+            if (r > 0) sum[a] += us, lo[a] = std::min(lo[a], us), hi[a] = std::max(hi[a], us);
+        }
+    }
+    std::printf("[LoRA rank 32, 2 limb, T %d] (mean of rounds 2-%d; min..max)\n", t, kRounds);
+    for (int a = 0; a < kArms; ++a)
+        std::printf("   %-42s %8.1f us  (%.1f..%.1f)\n", arms[a].name, sum[a] / (kRounds - 1), lo[a], hi[a]);
+    std::printf("   fused + LoRA - composed + LoRA: %+.1f us; fused + LoRA - fused: %+.1f us\n",
+                (sum[1] - sum[0]) / (kRounds - 1), (sum[1] - sum[2]) / (kRounds - 1));
+    cudaFree(term.b), cudaFree(term.u);
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(q8_gdn_conv_prefill) {
@@ -347,9 +536,11 @@ INFERNIX_OP_TEST(q8_gdn_conv_prefill) {
     if (run_bench) {
         for (const int limbs : {2, 1})
             for (const int t : {4096, 2048}) bench(p, b, t, limbs);
+        for (const int t : {4096, 2048}) bench_lora(p, b, t);
     } else {
         verify_widths<2>(p, b);
         verify_widths<1>(p, b);
+        verify_lora_cases(p, b);
         if (failures == 0) std::printf("PASS q8-gdn-conv-prefill (bit-identical to the composed route; FP64 oracle)\n");
     }
     free_buffers(b);

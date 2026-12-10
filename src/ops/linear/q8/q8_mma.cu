@@ -41,6 +41,23 @@ void launch_q8_a16_wide_t128(const Tensor& x, const Weight& w, Tensor& out, cuda
         launch_q8_a16_mma<q8_instances::MmaR64T128>(p, output, LinearIdentityEpilogue{}, stream);
     });
 }
+std::int32_t q8_ring_min_tokens() noexcept { return kQ8RingMinTokens; }
+void launch_q8_a16_wide_t128_lora_rounded(const Tensor& x, const Weight& w, Tensor& out, const LoraAddend& lora,
+                                          cudaStream_t stream) {
+    const Q8LinearOperands p = q8_linear_operands(x, w);
+    if (p.tokens < kQ8RingMinTokens || p.rows % RowSplitRingTile128::BM != 0 || out.dtype != DType::BF16) {
+        throw std::invalid_argument("q8 ring: a LoRA term after the rounding takes the ring's widths, whole row tiles "
+                                    "and a BF16 output");
+    }
+    validate_q8_operands(p);
+    with_lora_rounded_term(lora, [&](auto term) {
+        LoraRoundedEpilogue<LinearIdentityEpilogue, decltype(term)> epilogue{};
+        epilogue.lora_rounded = term;
+        launch_rowsplit_ring_linear<Q8RingFormat, RowSplitRingTile128, kRowSplitRingStages, kRowSplitRingProducerWarps>(
+            p.x, Q8RingFormat::Weights{p.codes, p.scales}, p.rows, p.k, p.padded_k, p.tokens,
+            LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), p.rows}, epilogue, stream);
+    });
+}
 INFERNIX_Q8_MMA_LAUNCHER(launch_q8_a16_mma_r96_t96, MmaR96T96)
 INFERNIX_Q8_MMA_LAUNCHER(launch_q8_a16_mma_r128_t64, MmaR128T64)
 INFERNIX_Q8_MMA_LAUNCHER(launch_q8_a16_mma_r128_t80, MmaR128T80)

@@ -103,6 +103,23 @@ void rowsplit_ring_linear_kernel(const __nv_bfloat16* __restrict__ x, typename F
         }
     }
 
+    if constexpr (kLoraRoundedEpilogue<Epilogue>) {
+        // --lora after the rounding (a prompt call's term, LoraRoundedEpilogue): lora_term_add's bits on the BF16
+        // output, added to each consumer warp's fragments before the store below rounds them again.
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        const int wm = warp / Tile::WARPS_N, wn = warp % Tile::WARPS_N;
+        lora_add_rows_tile_rounded<MT, NT>(
+            epilogue.lora_rounded, acc,
+            [&](int mm, int i) {
+                const int r = row0 + wm * Tile::WM + mm * 16 + i;
+                return r < rows ? r : rows - 1;
+            },
+            [&](int mn, int j) {
+                const int t = col0 + wn * Tile::WN + mn * 8 + j;
+                return t < cols ? token_begin + t : -1;
+            });
+    }
+
     using Schedule = RowSplitRingSchedule<Ring, Tile>;
     if constexpr (requires {
                       epilogue.template finish_tile<Schedule, Full>(output, static_cast<__nv_bfloat16*>(nullptr), acc,

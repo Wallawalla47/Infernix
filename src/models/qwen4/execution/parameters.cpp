@@ -633,6 +633,7 @@ void Parameters::prepare_lora() {
         std::uint32_t rank = 0;        // padded: the module's (lossless) or its site's
         std::int32_t u_offset = 0;     // the module's rows of its site's U
         const LoraSite* site  = nullptr;
+        std::int32_t parent_row = 0;   // the module's first row of its parent's B
     };
     std::vector<Placed> placed(modules.size());
     std::uint64_t size = 0;
@@ -719,10 +720,11 @@ void Parameters::prepare_lora() {
                     for (std::uint32_t k = 0; k < m.rank; ++k) { stage[n * R + k] = bf16_rn(b[n * m.rank + k]); }
                 }
                 lora_storage_.copy_from_host(stage.data(), stage.size() * sizeof(std::uint16_t), s.b_offsets[j]);
-                placed[i] = {.b        = s.b_offsets[j],
-                             .rank     = R,
-                             .u_offset = static_cast<std::int32_t>(j * R),
-                             .site     = &lora_sites_.back()};
+                placed[i] = {.b          = s.b_offsets[j],
+                             .rank       = R,
+                             .u_offset   = static_cast<std::int32_t>(j * R),
+                             .site       = &lora_sites_.back(),
+                             .parent_row = static_cast<std::int32_t>(s.parent_rows[j])};
             }
         }
     }
@@ -732,11 +734,12 @@ void Parameters::prepare_lora() {
         const auto R                      = static_cast<std::int32_t>(placed[i].rank);
         const std::uint64_t n             = rows != 0 ? rows : m.out;
         if (!lossless) {
-            return LowRankUpdate{.gate     = ops::LowRankGate{.scale = m.scale},
-                                 .site     = placed[i].site,
-                                 .b        = base + placed[i].b + first * std::uint64_t(R) * sizeof(std::uint16_t),
-                                 .rows     = static_cast<std::int32_t>(n),
-                                 .u_offset = placed[i].u_offset};
+            return LowRankUpdate{.gate       = ops::LowRankGate{.scale = m.scale},
+                                 .site       = placed[i].site,
+                                 .b          = base + placed[i].b + first * std::uint64_t(R) * sizeof(std::uint16_t),
+                                 .rows       = static_cast<std::int32_t>(n),
+                                 .u_offset   = placed[i].u_offset,
+                                 .parent_row = placed[i].parent_row + static_cast<std::int32_t>(first)};
         }
         return LowRankUpdate{.up    = Tensor(base + placed[i].b + first * std::uint64_t(R) * sizeof(float), DType::FP32,
                                              {R, static_cast<std::int32_t>(n)}),

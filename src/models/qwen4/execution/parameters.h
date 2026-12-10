@@ -62,11 +62,13 @@ struct LowRankUpdate {
     // ever (FP32, each value exactly split).
     const void* down3 = nullptr;
     // A --lora module on the fast routes: its site (whose shrink computes U), its rows of U from u_offset, and B BF16
-    // [rows rounded up to 16, the site's rank] (`down` and `up` empty then); ops::lora_term_add adds gate.scale B U to
-    // the projection's rounded output.
+    // [rows rounded up to 16, the site's rank] (`down` and `up` empty then), whose first row is row parent_row of its
+    // parent projection's B (LoraSiteLayout: a parent's B holds all of its rows). The adapted projection adds
+    // gate.scale B U to its output in its epilogue (ops::LoraAddend over the parent), or ops::lora_term_add adds it to
+    // the projection's rounded output where the route has no adapter instance (Forward::lora_terms).
     const LoraSite* site = nullptr;
     const void* b        = nullptr;
-    std::int32_t rows = 0, u_offset = 0;
+    std::int32_t rows = 0, u_offset = 0, parent_row = 0;
 };
 
 // The low-rank updates of one layer's projections by site: a loop visit's (LoopSite: a later pass's core visit or, with

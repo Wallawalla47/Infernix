@@ -16,6 +16,7 @@
 #include "ops/linear/q8/q8_operands.h"
 #include "ops/linear/q8/q8_shared.cuh"
 #include "ops/linear/common/epilogue.cuh"
+#include "ops/lora/lora_device.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -93,8 +94,11 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                                                     ColumnPolicy column_policy = {}) {
     // Every kernel built on this streams its weights through the K loop: wait for the producer
     // before reading anything else (a no-op unless the launch is a programmatic dependent), and let
-    // dependents launch once that loop is done.
-    pdl::enter_streaming();
+    // dependents launch once that loop is done. The adapter instance (--lora), whose producer is its lora_shrink,
+    // waits after issuing its first blocks' weights and prefetching its B rows (immutable operands): the shrink's
+    // latency overlaps the weight stream's start.
+    constexpr bool kEarlyWeights = kLoraEpilogue<Epilogue>;
+    if constexpr (!kEarlyWeights) { pdl::enter_streaming(); }
     constexpr int ActiveCols        = Schedule::kTokenCapacity;
     const auto* __restrict__ x      = operands.x;
     const auto* __restrict__ codes  = operands.codes;
@@ -140,6 +144,32 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     const int k_split = warp;
 
     const int cta_row0 = static_cast<int>(blockIdx.x) * kCtaRows;
+    // --lora: warp 0 computes its tile's terms (lora_rows_tile_terms) once the first blocks' copies are in flight, its
+    // reads of B (prefetched into L2 before the wait) and U beside theirs, and adds them in the epilogue; U is complete
+    // (after the wait). Rows past the parent (a partial last tile) read the last row's operands and are not stored.
+    [[maybe_unused]] const int last_row = operands.rows - 1;
+    [[maybe_unused]] const auto row_of  = [&](int mm, int i) { return min(cta_row0 + mm * 16 + i, last_row); };
+    [[maybe_unused]] const auto token_of = [&](int mn, int j) {
+        const int col = mn * 8 + j;
+        return col < live_columns ? column_offset + col : -1;
+    };
+    [[maybe_unused]] std::conditional_t<kLoraEpilogue<Epilogue>, LoraRowsTileTerms<kRowTiles, kNt>, char> lora_terms;
+    const auto compute_lora_terms = [&] {
+        if constexpr (kLoraEpilogue<Epilogue>) {
+            static_assert(!kFragmentEpilogue && !kRowEpilogue && std::is_same_v<RowPolicy, Q8SlicedKIdentityRows>,
+                          "the adapter instance serves identity rows with the plain tile store");
+            if (k_split == 0) { lora_rows_tile_terms<kRowTiles, kNt>(epilogue.lora, lora_terms, row_of, token_of); }
+        }
+    };
+    // The adapter instance's wait, after its first blocks' weight copies are issued: B's rows into L2 (the adapted
+    // segments' rows; immutable), then the wait for the shrink (and so for x's producer before it).
+    const auto lora_wait = [&] {
+        if constexpr (kEarlyWeights) {
+            lora_prefetch_b_rows(epilogue.lora, kRowTiles * 16, [&](int i) { return min(cta_row0 + i, last_row); },
+                                 tid, kWarps * 32);
+            pdl::enter_streaming();
+        }
+    };
 
     const auto stage_x = [&](int slot, int group_k0) {
         auto& b_shared              = shared.staging[slot].activations;
@@ -358,9 +388,16 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     constexpr int kGroupUnroll =
         Schedule::kStaticK > 0 && Schedule::kStaticK <= 6144 ? Schedule::kStaticK / kGroupK : 12;
     if constexpr (Schedule::kStages <= 2) {
+        // The adapter instance issues both slots' weights before its wait (block 1's x follows in the loop).
+        constexpr bool kEarlySecond = kEarlyWeights && Schedule::kStages == 2;
         stage_codes(0, 0);
+        if constexpr (kEarlySecond) {
+            if (kGroups > 1) { stage_codes(1, kGroupK); }
+        }
+        lora_wait();
         stage_x(0, 0);
         cp_commit();
+        compute_lora_terms();
         cp_wait<0>();
         __syncthreads();
 #pragma unroll kGroupUnroll
@@ -369,7 +406,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
             const int slot     = group_index % Schedule::kStages;
             if constexpr (Schedule::kStages == 2) {
                 if (group_index + 1 < kGroups) {
-                    stage_codes(slot ^ 1, group_k0 + kGroupK);
+                    if (!kEarlySecond || group_index > 0) { stage_codes(slot ^ 1, group_k0 + kGroupK); }
                     stage_x(slot ^ 1, group_k0 + kGroupK);
                     cp_commit();
                 }
@@ -390,14 +427,24 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         // Stages - 1 blocks in flight ahead of the one computed (the one- and two-stage pipelines above wait a whole
         // DRAM trip a block whenever a block's MMAs are shorter than its fetch, as at decode widths): a commit group
         // per block, empty past the last, so block i is complete once at most Stages - 1 groups are pending.
+        // The adapter instance issues every prologue block's weights before its wait, then their x (block 0's commit
+        // group holds every prologue weight copy: complete with it).
+        if constexpr (kEarlyWeights) {
+#pragma unroll
+            for (int stage = 0; stage < Schedule::kStages; ++stage) {
+                if (stage < kGroups) { stage_codes(stage, stage * kGroupK); }
+            }
+            lora_wait();
+        }
 #pragma unroll
         for (int stage = 0; stage < Schedule::kStages; ++stage) {
             if (stage < kGroups) {
-                stage_codes(stage, stage * kGroupK);
+                if constexpr (!kEarlyWeights) { stage_codes(stage, stage * kGroupK); }
                 stage_x(stage, stage * kGroupK);
             }
             cp_commit();
         }
+        compute_lora_terms();
 #pragma unroll kGroupUnroll
         for (int group_index = 0; group_index < kGroups; ++group_index) {
             const int slot = group_index % Schedule::kStages;
@@ -453,6 +500,54 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         }
     }
     __syncthreads();
+
+    if constexpr (kLoraEpilogue<Epilogue>) {
+        // --lora (include/infernix/ops/lora.h): the reduced FP32 sums take the epilogue, then the canonical term
+        // before the BF16 rounding, then the plain tile store. B = 0 stores the no-adapter instance's bits.
+        if (k_split == 0) {
+            float values[kRowTiles][kNt][4];
+#pragma unroll
+            for (int tile = 0; tile < kRowTiles; ++tile) {
+#pragma unroll
+                for (int ni = 0; ni < kNt; ++ni) {
+                    float4 sum = make_float4(acc[tile][ni][0], acc[tile][ni][1], acc[tile][ni][2],
+                                             acc[tile][ni][3]);
+#pragma unroll
+                    for (int split = 2; split < kWarps; split += 2) {
+                        const float4 value = load_vec<float4>(partial + partial_index(split, tile, ni));
+                        sum.x += value.x;
+                        sum.y += value.y;
+                        sum.z += value.z;
+                        sum.w += value.w;
+                    }
+                    values[tile][ni][0] = sum.x;
+                    values[tile][ni][1] = sum.y;
+                    values[tile][ni][2] = sum.z;
+                    values[tile][ni][3] = sum.w;
+                }
+            }
+            lora_finish_rows_tile<kRowTiles, kNt>(epilogue, values, row_of, token_of,
+                                                  [](int, int, float v) { return v; }, &lora_terms);
+            const auto output_tile = linear_output_tile<kCtaRows>(output, cta_row0);
+#pragma unroll
+            for (int tile = 0; tile < kRowTiles; ++tile) {
+                const int tile_row0 = cta_row0 + tile * 16;
+#pragma unroll
+                for (int ni = 0; ni < kNt; ++ni) {
+                    const int col0   = ni * 8 + 2 * lid;
+                    const auto store = [&](int row, int col, float value) {
+                        if ((FullWeights || row < operands.rows) && col < live_columns)
+                            output_tile.store(row, column_offset + col, value);
+                    };
+                    store(tile_row0 + gid, col0, values[tile][ni][0]);
+                    store(tile_row0 + gid, col0 + 1, values[tile][ni][1]);
+                    store(tile_row0 + gid + 8, col0, values[tile][ni][2]);
+                    store(tile_row0 + gid + 8, col0 + 1, values[tile][ni][3]);
+                }
+            }
+        }
+        return;
+    }
 
     if (k_split == 0) {
         float* projected = partial;

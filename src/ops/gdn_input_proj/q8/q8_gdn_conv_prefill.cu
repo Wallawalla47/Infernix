@@ -38,7 +38,7 @@ static_assert(tile_fits<Q8DualInt8Tile, 1>() && tile_fits<Q8DualInt8Tile, 2>() &
 
 template <int Limbs>
 void run(const Q8LinearOperands& operands, const Q8GdnConvPrefillBuffers& buffers, unsigned char* workspace,
-         cudaStream_t stream, int forced_tail) {
+         cudaStream_t stream, int forced_tail, const LoraAddend* lora) {
     const Q8GdnConvTiles tiles = tiles_of(operands.tokens, forced_tail);
     const Q8DualInt8Planes planes = carve_q8_dual_int8_planes(workspace, operands.padded_k, operands.tokens, Limbs);
     auto* rim = reinterpret_cast<__nv_bfloat16*>(workspace + rim_offset(operands.padded_k, operands.tokens, Limbs));
@@ -46,8 +46,20 @@ void run(const Q8LinearOperands& operands, const Q8GdnConvPrefillBuffers& buffer
     const Q8GdnConvOutput output{{reinterpret_cast<__nv_bfloat162*>(buffers.q), reinterpret_cast<__nv_bfloat162*>(buffers.k),
                                   reinterpret_cast<__nv_bfloat162*>(buffers.v)},
                                  buffers.z};
-    launch_q8_dual_int8_linear<Limbs>(operands, planes.view(), output,
-                                      Q8GdnConvPrefillEpilogue{buffers.conv_weight, rim, tiles}, stream, forced_tail);
+    const Q8GdnConvPrefillEpilogue epilogue{buffers.conv_weight, rim, tiles};
+    if (lora != nullptr && lora->present()) {
+        // The q/k/v and z rows' term after the projection's rounding, before the convolution reads the tile.
+        if constexpr (Limbs == 2) {
+            with_lora_rounded_term(*lora, [&](auto term) {
+                const LoraRoundedEpilogue<Q8GdnConvPrefillEpilogue, decltype(term)> adapted{epilogue, term};
+                launch_q8_dual_int8_linear<Limbs>(operands, planes.view(), output, adapted, stream, forced_tail);
+            });
+        } else {
+            throw std::invalid_argument("q8 GDN conv prefill: a LoRA term takes two limbs");
+        }
+    } else {
+        launch_q8_dual_int8_linear<Limbs>(operands, planes.view(), output, epilogue, stream, forced_tail);
+    }
     const dim3 grid(static_cast<unsigned>((kQ8GdnConvChannels / 2 + 255) / 256), static_cast<unsigned>(tiles.tiles()));
     q8_gdn_conv_seam_kernel<<<grid, 256, 0, stream>>>(buffers.conv_weight, buffers.state_in, buffers.state_out, rim, output,
                                                       tiles);
@@ -72,8 +84,12 @@ std::size_t q8_gdn_conv_prefill_workspace_bytes(std::int32_t rows, std::int32_t 
 }
 
 void q8_gdn_conv_prefill(const Q8LinearOperands& operands, int limbs, const Q8GdnConvPrefillBuffers& buffers,
-                         void* workspace, std::size_t workspace_bytes, cudaStream_t stream, int forced_tail) {
+                         void* workspace, std::size_t workspace_bytes, cudaStream_t stream, int forced_tail,
+                         const LoraAddend* lora) {
     if (limbs != 1 && limbs != 2) { throw std::invalid_argument("q8 GDN conv prefill: limbs must be 1 or 2"); }
+    if (lora != nullptr && lora->present() && limbs != 2) {
+        throw std::invalid_argument("q8 GDN conv prefill: a LoRA term takes two limbs");
+    }
     validate_q8_operands(operands);
     const LinearRoutes routes = limbs == 1 ? LinearRoutes::Q8Int8 : LinearRoutes::Q8DualInt8;
     if (!q8_gdn_conv_prefill_admits(operands.rows, operands.k, operands.padded_k, operands.tokens, routes)) {
@@ -85,15 +101,15 @@ void q8_gdn_conv_prefill(const Q8LinearOperands& operands, int limbs, const Q8Gd
     }
     auto* base = static_cast<unsigned char*>(workspace);
     if (limbs == 2) {
-        run<2>(operands, buffers, base, stream, forced_tail);
+        run<2>(operands, buffers, base, stream, forced_tail, lora);
     } else {
-        run<1>(operands, buffers, base, stream, forced_tail);
+        run<1>(operands, buffers, base, stream, forced_tail, lora);
     }
 }
 
 void q8_gdn_conv_prefill(const Tensor& x, const Weight& weight, const Tensor& conv_weight, const Tensor& conv_state_in,
                          Tensor& conv_state_out, Tensor& query, Tensor& key, Tensor& value, Tensor& z, LinearRoutes routes,
-                         WorkspaceArena& workspace, cudaStream_t stream) {
+                         WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora) {
     const int limbs = q8_dual_int8_limbs(routes);
     const Q8LinearOperands operands = q8_linear_operands(x, weight);
     if (!q8_gdn_conv_prefill_admits(operands.rows, operands.k, operands.padded_k, operands.tokens, routes)) {
@@ -109,7 +125,7 @@ void q8_gdn_conv_prefill(const Tensor& x, const Weight& weight, const Tensor& co
                          static_cast<__nv_bfloat16*>(conv_state_out.data), static_cast<__nv_bfloat16*>(query.data),
                          static_cast<__nv_bfloat16*>(key.data), static_cast<__nv_bfloat16*>(value.data),
                          static_cast<__nv_bfloat16*>(z.data)},
-                        span.data, bytes, stream);
+                        span.data, bytes, stream, -1, lora);
 }
 
 } // namespace infernix::ops::detail

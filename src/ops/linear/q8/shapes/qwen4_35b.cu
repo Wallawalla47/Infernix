@@ -64,6 +64,14 @@ Q8Launch select_q8_n2048_k512(std::int32_t tokens) {
     return launch_q8_a16_wide_t128;
 }
 
+// The shared expert down's adapter instances (--lora): its 1-16 column routes.
+Q8LoraLaunch select_q8_lora_n2048_k512(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_stream_lora<SharedDownStream<4, 4>>;
+    if (tokens <= 8) return launch_q8_a16_stream_lora<SharedDownStream<8, 8>>;
+    if (tokens <= 16) return launch_q8_a16_stream_lora<SharedDownWide>;
+    return nullptr;
+}
+
 Q8Launch select_q8_n2048_k2048(std::int32_t tokens) {
     if (tokens <= 3) return launch_q8_a16_stream_linear<MtpStream<4, 4>>;
     if (tokens <= 4) return launch_q8_a16_simt_r8_t4;

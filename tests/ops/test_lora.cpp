@@ -10,6 +10,10 @@
 //    call's width (the term keeps the routes' request invariance).
 // 4. The wide and two-part B (LoraAddend::split) instances against the narrow / one-array ones: the same term gives
 //    the same bits.
+// 5. Qwen4-35B-A3B's Dense8 adapter instances (the Q8 GDN input, output, shared gate/up and down, and the router's
+//    score row): the same oracle, zero-B identity, column invariance and class checks (check_qwen4_35b).
+// 6. Its prompt calls' term after the rounding on q8-dual-int8 and the staging ring (linear_lora_rounded,
+//    gdn_input_proj_lora_rounded) against linear() then lora_term_add, bit for bit (check_rounded_linear).
 
 #include "ops/host_parallel.h"
 #include "ops/op_family.h"
@@ -19,17 +23,23 @@
 #include "core/weight.h"
 #include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/gdn_gating_proj.h"
+#include "infernix/ops/gdn_input_proj.h"
 #include "infernix/ops/linear_add.h"
+#include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/lora.h"
+#include "infernix/ops/lora_term_add.h"
+#include "infernix/ops/projection_fp32.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -1077,6 +1087,592 @@ int check_invariance() {
 
 } // namespace
 
+// ---------------------------------------------------------------------------------------------------------------
+// Qwen4-35B-A3B's Dense8 adapter instances (its decode and verification calls): the Q8 GDN input [12288,2048] on its
+// column-invariant route, the mixers' output [2048,4096], the shared expert's fused gate/up [1024,2048] (column
+// invariant) and its down [2048,512], and the router's FP32 projection [256 + 1, 2048] with the shared expert's score
+// row adapted. Each, at every width its instances serve:
+//   1. zero weights: the output is the term alone (through the SwiGLU for gate/up), against the FP64 term; an
+//      unadapted segment (u_offset < 0) and the router's expert rows stay exactly zero;
+//   2. B = 0 on non-zero weights: the no-term call's bits (the instance keeps the route's own arithmetic);
+//   3. a random term on non-zero weights: every column's bits in every width the forward takes the epilogue at (decode
+//      and verification calls of up to 16 columns, every width where the route is column-invariant) as in the widest
+//      such call;
+//   4. the wide class on a rank-32 term padded to 128, and the two-part B (rank 48 split at 16), give the narrow /
+//      one-array instances' bits.
+enum class Q35Op { GdnInput, Output, SharedDown, SharedGateUp, Router };
+
+struct Q35Problem {
+    const char* name;
+    Q35Op op;
+    std::int32_t parent_rows, k;
+    std::vector<std::int32_t> widths;
+    // A column's bits do not depend on the call's width up to this width: the widths the reproducible route's
+    // calls take across requests (decode rounds of at most eight rows; a verification round is one row's). Q8
+    // [2048,4096]'s 1-8 column schedules share one 16-warp K reduction; 9-32 reduce over 8 warps (another
+    // association, with or without a term), a width only one row's own verification call takes.
+    std::int32_t invariant_max;
+    // (row_end, U slot (< 0 unadapted), scale)
+    std::vector<std::tuple<std::int32_t, std::int32_t, float>> segments;
+};
+
+// The output elements of a column (the router's FP32, the others' BF16) and the elements' FP64 value from their bits.
+std::int32_t q35_out_rows(const Q35Problem& p) {
+    return p.op == Q35Op::SharedGateUp ? p.parent_rows / 2 : p.parent_rows;
+}
+bool q35_fp32(const Q35Problem& p) { return p.op == Q35Op::Router; }
+
+// One call of the problem's Op over t columns of x (device), with or without a term, on zero or patterned weights;
+// returns the output's bits column-major [out_rows, t] (BF16 bits widened).
+struct Q35Runner {
+    const Q35Problem& p;
+    std::optional<test::GuardedDeviceBuffer> x_d, y_d, w_d, w0_d, router_d, router0_d, score_d, score0_d;
+    Weight weight{}, zero{};
+    std::int32_t max_width = 0;
+
+    Q35Runner(const Q35Problem& problem) : p(problem) {
+        max_width = *std::max_element(p.widths.begin(), p.widths.end());
+        const auto x = random_bf16(static_cast<std::size_t>(p.k) * max_width, 741U + p.k, -1.0F, 1.0F);
+        x_d.emplace(x.size() * 2);
+        x_d->copy_from_host(x.data(), x.size() * 2);
+        y_d.emplace(static_cast<std::size_t>(p.parent_rows) * max_width * 4);
+        if (p.op == Q35Op::Router) {
+            const auto router = random_bf16(static_cast<std::size_t>(256) * p.k, 743U, -0.05F, 0.05F);
+            const auto score  = random_bf16(static_cast<std::size_t>(p.k), 745U, -0.05F, 0.05F);
+            const std::vector<std::uint16_t> zeros(router.size(), 0);
+            router_d.emplace(router.size() * 2);
+            router0_d.emplace(router.size() * 2);
+            score_d.emplace(score.size() * 2);
+            score0_d.emplace(score.size() * 2);
+            router_d->copy_from_host(router.data(), router.size() * 2);
+            router0_d->copy_from_host(zeros.data(), router.size() * 2);
+            score_d->copy_from_host(score.data(), score.size() * 2);
+            score0_d->copy_from_host(zeros.data(), score.size() * 2);
+            return;
+        }
+        const auto packed = qw::make_patterned_weight(QType::Q8_G32_FP16, p.parent_rows, p.k, 747U);
+        const auto empty  = zero_weight(QType::Q8_G32_FP16, p.parent_rows, p.k, {});
+        w_d.emplace(packed.payload.size());
+        w0_d.emplace(empty.payload.size());
+        w_d->copy_from_host(packed.payload.data(), packed.payload.size());
+        w0_d->copy_from_host(empty.payload.data(), empty.payload.size());
+        weight = packed.device_weight(w_d->data());
+        zero   = empty.device_weight(w0_d->data());
+    }
+
+    std::vector<std::uint32_t> run(bool zero_weights, std::int32_t t, const ops::LoraAddend* lora) {
+        const Weight& w = zero_weights ? zero : weight;
+        Tensor x(x_d->data(), DType::BF16, {p.k, t});
+        const std::int32_t rows = q35_out_rows(p);
+        switch (p.op) {
+        case Q35Op::GdnInput: {
+            WorkspaceArena ws(std::max<std::size_t>(
+                ops::gdn_input_proj_workspace_capacity_bytes(QType::Q8_G32_FP16, p.parent_rows, p.k,
+                                                             ops::LinearPolicy::A16ColumnInvariant, 1, max_width),
+                256));
+            auto* base = static_cast<std::uint16_t*>(y_d->data());
+            Tensor qkv(base, DType::BF16, {8192, t}), z(base + static_cast<std::size_t>(8192) * t, DType::BF16, {4096, t});
+            ops::gdn_input_proj(x, w, qkv, z, ops::LinearPolicy::A16ColumnInvariant, ws, nullptr,
+                                ops::LinearRoutes::Exact, lora);
+            break;
+        }
+        case Q35Op::Output:
+        case Q35Op::SharedDown: {
+            WorkspaceArena ws(std::max<std::size_t>(
+                ops::linear_workspace_capacity_bytes(QType::Q8_G32_FP16, p.parent_rows, p.k, ops::LinearPolicy::A16Only,
+                                                     1, max_width),
+                256));
+            Tensor y(y_d->data(), DType::BF16, {rows, t});
+            ops::linear(x, w, y, ops::LinearPolicy::A16Only, ws, nullptr, ops::LinearRoutes::Exact, lora);
+            break;
+        }
+        case Q35Op::SharedGateUp: {
+            WorkspaceArena ws(256);
+            Tensor y(y_d->data(), DType::BF16, {rows, t});
+            ops::linear_swiglu(x, w, y, ops::LinearPolicy::A16ColumnInvariant, ws, nullptr, ops::LinearRoutes::Exact,
+                               lora);
+            break;
+        }
+        case Q35Op::Router: {
+            Tensor router((zero_weights ? router0_d : router_d)->data(), DType::BF16, {p.k, 256});
+            Tensor score((zero_weights ? score0_d : score_d)->data(), DType::BF16, {p.k, 1});
+            const Tensor* weights[] = {&router, &score};
+            Tensor y(y_d->data(), DType::FP32, {rows, t});
+            if (lora != nullptr) {
+                ops::projection_fp32(x, weights, y, *lora, nullptr);
+            } else {
+                ops::projection_fp32(x, weights, y, nullptr);
+            }
+            break;
+        }
+        }
+        test::cuda_synchronize();
+        std::vector<std::uint32_t> out(static_cast<std::size_t>(rows) * t);
+        if (q35_fp32(p)) {
+            y_d->copy_to_host(out.data(), out.size() * 4);
+        } else {
+            std::vector<std::uint16_t> half(out.size());
+            if (p.op == Q35Op::GdnInput) {
+                // qkv's columns then z's: interleave to [12288, t] column-major.
+                std::vector<std::uint16_t> raw(out.size());
+                y_d->copy_to_host(raw.data(), raw.size() * 2);
+                for (std::int32_t c = 0; c < t; ++c) {
+                    std::copy_n(&raw[static_cast<std::size_t>(c) * 8192], 8192, &half[static_cast<std::size_t>(c) * rows]);
+                    std::copy_n(&raw[static_cast<std::size_t>(8192) * t + static_cast<std::size_t>(c) * 4096], 4096,
+                                &half[static_cast<std::size_t>(c) * rows + 8192]);
+                }
+            } else {
+                y_d->copy_to_host(half.data(), half.size() * 2);
+            }
+            for (std::size_t i = 0; i < out.size(); ++i) { out[i] = half[i]; }
+        }
+        return out;
+    }
+
+    double value(std::uint32_t bits) const {
+        if (q35_fp32(p)) {
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        }
+        return bf16(static_cast<std::uint16_t>(bits));
+    }
+};
+
+int compare_bits32(const std::string& label, const std::vector<std::uint32_t>& got, const std::vector<std::uint32_t>& ref,
+                   std::size_t count) {
+    std::size_t differ = 0, first = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (got[i] != ref[i] && differ++ == 0) { first = i; }
+    }
+    if (differ == 0) { return 0; }
+    std::cerr << label << ": " << differ << " of " << count << " differ; first at " << first << " (" << got[first]
+              << " vs " << ref[first] << ")\n";
+    return 1;
+}
+
+// The problem's segments at `rank` (U slot s at s * rank).
+ops::LoraAddend q35_addend(const Q35Problem& p, const void* b, const void* u, std::int32_t rank, std::int32_t slots) {
+    ops::LoraAddend a;
+    a.b      = b;
+    a.rank   = rank;
+    a.u      = u;
+    a.u_rows = slots * rank;
+    for (const auto& [row_end, slot, scale] : p.segments) {
+        a.segment[static_cast<std::size_t>(a.segments++)] = {row_end, slot < 0 ? -1 : slot * rank, slot < 0 ? 0.0F : scale};
+    }
+    return a;
+}
+
+std::int32_t q35_slots(const Q35Problem& p) {
+    std::int32_t slots = 0;
+    for (const auto& segment : p.segments) { slots = std::max(slots, std::get<1>(segment) + 1); }
+    return slots;
+}
+
+int check_q35_problem(const Q35Problem& p) {
+    int failures = 0;
+    Q35Runner runner(p);
+    const std::int32_t rows = q35_out_rows(p), slots = q35_slots(p), maxw = runner.max_width;
+    const std::string name  = p.name;
+    // 1. Zero weights against the FP64 term, narrow and wide ranks.
+    for (const std::int32_t rank : {16, 64, 128}) {
+        std::vector<ops::LoraSegment> segments;
+        for (const auto& [row_end, slot, scale] : p.segments) {
+            segments.push_back({row_end, slot < 0 ? -1 : slot * rank, slot < 0 ? 0.0F : scale});
+        }
+        test::GuardedDeviceBuffer b_d(static_cast<std::size_t>(p.parent_rows) * rank * 2),
+            u_d(static_cast<std::size_t>(slots * rank) * maxw * 2);
+        Term term;
+        {
+            // make_term takes an initializer list: build the term by hand from the problem's segments.
+            term.rows   = p.parent_rows;
+            term.rank   = rank;
+            term.u_rows = slots * rank;
+            term.b      = random_bf16(static_cast<std::size_t>(p.parent_rows) * rank, 751U + rank, -0.05F, 0.05F);
+            term.u      = random_bf16(static_cast<std::size_t>(term.u_rows) * maxw, 753U + rank, -3.0F, 3.0F);
+            b_d.copy_from_host(term.b.data(), term.b.size() * 2);
+            u_d.copy_from_host(term.u.data(), term.u.size() * 2);
+            term.addend = q35_addend(p, b_d.data(), u_d.data(), rank, slots);
+            term.values.assign(static_cast<std::size_t>(p.parent_rows) * maxw, 0.0);
+            for (std::int32_t c = 0; c < maxw; ++c) {
+                int s = 0;
+                for (std::int32_t row = 0; row < p.parent_rows; ++row) {
+                    while (s + 1 < term.addend.segments && row >= term.addend.segment[s].row_end) { ++s; }
+                    const ops::LoraSegment& seg = term.addend.segment[s];
+                    if (seg.u_offset < 0) { continue; }
+                    double sum = 0.0;
+                    for (std::int32_t j = 0; j < rank; ++j) {
+                        sum += bf16(term.b[static_cast<std::size_t>(row) * rank + j]) *
+                               bf16(term.u[static_cast<std::size_t>(c) * term.u_rows + seg.u_offset + j]);
+                    }
+                    term.values[static_cast<std::size_t>(c) * p.parent_rows + row] = sum * seg.scale;
+                }
+            }
+        }
+        for (const std::int32_t t : p.widths) {
+            const std::vector<std::uint32_t> out = runner.run(true, t, &term.addend);
+            std::vector<double> got(out.size()), ref(out.size());
+            for (std::int32_t c = 0; c < t; ++c) {
+                for (std::int32_t row = 0; row < rows; ++row) {
+                    const std::size_t i = static_cast<std::size_t>(c) * rows + row;
+                    got[i]              = runner.value(out[i]);
+                    if (p.op == Q35Op::SharedGateUp) {
+                        const double g = term.value(row, c), u = term.value(rows + row, c);
+                        ref[i]         = g / (1.0 + std::exp(-g)) * u;
+                    } else {
+                        ref[i] = term.value(row, c);
+                    }
+                }
+            }
+            // BF16 outputs: the output's rounding plus the term's FP32 / BF16-U arithmetic; FP32 outputs: the chain's
+            // FP32 accumulation and the scale's product. Rows whose term is 0 must be exactly 0 either way.
+            failures += compare(name + " term r=" + std::to_string(rank) + " T=" + std::to_string(t), got, ref,
+                                q35_fp32(p) ? 1.0e-5 : 1.0 / 128.0, q35_fp32(p) ? 1.0e-7 : 1.0e-4);
+        }
+    }
+    // 2. B = 0 on non-zero weights: the no-term call's bits.
+    {
+        const std::int32_t rank = 32;
+        const std::vector<std::uint16_t> zeros(static_cast<std::size_t>(p.parent_rows) * rank, 0);
+        const auto u = random_bf16(static_cast<std::size_t>(slots * rank) * maxw, 757U, -3.0F, 3.0F);
+        test::GuardedDeviceBuffer b_d(zeros.size() * 2), u_d(u.size() * 2);
+        b_d.copy_from_host(zeros.data(), zeros.size() * 2);
+        u_d.copy_from_host(u.data(), u.size() * 2);
+        const ops::LoraAddend addend = q35_addend(p, b_d.data(), u_d.data(), rank, slots);
+        for (const std::int32_t t : p.widths) {
+            const auto with = runner.run(false, t, &addend), without = runner.run(false, t, nullptr);
+            failures += compare_bits32(name + " zero-B identity T=" + std::to_string(t), with, without, with.size());
+        }
+    }
+    // 3 and 4. A random term on non-zero weights: column invariance, the padded wide class and the two-part B.
+    {
+        const std::int32_t rank = 48, split = 16, padded = 128;
+        const auto b = random_bf16(static_cast<std::size_t>(p.parent_rows) * rank, 761U, -0.05F, 0.05F);
+        const auto u = random_bf16(static_cast<std::size_t>(slots * rank) * maxw, 763U, -3.0F, 3.0F);
+        std::vector<std::uint16_t> first(static_cast<std::size_t>(p.parent_rows) * split),
+            second(static_cast<std::size_t>(p.parent_rows) * (rank - split)),
+            b_wide(static_cast<std::size_t>(p.parent_rows) * padded, 0);
+        for (std::int32_t row = 0; row < p.parent_rows; ++row) {
+            const std::size_t at = static_cast<std::size_t>(row) * rank;
+            std::copy_n(&b[at], split, &first[static_cast<std::size_t>(row) * split]);
+            std::copy_n(&b[at + split], rank - split, &second[static_cast<std::size_t>(row) * (rank - split)]);
+            std::copy_n(&b[at], rank, &b_wide[static_cast<std::size_t>(row) * padded]);
+        }
+        // The padded U: each slot's rank rows, then random rows the zero columns of B multiply.
+        auto u_wide = random_bf16(static_cast<std::size_t>(slots * padded) * maxw, 765U, -3.0F, 3.0F);
+        for (std::int32_t c = 0; c < maxw; ++c) {
+            for (std::int32_t s = 0; s < slots; ++s) {
+                std::copy_n(&u[static_cast<std::size_t>(c) * slots * rank + static_cast<std::size_t>(s) * rank], rank,
+                            &u_wide[static_cast<std::size_t>(c) * slots * padded + static_cast<std::size_t>(s) * padded]);
+            }
+        }
+        test::GuardedDeviceBuffer b_d(b.size() * 2), u_d(u.size() * 2), first_d(first.size() * 2),
+            second_d(second.size() * 2), bw_d(b_wide.size() * 2), uw_d(u_wide.size() * 2);
+        b_d.copy_from_host(b.data(), b.size() * 2);
+        u_d.copy_from_host(u.data(), u.size() * 2);
+        first_d.copy_from_host(first.data(), first.size() * 2);
+        second_d.copy_from_host(second.data(), second.size() * 2);
+        bw_d.copy_from_host(b_wide.data(), b_wide.size() * 2);
+        uw_d.copy_from_host(u_wide.data(), u_wide.size() * 2);
+        const ops::LoraAddend whole = q35_addend(p, b_d.data(), u_d.data(), rank, slots);
+        ops::LoraAddend parts       = whole;
+        parts.b                     = first_d.data();
+        parts.b2                    = second_d.data();
+        parts.split                 = split;
+        const ops::LoraAddend wide  = q35_addend(p, bw_d.data(), uw_d.data(), padded, slots);
+        std::int32_t invariant_width = 0;
+        for (const std::int32_t t : p.widths) {
+            if (t <= p.invariant_max) { invariant_width = std::max(invariant_width, t); }
+        }
+        // Column invariance up to the problem's invariant width, with the term and without (the class the
+        // reproducible route's calls stay in: the no-term call must keep it too, or the class is wrong).
+        const std::vector<std::uint32_t> widest       = runner.run(false, invariant_width, &whole);
+        const std::vector<std::uint32_t> widest_plain = runner.run(false, invariant_width, nullptr);
+        for (const std::int32_t t : p.widths) {
+            const auto narrow = runner.run(false, t, &whole);
+            if (t <= p.invariant_max) {
+                const std::string at = " T=" + std::to_string(t) + " (as at T=" + std::to_string(invariant_width) + ")";
+                const auto plain     = runner.run(false, t, nullptr);
+                failures += compare_bits32(name + " no-term column invariance" + at, plain, widest_plain, plain.size());
+                failures += compare_bits32(name + " column invariance" + at, narrow, widest, narrow.size());
+            }
+            failures += compare_bits32(name + " two-part B = one array T=" + std::to_string(t),
+                                       runner.run(false, t, &parts), narrow, narrow.size());
+            failures += compare_bits32(name + " wide class = narrow T=" + std::to_string(t),
+                                       runner.run(false, t, &wide), narrow, narrow.size());
+        }
+    }
+    return failures;
+}
+
+int check_qwen4_35b() {
+    const std::vector<Q35Problem> problems = {
+        // qkv's first 4096 rows at slot 0, the next 4096 unadapted, z at slot 1.
+        {"gdn_input_proj q8 [12288,2048]", Q35Op::GdnInput, 12288, 2048,
+         {1, 2, 3, 5, 7, 8, 9, 12, 16, 17, 24, 32, 33, 48, 64, 100}, 100,
+         {{4096, 0, 2.0F}, {8192, -1, 0.0F}, {12288, 1, 0.5F}}},
+        {"linear q8 [2048,4096]", Q35Op::Output, 2048, 4096,
+         {1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65, 100, 128}, 8, {{2048, 0, 2.0F}}},
+        {"linear q8 [2048,512]", Q35Op::SharedDown, 2048, 512, {1, 2, 3, 4, 5, 8, 9, 12, 16}, 16, {{2048, 0, 2.0F}}},
+        {"linear_swiglu q8 [1024,2048]", Q35Op::SharedGateUp, 1024, 2048, {1, 2, 3, 8, 9, 15, 16, 17, 40}, 40,
+         {{512, 0, 2.0F}, {1024, 1, 0.5F}}},
+        {"projection_fp32 router [257,2048]", Q35Op::Router, 257, 2048, {1, 2, 7, 8, 9, 16}, 16,
+         {{256, -1, 0.0F}, {257, 0, 2.0F}}},
+    };
+    int failures = 0;
+    for (const Q35Problem& p : problems) {
+        try {
+            failures += check_q35_problem(p);
+        } catch (const std::exception& error) {
+            std::cerr << "lora test " << p.name << ": " << error.what() << '\n';
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. A prompt call's term after the rounding, in the epilogue of q8-dual-int8's two limbs or the staging ring
+//    (linear_lora_rounded, gdn_input_proj_lora_rounded), against the composed route it replaces, linear() under the
+//    same routes then lora_term_add on its output: every output bit, at Qwen4-35B-A3B's Q8 parents on those routes
+//    ([2048,4096], the gate/up parent [1024,2048] in two segments, the GDN input parent [12288,2048] into qkv and z
+//    with an unadapted segment, the shared down [2048,512] on the ring), narrow (16, 32) and wide (128) ranks, widths
+//    across the tail tiles and token slices, and a column holding an Inf (non-finite through both). B = 0 gives
+//    linear()'s bits but for its negative zeros (the add makes them +0, as lora_term_add's does). Where it is
+//    registered.
+enum class RoundedOp { Linear, GdnInput };
+
+struct RoundedProblem {
+    const char* name;
+    RoundedOp op;
+    std::int32_t rows, k;
+    // (row_end, U slot (< 0 unadapted), scale)
+    std::vector<std::tuple<std::int32_t, std::int32_t, float>> segments;
+    ops::LinearRoutes routes                = ops::LinearRoutes::Q8DualInt8;
+    std::vector<std::int32_t> widths        = {1, 2, 37, 128, 300, 1000, 2048};
+};
+
+// The rows of each tensor the Op writes, in parent order.
+std::vector<std::int32_t> rounded_parts(const RoundedProblem& p) {
+    switch (p.op) {
+    case RoundedOp::GdnInput: return {8192, 4096};
+    case RoundedOp::Linear: break;
+    }
+    return {p.rows};
+}
+
+int check_rounded_problem(const RoundedProblem& p, std::int32_t rank) {
+    const ops::LinearRoutes routes          = p.routes;
+    const ops::LinearPolicy policy          = ops::LinearPolicy::A16Only;
+    const std::vector<std::int32_t>& widths = p.widths;
+    const std::int32_t kMaxT                = *std::max_element(widths.begin(), widths.end());
+    std::int32_t slots = 0;
+    for (const auto& s : p.segments) { slots = std::max(slots, std::get<1>(s) + 1); }
+    const std::string name = std::string(p.name) + " rank " + std::to_string(rank);
+    int failures           = 0;
+    const auto packed = qw::make_patterned_weight(QType::Q8_G32_FP16, p.rows, p.k, 811U + p.rows);
+    test::GuardedDeviceBuffer w_d(packed.payload.size());
+    w_d.copy_from_host(packed.payload.data(), packed.payload.size());
+    const Weight weight = packed.device_weight(w_d.data());
+    const std::vector<std::int32_t> part_rows = rounded_parts(p);
+    // The parts' tensors, one after another (each [rows, T] contiguous at T <= kMaxT).
+    test::GuardedDeviceBuffer y_d(static_cast<std::size_t>(p.rows) * kMaxT * 2);
+    const auto part_tensors = [&](std::int32_t t) {
+        std::vector<Tensor> parts;
+        std::size_t at = 0;
+        for (const std::int32_t n : part_rows) {
+            parts.push_back(Tensor(static_cast<std::uint16_t*>(y_d.data()) + at, DType::BF16, {n, t}));
+            at += static_cast<std::size_t>(n) * kMaxT;
+        }
+        return parts;
+    };
+    const bool registered =
+        p.op == RoundedOp::Linear
+            ? std::all_of(widths.begin(), widths.end(),
+                          [&](std::int32_t t) { return ops::linear_lora_rounded_supported(weight, t, policy, routes); })
+            : ops::gdn_input_proj_lora_rounded_supported(weight.qtype, weight.n, weight.k, routes);
+    if (!registered) {
+        std::cerr << name << ": not registered at every width checked\n";
+        return 1;
+    }
+    auto x = random_bf16(static_cast<std::size_t>(p.k) * kMaxT, 813U + p.k, -1.0F, 1.0F);
+    x[static_cast<std::size_t>(5) * p.k + 17] = 0x7F80; // +Inf in column 5
+    const auto b = random_bf16(static_cast<std::size_t>(p.rows) * rank, 815U + rank, -0.05F, 0.05F);
+    const auto u = random_bf16(static_cast<std::size_t>(slots) * rank * kMaxT, 817U + rank, -3.0F, 3.0F);
+    const std::vector<std::uint16_t> zeros(b.size(), 0);
+    test::GuardedDeviceBuffer x_d(x.size() * 2), b_d(b.size() * 2), b0_d(b.size() * 2), u_d(u.size() * 2),
+        r_d(static_cast<std::size_t>(p.rows) * kMaxT * 2);
+    x_d.copy_from_host(x.data(), x.size() * 2);
+    b_d.copy_from_host(b.data(), b.size() * 2);
+    b0_d.copy_from_host(zeros.data(), zeros.size() * 2);
+    u_d.copy_from_host(u.data(), u.size() * 2);
+    WorkspaceArena ws(std::max<std::size_t>(
+        ops::linear_workspace_capacity_bytes(QType::Q8_G32_FP16, p.rows, p.k, policy, 1, kMaxT, routes), 256));
+    const auto addend_of = [&](const void* bp) {
+        ops::LoraAddend a;
+        a.b      = bp;
+        a.rank   = rank;
+        a.u      = u_d.data();
+        a.u_rows = slots * rank;
+        for (const auto& [row_end, slot, scale] : p.segments) {
+            a.segment[static_cast<std::size_t>(a.segments++)] = {row_end, slot < 0 ? -1 : slot * rank,
+                                                                 slot < 0 ? 0.0F : scale};
+        }
+        return a;
+    };
+    const auto download = [&](test::GuardedDeviceBuffer& d, std::int32_t t) {
+        test::cuda_synchronize();
+        std::vector<std::uint16_t> out(static_cast<std::size_t>(p.rows) * t);
+        d.copy_to_host(out.data(), out.size() * 2);
+        return out;
+    };
+    // The Op under test with `term`, its parts gathered into the parent's [rows, T] order.
+    const auto fused_with = [&](const Tensor& xt, std::int32_t t, const ops::LoraAddend& term) {
+        std::vector<Tensor> parts = part_tensors(t);
+        if (p.op == RoundedOp::Linear) {
+            ops::linear_lora_rounded(xt, weight, parts[0], policy, ws, nullptr, routes, term);
+        } else {
+            ops::gdn_input_proj_lora_rounded(xt, weight, parts[0], parts[1], ws, nullptr, routes, term);
+        }
+        const std::vector<std::uint16_t> stored = download(y_d, kMaxT);
+        std::vector<std::uint16_t> out(static_cast<std::size_t>(p.rows) * t);
+        std::size_t at = 0, first_row = 0;
+        for (const std::int32_t n : part_rows) {
+            for (std::int32_t c = 0; c < t; ++c) {
+                for (std::int32_t r = 0; r < n; ++r) {
+                    out[static_cast<std::size_t>(c) * p.rows + first_row + r] =
+                        stored[at + static_cast<std::size_t>(c) * n + r];
+                }
+            }
+            at += static_cast<std::size_t>(n) * kMaxT;
+            first_row += n;
+        }
+        return out;
+    };
+    for (const std::int32_t t : widths) {
+        const std::string at = name + " T=" + std::to_string(t);
+        Tensor xt(x_d.data(), DType::BF16, {p.k, t}), r(r_d.data(), DType::BF16, {p.rows, t});
+        // Composed: linear(), then lora_term_add on each adapted segment's rows.
+        ops::linear(xt, weight, r, policy, ws, nullptr, routes);
+        ops::LoraTermArgs args{};
+        args.columns   = t;
+        args.rank      = rank;
+        std::int32_t begin = 0;
+        for (const auto& [row_end, slot, scale] : p.segments) {
+            if (slot >= 0) {
+                args.targets[args.count++] = {
+                    .b        = static_cast<const std::uint16_t*>(b_d.data()) + static_cast<std::size_t>(begin) * rank,
+                    .u        = static_cast<const std::uint16_t*>(u_d.data()) + static_cast<std::size_t>(slot) * rank,
+                    .y        = static_cast<std::uint16_t*>(r_d.data()) + begin,
+                    .rows     = row_end - begin,
+                    .y_stride = p.rows,
+                    .scale    = scale,
+                    .u_stride = slots * rank};
+            }
+            begin = row_end;
+        }
+        ops::lora_term_add(args, nullptr);
+        const auto composed = download(r_d, t);
+        const auto fused = fused_with(xt, t, addend_of(b_d.data()));
+        std::size_t differ = 0, first = 0;
+        for (std::size_t i = 0; i < fused.size(); ++i) {
+            if (fused[i] != composed[i] && differ++ == 0) { first = i; }
+        }
+        if (differ != 0) {
+            std::cerr << at << ": " << differ << " of " << fused.size() << " differ from the composed route; first at "
+                      << first << " (" << fused[first] << " vs " << composed[first] << ")\n";
+            ++failures;
+        }
+        // The Inf column: non-finite in both (checked above bit for bit; here that it is non-finite at all: q8-dual-int8
+        // marks the column NaN, the ring's sums carry the Inf).
+        if (t > 5 && (fused[static_cast<std::size_t>(5) * p.rows] & 0x7F80U) != 0x7F80U) {
+            std::cerr << at << ": the Inf column's output is finite\n";
+            ++failures;
+        }
+        // B = 0: linear()'s bits but for negative zeros, which become +0.
+        ops::linear(xt, weight, r, policy, ws, nullptr, routes);
+        const auto plain = download(r_d, t);
+        const auto zeroed = fused_with(xt, t, addend_of(b0_d.data()));
+        std::size_t moved = 0, other = 0;
+        const auto nan = [](std::uint16_t v) { return (v & 0x7FFFU) > 0x7F80U; };
+        for (std::size_t i = 0; i < zeroed.size(); ++i) {
+            if (zeroed[i] == plain[i] || (nan(zeroed[i]) && nan(plain[i]))) { continue; }
+            (plain[i] == 0x8000U && zeroed[i] == 0U ? moved : other) += 1;
+        }
+        if (other != 0) {
+            std::cerr << at << ": B = 0 changed " << other << " outputs other than negative zeros\n";
+            ++failures;
+        }
+        // The term moved each adapted segment (so the comparison above is not of two unadapted calls) and no other row:
+        // a small term moves a large output by less than its BF16 unit, so some of each segment, not all.
+        if (t == widths[std::min<std::size_t>(4, widths.size() - 1)]) {
+            std::int32_t begin = 0;
+            for (const auto& [row_end, slot, scale] : p.segments) {
+                std::size_t changed = 0;
+                for (std::int32_t c = 0; c < t; ++c) {
+                    for (std::int32_t r = begin; r < row_end; ++r) {
+                        const std::size_t i = static_cast<std::size_t>(c) * p.rows + r;
+                        changed += fused[i] != plain[i] && !(nan(fused[i]) && nan(plain[i]));
+                    }
+                }
+                const std::size_t total = static_cast<std::size_t>(row_end - begin) * t;
+                if (slot >= 0 ? changed < total / 100 : changed != 0) {
+                    std::cerr << at << ": rows " << begin << "-" << row_end << " (slot " << slot << "): the term changed "
+                              << changed << " of " << total << " outputs\n";
+                    ++failures;
+                }
+                begin = row_end;
+            }
+        }
+    }
+    return failures;
+}
+
+int check_rounded_linear() {
+    int failures = 0;
+    const std::vector<RoundedProblem> problems = {
+        {"linear_lora_rounded q8 [2048,4096]", RoundedOp::Linear, 2048, 4096, {{2048, 0, 2.0F}}},
+        {"linear_lora_rounded q8 [1024,2048] gate/up", RoundedOp::Linear, 1024, 2048, {{512, 0, 2.0F}, {1024, 1, 0.5F}}},
+        {"gdn_input_proj_lora_rounded q8 [12288,2048]", RoundedOp::GdnInput, 12288, 2048,
+         {{4096, 0, 2.0F}, {8192, -1, 0.0F}, {12288, 1, 0.5F}}},
+        // The shared expert down on the staging ring (linear()'s Q8 route from 2,048 columns): under the prompt
+        // routes, where q8-dual-int8 does not admit K 512, and under the exact ones.
+        {"linear_lora_rounded q8 [2048,512] ring", RoundedOp::Linear, 2048, 512, {{2048, 0, 2.0F}},
+         ops::LinearRoutes::Q8DualInt8, {2048, 2049, 2100, 2175, 2300, 4096}},
+        {"linear_lora_rounded q8 [2048,512] ring exact", RoundedOp::Linear, 2048, 512, {{2048, 0, 2.0F}},
+         ops::LinearRoutes::Exact, {2048, 3000}},
+    };
+    for (const RoundedProblem& p : problems) {
+        for (const std::int32_t rank : {16, 32, 128}) {
+            if ((p.rows >= 12288 || p.k == 512) && rank == 32) { continue; }
+            try {
+                failures += check_rounded_problem(p, rank);
+            } catch (const std::exception& error) {
+                std::cerr << "lora test " << p.name << " rank " << rank << ": " << error.what() << '\n';
+                ++failures;
+            }
+        }
+    }
+    // Where it is not registered: the column-invariant policy, one limb, the MMA tiles below the ring's 2,048 columns.
+    const auto packed = qw::make_patterned_weight(QType::Q8_G32_FP16, 2048, 512, 819U);
+    test::GuardedDeviceBuffer w_d(packed.payload.size());
+    const Weight down = packed.device_weight(w_d.data());
+    const auto packed2 = qw::make_patterned_weight(QType::Q8_G32_FP16, 2048, 4096, 821U);
+    test::GuardedDeviceBuffer w2_d(packed2.payload.size());
+    const Weight out = packed2.device_weight(w2_d.data());
+    if (ops::linear_lora_rounded_supported(down, 2047, ops::LinearPolicy::A16Only, ops::LinearRoutes::Q8DualInt8) ||
+        ops::linear_lora_rounded_supported(down, 2048, ops::LinearPolicy::A16ColumnInvariant, ops::LinearRoutes::Exact) ||
+        ops::linear_lora_rounded_supported(out, 300, ops::LinearPolicy::A16ColumnInvariant, ops::LinearRoutes::Q8DualInt8) ||
+        ops::linear_lora_rounded_supported(out, 300, ops::LinearPolicy::A16Only, ops::LinearRoutes::Exact) ||
+        ops::linear_lora_rounded_supported(out, 300, ops::LinearPolicy::A16Only, ops::LinearRoutes::Q8Int8)) {
+        std::cerr << "linear_lora_rounded: registered where linear() takes neither q8-dual-int8's two limbs nor the "
+                     "ring\n";
+        ++failures;
+    }
+    return failures;
+}
+
 INFERNIX_OP_TEST(lora) {
     if (test::cuda_unavailable()) { return 0; }
     int failures = 0;
@@ -1097,7 +1693,15 @@ INFERNIX_OP_TEST(lora) {
     // FP8 row-F32 parents with a static activation scale, as the QAD recipe's (a per-token parent's A8 route serves
     // the 122B's K 3072 / 8192 only).
     const qw::PatternedWeightOptions fp8_static{.activation_scale = 1.0F / 256.0F};
+    // `qwen4-35b` alone: that section only (the 35B's Dense8 instances).
+    if (argc >= 2 && std::string(argv[1]) == "qwen4-35b") {
+        run("qwen4-35b", [&] { return check_qwen4_35b(); });
+        run("rounded linear", [&] { return check_rounded_linear(); });
+        return failures == 0 ? 0 : 1;
+    }
     run("shrink", [&] { return check_shrink(); });
+    run("qwen4-35b", [&] { return check_qwen4_35b(); });
+    run("rounded linear", [&] { return check_rounded_linear(); });
     // The Gated DeltaNet control's adapted form (narrow and wide ranks, b adapted or not).
     for (const std::int32_t rank : {32, 128}) {
         run("gdn gating", [&] { return check_gating_terms(rank, true); });

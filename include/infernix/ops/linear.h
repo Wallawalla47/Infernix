@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "infernix/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -313,6 +314,37 @@ enum class LinearRoutes : std::uint16_t {
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
             WorkspaceArena& workspace, cudaStream_t stream,
             LinearRoutes routes = LinearRoutes::Exact);
+
+/**
+ * linear() with a LoRA term (include/infernix/ops/lora.h): each output value v of the route linear() selects becomes
+ * fl32(v + fl32(c * s)) before its BF16 rounding, in that route's own kernel (its adapter instance), so B = 0 gives
+ * linear()'s bits. Registered where linear_lora_supported() says so: Qwen4-35B-A3B's Q8_G32_FP16 [2048,4096] (its Gated
+ * DeltaNet and attention output projections) at T <= 128 and [2048,512] (its shared expert's down) at T <= 16, under
+ * the non-column-invariant policies into BF16, on the routes `routes` selects there (not q8-dual-int8's encoded route,
+ * nor q8-sliced-k's swapped table); a column's bits change where linear()'s route changes arithmetic ([2048,4096]:
+ * between 8 and 9 columns). Every other call throws std::invalid_argument (a caller adds its term itself). `lora` null
+ * or empty: linear().
+ */
+[[nodiscard]] bool linear_lora_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy,
+                                         LinearRoutes routes = LinearRoutes::Exact) noexcept;
+void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+            cudaStream_t stream, LinearRoutes routes, const LoraAddend* lora);
+
+/**
+ * linear(), then a LoRA term after its BF16 rounding (PEFT's order, a prompt call's), in one kernel: each output value
+ * v of linear() becomes bf16(fl32(v) + fl32(c * s)), include/infernix/ops/lora_term_add.h's arithmetic and so its bits
+ * on linear()'s output, added in the route's epilogue rather than by a pass that reads and rewrites the output.
+ * Registered where linear_lora_rounded_supported() says so, for Q8_G32_FP16 weights with rows a multiple of 128 under
+ * a policy that is neither column-invariant nor A8-only, into BF16: on q8-dual-int8's two limbs where linear() takes
+ * that route (`routes` selects it, an admitted problem), at any width; otherwise where linear()'s Q8 selection takes
+ * the staging ring (the wide route from 2,048 columns: Qwen4-35B-A3B's shared expert down [2048,512] in a prompt
+ * call). `lora`: one adapter's term (a one-part B; two terms are two roundings). Every other call throws
+ * std::invalid_argument.
+ */
+[[nodiscard]] bool linear_lora_rounded_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy,
+                                                 LinearRoutes routes) noexcept;
+void linear_lora_rounded(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+                         cudaStream_t stream, LinearRoutes routes, const LoraAddend& lora);
 
 /**
  * @brief Applies the A16-only form of the bias-free matrix projection.

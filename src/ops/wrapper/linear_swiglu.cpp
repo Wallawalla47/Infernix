@@ -8,6 +8,7 @@
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q8/q8_linear_swiglu_plan.h"
+#include "ops/linear_swiglu/q8/q8_linear_swiglu_kernels.h"
 
 #include <cmath>
 #include <cstdint>
@@ -40,6 +41,8 @@ void validate_policy(LinearPolicy policy) {
 bool linear_swiglu_column_invariant_route(QType qtype, std::int32_t gate_up_rows,
                                           std::int32_t input_rows) noexcept {
     if (qtype == QType::FP8_E4M3FN_ROW_F32) { return gate_up_rows == 2048 && input_rows == 3072; }
+    // The Qwen4 shared experts' Q8 gate/up: the register-streamed pair route at every width.
+    if (qtype == QType::Q8_G32_FP16) { return detail::q8_linear_swiglu_stream_pair_shape(gate_up_rows, input_rows); }
     // The NVFP4 drafter gate/up [12288, 2048] has no column-invariant route (A16Only).
     if (qtype == QType::NVFP4) { return !(gate_up_rows == 12288 && input_rows == 2048); }
     return qtype == QType::Q4_G64_FP16 || qtype == QType::FP8_E4M3FN_ROW_BF16;
@@ -169,7 +172,10 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 
 bool linear_swiglu_lora_supported(QType qtype, std::int32_t gate_up_rows, std::int32_t input_rows,
                                   LinearPolicy policy) {
-    (void)policy; // every route of these formats takes the term
+    // The Qwen4 shared experts' Q8 gate/up: the column-invariant route (the register-streamed pair) at every width.
+    if (qtype == QType::Q8_G32_FP16) {
+        return column_invariant(policy) && detail::q8_linear_swiglu_stream_pair_shape(gate_up_rows, input_rows);
+    }
     return gate_up_rows == 34816 && input_rows == 5120 &&
            (qtype == QType::NVFP4 || qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::Q4_G64_FP16);
 }
@@ -304,7 +310,11 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: required code/scale alignment is missing");
     }
 
-    if (q8_weight) {
+    if (q8_weight && column_invariant(policy) &&
+        detail::q8_linear_swiglu_stream_pair_shape(gate_up_weight.n, gate_up_weight.k)) {
+        // The Qwen4 shared experts' column-invariant route (a term only under it: linear_swiglu_lora_supported).
+        detail::q8_linear_swiglu_stream_pair_launch(x, gate_up_weight, out, stream, lora);
+    } else if (q8_weight) {
         detail::q8_linear_swiglu_dispatch(x, gate_up_weight, out, stream);
     } else {
         detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, ws, stream, routes, column_invariant(policy), lora);

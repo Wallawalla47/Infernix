@@ -147,6 +147,25 @@ void launch_sliced32(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor&
                                                                stream, {}, kDependency);
 }
 
+// --lora: the column-invariant route's adapter instances, the term in warp 0's epilogue before the BF16 rounding. T=1 the
+// one-column instance; wider calls run tiles of 8, 16 or 32 columns with runtime column counts (32-column slices
+// beyond): the same 8 K-warp reduction as the exact instances (tile, staging and slicing change only predication), so
+// B = 0 gives the column-invariant route's bits.
+template <int TileCols, int ActiveCols, bool Exact>
+void launch_lora(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, const LoraAddend& lora,
+                 cudaStream_t stream) {
+    using Geometry = Q8LinearGeometry<kRows, kHidden>;
+    using Base     = Q8SlicedKDefault<TileCols, ActiveCols>;
+    const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};
+    with_lora_adapter_epilogue(lora, LinearIdentityEpilogue{}, [&](auto epilogue) {
+        // The no-adapter schedule with a register cap that holds the term's operands (lora_launch_min_blocks).
+        using Schedule = typename Base::template with_min_blocks<
+            lora_launch_min_blocks<decltype(epilogue)>(Base::kThreads, Base::kMinBlocksPerSm)>;
+        launch_q8_a16_sliced_k_mma<typename Schedule::template with_problem<Geometry::kInputRows, ActiveCols, Exact>>(
+            q8_linear_operands(x, weight), output, epilogue, stream, {}, kDependency);
+    });
+}
+
 template <int TileCols, int KSplits, int NGroups, int MinBlocks>
 void launch_medium_cols(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                         cudaStream_t stream) {
@@ -225,6 +244,22 @@ void q8_gdn_input_column_invariant_launch(const Tensor& x, const Weight& weight,
         kProjectionLaunchers[cols - kFirstExactCols](x, weight, qkv, z, stream);
     } else {
         launch_sliced32(x, weight, qkv, z, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void q8_gdn_input_column_invariant_lora_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                                               const LoraAddend& lora, cudaStream_t stream) {
+    const std::int32_t cols = x.ne[1];
+    if (cols < 1) { throw std::invalid_argument("Q8 GDN column-invariant route requires T >= 1"); }
+    if (cols == 1) {
+        launch_lora<8, 1, true>(x, weight, qkv, z, lora, stream);
+    } else if (cols <= 8) {
+        launch_lora<8, 8, false>(x, weight, qkv, z, lora, stream);
+    } else if (cols <= 16) {
+        launch_lora<16, 16, false>(x, weight, qkv, z, lora, stream);
+    } else {
+        launch_lora<32, kLastProjectionExactCols, false>(x, weight, qkv, z, lora, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -26,6 +26,15 @@
 //         route's is at least 0.6 (every module's factors moved four layers on: 0.11), deviation ratio 0.8-1.25.
 //      b. Each module alone on the last two layers, where little depth is left to amplify the noise, its factors
 //         scaled to lift its effect clear of it (kOracleModules: the bounds and what they separate).
+//      c. The decode path (the generation Engine on the reproducible route): Dense8's decode and verification calls
+//         take a site's terms in the projections' epilogues (ops::LoraAddend over the parent's segments), the prompt
+//         calls scored above add them after the projections. From the window's first 1,000 tokens, its next 300
+//         forced one decode step each and observed, with and without the strong adapter: the adapter's effect on the
+//         decode path follows its effect on the prefill path's scores of the same tokens (section 3a's bounds; each
+//         effect stays on one path, so the paths' own difference cancels); then each module of section 3b alone (its
+//         bounds), which a term on the wrong rows, U slots or scale fails where the whole adapter may not. With
+//         INFERNIX_QWEN4_LOOP_ADAPTER, the whole adapter again beside the loop (the adapter's terms before each
+//         visit's loop update, on both paths).
 // Generation (the reproducible route, eight lanes, prefill calls of 512, 24 greedy tokens and the first token's
 // log-probabilities of 64 fixed tokens, compared bit for bit):
 //   4. A zero adapter keeps the plain run's outcome; the strong adapter moves it.
@@ -249,18 +258,21 @@ std::vector<infernix::TokenId> scoring_window(infernix::Engine& tokenizer, std::
     return window;
 }
 
-Scores score(Route route, const std::filesystem::path& lora, const std::vector<infernix::TokenId>& tokens) {
+Scores score(Route route, const std::filesystem::path& lora, const std::vector<infernix::TokenId>& tokens,
+             const std::filesystem::path& loop = {}) {
     infernix::EngineOptions options;
     common(options);
-    options.purpose       = infernix::EnginePurpose::CausalScoring;
-    options.max_context   = tokens.size() < 2048 ? 2048 : 4096;
-    options.prefill_chunk = route == Route::Lossless ? options.max_context : kChunk; // the lossless route: one call
-    options.kv_cache      = infernix::KvCacheStorage::BFloat16;
-    options.fast_paths    = route == Route::Default;
-    options.lossless      = route == Route::Lossless;
-    options.lora_path     = lora;
-    std::printf("engine: scoring, %s route%s\n", route_name(route),
-                lora.empty() ? "" : (", --lora " + lora.filename().string()).c_str());
+    options.purpose           = infernix::EnginePurpose::CausalScoring;
+    options.max_context       = tokens.size() < 2048 ? 2048 : 4096;
+    options.prefill_chunk     = route == Route::Lossless ? options.max_context : kChunk; // the lossless route: one call
+    options.kv_cache          = infernix::KvCacheStorage::BFloat16;
+    options.fast_paths        = route == Route::Default;
+    options.lossless          = route == Route::Lossless;
+    options.lora_path         = lora;
+    options.loop_adapter_path = loop;
+    std::printf("engine: scoring, %s route%s%s\n", route_name(route),
+                lora.empty() ? "" : (", --lora " + lora.filename().string()).c_str(),
+                loop.empty() ? "" : ", --loop-adapter");
     infernix::Engine engine(options, infernix::test::engine_host());
     const infernix::ScoreResult r = engine.score_tokens(tokens, 1, {.top_k = 4});
     if (r.logprobs.size() != tokens.size() - 1) { throw std::runtime_error("a score returned the wrong shape"); }
@@ -471,6 +483,53 @@ Comparison compare(const std::map<std::uint32_t, Outcome>& reference, const std:
     return out;
 }
 
+// log p(tokens[k] | prompt + tokens[0..k)) on the decode path (section 3c): the tokens forced step by step and observed,
+// one request on its own.
+std::vector<float> forced_logprobs(const Setup& setup, const std::vector<infernix::TokenId>& prompt,
+                                   const std::vector<infernix::TokenId>& tokens) {
+    std::printf("engine: forced decode%s%s\n",
+                setup.lora.empty() ? "" : (", --lora " + setup.lora.filename().string()).c_str(),
+                setup.loop.empty() ? "" : ", --loop-adapter");
+    infernix::Engine engine(generation(setup), infernix::test::engine_host());
+    infernix::RequestOptions options =
+        infernix::test::resume_probe_request(static_cast<std::uint32_t>(tokens.size()), false);
+    for (const infernix::TokenId token : tokens) {
+        options.execution.constraint.steps.push_back({token});
+        options.execution.constraint.observe.push_back({token});
+    }
+    const infernix::GenerationResult result = engine.generate(engine.prepare_tokens(prompt), options);
+    if (result.generated_token_ids != tokens || result.constrained_draws.size() != tokens.size()) {
+        throw std::runtime_error("a forced decode did not produce its tokens");
+    }
+    std::vector<float> out;
+    for (const infernix::ConstrainedDraw& draw : result.constrained_draws) {
+        if (draw.observed_logprobs.size() != 1) { throw std::runtime_error("a forced step observed no log-probability"); }
+        out.push_back(draw.observed_logprobs.front());
+    }
+    return out;
+}
+
+// Section 3c: the decode path's effect of the strong adapter (`with` - `plain`, forced decode) against the prefill
+// path's on the same tokens (scores `s_with` - `s_plain` of the window from `first`).
+void check_decode_effect(const std::string& what, const std::vector<float>& with, const std::vector<float>& plain,
+                         const Scores& s_with, const Scores& s_plain, std::size_t first, double min_correlation = 0.6,
+                         double min_ratio = 0.8, double max_ratio = 1.25) {
+    Scores d_with, d_plain, p_with, p_plain;
+    d_with.logprobs  = with;
+    d_plain.logprobs = plain;
+    for (std::size_t k = 0; k < with.size(); ++k) { // score i is log p(window[i + 1] | window[0..i])
+        p_with.logprobs.push_back(s_with.logprobs[first + k - 1]);
+        p_plain.logprobs.push_back(s_plain.logprobs[first + k - 1]);
+    }
+    const Agreement a = agreement(d_with, d_plain, p_with, p_plain);
+    std::printf("  %s: the adapter's effect on %zu forced decode steps %.5f (prefill %.5f), correlation %.3f, "
+                "deviation ratio %.3f; decode against prefill: mean |dlogp| %.5f plain, %.5f with the adapter\n",
+                what.c_str(), with.size(), mean_gap(d_with, d_plain), mean_gap(p_with, p_plain), a.correlation,
+                a.deviation_ratio, mean_gap(d_plain, p_plain), mean_gap(d_with, p_with));
+    check(a.correlation >= min_correlation && a.deviation_ratio >= min_ratio && a.deviation_ratio <= max_ratio,
+          "3c. " + what + ": the adapter's effect on the decode path follows the prefill path's");
+}
+
 // Every compared prompt keeps the reference's outcome.
 bool keeps(const Comparison& c, std::size_t prompts) { return c.compared == prompts && c.differing.empty(); }
 
@@ -559,6 +618,7 @@ INFERNIX_REAL_TEST(lora) {
         // 3b. Each module alone on the last two layers (kOracleModules): each fast route's effect against the lossless
         // route's.
         std::map<Route, Scores> long_base;
+        std::map<std::string, Scores> module_reproducible; // section 3c's prefill effects, by module
         for (const OracleModule& m : kOracleModules) {
             const std::vector<infernix::TokenId>& tokens = m.long_window ? long_window : window;
             std::map<Route, Scores>& plain               = m.long_window ? long_base : base;
@@ -571,7 +631,9 @@ INFERNIX_REAL_TEST(lora) {
             write_adapter(dir, false, true, {m.name}, kLayers - 2, m.b_scale);
             const Scores exact = score(Route::Lossless, dir, tokens);
             for (const Route route : {Route::Default, Route::Reproducible}) {
-                const Agreement a = agreement(score(route, dir, tokens), plain[route], exact, plain[Route::Lossless]);
+                const Scores fast = score(route, dir, tokens);
+                if (route == Route::Reproducible && !m.long_window) { module_reproducible[m.name] = fast; }
+                const Agreement a = agreement(fast, plain[route], exact, plain[Route::Lossless]);
                 std::printf("  %s, %s: effect %.5f (lossless), correlation %.3f, deviation ratio %.3f\n", m.name,
                             route_name(route), mean_gap(exact, plain[Route::Lossless]), a.correlation,
                             a.deviation_ratio);
@@ -579,6 +641,32 @@ INFERNIX_REAL_TEST(lora) {
                           a.deviation_ratio <= m.max_ratio,
                       std::string("3b. ") + m.name + ", " + route_name(route) +
                           ": the adapter's effect follows the lossless route's");
+            }
+        }
+
+        // 3c. The decode path's terms against the prefill path's (the reproducible route's scores above).
+        {
+            constexpr std::size_t kFirst = 1000, kForced = 300;
+            const std::vector<infernix::TokenId> start(window.begin(), window.begin() + kFirst);
+            const std::vector<infernix::TokenId> forced(window.begin() + kFirst, window.begin() + kFirst + kForced);
+            const std::vector<float> forced_plain = forced_logprobs({}, start, forced);
+            check_decode_effect("reproducible", forced_logprobs({.lora = strong}, start, forced), forced_plain,
+                                adapted[Route::Reproducible], base[Route::Reproducible], kFirst);
+            // Each module of section 3b alone (its bounds): a module whose decode term lands on the wrong rows, U
+            // slots or scale moves the decode path unlike the prefill path, which the whole adapter can hide.
+            for (const OracleModule& m : kOracleModules) {
+                if (m.long_window) { continue; }
+                const std::filesystem::path dir = g_dir / ("module_" + std::string(m.name));
+                check_decode_effect(std::string("reproducible, ") + m.name, forced_logprobs({.lora = dir}, start, forced),
+                                    forced_plain, module_reproducible.at(m.name), base[Route::Reproducible], kFirst,
+                                    m.min_correlation, m.min_ratio, m.max_ratio);
+            }
+            if (const char* loop = std::getenv("INFERNIX_QWEN4_LOOP_ADAPTER"); loop != nullptr && *loop != '\0') {
+                check_decode_effect("reproducible, --loop-adapter",
+                                    forced_logprobs({.lora = strong, .loop = loop}, start, forced),
+                                    forced_logprobs({.loop = loop}, start, forced),
+                                    score(Route::Reproducible, strong, window, loop),
+                                    score(Route::Reproducible, {}, window, loop), kFirst);
             }
         }
 

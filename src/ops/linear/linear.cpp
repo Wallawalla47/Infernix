@@ -244,6 +244,78 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     throw std::invalid_argument("linear workspace: unsupported weight qtype");
 }
 
+bool linear_lora_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy, LinearRoutes routes) noexcept {
+    if (w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit || tokens <= 0 ||
+        !valid_linear_routes(routes)) {
+        return false;
+    }
+    // q8-dual-int8's encoded route has no adapter instance.
+    if (const int limbs = detail::q8_dual_int8_limbs(routes);
+        limbs != 0 && detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs)) {
+        return false;
+    }
+    return detail::select_q8_lora_launch(w.n, w.k, tokens, policy, routes) != nullptr;
+}
+
+namespace {
+// Whether linear() takes q8-dual-int8 / a8-activations for the problem (dispatch_linear's condition; linear() passes
+// its workspace).
+bool q8_dual_int8_route(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept {
+    const int limbs = detail::q8_dual_int8_limbs(routes);
+    return limbs != 0 && !column_invariant(policy) && detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs);
+}
+} // namespace
+
+bool linear_lora_rounded_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy,
+                                   LinearRoutes routes) noexcept {
+    if (w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit || !valid_linear_routes(routes) ||
+        column_invariant(policy) || a8_only(policy) || tokens <= 0) {
+        return false;
+    }
+    if (q8_dual_int8_route(w, policy, routes)) {
+        // q8-dual-int8, at two limbs.
+        return detail::q8_dual_int8_lora_rounded_admits(w.n, w.k, w.padded_shape[1], detail::q8_dual_int8_limbs(routes));
+    }
+    // Else the route linear()'s Q8 selection takes for the width: the staging ring's (launch_q8_a16_wide_t128 from
+    // q8_ring_min_tokens()), whole 128-row tiles.
+    try {
+        return tokens >= detail::q8_ring_min_tokens() && w.n % 128 == 0 &&
+               detail::select_q8_launch(w.n, w.k, tokens, policy, routes) == &detail::launch_q8_a16_wide_t128;
+    } catch (...) {
+        return false;
+    }
+}
+
+void linear_lora_rounded(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+                         cudaStream_t stream, LinearRoutes routes, const LoraAddend& lora) {
+    validate_linear_semantics(x, w, out, policy);
+    if (!valid_linear_routes(routes)) { throw std::invalid_argument("linear: unsupported route set"); }
+    if (out.dtype != DType::BF16 || !linear_lora_rounded_supported(w, x.ne[1], policy, routes)) {
+        throw std::invalid_argument("linear: this weight, width, policy and routes take no LoRA term after the rounding");
+    }
+    validate_lora_addend(lora, w.n, x.ne[1]);
+    if (q8_dual_int8_route(w, policy, routes)) {
+        detail::q8_dual_int8_linear_lora_rounded(x, w, out, detail::q8_dual_int8_limbs(routes), lora, workspace, stream);
+    } else {
+        detail::launch_q8_a16_wide_t128_lora_rounded(x, w, out, lora, stream);
+    }
+}
+
+void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+            cudaStream_t stream, LinearRoutes routes, const LoraAddend* lora) {
+    if (lora == nullptr || !lora->present()) {
+        linear(x, w, out, policy, workspace, stream, routes);
+        return;
+    }
+    validate_linear_semantics(x, w, out, policy);
+    if (!valid_linear_routes(routes)) { throw std::invalid_argument("linear: unsupported route set"); }
+    if (out.dtype != DType::BF16 || !linear_lora_supported(w, x.ne[1], policy, routes)) {
+        throw std::invalid_argument("linear: this weight, width, policy and routes take no LoRA term");
+    }
+    validate_lora_addend(*lora, w.n, x.ne[1]);
+    detail::select_q8_lora_launch(w.n, w.k, x.ne[1], policy, routes)(x, w, out, *lora, stream);
+}
+
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
             WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes) {
     validate_linear_semantics(x, w, out, policy);

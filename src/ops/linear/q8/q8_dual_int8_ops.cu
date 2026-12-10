@@ -5,6 +5,7 @@
 #include "ops/linear/q8/q8_dual_int8_encode.cuh"
 #include "ops/linear/q8/q8_dual_int8_linear.cuh"
 #include "ops/linear/q8/q8_operands.h"
+#include "ops/lora/lora_device.cuh"
 
 #include <stdexcept>
 
@@ -19,8 +20,9 @@ void validate_problem(const Q8LinearOperands& operands, int limbs) {
     }
 }
 
-template <class Output>
-void run(const Tensor& x, const Weight& weight, Output output, int limbs, WorkspaceArena& workspace, cudaStream_t stream) {
+template <class Output, class Epilogue = LinearIdentityEpilogue>
+void run(const Tensor& x, const Weight& weight, Output output, int limbs, WorkspaceArena& workspace, cudaStream_t stream,
+         Epilogue epilogue = {}) {
     const Q8LinearOperands operands = q8_linear_operands(x, weight);
     validate_problem(operands, limbs);
     auto scope = workspace.scope();
@@ -29,14 +31,39 @@ void run(const Tensor& x, const Weight& weight, Output output, int limbs, Worksp
     const auto* xs = static_cast<const __nv_bfloat16*>(x.data);
     if (limbs == 2) {
         launch_q8_dual_int8_encode<2>(xs, operands.k, operands.padded_k, operands.tokens, planes, stream);
-        launch_q8_dual_int8_linear<2>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
+        launch_q8_dual_int8_linear<2>(operands, planes.view(), output, epilogue, stream);
     } else {
         launch_q8_dual_int8_encode<1>(xs, operands.k, operands.padded_k, operands.tokens, planes, stream);
-        launch_q8_dual_int8_linear<1>(operands, planes.view(), output, LinearIdentityEpilogue{}, stream);
+        launch_q8_dual_int8_linear<1>(operands, planes.view(), output, epilogue, stream);
     }
 }
 
+// run() with the term after the rounding in the epilogue (two limbs: the ring's tiles; LoraRoundedEpilogue).
+template <class Output>
+void run_lora_rounded(const Tensor& x, const Weight& weight, Output output, int limbs, const LoraAddend& lora,
+                      WorkspaceArena& workspace, cudaStream_t stream) {
+    if (limbs != 2 || weight.n % Q8DualInt8Tile::BM != 0) {
+        throw std::invalid_argument("q8-dual-int8: a LoRA term after the rounding takes two limbs and whole row tiles");
+    }
+    with_lora_rounded_term(lora, [&](auto term) {
+        using P = decltype(term);
+        LoraRoundedEpilogue<LinearIdentityEpilogue, P> epilogue{};
+        epilogue.lora_rounded = term;
+        run(x, weight, output, limbs, workspace, stream, epilogue);
+    });
+}
+
 } // namespace
+
+bool q8_dual_int8_lora_rounded_admits(std::int32_t rows, std::int32_t k, std::int32_t padded_k, int limbs) noexcept {
+    return limbs == 2 && q8_dual_int8_admits(rows, k, padded_k, limbs) && rows % Q8DualInt8Tile::BM == 0;
+}
+
+void q8_dual_int8_linear_lora_rounded(const Tensor& x, const Weight& weight, Tensor& out, int limbs,
+                                      const LoraAddend& lora, WorkspaceArena& workspace, cudaStream_t stream) {
+    run_lora_rounded(x, weight, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), weight.n}, limbs, lora,
+                     workspace, stream);
+}
 
 std::size_t q8_dual_int8_workspace_bytes(std::int32_t rows, std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
                                          LinearRoutes routes) {
@@ -76,13 +103,17 @@ void q8_dual_int8_linear_encoded(const void* planes_base, std::int32_t tokens, c
 }
 
 void q8_dual_int8_gdn_input(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, int limbs,
-                            WorkspaceArena& workspace, cudaStream_t stream) {
+                            WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora_rounded) {
     if (weight.n != 12288 || qkv.ne[0] != 8192 || z.ne[0] != 4096) {
         throw std::invalid_argument("q8-dual-int8 GDN projection: the [12288, 2048] parent into qkv [8192] and z [4096]");
     }
     using Output = LinearBf16SegmentedOutput<8192, 4096>;
-    run(x, weight, Output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}, limbs, workspace,
-        stream);
+    const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};
+    if (lora_rounded != nullptr) {
+        run_lora_rounded(x, weight, output, limbs, *lora_rounded, workspace, stream);
+    } else {
+        run(x, weight, output, limbs, workspace, stream);
+    }
 }
 
 void q8_dual_int8_qsa_group(const Tensor& x, const Weight& weight, const QsaGroupParts& parts, int limbs,

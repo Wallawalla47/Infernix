@@ -14,6 +14,7 @@
 #include "ops/common/math.h"
 #include "ops/linear/q8/q8_dual_int8.cuh"
 #include "ops/linear/q8/q8_int8_tma.cuh"
+#include "ops/lora/lora_device.cuh"
 
 #include <cuda_bf16.h>
 
@@ -59,6 +60,16 @@ __device__ __forceinline__ void q8_dual_int8_finish(float (&acc)[Tile::MT][Tile:
                 if (bad1) { acc[mi][ni][1] = nan, acc[mi][ni][3] = nan; }
             }
         }
+    }
+    if constexpr (kLoraRoundedEpilogue<Epilogue>) {
+        // A prompt call's LoRA term after the rounding (the inner epilogue's first step rounds again: an exact BF16
+        // sum's rounding is lora_term_add's output). The tile's rows are whole (the launcher checks rows % BM).
+        lora_add_rows_tile_rounded<MT, NT>(
+            epilogue.lora_rounded, acc, [&](int mi, int i) { return row0 + wm * Tile::WM + mi * 16 + i; },
+            [&](int ni, int j) {
+                const int t = col0 + wn * Tile::WN + ni * 8 + j;
+                return Full || t < cols ? token_begin + t : -1;
+            });
     }
     using Schedule = Q8DualInt8Schedule<Ring, Tile>;
     if constexpr (requires {
@@ -279,11 +290,17 @@ void launch_q8_dual_int8_linear(const Q8LinearOperands& weights, const Q8DualInt
                   Q8Int8TmaTailTile::BR == Q8DualInt8TailTile::BM && Q8Int8TmaTailTile::BT == Q8DualInt8TailTile::BN);
     if (weights.padded_k % 64 != 0) { throw std::invalid_argument("q8-dual-int8 needs whole 64-value K tiles"); }
     const bool token_tiles = Limbs == 1 && q8_int8_tma_admits(weights.rows, weights.padded_k);
+    if constexpr (kLoraRoundedEpilogue<Epilogue>) {
+        // The term's chains run on the ring's row-orientation tiles over whole tiles of rows.
+        if (token_tiles || weights.rows % Q8DualInt8Tile::BM != 0) {
+            throw std::invalid_argument("q8-dual-int8: a LoRA term after the rounding takes the ring's whole row tiles");
+        }
+    }
     for_each_token_slice(weights.tokens, Q8DualInt8Tile::BN, [&](int offset, int count) {
         const int tail  = forced_tail >= 0 ? (forced_tail < count ? forced_tail : count)
                                            : q8_dual_int8_tail_tokens(weights.rows, count);
         const int large = count - tail;
-        if constexpr (Limbs == 1) {
+        if constexpr (Limbs == 1 && !kLoraRoundedEpilogue<Epilogue>) {
             if (token_tiles) {
                 if (large > 0) { launch_q8_int8_tma<Q8Int8TmaTile>(weights, x, output, epilogue, offset, large, stream); }
                 if (tail > 0) { launch_q8_int8_tma<Q8Int8TmaTailTile>(weights, x, output, epilogue, offset + large, tail, stream); }

@@ -29,9 +29,9 @@ inline constexpr std::uint32_t kLoraMaxRank = 128;
 }
 
 // The fast routes' sites (every route but --lossless): the modules that read one input share one ops::lora_shrink
-// (their A stacked) and one ops::lora_term_add launch per output type. The shared expert's score is added in the router
-// (its FP32 logit row), so it is a site of its own.
-enum class LoraSiteKind : std::uint8_t { GdnInput, AttentionInput, MixerOutput, SharedInput, SharedScore, SharedDown };
+// (their A stacked). SharedInput holds the shared expert's gate and up and its score (shared_expert_gate, added to the
+// router's FP32 logit row): one input, one shrink.
+enum class LoraSiteKind : std::uint8_t { GdnInput, AttentionInput, MixerOutput, SharedInput, SharedDown };
 
 // The PEFT modules (indices into the adapter's modules()) an adapter targets in one stored text layer.
 struct LoraLayer {
@@ -51,16 +51,26 @@ struct LoraLayer {
 };
 
 // One site's factors on the fast routes, in the device buffer Parameters uploads: A BF16 [modules x rank, in] (module j's
-// rows from j x rank, its rank's rows then zeros) and, per module, B BF16 [out rounded up to 16, rank] (its rank's
-// columns then zeros; padded rows zero), each region from a 256-byte boundary.
+// rows from j x rank, its rank's rows then zeros) and B BF16 [rows, rank] (its rank's columns then zeros) of each parent
+// projection the site's modules adapt: every row of the parent (the parent's modules in order, each out rounded up to
+// 16), so an adapted projection's term reads one B over its rows; a module the adapter leaves out keeps zero rows.
+// Each region from a 256-byte boundary.
 struct LoraSiteLayout {
     std::size_t layer = 0;
     LoraSiteKind kind = LoraSiteKind::GdnInput;
-    std::vector<std::size_t> modules;     // the binding's module indices, in U's order
-    std::uint32_t rank = 0;               // the modules' largest rank, padded to kLoraTermRankStep
-    std::uint64_t in   = 0;               // the input's width (K)
-    std::uint64_t a_offset = 0;           // bytes
-    std::vector<std::uint64_t> b_offsets; // bytes, one per module
+    std::vector<std::size_t> modules;        // the binding's module indices, in U's order
+    std::uint32_t rank = 0;                  // the modules' largest rank, padded to kLoraTermRankStep
+    std::uint64_t in   = 0;                  // the input's width (K)
+    std::uint64_t a_offset = 0;              // bytes
+    std::vector<std::uint64_t> b_offsets;    // bytes, one per module: its first row of B
+    std::vector<std::uint32_t> parent_rows;  // one per module: its first row in its parent projection
+};
+
+// The rows of each module of an adapted parent (TextConfig's shapes): a parent's B holds all of its modules' rows.
+struct LoraParentRows {
+    std::uint32_t gdn_qkv = 0, gdn_z = 0, gdn_control = 0;      // [qkv | z] and [a | b] (each control value_heads)
+    std::uint32_t query = 0, key = 0, value = 0, index_qk = 0; // [query | gate | k | v | index q | index k]
+    std::uint32_t shared = 0;                                  // [gate | up], each the shared intermediate
 };
 
 // A PEFT LoRA adapter (`--lora`, docs/lora.md) bound to a Qwen4-35B-A3B text configuration: every module mapped to its
@@ -72,6 +82,7 @@ struct LoraBinding {
     std::shared_ptr<const artifact::PeftLoraAdapter> adapter;
     std::vector<LoraLayer> layers; // one per stored text layer
     std::uint32_t max_rank = 0;    // the largest module rank (unpadded)
+    LoraParentRows rows;           // the parents' module rows (site_layout)
     // The --lossless route (TextConfig::lossless): A is stored as its three exact BF16 planes (ops::lossless_lora_split3)
     // instead of FP32.
     bool lossless = false;
