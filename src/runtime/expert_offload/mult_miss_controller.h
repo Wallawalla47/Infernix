@@ -15,7 +15,10 @@ namespace infernix::runtime::expert_offload {
 // where measured (QAD Dense8, DFlash2, RTX 5090): 1.0 at PCIe 5.0 x16 (47.9 GB/s, PR #97's runs, where the planner at
 // 1.0 decoded ahead of the divisor plan) and kMultLinkFactorX8 at PCIe 5.0 x8 (27.6 GB/s, the 2026-12-04 scan);
 // log-linear in the rate between them and continued below (PCIe 4.0 x8, about 13.8 GB/s, takes the extrapolation:
-// unmeasured), 1.0 above; an unknown rate takes the x8 factor.
+// unmeasured); an unknown rate takes the x8 factor. Above the x16 anchor the factor is rate / kMultLinkX16, so the
+// link cost holds at the anchor's (record bytes over 47.9 GB/s): decode misses are staged by the SMs (stage_kernel),
+// not by the copy engine the probe times, and a faster probe reading (57.9 GB/s on one PCIe 5.0 x16 host, issue #114)
+// priced them below their staging time; a link priced too cheaply cost up to 23 % decode, one priced too dearly ~1 %.
 inline constexpr double kMultLinkX16         = 47.9e9;
 inline constexpr double kMultLinkX8          = 27.6e9;
 inline constexpr double kMultLinkFactorX8    = 2.0;

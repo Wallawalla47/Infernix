@@ -8,7 +8,9 @@ namespace infernix::runtime::expert_offload {
 
 double mult_link_factor(double link_bytes_per_second) noexcept {
     if (!(link_bytes_per_second > 0.0) || !std::isfinite(link_bytes_per_second)) { return kMultLinkFactorX8; }
-    if (link_bytes_per_second >= kMultLinkX16) { return 1.0; }
+    // Above the x16 anchor the price holds at the anchor's: the factor rises with the rate, so a faster copy-engine
+    // reading prices a staged miss no cheaper than the fastest link measured (issue #114).
+    if (link_bytes_per_second >= kMultLinkX16) { return link_bytes_per_second / kMultLinkX16; }
     const double t = std::log(kMultLinkX16 / link_bytes_per_second) / std::log(kMultLinkX16 / kMultLinkX8);
     return std::clamp(1.0 + (kMultLinkFactorX8 - 1.0) * t, 1.0, kMultLinkFactorMax);
 }

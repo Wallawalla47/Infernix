@@ -76,14 +76,24 @@ void test_calibration() {
     check(std::abs(p.cpu_base_us - (100.0F - 100.0F / 7.0F)) < 1e-2F, "cpu_base_us derives from t1 - cpu_per_col_us");
     check(p.max_cpu_jobs == 16 && p.max_cpu_job_columns == 8, "calibration carries channel caps");
 
-    // The link factor: 1 at and above the x16 anchor, the fitted factor at the x8 anchor, larger on a slower link
-    // (PCIe 4.0 x8), the x8 factor for an unknown rate; the calibration multiplies the bulk copy time by it.
+    // The link factor: 1 at the x16 anchor, the fitted factor at the x8 anchor, larger on a slower link (PCIe 4.0 x8),
+    // the x8 factor for an unknown rate; the calibration multiplies the bulk copy time by it. Above the x16 anchor
+    // the link cost holds at the anchor's: a faster probe never prices a staged miss cheaper.
     using infernix::runtime::expert_offload::kMultLinkFactorMax;
     using infernix::runtime::expert_offload::kMultLinkFactorX8;
     using infernix::runtime::expert_offload::kMultLinkX16;
     using infernix::runtime::expert_offload::kMultLinkX8;
     using infernix::runtime::expert_offload::mult_link_factor;
-    check(mult_link_factor(kMultLinkX16) == 1.0 && mult_link_factor(64e9) == 1.0, "link factor 1 from the x16 anchor up");
+    check(mult_link_factor(kMultLinkX16) == 1.0, "link factor 1 at the x16 anchor");
+    {
+        const double anchor_us = 1e6 * 2'764'800.0 / kMultLinkX16;
+        for (const double rate : {kMultLinkX16, 57.9e9, 64e9}) {
+            const MissCostParams fast =
+                calibrate_mult_cost_params(2'764'800ULL, rate, mult_link_factor(rate), 10000.0, 40000.0, 16, 8);
+            check(std::abs(fast.pcie_expert_us - static_cast<float>(anchor_us)) < 1e-2F,
+                  "above the x16 anchor the link cost holds at the anchor's");
+        }
+    }
     check(std::abs(mult_link_factor(kMultLinkX8) - kMultLinkFactorX8) < 1e-9, "link factor at the x8 anchor");
     check(mult_link_factor(13.8e9) > kMultLinkFactorX8 && mult_link_factor(13.8e9) <= kMultLinkFactorMax &&
               mult_link_factor(36e9) > 1.0 && mult_link_factor(36e9) < kMultLinkFactorX8,

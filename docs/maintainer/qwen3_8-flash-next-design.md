@@ -14038,8 +14038,9 @@ link) decodes 141.7 tok/s: the old rule kept too many of a two-request round's m
 saved quiet settles (20,300-20,900 experts/s) give it 1/3. `mult_link_factor` (runtime/expert_offload/
 mult_miss_controller.h) follows the measured rate: 1.0 at 47.9 GB/s (PCIe 5.0 x16, the PR's measurements, where the
 planner at 1.0 decoded +1.5 % at C=1 and +3.1 % at C=4 against the divisor plan), 2.0 at 27.6 GB/s, log-linear between
-and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 1.0 above, 6.0 at most;
-`INFERNIX_TMP_MULT_LINK_FACTOR` fixes it. At 2.0, rates pinned as above: full layout C=4 (one clean round; a
+and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 6.0 at most; above 47.9 GB/s it is
+rate / 47.9 GB/s, so the link cost holds at the anchor's (below, "The fast-link floor"); `INFERNIX_TMP_MULT_LINK_FACTOR`
+fixes it. At 2.0, rates pinned as above: full layout C=4 (one clean round; a
 machine-wide slowdown voided the first) off 57.49 tok/s with a repetition wall of 11.353 s, 2.0 62.61 (+8.9 %;
 10.988 s, −3.2 %), 1.6 62.69 (+9.0 %), the divisor plan at 1/4 62.32 (+8.4 %); tier (20 GiB pinned, 20 GiB unpinned)
 C=2 off 71.43 (one run: its other run failed on the divisor plan's path, the SSD tier's read agent not landing a record
@@ -14117,7 +14118,33 @@ pinned and 20 GiB unpinned expert RAM, C=2, one pair: −12.5 % decode, fetched 
 CPU-side unpinned resolver (the tier's `demand` already reads an unpinned record in place, with its ticket and its
 count); the raised cap alone under the divisor plan (full layout C=4: −3.1 %).
 
-**Unmeasured:** PCIe 5.0 x16 in the default layout; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
+**The fast-link floor (issue #114, 2026-12-10).** Until then the factor was 1.0 at any rate from 47.9 GB/s up, so the
+link cost kept falling as the copy-engine probe read faster, past the fastest rate measured. A PCIe 5.0 x16 host whose
+probe reads 57.9 GB/s priced a staged miss at 47.8 µs (record 2,764,800 bytes), against ~72 µs of realized
+`stage_kernel` time by its reporter's own counter (decode misses are staged by SM `cp.async` reads of the pinned
+records, not by the copy engine the probe times); the reporter saw the planner well below planner off at that price
+and level with it at factor 1.7 (their ladder: from another build, under varying traffic, not reproduced here). This
+machine's x8 link cannot reach that rate, so the price was emulated: factor 0.48 gives 48.0-48.2 µs, the reporter's
+price (deployed build 2d266bd15, QAD Dense8, DFlash2 auto, INT8 KV, `--max-concurrency 2`, the FP4-Local n-gram volume
+in place of the artifact's; 700-token decodes at temperature 0; two interleaved rounds, 6 sequential and 4
+beside-a-27.6k-prefill runs an arm):
+
+| Arm | sequential decode (range) | decode while the prefill runs | request with a prefill beside it |
+|---|---|---|---|
+| planner off | 214.5 tok/s (204.1-222.9) | 6.3 | 108.8 |
+| factor 0.48 (48 µs) | 165.0 (152.4-175.5), −23.1 % | 3.9 | 97.1 (−10.8 %) |
+| factor 2.0 (200 µs, the default here) | 223.3 (214.9-232.3), +4.1 % | 5.5 | 111.9 (+2.8 %) |
+
+The emulation matched the reporter's link price, not their cost ratio (this machine's CPU costs 42.3 + 6.9 µs a column,
+theirs 64.1 + 0.9). With the scan above, a price too cheap costs far more (−6.5 % at 1.0, −23 % at 0.48) than one too
+dear (−1 % at 2.5-3.0): the price now stops falling at the last measured rate. It is unchanged at every measured rate
+(27.6 GB/s: 200 µs; 47.9 GB/s: 57.7 µs) and gives the 57.9 GB/s host 57.7 µs, factor 1.21 on its rate (unmeasured
+there). Not taken from the issue: a staging-kernel probe in place of the copy-engine one, a CPU-speed feedback that
+raises each side's own cost, a per-expert GPU term in place of the 1.8 µs a column (none measured). The collapse it
+reports (~195 → 37-43 tok/s at factor 1.0) is not explained by the price: 0.48 here cost 23 %, and decode beside a long
+prefill nearly stops on every arm, planner off included (the prefill holds the GPU).
+
+**Unmeasured:** PCIe 5.0 x16 in the default layout; the fast-link floor above 47.9 GB/s; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
 banks and CPU route as QAD Dense8); PCIe 4.0 x8; other banks keep the divisor plan (`INFERNIX_TMP_MULT_MISS_PLAN=on`
 runs the planner on them, `=off` keeps the divisor plan everywhere).
 
