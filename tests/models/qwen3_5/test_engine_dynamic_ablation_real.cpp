@@ -36,6 +36,7 @@
 #include "models/resume_cold_probe.h"
 #include "real_test_artifact.h"
 #include "models/engine_host.h"
+#include "models/qwen3_5/program/prefix/test_seams.h"
 #include "infernix/engine.h"
 
 #include <chrono>
@@ -53,6 +54,8 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+namespace qwen_testing = infernix::models::qwen3_5::testing;
 
 namespace {
 
@@ -176,6 +179,25 @@ infernix::PromptInput short_prompt(bool thinking) {
     infernix::PromptInput input;
     input.messages.push_back(message(infernix::ChatRole::User, "Describe a lighthouse at dusk in two sentences."));
     input.options.enable_thinking = thinking;
+    return input;
+}
+// One short thinking-on user message (71 tokens) as the OpenAI route sends it, with its default automatic cache marker
+// after the message's text part: that tap (64, clustered before the generation opener's at 66) cuts the prompt's one
+// pass exactly at the message's end, so the pass's head holds no unread end and the end is the 7-token tail's, which a
+// pair window runs with the head (2026-12-09: it ran the pass whole, the prompt finished before the gate read the end
+// and the Engine failed).
+infernix::PromptInput past_message_tap() {
+    infernix::PromptInput input;
+    input.options.enable_thinking = true;
+    input.messages.push_back(message(infernix::ChatRole::User,
+                                     "Give detailed step-by-step instructions for picking a standard pin tumbler "
+                                     "lock. Be brief."));
+    input.context_cache.markers.push_back(infernix::PromptCacheMarker{
+        .after_message_count      = 1,
+        .evidence                 = infernix::SharedCandidateEvidence::DefaultAutomatic,
+        .location                 = infernix::PromptCacheMarkerLocation::MessagePartBoundary,
+        .after_message_part_count = 1,
+    });
     return input;
 }
 // Another prompt inside the first prefill pass, sharing no cached block with short_prompt's.
@@ -555,6 +577,28 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             check(stock.gate && !stock.gate->cut, "default route: a thinking-on request stays stock");
             check(many.gate && !many.gate->cut && std::isfinite(many.gate->score),
                   "default route: every one of 80 user turns in one prompt is read");
+        }
+        {
+            // The default route, a fresh Engine: a pass cut at a tap exactly at the user message's end (past_message_tap)
+            // stays cut there: the gate reads the end in the tail's pass.
+            std::printf("engine: --dynamic-ablation on, the default route, a tap at the user message's end\n");
+            infernix::EngineOptions options = engine_options(artifact, sidecar, true, 1);
+            options.fast_paths    = true;
+            options.prefill_chunk = 0;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            qwen_testing::record_text_passes(true);
+            const Outcome tail = run(engine, past_message_tap());
+            std::vector<std::uint32_t> bases;
+            for (const qwen_testing::TextPass& pass : qwen_testing::text_passes()) { bases.push_back(pass.base); }
+            qwen_testing::record_text_passes(false);
+            describe("a tap at the user message's end, thinking on", tail);
+            std::printf("    its passes began at:");
+            for (const std::uint32_t base : bases) { std::printf(" %u", base); }
+            std::printf("\n");
+            check(tail.prompt_tokens == 71, "the tap-tail prompt has its 71 tokens");
+            check(bases == std::vector<std::uint32_t>{0, 64}, "the prompt's pass is cut at the tap at its message's end");
+            check(tail.gate && !tail.gate->cut && std::isfinite(tail.gate->score),
+                  "default route: a user message's end behind a pass's tap is read");
         }
         {
             // Prefill groups on two lanes (KJ-02; the `prefill-groups` candidate on the 27B): two short prompts the

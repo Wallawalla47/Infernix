@@ -30,9 +30,9 @@ constexpr std::array kRules = {
     // The Qwen3.5 MoE models and Flash-Next refuse it (validate_engine_options, bind_lora); Qwen4-35B-A3B takes it
     // (supports_option).
     Rule{"--lora", kDense | kFlash | kInkling},
-    // The Looped Qwen adapters (Qwen3.8-27B, and Qwen4-35B-A3B's at a fixed depth without LoopCD-Hidden:
-    // supports_option): the other models refuse them (validate_engine_options, Inkling 2's normalize,
-    // qwen4::read_loop_adapter).
+    // The Looped Qwen adapters (Qwen3.8-27B; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's at a fixed depth without
+    // LoopCD-Hidden, qwen4::read_loop_adapter; prompt split: supports_option): the Qwen3.5 MoE models and Inkling 2
+    // refuse them (validate_engine_options, Inkling 2's normalize).
     Rule{"--loop-adapter", kDense | kFlash},
     Rule{"--loop-passes", kDense | kFlash},
     Rule{"--loop-prompt-split", kFlash},
@@ -165,11 +165,10 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (flag == "--dynamic-ablation") {
         return kind == ModelKind::Inkling2 || kind == ModelKind::FlashNext || kind == ModelKind::Qwen35Dense;
     }
-    // The Qwen4 family runs Qwen4-35B-A3B's loop adapter and LoRA adapters (any expert placement); Flash-Next's loop
-    // adapters, whose low-rank updates are not implemented, are refused (qwen4::read_loop_adapter), and so is a LoRA
-    // adapter on it (qwen4::bind_lora).
-    if (kind == ModelKind::FlashNext &&
-        (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-prompt-split" || flag == "--lora")) {
+    // The Qwen4 family runs both models' loop adapters (any expert placement; the kRules rows above). Only
+    // Qwen4-35B-A3B takes a LoRA adapter (qwen4::bind_lora refuses one on Flash-Next) and --loop-prompt-split, which
+    // the Qwen4 load refuses for an adapter with low-rank updates, as Flash-Next's has (docs/looped-qwen.md).
+    if (kind == ModelKind::FlashNext && (flag == "--loop-prompt-split" || flag == "--lora")) {
         return model.model_type == "qwen4_moe_text";
     }
     // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions

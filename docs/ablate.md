@@ -174,8 +174,10 @@ these differences:
 - Gate layer `l` reads row `l` of `/v1/score`'s `hidden_states` (64 rows of 5,120), the residual after layer `l`; the
   default layers are 24-56.
 - The probe reads the turn ends inside a prompt pass after its layers and before it reads its final hidden, synchronizing
-  the stream there. A pass holding a turn end still to read runs alone (no prefill group, and no pair window: it stops
-  at its prefix-cache tap), and a pass holding more than 64 ends stops after the 64th (with a warning). A gate reading
+  the stream there. A pass holding a turn end still to read runs alone (no prefill group), a pass of a request with a
+  turn end still to read takes no pair window (it stops at its prefix-cache tap, even when the end lies behind the tap:
+  the tail's pass reads it; a two-pass prompt where the pair would have run one), and a pass holding more than 64 ends
+  stops after the 64th (with a warning). A gate reading
   the last layer (63) has that layer run twice in a pass that probes it: untrimmed over a copy, which the gate reads
   (`/v1/score`'s rows), and over the last columns only, which the pass goes on from (one more layer: about 1/64 of the
   pass's layers, not measured). A stock request otherwise runs the passes, and on the reproducible route the bits, it
