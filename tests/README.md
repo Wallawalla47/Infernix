@@ -140,7 +140,8 @@ sites reading their stacked `U`, the shared expert's one-row FP32 score included
 `y`'s bits, rows outside a target stay, and a column equals the column computed alone. For Qwen4-35B-A3B's Dense8
 routes, `infernix_lora_test` also checks the decode and verification adapter instances that add the term before the
 projection's rounding (the Q8 GDN input, `out_proj` / `o_proj`, the shared expert's gate/up SwiGLU and down, the
-router's score row) against the FP64 oracle on zero weights, a zero `B`'s bits, a column's bits at 1-8 columns and
+router's score row) against the FP64 oracle on zero weights at widths to 16 columns and beyond, a zero `B`'s bits, a
+column's bits at every width its route keeps them (8 columns for `out_proj` / `o_proj`, 16 to 100 for the others) and
 the instance classes; and the prompt calls' term after the rounding in the projection's epilogue (`linear_lora_rounded`
 on q8-dual-int8's two limbs and on the staging ring, `gdn_input_proj_lora_rounded`) bit for bit against `linear()` then
 `lora_term_add`, at ranks 16 to 64 (a wider adapter is not registered), widths across the tail tiles, an Inf column
