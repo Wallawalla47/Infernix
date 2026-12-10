@@ -50,10 +50,8 @@ void run(const Q8LinearOperands& operands, const Q8GdnConvPrefillBuffers& buffer
     if (lora != nullptr && lora->present()) {
         // The q/k/v and z rows' term after the projection's rounding, before the convolution reads the tile.
         if constexpr (Limbs == 2) {
-            with_lora_rounded_term(*lora, [&](auto term) {
-                const LoraRoundedEpilogue<Q8GdnConvPrefillEpilogue, decltype(term)> adapted{epilogue, term};
-                launch_q8_dual_int8_linear<Limbs>(operands, planes.view(), output, adapted, stream, forced_tail);
-            });
+            const LoraRoundedEpilogue<Q8GdnConvPrefillEpilogue> adapted{epilogue, lora_rounded_term(*lora)};
+            launch_q8_dual_int8_linear<Limbs>(operands, planes.view(), output, adapted, stream, forced_tail);
         } else {
             throw std::invalid_argument("q8 GDN conv prefill: a LoRA term takes two limbs");
         }

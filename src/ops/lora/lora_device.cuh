@@ -1631,29 +1631,27 @@ struct LoraEpilogueSplit : Inner {
 // A prompt call's adapter form (lora_term_add's arithmetic, after the projection's rounding): the inner epilogue
 // unchanged, whose first step must round each value to BF16 (the identity's store, the GDN convolution's tile), plus
 // the term, which the kernel adds to the accumulators with lora_add_rows_tile_rounded before the inner epilogue runs.
-// `P`: LoraDeviceAddend or LoraDeviceAddendWide (a narrow and a wide adapter's instances).
-template <class Inner, class P>
+// A narrow adapter's instances only (kLoraRoundedMaxRank, include/infernix/ops/lora.h).
+template <class Inner>
 struct LoraRoundedEpilogue : Inner {
-    P lora_rounded;
+    LoraDeviceAddend lora_rounded;
 };
+static_assert(kLoraRoundedMaxRank == kLoraNarrowRank, "the rounded epilogue's term is a narrow instance");
 
 template <class E>
 inline constexpr bool kLoraRoundedEpilogue = false;
-template <class Inner, class P>
-inline constexpr bool kLoraRoundedEpilogue<LoraRoundedEpilogue<Inner, P>> = true;
+template <class Inner>
+inline constexpr bool kLoraRoundedEpilogue<LoraRoundedEpilogue<Inner>> = true;
 
-// Calls launch(addend) with the device form of `lora` (narrow or wide; a two-part B is refused) for a
-// LoraRoundedEpilogue.
-template <class Launch>
-void with_lora_rounded_term(const LoraAddend& lora, Launch&& launch) {
+// The device form of `lora` for a LoraRoundedEpilogue (a two-part B or a wide adapter is refused).
+inline LoraDeviceAddend lora_rounded_term(const LoraAddend& lora) {
     if (lora_split(lora)) {
         throw std::invalid_argument("LoRA after the rounding: a two-part B is two terms (one each)");
     }
-    if (lora_narrow(lora)) {
-        launch(lora_device_addend<LoraDeviceAddend>(lora));
-    } else {
-        launch(lora_device_addend<LoraDeviceAddendWide>(lora));
+    if (!lora_narrow(lora)) {
+        throw std::invalid_argument("LoRA after the rounding: a padded rank above kLoraRoundedMaxRank");
     }
+    return lora_device_addend<LoraDeviceAddend>(lora);
 }
 
 template <class E>

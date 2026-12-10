@@ -50,13 +50,11 @@ void launch_q8_a16_wide_t128_lora_rounded(const Tensor& x, const Weight& w, Tens
                                     "and a BF16 output");
     }
     validate_q8_operands(p);
-    with_lora_rounded_term(lora, [&](auto term) {
-        LoraRoundedEpilogue<LinearIdentityEpilogue, decltype(term)> epilogue{};
-        epilogue.lora_rounded = term;
-        launch_rowsplit_ring_linear<Q8RingFormat, RowSplitRingTile128, kRowSplitRingStages, kRowSplitRingProducerWarps>(
-            p.x, Q8RingFormat::Weights{p.codes, p.scales}, p.rows, p.k, p.padded_k, p.tokens,
-            LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), p.rows}, epilogue, stream);
-    });
+    LoraRoundedEpilogue<LinearIdentityEpilogue> epilogue{};
+    epilogue.lora_rounded = lora_rounded_term(lora);
+    launch_rowsplit_ring_linear<Q8RingFormat, RowSplitRingTile128, kRowSplitRingStages, kRowSplitRingProducerWarps>(
+        p.x, Q8RingFormat::Weights{p.codes, p.scales}, p.rows, p.k, p.padded_k, p.tokens,
+        LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), p.rows}, epilogue, stream);
 }
 INFERNIX_Q8_MMA_LAUNCHER(launch_q8_a16_mma_r96_t96, MmaR96T96)
 INFERNIX_Q8_MMA_LAUNCHER(launch_q8_a16_mma_r128_t64, MmaR128T64)

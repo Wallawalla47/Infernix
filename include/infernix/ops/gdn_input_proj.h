@@ -151,11 +151,13 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
  * The Q8_G32_FP16 RowSplit [12288,2048] parent (Qwen4-35B-A3B) on q8-dual-int8's two limbs (its prompt calls'
  * route) with a LoRA term of the parent's rows after the projection's BF16 rounding: the bits of gdn_input_proj under
  * A16Only and the same routes, then lora_term_add on its qkv and z (linear_lora_rounded's arithmetic,
- * include/infernix/ops/linear.h), without the term's pass over them. One adapter's term (a one-part B); the workspace
+ * include/infernix/ops/linear.h), without the term's pass over them. One adapter's term (a one-part B) of padded
+ * rank `lora_rank` at most kLoraRoundedMaxRank (include/infernix/ops/lora.h); the workspace
  * gdn_input_proj_workspace_capacity_bytes gives under A16Only. `_supported` says where it is registered.
  */
 [[nodiscard]] bool gdn_input_proj_lora_rounded_supported(QType parent_qtype, std::int32_t parent_rows,
-                                                         std::int32_t input_rows, LinearRoutes routes) noexcept;
+                                                         std::int32_t input_rows, LinearRoutes routes,
+                                                         std::int32_t lora_rank) noexcept;
 void gdn_input_proj_lora_rounded(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
                                  WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes,
                                  const LoraAddend& lora);
@@ -176,14 +178,15 @@ void gdn_input_proj_lora_rounded(const Tensor& x, const Weight& query_key_value_
  * `lora` (where `_lora_supported`: q8-dual-int8's two limbs): a LoRA term of the parent's 12,288 rows added after the
  * projection's BF16 rounding (lora_term_add's arithmetic, include/infernix/ops/lora_term_add.h) and before the
  * convolution reads it: the bits of gdn_input_proj, lora_term_add on its qkv and z, then causal_conv1d_silu_split.
- * One adapter's term (a one-part B); the same workspace.
+ * One adapter's term (a one-part B) of padded rank `lora_rank` at most kLoraRoundedMaxRank
+ * (include/infernix/ops/lora.h); the same workspace.
  */
 [[nodiscard]] bool gdn_input_proj_conv_prefill_supported(QType parent_qtype, std::int32_t parent_rows,
                                                          std::int32_t input_rows, std::int32_t tokens,
                                                          LinearRoutes routes) noexcept;
 [[nodiscard]] bool gdn_input_proj_conv_prefill_lora_supported(QType parent_qtype, std::int32_t parent_rows,
                                                               std::int32_t input_rows, std::int32_t tokens,
-                                                              LinearRoutes routes) noexcept;
+                                                              LinearRoutes routes, std::int32_t lora_rank) noexcept;
 
 [[nodiscard]] std::size_t gdn_input_proj_conv_prefill_workspace_capacity_bytes(
     QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows, std::int32_t max_tokens,

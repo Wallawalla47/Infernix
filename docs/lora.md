@@ -254,7 +254,8 @@ output tokens a second of wall-clock time, whose rounds spread up to 2 %):
 
 On 2026-12-09, before the epilogue terms, the same rows cost -7.6 / -14.7 / -8.8 %, -8.2 / -14.9 / -9.2 %,
 -13.6 / -17.3 / -12.8 % and -7.0 / -8.4 % (C=8 not measured). What decode still pays is the shrinks: an experiment build
-that skipped them (`U` read as zeros) decoded at the speed without an adapter with the last row's adapter. With the
+that skipped them (`U` read as zeros) decoded 1.7 % faster with the last row's adapter than without one (both rounds;
+the cause is not established). With the
 Looped Qwen4-35B-A3B loop adapter, whose three passes run 72 layer visits a token against 40, the loop alone costs
 -46.0 % in prefill and -44.4 % in decode at C=1; the last row's adapter with the loop, the refusal-cut sidecar and
 `--dynamic-ablation` costs -4.9 % in prefill and -3.7 % in decode against the loop alone (-48.7 % and -46.5 % against

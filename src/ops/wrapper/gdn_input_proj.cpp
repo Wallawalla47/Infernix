@@ -968,9 +968,9 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
 }
 
 bool gdn_input_proj_lora_rounded_supported(QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows,
-                                           LinearRoutes routes) noexcept {
+                                           LinearRoutes routes, std::int32_t lora_rank) noexcept {
     return valid_linear_routes(routes) && parent_qtype == QType::Q8_G32_FP16 && parent_rows == 12288 &&
-           input_rows == 2048 &&
+           input_rows == 2048 && lora_rank > 0 && lora_rank <= kLoraRoundedMaxRank &&
            detail::q8_dual_int8_lora_rounded_admits(parent_rows, input_rows, input_rows, detail::q8_dual_int8_limbs(routes));
 }
 
@@ -978,8 +978,9 @@ void gdn_input_proj_lora_rounded(const Tensor& x, const Weight& query_key_value_
                                  WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes,
                                  const LoraAddend& lora) {
     const Weight& weight = query_key_value_z_weight;
-    if (!gdn_input_proj_lora_rounded_supported(weight.qtype, weight.n, weight.k, routes)) {
-        throw std::invalid_argument("gdn_input_proj_lora_rounded: the parent and routes take no term after the rounding");
+    if (!gdn_input_proj_lora_rounded_supported(weight.qtype, weight.n, weight.k, routes, lora.rank)) {
+        throw std::invalid_argument(
+            "gdn_input_proj_lora_rounded: the parent, routes and rank take no term after the rounding");
     }
     const std::int32_t cols = x.ne[1];
     require_matrix(x, 2048, cols, "x");
@@ -1007,9 +1008,10 @@ std::size_t gdn_input_proj_conv_prefill_workspace_capacity_bytes(QType parent_qt
 }
 
 bool gdn_input_proj_conv_prefill_lora_supported(QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows,
-                                                std::int32_t tokens, LinearRoutes routes) noexcept {
+                                                std::int32_t tokens, LinearRoutes routes,
+                                                std::int32_t lora_rank) noexcept {
     return gdn_input_proj_conv_prefill_supported(parent_qtype, parent_rows, input_rows, tokens, routes) &&
-           detail::q8_dual_int8_limbs(routes) == 2;
+           detail::q8_dual_int8_limbs(routes) == 2 && lora_rank > 0 && lora_rank <= kLoraRoundedMaxRank;
 }
 
 void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_z_weight, const Tensor& conv_weight,
@@ -1026,8 +1028,9 @@ void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_
     const bool adapted = lora != nullptr && lora->present();
     if (adapted) {
         if (!gdn_input_proj_conv_prefill_lora_supported(query_key_value_z_weight.qtype, query_key_value_z_weight.n,
-                                                        query_key_value_z_weight.k, cols, routes)) {
-            throw std::invalid_argument("gdn_input_proj_conv_prefill: a LoRA term takes q8-dual-int8's two limbs");
+                                                        query_key_value_z_weight.k, cols, routes, lora->rank)) {
+            throw std::invalid_argument(
+                "gdn_input_proj_conv_prefill: a LoRA term takes q8-dual-int8's two limbs and a narrow adapter");
         }
         validate_lora_addend(*lora, query_key_value_z_weight.n, cols);
     }

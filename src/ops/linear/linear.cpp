@@ -266,10 +266,10 @@ bool q8_dual_int8_route(const Weight& w, LinearPolicy policy, LinearRoutes route
 }
 } // namespace
 
-bool linear_lora_rounded_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy,
-                                   LinearRoutes routes) noexcept {
+bool linear_lora_rounded_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy, LinearRoutes routes,
+                                   std::int32_t lora_rank) noexcept {
     if (w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit || !valid_linear_routes(routes) ||
-        column_invariant(policy) || a8_only(policy) || tokens <= 0) {
+        column_invariant(policy) || a8_only(policy) || tokens <= 0 || lora_rank <= 0 || lora_rank > kLoraRoundedMaxRank) {
         return false;
     }
     if (q8_dual_int8_route(w, policy, routes)) {
@@ -290,8 +290,9 @@ void linear_lora_rounded(const Tensor& x, const Weight& w, Tensor& out, LinearPo
                          cudaStream_t stream, LinearRoutes routes, const LoraAddend& lora) {
     validate_linear_semantics(x, w, out, policy);
     if (!valid_linear_routes(routes)) { throw std::invalid_argument("linear: unsupported route set"); }
-    if (out.dtype != DType::BF16 || !linear_lora_rounded_supported(w, x.ne[1], policy, routes)) {
-        throw std::invalid_argument("linear: this weight, width, policy and routes take no LoRA term after the rounding");
+    if (out.dtype != DType::BF16 || !linear_lora_rounded_supported(w, x.ne[1], policy, routes, lora.rank)) {
+        throw std::invalid_argument(
+            "linear: this weight, width, policy, routes and rank take no LoRA term after the rounding");
     }
     validate_lora_addend(lora, w.n, x.ne[1]);
     if (q8_dual_int8_route(w, policy, routes)) {

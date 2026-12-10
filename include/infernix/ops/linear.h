@@ -338,11 +338,11 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, 
  * a policy that is neither column-invariant nor A8-only, into BF16: on q8-dual-int8's two limbs where linear() takes
  * that route (`routes` selects it, an admitted problem), at any width; otherwise where linear()'s Q8 selection takes
  * the staging ring (the wide route from 2,048 columns: Qwen4-35B-A3B's shared expert down [2048,512] in a prompt
- * call). `lora`: one adapter's term (a one-part B; two terms are two roundings). Every other call throws
- * std::invalid_argument.
+ * call). `lora`: one adapter's term (a one-part B; two terms are two roundings) of padded rank `lora_rank` at most
+ * kLoraRoundedMaxRank (include/infernix/ops/lora.h). Every other call throws std::invalid_argument.
  */
 [[nodiscard]] bool linear_lora_rounded_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy,
-                                                 LinearRoutes routes) noexcept;
+                                                 LinearRoutes routes, std::int32_t lora_rank) noexcept;
 void linear_lora_rounded(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
                          cudaStream_t stream, LinearRoutes routes, const LoraAddend& lora);
 

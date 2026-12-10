@@ -61,14 +61,6 @@ void flush_eager(DeviceContext& device) {
 // round or a row's eight verified columns, two rows of up to eight in a pair round.
 constexpr std::int32_t kInvariantCallColumns = 16;
 
-// The widest --lora site (its padded rank) whose prompt calls take the term in the projection's epilogue after the
-// rounding (linear_lora_rounded, the fused GDN projection and convolution, gdn_input_proj_lora_rounded); a wider site's
-// prompt calls run the projection and lora_term_add, measured faster there. Every module, zero B, Dense8,
-// infernix_bench -pg 2048,128 -r 3, INT8 KV, C=1, RTX 5090, 2026-12-10, prefill against the composed route:
-// rank 32 +1.9 %, 64 +0.6 %, 96 -2.0 %, 128 -3.5 % (two rounds each, every round on the same side). Ranks above 64
-// take the wide term instances (kLoraNarrowRank), whose chains cost the GEMM tiles more than lora_term_add's pass.
-constexpr std::int32_t kPromptEpilogueMaxRank = 64;
-
 // The screened heads' selection: the rows within 5 logits of a column's best screen score, at most 64,
 // rescored exactly (Basalt's screened draft head: the exact head's pick in 99.93 % of 1,500 real inputs).
 constexpr ops::ScreenedHeadPolicy kScreenedHeadPolicy{.margin = 5.0F, .rescored = 64};
@@ -869,8 +861,8 @@ void Forward::project_output(A& a, const Tensor& x, const LinearParameters& p, T
             plan_scratch(a, ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k, p.policy,
                                                                  x.ne[1], x.ne[1], dense_routes()));
         }
-    } else if (adapted && !p.is_ggml() && (*lora)->site->rank <= kPromptEpilogueMaxRank &&
-               ops::linear_lora_rounded_supported(p.weight, x.ne[1], p.policy, dense_routes())) {
+    } else if (adapted && !p.is_ggml() &&
+               ops::linear_lora_rounded_supported(p.weight, x.ne[1], p.policy, dense_routes(), (*lora)->site->rank)) {
         // A prompt call on q8-dual-int8's route (out_proj, o_proj) or the staging ring's (the shared expert's down from
         // 2,048 columns): the term after the rounding in the projection's epilogue (linear_lora_rounded: the bits of
         // the projection and lora_add_terms, without the term's pass over y).
@@ -2025,9 +2017,8 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                                                                    p.projection.weight.k, T, dense_routes());
     if (prefill_conv && lora_site != nullptr && (lora->gdn_qkv || lora->gdn_z)) {
         const LoraPart parts[] = {{&lora->gdn_qkv, C}, {&lora->gdn_z, VW}};
-        if (lora_site->rank <= kPromptEpilogueMaxRank &&
-            ops::gdn_input_proj_conv_prefill_lora_supported(p.projection.weight.qtype, p.projection.weight.n,
-                                                            p.projection.weight.k, T, dense_routes())) {
+        if (ops::gdn_input_proj_conv_prefill_lora_supported(p.projection.weight.qtype, p.projection.weight.n,
+                                                            p.projection.weight.k, T, dense_routes(), lora_site->rank)) {
             lora_projection = lora_parent(lora_u, parts);
         }
         prefill_conv = lora_projection.has_value();
@@ -2150,9 +2141,9 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                     ops::gdn_input_proj_lora_supported(p.projection.weight.qtype, p.projection.weight.n,
                                                        p.projection.weight.k)) {
                     lora_projection = lora_parent(lora_u, parts);
-                } else if (dual && lora_site->rank <= kPromptEpilogueMaxRank &&
-                           ops::gdn_input_proj_lora_rounded_supported(p.projection.weight.qtype, p.projection.weight.n,
-                                                                      p.projection.weight.k, dense_routes())) {
+                } else if (dual && ops::gdn_input_proj_lora_rounded_supported(
+                                               p.projection.weight.qtype, p.projection.weight.n, p.projection.weight.k,
+                                               dense_routes(), lora_site->rank)) {
                     lora_projection = lora_parent(lora_u, parts);
                     rounded         = lora_projection.has_value();
                 }
@@ -2938,9 +2929,8 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
                 // epilogue (linear_lora_rounded: the bits of the projection and lora_gate_up_terms).
                 std::optional<ops::LoraAddend> rounded;
                 if (lora_gate_up && lora_sx_site != nullptr && !p.shared_gate_up.is_ggml() &&
-                    lora_sx_site->rank <= kPromptEpilogueMaxRank &&
                     ops::linear_lora_rounded_supported(p.shared_gate_up.weight, n, p.shared_gate_up.policy,
-                                                       dense_routes())) {
+                                                       dense_routes(), lora_sx_site->rank)) {
                     const LoraPart parts[] = {{&p.lora->shared_gate, I}, {&p.lora->shared_up, I}};
                     rounded                = lora_parent(lora_sx_u.slice(1, from, n), parts);
                 }

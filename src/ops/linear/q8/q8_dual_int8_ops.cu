@@ -45,12 +45,9 @@ void run_lora_rounded(const Tensor& x, const Weight& weight, Output output, int 
     if (limbs != 2 || weight.n % Q8DualInt8Tile::BM != 0) {
         throw std::invalid_argument("q8-dual-int8: a LoRA term after the rounding takes two limbs and whole row tiles");
     }
-    with_lora_rounded_term(lora, [&](auto term) {
-        using P = decltype(term);
-        LoraRoundedEpilogue<LinearIdentityEpilogue, P> epilogue{};
-        epilogue.lora_rounded = term;
-        run(x, weight, output, limbs, workspace, stream, epilogue);
-    });
+    LoraRoundedEpilogue<LinearIdentityEpilogue> epilogue{};
+    epilogue.lora_rounded = lora_rounded_term(lora);
+    run(x, weight, output, limbs, workspace, stream, epilogue);
 }
 
 } // namespace

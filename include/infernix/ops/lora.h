@@ -44,6 +44,12 @@ namespace infernix::ops {
 inline constexpr std::int32_t kLoraShrinkChunk = 256;
 inline constexpr std::int32_t kLoraShrinkGroup = 4; // chunks (1024 values)
 inline constexpr std::int32_t kLoraMaxRank     = 128; // padded rank of one adapter (a multiple of 16)
+// The widest adapter (padded rank) a projection takes after its BF16 rounding in its own epilogue
+// (linear_lora_rounded, gdn_input_proj_lora_rounded, gdn_input_proj_conv_prefill's `lora`); a wider one's caller runs
+// the projection and lora_term_add. The epilogue's wide instances were slower than that pass (Qwen4-35B-A3B Dense8,
+// every module, infernix_bench -pg 2048,128, C=1, RTX 5090, 2026-12-10, prefill: rank 96 2.0 % and 128 3.5 % slower,
+// rank 32 1.9 % and 64 0.6 % faster), so only the narrow ones are built.
+inline constexpr std::int32_t kLoraRoundedMaxRank = 64;
 
 // A's rows for one input site: BF16 [rows, k] row-major (k fastest).
 struct LoraShrinkWeight {

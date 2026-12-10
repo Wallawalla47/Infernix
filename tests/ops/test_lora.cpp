@@ -1437,10 +1437,10 @@ int check_qwen4_35b() {
 //    (linear_lora_rounded, gdn_input_proj_lora_rounded), against the composed route it replaces, linear() under the
 //    same routes then lora_term_add on its output: every output bit, at Qwen4-35B-A3B's Q8 parents on those routes
 //    ([2048,4096], the gate/up parent [1024,2048] in two segments, the GDN input parent [12288,2048] into qkv and z
-//    with an unadapted segment, the shared down [2048,512] on the ring), narrow (16, 32) and wide (128) ranks, widths
-//    across the tail tiles and token slices, and a column holding an Inf (non-finite through both). B = 0 gives
-//    linear()'s bits but for its negative zeros (the add makes them +0, as lora_term_add's does). Where it is
-//    registered.
+//    with an unadapted segment, the shared down [2048,512] on the ring), ranks 16, 32 and 64 (kLoraRoundedMaxRank),
+//    widths across the tail tiles and token slices, and a column holding an Inf (non-finite through both). B = 0
+//    gives linear()'s bits but for its negative zeros (the add makes them +0, as lora_term_add's does). Where it is
+//    registered (a wider adapter is not).
 enum class RoundedOp { Linear, GdnInput };
 
 struct RoundedProblem {
@@ -1490,8 +1490,10 @@ int check_rounded_problem(const RoundedProblem& p, std::int32_t rank) {
     const bool registered =
         p.op == RoundedOp::Linear
             ? std::all_of(widths.begin(), widths.end(),
-                          [&](std::int32_t t) { return ops::linear_lora_rounded_supported(weight, t, policy, routes); })
-            : ops::gdn_input_proj_lora_rounded_supported(weight.qtype, weight.n, weight.k, routes);
+                          [&](std::int32_t t) {
+                              return ops::linear_lora_rounded_supported(weight, t, policy, routes, rank);
+                          })
+            : ops::gdn_input_proj_lora_rounded_supported(weight.qtype, weight.n, weight.k, routes, rank);
     if (!registered) {
         std::cerr << name << ": not registered at every width checked\n";
         return 1;
@@ -1644,7 +1646,7 @@ int check_rounded_linear() {
          ops::LinearRoutes::Exact, {2048, 3000}},
     };
     for (const RoundedProblem& p : problems) {
-        for (const std::int32_t rank : {16, 32, 128}) {
+        for (const std::int32_t rank : {16, 32, 64}) {
             if ((p.rows >= 12288 || p.k == 512) && rank == 32) { continue; }
             try {
                 failures += check_rounded_problem(p, rank);
@@ -1654,21 +1656,43 @@ int check_rounded_linear() {
             }
         }
     }
-    // Where it is not registered: the column-invariant policy, one limb, the MMA tiles below the ring's 2,048 columns.
+    // Where it is not registered: the column-invariant policy, one limb, the MMA tiles below the ring's 2,048 columns,
+    // an adapter wider than kLoraRoundedMaxRank (the next padded rank, 80, and the widest, 128).
     const auto packed = qw::make_patterned_weight(QType::Q8_G32_FP16, 2048, 512, 819U);
     test::GuardedDeviceBuffer w_d(packed.payload.size());
     const Weight down = packed.device_weight(w_d.data());
     const auto packed2 = qw::make_patterned_weight(QType::Q8_G32_FP16, 2048, 4096, 821U);
     test::GuardedDeviceBuffer w2_d(packed2.payload.size());
     const Weight out = packed2.device_weight(w2_d.data());
-    if (ops::linear_lora_rounded_supported(down, 2047, ops::LinearPolicy::A16Only, ops::LinearRoutes::Q8DualInt8) ||
-        ops::linear_lora_rounded_supported(down, 2048, ops::LinearPolicy::A16ColumnInvariant, ops::LinearRoutes::Exact) ||
-        ops::linear_lora_rounded_supported(out, 300, ops::LinearPolicy::A16ColumnInvariant, ops::LinearRoutes::Q8DualInt8) ||
-        ops::linear_lora_rounded_supported(out, 300, ops::LinearPolicy::A16Only, ops::LinearRoutes::Exact) ||
-        ops::linear_lora_rounded_supported(out, 300, ops::LinearPolicy::A16Only, ops::LinearRoutes::Q8Int8)) {
+    using ops::LinearPolicy;
+    using ops::LinearRoutes;
+    if (ops::linear_lora_rounded_supported(down, 2047, LinearPolicy::A16Only, LinearRoutes::Q8DualInt8, 16) ||
+        ops::linear_lora_rounded_supported(down, 2048, LinearPolicy::A16ColumnInvariant, LinearRoutes::Exact, 16) ||
+        ops::linear_lora_rounded_supported(out, 300, LinearPolicy::A16ColumnInvariant, LinearRoutes::Q8DualInt8, 16) ||
+        ops::linear_lora_rounded_supported(out, 300, LinearPolicy::A16Only, LinearRoutes::Exact, 16) ||
+        ops::linear_lora_rounded_supported(out, 300, LinearPolicy::A16Only, LinearRoutes::Q8Int8, 16)) {
         std::cerr << "linear_lora_rounded: registered where linear() takes neither q8-dual-int8's two limbs nor the "
                      "ring\n";
         ++failures;
+    }
+    if (!ops::linear_lora_rounded_supported(out, 300, LinearPolicy::A16Only, LinearRoutes::Q8DualInt8, 64) ||
+        !ops::linear_lora_rounded_supported(down, 2048, LinearPolicy::A16Only, LinearRoutes::Q8DualInt8, 64) ||
+        !ops::gdn_input_proj_lora_rounded_supported(QType::Q8_G32_FP16, 12288, 2048, LinearRoutes::Q8DualInt8, 64) ||
+        !ops::gdn_input_proj_conv_prefill_lora_supported(QType::Q8_G32_FP16, 12288, 2048, 300,
+                                                         LinearRoutes::Q8DualInt8, 64)) {
+        std::cerr << "linear_lora_rounded / gdn_input_proj_lora_rounded / conv prefill: not registered at kLoraRoundedMaxRank\n";
+        ++failures;
+    }
+    for (const std::int32_t wide : {80, ops::kLoraMaxRank}) {
+        if (ops::linear_lora_rounded_supported(out, 300, LinearPolicy::A16Only, LinearRoutes::Q8DualInt8, wide) ||
+            ops::linear_lora_rounded_supported(down, 2048, LinearPolicy::A16Only, LinearRoutes::Q8DualInt8, wide) ||
+            ops::gdn_input_proj_lora_rounded_supported(QType::Q8_G32_FP16, 12288, 2048, LinearRoutes::Q8DualInt8,
+                                                       wide) ||
+            ops::gdn_input_proj_conv_prefill_lora_supported(QType::Q8_G32_FP16, 12288, 2048, 300,
+                                                            LinearRoutes::Q8DualInt8, wide)) {
+            std::cerr << "linear_lora_rounded / gdn_input_proj_lora_rounded / conv prefill: registered at rank " << wide << '\n';
+            ++failures;
+        }
     }
     return failures;
 }

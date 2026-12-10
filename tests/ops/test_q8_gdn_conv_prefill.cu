@@ -290,8 +290,8 @@ void verify_widths(const Problem& p, Buffers& b) {
 
 // L: a LoRA term of the parent's rows after the projection's rounding (two limbs, the Op's `lora`): the composed route
 // with lora_term_add on qkv and z between the GEMM and the convolution, bit for bit (q, k, v, z and the state), on the
-// planner's tilings and forced ones, narrow (16, 32) and wide (128) ranks, the q/k/v and z modules in two segments of
-// their own U slots and scales or q/k/v unadapted, and with an Inf token.
+// planner's tilings and forced ones, ranks 16, 32 and 64 (kLoraRoundedMaxRank; a wider adapter is not registered),
+// the q/k/v and z modules in two segments of their own U slots and scales or q/k/v unadapted, and with an Inf token.
 struct LoraCase {
     const char* name;
     int rank;
@@ -395,7 +395,7 @@ void verify_lora(const Problem& p, Buffers& b, const LoraCase& c, const LoraTerm
 }
 
 void verify_lora_cases(const Problem& p, Buffers& b) {
-    const LoraCase cases[] = {{"rank 16", 16, true}, {"rank 32", 32, true}, {"rank 128 (wide)", 128, true},
+    const LoraCase cases[] = {{"rank 16", 16, true}, {"rank 32", 32, true}, {"rank 64", 64, true},
                               {"rank 32, q/k/v unadapted", 32, false}};
     std::uint32_t seed = 20261210;
     for (const LoraCase& c : cases) {

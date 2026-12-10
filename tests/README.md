@@ -143,7 +143,8 @@ projection's rounding (the Q8 GDN input, `out_proj` / `o_proj`, the shared exper
 router's score row) against the FP64 oracle on zero weights, a zero `B`'s bits, a column's bits at 1-8 columns and
 the instance classes; and the prompt calls' term after the rounding in the projection's epilogue (`linear_lora_rounded`
 on q8-dual-int8's two limbs and on the staging ring, `gdn_input_proj_lora_rounded`) bit for bit against `linear()` then
-`lora_term_add`, at ranks 16 to 128, widths across the tail tiles, an Inf column and a zero `B`. `infernix_q8_gdn_conv_prefill_test` checks the fused projection and convolution with that term bit for
+`lora_term_add`, at ranks 16 to 64 (a wider adapter is not registered), widths across the tail tiles, an Inf column
+and a zero `B`. `infernix_q8_gdn_conv_prefill_test` checks the fused projection and convolution with that term bit for
 bit against the projection, `lora_term_add` on q/k/v and z, then the convolution. On Inkling 2,
 `infernix_inkling2_lora_binding_test` the PEFT module binding and its refusals (host only);
 `infernix_inkling2_dspark_config_test` (host only) that a DSpark drafter of any geometry or norm epsilon but Inkling 2
