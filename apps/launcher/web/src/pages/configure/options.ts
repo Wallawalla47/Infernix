@@ -1175,7 +1175,7 @@ const LOOP: FormSection = {
       kind: "number",
       flag: "--loop-passes",
       label: "Passes",
-      help: "Passes over the adapter's core layers, 1-8 (1 is the base model; default 3, on Qwen4-35B-A3B the adapter's num_passes). On Qwen3.8-27B it is also the deepest a request may ask for with its loop_passes field; Qwen4-35B-A3B runs every request at this depth.",
+      help: "Passes over the adapter's core layers, 1-8 (1 is the base model; default 3, on Qwen4-35B-A3B and Qwen3.8-Flash-Next the adapter's num_passes). On Qwen3.8-27B it is also the deepest a request may ask for with its loop_passes field; Qwen4-35B-A3B and Qwen3.8-Flash-Next run every request at this depth.",
       usage: "Each pass costs KV cache and decode speed. Leave the default unless you want a shallower, faster loop; 1 is the base model.",
       placeholder: "3 (default)",
       min: 1,

@@ -714,11 +714,14 @@ void test_option_support() {
               (std::string("option support: ") + flag).c_str());
     };
     row("--lora", true, false, false, false, true);
-    row("--loop-adapter", true, false, false, false, false);
+    // Flash-Next (qwen4_exp_text, the `next` row) takes its Looped adapter at a fixed depth (issue #113), but not the
+    // prompt split, which refuses an adapter with low-rank updates.
+    row("--loop-adapter", true, false, false, true, false);
+    row("--loop-passes", true, false, false, true, false);
+    row("--loop-default-passes", true, false, false, false, false);
     row("--loop-cd-omega", true, false, false, false, false);
     row("--loop-prompt-split", false, false, false, false, false);
-    // Qwen4-35B-A3B takes a loop adapter at a fixed depth, its experts resident (NVFP4) or offloaded (FP8);
-    // Flash-Next (qwen4_exp_text, the `next` row above) does not.
+    // Qwen4-35B-A3B takes a loop adapter at a fixed depth, its experts resident (NVFP4) or offloaded (FP8).
     const ScannedModel q4 = kind("qwen4_moe_text"), q4_fp8 = kind("qwen4_moe_text", true);
     check(supports_option(q4, "--loop-adapter") && supports_option(q4, "--loop-passes") &&
               !supports_option(q4, "--loop-default-passes") && !supports_option(q4, "--loop-cd-omega") &&
