@@ -92,13 +92,11 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                                                     Epilogue epilogue, RowPolicy row_policy = {},
                                                     int token_begin            = 0,
                                                     ColumnPolicy column_policy = {}) {
-    // Every kernel built on this streams its weights through the K loop: wait for the producer
-    // before reading anything else (a no-op unless the launch is a programmatic dependent), and let
-    // dependents launch once that loop is done. The adapter instance (--lora), whose producer is its lora_shrink,
-    // waits after issuing its first blocks' weights and prefetching its B rows (immutable operands): the shrink's
-    // latency overlaps the weight stream's start.
-    constexpr bool kEarlyWeights = kLoraEpilogue<Epilogue>;
-    if constexpr (!kEarlyWeights) { pdl::enter_streaming(); }
+    // Every kernel built on this streams its weights through the K loop. It issues its first blocks' weight copies
+    // (codes and scales, immutable; row policies are arithmetic) before it waits for the producer (a no-op unless
+    // the launch is a programmatic dependent), so their DRAM latency overlaps the producer's tail, then reads x and
+    // anything else after the wait; dependents may launch once the loop is done. Waiting first cost Qwen4-35B Dense8
+    // C=1 decode 3 % (2026-12-10).
     constexpr int ActiveCols        = Schedule::kTokenCapacity;
     const auto* __restrict__ x      = operands.x;
     const auto* __restrict__ codes  = operands.codes;
@@ -161,14 +159,14 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
             if (k_split == 0) { lora_rows_tile_terms<kRowTiles, kNt>(epilogue.lora, lora_terms, row_of, token_of); }
         }
     };
-    // The adapter instance's wait, after its first blocks' weight copies are issued: B's rows into L2 (the adapted
-    // segments' rows; immutable), then the wait for the shrink (and so for x's producer before it).
-    const auto lora_wait = [&] {
-        if constexpr (kEarlyWeights) {
+    // The wait, after the first blocks' weight copies are issued: the adapter instance first prefetches B's rows into
+    // L2 (the adapted segments' rows; immutable), its producer being its lora_shrink (and so x's producer before it).
+    const auto wait_producer = [&] {
+        if constexpr (kLoraEpilogue<Epilogue>) {
             lora_prefetch_b_rows(epilogue.lora, kRowTiles * 16, [&](int i) { return min(cta_row0 + i, last_row); },
                                  tid, kWarps * 32);
-            pdl::enter_streaming();
         }
+        pdl::enter_streaming();
     };
 
     const auto stage_x = [&](int slot, int group_k0) {
@@ -388,13 +386,13 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     constexpr int kGroupUnroll =
         Schedule::kStaticK > 0 && Schedule::kStaticK <= 6144 ? Schedule::kStaticK / kGroupK : 12;
     if constexpr (Schedule::kStages <= 2) {
-        // The adapter instance issues both slots' weights before its wait (block 1's x follows in the loop).
-        constexpr bool kEarlySecond = kEarlyWeights && Schedule::kStages == 2;
+        // Both slots' weights are issued before the wait (block 1's x follows in the loop).
+        constexpr bool kEarlySecond = Schedule::kStages == 2;
         stage_codes(0, 0);
         if constexpr (kEarlySecond) {
             if (kGroups > 1) { stage_codes(1, kGroupK); }
         }
-        lora_wait();
+        wait_producer();
         stage_x(0, 0);
         cp_commit();
         compute_lora_terms();
@@ -427,21 +425,16 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         // Stages - 1 blocks in flight ahead of the one computed (the one- and two-stage pipelines above wait a whole
         // DRAM trip a block whenever a block's MMAs are shorter than its fetch, as at decode widths): a commit group
         // per block, empty past the last, so block i is complete once at most Stages - 1 groups are pending.
-        // The adapter instance issues every prologue block's weights before its wait, then their x (block 0's commit
-        // group holds every prologue weight copy: complete with it).
-        if constexpr (kEarlyWeights) {
-#pragma unroll
-            for (int stage = 0; stage < Schedule::kStages; ++stage) {
-                if (stage < kGroups) { stage_codes(stage, stage * kGroupK); }
-            }
-            lora_wait();
-        }
+        // Every prologue block's weights are issued before the wait, then their x (block 0's commit group holds every
+        // prologue weight copy: complete with it).
 #pragma unroll
         for (int stage = 0; stage < Schedule::kStages; ++stage) {
-            if (stage < kGroups) {
-                if constexpr (!kEarlyWeights) { stage_codes(stage, stage * kGroupK); }
-                stage_x(stage, stage * kGroupK);
-            }
+            if (stage < kGroups) { stage_codes(stage, stage * kGroupK); }
+        }
+        wait_producer();
+#pragma unroll
+        for (int stage = 0; stage < Schedule::kStages; ++stage) {
+            if (stage < kGroups) { stage_x(stage, stage * kGroupK); }
             cp_commit();
         }
         compute_lora_terms();

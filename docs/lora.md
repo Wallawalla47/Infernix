@@ -243,21 +243,23 @@ expert cache are sized and counted in `vram.adapter_bytes`. An adapter of every 
 at rank 16, 175 MiB at rank 64 (110 MiB at rank 16 on `--lossless`). Speed: each adapted site adds its shrink, and a
 term launch where its projection does not take the term (above). Against the same artifact without an adapter (zero
 adapters, RTX 5090, `infernix_bench -pg 2048,128 -r 3`, INT8 KV, no drafting, mean of two rounds, 2026-12-10; C=8 is
-output tokens a second of wall-clock time, whose rounds spread up to 2 %):
+output tokens a second of wall-clock time; rounds spread up to 1.6 %):
 
 | Adapter | Dense8 C=1 prefill | C=1 decode | C=8 output |
 |---|---|---|---|
-| every module, rank 16 | -4.7 % | -4.9 % | -5.1 % |
-| every module, rank 32 | -5.9 % | -5.7 % | -5.7 % |
-| every module, rank 128 | -13.4 % | -10.3 % | -10.5 % |
-| every module but `shared_expert_gate` and `index_qk_proj`, rank 32 | -5.1 % | -3.8 % | -6.5 % |
+| every module, rank 16 | -5.6 % | -7.5 % | -5.5 % |
+| every module, rank 32 | -6.3 % | -8.3 % | -6.2 % |
+| every module, rank 128 | -13.4 % | -13.3 % | -11.2 % |
+| every module but `shared_expert_gate` and `index_qk_proj`, rank 32 | -5.1 % | -6.9 % | -5.9 % |
 
-On 2026-12-09, before the epilogue terms, the same rows cost -7.6 / -14.7 / -8.8 %, -8.2 / -14.9 / -9.2 %,
--13.6 / -17.3 / -12.8 % and -7.0 / -8.4 % (C=8 not measured). What decode pays is mostly the shrinks: an experiment
-build that skipped 120 of the 160 a token (`U` read as zeros; the shared expert's 40 kept) decoded 5.6 % faster than
-the last row's adapter and 1.4 % faster than no adapter (2026-12-10). It beat no adapter because the
-adapter instances of the Q8 sliced-K projections (GDN input and output, attention output) issue their first weight
-blocks before their PDL wait and the no-adapter instances do not. With the
+Earlier on 2026-12-10, before the Q8 sliced-K projections without an adapter (GDN input and output, attention
+output) issued their first weight blocks before their PDL wait as the adapter instances already did, no adapter
+decoded about 3 % slower and the adapted runs as fast as now: the rows then cost -4.7 / -4.9 / -5.1 %,
+-5.9 / -5.7 / -5.7 %, -13.4 / -10.3 / -10.5 % and -5.1 / -3.8 / -6.5 %. On 2026-12-09, before the epilogue terms,
+they cost -7.6 / -14.7 / -8.8 %, -8.2 / -14.9 / -9.2 %, -13.6 / -17.3 / -12.8 % and -7.0 / -8.4 % (C=8 not
+measured). What decode pays is mostly the shrinks: an experiment build that skipped 120 of the 160 a token (`U` read
+as zeros; the shared expert's 40 kept) decoded 5.6 % faster than the last row's adapter (2026-12-10). Measured before
+the no-adapter projections' change (2026-12-10), so against a no-adapter decode about 3 % slower than now: with the
 Looped Qwen4-35B-A3B loop adapter, whose three passes run 72 layer visits a token against 40, the loop alone costs
 -46.0 % in prefill and -44.4 % in decode at C=1; the last row's adapter with the loop, the refusal-cut sidecar and
 `--dynamic-ablation` costs -4.9 % in prefill and -3.7 % in decode against the loop alone (-48.7 % and -46.5 % against
