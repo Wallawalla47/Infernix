@@ -182,7 +182,8 @@ std::uint64_t start_device_bytes(std::span<const std::uint64_t> beside, const mo
 // (check_expert_vram), into plan.vram, with the frames the Program sizes from that check less its
 // pools' chunk slack, and the largest --max-context whose device plan still leaves the expert cache
 // room (the check passes) with the other options as given. An explicit KV capacity equal to
-// --max-context (infernix-serve's default without the prefix cache) follows the context. `dense` and `adapter` are
+// --max-context (infernix-serve's default without the prefix cache) follows the context, as does resident experts'
+// automatic one (it takes what fits, at least one lane's context). `dense` and `adapter` are
 // the bytes of the dense weights and of what the adapters put beside them (an --ablate sidecar's direction, a
 // --loop-adapter's operands) for the report; `beside` lists those allocations as a start makes them
 // (start_device_bytes). `elastic`: the expert cache's pool is elastic, so the reserve and headroom are an elastic
@@ -224,8 +225,11 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     const std::uint64_t used       = vram.planned_bytes + check.sizing.headroom + check.sizing.reserve;
     vram.left_bytes                = before.device_free > used ? before.device_free - used : 0;
     if (!check.refusal.empty()) { plan_refuse(plan, check.refusal); }
-    const bool kv_follows = program_options.kv_capacity_tokens != 0 &&
-                            program_options.kv_capacity_tokens == program_options.max_context;
+    // An automatic capacity with resident experts takes what the VRAM holds, which a context fits while one lane's
+    // whole context does: the trial's pool is that context.
+    const bool kv_follows = (program_options.resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic) ||
+                            (program_options.kv_capacity_tokens != 0 &&
+                             program_options.kv_capacity_tokens == program_options.max_context);
     plan.max_context = largest_fitting_context(config.text.context_ceiling(), program_options.max_context,
                                                [&](std::uint32_t context) {
         models::qwen4::ProgramOptions trial = program_options;
@@ -1088,6 +1092,39 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         report(options, DiagnosticLevel::Info,
                "--max-context auto: " + std::to_string(*found) + " tokens, " +
                    std::string(*found == ceiling ? at_ceiling : "the largest context the KV cache holds here"));
+    } else if (resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic) {
+        // --kv-capacity auto with resident experts: the KV pool the lanes share takes every page that fits beside the
+        // weights, the Program's other allocations, the graph reserve and the headroom at startup, as on the Qwen3.5
+        // family and Inkling 2, and stays that size. Pages no lane holds keep the prefix cache's blocks in VRAM; lanes
+        // that together outgrow it are preempted and resumed. Never less than one lane's --max-context, so a request
+        // alone always completes: when that does not fit, the check below refuses the start (and --plan reports it).
+        // Offloaded experts keep --max-context x --max-concurrency (0): their elastic pool grows into the expert cache.
+        const std::uint64_t lanes = std::max<std::uint32_t>(program_options.max_concurrency, 1U);
+        // A finite bound for the search: every lane at the model's positions, within the 32-bit page arithmetic.
+        const auto upper   = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            lanes * plan.config().text.context_ceiling(), std::uint64_t{0x7FFF0000U}));
+        const VramSnapshot reading = vram->query();
+        const auto fits = [&](std::uint32_t tokens) {
+            models::qwen4::ProgramOptions trial = program_options;
+            trial.kv_capacity_tokens            = tokens;
+            const auto trial_plan = models::qwen4::Program::plan_device(trial, plan.config(), plan.public_token_count());
+            return size_expert_vram(options, label, reading, start_device_bytes(beside, trial_plan),
+                                    trial_plan.graph_bound, 0, 0, false, device_contributors(dense, trial_plan))
+                .refusal.empty();
+        };
+        const std::uint32_t floor = std::min(program_options.max_context, upper);
+        const auto found          = fits(floor) ? largest_fitting_context(upper, floor, fits) : std::nullopt;
+        program_options.kv_capacity_tokens = found ? *found : floor;
+        if (found) {
+            const auto lane_tokens = static_cast<std::uint64_t>(program_options.max_context) * lanes;
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "--kv-capacity auto: %u tokens shared by %llu lane(s) (%.2fx --max-context %u x "
+                          "--max-concurrency), the KV the free VRAM holds beside the weights",
+                          *found, static_cast<unsigned long long>(lanes),
+                          static_cast<double>(*found) / static_cast<double>(lane_tokens), program_options.max_context);
+            report(options, DiagnosticLevel::Info, line);
+        }
     }
     const auto device_plan =
         models::qwen4::Program::plan_device(program_options, plan.config(), plan.public_token_count());

@@ -5080,6 +5080,7 @@ private:
     // feature columns); its logit columns and penalty counts; and its share of the workspace. Every
     // other allocation is independent of the lane count, so one more lane costs these frames.
     void report_lane_cost(std::int32_t lanes, std::uint64_t record_stride) noexcept {
+        if (record_stride == 0) { return; } // resident experts: no expert cache, no frames to count
         try {
             const auto n         = static_cast<std::size_t>(lanes);
             const bool fixed_kv  = options_.kv_capacity_tokens != 0;

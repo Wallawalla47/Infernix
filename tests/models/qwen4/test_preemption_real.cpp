@@ -40,8 +40,8 @@
 //            the forced thinking-close tokens count toward the penalties alike live and in a resume's rebuilt counts,
 //            so the paused B equals its solo run.
 //
-//   infernix_qwen4_preemption_real_test [--mtp] [--plain] [--dflash2] [--penalties]
-//   (default: plain, penalties and MTP, and DFlash2 when INFERNIX_QWEN4_DFLASH2 is set)
+//   infernix_qwen4_preemption_real_test [--auto-pool] [--mtp] [--plain] [--dflash2] [--penalties]
+//   (default: auto-pool, plain, penalties and MTP, and DFlash2 when INFERNIX_QWEN4_DFLASH2 is set)
 
 #include "real_family.h"
 #include "kv_cache_storage.h"
@@ -370,6 +370,53 @@ int run_penalty_pause(const char* artifact, const char* ngram) {
     return failures;
 }
 
+// auto-pool  (resident experts: Qwen4-35B-A3B on a 32 GB card) --kv-capacity auto at 262,144 tokens and four lanes,
+//            INT8 KV, the owner's 2026-12-10 launcher setting. The pool the lanes share takes the KV the free VRAM
+//            holds, at least one lane's context; four whole contexts (1,048,576 tokens, 11.2 GiB) did not fit beside
+//            Dense8's weights, and the start was refused while the pool asked for them. The plan must fit with a pool
+//            of at least one context and report at least that context, and a start must serve four requests at once.
+//            Offloaded experts keep --max-context x --max-concurrency (their pool grows into the expert cache): skip.
+int run_auto_pool(const char* artifact, const char* ngram) {
+    std::printf("== --kv-capacity auto with resident experts: 262,144 tokens, four lanes, INT8 KV\n");
+    constexpr std::uint32_t kContext = 262144;
+    infernix::EngineOptions options;
+    options.artifact_path = artifact;
+    if (ngram != nullptr) { options.ngram_volume_path = ngram; }
+    options.max_context                       = kContext;
+    options.max_concurrency                   = 4;
+    options.max_pending_requests              = 8;
+    options.kv_cache                          = infernix::KvCacheStorage::Int8Group64;
+    options.kv_capacity                       = infernix::KvCapacityPolicy::automatic();
+    options.context_cache.host_capacity_bytes = 2ULL << 30;
+    // The model the host kept is freed first: Engine::plan reads the free memory as a start does.
+    infernix::test::engine_host().release();
+    const infernix::EnginePlan plan = infernix::Engine::plan(options);
+    if (plan.vram.expert_frames.value_or(0) != 0 || plan.vram.expert_cache_bytes.value_or(0) != 0) {
+        std::printf("  skip: the experts are offloaded on this artifact and card\n");
+        return 0;
+    }
+    std::printf("  plan %s; KV pool %u tokens; largest context %u; %llu MiB left\n",
+                plan.fits ? "fits" : ("refused: " + plan.error).c_str(), plan.vram.kv_tokens, plan.max_context,
+                static_cast<unsigned long long>(plan.vram.left_bytes >> 20U));
+    int failures = 0;
+    failures += check(plan.fits, "the plan fits");
+    failures += check(plan.vram.kv_tokens >= kContext, "the pool holds at least one lane's context");
+    failures += check(plan.max_context >= kContext, "the plan's largest context is at least --max-context");
+    if (failures != 0) { return failures; }
+    infernix::Engine engine = infernix::test::start_engine(options);
+    infernix::RequestOptions request          = greedy(false);
+    request.execution.requested_output_tokens = 32;
+    std::vector<infernix::GenerationHandle> handles;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        handles.push_back(engine.submit(engine.prepare_tokens(synthetic_tokens(kPrompt, 40U + i)), request));
+    }
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+        const infernix::GenerationResult result = handles[i].wait();
+        failures += check(result.generated_token_ids.size() == 32, "request " + std::to_string(i) + " completes");
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_REAL_TEST(preemption) {
@@ -381,15 +428,16 @@ INFERNIX_REAL_TEST(preemption) {
     const char* ngram   = std::getenv("INFERNIX_QWEN4_NGRAM");
     const char* drafter = std::getenv("INFERNIX_QWEN4_DFLASH2");
     const bool has_drafter = drafter != nullptr && *drafter != '\0';
-    bool plain = true, mtp = true, dflash2 = has_drafter, penalties = true;
+    bool plain = true, mtp = true, dflash2 = has_drafter, penalties = true, auto_pool = true;
     if (argc > 1) {
-        plain = mtp = dflash2 = penalties = false;
+        plain = mtp = dflash2 = penalties = auto_pool = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--plain") { plain = true; }
             if (arg == "--mtp") { mtp = true; }
             if (arg == "--dflash2") { dflash2 = true; }
             if (arg == "--penalties") { penalties = true; }
+            if (arg == "--auto-pool") { auto_pool = true; }
         }
     }
     if (dflash2 && !has_drafter) {
@@ -398,6 +446,7 @@ INFERNIX_REAL_TEST(preemption) {
     }
     try {
         int failures = 0;
+        if (auto_pool) { failures += run_auto_pool(artifact, ngram); }
         if (plain) {
             failures += run_mode(artifact, ngram, Mode::Plain);
             failures += run_prompt_pause(artifact, ngram);

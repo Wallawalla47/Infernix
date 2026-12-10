@@ -42,6 +42,11 @@ feature's status (§16).
   760,640 tokens). `infernix-serve --plan` reports the same context without loading
   ([Sizing a start without loading](serving.md#sizing-a-start-without-loading)). At that context a 740,951-token prompt
   with one fact 30 % of the way in, asked for at its end, was answered correctly (prefill 14.0K tok/s, 2026-12-07).
+  With a set `--max-context`, `--kv-capacity auto` (the default) sizes the KV pool the lanes share the same way,
+  never below one `--max-context`: lanes that together outgrow it are paused and resumed. At 262,144 tokens and four
+  lanes (INT8 KV, `--spec auto --lm-head-draft`, `--vision --vision-offload on`, `--vram-headroom-mib 128
+  --vram-past-budget`) it took 697,536 tokens (7.3 GiB), where four whole contexts (1,048,576 tokens, 11.2 GiB) do not
+  fit, and served four requests at once, one with an image (2026-12-10).
 - **RAM (the FP8 artifact).** By default 26.0 GiB for the experts VRAM does not hold and 19.1 GiB for the FP8 n-gram
   table ([experts in RAM](#experts-in-ram)); less with `--expert-ram-mib` or `--ngram-residency volume`.
 - **Disk.** 24.0 GB for the Dense8 artifact (26.0 GB bit-exact, 40.1 GB FP8), and 20.5 GB for the FP8 n-gram volume
