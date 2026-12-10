@@ -255,7 +255,7 @@ output tokens a second of wall-clock time, whose rounds spread up to 2 %):
 On 2026-12-09, before the epilogue terms, the same rows cost -7.6 / -14.7 / -8.8 %, -8.2 / -14.9 / -9.2 %,
 -13.6 / -17.3 / -12.8 % and -7.0 / -8.4 % (C=8 not measured). What decode pays is mostly the shrinks: an experiment
 build that skipped 120 of the 160 a token (`U` read as zeros; the shared expert's 40 kept) decoded 5.6 % faster than
-the rank-32 every-module adapter and 1.4 % faster than no adapter (2026-12-10). It beat no adapter because the
+the last row's adapter and 1.4 % faster than no adapter (2026-12-10). It beat no adapter because the
 adapter instances of the Q8 sliced-K projections (GDN input and output, attention output) issue their first weight
 blocks before their PDL wait and the no-adapter instances do not. With the
 Looped Qwen4-35B-A3B loop adapter, whose three passes run 72 layer visits a token against 40, the loop alone costs
