@@ -41,7 +41,7 @@ add_library(infernix_core STATIC
   decode_graph_gate.cu
 )
 if(INFERNIX_PDL_SKEW)
-  target_sources(infernix_core PRIVATE pdl_skew.cpp)
+  target_sources(infernix_core PRIVATE pdl_skew.cu)
 endif()
 infernix_internal_includes(infernix_core)
 infernix_cuda_archive(infernix_core)

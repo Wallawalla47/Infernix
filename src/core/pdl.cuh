@@ -15,7 +15,7 @@ struct LaunchConfig {
 };
 
 #ifdef INFERNIX_PDL_SKEW
-// The skew build's selection of the kernels that launch as programmatic dependents (pdl_skew.cpp).
+// The skew build's selection of the kernels that launch as programmatic dependents (pdl_skew.cu); host code only.
 [[nodiscard]] bool skew_selected(const void* kernel);
 #else
 [[nodiscard]] constexpr bool skew_selected(const void*) noexcept { return true; }
@@ -103,20 +103,10 @@ __device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLa
 
 // Call on every consumer control path before its first access to producer-dependent data.
 //
-// A skew build (CMake INFERNIX_PDL_SKEW, tests only; candidates LE-12) lets every kernel's dependents launch at its
-// wait and spins ~20 us after it, so each producer writes its outputs late while its consumers already run their code
-// before their own wait: a consumer that reads producer output there reads stale data, and its outputs differ from a
-// normal build's. The spin follows the wait so the code before it compiles as in a normal build (spinning before it,
-// the compiler moved a consumer's non-coherent loads above the wait: a failure the normal binary does not have).
-__device__ __forceinline__ void wait_for_dependencies() {
-#ifdef INFERNIX_PDL_SKEW
-    cudaTriggerProgrammaticLaunchCompletion();
-    cudaGridDependencySynchronize();
-    for (int i = 0; i < 20; ++i) { __nanosleep(1000); }
-#else
-    cudaGridDependencySynchronize();
-#endif
-}
+// No build changes this or any other device code: the PDL skew build (CMake INFERNIX_PDL_SKEW, tests only) skews
+// the captured graphs instead (core/pdl_skew.h). Any device-side difference, even a delay after the wait, changes
+// how the compiler schedules the code before the wait, and the skew build would then test other code.
+__device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
 
 // Consumer protocol for launch_consumer(). Call one of these in every thread, before any access
 // other than reading immutable weights; a CTA that returns early must still have called it, so

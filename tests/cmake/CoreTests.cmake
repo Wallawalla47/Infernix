@@ -80,6 +80,13 @@ infernix_add_test(infernix_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/
 infernix_add_test(infernix_decode_graph_gated_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph_gated.cu"
   LIBRARIES infernix_core)
 
+if(INFERNIX_PDL_SKEW)
+  # The PDL skew build's graph skew (core/pdl_skew.h): stale reads before the wait, none after it.
+  infernix_add_test(infernix_pdl_skew_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_pdl_skew.cu"
+    LIBRARIES infernix_core)
+  set_tests_properties(infernix_pdl_skew_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 infernix_add_test(infernix_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES infernix_core)
 

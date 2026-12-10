@@ -345,15 +345,23 @@ Placing a read after the wait in the source does not keep it there: ptxas moved 
 (`const __restrict__`, `LDG.E.CONSTANT`) of the Flash-Next conv snapshot kernel's slot index above
 `griddepcontrol.wait` (SASS `ACQBULK`). That index is host-written ingress, which is safe, but producer output
 read through such a pointer could be read early in the same way. The PDL skew test build checks a model's
-captured rounds for such reads: configure a tree with `-DINFERNIX_PDL_SKEW=ON` (candidates LE-12). There,
-every `wait_for_dependencies()` first lets its dependents launch, then waits, then spins about 20 µs, so each
-producer writes its outputs late while its consumers already run their code before their own wait. A
-request's ids on the reproducible route must then equal a normal build's. `INFERNIX_PDL_SKEW_SELECT=k/n`
-launches as programmatic dependents only the kernels whose name hashes to k modulo n (`1/1`: none, a
-control), and `INFERNIX_PDL_SKEW_LOG=1` prints each kernel's choice, hash and name, so a difference can be
-narrowed to one consumer. The spin follows the wait so that the code before the wait compiles as in a
-normal build: an earlier version spun before the wait, and the compiler moved the QSA attention kernel's
-loads above it, a failure the normal binary does not have.
+captured rounds for such reads: configure a tree with `-DINFERNIX_PDL_SKEW=ON` (candidates LE-12). It changes
+no device code, only when the captured kernels start (`core/pdl_skew.h`): before a graph is instantiated, every
+programmatic edge releases its dependent once all of its producer's blocks have begun, and each producer that
+itself waits gets a delay kernel as one more programmatic predecessor, so its wait returns about 20 µs
+(`INFERNIX_PDL_SKEW_DELAY_NS`; 0: no delay kernels) after its inputs are ready. Each producer then writes its
+outputs late while its consumers already run their code before their own wait. A request's ids on the
+reproducible route must then equal a normal build's. `INFERNIX_PDL_SKEW_SELECT=k/n` launches as programmatic
+dependents only the kernels whose name hashes to k modulo n (`1/1`: none, a control),
+`INFERNIX_PDL_SKEW_EARLY=0` keeps the captured timing, and `INFERNIX_PDL_SKEW_LOG=1` prints each kernel's
+choice, hash and name and each graph's counts, so a difference can be narrowed to one consumer.
+`infernix_pdl_skew_test` (only in such a tree) checks that a dependent's read before its wait is stale and its
+read after it is not. The build must not change device code: any device-side difference, even a spin after
+the wait, changes how ptxas schedules the code before the wait. The earlier skew build, which spun in every
+wait, issued different loads before the wait than the normal build in 103 kernels (2026-12-10): extra ones in
+82 (among them the QSA attention kernel's `counts`, a failure the normal binary does not have), fewer in 18,
+whose early reads it therefore never tested, and other ones in 3. The skew tree's list from `check_pdl_wait.py update` must
+equal the committed one.
 
 #### Asynchronous-copy pipelines
 

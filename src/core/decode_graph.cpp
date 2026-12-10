@@ -3,6 +3,9 @@
 #include "core/device.h"
 #include "core/nvtx.h"
 #include "core/temporary_switches.h"
+#ifdef INFERNIX_PDL_SKEW
+#include "core/pdl_skew.h"
+#endif
 
 #include <cuda.h>
 
@@ -141,6 +144,14 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
         destroy_graph(graph);
         CUDA_CHECK(err);
     }
+#ifdef INFERNIX_PDL_SKEW
+    try {
+        pdl::skew_graph(graph);
+    } catch (...) {
+        destroy_graph(graph);
+        throw;
+    }
+#endif
 
     graph_ = graph;
 }
@@ -159,6 +170,10 @@ void DecodeGraphDefinition::capture_gated_chain(
     cudaGraph_t target = chain;
     // The chain graph's first IF node (steps > 1): the tail follows it.
     cudaGraphNode_t first_conditional = nullptr;
+#ifdef INFERNIX_PDL_SKEW
+    // The chain's graph and each IF node's body (a graph of its own), skewed once the chain is complete.
+    std::vector<cudaGraph_t> skewed{chain};
+#endif
     try {
         for (std::int32_t j = 0; j < steps; ++j) {
             CUDA_CHECK(cudaStreamBeginCaptureToGraph(stream, target, nullptr, nullptr, 0,
@@ -188,6 +203,9 @@ void DecodeGraphDefinition::capture_gated_chain(
                     CUDA_CHECK(cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1,
                                                                    cudaStreamSetCaptureDependencies));
                     next = params.conditional.phGraph_out[0];
+#ifdef INFERNIX_PDL_SKEW
+                    skewed.push_back(next);
+#endif
                     if (j == 0) { first_conditional = node; }
                 }
             } catch (...) {
@@ -217,6 +235,9 @@ void DecodeGraphDefinition::capture_gated_chain(
             cudaGraph_t captured = nullptr;
             CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
         }
+#ifdef INFERNIX_PDL_SKEW
+        for (cudaGraph_t graph : skewed) { pdl::skew_graph(graph, true); }
+#endif
     } catch (...) {
         destroy_graph(chain);
         throw;
