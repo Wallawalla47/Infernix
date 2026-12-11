@@ -70,6 +70,7 @@ full-attention layers' q/k/v/o FP8 in both.
 | `Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix` | the artifact (22,205,138,944 bytes) |
 | `Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix.conversion.json` | the converter's per-tensor report |
 | `config.json` | not read by Infernix; lets the Hub count downloads |
+| `loop-adapter/` | the Looped Qwen3.8-27B loop adapter (Jason Titus, MIT), four files ([below](#looping)) |
 | `LICENSE`, `NOTICE` | licences (below) |
 | `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix` | Tencent's DSpine drafter for Qwen3.8-27B (1,647,599,104 bytes), a standalone Infernix drafter artifact for any Qwen3.8-27B NVFP4 artifact ([its README](drafter/README.md)) |
 | `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix.conversion.json`, `drafter/README.md`, `drafter/LICENSE`, `drafter/NOTICE` | its conversion report, description, Apache-2.0 licence and notice |
@@ -217,6 +218,44 @@ nothing measurable against 16-bit ones (+0.00004 nats per token, -0.0003 to +0.0
 The benchmark text is very predictable (DFlash2 accepts about 9 of a 15-draft block); treat the speculative speeds
 as the upper end. Its 38 NVFP4 GDN layers read fewer bytes than the earlier conversion's FP8 ones, which is most of
 the plain decode gain.
+
+## Looping
+
+`loop-adapter/` holds a copy of Jason Titus's
+[Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) recurrent-depth loop adapter (its
+v3.1 release, `ckpt_200`, MIT). With it, Infernix runs the model's middle layers (the core) `T` times for every token,
+each pass with its own KV or Gated DeltaNet state: the first pass is the base model's, and each later pass enters
+through a small trained entry and cross-pass mixers (62.85M FP32 parameters). The base weights are unchanged, and
+depth 1 is the base model exactly. The adapter's authors report gains on reasoning and coding benchmarks
+(LiveCodeBench v6, AIME, MMLU-Pro) with fewer thinking tokens at `T = 2` and `T = 3`; see their card for those
+results and their method.
+
+It needs Infernix windows-2026.12.07 or later (`main` at `ec6403088`, 2026-12-06, or later).
+
+```text
+hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact --include "loop-adapter/*" --local-dir <nvme dir>
+infernix-serve <nvme dir>\Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --loop-adapter <nvme dir>\loop-adapter --loop-passes 3 --loop-cd-omega 0.15
+```
+
+`--loop-passes N` (1-8, default 3) allocates the passes, and a request may ask for any depth up to it with the field
+`loop_passes` (an integer) on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`; `--loop-default-passes`
+sets the depth of a request that names none. `--loop-cd-omega 0.15` turns on the release's LoopCD-Hidden, its default
+profile (off by default in Infernix). `infernix` (CLI) and `infernix-perplexity` take the same options.
+
+On the RTX 5090 (plain NVFP4 Qwen3.8-27B, `--spec dflash2`), decode at `T = 3` ran at about 0.66 times the base
+(261-282 against 388-412 tok/s) and prompts score at about 0.63 times its rate; the KV pool holds about 0.63 times as
+many tokens. On reference text the loop does not lower the perplexity (+0.32 % at `T = 3` on Infernix's quick corpus);
+its claimed gain is in reasoning. Three AIME 2025 problems were answered 3 of 3 with the loop against 2 of 3 without
+it, which shows that it runs, not that it is better. On this artifact itself (the same file, Infernix's quick corpus, BF16 KV, 2026-12-07): mean NLL 1.467186 without the adapter, the same total at depth 1, 1.474245 at `T = 3` (+0.48 %), scoring at 4.49k tok/s against 7.22k.
+
+The adapter was trained on `Qwen/Qwen3.8-27B`; it loads on any Qwen3.8-27B artifact of the same shapes. The checks,
+the refusals and the mathematics are in the
+[Looped Qwen guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen38-27b).
+
+Attribution: the adapter is the work of Jason Titus ([sliderforthewin](https://huggingface.co/sliderforthewin)),
+MIT license (Copyright (c) 2026 Jason Titus), copied unmodified from `sliderforthewin/Looped-Qwen3.8-27B` (`v3.1/`) at
+revision `689aa0f7`; `loop-adapter/LICENSE` is its license file. Infernix's implementation is independent of the
+adapter's authors and not endorsed by them.
 
 ## Provenance
 

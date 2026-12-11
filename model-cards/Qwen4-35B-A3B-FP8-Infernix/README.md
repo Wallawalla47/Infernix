@@ -291,7 +291,7 @@ base weights are unchanged, and `--loop-passes 1` is the base model exactly. The
 on reasoning and coding benchmarks (LiveCodeBench v6, AIME, BFCL) at `T = 3`; see their card for those results and
 their method.
 
-It needs an Infernix build from `main` at commit `ec6403088` (2026-12-06) or later; no release has it yet.
+It needs Infernix windows-2026.12.07 or later (`main` at `ec6403088`, 2026-12-06, or later).
 
 ```text
 hf download Wallawalla47/Qwen4-35B-A3B-FP8-Infernix --include "loop-adapter/*" --local-dir <nvme dir>

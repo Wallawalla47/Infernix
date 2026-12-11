@@ -285,7 +285,7 @@ routers and shared experts. The base weights are unchanged, and `--loop-passes 1
 adapter's authors report gains on AIME 2025 and GPQA Diamond with fewer thinking tokens at `T = 2`; see their card
 for those results and their method.
 
-It needs an Infernix build from `main` at commit `ec6403088` (2026-12-06) or later; no release has it yet.
+It needs Infernix windows-2026.12.07 or later (`main` at `ec6403088`, 2026-12-06, or later).
 
 ```text
 hf download Wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix --include "loop-adapter/*" --local-dir <nvme dir>
@@ -301,8 +301,10 @@ half its rate. On reference text the loop raises the perplexity: on the first 40
 its UD-IQ2_XS artifact); the adapter's claimed gain is in reasoning, which these checks do not measure. `--loop-passes
 1` gave the base model's numbers to the last digit (checked on IQ3_S), and `--reproducible` answers stay the same alone and beside other
 requests (checked on Dense8). Drafting (DFlash2) and the expert RAM and SSD tiers work with the adapter (the SSD tier checked by perplexity on FP8);
-`--loop-prompt-split` does not (the adapter's low-rank updates refuse it). The NVIDIA NVFP4 QAD artifacts, which store
-the shared expert in the expert bank, refuse this adapter for now.
+`--loop-prompt-split` does not (the adapter's low-rank updates refuse it). On the NVIDIA NVFP4 QAD artifacts, which store
+the shared expert in the expert bank, the passes the adapter updates run that shared expert as separate projections of
+the same stored weights with 16-bit activations (44 MiB more VRAM; the base passes keep its 4-bit activations); that
+needs Infernix windows-2026.12.07 or later (`main` at `9ba9761b9` or later). `--ablate` with the loop needs that build too.
 
 The checks, the refusals and the mathematics are in the
 [Looped Qwen guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen38-flash-next).
