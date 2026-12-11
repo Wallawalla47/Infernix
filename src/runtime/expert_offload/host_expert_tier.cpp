@@ -1174,46 +1174,64 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
 
 std::uint64_t HostExpertTier::shrink_pinned(std::uint64_t bytes, HostMemoryWorker& worker) {
     std::uint64_t released = 0;
+    // The loop's own lists allocated before the first chunk leaves (as shrink_unpinned's); a retirement that throws
+    // (HostTier allocates) still hands the chunks already retired to the free job and refreshes the ring below.
+    const std::vector<std::size_t> order = shrink_order();
     std::vector<void*> memory;
-    for (const std::size_t i : shrink_order()) {
-        if (released >= bytes) { break; }
-        Chunk& chunk               = pinned_.chunks[i];
-        const std::uint64_t active = tier_.config().slots - tier_.retired();
-        if (active < static_cast<std::uint64_t>(options_.min_slots) + chunk.slots) { continue; }
-        const auto first = static_cast<std::uint32_t>(chunk_base(chunk));
-        std::vector<std::uint32_t> slots(chunk.slots);
-        for (std::uint32_t j = 0; j < chunk.slots; ++j) { slots[j] = first + j; }
-        if (!tier_.retire(slots)) { continue; } // a pinned or lent slot, or no replacement for a list's
-        memory.push_back(chunk.memory);
-        chunk.memory = nullptr;
-        for (std::uint32_t j = 0; j < chunk.slots; ++j) {
-            slot_address_[first + j]                       = nullptr;
-            pinned_.regions[chunk.region][chunk.first + j] = nullptr;
+    memory.reserve(order.size());
+    std::uint32_t widest = 0;
+    for (const std::size_t i : order) { widest = std::max(widest, pinned_.chunks[i].slots); }
+    std::vector<std::uint32_t> slots;
+    slots.reserve(widest);
+    const auto settle = [&] {
+        if (!memory.empty()) {
+            // The device has completed every kernel that read the slots (the caller's guarantee) and the next round
+            // reads the record table without them.
+            const auto free_chunks = [release = options_.release, memory = std::move(memory)] {
+                for (void* p : memory) { release(p); }
+            };
+            // A job the worker could not take runs here instead: the chunks already left the tier, so their memory
+            // goes.
+            std::future<void> job;
+            try {
+                job = worker.post(free_chunks);
+            } catch (...) { free_chunks(); }
+            if (job.valid()) { releases_.push_back(std::move(job)); }
         }
-        pinned_.slots -= chunk.slots;
-        pinned_.bytes -= chunk.bytes;
-        released += chunk.bytes;
+        if (released > 0) {
+            // The ring lost slots: the agent's copy follows (no round is open, so no ticket holds a ring slot; the
+            // ring keeps its length, so its copy reuses its storage).
+            std::lock_guard<std::mutex> lock(mutex_);
+            ring_.clear();
+            for (const std::uint32_t s : tier_.ring()) { ring_.push_back({s, tier_.serial(s)}); }
+            holding_.clear();
+        }
+    };
+    try {
+        for (const std::size_t i : order) {
+            if (released >= bytes) { break; }
+            Chunk& chunk               = pinned_.chunks[i];
+            const std::uint64_t active = tier_.config().slots - tier_.retired();
+            if (active < static_cast<std::uint64_t>(options_.min_slots) + chunk.slots) { continue; }
+            const auto first = static_cast<std::uint32_t>(chunk_base(chunk));
+            slots.clear();
+            for (std::uint32_t j = 0; j < chunk.slots; ++j) { slots.push_back(first + j); }
+            if (!tier_.retire(slots)) { continue; } // a pinned or lent slot, or no replacement for a list's
+            memory.push_back(chunk.memory);
+            chunk.memory = nullptr;
+            for (std::uint32_t j = 0; j < chunk.slots; ++j) {
+                slot_address_[first + j]                       = nullptr;
+                pinned_.regions[chunk.region][chunk.first + j] = nullptr;
+            }
+            pinned_.slots -= chunk.slots;
+            pinned_.bytes -= chunk.bytes;
+            released += chunk.bytes;
+        }
+    } catch (...) {
+        settle();
+        throw;
     }
-    if (!memory.empty()) {
-        // The device has completed every kernel that read the slots (the caller's guarantee) and the next round reads
-        // the record table without them.
-        const auto free_chunks = [release = options_.release, memory = std::move(memory)] {
-            for (void* p : memory) { release(p); }
-        };
-        // A job the worker could not take runs here instead: the chunks already left the tier, so their memory goes.
-        std::future<void> job;
-        try {
-            job = worker.post(free_chunks);
-        } catch (...) { free_chunks(); }
-        if (job.valid()) { releases_.push_back(std::move(job)); }
-    }
-    if (released > 0) {
-        // The ring lost slots: the agent's copy follows (no round is open, so no ticket holds a ring slot).
-        std::lock_guard<std::mutex> lock(mutex_);
-        ring_.clear();
-        for (const std::uint32_t s : tier_.ring()) { ring_.push_back({s, tier_.serial(s)}); }
-        holding_.clear();
-    }
+    settle();
     return released;
 }
 
@@ -1247,6 +1265,9 @@ std::uint64_t HostExpertTier::begin_growth(std::uint64_t bytes, HostMemoryWorker
         auto& gone = unpinned_decommitted_;
         std::sort(gone.begin(), gone.end());
         const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(gone.size(), (bytes - asked) / record));
+        // Allocated before the records leave `gone`: past here nothing throws until the post, whose catch puts them back.
+        ranges.reserve(take);
+        recommitting_.reserve(take);
         recommitting_.assign(gone.begin(), gone.begin() + static_cast<std::ptrdiff_t>(take));
         gone.erase(gone.begin(), gone.begin() + static_cast<std::ptrdiff_t>(take));
         for (std::size_t i = 0; i < take;) {
@@ -1304,18 +1325,38 @@ std::uint64_t HostExpertTier::link_growth() {
         recommitting_.clear();
         throw;
     }
+    // The records committed again are free (the lowest taken first); the rest stay decommitted.
+    const auto committed = std::min<std::size_t>(grown.records, recommitting_.size());
+    // This function's own allocations before the first chunk is linked: a failure here gives the grown chunks back
+    // and lists the records as decommitted, as a failed growth does (those the worker committed again are committed
+    // once more by a later growth, which commit allows). The decommitted list first: the rollback inserts into it.
+    std::vector<std::uint32_t> slots;
+    try {
+        unpinned_decommitted_.reserve(unpinned_decommitted_.size() + recommitting_.size());
+        std::uint32_t widest = 0;
+        for (const auto& grown_chunk : grown.chunks) {
+            widest = std::max(widest, pinned_.chunks[grown_chunk.first].slots);
+        }
+        slots.reserve(widest);
+        unpinned_free_.reserve(unpinned_free_.size() + committed);
+    } catch (...) {
+        for (const auto& grown_chunk : grown.chunks) { options_.release(grown_chunk.second); }
+        unpinned_decommitted_.insert(unpinned_decommitted_.end(), recommitting_.begin(), recommitting_.end());
+        recommitting_.clear();
+        throw;
+    }
     std::uint64_t linked = 0;
     for (const auto& [index, p] : grown.chunks) {
         Chunk& chunk              = pinned_.chunks[index];
         chunk.memory              = p;
         const std::uint64_t pitch = plan_.regions[chunk.region].pitch;
         const auto first          = static_cast<std::uint32_t>(chunk_base(chunk));
-        std::vector<std::uint32_t> slots(chunk.slots);
+        slots.clear();
         for (std::uint32_t j = 0; j < chunk.slots; ++j) {
             auto* at = reinterpret_cast<std::uint8_t*>(p) + static_cast<std::size_t>(j * pitch);
             pinned_.regions[chunk.region][chunk.first + j] = at;
             slot_address_[first + j]                       = at;
-            slots[j]                                       = first + j;
+            slots.push_back(first + j);
             clear_csf(first + j);
         }
         tier_.restore(slots);
@@ -1323,8 +1364,6 @@ std::uint64_t HostExpertTier::link_growth() {
         pinned_.bytes += chunk.bytes;
         linked += chunk.bytes;
     }
-    // The records committed again are free (the lowest taken first); the rest stay decommitted.
-    const auto committed = std::min<std::size_t>(grown.records, recommitting_.size());
     unpinned_free_.insert(unpinned_free_.end(), recommitting_.begin(), recommitting_.begin() + static_cast<std::ptrdiff_t>(committed));
     std::sort(unpinned_free_.begin(), unpinned_free_.end(), std::greater<>());
     unpinned_decommitted_.insert(unpinned_decommitted_.end(), recommitting_.begin() + static_cast<std::ptrdiff_t>(committed),

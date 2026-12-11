@@ -187,6 +187,12 @@ SsdTier::Staging SsdTier::take_staging() {
     return Staging(static_cast<std::byte*>(::operator new(staging_bytes_, std::align_val_t{DirectScratchFile::kAlignment})));
 }
 
+void SsdTier::note_error(const std::exception& error) noexcept {
+    try {
+        last_error_ = error.what();
+    } catch (const std::exception&) { last_error_.clear(); }
+}
+
 void SsdTier::give_staging(Staging staging) noexcept {
     if (!staging) { return; }
     if (spare_staging_.size() < kSpareStaging) { spare_staging_.push_back(std::move(staging)); }
@@ -356,10 +362,11 @@ void SsdTier::start_decode(std::uint64_t tag, Job& job) {
         }
     } catch (const std::exception& error) {
         // A part never posted never reports: the promotion fails, landed by the last task that did start (or by
-        // reads_finished once none is left), so its slabs are not freed under a running part.
-        last_error_ = error.what();
-        job.failed  = true;
+        // reads_finished once none is left), so its slabs are not freed under a running part. The count first: the
+        // message's copy may itself fail under the same pressure.
+        job.failed = true;
         job.parts.fetch_sub(parts - posted);
+        note_error(error);
     }
 }
 
@@ -384,7 +391,7 @@ void SsdTier::issue_write(PrefixCacheIndex& index, std::uint64_t tag, Job& job) 
         // A transfer the file refuses fails like one the drive fails: the entries stay as they were.
         index.abort_ssd_write(job.job);
         ++counters_.write_failures;
-        last_error_ = error.what();
+        note_error(error);
         write_finished(job);
         if (job.staging) {
             give_staging(std::move(job.staging));
@@ -419,7 +426,7 @@ void SsdTier::apply_codec(PrefixCacheIndex& index) {
                 issue_write(index, tag, job);
             } catch (const std::exception& error) {
                 // An encoded write that cannot be issued fails like a refused transfer.
-                last_error_ = error.what();
+                note_error(error);
                 ++counters_.write_failures;
                 index.abort_ssd_write(job.job);
                 write_finished(job);
@@ -440,7 +447,7 @@ void SsdTier::reads_finished(PrefixCacheIndex& index, std::uint64_t tag, Job& jo
             start_decode(tag, job);
         } catch (const std::exception& error) {
             // Nothing posted (start_decode settles parts it could not post itself): the promotion fails here.
-            last_error_ = error.what();
+            note_error(error);
             job.failed  = true;
         }
     }
@@ -702,7 +709,7 @@ SsdTier::Promotion SsdTier::promote(PrefixCacheIndex& index, SnapshotRef snapsho
             file_.submit(batch(tag, DirectScratchFile::Op::Read, *entry));
         } catch (const std::exception& error) {
             ++counters_.read_failures;
-            last_error_ = error.what();
+            note_error(error);
             // Nothing was read, so nothing on the SSD is damaged: the entry keeps its SSD copies (abort_ssd_promotion
             // would drop them, and with them an SSD-only snapshot and every prefix resuming through it).
             index.cancel_ssd_promotion(entry->job);

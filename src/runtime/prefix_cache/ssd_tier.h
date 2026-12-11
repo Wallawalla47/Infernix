@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -226,6 +227,9 @@ private:
     std::vector<DirectScratchFile::Completion> completions_;
     Counters counters_;
     std::string last_error_;
+    // Records a failure's text in last_error_ without throwing (a failed copy leaves it empty): every failure path
+    // settles its job whatever memory is left.
+    void note_error(const std::exception& error) noexcept;
     std::optional<SsdWriteBudget> budget_;
     std::chrono::steady_clock::time_point last_budget_save_{};
     // A scan the budget declined entirely: not repeated before a snapshot is published (the index's
