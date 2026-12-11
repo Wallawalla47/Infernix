@@ -561,7 +561,8 @@ int test_report_contract() {
 
     failures += expect(report.at("config").at("rope_yarn_factor") == 2.5,
                        "report preserves runtime YaRN factor");
-    failures += expect(report.at("schema_version") == 30, "report schema v30");
+    failures += expect(report.at("schema_version") == 31, "report schema v31");
+    failures += expect(report.at("load").at("loop_adapter") == "", "no loop adapter: none named in load");
     failures += expect(report.at("config").at("prefill_groups") == true &&
                            report.at("config").at("dynamic_ablation") == false,
                        "report records --prefill-groups and --dynamic-ablation");
