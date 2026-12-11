@@ -2390,6 +2390,8 @@ struct MemorySummary {
     std::size_t vram_headroom_bytes               = 0;
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
+    // The CUDA Graph memory the KV sizing set aside. Qwen4 with resident experts and a topped-up pool
+    // (--kv-capacity auto): the startup capture's measured bytes plus the reserve kept for the graphs not yet captured.
     std::size_t cuda_graph_allowance_bytes        = 0;
     // Device memory CUDA Graph preparation actually took at startup (instantiating, uploading and
     // launching every executable), in the driver's allocation granularity: Qwen3.5 reads this

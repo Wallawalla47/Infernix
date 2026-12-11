@@ -2323,7 +2323,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--any-model-name` | serve OpenAI-route requests whatever non-empty `model` they name, reporting the public model ID (see Chat Completions) | off: other names are 404 `model_not_found` |
 | `--chat-template FILE` | replace the artifact's chat template at startup; it must be one the target accepts | artifact template |
 | `--loop-adapter PATH` | apply a recurrent-depth loop adapter at runtime: a Looped Qwen3.8-27B, Looped Qwen4-35B-A3B or Looped Qwen3.8-Flash-Next adapter's folder, or its `ckpt_*.safetensors` with the `.json` of the same name beside it. Qwen3.5 dense models, Qwen4-35B-A3B and Qwen3.8-Flash-Next ([Looped Qwen](looped-qwen.md); beside `--ablate` on each and `--lora` on the Qwen3.5 dense models and Qwen4-35B-A3B) | none |
-| `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 (Qwen4-35B-A3B: the adapter's `num_passes`) |
+| `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 (Qwen4-35B-A3B and Qwen3.8-Flash-Next: the adapter's `num_passes`) |
 | `--loop-default-passes N` | the loop depth of a request that names none in its `loop_passes` field (1 to `--loop-passes`, which is the deepest a request may run) ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)) | `--loop-passes` |
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15), for requests that think; a request with thinking off runs without it and shares no cached prefix with one that runs with it ([Looped Qwen3.8-27B](looped-qwen.md)) | 0 (off) |
 | `--loop-prompt-split` | prompt chunks run the loop's core once and give the later passes that state; decode and verification run every pass. Faster prompts, changed output. Qwen4-35B-A3B only ([Prompt split](looped-qwen.md#prompt-split---loop-prompt-split)) | off |
@@ -3000,7 +3000,9 @@ drafter's proposal-head screen and a LoRA adapter's factors (`--lora`) or an abl
 the KV sizing reserved, and `cuda_graph_measured_bytes` the Device memory graph preparation
 actually took at startup (`0` without CUDA Graphs); the startup log warns when the second exceeds
 the first, unless `cuda_graph_excess_absorbed` is true: on Qwen3.8-Flash-Next the allowance is the expert
-frames' fixed 128 MiB reserve, and graphs past it take memory back from the elastic frames by design. When
+frames' fixed 128 MiB reserve, and graphs past it take memory back from the elastic frames by design. On
+Qwen4-35B-A3B with resident experts, a pool `--kv-capacity auto` topped up after the startup capture counts
+what that capture took in its allowance. When
 the graphs find no Device memory at all, a Qwen3.5-family engine with
 `--kv-capacity auto` warns and starts once more with 1 GiB more headroom (a smaller KV capacity);
 an explicit `--kv-capacity` fails startup instead.

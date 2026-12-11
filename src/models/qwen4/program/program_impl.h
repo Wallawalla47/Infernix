@@ -3946,8 +3946,11 @@ public:
         out.adapter_bytes           = parameters_.ablate_bytes() + parameters_.lora_bytes();
         // The graphs' share of the frames' sizing reserve, and what their startup capture took (serve warns when it
         // took more).
-        out.cuda_graph_allowance_bytes = sizing_.reserve;
         out.cuda_graph_measured_bytes  = graph_set_.bytes > 0 ? static_cast<std::size_t>(graph_set_.bytes) : 0;
+        // A topped-up pool (top_up_kv) was sized after the startup capture: what that took is in its allowance, and
+        // the reserve top_up_kv kept is for the graphs still uncaptured; before the top-up, the frames' reserve.
+        out.cuda_graph_allowance_bytes =
+            sizing_.reserve + (kv_top_up_vmm_ && kv_topped_up_ ? out.cuda_graph_measured_bytes : 0);
         // An elastic pool keeps a fixed reserve and takes the rest back by chunks (internal_reserve, VM-04).
         out.cuda_graph_excess_absorbed = residency_ && residency_->elastic();
         if (residency_) {
