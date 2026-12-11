@@ -156,9 +156,11 @@ std::uint64_t host_active_ns(const ThroughputReport& report) noexcept {
 }
 
 // An internal error's exception text, on one line and at most 240 bytes: the record names what broke (a client
-// sees the same text in its error event).
+// sees the same text in its error event). A cut falls before a UTF-8 sequence, never inside one.
 std::string internal_reason(const std::string& message) {
-    std::string reason = message.substr(0, std::min<std::size_t>(message.size(), 240));
+    std::size_t cut = std::min<std::size_t>(message.size(), 240);
+    while (cut > 0 && cut < message.size() && (static_cast<unsigned char>(message[cut]) & 0xC0U) == 0x80U) { --cut; }
+    std::string reason = message.substr(0, cut);
     for (char& c : reason) {
         if (c == '\n' || c == '\r' || c == '\t') { c = ' '; }
     }

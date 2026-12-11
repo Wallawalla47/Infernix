@@ -151,6 +151,11 @@ struct ExpectedError {
 // The engine-stopping API error and the exception thrown with "the backend broke".
 constexpr ExpectedError kStopping{"the engine is stopping", "server_stopping", true};
 constexpr ExpectedError kBroke{"the backend broke", nullptr, false};
+// 239 'a's, then a two-byte e-acute across byte 240 and more text: the log's reason is cut before the e-acute.
+constexpr const char* kLongUtf8Message =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "\xC3\xA9 and the rest";
 
 struct Case {
     const char* name;
@@ -187,6 +192,16 @@ std::vector<Case> cases(const std::shared_ptr<std::atomic<bool>>& drop_seen) {
              throw std::runtime_error("the backend broke");
          },
          Ending::Error, {"failed during generation | {p} | HTTP 500 | internal error: the backend broke"}, kBroke},
+        // A reason past 240 bytes is cut before the UTF-8 sequence that straddles byte 240 (e-acute at 239-240).
+        {"long_exception_utf8",
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) -> GenerationOutcome {
+             start(sink, prompt);
+             content(sink, "Hel");
+             throw std::runtime_error(kLongUtf8Message);
+         },
+         Ending::Error,
+         {"failed during generation | {p} | HTTP 500 | internal error: " + std::string(239, 'a') + "..."},
+         {kLongUtf8Message, nullptr, false}},
         {"api_error_before_events",
          [](const StreamSink&, int, const std::function<bool()>&) -> GenerationOutcome {
              throw ApiException(engine_error());
