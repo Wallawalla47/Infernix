@@ -343,7 +343,7 @@ namespace {
 // [9856,2048] on linear()'s q8-dual-int8 / Q8 int8 route (dispatch_linear's condition, a workspace given).
 bool qsa_group_9856_dual(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept {
     const int limbs = detail::q8_dual_int8_limbs(routes);
-    return w.qtype == QType::Q8_G32_FP16 && w.n == 9856 && w.k == 2048 && limbs != 0 && !column_invariant(policy) &&
+    return w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit && w.n == 9856 && w.k == 2048 && limbs != 0 && !column_invariant(policy) &&
            detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs);
 }
 
@@ -351,7 +351,8 @@ bool qsa_group_9856_dual(const Weight& w, LinearPolicy policy, LinearRoutes rout
 
 bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, LinearPolicy policy,
                                 LinearRoutes routes) noexcept {
-    const bool q8    = w.qtype == QType::Q8_G32_FP16;
+    // Q8's segmented kernels read row_split_k128_v1's planes, as linear()'s do (a q8_tiles16 matrix would be misread).
+    const bool q8    = w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit;
     const bool mxfp8 = w.qtype == QType::FP8_E4M3FN_G32_E8M0;
     const bool wide  = w.n == 13952 && w.k == 2560;
     // Q8 under A16ColumnInvariant takes its own SIMT route in linear(), which has no segmented form.
