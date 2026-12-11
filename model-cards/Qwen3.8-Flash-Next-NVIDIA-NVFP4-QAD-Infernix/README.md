@@ -105,6 +105,7 @@ scales.
 | `Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix-00001-of-00003.infernix.conversion.json` | 884,462 | conversion report: sources, methods and formats per object |
 | `NGRAM-VOLUME.md` | | where to download an n-gram volume (none is in this repository) |
 | `NVIDIA-Open-Model-License.txt`, `NOTICE`, `LICENSE` | | the NVIDIA Open Model License; attribution notice; the Qwen Community License 1.0 |
+| `ablation/refusal-cut-v2-q38-flash-next-qad/` | 827,376 | optional: a refusal-ablation sidecar with a gate for `--dynamic-ablation on` (one file and its README, [below](#ablation-sidecar)) |
 
 Keep the three model parts in one directory and give Infernix part 1, as with a split GGUF.
 
@@ -244,6 +245,28 @@ This was a functional check, not a benchmark.
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. See the
 [Qwen3.8-Flash-Next guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen3_8-flash-next.md#nvidia-nvfp4-qad-checkpoint)
 for the options, KV formats and the SSD expert tier.
+
+## Ablation sidecar
+
+`ablation/refusal-cut-v2-q38-flash-next-qad/` holds an optional refusal-cut sidecar (one file, 0.8 MB) for Infernix's
+`--ablate`, fitted on the NVIDIA NVFP4-QAD Dense8 artifact; the same file is in the NVFP4-QAD and NVIDIA NVFP4 Dense8
+repositories, where it was checked too. With `--dynamic-ablation on`, a gate reads the model's hidden states at the end of
+each user message and sends only the conversations it judges likely to be refused to the cut; every other request runs
+on the stock model, bit for bit on the reproducible route.
+
+```bat
+hf download wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix --include "ablation/refusal-cut-v2-q38-flash-next-qad/*" --local-dir .
+infernix-serve.exe <artifact> <your usual options> ^
+  --ablate ablation\refusal-cut-v2-q38-flash-next-qad\refusal-cut-v2-q38-flash-next-qad.safetensors --dynamic-ablation on
+```
+
+It needs Infernix windows-2026.12.11 or later (`main` at `95d77c8fa` or later): `--dynamic-ablation` on
+Qwen3.8-Flash-Next is new there. On this artifact, with the cut always on, it refused 3 of 87 JailbreakBench harmful prompts (stock
+83) and none of 100 benign ones (stock 37); the served gate decided as the offline fit on every checked prompt. It changes ordinary prompts more than the Qwen3.8-27B sidecar
+does (first-token KL 0.137 against 0.019; TruthfulQA MC1 and MC2 -1.5 and -2.7 points, within the noise band). How it was
+made, every measurement and the limits are in
+[its README](ablation/refusal-cut-v2-q38-flash-next-qad/README.md) and the
+[ablation guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate.md).
 
 ## Quality
 

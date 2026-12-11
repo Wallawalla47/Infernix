@@ -172,8 +172,8 @@ hf download wallawalla47/Inkling-2-Mini-Infernix --include "ablation/refusal-cut
 infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
 ```
 
-It needs Infernix `main` at `a8c28618b` or later, or a Windows release after `windows-2026.11.27`: that release and
-earlier ones refuse a sidecar with a gate. Served on 2026-12-01 (temperature 0, INT8 KV), the gate cut 84 of 87
+It needs Infernix windows-2026.12.11 or later (`main` at `50b406691` or later), which reads the one-file
+`.safetensors` sidecar; earlier builds read only the previous folder format. Served on 2026-12-01 (temperature 0, INT8 KV), the gate cut 84 of 87
 JailbreakBench harmful prompts, and 4 were refused in each thinking form (80 without it); it cut none of 100
 ordinary requests and none of a 132-request coding-agent session, and it also cut about 40 of 100 harmless prompts written to
 look harmful. A conversation stays cut once one message triggers it, and without `--dynamic-ablation on` the cut applies to

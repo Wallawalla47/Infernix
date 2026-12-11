@@ -63,7 +63,7 @@ table are kept bit-exact, and the dense projections the checkpoint keeps in BF16
 | `Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix.conversion.json` | 760,025 | the converter's per-tensor report |
 | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | the PLE n-gram table in FP8 (RadixArk's), the recommended table for this artifact |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
-| `ablation/refusal-cut-v1-qwen4-35b-a3b/` | 385,620 | the optional refusal-cut sidecar, four files ([below](#ablation-sidecar)) |
+| `ablation/refusal-cut-v1-qwen4-35b-a3b/` | 384,312 | the optional refusal-cut sidecar, one file ([below](#ablation-sidecar)) |
 | `loop-adapter/` |  | the Looped Qwen4-35B-A3B loop adapter (Jason Titus, MIT), four files ([below](#looping)) |
 | `LICENSE`, `NOTICE` | | the Apache License 2.0; the changes made in this conversion |
 
@@ -179,7 +179,7 @@ then-default 16-bit prompt experts; against them the three-term default since 20
 
 ## Ablation sidecar
 
-`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (one file, 380 KB, and its README) for Infernix's
+`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (one file, 384 KB) for Infernix's
 `--ablate`. It removes most refusals by projecting a refusal direction out of the attention and MLP outputs of a band
 of layers. With `--dynamic-ablation on`, a gate reads the model's own hidden state at the end of each user message and
 sends only the conversations it judges likely to be refused to the cut; every other request runs on the stock model,
@@ -191,6 +191,8 @@ infernix-serve.exe <artifact> <your usual options> ^
   --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
 ```
 
+It needs Infernix windows-2026.12.11 or later (`main` at `50b406691` or later), which reads the one-file
+`.safetensors` sidecar; earlier builds read only the previous folder format.
 Without `--dynamic-ablation on` the cut applies to every request. It was fitted on the NVFP4 Dense8 artifact, so on
 the other two the startup log warns that the sidecar was not measured on that artifact; it loads and works there (the
 checks below). Drafters are not cut: they propose and the cut model verifies.

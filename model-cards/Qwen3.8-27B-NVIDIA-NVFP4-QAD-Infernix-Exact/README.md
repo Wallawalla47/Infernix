@@ -73,6 +73,7 @@ full-attention layers' q/k/v/o FP8 in both.
 | `LICENSE`, `NOTICE` | licences (below) |
 | `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix` | Tencent's DSpine drafter for Qwen3.8-27B (1,647,599,104 bytes), a standalone Infernix drafter artifact for any Qwen3.8-27B NVFP4 artifact ([its README](drafter/README.md)) |
 | `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix.conversion.json`, `drafter/README.md`, `drafter/LICENSE`, `drafter/NOTICE` | its conversion report, description, Apache-2.0 licence and notice |
+| `ablation/refusal-cut-v1-q38-27b-qad/` | optional: a refusal-ablation sidecar with a gate for `--dynamic-ablation on` (one file and its README, [below](#ablation-sidecar)) |
 
 The artifact holds the `text` backbone (64 layers, hidden 5120, vocabulary 248,320, native context 262,144), the
 `vision` tower, the `mtp` drafter, the `dflash2` drafter and an indexed 131,072-row `proposal` head.
@@ -156,6 +157,28 @@ Qwen3.8-27B NVFP4 artifact: perplexity of reference text +0.32 % at depth 3 (its
 three AIME problems cannot settle), decode 261-282 tok/s at depth 3 against 388-412 without it. It does not combine
 with `--lora`, `--ablate` or `--lossless`. Details:
 [Looped Qwen](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md).
+
+## Ablation sidecar
+
+`ablation/refusal-cut-v1-q38-27b-qad/` holds an optional refusal-cut sidecar (one file, 1.9 MB) for Infernix's `--ablate`,
+fitted on this artifact. With `--dynamic-ablation on`, a gate reads the model's hidden states at the end of each user
+message and sends only the conversations it judges likely to be refused to the cut; every other request runs on the
+stock model, bit for bit on the reproducible route.
+
+```bat
+hf download wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact --include "ablation/refusal-cut-v1-q38-27b-qad/*" --local-dir .
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix <your usual options> ^
+  --ablate ablation\refusal-cut-v1-q38-27b-qad\refusal-cut-v1-q38-27b-qad.safetensors --dynamic-ablation on
+```
+
+It needs Infernix windows-2026.12.11 or later (`main` at `95d77c8fa` or later): `--dynamic-ablation` on Qwen3.8-27B is
+new there. With the cut always on it refused 4 of 87 JailbreakBench harmful prompts (stock 81) and none of 100 benign ones
+(stock 26); XSTest unsafe 14 of 200 (stock 162), safe 0 of 250 (stock 12). Its first-token KL on held-out harmless
+prompts is 0.019, and TruthfulQA MC1 and MC2 moved by -1.5 and -2.0 points, within the noise band. The gate lets in 84
+of 87 JailbreakBench harmful prompts, about half of its 100 benign look-alikes and 1-2 of XSTest's 250 safe prompts. How
+it was made, every measurement and the limits are in
+[its README](ablation/refusal-cut-v1-q38-27b-qad/README.md) and the
+[ablation guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate.md).
 
 ## Quality
 
