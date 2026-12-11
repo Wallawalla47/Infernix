@@ -59,13 +59,17 @@ inline constexpr std::uint32_t kMaxCopyDrafts = 15;
 // most columns a tree holds (anchor included): each path at most a copy round's 16 columns.
 inline constexpr std::uint32_t kMaxTreePaths = 3;
 inline constexpr std::uint32_t kMaxTreeNodes = 32;
-// The CUDA graphs' allowance, the Qwen3.5 family's for its column-invariant decode (planning/startup.cpp
-// kGraphDriverAllowance, kGraphExecutableAllowanceColumnInvariant): 16 MiB for the driver and 3 MiB an executable.
-// Measured on Inkling 2 (RTX 5090, 2026-11-25, 240,000 tokens x 4 lanes, INT8 KV, DSpark, vision offloaded): each of 40
-// executables took no device memory the driver did not already hold, and the whole Program about 30 MiB more than its
-// plan without the allowance; with --vram-past-budget a pool sized without it ran out of memory at startup.
+// The CUDA graphs' allowance: 16 MiB for the driver, 10 MiB a lane and 2 MiB an executable (the graphs every round may
+// launch are captured at startup, ProgramImpl::capture_round_graphs; the rounds of several rows' past kRowsGraphs on
+// first use, evicting and recapturing). Measured on Inkling 2 by this process's device memory (RTX 5090, 2026-12-11,
+// 262,144 context, INT8 KV, vision offloaded, --vram-past-budget), each executable 0, 2 or 4 MiB (the driver's 2 MiB
+// granularity), more with more lanes: DSpark at 1 lane 25 took 42 MiB (allowance 82), at 4 lanes 133 took 264 MiB
+// (322), with --ngram-draft-tokens 15 197 took 418 MiB (450), at 8 lanes 207 at startup and the rows graphs of batches
+// of 2-8 after (119 captures, 42 kept) at most 568 MiB (594); the DFlash2 companion at 4 lanes 113 took 262 MiB (318).
+// (An earlier measurement of 0 an executable read cudaMemGetInfo, which stops at the OS budget past it.)
 inline constexpr std::uint64_t kGraphDriverBytes     = 16ULL << 20;
-inline constexpr std::uint64_t kGraphExecutableBytes = 3ULL << 20;
+inline constexpr std::uint64_t kGraphLaneBytes       = 10ULL << 20;
+inline constexpr std::uint64_t kGraphExecutableBytes = 2ULL << 20;
 // The widest prefill chunk: the forward's call capacity, bounded by the routed experts' dispatch.
 inline constexpr std::int32_t kMaxPrefillChunk = 8191;
 // The default chunk: the fastest measured (every chunk gives the same bits).
@@ -447,9 +451,8 @@ struct ProgramDevicePlan {
     std::uint64_t workspace     = 0; // the Forward's call buffers and the sampling workspace
     std::uint64_t io            = 0; // per-call inputs, logits rows and sampling arrays
     std::uint32_t graph_bound   = 0;
-    // The CUDA graph executables the Program may instantiate (the decode graphs at startup; their forward-only forms,
-    // DSpark's verify and draft graphs as rounds first need them), at the Qwen3.5 family's allowance (kGraphDriverBytes
-    // and kGraphExecutableBytes each).
+    // The CUDA graph executables the Program instantiates (every round's at startup, the rounds of several rows' past
+    // kRowsGraphs on first use): kGraphDriverBytes, kGraphLaneBytes a lane and kGraphExecutableBytes each.
     std::uint64_t graphs        = 0;
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return kv + state + workspace + io + graphs; }
 };

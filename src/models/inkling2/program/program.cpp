@@ -7,6 +7,7 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "core/vram_budget.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/inkling2_lane_copy.h"
@@ -763,7 +764,28 @@ public:
             }
             prefix_ = std::make_unique<prefix::PrefixCache>(config, *pool_, images, o_.prefix_host_bytes, device_.stream);
         }
-        if (o_.use_cuda_graph && !o_.causal_scoring && !o_.lossless) { capture_decode_graphs(); }
+        if (o_.use_cuda_graph && !o_.causal_scoring && !o_.lossless) {
+            capture_decode_graphs();
+            capture_round_graphs();
+            CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            round_captured_ = false;
+            if (o_.diagnostics.callback) {
+                char text[200];
+                std::snprintf(text, sizeof(text), "Inkling 2: %u CUDA graphs captured at startup, %.1f MiB (KV pool: %zu planes)",
+                              graph_executables_.load(std::memory_order_relaxed),
+                              static_cast<double>(graph_bytes_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), pool_->plane_count());
+                o_.diagnostics.callback(Diagnostic{.level = DiagnosticLevel::Debug, .message = text});
+            }
+            // Past the plan's allowance the graphs took the device headroom: say so (the allowance is a measured figure).
+            if (graph_bytes_.load(std::memory_order_relaxed) > plan_.graphs && o_.diagnostics.callback) {
+                char text[200];
+                std::snprintf(text, sizeof(text),
+                              "Inkling 2: the startup CUDA graphs took %.1f MiB, past their %.1f MiB allowance",
+                              static_cast<double>(graph_bytes_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                              static_cast<double>(plan_.graphs) / (1024.0 * 1024.0));
+                o_.diagnostics.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = text});
+            }
+        }
     }
 
     ~ProgramImpl() {
@@ -5425,7 +5447,7 @@ private:
         DecodeGraphDefinition definition;
         definition.capture(device_.stream, body);
         DecodeGraphExecutable exec;
-        instantiate_graph(exec, definition);
+        instantiate_graph(exec, definition, key);
         rows_graph_order_.push_back(key);
         return graphs_.emplace(key, std::move(exec)).first->second;
     }
@@ -5446,7 +5468,7 @@ private:
                 }
             });
             DecodeGraphExecutable exec;
-            instantiate_graph(exec, definition);
+            instantiate_graph(exec, definition, 1ULL << 59 | static_cast<std::uint32_t>(steps));
             found = draft_graphs_.emplace(steps, std::move(exec)).first;
         }
         return found->second;
@@ -5460,7 +5482,7 @@ private:
             DecodeGraphDefinition definition;
             definition.capture(device_.stream, [&] { dflash2_->commit_rows(rows, device_.stream); });
             DecodeGraphExecutable exec;
-            instantiate_graph(exec, definition);
+            instantiate_graph(exec, definition, 1ULL << 58 | static_cast<std::uint32_t>(rows));
             found = commit_graphs_.emplace(rows, std::move(exec)).first;
         }
         return found->second;
@@ -5482,7 +5504,7 @@ private:
                 if (sample) { launch_sample(static_cast<std::size_t>(columns), identity, ops::kSamplePurposeDecode); }
             });
             DecodeGraphExecutable exec;
-            instantiate_graph(exec, definition);
+            instantiate_graph(exec, definition, key);
             found = graphs_.emplace(key, std::move(exec)).first;
         }
         return found->second;
@@ -5977,35 +5999,118 @@ private:
             run_decode_call(columns, DraftContext::Columns);
             if (sample) { launch_sample(static_cast<std::size_t>(columns), identity, ops::kSamplePurposeDecode); }
         });
-        DecodeGraphExecutable exec;
-        instantiate_graph(exec, definition);
         const std::uint64_t key = (sample ? 0ULL : kForwardOnlyGraph) | static_cast<std::uint64_t>(lanes) << 32 |
                                   static_cast<std::uint32_t>(columns);
+        DecodeGraphExecutable exec;
+        instantiate_graph(exec, definition, key);
         return graphs_.emplace(key, std::move(exec)).first;
     }
 
     // Instantiates and uploads a graph, adding the device memory the two took (free memory before and after, in the
     // driver's granularity) to the measured total (MemorySummary::cuda_graph_measured_bytes, beside the plan's
     // allowance, ProgramDevicePlan::graphs). The upload is the one its first launch would make.
-    void instantiate_graph(DecodeGraphExecutable& exec, const DecodeGraphDefinition& definition) {
-        std::size_t before = 0, after = 0, total = 0;
+    void instantiate_graph(DecodeGraphExecutable& exec, const DecodeGraphDefinition& definition, std::uint64_t key) {
         round_captured_ = true; // the round's times are no sample of the cost line (decode_dspark_rows)
-        CUDA_CHECK(cudaMemGetInfo(&before, &total));
+        const std::uint64_t before = device_use();
         exec.instantiate(definition);
         exec.upload(device_.stream);
-        CUDA_CHECK(cudaMemGetInfo(&after, &total));
-        const std::uint64_t taken = before > after ? before - after : 0U;
+        const std::uint64_t after = device_use();
+        const std::uint64_t taken = after > before ? after - before : 0U;
         graph_bytes_.fetch_add(taken, std::memory_order_relaxed);
         const std::uint32_t count = graph_executables_.fetch_add(1, std::memory_order_relaxed) + 1U;
         if (o_.diagnostics.callback) {
             constexpr double kMiB = 1024.0 * 1024.0;
             char text[200];
             std::snprintf(text, sizeof(text),
-                          "Inkling 2: CUDA graph %u took %.1f MiB; %u executables %.1f MiB of the %.0f MiB allowance",
-                          count, static_cast<double>(taken) / kMiB, count,
+                          "Inkling 2: CUDA graph %u (key %016llx) took %.1f MiB; %u executables %.1f MiB of the %.0f MiB "
+                          "allowance",
+                          count, static_cast<unsigned long long>(key), static_cast<double>(taken) / kMiB, count,
                           static_cast<double>(graph_bytes_.load(std::memory_order_relaxed)) / kMiB,
                           static_cast<double>(plan_.graphs) / kMiB);
             o_.diagnostics.callback(Diagnostic{.level = DiagnosticLevel::Debug, .message = text});
+        }
+    }
+
+    // This process's device memory where the OS reports it (DXGI's local usage), else the drop in free memory: under
+    // --vram-past-budget cudaMemGetInfo stops at the OS budget, so an instantiation's cost read as 0 there.
+    [[nodiscard]] std::uint64_t device_use() {
+        if (!vram_source_) { vram_source_ = open_vram_budget_source(device_.device); }
+        const VramSnapshot s = vram_source_->query();
+        if (s.has_local_usage) { return s.local_usage; }
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        return total - free;
+    }
+
+    // Every other graph a round may launch, captured at startup as well (2026-12-11), each through the function a round
+    // takes it from, on a placeholder call of its round's form: the forward-only decode graphs (a constrained round's),
+    // a one-row round's verify graphs (each lane, 1 .. its widest verify columns, sampled and forward-only), the
+    // drafter's draft graphs (DSpark's step counts, DFlash2's block) and DFlash2's commit graphs, and the rounds of
+    // several rows' verify and draft graphs while kRowsGraphs holds every batch size's. Nothing runs.
+    void capture_round_graphs() {
+        const auto max = static_cast<std::int32_t>(lanes_.size());
+        for (std::int32_t lanes = 1; lanes <= max; ++lanes) {
+            for (std::int32_t columns = 1; columns <= lanes; ++columns) {
+                CallPlan call;
+                call.first.assign(static_cast<std::size_t>(lanes), 0);
+                for (std::int32_t c = 0; c < columns; ++c) {
+                    call.tokens.push_back(0);
+                    call.lane.push_back(lanes - columns + c);
+                    call.position.push_back(0);
+                }
+                upload(call, false);
+                (void)capture_decode(lanes, columns, false);
+            }
+        }
+        if (!drafting() && copy_window() == 0) { return; }
+        // A one-row round verifies its anchor and k drafts: DSpark's and DFlash2's at most a block's, copies' their window.
+        const std::int32_t widest =
+            std::max(drafting() ? ops::inkling2::kDSparkBlock : 0, static_cast<std::int32_t>(copy_window()) + 1);
+        for (std::int32_t lane = 0; lane < max; ++lane) {
+            for (std::int32_t columns = 1; columns <= widest; ++columns) {
+                CallPlan call;
+                call.first.assign(static_cast<std::size_t>(lane) + 1, 0);
+                for (std::int32_t i = 0; i < columns; ++i) {
+                    call.tokens.push_back(0);
+                    call.lane.push_back(lane);
+                    call.position.push_back(i);
+                }
+                for (const bool sample : {true, false}) {
+                    upload(call, false);
+                    (void)verify_graph(static_cast<std::uint32_t>(lane), columns, sample);
+                }
+            }
+        }
+        if (dflash2_) {
+            (void)draft_graph(DFlash2Drafter::kDrafts);
+            for (std::int32_t rows = 1; rows <= max; ++rows) { (void)commit_graph(rows); }
+        } else if (drafter_) {
+            for (std::int32_t steps = 1; steps <= ops::inkling2::kMarkovSteps; ++steps) { (void)draft_graph(steps); }
+        }
+        // Rounds of several rows: each batch size's verify widths (2 .. a block) and draft step counts.
+        const std::int32_t draft_counts = dflash2_ ? 1 : drafter_ ? ops::inkling2::kMarkovSteps : 0;
+        const std::int64_t rows_graphs  = static_cast<std::int64_t>(max - 1) * (ops::inkling2::kDSparkBlock - 1 + draft_counts);
+        if (max < 2 || rows_graphs > kRowsGraphs) { return; }
+        for (std::int32_t rows = 2; rows <= max; ++rows) {
+            for (std::int32_t width = 2; width <= ops::inkling2::kDSparkBlock; ++width) {
+                CallPlan call;
+                call.first.assign(lanes_.size(), 0);
+                call.group_width = ops::inkling2::kDSparkBlock;
+                for (std::int32_t r = 0; r < rows; ++r) {
+                    for (std::int32_t i = 0; i < width; ++i) {
+                        call.tokens.push_back(0);
+                        call.lane.push_back(r);
+                        call.position.push_back(i);
+                    }
+                }
+                upload(call, false);
+                (void)rows_verify_graph(rows, width);
+            }
+            if (dflash2_) {
+                (void)rows_draft_graph(rows, DFlash2Drafter::kDrafts);
+            } else if (drafter_) {
+                for (std::int32_t steps = 1; steps <= ops::inkling2::kMarkovSteps; ++steps) { (void)rows_draft_graph(rows, steps); }
+            }
         }
     }
 
@@ -6254,6 +6359,7 @@ private:
     // The CUDA graphs instantiated so far and the device memory they took (instantiate_graph).
     std::atomic<std::uint64_t> graph_bytes_{0};
     std::atomic<std::uint32_t> graph_executables_{0};
+    std::unique_ptr<VramBudgetSource> vram_source_; // device_use
     std::vector<std::int32_t> penalty_host_; // a resumed lane's penalty counts on the host (rebuild_counts)
     std::vector<cudaEvent_t> timing_events_; // the prompt calls' timing events not in use (take_timing_pair)
     std::uint64_t reserved_bytes_ = 0;      // set_reserved_bytes
@@ -6408,30 +6514,30 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     }
     out.graph_bound = static_cast<std::uint32_t>(lanes * (lanes + 1) / 2);
     if (options.use_cuda_graph && !options.causal_scoring && !options.lossless) {
-        // The decode graphs and their forward-only forms; with a drafter a verify graph per (lane, 2-8 columns, sampled or
-        // forward-only) and a draft graph per step count (DSpark's 7; DFlash2's one, its whole block, and its commit
-        // context's per row count), and with several lanes the rounds of several rows' graphs (rows_graph keeps
-        // kRowsGraphs).
+        // The startup set (ProgramImpl::capture_decode_graphs, capture_round_graphs): the decode graphs and their
+        // forward-only forms; with a drafter or copies a one-row round's verify graph per (lane, 1 .. the widest
+        // columns, sampled or forward-only), the drafter's draft graphs (DSpark's 7 step counts; DFlash2's one, its whole
+        // block, and its commit context's per row count), and with several lanes the rounds of several rows' graphs
+        // (rows_graph keeps kRowsGraphs; copies alone take decode_dspark_rows too).
         std::uint64_t executables = 2ULL * out.graph_bound;
-        if (dspark || dflash2) {
-            executables += lanes * static_cast<std::uint64_t>(ops::inkling2::kDSparkBlock - 1) * 2 +
-                           (dflash2 ? 1U + lanes : static_cast<std::uint64_t>(ops::inkling2::kMarkovSteps));
+        const std::uint64_t copies = options.ngram_draft_tokens;
+        if (dspark || dflash2 || copies != 0) {
+            const std::uint64_t widest =
+                std::max<std::uint64_t>(dspark || dflash2 ? ops::inkling2::kDSparkBlock : 0U, copies + 1U);
+            executables += lanes * widest * 2;
+            if (dflash2) {
+                executables += 1U + lanes;
+            } else if (dspark) {
+                executables += static_cast<std::uint64_t>(ops::inkling2::kMarkovSteps);
+            }
             if (lanes >= 2) { executables += static_cast<std::uint64_t>(detail::kRowsGraphs); }
-        }
-        // N-gram copies: the verify graphs of the copy widths past the drafter's (2 .. 1 + --ngram-draft-tokens), and
-        // without a drafter the rounds of several rows' (copies alone take decode_dspark_rows too).
-        if (options.ngram_draft_tokens != 0) {
-            const std::uint64_t widths = options.ngram_draft_tokens;
-            const std::uint64_t drafter_widths = dspark || dflash2 ? ops::inkling2::kDSparkBlock - 1 : 0;
-            if (widths > drafter_widths) { executables += lanes * (widths - drafter_widths) * 2; }
-            if (!dspark && !dflash2 && lanes >= 2) { executables += static_cast<std::uint64_t>(detail::kRowsGraphs); }
         }
         // Trees: a tree round's paths verify through the rounds of several rows' graphs (rows_verify_graph), which the
         // allowance counts already with several lanes and a drafter or copies; else kRowsGraphs more.
         if (tree_shadow_lanes(options) != 0 && lanes < 2) {
             executables += static_cast<std::uint64_t>(detail::kRowsGraphs);
         }
-        out.graphs = kGraphDriverBytes + executables * kGraphExecutableBytes;
+        out.graphs = kGraphDriverBytes + lanes * kGraphLaneBytes + executables * kGraphExecutableBytes;
     }
     return out;
 }

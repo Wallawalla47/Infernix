@@ -311,7 +311,7 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
 - One request: a round takes as many of the copy's drafts as give the most expected tokens per round time (the
   acceptance its match length has had, and round times the engine measures for each width), and only when that beats
   the drafter's round by 5 %; otherwise the round drafts as usual. A copy longer than the drafter's 7 drafts verifies up
-  to 16 columns in one call, captured as a CUDA Graph the first time that width runs.
+  to 16 columns in one call, a CUDA Graph captured at startup like every other round's.
 - Several requests decoding together: a request takes its copy (at most 7 drafts, the round's group of 8 columns) when
   the copy's expected tokens beat its drafter block's, and the round's drafts are shared out as the drafter's are.
   Without a drafter any copy is taken; with a fixed `--draft-tokens K`, copies of at least K.
@@ -444,7 +444,9 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
 - **One KV pool for every lane.** `--kv-capacity` sizes the pool (`auto`, the default with the
   prefix cache, takes the VRAM the model leaves free, read as the Qwen models read it: the
   `--vram-headroom-mib` comes off free memory, a 64 MiB margin off the Windows budget, and the
-  CUDA graphs' allowance counts in the plan), and it always holds at least one `--max-context`.
+  CUDA graphs' allowance counts in the plan: 16 MiB, 10 MiB a lane and 2 MiB a graph, as measured; every graph a round
+  launches is captured at startup, but with more than four lanes the rounds of several requests' graphs, which are
+  captured as first used), and it always holds at least one `--max-context`.
   If a start still runs out of memory, an automatic pool starts once more with 1 GiB more headroom. A request takes pages as its prompt and output grow, so four lanes with short
   contexts all stay on the GPU. Pages no request holds keep cached prompt blocks.
 - **Pauses keep the output.** When the lanes together outgrow the pool, the Engine pauses a

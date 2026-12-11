@@ -1628,8 +1628,9 @@ Built 2026-11-25 (the owner's request after the dashboard showed no drafts at th
   split of the columns replays it (the forward test's `split_replay`: captured at (8, 6, 1, 1), replayed at (4, 4, 4,
   4) and (7, 5, 3, 1), each split's eager logits bit for bit). The sample follows it eagerly, so a constrained row's
   masks are filled while it runs. A batch size takes 14 graphs (7 widths, 7 draft lengths); the rounds keep the 42
-  most recently used (three batch sizes), which the graphs' allowance counts (42 × 3 MiB, taken from the automatic KV
-  pool like the rest of the allowance).
+  most recently used (three batch sizes), all captured at startup up to four lanes and on first use past them, which
+  the graphs' allowance counts (2 MiB each, measured 2026-12-11, taken from the automatic KV pool like the rest of the
+  allowance: 16 MiB and 10 MiB a lane besides).
 - **Width and shares.** The n × K drafts go one at a time to the row whose expected tokens (`expected_draft_tokens`,
   each row at most the drafts it has, capped by its budget) the next one raises most: a row's gain falls draft by
   draft (each reach is the one before it times an acceptance), so this greedy deal is the best at each count, and one

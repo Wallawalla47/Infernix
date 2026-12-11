@@ -1034,8 +1034,17 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                            ablate->sidecar.gate->layers.size(), ablate->sidecar.gate->threshold_off,
                            ablate->sidecar.gate->threshold_on);
     }
-    std::size_t free_before_program = 0, device_total = 0;
-    (void)cudaMemGetInfo(&free_before_program, &device_total);
+    // This process's device memory (DXGI's local usage where the OS reports it, else the drop in free memory): under
+    // --vram-past-budget cudaMemGetInfo stops at the OS budget, so what the Program took read short there.
+    const std::unique_ptr<VramBudgetSource> usage_source = open_vram_budget_source(device.device);
+    const auto device_use = [&]() -> std::uint64_t {
+        const VramSnapshot s = usage_source->query();
+        if (s.has_local_usage) { return s.local_usage; }
+        std::size_t free = 0, total = 0;
+        (void)cudaMemGetInfo(&free, &total);
+        return total - free;
+    };
+    std::uint64_t used_before_program = device_use();
     try {
         instance->program = std::make_unique<models::inkling2::Program>(instance->parameters, device, program);
     } catch (const std::exception& error) {
@@ -1059,16 +1068,15 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                            "pool: %llu tokens)",
                            what.c_str(), static_cast<unsigned long long>(kRetryHeadroom >> 20U),
                            static_cast<unsigned long long>(pool_tokens(retried.kv_pages)));
-        (void)cudaMemGetInfo(&free_before_program, &device_total);
+        used_before_program = device_use();
         instance->program = std::make_unique<models::inkling2::Program>(instance->parameters, device, program);
     }
     {
         // What the Program took (its buffers, the KV pool and the startup graphs) against what its plan counts.
-        std::size_t free_after_program = 0;
-        (void)cudaMemGetInfo(&free_after_program, &device_total);
+        const std::uint64_t used_after_program = device_use();
         const models::inkling2::ProgramDevicePlan& planned_device = instance->program->device_plan();
         constexpr double kMiB = 1024.0 * 1024.0;
-        const std::uint64_t taken = free_before_program > free_after_program ? free_before_program - free_after_program : 0U;
+        const std::uint64_t taken = used_after_program > used_before_program ? used_after_program - used_before_program : 0U;
         // The plan's share the Program did not take is kept for its later allocations (the graphs instantiated as
         // rounds first need them, the driver's own): the memory map shows it apart from the free memory.
         instance->program->set_reserved_bytes(planned_device.fixed_bytes() > taken ? planned_device.fixed_bytes() - taken : 0U);
