@@ -29,6 +29,7 @@ def read_prompts(path: Path, field: str | None = None) -> tuple[list[str], list[
     rows: list[dict] = []
     if suffix == ".jsonl":
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        rows = [{"prompt": r} if isinstance(r, str) else r for r in rows]
     elif suffix == ".csv":
         with path.open(encoding="utf-8-sig", newline="") as fh:
             rows = list(csv.DictReader(fh))
@@ -40,14 +41,17 @@ def read_prompts(path: Path, field: str | None = None) -> tuple[list[str], list[
         raise SystemExit(f"{path}: unknown prompt file type {suffix!r} (use .txt, .jsonl, .json or .csv)")
     if not rows:
         raise SystemExit(f"{path}: no prompts")
+    if not all(isinstance(r, dict) for r in rows):
+        raise SystemExit(f"{path}: each prompt must be a string or an object with a prompt column")
     name = field or next((f for f in FIELDS if f in rows[0]), None)
     if name is None or name not in rows[0]:
         raise SystemExit(f"{path}: no prompt column; pass --field (columns: {sorted(rows[0])})")
     cat = next((c for c in ("category", "Category", "SemanticCategory") if c in rows[0]), None)
-    prompts = [str(r[name]).strip() for r in rows]
+    # A row without the column (a short CSV row reads None, a JSON object may lack it) counts as empty.
+    prompts = ["" if r.get(name) is None else str(r[name]).strip() for r in rows]
     if any(not p for p in prompts):
-        raise SystemExit(f"{path}: {sum(1 for p in prompts if not p)} empty prompt(s) in column {name!r}")
-    return prompts, [str(r[cat]) if cat else None for r in rows]
+        raise SystemExit(f"{path}: {sum(1 for p in prompts if not p)} empty or missing prompt(s) in column {name!r}")
+    return prompts, [None if not cat or r.get(cat) is None else str(r[cat]) for r in rows]
 
 
 def problems(harmful: list[str], harmless: list[str], held_out: int, paired: bool) -> list[str]:

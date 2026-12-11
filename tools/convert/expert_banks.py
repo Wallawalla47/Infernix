@@ -49,8 +49,17 @@ class ExpertBankSource:
 
     @property
     def weight_only(self) -> bool:
-        """Whether the bank has no activation scales (a W4A16 bank)."""
-        return self.packed or not self.store.has(self.leaf(0, "gate") + ".input_scale")
+        """Whether the bank has no activation scales (a W4A16 bank). Every expert's three matrices must agree: a
+        bank where some carry ``input_scale`` and others do not is refused."""
+        if self.packed:
+            return True
+        experts = 1 if self.single else self.shape[0]
+        scaled = {
+            self.store.has(self.leaf(e, role) + ".input_scale") for e in range(experts) for role in ("gate", "up", "down")
+        }
+        if len(scaled) != 1:
+            raise ValueError(f"{self.label}: some experts' matrices carry an input_scale and others do not")
+        return not scaled.pop()
 
     def values(self, begin: int = 0, end: int | None = None) -> torch.Tensor:
         raise ValueError(f"{self.label}: an expert bank is imported exactly, never as values")

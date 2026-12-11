@@ -194,7 +194,9 @@ its startup log names it); `memory.adapter_bytes` then counts the sidecar's dire
 `kv_window_cache` to `config` (`--kv-window-dtype`, Inkling 2's sliding windows; `auto` without it). Schema v30
 adds `dynamic_ablation` and `prefill_groups` to `config` (`--dynamic-ablation`, `--prefill-groups`) and
 `prefill_shared_units` to each test (the measured repetitions' prefill units that ran in another lane's prompt
-call: 0 with `--prefill-groups off` or when no group formed).
+call: 0 with `--prefill-groups off` or when no group formed). Schema v31 adds `loop_adapter` to `load` (the loop
+adapter the Engine applied with its passes, layers and ranks, as its startup log names it; empty without
+`--loop-adapter`).
 
 `--ngram-draft-tokens 1..63 --ngram-min-match 4..64` enables the single-request
 [ngram copy proposer](../docs/ngram.md) alongside the selected neural backend.

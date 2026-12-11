@@ -117,17 +117,23 @@ def verify_fp8_rows(artifact: Artifact, store, binding: dict, parameter) -> bool
         torch.cat(scales).view(torch.int32), expected.scales.to(torch.float32).view(torch.int32))
 
 
-def verify_input_scales(artifact: Artifact, store, model, uses: list[dict]) -> tuple[int, int]:
-    """Each static A8 Use's ``activation_input_scale`` equals its matrix's ``input_scale`` word."""
+def verify_input_scales(artifact: Artifact, store, model, uses: list[dict], fp8_rows: set[str]) -> tuple[int, int]:
+    """Each Use's ``activation_input_scale`` equals its matrix's ``input_scale`` word, and each A8/A4 Use of an
+    ``fp8_e4m3fn_row_f32`` matrix (``fp8_rows``) whose checkpoint matrix has a static ``input_scale`` carries one (a
+    per-token FP8 matrix has none, and its Uses none)."""
 
     checked = bad = 0
     for use in uses:
         binding = use.get("auxiliaries", {}).get("activation_input_scale")
+        name = use["parameter"]
         if binding is None:
+            owed = name in fp8_rows and use.get("activation_policy") in ("AllowA8", "AllowA4") and \
+                model.parameters[name].source_factory(store, _FP8_F32).input_scale is not None
+            checked += owed
+            bad += owed  # a static scale the recipe gives these Uses, dropped
             continue
-        parameter = model.parameters[use["parameter"]]
         stored = artifact.read_object(binding["object"])
-        expected = parameter.source_factory(store, _FP8_F32).input_scale()
+        expected = model.parameters[name].source_factory(store, _FP8_F32).input_scale()
         checked += 1
         bad += stored != expected
     return checked, bad
@@ -155,6 +161,7 @@ def main(argv=None) -> int:
         model = build_model(store, components=components, companions=companions)
         bindings = {k: v for k, v in artifact.directory.bindings.items() if not k.startswith("proposal/")}
         report["proposal_bindings"] = len(artifact.directory.bindings) - len(bindings)
+        fp8_rows: set[str] = set()
         if set(model.parameters) != set(bindings):
             missing = sorted(set(model.parameters) - set(bindings))[:5]
             extra = sorted(set(bindings) - set(model.parameters))[:5]
@@ -177,6 +184,7 @@ def main(argv=None) -> int:
                     report["tensor_mismatches"].append(name)
                 continue
             if formats == {_FP8_F32}:
+                fp8_rows.add(name)
                 if not verify_fp8_rows(artifact, store, binding, parameter):
                     report["tensor_mismatches"].append(name)
                 continue
@@ -188,7 +196,7 @@ def main(argv=None) -> int:
             ) or (expected.dtype == torch.float32 and fmt != "fp32"):
                 report["tensor_mismatches"].append(name)
         report["input_scales"], report["input_scale_mismatches"] = verify_input_scales(
-            artifact, store, model, list(artifact.directory.uses)
+            artifact, store, model, list(artifact.directory.uses), fp8_rows
         )
     report["seconds"] = time.time() - start
     print(json.dumps(report, indent=2))

@@ -401,9 +401,11 @@ def main() -> int:
     def gate_args(p):
         p.add_argument("--no-gate", action="store_true",
                        help="leave the refusal gate out (by default the sidecar carries the run's gate, for "
-                            "--dynamic-ablation on; Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next only, fitted once a run)")
+                            "--dynamic-ablation on; Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next only, "
+                            "fitted once a run)")
         p.add_argument("--gate-layers", help="the layers the gate reads (hidden-state rows), as 9-21 or 9,13,21 "
-                                             "(default: Inkling 2 Mini's 9-21, Qwen4-35B-A3B's 15-35)")
+                                             "(default: Inkling 2 Mini's 9-21, Qwen4-35B-A3B's 15-35, Qwen3.8-Flash-Next's "
+                                             "18-42, Qwen3.8-27B's 24-56)")
 
     p = command("export", cmd_export, "a shareable copy of a candidate: no local paths, what it was fitted under, and "
                                       "the run's refusal gate")
@@ -421,7 +423,8 @@ def main() -> int:
     p.add_argument("--harmful", help="the calibration harmful prompts (default: the validation harmful list the run "
                                      "graded on, else its held-out harmful prompts)")
     p.add_argument("--layers", help="the layers the gate reads (hidden-state rows), as 9-21 or 9,13,21 (default: "
-                                    "Inkling 2 Mini's 9-21, Qwen4-35B-A3B's 15-35)")
+                                    "Inkling 2 Mini's 9-21, Qwen4-35B-A3B's 15-35, Qwen3.8-Flash-Next's 18-42, "
+                                    "Qwen3.8-27B's 24-56)")
     p.add_argument("--rank", type=int, default=4,
                    help="each form's threshold is the rank-th lowest calibration score of that form (default 4)")
     p = command("auto", cmd_auto, "prompts to an exported sidecar in one resumable command (progress in RUN/progress.json)")

@@ -233,6 +233,9 @@ def cast_direct(request: PrepareRequest, *, exact: bool = False) -> PreparedMeth
                 raise ValueError(
                     "int32 conversion source is outside the representable range"
                 )
+            if dtype == torch.int32 and values.is_floating_point() and bool((values != values.trunc()).any()):
+                # A fraction (or NaN) would be truncated, not rounded: an integer target takes integers only.
+                raise ValueError("int32 conversion source holds a value that is not an integer")
             if values.dtype == torch.float64 and dtype == torch.bfloat16:
                 stored = bf16_from_float64(values)
             else:

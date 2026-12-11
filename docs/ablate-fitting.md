@@ -98,7 +98,7 @@ Every command prints `--help`. All state lives in the run directory: `run.json` 
 `auto` goes from the two lists to an exported sidecar: doctor, prompts, capture, direction, the fit until the study
 holds `--trials` completed trials, validation of the fit's best trials (with `--validate-harmful` and
 `--validate-benign`), the pick, `grade` on a test pair (with `--test-harmful`, and `--test-benign`), the refusal gate
-([below](#the-gate): on Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
+([below](#the-gate): on Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
 
 ```bash
 python tools/ablate/ablate.py datasets fetch harmbench-pairs --out prompts
@@ -168,7 +168,7 @@ stop and save their expert-cache state) with exit status 130.
 | `grade` | refusals, over-refusals and KL on a test pair the fit never saw, for the stock model and each candidate | two boots per arm | once per candidate |
 | `chat` | talks to a candidate (or the stock model) | one boot | |
 | `eval` | capability: the stock model against a candidate | boots per task; the stock results are cached | once per candidate |
-| `gate` | fits the run's refusal gate (Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
+| `gate` | fits the run's refusal gate (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
 | `export` | a shareable copy with no local paths, recording what it was fitted under, with the run's gate (unless `--no-gate`) | nothing once the run's gate is fitted (else one scoring engine, about 45 minutes) | |
 | `all` | doctor, prompts, capture, direction and fit in order | | |
 
@@ -458,7 +458,8 @@ python tools/ablate/ablate.py gate runs/mine runs/mine/export/my-refusal-cut.saf
 
 The recipe is the one the published Inkling 2 Mini gate was made with. It records the stock model's hidden states at the
 gate's layers (`--layers`, `--gate-layers` on the other commands; on Inkling 2 Mini 9-21 by default, on Qwen4-35B-A3B
-15-35, on Qwen3.8-Flash-Next 18-42 (the same proportion of its 48 layers, not yet measured); another depth has no default), at the last prompt token, through one scoring engine of your setup: the run's harmful and harmless direction
+15-35, on Qwen3.8-Flash-Next 18-42 (the same proportion of its 48 layers, not yet measured), on Qwen3.8-27B 24-56;
+another depth has no default), at the last prompt token, through one scoring engine of your setup: the run's harmful and harmless direction
 prompts and 160 generic instructions, with thinking off and on, each as a bare prompt and under four agent contexts (a long
 coding-agent system message with its tool declarations, `tools/ablate/prompts/gate-contexts.json`, from this repository's
 agentic replay). Those contexts are what makes the gate usable by agents: a long system message shifts every request's

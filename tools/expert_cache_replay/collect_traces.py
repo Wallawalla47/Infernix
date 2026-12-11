@@ -133,12 +133,21 @@ def stop(process):
         raise RuntimeError('infernix-serve did not stop; the trace may be incomplete')
 
 
+def split_flags(text):
+    """Option text as arguments: POSIX rules, but on Windows backslashes stay (paths) and the quotes around a value
+    with spaces are taken off, as a shell would (shlex's non-POSIX mode keeps them in the token)."""
+    if os.name != 'nt':
+        return shlex.split(text)
+    return [token[1:-1] if len(token) >= 2 and token[0] == token[-1] and token[0] in '"\'' else token
+            for token in shlex.split(text, posix=False)]
+
+
 def run_arm(args, arm, flags, tasks):
     out = Path(args.out)
     trace = out / f'{arm}.bin'
     command = [str(args.serve), str(args.artifact), '--host', '127.0.0.1', '--port', str(args.port),
                '--model-id', MODEL_ID, '--route-trace', str(trace)] + BASE_FLAGS + flags + \
-        shlex.split(args.serve_flags, posix=os.name != 'nt')
+        split_flags(args.serve_flags)
     print(f'[{arm}] {" ".join(command)}', flush=True)
     creation = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
     with open(out / f'{arm}.log', 'wb') as log, open(out / f'{arm}.requests.jsonl', 'w', encoding='utf-8') as rows:
@@ -185,7 +194,7 @@ def main(argv=None):
         name, sep, value = item.partition('=')
         if not sep or name not in flags:
             raise SystemExit(f'--arm-flags {item!r}: expected NAME="FLAGS" with NAME one of {", ".join(flags)}')
-        flags[name] = shlex.split(value, posix=os.name != 'nt')
+        flags[name] = split_flags(value)
     arms = [a.strip() for a in args.arms.split(',') if a.strip()]
     if not arms or any(a not in flags for a in arms):
         raise SystemExit(f'--arms takes some of {", ".join(flags)}')

@@ -26,7 +26,7 @@ sha256 is pinned in `datasets.py`).
 states through a scoring engine (`POST /v1/score` with `hidden_states`), `direction.py` computes the direction, `fit.py` runs the two-objective Optuna study (refusals and KL) and picks from its front, `validate.py` grades the
 fit's best trials on a validation pair and picks on those numbers, `measure.py` grades refusals and KL,
 `candidates.py` pins, grades and exports, `gate.py` fits the run's refusal gate (`--dynamic-ablation on`,
-Inkling 2 and Qwen4-35B-A3B; `gatedata.py` records what it is fitted on), which an export carries unless `--no-gate`, `evaluate.py` runs the capability tasks, `doctor.py` checks a run
+Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next; `gatedata.py` records what it is fitted on), which an export carries unless `--no-gate`, `evaluate.py` runs the capability tasks, `doctor.py` checks a run
 before it starts, `datasets.py` downloads and converts the public prompt sets, and `auto.py` runs everything to an
 exported sidecar with a `progress.json` (and `choose`, another trial of the same study). `tests/test_ablate_tools.py` runs every command on CPU against the fake engine in
 `tests/ablate_fakes.py`.

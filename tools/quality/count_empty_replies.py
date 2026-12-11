@@ -76,7 +76,7 @@ class Vocabulary:
 
 
 def classify(record: dict, vocabulary: Vocabulary) -> str:
-    result = record["result"]
+    result = record.get("result") or {}
     finish = result.get("finish_reason")
     if result.get("tool_call_count", 0) > 0:
         return "tool_call"
@@ -87,7 +87,7 @@ def classify(record: dict, vocabulary: Vocabulary) -> str:
     tokens = result.get("generated_token_ids") or []
     close = vocabulary.ids[THINK_CLOSE]
     ends = {vocabulary.ids[name] for name in END_OF_TURN}
-    thinking = bool(record["request"].get("enable_thinking"))
+    thinking = bool((record.get("request") or {}).get("enable_thinking"))
     if close in tokens:
         tail = tokens[len(tokens) - tokens[::-1].index(close):]
     elif thinking:
@@ -114,17 +114,22 @@ def main() -> int:
     total = Counter()
     for path in args.logs:
         with path.open(encoding="utf-8") as handle:
-            for line in handle:
+            for number, line in enumerate(handle, 1):
                 line = line.strip()
                 if not line:
                     continue
-                record = json.loads(line)
-                if record.get("event") != "request_done":
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as error:
+                    # A live log's last line may be half written: skip it, and say where.
+                    print(f"{path}:{number}: skipped, not a JSON record ({error.msg})", file=sys.stderr)
                     continue
-                request = record["request"]
+                if not isinstance(record, dict) or record.get("event") != "request_done":
+                    continue
+                request = record.get("request") or {}
                 key = (
                     request.get("model"),
-                    request["sampling"]["temperature"],
+                    (request.get("sampling") or {}).get("temperature"),
                     request.get("requested_reasoning_effort"),
                     request.get("label"),
                 )

@@ -4,7 +4,7 @@ and choose: another trial of the same study, graded and exported the same way.
 auto runs doctor, prompts, capture, direction, the fit until the study holds --trials trials (fit.py: two objectives,
 refusals and KL), validate (given a validation pair), the pick, grade (given a test pair), the refusal gate (gate.py:
 fitted once a run, its thresholds on the validation harmful prompts or else the held-out ones; left out with --no-gate
-or where it does not apply, e.g. a model other than Inkling 2 and Qwen4-35B-A3B) and export (with the gate). Rerunning
+or where it does not apply, e.g. a model other than Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next) and export (with the gate). Rerunning
 the same command continues: recordings are kept, the study only gains the trials it lacks, rows already validated are not graded again, a pick
 already graded or exported is not graded or exported again, and a gate already fitted on the same inputs is kept
 (an export without the run's gate gets it).

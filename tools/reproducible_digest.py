@@ -26,6 +26,7 @@ import concurrent.futures
 import hashlib
 import json
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -80,7 +81,20 @@ def compare(a: dict[str, tuple[str, int]], b: dict[str, tuple[str, int]], labels
 def served_model(port: int) -> str:
     """The server's public model id (the requests' "model" is replaced by it)."""
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=30) as response:
-        return json.loads(response.read())["data"][0]["id"]
+        payload = json.loads(response.read())
+    try:
+        return str(payload["data"][0]["id"])
+    except (KeyError, IndexError, TypeError) as error:
+        raise RuntimeError(f"GET /v1/models on port {port} names no model ({error!r})") from error
+
+
+def require_free(port: int) -> None:
+    """Refuses a port something already listens on: its /health would answer for the process started here, and
+    the compared requests would reach that server."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1.0)
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            raise RuntimeError(f"port {port} is in use: give --port a pair of free ports")
 
 
 def post(port: int, item: dict, timeout: float, model: str) -> None:
@@ -123,6 +137,7 @@ def run_process(tag: str, args: argparse.Namespace, extra: str, port: int, warmu
         shutil.copyfile(args.expert_state, state)
     argv = [args.serve, args.model, "--reproducible", "--port", str(port), "--request-log-jsonl", str(log),
             "--expert-state", state, *extra.split()]
+    require_free(port)
     with open(out / f"{tag}.serve.log", "w", encoding="utf-8") as stream:
         process = subprocess.Popen(argv, stdout=stream, stderr=subprocess.STDOUT)
         try:
@@ -159,11 +174,12 @@ def main() -> int:
     ap.add_argument("--b-concurrent", action="store_true", help="B sends the compared requests at once")
     ap.add_argument("--expert-state", help="a state file each process starts from (a copy); default off")
     ap.add_argument("--b-cold", action="store_true", help="process B starts without the expert state")
-    ap.add_argument("--port", type=int, default=18431, help="the first of two ports (never 8080's server)")
+    ap.add_argument("--port", type=int, default=18431,
+                    help="the first of two ports, this and the next (never 8080 or 8081, the servers' own)")
     ap.add_argument("--timeout", type=float, default=1800.0, help="seconds for start-up and each request")
     args = ap.parse_args()
-    if args.port in (8080, 8081):
-        ap.error("--port must leave 8080 alone")
+    if {args.port, args.port + 1} & {8080, 8081}:
+        ap.error("--port must leave 8080 and 8081 alone (the tool uses --port and --port + 1)")
     try:
         requests = read_requests(args.requests)
         warmup = read_requests(args.b_warmup) if args.b_warmup else []

@@ -412,7 +412,10 @@ class TierSim:
         self.a_count = np.zeros(self.L * self.E, np.float64)
         self.adaptive_cap = self.adaptive[3] if self.adaptive else 0
         # The adaptive tier's groups of layers whose frames are interchangeable (the engine's per-stride
-        # pools); None: all layers one group.
+        # pools); None: all layers one group. Each group holds layers of this model, as replay.py's groups.
+        for group in adaptive_groups or ():
+            if not group or not all(0 <= layer < self.L for layer in group):
+                raise ValueError(f"adaptive layer group {group} is empty or outside 0-{self.L - 1}")
         self.adaptive_groups = adaptive_groups
         # The 'rule' budgets: promotions per layer of a prefill chunk wider than SERVED_CALL_COLUMNS (both
         # models' engines now record 0; narrower calls take the decode rule) and decode tokens per
@@ -1422,6 +1425,8 @@ def parse_layer_groups(text):
         layers = []
         for part in (p.strip() for p in group.split(',') if p.strip()):
             first, _, last = part.partition('-')
+            if int(last or first) < int(first):
+                raise ValueError(f"layer range {part} runs backwards")
             layers.extend(range(int(first), int(last or first) + 1))
         groups.append(layers)
     return groups or None

@@ -167,7 +167,18 @@ def _collect_dflash2(official: Artifact) -> dict:
     }
 
 
-def _add_dflash2_head_uses(recipe, params) -> None:
+def _reference_head_policies(official: Artifact) -> dict[str, str]:
+    """The reference artifact's activation policies for its heads' ``dflash2/final_hidden`` Uses."""
+    return {
+        use["parameter"]: use["activation_policy"]
+        for use in official.directory.uses
+        if use.get("input") == "dflash2/final_hidden"
+        and use.get("parameter") in ("text/output_head", "proposal/head")
+        and "activation_policy" in use
+    }
+
+
+def _add_dflash2_head_uses(recipe, params, policies: dict[str, str]) -> None:
     """Declare the grafted dflash2 component's uses of the shared heads.
 
     The dflash2 byte-clone above only carries uses for ``dflash2/*``
@@ -175,17 +186,20 @@ def _add_dflash2_head_uses(recipe, params) -> None:
     when a proposal head is present, ``proposal/head``) through the
     ``dflash2/final_hidden`` input. Without these Use entries the engine
     fails planning with ``missing Use text/output_head@dflash2/final_hidden``.
-    The policies match the reference artifact's declarations.
+    A head's policy is the reference artifact's (``policies``,
+    ``_reference_head_policies``) where it declares one, so the graft never
+    widens what the reference admits; a head it has no Use for (a proposal
+    head the reference lacks) takes the official default.
     """
-    for name, policy in (("text/output_head", "AllowA8"),
-                         ("proposal/head", "A16Only")):
+    for name, default in (("text/output_head", "AllowA8"),
+                          ("proposal/head", "A16Only")):
         if name not in params:
             continue
         param = params[name]
         if "dflash2/final_hidden" not in param.inputs:
             params[name] = replace(
                 param, inputs=param.inputs + ("dflash2/final_hidden",))
-            recipe.policies[(name, "dflash2/final_hidden")] = policy
+            recipe.policies[(name, "dflash2/final_hidden")] = policies.get(name, default)
 
 
 def main() -> None:
@@ -235,7 +249,9 @@ def main() -> None:
     if args.proposal:
         add_official_proposal(
             recipe, ranking=args.ranking, rows=args.proposal_rows)
-    _add_dflash2_head_uses(recipe, model.parameters)
+    with Artifact(args.dflash2) as official:
+        head_policies = _reference_head_policies(official)
+    _add_dflash2_head_uses(recipe, model.parameters, head_policies)
     prepared = recipe.prepare(device=args.device, rows_per_chunk=args.rows_per_chunk)
 
     # Read the grafted dflash2 payload while the reference is still open.

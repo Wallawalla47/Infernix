@@ -210,6 +210,11 @@ class Recipe:
                 value is not None
                 for value in (format, layout, method, source, parameters)
             )
+            if rows is not None and not physical:
+                raise ValueError(
+                    f"{name}: rows selects the rows a format, layout, method, source or parameters apply to; "
+                    "it names none of them"
+                )
             if physical:
                 self.aliases.pop(name, None)
                 updated = []

@@ -14038,8 +14038,8 @@ link) decodes 141.7 tok/s: the old rule kept too many of a two-request round's m
 saved quiet settles (20,300-20,900 experts/s) give it 1/3. `mult_link_factor` (runtime/expert_offload/
 mult_miss_controller.h) follows the measured rate: 1.0 at 47.9 GB/s (PCIe 5.0 x16, the PR's measurements, where the
 planner at 1.0 decoded +1.5 % at C=1 and +3.1 % at C=4 against the divisor plan), 2.0 at 27.6 GB/s, log-linear between
-and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 6.0 at most; above 47.9 GB/s it is
-rate / 47.9 GB/s, so the link cost holds at the anchor's (below, "The fast-link floor"); `INFERNIX_TMP_MULT_LINK_FACTOR`
+and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 6.0 at most there; above 47.9 GB/s it
+is rate / 47.9 GB/s, unclamped (the caller bounds the factor to [0.1, 20]), so the link cost holds at the anchor's (below, "The fast-link floor"); `INFERNIX_TMP_MULT_LINK_FACTOR`
 fixes it. At 2.0, rates pinned as above: full layout C=4 (one clean round; a
 machine-wide slowdown voided the first) off 57.49 tok/s with a repetition wall of 11.353 s, 2.0 62.61 (+8.9 %;
 10.988 s, −3.2 %), 1.6 62.69 (+9.0 %), the divisor plan at 1/4 62.32 (+8.4 %); tier (20 GiB pinned, 20 GiB unpinned)

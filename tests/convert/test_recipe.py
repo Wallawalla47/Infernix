@@ -118,6 +118,35 @@ def test_mixed_attention_uses_two_parents_and_distinct_permissions(tmp_path):
         }
 
 
+def test_int32_target_refuses_a_fractional_source(tmp_path):
+    """An INT32 direct target stores integers: a float source's fraction or NaN fails instead of truncating."""
+    whole = torch.tensor([1.0, -2.0, 0.0, 96.0], dtype=torch.float32).repeat(4, 1)
+    for label, bad in (("whole", None), ("fraction", 2.5), ("nan", float("nan"))):
+        values = whole.clone()
+        if bad is not None:
+            values[1, 2] = bad
+        model = Model({"text": {"config": {}}})
+        model.add(Parameter("ids", (4, 4), array_source(values, "ids"), direct_format="int32"))
+        recipe = Recipe(model)
+        recipe.assign("ids", method="cast_direct")
+        prepared = recipe.prepare(device="cpu", rows_per_chunk=4)
+        path = tmp_path / f"{label}.ninfer"
+        if bad is None:
+            _write(path, model, prepared)
+            continue
+        with pytest.raises(ValueError, match="int32 conversion source holds a value that is not an integer"):
+            _write(path, model, prepared)
+
+
+def test_rows_without_a_physical_change_is_refused():
+    """``rows`` selects the rows a format, layout, method, source or parameters apply to: alone it is refused."""
+    model = _model(("weight",))
+    model.packing_groups = []
+    recipe = Recipe(model)
+    with pytest.raises(ValueError, match="rows selects the rows"):
+        recipe.assign("weight", rows=(1, 3))
+
+
 def test_cast_exact_refuses_a_source_that_would_round(tmp_path):
     """A kept tensor (cast_exact, the bit-exact recipes' BF16/FP32 tensors) fails on an FP32 source BF16 cannot
     hold, and stores an FP32 source whose values BF16 holds, or the same source as FP32, word for word."""

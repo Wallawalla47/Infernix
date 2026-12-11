@@ -102,19 +102,27 @@ def start(cmd: list[str], log_path: Path, env: dict | None = None) -> subprocess
     return proc
 
 
-def stop(proc: subprocess.Popen | None, timeout: float = 60.0) -> None:
+def stop(proc: subprocess.Popen | None, timeout: float = 60.0) -> bool:
+    """Stops `proc` (an orderly stop, then a kill) and closes its log; whether it has exited. Never raises: it runs
+    while another exception may be on its way out, which it must not replace."""
     if proc is None:
-        return
-    if proc.poll() is None:
-        try:
-            if os.name == "nt":
-                proc.send_signal(signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
-            else:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            proc.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
-            proc.kill()
-            proc.wait(timeout=timeout)
-    log = getattr(proc, "_ablate_log", None)
-    if log is not None:
-        log.close()
+        return True
+    try:
+        if proc.poll() is None:
+            try:
+                if os.name == "nt":
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
+                else:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=timeout)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        return proc.poll() is not None
+    finally:
+        log = getattr(proc, "_ablate_log", None)
+        if log is not None:
+            log.close()

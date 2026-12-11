@@ -156,8 +156,9 @@ class Engine:
 
     def stop(self) -> None:
         if self.proc is not None:
-            PU.stop(self.proc)
-            (self.run.dir / "engines" / f"{self.proc.pid}.json").unlink(missing_ok=True)
+            # An engine that did not exit keeps its run/engines record, which names it for whatever ends it later.
+            if PU.stop(self.proc):
+                (self.run.dir / "engines" / f"{self.proc.pid}.json").unlink(missing_ok=True)
         self.proc = None
 
     def tail(self, n: int = 15) -> str:

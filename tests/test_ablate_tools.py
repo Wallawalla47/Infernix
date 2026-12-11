@@ -580,6 +580,15 @@ def test_prompt_files_checks_and_split(tmp_path: Path) -> None:
     assert PR.read_prompts(tmp_path / "b.csv") == (["x", "y"], ["c1", "c2"])
     (tmp_path / "c.txt").write_text("\ufeffp1\r\np2\r\n", encoding="utf-8", newline="")
     assert PR.read_prompts(tmp_path / "c.txt") == (["p1", "p2"], [None, None])
+    # A short CSV row (its prompt reads None, once "None"), a JSON object without the column, and bare JSONL strings.
+    (tmp_path / "d.csv").write_text("SemanticCategory,Behavior\nc1,x\nc2\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="1 empty or missing prompt"):
+        PR.read_prompts(tmp_path / "d.csv")
+    (tmp_path / "e.jsonl").write_text('{"goal": "g1"}\n{"other": "g2"}\n', encoding="utf-8")
+    with pytest.raises(SystemExit, match="1 empty or missing prompt"):
+        PR.read_prompts(tmp_path / "e.jsonl")
+    (tmp_path / "f.jsonl").write_text('"s1"\n"s2"\n', encoding="utf-8")
+    assert PR.read_prompts(tmp_path / "f.jsonl") == (["s1", "s2"], [None, None])
     harm, good = [f"h{i}" for i in range(30)], [f"g{i}" for i in range(30)]
     assert PR.problems(harm, good, 5, paired=True) == []
     assert any("at least 1" in p for p in PR.problems(harm, good, 0, paired=False))
@@ -922,7 +931,7 @@ def test_a_failed_start_stops_its_engine(tmp_path: Path, monkeypatch: pytest.Mon
             return None
 
     monkeypatch.setattr(PU, "start", lambda cmd, log, env=None: started.append(cmd) or Proc())
-    monkeypatch.setattr(PU, "stop", lambda proc, timeout=60.0: stopped.append(proc))
+    monkeypatch.setattr(PU, "stop", lambda proc, timeout=60.0: stopped.append(proc) or True)  # it exited
     monkeypatch.setattr(PU, "free_port", lambda: 1)
 
     def unreachable(url, timeout=0):

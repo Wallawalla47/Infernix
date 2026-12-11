@@ -241,7 +241,7 @@ these differences:
   request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option):
   the [launcher](launcher.md#dashboard)'s **Recent requests** shows them.
 - Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
-- Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next sidecar it exports unless told not to
+- Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next sidecar it exports unless told not to
   (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere
   without a gate runs always on only. The gate is not read without `--dynamic-ablation on`.
 

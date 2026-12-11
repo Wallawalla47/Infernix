@@ -40,7 +40,7 @@ CONTEXT_CORE = ((512, 512), (2048, 512), (8192, 512))
 CONTEXT_FULL_EXTRA = ((32768, 256), (65536, 128))
 PRIMARY_KS = (0, 3, 5)
 SWEEP_KS = (0, 1, 2, 3, 4, 5)
-REPORT_SCHEMA_VERSION = 30  # infernix_bench's kSchemaVersion (bench/inference/infernix_bench_support.h)
+REPORT_SCHEMA_VERSION = 31  # infernix_bench's kSchemaVersion (bench/inference/infernix_bench_support.h)
 REPORT_ARTIFACT_TYPE = "infernix_bench_report"
 REPORT_TOOL = "infernix_bench"
 

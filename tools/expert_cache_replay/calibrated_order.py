@@ -99,6 +99,8 @@ def iter_rounds(path, max_columns):
             if kind > ht.VERIFY or columns == 0 or rows * width != columns:
                 raise ValueError(f'{path}: malformed round at byte {offset - 32}')
             lanes = np.frombuffer(f.read(4 * rows), np.int32)
+            if lanes.size < rows:
+                raise ValueError(f'{path}: truncated round at byte {offset - 32}')
             f.seek((columns + 3) // 4 * 4, 1)  # the live mask: every physical column counts here
             routes_bytes = 4 * layers * top_k * columns
             if columns > max_columns:
@@ -106,7 +108,7 @@ def iter_rounds(path, max_columns):
                 routes = None
             else:
                 raw = f.read(routes_bytes)
-                if len(raw) < routes_bytes or lanes.size < rows:
+                if len(raw) < routes_bytes:
                     raise ValueError(f'{path}: truncated round at byte {offset - 32}')
                 routes = np.frombuffer(raw, np.int32).reshape(layers, columns, top_k)
             offset += 4 * rows + (columns + 3) // 4 * 4 + routes_bytes
@@ -330,9 +332,13 @@ def main(argv=None):
                          'src/models/qwen4/program/calibrated_order_35b.inc)')
     ap.add_argument('--json', default=None, help='also write the order and scores as JSON')
     args = ap.parse_args(argv)
-    weights = dict(zip(ARMS, (float(x) for x in args.weights.split(','))))
-    if len(weights) != len(ARMS) or any(w < 0 for w in weights.values()):
+    try:
+        values = [float(x) for x in args.weights.split(',')]
+    except ValueError:
+        values = []
+    if len(values) != len(ARMS) or any(not w >= 0 for w in values):  # counted before zip could drop a fourth
         raise SystemExit('--weights takes three nonnegative numbers: plain,mtp,dflash')
+    weights = dict(zip(ARMS, values))
     expect = tuple(int(x) for x in args.expect.split(',')) if args.expect else None
     if expect is not None and len(expect) != 3:
         raise SystemExit('--expect takes layers,experts,top_k')
@@ -341,6 +347,7 @@ def main(argv=None):
             {'plain': args.plain, 'mtp': args.mtp, 'dflash': args.dflash}, weights, args.max_columns, expect)
     except ValueError as error:
         raise SystemExit(str(error))
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(format_table(order, shape, counted, used, args.max_columns, reader=reader_of(args.out)),
                               encoding='utf-8', newline='\n')
     for name, arm in counted.items():
@@ -352,6 +359,7 @@ def main(argv=None):
     print(f'{shape[0]} layers x {shape[1]} experts, top-{shape[2]}: the top quarter of each layer\'s experts takes '
           f'{100 * share:.1f} % of its uses on average; wrote {args.out}')
     if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json).write_text(json.dumps({
             'layers': shape[0], 'experts': shape[1], 'top_k': shape[2], 'max_columns': args.max_columns,
             'weights': used, 'arms': {name: {'requests': arm.requests, 'rounds': arm.rounds, 'columns': arm.columns,

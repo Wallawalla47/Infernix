@@ -83,6 +83,9 @@ def make_lm(arm: Arm, gen_log: Path):
     class InfernixLM(LM):
         def __init__(self):
             super().__init__()
+            # A continuation's token ids by its text alone: every score applies the chat template (_score refuses raw
+            # text), so a continuation always follows the same fixed text (the generation prompt and the arm's answer
+            # opener), and its tokens are the same under every context.
             self.tok: dict[str, list[int]] = {}
 
         @property
