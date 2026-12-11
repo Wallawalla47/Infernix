@@ -395,8 +395,9 @@ int run_auto_pool(const char* artifact, const char* ngram) {
         std::printf("  skip: the experts are offloaded on this artifact and card\n");
         return 0;
     }
-    std::printf("  plan %s; KV pool %u tokens; largest context %u; %llu MiB left\n",
-                plan.fits ? "fits" : ("refused: " + plan.error).c_str(), plan.vram.kv_tokens, plan.max_context,
+    std::printf("  plan %s; KV pool %u tokens; largest context %s; %llu MiB left\n",
+                plan.fits ? "fits" : ("refused: " + plan.error).c_str(), plan.vram.kv_tokens,
+                plan.max_context ? std::to_string(*plan.max_context).c_str() : "not computed",
                 static_cast<unsigned long long>(plan.vram.left_bytes >> 20U));
     int failures = 0;
     failures += check(plan.fits, "the plan fits");
