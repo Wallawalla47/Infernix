@@ -2405,7 +2405,8 @@ struct MemorySummary {
     // figure above the allowance is not a shortfall.
     bool cuda_graph_excess_absorbed               = false;
     std::size_t kv_payload_bytes                  = 0;
-    // With offloaded experts (beside runtime_reservation_bytes, which excludes them).
+    // With offloaded experts (beside runtime_reservation_bytes, which excludes them). A Qwen4-35B-A3B start that
+    // keeps its routed experts resident reports one too, of 0 frames.
     std::optional<ExpertCacheMemorySummary> expert_cache;
 };
 

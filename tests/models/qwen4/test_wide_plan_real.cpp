@@ -21,11 +21,13 @@
 // every start after the first skips the SSD tier's page-locking and record reads; each prints its own verdict and a
 // failed one does not stop the rest. The exit is 1 when any scenario failed, 77 when every one skipped, 0 otherwise.
 // A scenario skips without INFERNIX_QWEN4_ARTIFACT (INFERNIX_QWEN4_NGRAM: its n-gram volume, default
-// <artifact>.ngram), dflash2 without INFERNIX_QWEN4_DFLASH2, and a4* on an artifact whose experts do not offer 4-bit
-// activations as an option (every one but FP4-Local and Qwen4-35B-A3B).
+// <artifact>.ngram), dflash2 without INFERNIX_QWEN4_DFLASH2, a4* on an artifact whose experts do not offer 4-bit
+// activations as an option (every one but FP4-Local and Qwen4-35B-A3B), and every scenario whose start keeps the
+// routed experts resident (no expert frames to lend a wide arena from).
 
 #include "real_family.h"
 #include "scope_exit.h"
+#include "resident_experts.h"
 #include "dflash2_drafter.h"
 #include "models/engine_host.h"
 #include "kv_cache_storage.h"
@@ -231,6 +233,12 @@ int run_scenario(const std::string& scenario, const char* artifact) {
         if (scenario.starts_with("a4") && !offers_optional_a4(options)) {
             std::printf("skip: %s needs an artifact whose routed experts offer 4-bit activations as an option "
                         "(FP4-Local, Qwen4-35B-A3B); this one refuses --expert-a4-activations\n", scenario.c_str());
+            return 77;
+        }
+        // Decided from the plan, before an Engine starts (a start pins the automatic Host tier).
+        if (infernix::test::resident_experts(options)) {
+            std::printf("skip: %s keeps the routed experts resident on this artifact and card, so no wide arena is "
+                        "lent from expert frames\n", scenario.c_str());
             return 77;
         }
         infernix::Engine engine(options, infernix::test::engine_host());

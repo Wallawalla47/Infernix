@@ -1726,7 +1726,7 @@ public:
             const std::uint32_t needed = tier.min_slots + (tier.unpinned > 0 ? tier.bounce + tier.stream_bounce : 0U);
             if (tier.slots < needed) {
                 throw std::runtime_error(
-                    "Qwen3.8-Flash-Next: the SSD expert tier needs RAM for at least " + std::to_string(needed) +
+                    who() + ": the SSD expert tier needs RAM for at least " + std::to_string(needed) +
                     " pinned expert slots (" + std::to_string(tier.slots) +
                     " fit in the RAM ledger's page-locked expert share; on Windows page-locked memory is limited to "
                     "the GPU's shared memory, so lower --host-context-mib or close programs that use it)");
@@ -1968,7 +1968,7 @@ public:
                     .tier_csf_pitch = tier_ && tier_->csf() ? tier_->csf_pitch() : 0,
                     // Reported when it happens; check_device_error then stops the Engine with it.
                     .on_failure  = [this](const std::string& why) {
-                        diagnostic("Qwen3.8-Flash-Next: the CPU expert service stopped serving misses: " + why,
+                        diagnostic(who() + ": the CPU expert service stopped serving misses: " + why,
                                    DiagnosticLevel::Error);
                     }});
             for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
@@ -4565,7 +4565,7 @@ private:
     // filled the first layers and left the last ones on disk).
     [[nodiscard]] std::vector<std::uint32_t> tier_fill_order(const expert_cache::SavedState* state) const {
         const std::uint32_t layers = c_.stored_layers(), experts = c_.moe.experts, keys = layers * experts;
-        if (tier_ && tier_->keys() != keys) { throw std::logic_error("Qwen3.8-Flash-Next: the SSD tier has another key count"); }
+        if (tier_ && tier_->keys() != keys) { throw std::logic_error(who() + ": the SSD tier has another key count"); }
         // A key's place in the layer-interleaved order: expert e of every layer before expert e + 1.
         const auto spread = [&](std::uint32_t key) { return (key % experts) * layers + key / experts; };
         std::vector<std::uint32_t> order;
@@ -4748,6 +4748,11 @@ private:
         return loaded;
     }
 
+    // The model a message names: the architecture's (Qwen4MoeForCausalLM is Qwen4-35B-A3B).
+    [[nodiscard]] std::string who() const {
+        return c_.architecture_name == "Qwen4MoeForCausalLM" ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
+    }
+
 public:
     // After every synchronization of a round: a call that could not serve an expert (design §19.3.7:
     // an unreadable record, a host service that stopped answering), an n-gram gate whose rows were
@@ -4764,26 +4769,26 @@ public:
         // A stopped service or read agent fails every later call too: stop the Engine with its cause.
         if (cpu_service_) {
             if (const std::string why = cpu_service_->failure(); !why.empty()) {
-                throw std::runtime_error("Qwen3.8-Flash-Next: the CPU expert service stopped (" + why + ")");
+                throw std::runtime_error(who() + ": the CPU expert service stopped (" + why + ")");
             }
         }
         if (tier_) {
             if (const std::string why = tier_->failure(); !why.empty()) {
-                throw std::runtime_error("Qwen3.8-Flash-Next: the SSD expert tier's read agent stopped (" + why + ")");
+                throw std::runtime_error(who() + ": the SSD expert tier's read agent stopped (" + why + ")");
             }
         }
         const std::uint32_t code = value & 0xFFFFU;
         if (code == execution::kErrorTokenId) {
-            throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next: a token id outside the vocabulary reached the "
+            throw runtime::RecoverableExecutionError(who() + ": a token id outside the vocabulary reached the "
                                                      "token embedding");
         }
         if (code == execution::kErrorRowGateTimeout) {
             throw runtime::RecoverableExecutionError(
-                "Qwen3.8-Flash-Next layer " + std::to_string(value >> 16U) + ": the n-gram rows were not published within " +
+                who() + " layer " + std::to_string(value >> 16U) + ": the n-gram rows were not published within " +
                 std::to_string(kPinnedGateTimeoutNs / 1000000000ULL) + " s (the host thread reading them stalled)");
         }
         if (code == execution::kErrorCommitGateTimeout) {
-            throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next: a verification round's commit was not released within " +
+            throw runtime::RecoverableExecutionError(who() + ": a verification round's commit was not released within " +
                                                      std::to_string(kPinnedGateTimeoutNs / 1000000000ULL) + " s");
         }
         // ECANCELED comes only from the SSD tier's round-change backstop (HostExpertTier::fetch_cancel_report).
@@ -4801,7 +4806,7 @@ public:
             const std::string report = cancelled ? tier_->fetch_cancel_report() : tier_->fetch_stall_report();
             if (!report.empty()) { what += " [" + report + "]"; }
         }
-        throw runtime::RecoverableExecutionError("Qwen3.8-Flash-Next layer " + std::to_string(value >> 16U) + ": " + what);
+        throw runtime::RecoverableExecutionError(who() + " layer " + std::to_string(value >> 16U) + ": " + what);
     }
 
 public:

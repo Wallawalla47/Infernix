@@ -11,6 +11,7 @@ Needs tools/ablate/requirements.txt (numpy, optuna); skipped without them.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import math
 import sys
@@ -29,6 +30,14 @@ HERE = Path(__file__).resolve().parent
 FAKES = HERE / "ablate_fakes.py"
 sys.path.insert(0, str(ROOT / "tools" / "ablate"))
 sys.path.insert(0, str(HERE))
+
+
+def _framing():
+    """tools/artifact/framing.py by its path: the name `artifact` is tests/artifact once pytest has collected it."""
+    spec = importlib.util.spec_from_file_location("_infernix_artifact_framing", ROOT / "tools" / "artifact" / "framing.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 import ablate  # noqa: E402
 import ablate_fakes as F  # noqa: E402
@@ -91,8 +100,8 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     serve_bin.write_text("fake\n")
     model = tmp_path / "models" / "Fake-Model-00001-of-00001.infernix"
     model.parent.mkdir()
-    sys.path.insert(0, str(ROOT / "tools"))
-    from artifact.framing import HEADER, MAGIC   # noqa: E402  (a v3 entry header: the tool reads the artifact's id)
+    framing = _framing()   # a v3 entry header: the tool reads the artifact's id
+    HEADER, MAGIC = framing.HEADER, framing.MAGIC
     model.write_bytes(HEADER.pack(MAGIC, 16, bytes.fromhex(ARTIFACT_ID)) + b"\0" * 4096)
     prod_state = model.parent / "production.expert-state"
     prod_state.write_text("production's own state\n", encoding="utf-8")
@@ -648,7 +657,8 @@ def test_a_looped_core_is_fitted_with_one_weight_a_pass(rig) -> None:
     """On a model whose text config has a loop (layers 2-3 run three times), the fit with --pass-weights samples a weight
     for each pass but the last: its study is another search (+passes in the identity), each trial records the weights, and its sidecar
     writes the core layers as lists of one alpha a pass, the last the band alpha."""
-    from artifact.framing import HEADER, MAGIC   # noqa: E402
+    framing = _framing()
+    HEADER, MAGIC = framing.HEADER, framing.MAGIC
     directory = json.dumps({"components": {"text": {"config": {
         "model_type": "fake_loop_text", "loop": {"core_start": 2, "core_end": 4, "passes": 3}}}}}).encode()
     rig.model.write_bytes(HEADER.pack(MAGIC, len(directory), bytes.fromhex(ARTIFACT_ID)) + directory + b"\0" * 4096)

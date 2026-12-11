@@ -1,7 +1,11 @@
 // Engine-level recovery from a failed expert read on the real artifact (RecoverableExecutionError):
 // a fault injected into the expert error word fails the requests running in that round, the Engine
 // keeps serving, and a later request gives the same greedy ids as before the fault (the prefix cache
-// the failed round may have published into is emptied). Three requests run against two lanes, so
+// the failed round may have published into is emptied). The default route's ids depend on how much of the prompt
+// came from the prefix cache (Qwen4-35B-A3B's prefill kernels round a cached prefix's continuation differently from
+// a cold prompt; only --reproducible promises the same ids), so each request is held to the reference that reused
+// what it reused: the cold baseline, or the warm one (the same prompt again on the baseline's published prefix), both
+// before any fault. Three requests run against two lanes, so
 // one may wait in the queue across the recovery.
 //
 // The fault is armed for the fourth check (one per prefill call or decode round, process-wide), so which round it
@@ -110,18 +114,28 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
         infernix::Engine engine(options, infernix::test::engine_host());
 
         constexpr std::uint32_t kTokens = 48;
-        const auto baseline = engine.generate(engine.prepare(story()), greedy(kTokens)).generated_token_ids;
+        const infernix::GenerationResult base = engine.generate(engine.prepare(story()), greedy(kTokens));
+        const auto& baseline                  = base.generated_token_ids;
+        const infernix::GenerationResult warm = engine.generate(engine.prepare(story()), greedy(kTokens));
+        // The ids a request's reuse makes it owe: the cold baseline's or the warm one's (an unknown reuse owes both).
+        const auto matches = [&](const infernix::GenerationResult& r) {
+            if (r.reused_prompt_tokens == 0) { return r.generated_token_ids == baseline; }
+            if (r.reused_prompt_tokens == warm.reused_prompt_tokens) { return r.generated_token_ids == warm.generated_token_ids; }
+            return r.generated_token_ids == baseline && r.generated_token_ids == warm.generated_token_ids;
+        };
+        std::printf("  references: cold baseline, warm (%u prompt tokens reused)%s\n", warm.reused_prompt_tokens,
+                    warm.generated_token_ids == baseline ? ", the same ids" : ", other ids");
         check(baseline.size() == kTokens, "the baseline generates its tokens");
 
         // The fault lands in the first rounds the three requests run (a verification round under the drafter).
         infernix::runtime::expert_offload::testing::set_expert_fault(4);
-        std::vector<std::optional<std::vector<infernix::TokenId>>> ids(3);
+        std::vector<std::optional<infernix::GenerationResult>> ids(3);
         std::vector<std::string> errors(3);
         std::vector<std::thread> threads;
         for (std::size_t r = 0; r < 3; ++r) {
             threads.emplace_back([&, r] {
                 try {
-                    ids[r] = engine.generate(engine.prepare(story()), greedy(kTokens)).generated_token_ids;
+                    ids[r] = engine.generate(engine.prepare(story()), greedy(kTokens));
                 } catch (const std::exception& error) { errors[r] = error.what(); }
             });
         }
@@ -130,7 +144,8 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
         std::size_t failed = 0;
         for (std::size_t r = 0; r < 3; ++r) {
             if (ids[r]) {
-                check(*ids[r] == baseline, "request " + std::to_string(r) + " completed with the baseline's ids");
+                check(matches(*ids[r]), "request " + std::to_string(r) + " completed with its reference's ids (" +
+                                            std::to_string(ids[r]->reused_prompt_tokens) + " prompt tokens reused)");
             } else {
                 ++failed;
                 check(errors[r].find("could not be read") != std::string::npos,
@@ -147,8 +162,16 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
         }
         check(reported, "the Engine reported the recovery");
 
-        const auto after = engine.generate(engine.prepare(story()), greedy(kTokens)).generated_token_ids;
-        check(after == baseline, "after the recovery a request gives the baseline's ids");
+        const infernix::GenerationResult again = engine.generate(engine.prepare(story()), greedy(kTokens));
+        const auto& after                      = again.generated_token_ids;
+        if (!matches(again)) {
+            std::size_t first = 0;
+            while (first < after.size() && first < baseline.size() && after[first] == baseline[first]) { ++first; }
+            std::printf("  first difference from the baseline at output token %zu of %zu; prompt tokens reused: %u\n",
+                        first, baseline.size(), again.reused_prompt_tokens);
+        }
+        check(matches(again), "after the recovery a request gives its reference's ids (" +
+                                  std::to_string(again.reused_prompt_tokens) + " prompt tokens reused)");
 
         if (drafter != nullptr) {
             ArmAfterFirstToken sink;
@@ -164,8 +187,11 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
             infernix::runtime::expert_offload::testing::set_expert_fault(0);
             check(error.find("could not be read") != std::string::npos,
                   "a fault in a verification round failed its request: " + error);
-            const auto after_verification = engine.generate(engine.prepare(story()), greedy(kTokens)).generated_token_ids;
-            check(after_verification == baseline, "after a verification round's recovery a request gives the baseline's ids");
+            const infernix::GenerationResult after_verification =
+                engine.generate(engine.prepare(story()), greedy(kTokens));
+            check(matches(after_verification), "after a verification round's recovery a request gives its reference's ids (" +
+                                                   std::to_string(after_verification.reused_prompt_tokens) +
+                                                   " prompt tokens reused)");
         }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());

@@ -182,7 +182,7 @@ INFERNIX_REAL_TEST(engine_host) {
             // options (B and D) and 4 frames (about 10 MiB on Dense8) of the device's free memory between starts.
             const auto apart          = [](std::uint32_t a, std::uint32_t b) { return a > b ? a - b : b - a; };
             const std::uint32_t fresh = apart(b.frames, d.frames);
-            check(!d.offloaded || d.frames != 0, "D sized an expert cache (" + std::to_string(d.frames) + " frames)");
+            check(!offloaded || d.frames != 0, "D sized an expert cache (" + std::to_string(d.frames) + " frames)");
             check(apart(e.frames, d.frames) <= fresh + 4,
                   "E's expert cache has D's frames (" + std::to_string(e.frames) + " against " + std::to_string(d.frames) +
                       "; B " + std::to_string(b.frames) + ")");

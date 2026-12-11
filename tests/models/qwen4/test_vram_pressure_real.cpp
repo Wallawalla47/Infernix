@@ -6,7 +6,8 @@
 //      undisturbed run;
 //   2. while the engine is idle: the monitor wakes the engine, which shrinks and grows the cache
 //      outside any round (maintain()).
-// Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact.
+// Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact, and on a start that keeps the routed experts
+// resident (no expert cache).
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram] infernix_qwen4_vram_pressure_real_test
 
@@ -129,6 +130,10 @@ INFERNIX_REAL_TEST(vram_pressure) {
         options.kv_cache    = infernix::KvCacheStorage::Int8Group64;
         options.diagnostic_observer.callback = [&](const infernix::Diagnostic& d) { diagnostics.add(d.message); };
         infernix::Engine engine(options, infernix::test::engine_host());
+        if (const auto cache = engine.memory_summary().expert_cache; !cache || cache->frames == 0) {
+            std::printf("skip: this start keeps the routed experts resident (no expert cache to shrink)\n");
+            return 77;
+        }
 
         // Long enough to outlast the regrowth below (~4 s) on the fastest Qwen4 artifact: Qwen4-35B-A3B FP8 decodes
         // 700 tokens in about 3.9 s.
