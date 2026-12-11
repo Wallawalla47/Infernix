@@ -179,8 +179,18 @@ function PlanResult({
           ) : null}
           {plan.kv_tokens !== null ? (
             <div className="text-xs text-muted-foreground">
-              KV capacity across all requests: <span className="text-foreground tabular-nums">{formatInt(plan.kv_tokens)}</span>{" "}
-              tokens
+              KV capacity across all requests:{" "}
+              {plan.kv_tokens_max !== null && plan.kv_tokens_max > plan.kv_tokens ? (
+                <>
+                  at least <span className="text-foreground tabular-nums">{formatInt(plan.kv_tokens)}</span>, up to{" "}
+                  <span className="text-foreground tabular-nums">{formatInt(plan.kv_tokens_max)}</span> tokens (the start
+                  adds what its CUDA graphs leave of their reserve)
+                </>
+              ) : (
+                <>
+                  <span className="text-foreground tabular-nums">{formatInt(plan.kv_tokens)}</span> tokens
+                </>
+              )}
             </div>
           ) : null}
         </div>

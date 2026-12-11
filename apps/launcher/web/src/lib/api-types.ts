@@ -455,8 +455,10 @@ export interface FitPlan {
   ram: PlanBudget | null;
   /** The largest --max-context that fits with these parameters, when the plan can tell. */
   max_context: number | null;
-  /** KV capacity in tokens across all requests, as sized. */
+  /** KV capacity in tokens across all requests, as sized (when kv_tokens_max is set: the least the start gives). */
   kv_tokens: number | null;
+  /** A start that sizes its KV once its CUDA graphs are captured: the most it can reach. null otherwise. */
+  kv_tokens_max: number | null;
   error: string | null;
   /** When it does not fit: changes to try (as for a failed load). */
   suggestions: LoadSuggestion[];

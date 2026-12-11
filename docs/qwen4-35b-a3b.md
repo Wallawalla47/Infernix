@@ -45,8 +45,11 @@ feature's status (§16).
   With a set `--max-context`, `--kv-capacity auto` (the default) sizes the KV pool the lanes share the same way,
   never below one `--max-context`: lanes that together outgrow it are paused and resumed. At 262,144 tokens and four
   lanes (INT8 KV, `--spec auto --lm-head-draft`, `--vision --vision-offload on`, `--vram-headroom-mib 128
-  --vram-past-budget`) it took 697,536 tokens (7.3 GiB), where four whole contexts (1,048,576 tokens, 11.2 GiB) do not
-  fit, and served four requests at once, one with an image (2026-12-10).
+  --vram-past-budget`) it took 734,528 tokens (7.7 GiB), where four whole contexts (1,048,576 tokens, 11.2 GiB) do not
+  fit, and served four requests at once, one with an image (2026-12-11). The pool is sized beside the CUDA graphs' whole
+  reserve (688 MiB there), and once the startup capture has made every graph a round replays (86 MiB) it backs what
+  that left, keeping 128 MiB and any graphs still to come at first use: 686,848 tokens grew to 734,528. `--plan`
+  reports both ends (`kv_tokens`, `kv_tokens_max`); an explicit `--kv-capacity` is allocated as given.
 - **RAM (the FP8 artifact).** By default 26.0 GiB for the experts VRAM does not hold and 19.1 GiB for the FP8 n-gram
   table ([experts in RAM](#experts-in-ram)); less with `--expert-ram-mib` or `--ngram-residency volume`.
 - **Disk.** 24.0 GB for the Dense8 artifact (26.0 GB bit-exact, 40.1 GB FP8), and 20.5 GB for the FP8 n-gram volume

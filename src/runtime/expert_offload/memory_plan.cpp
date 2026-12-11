@@ -38,6 +38,10 @@ Room room_before_reserve(const VramSnapshot& snapshot, std::uint64_t headroom) n
 
 } // namespace
 
+std::int64_t vram_room(const VramSnapshot& snapshot, std::uint64_t headroom) noexcept {
+    return room_before_reserve(snapshot, headroom).bytes;
+}
+
 HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const HostMemoryDemand& demand) {
     HostMemoryLedger out;
     out.snapshot = snapshot;

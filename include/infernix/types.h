@@ -2424,6 +2424,10 @@ struct EnginePlanVram {
     // The KV cache's payload and token capacity as the start would size them (0 when nothing fits).
     std::uint64_t kv_bytes  = 0;
     std::uint32_t kv_tokens = 0;
+    // A KV cache a start sizes once its CUDA graphs are captured (Qwen4 resident experts, --kv-capacity auto): kv_tokens
+    // and kv_bytes are its floor, which the fit counts, and this the most tokens it can reach (the graph reserve's
+    // unspent part backing pages). Empty elsewhere: kv_tokens is the start's.
+    std::optional<std::uint32_t> kv_tokens_max;
     // The least device memory the Program needs beside the weights at these options (its persistent
     // buffers, the smallest KV a start accepts, its workspace and CUDA Graph allowance).
     std::uint64_t minimum_reservation_bytes = 0;

@@ -185,13 +185,24 @@ void ProgramImpl::capture_graph_set() {
     }
     graph_set_.capturing  = false;
     graph_set_.at_startup = true;
+    // The graphs left to their first use: a one-row round's n-gram copy widths past its drafter's (above), each with
+    // the forward (and its screened one), the commit and the drafters' catch-up the widths the loop above takes have.
+    graph_set_.first_use = 0;
+    if (max_width_ > 1 && !verified.empty() && verified.front().first == 1) {
+        for (std::int32_t W = verified.front().second + 1; W <= max_width_; ++W) {
+            graph_set_.first_use += 2U; // verify, commit
+            if (screened_head_ && W <= ops::kScreenedHeadMaxColumns) { ++graph_set_.first_use; }
+            if (mtp_) { ++graph_set_.first_use; }
+            if (mtp_ && dflash2_) { ++graph_set_.first_use; }
+        }
+    }
     const std::size_t free_after = free_now();
     graph_set_.bytes = static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     char line[256];
     std::snprintf(line, sizeof(line),
-                  "CUDA graphs: captured %u at startup in %.2f s, %.0f MiB of device memory",
-                  graph_set_.captured, seconds, static_cast<double>(graph_set_.bytes) / (1 << 20));
+                  "CUDA graphs: captured %u at startup in %.2f s, %.0f MiB of device memory; %u left to their first use",
+                  graph_set_.captured, seconds, static_cast<double>(graph_set_.bytes) / (1 << 20), graph_set_.first_use);
     diagnostic(line, DiagnosticLevel::Debug);
 }
 

@@ -75,7 +75,7 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
 Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& model, const Args& args,
                              const EnvVars& env, std::chrono::milliseconds timeout) const {
     Json out = {{"supported", true},    {"fits", nullptr},       {"summary", ""},      {"vram", nullptr},
-                {"ram", nullptr},       {"max_context", nullptr}, {"kv_tokens", nullptr}, {"error", nullptr},
+                {"ram", nullptr},       {"max_context", nullptr}, {"kv_tokens", nullptr}, {"kv_tokens_max", nullptr}, {"error", nullptr},
                 {"suggestions", Json::array()}, {"report", nullptr}};
     const ServeOptions serve = serve_options();
     if (!serve.options.empty() && !serve.known("--plan")) {
@@ -130,7 +130,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
                                               {"adapter_bytes", "Adapters"},
                                               {"kv_bytes", "KV cache"},
                                               {"workspace_bytes", "Workspace"},
-                                              {"graph_allowance_bytes", "CUDA graphs"},
+                                              {"graph_allowance_bytes", "CUDA graph reserve"},
                                               {"expert_cache_bytes", "Expert cache"},
                                               {"headroom_bytes", "Headroom"}})}};
     }
@@ -146,6 +146,8 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     }
     if (plan.contains("max_context") && plan["max_context"].is_number()) { out["max_context"] = plan["max_context"]; }
     if (vram.contains("kv_tokens") && vram["kv_tokens"].is_number()) { out["kv_tokens"] = vram["kv_tokens"]; }
+    // A start that sizes its KV once its CUDA graphs are captured: kv_tokens is the floor, this the most it reaches.
+    if (vram.contains("kv_tokens_max") && vram["kv_tokens_max"].is_number()) { out["kv_tokens_max"] = vram["kv_tokens_max"]; }
 
     const auto gib = [](std::uint64_t value) {
         char text_buffer[32];

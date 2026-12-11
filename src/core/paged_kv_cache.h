@@ -242,6 +242,10 @@ public:
     // raising maps it before). Allocation is first-fit over ascending pages, so a pool keeps its
     // pages low and its top frees up.
     void set_backed_pages(std::uint32_t pages);
+    // Lowers the capacity to the backed pages, for good: a pool whose virtual range was reserved larger than
+    // its memory once sized stays at what it backs (the planes keep their reserved shape; pages past the new
+    // capacity are never handed out).
+    void seal_capacity() noexcept { spec_.page_group_count = backed_pages_; }
     [[nodiscard]] std::uint32_t allocated_pages() const noexcept;
     [[nodiscard]] std::uint32_t reserved_pages() const noexcept;
     [[nodiscard]] std::uint32_t available_pages() const noexcept;

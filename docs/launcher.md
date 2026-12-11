@@ -309,8 +309,10 @@ every argument quoted for cmd) or `.sh` that runs `infernix-serve` directly, wit
 **Will it fit?** asks the installed `infernix-serve` to size the configuration without loading it
 (`infernix-serve --plan`): the VRAM it would take (weights, DFlash2's draft screen, the adapters (a LoRA adapter's
 factors, an ablation sidecar's direction), KV cache and the context it holds, workspace (on Qwen3.5 with a cut lane's copy of
-the residual), CUDA graphs, expert cache, headroom), the RAM (experts, pinned prefix cache, n-gram
-table, what stays free), and the largest `--max-context` that fits. A configuration that does not
+the residual), the CUDA graph reserve, expert cache, headroom), the RAM (experts, pinned prefix cache, n-gram
+table, what stays free), and the largest `--max-context` that fits. Qwen4-35B-A3B with resident experts under
+`--kv-capacity auto` shows the KV capacity as a range: the start backs what its CUDA graphs leave of their reserve
+once they are captured, so the pool it reports lies between the two. A configuration that does not
 fit gets the same suggestions as a failed load ([Watchdog](#watchdog)). The plan reads the GPU as it
 is now, so a loaded model's memory counts against it; unload first to plan for an empty GPU.
 Turning on **Vision** checks at once: the vision tower takes VRAM a 27B's default context was sized

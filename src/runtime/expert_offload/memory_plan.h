@@ -176,6 +176,9 @@ struct VramSizing {
 // for an elastic pool, whose shrinks absorb the rest; max(256 MiB, 128 MiB + one allowance per graph)
 // for a fixed one.
 [[nodiscard]] std::uint64_t internal_reserve(std::uint32_t graphs, std::uint64_t graph_bytes, bool elastic);
+// The device memory a reading leaves above `headroom`: min(F - headroom, B - 64 MiB) with F the free device memory
+// and B the OS budget less this process's usage (no budget: F's bound alone), as size_expert_frames counts it.
+[[nodiscard]] std::int64_t vram_room(const VramSnapshot& snapshot, std::uint64_t headroom) noexcept;
 // frame_bytes = min(F - fixed - headroom, B - fixed - 64 MiB) - reserve, with F the device free
 // memory and B the OS budget less this process's usage (no budget: F's bound alone); frames =
 // clamp(frame_bytes / frame size, 0, max_frames).

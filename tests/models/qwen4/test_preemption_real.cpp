@@ -403,7 +403,19 @@ int run_auto_pool(const char* artifact, const char* ngram) {
     failures += check(plan.vram.kv_tokens >= kContext, "the pool holds at least one lane's context");
     failures += check(plan.max_context >= kContext, "the plan's largest context is at least --max-context");
     if (failures != 0) { return failures; }
+    failures += check(plan.vram.kv_tokens_max.has_value() && *plan.vram.kv_tokens_max > plan.vram.kv_tokens,
+                      "the plan reports the most the post-capture top-up reaches");
+    if (failures != 0) { return failures; }
     infernix::Engine engine = infernix::test::start_engine(options);
+    // The start backs the plan's floor, then what its startup graphs left of their reserve: never less, never past
+    // the plan's maximum.
+    const std::uint32_t started = engine.memory_summary().kv_capacity;
+    std::printf("  started with %u tokens (plan %u to %u)\n", started, plan.vram.kv_tokens, *plan.vram.kv_tokens_max);
+    // The plan and the start read the free VRAM apart (another program's use moves it by a few MiB), so the range
+    // holds within 1 %; the top-up itself (the logged growth) is what must be there.
+    const std::uint64_t low = plan.vram.kv_tokens * 99ULL / 100ULL, high = *plan.vram.kv_tokens_max * 101ULL / 100ULL;
+    failures += check(started >= low && started <= high, "the started pool is within the plan's range (1 %)");
+    failures += check(started > plan.vram.kv_tokens * 1005ULL / 1000ULL, "the top-up backed pages beyond the floor");
     infernix::RequestOptions request          = greedy(false);
     request.execution.requested_output_tokens = 32;
     std::vector<infernix::GenerationHandle> handles;

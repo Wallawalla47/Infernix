@@ -417,6 +417,9 @@ struct DeviceLayout {
     // startup and counted as fixed, the rest grows from the expert frames when admissions need it.
     bool kv_elastic             = false;
     std::uint32_t kv_base_pages = 0;
+    // A topped-up pool (ProgramOptions::kv_top_up): the same reserved backing, with its first `kv_floor_pages`
+    // mapped at construction and the rest, up to kv_pages, at most once by top_up_kv. 0: not topped up.
+    std::uint32_t kv_floor_pages = 0;
     std::size_t mtp_column_bytes = 0, mtp_ones = 0;
     // The drafter pool: the drafter pool's device bytes (runtime::expert_offload::DrafterExpertPool::device_bytes; 0: none).
     std::size_t drafter_pool = 0;
@@ -659,6 +662,24 @@ public:
     // Everything the Program allocates on the device besides the expert frames; validates the
     // options.
     static DeviceLayout plan_device(const ProgramOptions& o, const Config& config, std::int32_t public_tokens) {
+        DeviceLayout d = plan_device_pages(o, config, public_tokens, 0);
+        if (!o.kv_top_up || !o.resident_experts || d.pool.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) {
+            return d;
+        }
+        // A topped-up pool's range: its floor and the pages the graph reserve past its fixed 128 MiB would hold (the
+        // most top_up_kv can find free, every graph captured at startup taking nothing).
+        std::uint64_t page_bytes = 0;
+        for (const auto& plane : d.pool.planes) { page_bytes += plane.storage.region.bytes / d.pool.spec.page_group_count; }
+        const std::uint64_t reserve =
+            internal_reserve(d.bytes.graph_bound, runtime::expert_offload::kGraphExecutableBytes, false);
+        const std::uint64_t spare = reserve - std::min(reserve, kTopUpKeptBytes);
+        const auto extra = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            (spare + page_bytes - 1) / std::max<std::uint64_t>(1, page_bytes), std::uint64_t{0x7FFF0000} / kPagedKVPageSize));
+        return extra != 0 ? plan_device_pages(o, config, public_tokens, extra) : d;
+    }
+    // plan_device with `top_up_pages` above the pool's floor reserved for top_up_kv (0: none).
+    static DeviceLayout plan_device_pages(const ProgramOptions& o, const Config& config, std::int32_t public_tokens,
+                                          std::uint32_t top_up_pages) {
         const TextConfig& c = config.text;
         // TEMPORARY (INFERNIX_TMP_ROWS_MAX_COLUMNS): a malformed value refuses the plan and the start here, before
         // rows_max_columns() (noexcept, read in the rounds) would fall back to kRowsMaxColumns without a word.
@@ -768,6 +789,10 @@ public:
         // round's max_width <= 16 columns span at most two 64-position pages).
         d.tree_pages = d.tree_paths > 1 ? 2U * static_cast<std::uint32_t>(d.tree_paths - 1) : 0U;
         d.kv_pages += d.tree_pages;
+        if (top_up_pages != 0) {
+            d.kv_floor_pages = d.kv_pages;
+            d.kv_pages += top_up_pages;
+        }
         const std::size_t width = c.residual_width(), di = c.qsa.index_head_dim, r = c.qsa.compress_ratio;
 
         // Recurrent state: one slot per lane; the PLE history; one QSA tail slab per attention
@@ -1058,10 +1083,13 @@ public:
             block += (bytes + kProgramBlockAlignment - 1) / kProgramBlockAlignment * kProgramBlockAlignment;
             return bytes;
         };
-        b.kv_pages  = d.kv_pages;
-        b.kv_mapped = d.kv_elastic ? kv_mapped_bytes(d, d.kv_base_pages) : 0;
-        b.kv        = d.kv_elastic ? b.kv_mapped : part(d.kv);
-        b.kv_max    = d.kv;
+        b.kv_pages     = d.kv_floor_pages != 0 ? d.kv_floor_pages : d.kv_pages;
+        b.kv_pages_max = d.kv_pages;
+        b.kv_mapped    = d.kv_elastic       ? kv_mapped_bytes(d, d.kv_base_pages)
+                         : d.kv_floor_pages ? kv_mapped_bytes(d, d.kv_floor_pages)
+                                            : 0;
+        b.kv           = d.kv_elastic || d.kv_floor_pages != 0 ? b.kv_mapped : part(d.kv);
+        b.kv_max       = d.kv_floor_pages != 0 ? kv_mapped_bytes(d, d.kv_pages) : d.kv;
         b.workspace = part(d.work);
         b.staging   = part(d.staging);
         const std::uint64_t mtp_column = d.mtp ? d.mtp_column_bytes * lanes : 0;
@@ -1378,8 +1406,16 @@ public:
         if (plan_.kv_elastic) {
             kv_vmm_  = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
             kv_span_ = DeviceSpan{kv_vmm_->base(), plan_.kv};
-            if (!map_kv(plan_.kv_base_pages)) { throw std::runtime_error("Qwen4: the KV pool's base pages do not fit"); }
+            if (!map_kv(*kv_vmm_, plan_.kv_base_pages)) { throw std::runtime_error("Qwen4: the KV pool's base pages do not fit"); }
             allocated += kv_vmm_->mapped_bytes();
+        } else if (plan_.kv_floor_pages != 0) {
+            // A topped-up pool's range (a member of its own: none of the elastic pool's growth and shrinking applies).
+            kv_top_up_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
+            kv_span_       = DeviceSpan{kv_top_up_vmm_->base(), plan_.kv};
+            if (!map_kv(*kv_top_up_vmm_, plan_.kv_floor_pages)) {
+                throw std::runtime_error("Qwen4: the KV pool's pages do not fit");
+            }
+            allocated += kv_top_up_vmm_->mapped_bytes();
         } else {
             allocate(kv_backing_, plan_.kv, allocated);
             kv_backing_.fill(0);
@@ -1388,6 +1424,7 @@ public:
         pool_   = std::make_unique<DeviceKVPagePool>(kv_span_, plan_.pool);
         tables_ = std::make_unique<KVExecutionTablePool>(kv_span_, plan_.tables, *pool_);
         if (plan_.kv_elastic) { pool_->set_backed_pages(plan_.kv_base_pages); }
+        if (plan_.kv_floor_pages != 0) { pool_->set_backed_pages(plan_.kv_floor_pages); }
         // N-gram trees: each side row's table row and copy-on-write pages, held for the Program's life (the lowest
         // pages, inside an elastic pool's base).
         if (plan_.tree_paths > 1) {
@@ -3946,7 +3983,9 @@ public:
         out.device.workspace        = work_capacity_;
         out.device.staging          = plan_.bytes.staging + plan_.bytes.residency;
         out.device.cuda_graphs      = graph_set_.bytes > 0 ? static_cast<std::uint64_t>(graph_set_.bytes) : 0;
-        out.device.kv               = kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes;
+        out.device.kv               = kv_vmm_ ? kv_vmm_->mapped_bytes()
+                                      : kv_top_up_vmm_ ? kv_top_up_vmm_->mapped_bytes()
+                                                       : kv_backing_.bytes;
         if (const std::uint32_t backed = kv_vmm_ ? pool_->backed_pages() : pool_->capacity_pages(); backed != 0) {
             // The pages only the prefix cache holds are its part (each page's share of the pool with its tables).
             const std::uint64_t page      = out.device.kv / backed;
@@ -8395,10 +8434,24 @@ private:
                                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(kKvIdleShrink).count();
     }
     std::unique_ptr<VmmRange> kv_vmm_;
+    // A topped-up pool's range (DeviceLayout::kv_floor_pages; null otherwise): never grows or shrinks after
+    // top_up_kv, so the elastic pool's paths, which test kv_vmm_, never see it.
+    std::unique_ptr<VmmRange> kv_top_up_vmm_;
+    bool kv_topped_up_ = false;
     DeviceSpan kv_span_{};
+    // What top_up_kv keeps free beside the headroom besides the uncaptured graphs' allowance: the fixed part of a
+    // fixed pool's graph reserve (internal_reserve), for the driver's and lazily loaded modules' memory.
+    static constexpr std::uint64_t kTopUpKeptBytes = 128ULL << 20;
 
-    // Maps (and zeroes) the chunks pages [0, pages) need; false when the device has no memory.
-    bool map_kv(std::uint32_t pages);
+    // Maps (and zeroes) the chunks of `range` pages [0, pages) need; false when the device has no memory.
+    bool map_kv(VmmRange& range, std::uint32_t pages);
+    // The most pages [0, n) whose chunks `range` has all mapped (from `from`, up to the pool's planned pages).
+    [[nodiscard]] std::uint32_t kv_mapped_pages(const VmmRange& range, std::uint32_t from) const;
+
+public:
+    std::optional<KvTopUp> top_up_kv();
+
+private:
 
     // Raises the pool's backed pages so `need` pages are available, taking the memory from the expert
     // frames, as many as the growth needs: a fixed pool at the capacity would take them all at startup,
@@ -9019,6 +9072,8 @@ private:
         bool at_startup        = false;
         std::uint32_t captured = 0;
         std::int64_t bytes     = 0;
+        // The graphs a round may still capture at its first use (capture_graph_set; meaningful once at_startup).
+        std::uint32_t first_use = 0;
     };
     GraphSet graph_set_;
 

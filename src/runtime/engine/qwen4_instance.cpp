@@ -78,7 +78,9 @@ private:
 // The fixed device allocations, largest first in the order a user can act on them.
 std::string device_contributors(std::uint64_t dense, const models::qwen4::ProgramDevicePlan& plan) {
     char kv[64];
-    if (plan.kv_max > plan.kv) {
+    if (plan.kv_max > plan.kv && plan.expert_frame_bytes == 0) { // resident experts: a topped-up pool
+        std::snprintf(kv, sizeof(kv), "%llu (up to %llu from the graph reserve)", mib(plan.kv), mib(plan.kv_max));
+    } else if (plan.kv_max > plan.kv) {
         std::snprintf(kv, sizeof(kv), "%llu (grows to %llu from the expert cache)", mib(plan.kv), mib(plan.kv_max));
     } else {
         std::snprintf(kv, sizeof(kv), "%llu", mib(plan.kv));
@@ -204,10 +206,17 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
         config.text.expert_pool_layers.size(), expert_offload::ExpertResidency::kChunkBytes, device_plan.expert_frame_bytes);
     EnginePlanVram& vram           = plan.vram;
     vram.weights_bytes             = dense;
-    // The KV at --max-context (an elastic pool starts at device_plan.kv and grows from the expert cache).
-    vram.kv_bytes                  = std::max(device_plan.kv, device_plan.kv_max);
-    vram.kv_tokens                 = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-        static_cast<std::uint64_t>(device_plan.kv_pages) * kPagedKVPageSize, std::numeric_limits<std::uint32_t>::max()));
+    const auto pool_tokens = [](std::uint32_t pages) {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(static_cast<std::uint64_t>(pages) * kPagedKVPageSize,
+                                                                  std::numeric_limits<std::uint32_t>::max()));
+    };
+    // The KV at --max-context (an elastic pool starts at device_plan.kv and grows from the expert cache); a topped-up
+    // pool's floor, and the most its top-up reaches.
+    vram.kv_bytes  = program_options.kv_top_up ? device_plan.kv : std::max(device_plan.kv, device_plan.kv_max);
+    vram.kv_tokens = pool_tokens(device_plan.kv_pages);
+    if (program_options.kv_top_up && device_plan.kv_pages_max > device_plan.kv_pages) {
+        vram.kv_tokens_max = pool_tokens(device_plan.kv_pages_max);
+    }
     vram.minimum_reservation_bytes = device_plan.fixed_bytes();
     vram.workspace_bytes           = device_plan.workspace;
     vram.graph_allowance_bytes     = check.sizing.reserve; // the reserve for graph executables
@@ -703,6 +712,13 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.diagnostics     = options.diagnostic_observer;
     program_options.kv_capacity_tokens =
         options.kv_capacity.mode == KvCapacityMode::Explicit ? options.kv_capacity.explicit_tokens : 0U;
+    // Resident experts under --kv-capacity auto: the pool sized below is a floor, which the graphs captured at startup
+    // top up with what they left of their reserve (Program::top_up_kv, at the end of the start).
+    // Not where no graph is captured at startup (the lossless route, scoring: the reserve stays theirs) or the device
+    // has no virtual memory management to reserve the range with.
+    program_options.kv_top_up = resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic &&
+                                !options.lossless && options.purpose != EnginePurpose::CausalScoring &&
+                                VmmArena::supported(device.device);
     program_options.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
     program_options.ngram_min_match    = options.speculative.ngram_min_match;
     if (options.speculative.ngram_tree_nodes != 0) {
@@ -1120,7 +1136,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
             char line[256];
             std::snprintf(line, sizeof(line),
                           "--kv-capacity auto: %u tokens shared by %llu lane(s) (%.2fx --max-context %u x "
-                          "--max-concurrency), the KV the free VRAM holds beside the weights",
+                          "--max-concurrency), the KV the free VRAM holds beside the weights and the graph reserve "
+                          "(topped up from that reserve once the startup graphs are captured)",
                           *found, static_cast<unsigned long long>(lanes),
                           static_cast<double>(*found) / static_cast<double>(lane_tokens), program_options.max_context);
             report(options, DiagnosticLevel::Info, line);
@@ -1395,6 +1412,22 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    std::to_string(made.fixed_bytes()) + " and " + std::to_string(made.graph_bound));
     }
     if (options.ram_resize) { instance->program->start_ram_resize(options.ram_free_bytes, prefix_auto); }
+    // --kv-capacity auto on resident experts: every allocation of the start made and its graphs captured, the KV pool
+    // takes what they left of the graph reserve.
+    std::uint64_t kv_added_bytes = 0;
+    if (const std::optional<models::qwen4::KvTopUp> top_up = instance->program->top_up_kv()) {
+        kv_added_bytes = top_up->added_bytes;
+        const MemorySummary graphs = instance->program->memory_summary();
+        report(options, DiagnosticLevel::Info,
+               "--kv-capacity auto: the KV pool grew from " + std::to_string(top_up->floor_pages * kPagedKVPageSize) +
+                   " to " + std::to_string(top_up->pages * kPagedKVPageSize) + " tokens (+" +
+                   std::to_string(mib(top_up->added_bytes)) + " MiB) after the startup CUDA graphs took " +
+                   std::to_string(mib(graphs.cuda_graph_measured_bytes)) + " MiB of their " +
+                   std::to_string(mib(expert_offload::internal_reserve(device_plan.graph_bound, expert_offload::kGraphExecutableBytes, false))) +
+                   " MiB reserve; " + std::to_string(mib(top_up->allowance)) + " MiB stay free for the graphs not yet "
+                   "captured and the driver, beside the " + std::to_string(mib(top_up->headroom)) + " MiB headroom" +
+                   (top_up->refused ? " (the device refused part of the growth)" : ""));
+    }
     const auto& sizing = instance->program->vram_sizing();
     const std::uint64_t frames_bytes =
         static_cast<std::uint64_t>(sizing.frames) * device_plan.expert_frame_bytes;
@@ -1408,7 +1441,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         const std::uint64_t used     = start_device_bytes(beside, device_plan);
         const std::uint64_t forecast = before.device_free > used ? before.device_free - used : 0;
         const std::uint64_t reading =
-            resident_experts ? after.device_free + instance->program->memory_summary().cuda_graph_measured_bytes
+            resident_experts ? after.device_free + instance->program->memory_summary().cuda_graph_measured_bytes + kv_added_bytes
                              : sizing.snapshot.device_free;
         report(options, DiagnosticLevel::Debug,
                "VRAM forecast: " + std::to_string(forecast) + " bytes free once the Program's allocations are made, " +
@@ -1445,7 +1478,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (resident_experts) {
             std::snprintf(summary, sizeof(summary),
                           "VRAM: model %.2f GiB (every routed expert resident), KV cache %.2f GiB",
-                          static_cast<double>(dense) / gib, static_cast<double>(device_plan.kv) / gib);
+                          static_cast<double>(dense) / gib, static_cast<double>(device_plan.kv + kv_added_bytes) / gib);
         } else if (device_plan.kv_max > device_plan.kv) {
             std::snprintf(summary, sizeof(summary),
                           "VRAM: model %.2f GiB, KV cache %.2f GiB (grows to %.2f GiB as contexts lengthen, taking room "
@@ -1466,7 +1499,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     resolution.main_page_groups              = memory.kv_capacity_page_groups;
     resolution.maximum_main_page_groups      = memory.kv_capacity_max_page_groups;
     resolution.resolved_tokens               = memory.kv_capacity;
-    resolution.runtime_reservation_bytes     = device_plan.fixed_bytes() + frames_bytes;
+    resolution.runtime_reservation_bytes     = device_plan.fixed_bytes() + frames_bytes + kv_added_bytes;
     resolution.available_after_weights_bytes = after_weights;
     resolution.available_after_startup_bytes = after_startup;
     resolution.automatic_headroom_bytes      = sizing.headroom;

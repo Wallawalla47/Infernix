@@ -344,9 +344,11 @@ struct ContextProgress {
 
 // Device memory a Program allocates besides its expert frames (design §19.3.7), from the options
 // and the model's configuration alone, so startup checks it before the weights are read. The
-// constructor allocates exactly these sizes.
+// constructor allocates exactly these sizes (a topped-up pool, ProgramOptions::kv_top_up, then adds
+// up to kv_max - kv at Program::top_up_kv).
 struct ProgramDevicePlan {
-    std::uint32_t kv_pages = 0;
+    std::uint32_t kv_pages = 0;     // the pool's pages at startup (a topped-up pool: its floor)
+    std::uint32_t kv_pages_max = 0; // the most pages it can hold (an elastic or topped-up pool: its range)
     std::uint64_t kv        = 0; // KV pages and execution tables (an elastic pool: its base, mapped at startup)
     std::uint64_t kv_max    = 0; // the KV at --max-context; above `kv`, an elastic pool takes it from the frames
     std::uint64_t workspace = 0; // the forward, sampling, acceptance and MTP workspace arena
@@ -398,6 +400,11 @@ struct ProgramOptions {
     std::uint32_t prefill_chunk   = 1024;
     // Main KV capacity in tokens, shared by every lane.
     std::uint32_t kv_capacity_tokens = 0;
+    // Resident experts under --kv-capacity auto: kv_capacity_tokens is a floor. The pool's virtual range is reserved
+    // larger by the pages the graph reserve could hold, and Program::top_up_kv, once at the end of startup, backs
+    // what the CUDA graphs captured there left of that reserve; the capacity is then fixed (ProgramDevicePlan::kv
+    // counts the floor, kv_max the range).
+    bool kv_top_up = false;
     KvCacheStorage kv_cache          = KvCacheStorage::Int8Group64;
     // The fast paths the Forward runs (fast_paths.h); all off on the exact route.
     execution::ForwardFastPaths fast_paths;
@@ -658,6 +665,17 @@ struct ExpertRamFill {
     std::uint64_t kept = 0;
 };
 
+// Program::top_up_kv: the pool's pages before and after, the bytes it mapped, and what it kept free for the CUDA
+// graphs not captured at startup (allowance) besides the headroom.
+struct KvTopUp {
+    std::uint32_t floor_pages = 0;
+    std::uint32_t pages       = 0;
+    std::uint64_t added_bytes = 0;
+    std::uint64_t allowance   = 0;
+    std::uint64_t headroom    = 0;
+    bool refused              = false; // the device refused a chunk the reading said fit; the pool kept what mapped
+};
+
 class Program {
 public:
     Program(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options);
@@ -670,6 +688,10 @@ public:
     [[nodiscard]] const ProgramDevicePlan& device_plan() const noexcept;
     // How the expert frames were sized at construction.
     [[nodiscard]] const VramSizing& vram_sizing() const noexcept;
+    // ProgramOptions::kv_top_up, once, at the end of startup (every other device allocation made, the startup CUDA
+    // graphs captured): backs the pool's pages that the free VRAM holds above the headroom and an allowance for the
+    // graphs still uncaptured, and fixes its capacity there. Nothing without kv_top_up or after the first call.
+    std::optional<KvTopUp> top_up_kv();
     // The expert cache's cumulative counters and current size (RuntimeStats::expert_cache); nothing
     // without an expert cache. Engine thread, between rounds.
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept;
