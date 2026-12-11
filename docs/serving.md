@@ -2833,6 +2833,9 @@ The rates come from the Engine's own timestamps, so every poller sees the same f
 polls; they include the request's pauses and the other lanes' work between its units. llama.cpp's
 `params` (the request's sampling) are not reported; the `infernix` fields are absent on an idle lane.
 
+A request that fails with an internal error is logged at Error severity with the exception's text, on one line and
+at most 240 bytes (a cut never splits a UTF-8 sequence); the client's error event carries the same text.
+
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
