@@ -171,6 +171,8 @@ void refuses() {
     refused("MTP", {{"mtp.layers.0.mlp.gate_proj", 1024, 2048}}, "not a text layer");
     refused("layer past the model", {{"model.language_model.layers.4.mlp.gate_proj", 1024, 2048}},
             "this model has 4 layers");
+    refused("layer past 64 bits", {{"model.language_model.layers.99999999999999999999.mlp.gate_proj", 1024, 2048}},
+            "in layer 99999999999999999999, but this model has 4 layers");
     refused("q_proj without its gate rows", {{kL3 + "self_attn.q_proj", 1024, 1024}}, "another base model");
     refused("another model's MLP", {{kL3 + "mlp.down_proj", 4096, 1024}}, "another base model");
     // Infernix's rank limit, named as such with the adapter's rank and its module.

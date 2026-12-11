@@ -151,6 +151,8 @@ void refuses() {
     single({"model.vision_tower.layers.0.attn.qkv", 1024, 3072}, "not a text layer's projection", "vision");
     single({"mtp.layers.0.self_attn.q_proj", 2304, 3072}, "not a text layer's projection", "the drafter");
     single({"model.layers.24.self_attn.q_proj.linear", 2304, 3072}, "this model has 24 layers", "a layer past the model");
+    single({"model.layers.99999999999999999999.self_attn.q_proj.linear", 2304, 3072},
+           "in layer 99999999999999999999, but this model has 24 layers", "a layer past 64 bits");
     single({kFull + "self_attn.q_proj.linear", 2304, 2048}, "another base model", "a wrong shape");
     single({kSlide + "self_attn.k_proj.sconv.weight_proj", 2304, 32}, "sliding-window layer", "taps on a sliding layer");
     single({kPre + "q_message_gate.down_proj", 4608, 64}, "outside the loop's core", "a gate outside the core");

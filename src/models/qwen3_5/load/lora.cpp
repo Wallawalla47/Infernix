@@ -4,8 +4,10 @@
 #include "infernix/ops/lora.h"
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <cstdio>
+#include <limits>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -48,10 +50,14 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
                                  "in_proj_z, in_proj_a, in_proj_b and out_proj, and gate_proj, up_proj and down_proj, not "
                                  "the vision tower, MTP, the embeddings or the head");
         }
-        const std::uint64_t layer = std::stoull(match[2].str());
+        // A layer number past 64 bits is past every model's layers: it keeps the maximum and is refused below (stoull
+        // would throw out_of_range, past the refusal).
+        const std::string layer_digits = match[2].str();
+        std::uint64_t layer = std::numeric_limits<std::uint64_t>::max();
+        (void)std::from_chars(layer_digits.data(), layer_digits.data() + layer_digits.size(), layer);
         const std::string block = match[3].str(), leaf = match[4].str();
         if (layer >= text.num_hidden_layers) {
-            refuse(*adapter, "it adapts module '" + m.module + "' in layer " + std::to_string(layer) +
+            refuse(*adapter, "it adapts module '" + m.module + "' in layer " + layer_digits +
                                  ", but this model has " + std::to_string(text.num_hidden_layers) +
                                  " layers: the adapter was trained for another base model" + base_named(*adapter));
         }

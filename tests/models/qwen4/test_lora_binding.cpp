@@ -235,6 +235,8 @@ void refuses_the_rest() {
     refuses("the head", text, {{"lm_head", 8, 16}}, "lm_head");
     refuses("a layer past the model", text, {{"model.language_model.layers.4.self_attn.k_proj", 8, 2}},
             "this model has 4 layers");
+    refuses("a layer past 64 bits", text, {{"model.language_model.layers.99999999999999999999.self_attn.k_proj", 8, 2}},
+            "in layer 99999999999999999999, but this model has 4 layers");
     refuses("attention on a GDN layer", text, {{kGdn + "self_attn.k_proj", 8, 2}}, "linear-attention");
     refuses("GDN on an attention layer", text, {{kAttn + "linear_attn.in_proj_z", 8, 4}}, "full-attention");
     refuses("a wrong shape", text, {{kAttn + "self_attn.k_proj", 8, 4}}, "maps [8] to [4]");
