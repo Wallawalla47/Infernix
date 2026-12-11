@@ -57,7 +57,7 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
         // exception, and not again by the next launch's error check (which would abort a process that
         // recovered from the failed allocation; closed PR #46).
         (void)cudaGetLastError();
-        throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
+        throw std::runtime_error(cuda_error_message(("cudaMalloc of " + std::to_string(bytes) + " bytes failed").c_str(), err));
     }
     p = ptr;
 }
@@ -168,7 +168,7 @@ DeviceArena::DeviceArena(std::size_t capacity_bytes) {
     const cudaError_t err = cudaMalloc(&ptr, capacity_bytes);
     if (err != cudaSuccess) {
         (void)cudaGetLastError(); // reported by this exception only (see DeviceBuffer)
-        throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
+        throw std::runtime_error(cuda_error_message(("cudaMalloc of " + std::to_string(capacity_bytes) + " bytes failed").c_str(), err));
     }
 
     base_ = ptr;

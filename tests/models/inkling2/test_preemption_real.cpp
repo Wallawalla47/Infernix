@@ -198,13 +198,13 @@ void trees_under_pressure(const std::filesystem::path& artifact, const std::vect
     const auto lanes = static_cast<std::uint32_t>(jobs.size());
     std::vector<Tokens> reference;
     {
-        infernix::Engine engine(options_for(artifact, lanes, lanes * setup.context, setup));
+        infernix::Engine engine = infernix::test::start_engine(options_for(artifact, lanes, lanes * setup.context, setup));
         reference = solo(engine, jobs);
     }
     const testing::TreeRounds before = testing::tree_rounds();
     Totals totals;
     {
-        infernix::Engine engine(options_for(artifact, lanes, setup.context, setup));
+        infernix::Engine engine = infernix::test::start_engine(options_for(artifact, lanes, setup.context, setup));
         totals = together(engine, jobs, reference, label);
     }
     const testing::TreeRounds after = testing::tree_rounds();
