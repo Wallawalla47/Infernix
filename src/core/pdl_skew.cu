@@ -55,7 +55,15 @@ __global__ void skew_delay_kernel(unsigned long long nanoseconds) {
     }
 }
 
+cudaGraphNodeType node_type(cudaGraphNode_t node) {
+    cudaGraphNodeType type{};
+    CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+    return type;
+}
+
+// A kernel node's symbol, or empty (a node of another type, or a name the driver cannot give).
 std::string kernel_name(cudaGraphNode_t node) {
+    if (node_type(node) != cudaGraphNodeTypeKernel) { return {}; } // params.kernel is valid for kernel nodes only
     cudaGraphNodeParams params{};
     CUDA_CHECK(cudaGraphNodeGetParams(node, &params));
     const cudaKernelNodeParamsV2& kernel = params.kernel;
@@ -76,12 +84,6 @@ std::string kernel_name(cudaGraphNode_t node) {
     return named && symbol != nullptr ? std::string(symbol) : std::string();
 }
 
-cudaGraphNodeType node_type(cudaGraphNode_t node) {
-    cudaGraphNodeType type{};
-    CUDA_CHECK(cudaGraphNodeGetType(node, &type));
-    return type;
-}
-
 } // namespace
 
 // INFERNIX_PDL_SKEW_SELECT=k/n: only the kernels whose name's FNV-1a hash is k modulo n (unset: every kernel);
@@ -94,6 +96,8 @@ bool skew_selected(const void* kernel) {
     if (cudaFuncGetName(&name, kernel) != cudaSuccess || name == nullptr) {
         (void)cudaGetLastError();
         name = "?";
+        // Its graph node's name cannot be read either, so the skew would never delay its producers: say so.
+        std::fprintf(stderr, "pdl-skew: a kernel's name cannot be read; its producers are not delayed\n");
     }
     std::uint64_t hash = 1469598103934665603ULL;
     for (const char* p = name; *p != '\0'; ++p) { hash = (hash ^ static_cast<unsigned char>(*p)) * 1099511628211ULL; }
@@ -161,16 +165,18 @@ void skew_graph(cudaGraph_t graph, bool conditional_bodies_listed) {
     // Late writes: a delay kernel before each producer that waits.
     std::size_t delayed    = 0;
     std::size_t not_waiting = 0;
+    std::size_t unnamed     = 0; // producers whose name the driver did not give: never delayed
     if (delay > 0) {
         for (cudaGraphNode_t producer : producers) {
-            bool waits = false;
+            bool waits             = false;
+            const std::string name = kernel_name(producer);
             {
-                const std::string name = kernel_name(producer);
                 const std::lock_guard lock(registry_mutex());
                 waits = !name.empty() && waiters().contains(name);
             }
             if (!waits) {
                 ++not_waiting;
+                unnamed += name.empty() ? 1U : 0U;
                 continue;
             }
             std::vector<cudaGraphNode_t> sources;
@@ -201,6 +207,9 @@ void skew_graph(cudaGraph_t graph, bool conditional_bodies_listed) {
         }
     }
 
+    if (unnamed != 0) {
+        std::fprintf(stderr, "pdl-skew graph: %zu producers' names cannot be read: they are not delayed\n", unnamed);
+    }
     if (switch_on("INFERNIX_PDL_SKEW_LOG")) {
         std::fprintf(stderr,
                      "pdl-skew graph: %zu nodes, %zu programmatic edges released at launch completion, %zu producers "
