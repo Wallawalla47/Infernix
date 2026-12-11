@@ -63,7 +63,8 @@ inline constexpr std::uint32_t kMaxTreeNodes = 32;
 // launch are captured at startup, ProgramImpl::capture_round_graphs; the rounds of several rows' past kRowsGraphs on
 // first use, evicting and recapturing). Measured on Inkling 2 by this process's device memory (RTX 5090, 2026-12-11,
 // 262,144 context, INT8 KV, vision offloaded, --vram-past-budget), each executable 0, 2 or 4 MiB (the driver's 2 MiB
-// granularity), more with more lanes: DSpark at 1 lane 25 took 42 MiB (allowance 82), at 4 lanes 133 took 264 MiB
+// granularity), more with more lanes. The allowance in brackets counts the executables the configuration may
+// capture (ProgramImpl::device_plan), not the ones captured: DSpark at 1 lane 25 took 42 MiB (allowance 82), at 4 lanes 133 took 264 MiB
 // (322), with --ngram-draft-tokens 15 197 took 418 MiB (450), at 8 lanes 207 at startup and the rows graphs of batches
 // of 2-8 after (119 captures, 42 kept) at most 568 MiB (594); the DFlash2 companion at 4 lanes 113 took 262 MiB (318).
 // (An earlier measurement of 0 an executable read cudaMemGetInfo, which stops at the OS budget past it.)

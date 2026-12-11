@@ -5437,7 +5437,14 @@ private:
             return graphs_.at(key);
         }
         while (rows_graph_order_.size() >= static_cast<std::size_t>(kRowsGraphs)) {
+            // What its destruction gave back, read as instantiate_graph reads what an instantiation took, leaves the
+            // measured total (cuda_graph_measured_bytes, and the reserve's share) at what the held executables take.
+            const std::uint64_t before = device_use();
             graphs_.erase(rows_graph_order_.front());
+            const std::uint64_t after = device_use();
+            const std::uint64_t freed = before > after ? before - after : 0U;
+            const std::uint64_t held  = graph_bytes_.load(std::memory_order_relaxed);
+            graph_bytes_.store(held > freed ? held - freed : 0U, std::memory_order_relaxed);
             rows_graph_order_.pop_front();
             graph_executables_.fetch_sub(1, std::memory_order_relaxed);
             round_captured_ = true;

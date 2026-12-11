@@ -1047,14 +1047,13 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     std::uint64_t used_before_program = device_use();
     try {
         instance->program = std::make_unique<models::inkling2::Program>(instance->parameters, device, program);
-    } catch (const std::exception& error) {
+    } catch (const DeviceMemoryExhausted& error) {
         // An automatic pool that met device memory the plan does not count (the driver's own, a graph's) starts once
         // more with 1 GiB more headroom, so fewer KV pages, as the Qwen families' startup retries; an explicit size
-        // cannot shrink.
+        // cannot shrink. Caught by type (GraphMemoryExhausted is one): every device allocation's and every graph
+        // instantiation's shortage throws it, and its message names no CUDA error.
         const std::string what = error.what();
-        const bool memory = what.find("out of memory") != std::string::npos ||
-                            what.find("cudaErrorMemoryAllocation") != std::string::npos;
-        if (!memory || program.causal_scoring || options.kv_capacity.mode != KvCapacityMode::Automatic) { throw; }
+        if (program.causal_scoring || options.kv_capacity.mode != KvCapacityMode::Automatic) { throw; }
         (void)cudaGetLastError(); // an allocation failure is not sticky; clear its record
         constexpr std::uint64_t kRetryHeadroom = 1ULL << 30U;
         const VramSnapshot now       = open_vram_budget_source(device.device, options.vram_past_budget)->query();
