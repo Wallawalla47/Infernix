@@ -608,7 +608,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     auto demand = expert_ram_demand(
         options, {.expert_banks = plan.pinned_expert_bytes(), .other_pinned = plan.pinned_other_bytes()}, prefix_bytes,
         vram->query());
-    if (demand.pin_room) { *demand.pin_room += pooled + kept_memory.pinned_bytes; }
+    // The pool's idle chunks are this start's to take. A kept Model's page-locked memory is not added here: the credited
+    // source already leaves it out of the process's use (CreditedVramSource), and counting it twice let a start plan
+    // page-locked memory up to the very limit, where the driver's own allocations then fail (RTX 5090, 2026-12-11).
+    if (demand.pin_room) { *demand.pin_room += pooled; }
     // Resident experts keep no RAM bank (an MTP drafter's pooled bank at most), so the full layout's margin has nothing
     // to cover.
     if (resident_experts) { demand.full_margin = 0; }
