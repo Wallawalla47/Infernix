@@ -611,6 +611,9 @@ int main() {
                               iq3s_fast.a8_experts && iq3s_fast.a8_experts_wide,
                           "--a8-activations on a GGUF import: GgmlA8 on every call, GgmlA8Wide (ahead of the BF16 "
                           "tiles) on prefill calls, the experts' 8-bit routes");
+        failures += check(iq3s.decode_routes() && fp4_local.decode_routes() && recipe_c_a8.decode_routes() &&
+                              !fp4_local_a4.decode_routes(),
+                          "a decode route: the GGUF and W4A16 experts' (and dense) 8-bit routes; none with MXFP8 alone");
         failures += check(fp4_local_a4.describe().find("decode and verification: none") != std::string::npos &&
                               recipe_c_a8.describe().find("prefill: the routed experts") != std::string::npos,
                           "the startup line names what takes 8-bit activations in decode and in prefill");
@@ -873,6 +876,10 @@ int main() {
             failures += check(infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8) &&
                                   !infernix::ops::has_route(flags.dense_routes, infernix::ops::LinearRoutes::Q8Int8),
                               "the 35B's Q8 int8 route is a prefill route");
+            // The Engine gives an --a8-activations without a decode route the default's decode scheduling (the shared
+            // expert's early fork): both 35B artifacts' routes are prompt routes, Flash-Next's experts decode on theirs.
+            failures += check(!q35.decode_routes() && !bx.decode_routes() && flash.decode_routes(),
+                              "--a8-activations has no decode route on the 35B, its experts' on Flash-Next");
             // Both artifacts' defaults take three A4 terms; --a8-activations gives both artifacts' two terms (Dense8
             // also its Q8 int8 route), and leaves expert-a4-residual-3's three where a candidate asked for them.
             infernix::EngineOptions int8_a8 = int8;

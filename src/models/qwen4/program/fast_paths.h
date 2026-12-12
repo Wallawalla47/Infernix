@@ -140,6 +140,10 @@ struct A8Routes {
         return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
                q8_dense_prefill || a4r_experts_prefill || fp8_experts_wide || hc_prefill;
     }
+    // A route in decode and verification calls (else the option changes prompt calls alone).
+    [[nodiscard]] bool decode_routes() const noexcept {
+        return ggml_dense || ggml_experts || (nvfp4_experts && !nvfp4_prompts_only);
+    }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;
     // What takes 8-bit activations in decode and in prefill (the startup line).
