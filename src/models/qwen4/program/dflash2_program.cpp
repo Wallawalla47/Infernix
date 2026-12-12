@@ -78,7 +78,7 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
     return call;
 }
 
-qwen3_5::detail::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, std::int32_t extent, NeuralTreeShape shape) {
+runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, std::int32_t extent, NeuralTreeShape shape) {
     const cudaStream_t s     = device_.stream;
     const Lane& lane         = lanes_[index];
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
@@ -123,7 +123,7 @@ qwen3_5::detail::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, std::i
                                cudaMemcpyDeviceToHost, s));
     device_.synchronize();
     check_device_error();
-    qwen3_5::detail::NgramTree tree;
+    runtime::speculative::NgramTree tree;
     std::memcpy(&tree.row, host_words + io.row, sizeof(ops::SpeculativeTreeRow));
     tree.columns = static_cast<std::uint32_t>(tree.row.nodes);
     if (tree.row.nodes < 1 || tree.row.nodes > N || tree.row.paths < 1 || tree.row.paths > shape.paths ||
@@ -319,6 +319,207 @@ void ProgramImpl::dflash2_walk_context(Lane& lane, std::uint32_t index) {
     }
     dflash2_context(plan_.dflash_round_columns, n, walk_.begins.front() + T - n, static_cast<std::int32_t>(index));
     lane.dflash_frontier = lane.state_tokens;
+}
+
+std::int32_t ProgramImpl::dflash2_pair_width(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> extents) {
+    std::array<std::array<double, kPairMaxDrafts + 1>, 2> tokens{};
+    std::int32_t least = 0, most = 0;
+    for (std::size_t b = 0; b < 2; ++b) {
+        const Lane& lane = lanes_[lanes[b]];
+        const std::int32_t n = extents[b];
+        most                 = std::max(most, n);
+        const double p       = from_ngram_[b] && ngram_bucket_[b] >= 0
+                                   ? lane.ngram_accept[static_cast<std::size_t>(ngram_bucket_[b])]
+                                   : 0.0;
+        if (from_ngram_[b]) { least = std::max(least, n); }
+        double reach = 1.0;
+        tokens[b][0] = 1.0;
+        for (std::int32_t k = 1; k <= kPairMaxDrafts; ++k) {
+            const auto at = static_cast<std::size_t>(k);
+            if (k > n) {
+                tokens[b][at] = tokens[b][at - 1];
+            } else if (from_ngram_[b]) {
+                reach *= p;
+                tokens[b][at] = tokens[b][at - 1] + reach;
+            } else {
+                tokens[b][at] = runtime::speculative::expected_draft_tokens(
+                    lane.dflash_calibration,
+                    std::span<const float>(dflash_confidence_[b].data(), static_cast<std::size_t>(n)), k);
+            }
+        }
+    }
+    std::int32_t best = runtime::speculative::pair_draft_width(tokens[0], tokens[1], least, most,
+                                                               kDFlashPairDraftCost, kDFlashPairProposalCost);
+    if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, most); }
+    return best;
+}
+
+std::int32_t ProgramImpl::rows_max_columns() noexcept {
+    static const std::int32_t columns = [] {
+        try {
+            return static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_ROWS_MAX_COLUMNS",
+                                                                         kRowsMaxColumns, 2, kRowsColumnLimit));
+        } catch (...) {
+            return kRowsMaxColumns;
+        }
+    }();
+    return columns;
+}
+
+void ProgramImpl::record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds) {
+    RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+    auto& mean    = c.seconds[static_cast<std::size_t>(width)];
+    auto& n       = c.samples[static_cast<std::size_t>(width)];
+    // A cycle that held an idle gap or another call (a prefill chunk, an admission) is not a round's.
+    if (n >= kTimeSamples ? seconds > kCostGapRatio * mean : seconds > kFirstCycleSeconds) { return; }
+    mean = n == 0 ? seconds : n < kTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
+                                               : (1.0 - kTimeWeight) * mean + kTimeWeight * seconds;
+    n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
+    // A resident row count without a prior priced its rounds on the column guess until its plain cycle was
+    // measured: its speed-up average restarts there, so the gate reads measured costs only. Offloaded experts keep
+    // the gate they were measured with (2026-12-05/06).
+    if (options_.resident_experts && width == 1 && n == kTimeSamples && !rows_prior(rows)) { c.gain_rounds = 0; }
+}
+
+bool ProgramImpl::rows_propose(std::int32_t rows) {
+    RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+    if (options_.auto_draft_length && options_.resident_experts && !rows_prior(rows) &&
+        c.samples[1] < kTimeSamples && c.rounds > 0 && ++c.measures % kRowsProbe == 0) {
+        ++c.plain;
+        return false;
+    }
+    if (!options_.auto_draft_length || c.rounds < kRowsGateRounds || c.gain >= kRowsGainFloor) { return true; }
+    if (++c.gated % kRowsProbe == 0) { return true; }
+    ++c.plain;
+    return false;
+}
+
+std::int32_t ProgramImpl::rows_width(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> extents) {
+    const auto rows        = static_cast<std::int32_t>(lanes.size());
+    const std::int32_t cap = rows_ceiling(rows);
+    std::array<std::array<double, kRowsColumnLimit>, kRowsRowLimit> tokens{};
+    std::int32_t least = 0, most = 0;
+    for (std::int32_t b = 0; b < rows; ++b) {
+        const Lane& lane     = lanes_[lanes[static_cast<std::size_t>(b)]];
+        const std::int32_t n = std::min(extents[static_cast<std::size_t>(b)], cap);
+        most                 = std::max(most, n);
+        const double p       = from_ngram_[static_cast<std::size_t>(b)] && ngram_bucket_[static_cast<std::size_t>(b)] >= 0
+                                   ? lane.ngram_accept[static_cast<std::size_t>(ngram_bucket_[static_cast<std::size_t>(b)])]
+                                   : 0.0;
+        if (from_ngram_[static_cast<std::size_t>(b)]) { least = std::max(least, n); }
+        auto& row  = tokens[static_cast<std::size_t>(b)];
+        double reach = 1.0;
+        row[0]       = 1.0;
+        for (std::int32_t k = 1; k <= cap; ++k) {
+            const auto at = static_cast<std::size_t>(k);
+            if (k > n) {
+                row[at] = row[at - 1];
+            } else if (from_ngram_[static_cast<std::size_t>(b)]) {
+                reach *= p;
+                row[at] = row[at - 1] + reach;
+            } else {
+                row[at] = runtime::speculative::expected_draft_tokens(
+                    lane.dflash_calibration,
+                    std::span<const float>(dflash_confidence_[static_cast<std::size_t>(b)].data(), static_cast<std::size_t>(n)), k);
+            }
+        }
+    }
+    least = std::min(least, most);
+    std::int32_t best = least;
+    double best_score = -1.0, best_drafting = 0.0;
+    for (std::int32_t k = least; k <= most; ++k) {
+        double sum = 0.0;
+        for (std::int32_t b = 0; b < rows; ++b) { sum += tokens[static_cast<std::size_t>(b)][static_cast<std::size_t>(k)]; }
+        // The proposal is spent: K = 0 still pays it on top of a plain round (dflash_proposal_cost() of one), as
+        // every drafted width's measured cycle does. Priced as a plain round alone, K = 0 took a quarter of the
+        // rounds of four rows that one draft a row would have sped up (sampled, 5.78 s against 5.47, 2026-12-04).
+        const double score = sum / (k == 0 ? 1.0 + dflash_proposal_cost() : rows_cost(rows, 1 + k));
+        if (k >= 1) { best_drafting = std::max(best_drafting, sum / rows_cost(rows, 1 + k)); }
+        if (score > best_score) {
+            best_score = score;
+            best       = k;
+        }
+    }
+    RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+    if (most >= 1) {
+        const double gain = best_drafting / static_cast<double>(rows);
+        // The mean of the first 1 / kRowsGainWeight drafted rounds, then the slow average.
+        const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.gain_rounds + 1));
+        c.gain              = c.gain_rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+    }
+    ++c.gain_rounds;
+    if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
+    ++c.widths[static_cast<std::size_t>(1 + best)];
+    if (c.rounds % kRowsReport == 0) { report_rows(rows); }
+    return best;
+}
+
+std::int32_t ProgramImpl::mtp_rows_length(std::span<const std::uint32_t> lanes) {
+    const auto rows        = static_cast<std::int32_t>(lanes.size());
+    const std::int32_t cap = rows_ceiling(rows);
+    bool live              = false;
+    for (const std::uint32_t lane : lanes) { live = live || drafter_live(lanes_[lane]); }
+    if (!live || cap <= 0) { return 0; }
+    if (!options_.auto_draft_length) { return cap; }
+    // Until this row count has kTimeSamples plain cycles, every kRowsProbe-th round stays plain to measure one:
+    // a plain cycle is recorded only on a round that drafted nothing, and the prior (DFlash2's, with its
+    // proposal, or the 0.45-a-column guess where it has none) would otherwise price drafting for good.
+    RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+    if (c.samples[1] < kTimeSamples && ++c.gated % kRowsProbe == 0) {
+        ++c.plain;
+        ++c.widths[1];
+        return 0;
+    }
+    std::array<double, kRowsColumnLimit> reach{};
+    reach.fill(1.0);
+    double tokens = static_cast<double>(rows), best_score = tokens, best_drafting = 0.0;
+    std::int32_t best = 0;
+    for (std::int32_t k = 1; k <= cap; ++k) {
+        for (std::int32_t b = 0; b < rows; ++b) {
+            const Lane& lane = lanes_[lanes[static_cast<std::size_t>(b)]];
+            if (!drafter_live(lane)) { continue; }
+            auto& r = reach[static_cast<std::size_t>(b)];
+            r *= lane.mtp_accept[static_cast<std::size_t>(k - 1)];
+            tokens += r;
+        }
+        const double score = tokens / rows_cost(rows, 1 + k);
+        best_drafting      = std::max(best_drafting, score);
+        if (score > best_score) {
+            best_score = score;
+            best       = k;
+        }
+    }
+    const double gain   = best_drafting / static_cast<double>(rows);
+    const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
+    c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+    if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, cap); }
+    if (best == 0) { ++c.plain; }
+    ++c.widths[static_cast<std::size_t>(1 + best)];
+    if (c.rounds % kRowsReport == 0) { report_rows(rows); }
+    return best;
+}
+
+void ProgramImpl::report_rows(std::int32_t rows) {
+    RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+    std::string widths, cycles;
+    for (std::int32_t w = 1; w <= rows_columns(rows) / rows; ++w) {
+        const auto at = static_cast<std::size_t>(w);
+        if (c.widths[at] != 0) { widths += " W" + std::to_string(w) + ":" + std::to_string(c.widths[at]); }
+        if (c.samples[at] != 0) {
+            char cell[48];
+            std::snprintf(cell, sizeof(cell), " W%d %.2f ms", w, 1e3 * c.seconds[at]);
+            cycles += cell;
+        }
+    }
+    char text[512];
+    std::snprintf(text, sizeof(text),
+                  "%s, rounds of %d rows: widths%s; %llu rounds plain by the gate; cycles%s; expected "
+                  "speed-up of drafting %.2f",
+                  mtp_ ? "mtp-rows" : "dflash2-rows", rows, widths.c_str(), static_cast<unsigned long long>(c.plain),
+                  cycles.c_str(), c.gain);
+    diagnostic(text, DiagnosticLevel::Debug);
+    c.widths = {};
+    c.plain  = 0;
 }
 
 } // namespace infernix::models::qwen4::detail

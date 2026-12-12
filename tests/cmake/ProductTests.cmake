@@ -1,12 +1,12 @@
-infernix_add_test(infernix_media_decode_test
+infernix_add_test(infernix_media_decode_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_decode.cpp"
   LIBRARIES infernix_media_decode)
 
-infernix_add_test(infernix_prompt_input_test
+infernix_add_test(infernix_prompt_input_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prompt_input.cpp"
   LIBRARIES infernix_product_prompt_input)
 
-infernix_add_test(infernix_pretty_logging_test
+infernix_add_test(infernix_pretty_logging_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_pretty_logging.cpp"
   LIBRARIES infernix_product_logging infernix_media_decode infernix_core)
 
@@ -15,15 +15,15 @@ if(TARGET infernix_pretty_logging_test)
   add_test(NAME infernix_cuda_failure_log_test
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_cuda_failure_log.py"
             $<TARGET_FILE:infernix_pretty_logging_test>)
-  set_tests_properties(infernix_cuda_failure_log_test PROPERTIES TIMEOUT 60 LABELS "logging")
+  set_tests_properties(infernix_cuda_failure_log_test PROPERTIES TIMEOUT 60 LABELS "cpu;logging")
 endif()
 
 # Stable per-statistic console colouring (product/log_colour): family classification of the
 # operational line prefixes and clause-aware colouring of the pretty stats format.
-infernix_add_test(infernix_log_colour_test
+infernix_add_test(infernix_log_colour_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_log_colour.cpp")
 
-infernix_add_test(infernix_perplexity_evaluation_test
+infernix_add_test(infernix_perplexity_evaluation_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_perplexity_evaluation.cpp"
           ${PROJECT_SOURCE_DIR}/apps/perplexity/evaluation.cpp
   LIBRARIES infernix_core)
@@ -31,7 +31,7 @@ infernix_add_test(infernix_perplexity_evaluation_test
 target_include_directories(infernix_perplexity_evaluation_test PRIVATE
   ${PROJECT_SOURCE_DIR}/apps/perplexity)
 
-infernix_add_test(infernix_llama_kld_test
+infernix_add_test(infernix_llama_kld_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_llama_kld.cpp"
           ${PROJECT_SOURCE_DIR}/apps/certify/llama_kld.cpp
   LIBRARIES infernix_core infernix::json)
@@ -39,86 +39,86 @@ infernix_add_test(infernix_llama_kld_test
 target_include_directories(infernix_llama_kld_test PRIVATE
   ${PROJECT_SOURCE_DIR}/apps/certify)
 
-infernix_add_test(infernix_cli_options_test NEEDS_SOURCE_DIR
+infernix_add_test(infernix_cli_options_test CPU NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cli_options.cpp" ${PROJECT_SOURCE_DIR}/apps/cli/options.cpp
   LIBRARIES infernix_runtime_support infernix_product_config infernix_product_logging)
 
 target_include_directories(infernix_cli_options_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
 
-infernix_add_test(infernix_openai_schema_test
+infernix_add_test(infernix_openai_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_schema.cpp"
   LIBRARIES infernix_serve)
 
-infernix_add_test(infernix_openai_responses_test
+infernix_add_test(infernix_openai_responses_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_responses.cpp"
   LIBRARIES infernix_serve)
 
-infernix_add_test(infernix_openai_responses_store_test
+infernix_add_test(infernix_openai_responses_store_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_openai_responses_store.cpp"
   LIBRARIES infernix_serve)
 
-infernix_add_test(infernix_decide_schema_test
+infernix_add_test(infernix_decide_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decide_schema.cpp"
   LIBRARIES infernix_serve)
 
-infernix_add_test(infernix_score_schema_test
+infernix_add_test(infernix_score_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_score_schema.cpp"
   LIBRARIES infernix_serve)
 
-infernix_add_test(infernix_anthropic_schema_test
+infernix_add_test(infernix_anthropic_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_anthropic_schema.cpp"
   LIBRARIES infernix_serve)
 
 # Citations and PDF documents: chunking, the cite-tag parser at every split, rendering, history identity, the
 # response blocks, and PDFs through PDFium (skipped in a build without it).
-infernix_add_test(infernix_citations_test
+infernix_add_test(infernix_citations_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_citations.cpp"
   LIBRARIES infernix_serve infernix_media_pdf infernix_media_decode)
 
-infernix_add_test(infernix_tool_search_test
+infernix_add_test(infernix_tool_search_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tool_search.cpp"
   LIBRARIES infernix_serve)
 
-infernix_add_test(infernix_serve_options_test NEEDS_SOURCE_DIR
+infernix_add_test(infernix_serve_options_test CPU NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_options.cpp"
   LIBRARIES infernix_serve)
 
 # The cross-turn tool-loop guard (--tool-loop-guard): loop counting, back-off and the guarded request (CPU only).
-infernix_add_test(infernix_tool_loop_guard_test
+infernix_add_test(infernix_tool_loop_guard_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tool_loop_guard.cpp"
   LIBRARIES infernix_serve)
 
 # Inkling 2's launch options: refused by flag, never ignored; the callers' configurations start (CPU only).
-infernix_add_test(infernix_inkling2_options_test
+infernix_add_test(infernix_inkling2_options_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_options.cpp"
   LIBRARIES infernix_serve infernix_engine infernix_core)
 
-infernix_add_test(infernix_request_log_test
+infernix_add_test(infernix_request_log_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_request_log.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
-infernix_add_test(infernix_metrics_test
+infernix_add_test(infernix_metrics_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_metrics.cpp"
   LIBRARIES infernix_serve)
-infernix_add_test(infernix_metrics_contract_test
+infernix_add_test(infernix_metrics_contract_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_metrics_contract.cpp"
   LIBRARIES infernix_serve)
 
 # infernix-serve --plan's JSON (docs/serving.md, "Sizing a start without loading").
-infernix_add_test(infernix_plan_report_test
+infernix_add_test(infernix_plan_report_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_plan_report.cpp"
   LIBRARIES infernix_serve)
-infernix_add_test(infernix_prefix_miss_test
+infernix_add_test(infernix_prefix_miss_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prefix_miss.cpp"
   LIBRARIES infernix_serve)
-infernix_add_test(infernix_reasoning_store_test
+infernix_add_test(infernix_reasoning_store_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_reasoning_store.cpp"
   LIBRARIES infernix_serve)
-infernix_add_test(infernix_console_stats_test
+infernix_add_test(infernix_console_stats_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_console_stats.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
-infernix_add_test(infernix_launcher_test
+infernix_add_test(infernix_launcher_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher.cpp"
   LIBRARIES infernix_launcher)
 
@@ -126,7 +126,7 @@ infernix_add_test(infernix_launcher_test
 # server's option table and the form's option list; nothing is built or run).
 add_test(NAME infernix_launcher_option_coverage_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_option_coverage.py")
-set_tests_properties(infernix_launcher_option_coverage_test PROPERTIES TIMEOUT 60 LABELS "launcher")
+set_tests_properties(infernix_launcher_option_coverage_test PROPERTIES TIMEOUT 60 LABELS "cpu;launcher")
 
 # A stand-in infernix-serve for the launcher's watchdog and web UI checks (docs/launcher.md).
 add_executable(infernix_launcher_fake_serve "${CMAKE_CURRENT_LIST_DIR}/../launcher_fake_serve.cpp")
@@ -136,7 +136,7 @@ if(WIN32)
   target_link_libraries(infernix_launcher_fake_serve PRIVATE ws2_32)
 endif()
 
-infernix_add_test(infernix_stop_control_test
+infernix_add_test(infernix_stop_control_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_stop_control.cpp"
   LIBRARIES infernix_serve)
 # The whole server stopped (Ctrl+Break, SIGTERM) while a client streams: the stream ends with an error event,
@@ -145,75 +145,76 @@ if(TARGET infernix-serve)
   add_test(NAME infernix_serve_shutdown_real_test
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_serve_shutdown_real.py"
             $<TARGET_FILE:infernix-serve>)
+  set_property(TEST infernix_serve_shutdown_real_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_serve_shutdown_real_test PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900 LABELS "gpu;real")
 endif()
 
-infernix_add_test(infernix_http_error_handler_test
+infernix_add_test(infernix_http_error_handler_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"
   LIBRARIES infernix_serve)
 
-infernix_add_test(infernix_http_routes_test
+infernix_add_test(infernix_http_routes_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_routes.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # --restore-reasoning over loopback HTTP through the Chat Completions route: replies' reasoning is
 # remembered (aggregate and streamed), echoed answers and tool calls reach the backend with it only
 # under the option, and /metrics counts them either way.
-infernix_add_test(infernix_http_reasoning_restore_test
+infernix_add_test(infernix_http_reasoning_restore_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_reasoning_restore.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # A --causal-scoring server's routes over loopback HTTP: generation refused (generation_not_enabled), /v1/score
 # answered; a generation server refusing /v1/score (scoring_not_enabled).
-infernix_add_test(infernix_http_scoring_routes_test
+infernix_add_test(infernix_http_scoring_routes_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_scoring_routes.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # Streaming requests refused before their stream starts (queue answers, a context overflow), over
 # loopback HTTP against a refusing generation backend.
-infernix_add_test(infernix_http_stream_refusals_test
+infernix_add_test(infernix_http_stream_refusals_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_stream_refusals.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # How the streaming routes end a stream that fails or is cut (an API error, an exception, a refused event, terminal
 # output contradicting the stream, a cancelled generation), over loopback HTTP against a scripted backend.
-infernix_add_test(infernix_http_stream_failures_test
+infernix_add_test(infernix_http_stream_failures_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_stream_failures.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # The server-side tool loops (Anthropic tool search, Responses hosted tool_search) over loopback HTTP against a
 # scripted backend: every way a loop ends, and one streamed answer per API.
-infernix_add_test(infernix_http_server_tool_rounds_test
+infernix_add_test(infernix_http_server_tool_rounds_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_server_tool_rounds.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # --claude-code-usage-compat on a streamed Messages answer, over loopback HTTP through the real route:
 # the option reaches the streaming encoder, and only message_start's input_tokens differs from the
 # same server with the flag off.
-infernix_add_test(infernix_http_anthropic_usage_test
+infernix_add_test(infernix_http_anthropic_usage_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_anthropic_usage_compat.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # A streamed reply whose only token is an incomplete UTF-8 character, over loopback HTTP on every
 # streaming API: its U+FFFD (or no text) and the output limit's terminal events, and the stream ends.
-infernix_add_test(infernix_http_stream_lone_token_test
+infernix_add_test(infernix_http_stream_lone_token_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_stream_lone_token.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # YH-01: a client that stops reading a stream for 7 s (past cpp-httplib's 5 s default write timeout)
 # keeps it: every delta, the finish and [DONE] arrive once it reads again (one 7 s pause).
-infernix_add_test(infernix_http_stream_stall_test
+infernix_add_test(infernix_http_stream_stall_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_stream_stall.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 set_tests_properties(infernix_http_stream_stall_test PROPERTIES TIMEOUT 60)
 
 # Audit 2026-11-17 SV-07: non-streamed answers of a cancelled generation over loopback HTTP: Anthropic 499
 # request_cancelled, a cancelled Response answered but not stored, Chat's cut answer.
-infernix_add_test(infernix_http_cancelled_answer_test
+infernix_add_test(infernix_http_cancelled_answer_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_cancelled_answer.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
-infernix_add_test(infernix_http_transport_test
+infernix_add_test(infernix_http_transport_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_transport.cpp"
   LIBRARIES infernix_serve)

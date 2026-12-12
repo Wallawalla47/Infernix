@@ -111,15 +111,15 @@ void record_ngram_tree_row(RequestControl& request, std::int32_t branch, std::in
     if (branch <= 0 && static_cast<std::uint32_t>(accepted) == main_depth && copy > main_depth) {
         const double p = stats.ngram_drafted_tokens >= 64
                              ? static_cast<double>(stats.ngram_accepted_tokens) / static_cast<double>(stats.ngram_drafted_tokens)
-                             : kNgramTreeCopyAcceptancePrior;
+                             : runtime::speculative::kNgramTreeCopyAcceptancePrior;
         double reach = 1.0;
         for (std::uint32_t k = main_depth; k < copy; ++k) {
             reach *= p;
             chain += reach;
         }
     }
-    request.ngram_tree_gain = (1.0 - kNgramTreeGainWeight) * request.ngram_tree_gain +
-                              kNgramTreeGainWeight * static_cast<double>(accepted + 1) / chain;
+    request.ngram_tree_gain = (1.0 - runtime::speculative::kNgramTreeGainWeight) * request.ngram_tree_gain +
+                              runtime::speculative::kNgramTreeGainWeight * static_cast<double>(accepted + 1) / chain;
     if (branch <= 0) { return; }
     stats.ngram_tree_side_rounds += 1;
     stats.ngram_tree_side_accepted_tokens += static_cast<std::uint64_t>(accepted - branch + 1);
@@ -129,7 +129,7 @@ void record_ngram_tree_row(RequestControl& request, std::int32_t branch, std::in
 // alone, else every kNgramTreeProbeInterval-th eligible round (so a text whose sources start to differ is seen).
 bool ngram_tree_wanted(RequestControl& request) {
     if (request.ngram_tree_gain >= 1.0) { return true; }
-    return ++request.ngram_tree_skipped % kNgramTreeProbeInterval == 0;
+    return ++request.ngram_tree_skipped % runtime::speculative::kNgramTreeProbeInterval == 0;
 }
 
 // The sparse acceptance's proposal of a deterministic draft (sampled-mtp-drafts verifying an
@@ -152,15 +152,15 @@ void one_hot_proposal(TokenId draft, std::span<TokenId> candidates, std::span<fl
 // `trees`, unless its request's tree rounds have not gained over its copies (ngram_tree_wanted). True when a row has
 // one.
 bool choose_ngram_trees(ProgramImpl& program, std::span<const std::uint32_t> lanes,
-                        std::span<const runtime::RoundBudget> budgets, std::span<const NgramProposer::Match> matches,
-                        std::array<NgramTree, kMaximumConcurrency>& trees) {
+                        std::span<const runtime::RoundBudget> budgets, std::span<const runtime::speculative::NgramProposer::Match> matches,
+                        std::array<runtime::speculative::NgramTree, kMaximumConcurrency>& trees) {
     bool any = false;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         if (matches[row].tokens.empty()) { continue; }
-        const NgramTreeLimits limits =
+        const runtime::speculative::NgramTreeLimits limits =
             program.ngram_tree_limits(program.active_sequence(lanes[row]).execution_frontier, budgets[row]);
         if (limits.depth == 0 || limits.nodes < limits.depth + 2U) { continue; }
-        NgramTree tree = program.ngram_tree(lanes[row], matches[row], limits);
+        runtime::speculative::NgramTree tree = program.ngram_tree(lanes[row], matches[row], limits);
         // A request whose tree rounds have not gained over its copies verifies them as chains (probing now and then).
         if (tree.tree() && !ngram_tree_wanted(program.requests[lanes[row]])) { continue; }
         if (tree.tree()) {
@@ -224,7 +224,7 @@ bool count_speculative_round(SpeculativeStats& stats, std::uint32_t drafted, std
 }
 
 // A copy row's round in its request's n-gram counters, and in the archive's when its copy came from the archive.
-void count_ngram_round(SpeculativeStats& stats, const NgramProposer::Match& match, std::uint32_t drafted,
+void count_ngram_round(SpeculativeStats& stats, const runtime::speculative::NgramProposer::Match& match, std::uint32_t drafted,
                        std::int32_t accepted) {
     if (match.tokens.empty()) { return; }
     stats.ngram_rounds += 1;
@@ -610,10 +610,10 @@ void ProgramImpl::end_offloaded_round(std::span<const std::uint32_t> lanes, std:
                        std::span<const std::uint8_t>(live.data(), lanes.size() * width), parameters.model.info().name);
 }
 
-std::vector<NgramProposer::Match>
+std::vector<runtime::speculative::NgramProposer::Match>
 ProgramImpl::propose_ngram(std::span<const std::uint32_t> lanes,
                            std::span<const runtime::RoundBudget> budgets) {
-    std::vector<NgramProposer::Match> matches(lanes.size());
+    std::vector<runtime::speculative::NgramProposer::Match> matches(lanes.size());
     if (ngram_draft_window == 0) { return matches; }
     if (budgets.size() != lanes.size()) {
         throw std::invalid_argument("ngram budget count does not match lane count");
@@ -636,7 +636,7 @@ std::uint32_t ProgramImpl::ngram_copy_floor(std::uint32_t batch_rows) const noex
     return neural_draft_window;
 }
 
-NgramTreeLimits ProgramImpl::ngram_tree_limits(std::uint32_t frontier,
+runtime::speculative::NgramTreeLimits ProgramImpl::ngram_tree_limits(std::uint32_t frontier,
                                                const runtime::RoundBudget& budget) const noexcept {
     // Columns F..F+nodes-1 of the context, and at most the drafts the budget leaves past the bonus.
     const std::uint32_t room  = frontier < capacity ? capacity - frontier : 0U;
@@ -647,20 +647,20 @@ NgramTreeLimits ProgramImpl::ngram_tree_limits(std::uint32_t frontier,
     return {.depth = depth, .nodes = nodes, .paths = draft_tree_paths};
 }
 
-NgramTree ProgramImpl::ngram_tree(std::uint32_t lane, const NgramProposer::Match& main,
-                                  NgramTreeLimits limits) const {
+runtime::speculative::NgramTree ProgramImpl::ngram_tree(std::uint32_t lane, const runtime::speculative::NgramProposer::Match& main,
+                                  runtime::speculative::NgramTreeLimits limits) const {
     const RequestControl& request = requests[lane];
     if (!request.ngram || main.tokens.empty() || limits.depth == 0) { return {}; }
     const auto& ledger = active_sequence(lane).ledger;
     const auto history =
-        std::span<const TokenId>(ledger).last(std::min(kNgramMatchHistoryTokens, ledger.size()));
+        std::span<const TokenId>(ledger).last(std::min(runtime::speculative::kNgramMatchHistoryTokens, ledger.size()));
     // The round's copy is the main chain (it may come from the archive); the request's own index gives
     // the other sources, best first, each to the tree's depth.
-    std::vector<NgramProposer::Match> candidates{main};
+    std::vector<runtime::speculative::NgramProposer::Match> candidates{main};
     for (auto& other : request.ngram->propose_candidates(history, limits.depth, ngram_min_match, 2U * limits.paths)) {
         candidates.push_back(std::move(other));
     }
-    return build_ngram_tree(candidates, limits,
+    return runtime::speculative::build_ngram_tree(candidates, limits,
                             static_cast<std::int32_t>(parameters.model.resources().public_token_count));
 }
 
@@ -673,7 +673,7 @@ void ProgramImpl::take_ngram_index(RequestControl& request, const RequestBasePla
     request.ngram_snapshot = base.prompt->ngram_snapshot;
 }
 
-NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
+runtime::speculative::NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
                                                     const runtime::RoundBudget& budget,
                                                     std::uint32_t neural_drafts,
                                                     std::uint32_t window) {
@@ -695,8 +695,8 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
         request.ngram->append(ledger[request.ngram_indexed++]);
     }
     const auto history =
-        std::span<const TokenId>(ledger).last(std::min(kNgramMatchHistoryTokens, ledger.size()));
-    NgramProposer::Match match;
+        std::span<const TokenId>(ledger).last(std::min(runtime::speculative::kNgramMatchHistoryTokens, ledger.size()));
+    runtime::speculative::NgramProposer::Match match;
     if (request.ngram_snapshot && request.ngram_copy_source != 0 &&
         ledger.size() >= request.ngram_copy_ledger) {
         const auto offset = request.ngram_copy_offset + ledger.size() - request.ngram_copy_ledger;
@@ -710,7 +710,7 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
         match = request.ngram->propose(history, maximum + 2U, ngram_min_match);
         // Equal candidates keep the live source; a maximal match cannot be improved.
         if (request.ngram_snapshot &&
-            !NgramProposer::maximal(match, history.size(), maximum + 2U)) {
+            !runtime::speculative::NgramProposer::maximal(match, history.size(), maximum + 2U)) {
             auto retained = request.ngram_snapshot->propose(history, maximum + 2U, ngram_min_match);
             if (retained.matched > match.matched ||
                 (retained.matched == match.matched &&
@@ -719,7 +719,7 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
             }
         }
     }
-    match = NgramProposer::finish_round(std::move(match), maximum, neural_drafts);
+    match = runtime::speculative::NgramProposer::finish_round(std::move(match), maximum, neural_drafts);
     // A cursor is only a candidate. Next round rechecks it against committed ledger
     // tokens, including correction/bonus/control tokens, before skipping lookup.
     request.ngram_copy_source = !match.tokens.empty() && match.archived ? match.source : 0;
@@ -772,7 +772,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
     const bool tree_eligible = mtp_tree_rounds && !fixed_width && !any_ngram && !constrained;
     // N-gram trees: as for DFlash, a copy round in which some row's copy sources continue differently
     // verifies at the n-gram tree width, that row its sources' tree and every other row its chain.
-    std::array<NgramTree, kMaximumConcurrency> ngram_trees{};
+    std::array<runtime::speculative::NgramTree, kMaximumConcurrency> ngram_trees{};
     const bool ngram_tree_round = ngram_tree_nodes != 0 && any_ngram && !fixed_width && !constrained &&
                                   choose_ngram_trees(*this, lanes, budgets, matches, ngram_trees);
     std::uint32_t tree_nodes =
@@ -941,7 +941,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             const bool tree_row = tree_round && chain_extent == neural_draft_window &&
                                   sequence.mtp_draft_proposals && capacity - frontier - 1U >= verify_drafts;
             const std::uint32_t extent = tree_row ? verify_drafts : chain_extent;
-            const NgramTree& ngram     = ngram_trees[row];
+            const runtime::speculative::NgramTree& ngram     = ngram_trees[row];
             if (mtp_confidence) { mtp_confidence_round.columns += extent; }
             mtp_host_ingress->anchors[row]        = sequence.ledger.back();
             mtp_host_ingress->base_frontiers[row] = checked_i32(frontier, "MTP batch frontier");
@@ -958,9 +958,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             if (ngram_tree_round) {
                 // The row's tree row and masks, and each column's law: a tree's parents' laws, a chain's
                 // drafts' own (an MTP draft's sampled proposal, else the one-hot law of a deterministic draft).
-                const ops::SpeculativeTreeRow tree = ngram.tree() ? ngram.row : ngram_chain_row(extent);
+                const ops::SpeculativeTreeRow tree = ngram.tree() ? ngram.row : runtime::speculative::ngram_chain_row(extent);
                 mtp_host_ingress->ngram_tree_rows[row] = tree;
-                write_ngram_tree_masks(tree, width,
+                runtime::speculative::write_ngram_tree_masks(tree, width,
                                        std::span<std::uint32_t>(mtp_host_ingress->ngram_tree_masks)
                                            .subspan(row * width, width));
                 for (std::uint32_t j = 0; j < verify_drafts; ++j) {
@@ -1240,7 +1240,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
     // N-gram trees: a copy round in which some row's copy sources continue differently within the
     // tree's depth verifies at the n-gram tree width, that row its sources' tree and every other row its
     // chain (a copy within the width, or the neural proposal). Grammar masks follow one chain.
-    std::array<NgramTree, kMaximumConcurrency> ngram_trees{};
+    std::array<runtime::speculative::NgramTree, kMaximumConcurrency> ngram_trees{};
     const bool ngram_tree_round = ngram_tree_nodes != 0 && any_ngram && !fixed_width && !constrained &&
                                   choose_ngram_trees(*this, lanes, budgets, matches, ngram_trees);
     // (Choosing an automatic round's width after its proposal, from its own draft probabilities,
@@ -1297,7 +1297,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         dflash_host_ingress->copy_rows[row] = any_ngram && !matches[row].tokens.empty() ? 1 : 0;
     }
     for (std::size_t row = 0; any_ngram && row < lanes.size(); ++row) {
-        const NgramTree& tree = ngram_trees[row];
+        const runtime::speculative::NgramTree& tree = ngram_trees[row];
         if (tree.tree()) {
             // A tree row's columns 1..nodes-1: their drafts and their parents' laws.
             constexpr std::uint32_t slots = ops::kSparseSpeculativeCandidates;
@@ -1411,9 +1411,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             const bool tree_row = (tree_round && extent == verify_drafts) || ngram_trees[row].tree();
             if (ngram_tree_round) {
                 const ops::SpeculativeTreeRow tree =
-                    ngram_trees[row].tree() ? ngram_trees[row].row : ngram_chain_row(extent);
+                    ngram_trees[row].tree() ? ngram_trees[row].row : runtime::speculative::ngram_chain_row(extent);
                 dflash_host_ingress->ngram_tree_rows[row] = tree;
-                write_ngram_tree_masks(tree, width,
+                runtime::speculative::write_ngram_tree_masks(tree, width,
                                  std::span<std::uint32_t>(dflash_host_ingress->ngram_tree_masks)
                                      .subspan(row * width, width));
             }

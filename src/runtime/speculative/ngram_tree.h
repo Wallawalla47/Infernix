@@ -2,7 +2,7 @@
 
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_tree.h"
-#include "models/qwen3_5/ngram.h"
+#include "runtime/speculative/ngram.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace infernix::models::qwen3_5::detail {
+namespace infernix::runtime::speculative {
 
 // A request's n-gram tree rounds (decode.cpp): their tokens over their copies' alone, learned with weight
 // kNgramTreeGainWeight from kNgramTreeGainPrior; below 1 the request verifies its copies as chains, and a tree
@@ -243,4 +243,4 @@ inline void write_ngram_tree_masks(const ops::SpeculativeTreeRow& row, std::uint
     }
 }
 
-} // namespace infernix::models::qwen3_5::detail
+} // namespace infernix::runtime::speculative

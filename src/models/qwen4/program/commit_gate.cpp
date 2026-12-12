@@ -1,0 +1,108 @@
+// The commit gate (verification rounds): ProgramImpl's members declared in program_impl.h.
+
+#include "models/qwen4/program/program_impl.h"
+
+namespace infernix::models::qwen4::detail {
+
+void ProgramImpl::read_behind_gate(Lane& lane, std::uint32_t word, std::size_t bytes, const std::function<void()>& read) {
+    GateRelease release_gate{this, word, bytes};
+    device_.flush();
+    const NgramVolume::Counters before = volume_.counters();
+    read();
+    const NgramVolume::Counters& after = volume_.counters();
+    release_gate.owner = nullptr;
+    publish_pinned_word(gate_ready(), word);
+    ++lane.gate.rounds;
+    lane.gate.reads += after.reads - before.reads;
+    lane.gate.read_ns += after.read_ns - before.read_ns;
+    if (after.read_ns - before.read_ns > kSlowGatedReadNs) {
+        diagnostic("n-gram rows behind the gate took " + std::to_string((after.read_ns - before.read_ns) / 1000000) +
+                       " ms (the GPU waited at layer 1)",
+                   DiagnosticLevel::Warning);
+    }
+}
+
+void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
+             const execution::MtpChunk* chunk, const execution::VisionInput* vision,
+             bool streamed, const execution::NgramRowGate* gate) {
+    const cudaStream_t s = device_.stream;
+    // Read by the SMs, so it never queues on the copy engine behind expert promotions (W7).
+    if (gate != nullptr) {
+        upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
+        upload_pinned(static_cast<std::byte*>(io_device_.p) + io_layout_.mtp_ids, host_io() + io_layout_.mtp_ids,
+                      io_layout_.bytes - io_layout_.mtp_ids, s);
+    } else {
+        upload_pinned(io_device_.p, io_host_.data(), io_layout_.bytes, s);
+    }
+    if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this call
+    settle_round(); // a deferred update precedes the next forward
+    residency_->before_round(s);
+    // Declared first, so it outlives the stream's end and the route download; built after the stream begins.
+    std::optional<WideWork> wide;
+    // A call the CPU can share (design §19.3.12) gates the stream on each layer's routing.
+    StreamSpan span(*this, streamed, streamed && split_policy_ && batch * width <= split_columns());
+    // Its fallback allocation can fail the call (RecoverableExecutionError). The plan reads the split flag.
+    wide.emplace(*this, batch * width, testing::WideSite::Call,
+                 batch * width > plan_.static_columns ? planned_call(batch * width, chunk) : 0);
+    forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed);
+    if (dflash2_) { dflash2_call_context(batch, width); }
+    span.end();
+    residency_->enqueue_route_download(s, batch * width);
+}
+
+bool ProgramImpl::gather_beside(const std::vector<std::int32_t>& history, std::int32_t begin, std::int32_t width) {
+    const Weight& table = parameters_.token_embedding;
+    if (embed_rows_.bytes == 0 || walk_.active || prompt_call_done_.ready() || table.qtype != QType::BF16_P12 ||
+        table.layout != QuantLayout::P12Rows || width <= 0 ||
+        4ULL * static_cast<std::size_t>(width) > embed_ids_host_.size() ||
+        2ULL * c_.hidden_size * static_cast<std::size_t>(width) > embed_rows_.bytes) {
+        return false;
+    }
+    const std::int32_t* ids = history.data() + begin;
+    for (std::int32_t i = 0; i < width; ++i) {
+        if (ids[i] < 0 || static_cast<std::int64_t>(ids[i]) >= static_cast<std::int64_t>(table.n)) { return false; }
+    }
+    embed_ready_.synchronize(); // the previous gather has read its ids (long done: it ran beside a call)
+    std::memcpy(embed_ids_host_.data(), ids, 4ULL * static_cast<std::size_t>(width));
+    embed_free_.wait(overlap_.embed_stream); // the call that took the previous rows has read them
+    const Tensor ids_view(embed_ids_host_.data(), DType::I32, {width});
+    Tensor rows(embed_rows_.p, DType::BF16, {dim(c_.hidden_size), width});
+    ops::embedding_beside(ids_view, table, rows, overlap_.embed_stream, kEmbedBesideCtas);
+    embed_ready_.record(overlap_.embed_stream);
+    return true;
+}
+
+void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t width, const execution::MtpChunk* chunk,
+                         const execution::VisionInput* vision, bool streamed, std::byte* rows,
+                         CudaCompletionEvent* done) {
+    const std::uint32_t word = next_gate_word();
+    const execution::NgramRowGate gate{
+        .pinned_rows = rows,
+        .ready       = gate_ready(),
+        .expected    = reinterpret_cast<const std::uint32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.gate)};
+    std::exception_ptr failed;
+    std::thread reader([&, word] {
+        try {
+            const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
+                                               static_cast<std::uint64_t>(width));
+            ngram_window(lane.history, begin, width);
+            read_ngram_to(lane, width, rows);
+        } catch (...) {
+            failed = std::current_exception();
+            std::memset(rows, 0, io_prefix(width) - io_layout_.ngram);
+        }
+        publish_pinned_word(gate_ready(), word);
+    });
+    try {
+        run(1, width, 1, chunk, vision, streamed, &gate);
+    } catch (...) {
+        reader.join();
+        if (done != nullptr) { done->record(device_.stream); }
+        throw;
+    }
+    reader.join();
+    if (done != nullptr) { done->record(device_.stream); }
+    if (failed) { std::rethrow_exception(failed); }
+}
+
+} // namespace infernix::models::qwen4::detail

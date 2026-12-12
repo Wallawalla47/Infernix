@@ -219,6 +219,7 @@ infernix_add_family_op_test(infernix_lossless_cr_math_test FAMILY lossless NO_TE
 add_test(NAME infernix_lossless_cr_math_test
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_LIST_DIR}/lossless_cr_oracle.py
           $<TARGET_FILE:infernix_ops_lossless_test> lossless_cr_math ${CMAKE_CURRENT_BINARY_DIR}/oracle-cache)
+set_property(TEST infernix_lossless_cr_math_test APPEND PROPERTY LABELS gpu)
 # Its elementwise and row operations (norms, gates, the GDN convolution) against an exact oracle that
 # follows docs/maintainer/lossless-route.md §2 step by step.
 infernix_add_family_op_test(infernix_lossless_ops_test FAMILY lossless NO_TEST
@@ -227,6 +228,7 @@ infernix_add_family_op_test(infernix_lossless_ops_test FAMILY lossless NO_TEST
 add_test(NAME infernix_lossless_ops_test
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_LIST_DIR}/lossless_ops_oracle.py
           $<TARGET_FILE:infernix_ops_lossless_test> lossless_ops ${CMAKE_CURRENT_BINARY_DIR}/oracle-cache)
+set_property(TEST infernix_lossless_ops_test APPEND PROPERTY LABELS gpu)
 # Inkling 2's operations (norms, mixes, message gates, clips, convolutions, eager attention probabilities, the router,
 # the experts' quantizers, SwiGLU and combine, the softcap) against an exact oracle following lossless-route.md §2b.
 infernix_add_family_op_test(infernix_lossless_inkling2_test FAMILY lossless NO_TEST
@@ -235,6 +237,7 @@ infernix_add_family_op_test(infernix_lossless_inkling2_test FAMILY lossless NO_T
 add_test(NAME infernix_lossless_inkling2_test
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_LIST_DIR}/lossless_inkling2_oracle.py
           $<TARGET_FILE:infernix_ops_lossless_test> lossless_inkling2 ${CMAKE_CURRENT_BINARY_DIR}/oracle-cache)
+set_property(TEST infernix_lossless_inkling2_test APPEND PROPERTY LABELS gpu)
 # The design reference's KV storage: the production append's planes and window rows, byte for byte.
 infernix_add_family_op_test(infernix_lossless_kv_encode_test FAMILY lossless
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lossless_kv_encode.cu"
@@ -286,12 +289,14 @@ infernix_add_family_op_test(infernix_softmax_attention_test FAMILY attention
 foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
   add_test(NAME infernix_softmax_attention_${kv_dtype}_test
     COMMAND ${infernix_softmax_attention_test_COMMAND} --kv-dtype ${kv_dtype})
+  set_property(TEST infernix_softmax_attention_${kv_dtype}_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_softmax_attention_${kv_dtype}_test PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 
 # Beyond the native 262,144 visible keys that --rope-yarn-factor opens (up to 1,048,576).
 add_test(NAME infernix_softmax_attention_extended_test
   COMMAND ${infernix_softmax_attention_test_COMMAND} --extended)
+set_property(TEST infernix_softmax_attention_extended_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_softmax_attention_extended_test PROPERTIES SKIP_RETURN_CODE 77)
 
 infernix_add_family_op_test(infernix_sliding_window_attention_test FAMILY attention
@@ -328,9 +333,11 @@ set_tests_properties(infernix_context_kv_materialize_test PROPERTIES RUN_SERIAL 
 
 add_test(NAME infernix_kv_cache_append_nvfp4_test
   COMMAND ${infernix_kv_cache_append_test_COMMAND} --nvfp4-only)
+set_property(TEST infernix_kv_cache_append_nvfp4_test APPEND PROPERTY LABELS gpu)
 
 add_test(NAME infernix_kv_cache_append_k8v4_test
   COMMAND ${infernix_kv_cache_append_test_COMMAND} --k8v4-only)
+set_property(TEST infernix_kv_cache_append_k8v4_test APPEND PROPERTY LABELS gpu)
 
 set_tests_properties(
   infernix_kv_cache_append_nvfp4_test
@@ -366,6 +373,7 @@ infernix_add_family_op_test(infernix_gumbel_speculation_test FAMILY sampling
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_speculative_tree_test PROPERTIES TIMEOUT 600)
 add_test(NAME infernix_speculative_tree_fp32_test COMMAND ${infernix_speculative_tree_test_COMMAND} --fp32-logits)
+set_property(TEST infernix_speculative_tree_fp32_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_speculative_tree_fp32_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 infernix_add_family_op_test(infernix_attn_input_proj_test FAMILY projection
@@ -433,6 +441,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/linear_swiglu/tests.cmake")
 foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
   add_test(NAME infernix_softmax_attention_wide_${kv_dtype}_test
     COMMAND ${infernix_softmax_attention_test_COMMAND} --wide-only --kv-dtype ${kv_dtype})
+  set_property(TEST infernix_softmax_attention_wide_${kv_dtype}_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_softmax_attention_wide_${kv_dtype}_test
     PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 endforeach()
@@ -465,11 +474,13 @@ set_tests_properties(${infernix_attention_first} PROPERTIES COST 1000)
 
 add_test(NAME infernix_sparse_moe_wide_test
   COMMAND ${infernix_sparse_moe_test_COMMAND} --wide-only)
+set_property(TEST infernix_sparse_moe_wide_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_sparse_moe_wide_test
   PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)
 # Routes over every expert (the token-oriented prefill route) and every job-tile residue, per-token inputs.
 add_test(NAME infernix_sparse_moe_routed_test
   COMMAND ${infernix_sparse_moe_test_COMMAND} --routed-only)
+set_property(TEST infernix_sparse_moe_routed_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_sparse_moe_routed_test
   PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 RUN_SERIAL TRUE)
 
@@ -477,12 +488,14 @@ foreach(mode IN ITEMS ngram-only onehot-distribution mtp-onehot mtp-distribution
   string(REPLACE "-" "_" test_suffix "${mode}")
   add_test(NAME infernix_speculative_${test_suffix}_test
     COMMAND ${infernix_speculative_round_test_COMMAND} --${mode})
+  set_property(TEST infernix_speculative_${test_suffix}_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_speculative_${test_suffix}_test
     PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 endforeach()
 set_tests_properties(infernix_speculative_wide_accept_test PROPERTIES TIMEOUT 600)
 # The acceptance suites on FP32 verification logits (every vocabulary head writes FP32).
 add_test(NAME infernix_speculative_round_fp32_test COMMAND ${infernix_speculative_round_test_COMMAND} --fp32-logits)
+set_property(TEST infernix_speculative_round_fp32_test APPEND PROPERTY LABELS gpu)
 # Thousands of small synchronous launches, which wait behind other tests' kernels at every synchronization: past 900 s
 # beside the suite's GPU-heavy tests on 2026-10-27 (-j 8, when the attention entries still ran six at a time), so it
 # ran alone; its BF16 twin (infernix_speculative_round_test, the same suites) takes 111-143 s beside them at -j 8
@@ -492,6 +505,7 @@ foreach(mode IN ITEMS ngram-only mtp-onehot onehot-distribution mtp-distribution
   string(REPLACE "-" "_" test_suffix "${mode}")
   add_test(NAME infernix_speculative_${test_suffix}_fp32_test
     COMMAND ${infernix_speculative_round_test_COMMAND} --fp32-logits --${mode})
+  set_property(TEST infernix_speculative_${test_suffix}_fp32_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_speculative_${test_suffix}_fp32_test
     PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 endforeach()
@@ -505,12 +519,14 @@ foreach(width 33 48 64)
   foreach(layers 48 30)
     add_test(NAME infernix_gdn_replay_fold_wide_w${width}_l${layers}_test
       COMMAND ${infernix_gdn_replay_fold_test_COMMAND} --wide-only --width ${width} --layers ${layers})
+    set_property(TEST infernix_gdn_replay_fold_wide_w${width}_l${layers}_test APPEND PROPERTY LABELS gpu)
     set_tests_properties(infernix_gdn_replay_fold_wide_w${width}_l${layers}_test
       PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endforeach()
 endforeach()
 add_test(NAME infernix_gdn_replay_fold_wide_batched_test
   COMMAND ${infernix_gdn_replay_fold_test_COMMAND} --wide-only --batched)
+set_property(TEST infernix_gdn_replay_fold_wide_batched_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_gdn_replay_fold_wide_batched_test
   PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)
 
@@ -600,6 +616,7 @@ infernix_add_family_op_test(infernix_qsa_test FAMILY attention NO_TEST
   LIBRARIES infernix_ops)
 foreach(part index bf16 bf16p int8 fp8 nvfp4 k8v4 vq2 k4v2)
   add_test(NAME infernix_qsa_${part}_test COMMAND ${infernix_qsa_test_COMMAND} --part ${part})
+  set_property(TEST infernix_qsa_${part}_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_qsa_${part}_test PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 
@@ -629,6 +646,7 @@ set_tests_properties(infernix_offloaded_moe_wide_test PROPERTIES TIMEOUT 900)
 # beside other GPU tests the same call's time ranged 40-75 ms and the check failed five times
 # (2026-10-22), so they run alone; the rest of the layer test runs beside other tests.
 add_test(NAME infernix_offloaded_moe_layer_idle_test COMMAND ${infernix_offloaded_moe_layer_test_COMMAND} --idle-only)
+set_property(TEST infernix_offloaded_moe_layer_idle_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_offloaded_moe_layer_idle_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
 # LoRA (include/infernix/ops/lora.h): the MMA element assumption the canonical arithmetic rests on; the shrink against

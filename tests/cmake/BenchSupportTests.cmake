@@ -1,4 +1,4 @@
-infernix_add_test(infernix_bench_support_test
+infernix_add_test(infernix_bench_support_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_infernix_bench_support.cpp"
           ${PROJECT_SOURCE_DIR}/bench/inference/infernix_bench_support.cpp
   NEEDS_SOURCE_DIR
@@ -19,3 +19,4 @@ target_include_directories(infernix_context_cost_measure_test PRIVATE
   ${PROJECT_SOURCE_DIR}/bench/context_cost)
 
 add_test(NAME infernix_context_cost_measure_test COMMAND infernix_context_cost_measure_test)
+set_property(TEST infernix_context_cost_measure_test APPEND PROPERTY LABELS cpu)

@@ -59,7 +59,11 @@ every registered entry after all registrations: an entry whose name contains `_r
 real artifact and holds most of the device and its pinned host memory) gets `RUN_SERIAL`, the
 `gpu;real` labels and skip code 77, and every entry without its own `TIMEOUT` gets one (900 s, or
 3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run.
-`ctest -LE real` runs everything else. The real-artifact tests of a model family may link into one
+`ctest -LE real` runs everything else. Every entry is labelled `cpu` or `gpu` (`infernix_add_test`'s
+required `CPU` / `GPU`; an entry added with `add_test` appends its label, and the op families' entries are
+`gpu`), and configuring fails on an entry with neither: `ctest -L cpu` (or `-LE gpu`) runs only entries that need no
+CUDA device. An entry is `cpu` only when it passes with no device visible
+(`CUDA_VISIBLE_DEVICES=-1`) and touches none. The real-artifact tests of a model family may link into one
 executable, `infernix_<family>_real_cases` (`tests/real_family.h`; the Flash-Next and Qwen3.5 tests do), which runs
 one case or several in order in one process (`infernix_qwen4_real_cases prefix_cache + resume_cold mtp`;
 `--list` names the cases). Each case keeps its entry under its

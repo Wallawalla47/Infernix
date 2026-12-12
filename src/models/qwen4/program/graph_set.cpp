@@ -206,5 +206,201 @@ void ProgramImpl::capture_graph_set() {
     diagnostic(line, DiagnosticLevel::Debug);
 }
 
+void ProgramImpl::commit_body(std::int32_t batch, std::int32_t W, std::span<const ops::GdnReplayFoldRow> rows) {
+    const cudaStream_t s = device_.stream;
+    auto* io             = static_cast<std::byte*>(io_device_.p);
+    // A graphed commit takes the counts behind the commit gate (CommitGate); an eager one has them uploaded.
+    if (rows.empty()) {
+        upload_pinned_when(spec_device(spec_layout_.commit), spec_host(spec_layout_.commit), (4ULL * batch + 15) / 16 * 16,
+                           commit_gate_ready(), reinterpret_cast<const std::uint32_t*>(spec_device(spec_layout_.gate)),
+                           nullptr, nullptr,
+                           DeviceFault{.word  = static_cast<std::uint32_t*>(device_error_.data()),
+                                       .value = execution::kErrorCommitGateTimeout},
+                           s);
+    }
+    const Tensor commit_columns(spec_device(spec_layout_.commit), DType::I32, {batch});
+    const Tensor slots(io + io_layout_.slots, DType::I32, {batch});
+    const Tensor positions(io + io_layout_.positions, DType::I32, {W, batch});
+    const auto layers = dim(c_.attention_layers);
+    Tensor tails(tails_backing_.p, DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), layers});
+    Tensor ple_states(ple_backing_.p, DType::BF16, {width_, span_, dim(options_.max_concurrency)});
+    if (rows.empty()) {
+        fold(W).execute_device(slots, commit_columns, batch, s);
+    } else {
+        fold(W).execute(rows, s);
+    }
+    ops::qsa_commit_tails(Tensor(qsa_records_.p, DType::BF16, {di_, W, batch, layers}), positions, commit_columns,
+                          tails, slots, execution::qsa_geometry(c_), s);
+    ops::ple_conv_commit(Tensor(ple_records_.p, DType::BF16, {width_, W, batch}), commit_columns, ple_states, slots, s);
+    if (rows.empty() && dflash2_ && !mtp_) { drafter_->materialize(dflash2_context_call(batch, W)); }
+}
+
+void ProgramImpl::mtp_catch_body(std::int32_t batch, std::int32_t W) {
+    const cudaStream_t s = device_.stream;
+    auto* io             = static_cast<std::byte*>(io_device_.p);
+    const Tensor positions(io + io_layout_.positions, DType::I32, {W * batch});
+    const Tensor slots(io + io_layout_.slots, DType::I32, {batch});
+    forward_->run_mtp({.residuals        = Tensor(mtp_residuals_.p, DType::BF16, {width_, W * batch}),
+                       .ids              = Tensor(mtp_device(mtp_io_.up_ids), DType::I32, {W * batch}),
+                       .positions        = positions,
+                       .rope_positions   = Tensor(io + io_layout_.rope, DType::I32, {W * batch, 3}),
+                       .block_start_rope = Tensor(io + io_layout_.block_rope, DType::I32, {batch, 3}),
+                       .slots            = slots,
+                       .table_rows       = Tensor(io + io_layout_.rows, DType::I32, {batch}),
+                       .batch            = batch,
+                       .width            = W,
+                       .kv_only          = true,
+                       .key_records      = Tensor(mtp_records_.p, DType::BF16, {di_, W, batch})});
+    Tensor tails(static_cast<std::byte*>(tails_backing_.p) +
+                     static_cast<std::size_t>(c_.attention_layers) * di_ * (r_ - 1) * options_.max_concurrency * 2,
+                 DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), 1});
+    ops::qsa_commit_tails(Tensor(mtp_records_.p, DType::BF16, {di_, W, batch, 1}), positions.view({W, batch}),
+                          Tensor(spec_device(spec_layout_.commit), DType::I32, {batch}), tails, slots,
+                          execution::qsa_geometry(c_), s);
+}
+
+void ProgramImpl::prepare_graph(DecodeGraph& graph, const std::function<void()>& capture) {
+    const cudaStream_t s = device_.stream;
+    // A captured body bakes in whatever it reads by address: the arena *work_ points at and
+    // the per-layer waits forward_call consumes. Neither may be a call's temporary.
+    if (wide_active_ || !next_waits_[0].empty() || !next_waits_[1].empty()) {
+        throw std::logic_error("Qwen4: a graph capture inside a wide call or with pending layer waits");
+    }
+    const std::size_t free_before = trace_ ? trace_free() : 0;
+    capture();
+    graph.executable.instantiate(graph.definition);
+    if (graph_set_.capturing) {
+        graph.executable.upload(s);
+        ++graph_set_.captured;
+    } else {
+        graph.executable.launch(s);
+        round_captured_ = true; // the cycle that holds it is not a round's (observe_round)
+        if (graph_set_.at_startup) {
+            diagnostic("CUDA graph " + graph_label(graph) +
+                           " captured at its first use: the startup capture did not "
+                           "include its shape",
+                       DiagnosticLevel::Warning);
+        }
+    }
+    if (trace_) { trace_graph(graph, free_before); }
+}
+
+void ProgramImpl::trace_graph(const DecodeGraph& graph, std::size_t free_before) {
+    RouteTraceGraph family = RouteTraceGraph::Decode;
+    std::ptrdiff_t at      = route_trace_index(graphs_, &graph);
+    std::ptrdiff_t stride  = 1;
+    if (at < 0) { at = route_trace_index(screened_graphs_, &graph); }
+    if (at < 0 && ((at = route_trace_index(verify_graphs_, &graph)) >= 0 ||
+                   (at = route_trace_index(screened_verify_graphs_, &graph)) >= 0 ||
+                   (at = route_trace_index(tree_graphs_, &graph)) >= 0 ||
+                   (at = route_trace_index(screened_tree_graphs_, &graph)) >= 0)) {
+        family = RouteTraceGraph::Verify;
+        stride = max_width_;
+    } else if (at < 0 && ((at = route_trace_index(mtp_draft_graphs_, &graph)) >= 0 ||
+                          (at = route_trace_index(mtp_sampled_graphs_, &graph)) >= 0 ||
+                          (at = route_trace_index(mtp_gated_graphs_, &graph)) >= 0)) {
+        family = RouteTraceGraph::MtpDraft;
+        stride = mtp_k_;
+    } else if (at < 0 && (at = route_trace_index(mtp_catch_graphs_, &graph)) >= 0) {
+        family = RouteTraceGraph::MtpCatchUp;
+        stride = max_width_;
+    } else if (at < 0 && (at = route_trace_index(dflash_propose_graphs_, &graph)) >= 0) {
+        family = RouteTraceGraph::DFlashPropose;
+    } else if (at < 0 && (at = route_trace_index(dflash_context_graphs_, &graph)) >= 0) {
+        family = RouteTraceGraph::DFlashCatchUp;
+        stride = max_width_;
+    }
+    if (at < 0) { return; }
+    trace_->graph(family, static_cast<std::uint32_t>(at / stride + 1), static_cast<std::uint32_t>(at % stride + 1),
+                  free_before, trace_free());
+}
+
+void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
+                      const execution::ForwardVerify* verify, const execution::MtpChunk* chunk,
+                      const execution::VisionInput* vision, const execution::NgramRowGate* gate,
+                      bool streamed, bool decode_round, bool screened_head) {
+    require_tier_round();
+    execution::ForwardBatch fb = io_batch(static_cast<std::byte*>(io_device_.p), batch, width, logit_columns);
+    if (embed_gathered_) {
+        // A prompt call's embeddings gathered beside the call before it (gather_beside, the same columns).
+        embed_gathered_ = false;
+        if (batch != 1 || decode_round || verify != nullptr) {
+            throw std::logic_error("Qwen4: gathered embeddings reached a call that is not their prompt call");
+        }
+        embed_ready_.wait(device_.stream);
+        fb.embedded          = Tensor(embed_rows_.p, DType::BF16, {dim(c_.hidden_size), width});
+        fb.embedded_consumed = &embed_free_;
+    }
+    fb.decode_round  = decode_round;
+    fb.screened_head = screened_head;
+    fb.ngram_gate    = gate;
+    fb.verify        = verify;
+    fb.mtp_chunk     = chunk;
+    fb.layer_waits   = next_waits_;
+    next_waits_      = {};
+    fb.vision        = vision;
+    fb.stream        = streamed;
+    fb.stream_whole  = streamed && tier_losses() == tier_losses_at_span_;
+    fb.split         = streamed && split_call_;
+    if (batch == 1 && !decode_round && verify == nullptr) { ablation_arm(fb); } // --dynamic-ablation's probe
+    // Decode and verification rounds export their final residuals for the MTP catch-up.
+    const std::int32_t cols = batch * width;
+    if (mtp_ && chunk == nullptr) { fb.residual_out = Tensor(mtp_residuals_.p, DType::BF16, {width_, cols}); }
+    // DFlash2's target features: every column of a decode or verification round, a prefill call's
+    // or forced tokens' last window (the ring keeps no earlier position).
+    if (dflash2_) {
+        const auto [column, n] = decode_round ? std::pair<std::int32_t, std::int32_t>{0, cols} : dflash_call_region(cols);
+        fb.draft_features      = dflash_feature_columns(column, n);
+    }
+    // A scored prompt's calls keep their final residuals for the LM head (causal_score).
+    if (scoring_) {
+        fb.residual_out = score_residuals(score_column_, cols);
+        set_hidden_capture(fb, score_column_, cols);
+    }
+    // YC-01: a prefill chunk's or forced tokens' final residuals are read only at the logit column (the last) when
+    // no MTP cells or residual export take them, so the last layer's MoE runs over its trailing columns alone.
+    fb.trim_last_layer = trims_last_layer() && verify == nullptr && !decode_round && batch == 1 &&
+                         logit_columns == 1 && chunk == nullptr && fb.residual_out.data == nullptr;
+    // Lossless generation runs the cache form, bounded by the call's largest position (the staged io).
+    if (c_.lossless && !options_.causal_scoring) {
+        const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
+        fb.lossless_keys      = *std::max_element(positions, positions + cols) + 1;
+    }
+    // An eager call (prefill chunk, forced tokens) bounds its columns' contexts by the staged positions, which
+    // sizes the QSA selection's score rows. Decode and verification rounds are graph calls whose replays stage new
+    // positions, so they keep the max_context bound.
+    if (!decode_round && verify == nullptr) {
+        const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
+        fb.context_bound      = *std::max_element(positions, positions + cols) + 1;
+    }
+    Tensor logits = head_logits(logit_columns);
+    forward_->run(fb, logits);
+    round_logits(logit_columns, device_.stream);
+}
+
+execution::ForwardBatch ProgramImpl::io_batch(std::byte* base, std::int32_t batch, std::int32_t width,
+                                     std::int32_t logit_columns) const {
+    const std::int32_t cols = batch * width;
+    execution::ForwardBatch fb;
+    fb.ids           = Tensor(base + io_layout_.ids, DType::I32, {cols});
+    fb.positions     = Tensor(base + io_layout_.positions, DType::I32, {cols});
+    fb.rope_positions   = Tensor(base + io_layout_.rope, DType::I32, {cols, 3});
+    fb.block_start_rope = Tensor(base + io_layout_.block_rope, DType::I32, {batch, 3});
+    fb.slots         = Tensor(base + io_layout_.slots, DType::I32, {batch});
+    fb.table_rows    = Tensor(base + io_layout_.rows, DType::I32, {batch});
+    fb.logit_columns = Tensor(base + io_layout_.columns, DType::I32, {logit_columns});
+    fb.ngram_rows    = Tensor(base + io_layout_.ngram, DType::U8,
+                              {dim(ngram_table().row_bytes), dim(hash_.heads()), cols});
+    fb.ngram_format  = ngram_table().format;
+    if (ngram_scale_.p != nullptr) {
+        fb.ngram_scale = Tensor(ngram_scale_.p, ngram_table().nvfp4_scale ? DType::FP32 : DType::BF16, {1});
+    }
+    fb.host_slots      = std::span<const std::int32_t>(host_lanes_.data(), static_cast<std::size_t>(batch));
+    fb.host_table_rows = fb.host_slots;
+    fb.batch           = batch;
+    fb.width           = width;
+    return fb;
+}
+
 } // namespace detail
 } // namespace infernix::models::qwen4

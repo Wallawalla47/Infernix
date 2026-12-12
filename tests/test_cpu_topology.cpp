@@ -196,6 +196,17 @@ int main() {
     check(infernix::set_current_thread_cpus(before) == one, "the pinned mask is reported when restoring");
     check(infernix::set_current_thread_cpus(0) == 0, "an empty mask changes nothing");
 
+    // A hybrid CPU's fastest and slowest cores (the round thread's and the host workers' placements): whole cores of
+    // the topology, apart, and both empty on a CPU of one class.
+    const std::uint64_t fast = infernix::fast_core_cpus(), slow = infernix::slow_core_cpus();
+    check((fast & slow) == 0, "no logical CPU is both fast and slow");
+    check((fast == 0) == (slow == 0), "a CPU of one class has neither; a hybrid CPU has both");
+    check(((fast | slow) & ~seen) == 0, "the fast and slow CPUs are the topology's");
+    for (const infernix::PhysicalCore& core : cores) {
+        check((core.cpus & fast) == 0 || (core.cpus & fast) == core.cpus, "a fast core's every logical CPU is fast");
+        check((core.cpus & slow) == 0 || (core.cpus & slow) == core.cpus, "a slow core's every logical CPU is slow");
+    }
+
     std::printf("%zu physical cores, %d logical CPUs\n", cores.size(), std::popcount(seen));
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

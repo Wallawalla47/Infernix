@@ -1,11 +1,11 @@
-#include "models/qwen3_5/program/ngram_proposer.h"
+#include "runtime/speculative/ngram_proposer.h"
 #include "models/qwen3_5/frontend/ngram_sources.h"
 
 #include <iostream>
 #include <numeric>
 #include <random>
 
-using infernix::models::qwen3_5::detail::NgramProposer;
+using infernix::runtime::speculative::NgramProposer;
 using infernix::models::qwen3_5::frontend::ngram_numbered_sources;
 
 static void require(bool condition, const char* message) {
@@ -16,14 +16,14 @@ int main() {
     try {
         std::vector<int> source(128);
         std::iota(source.begin(), source.end(), 100);
-        NgramProposer proposer(256, 1024);
+        infernix::runtime::speculative::NgramProposer proposer(256, 1024);
         proposer.ingest(source);
         require(proposer.propose(source, 0).tokens.empty(), "zero budget cannot propose tokens");
         for (const auto [capacity, buckets] :
              {std::pair<std::size_t, std::size_t>{63, 8}, {96, 8}, {64, 0}, {64, 3}}) {
             bool rejected = false;
             try {
-                NgramProposer invalid(capacity, buckets);
+                infernix::runtime::speculative::NgramProposer invalid(capacity, buckets);
             } catch (const std::invalid_argument&) { rejected = true; }
             require(rejected, "invalid index dimensions must be rejected");
         }
@@ -43,7 +43,7 @@ int main() {
         for (std::uint32_t available = 0; available <= 65; ++available) {
             std::vector<int> bounded_source(64 + available);
             std::iota(bounded_source.begin(), bounded_source.end(), 1000);
-            NgramProposer bounded(256, 1024);
+            infernix::runtime::speculative::NgramProposer bounded(256, 1024);
             bounded.ingest(bounded_source);
             const auto history = std::span<const int>(bounded_source).first(64);
             require(bounded.propose_for_round(history, 0, 5).tokens.empty(),
@@ -78,7 +78,7 @@ int main() {
         }
         std::cout << "round boundary checks=" << boundary_checks << '\n';
 
-        NgramProposer special(256, 1024);
+        infernix::runtime::speculative::NgramProposer special(256, 1024);
         special.set_boundaries({120});
         special.ingest(source);
         require(special.propose(std::span<const int>(source).first(18), 15, 12).tokens.size() == 2,
@@ -94,7 +94,7 @@ int main() {
             for (auto& token : old_source) { token = next_token(); }
             for (auto& token : pressure) { token = next_token(); }
             for (bool derived : {false, true}) {
-                NgramProposer retained;
+                infernix::runtime::speculative::NgramProposer retained;
                 if (!derived) { retained.ingest(old_source); }
                 retained.ingest(pressure);
                 if (derived) { retained.ingest(old_source); }
@@ -127,7 +127,7 @@ int main() {
                                 : static_cast<int>(corpus_random() % 50);
             }
             const std::vector<int> tool(corpus.begin() + 3000, corpus.begin() + 3400);
-            NgramProposer bulk(capacity, buckets), stepwise(capacity, buckets);
+            infernix::runtime::speculative::NgramProposer bulk(capacity, buckets), stepwise(capacity, buckets);
             bulk.set_boundaries({7});
             stepwise.set_boundaries({7});
             bulk.ingest(corpus);
@@ -158,7 +158,7 @@ int main() {
         }
 
         // Independent live-ring oracle with forced hash collisions and repeated wrap-around.
-        NgramProposer ring(128, 8);
+        infernix::runtime::speculative::NgramProposer ring(128, 8);
         std::vector<int> ledger;
         std::mt19937 random(72309);
         std::size_t proposals = 0;
@@ -238,11 +238,11 @@ int main() {
             };
             std::uint32_t compared = 0;
             for (const std::size_t earlier : {std::size_t{0}, std::size_t{100}, std::size_t{600}}) {
-                NgramProposer reused(256, 64);
+                infernix::runtime::speculative::NgramProposer reused(256, 64);
                 for (int t : history_of(earlier)) { reused.append(t); }
                 reused.clear();
                 const std::vector<int> history = history_of(400);
-                NgramProposer fresh(256, 64);
+                infernix::runtime::speculative::NgramProposer fresh(256, 64);
                 for (std::size_t end = 0; end < history.size(); ++end) {
                     reused.append(history[end]);
                     fresh.append(history[end]);

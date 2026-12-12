@@ -2,6 +2,7 @@
 
 // Small fixed-capacity request execution for every backend.
 
+#include "core/cpu_topology.h"
 #include "core/device.h"
 #include "core/nvtx.h"
 #include "core/temporary_switches.h"
@@ -137,8 +138,15 @@ public:
             try {
                 device_.bind_to_current_thread();
                 // A Program whose CPU expert team leaves a core to this round thread (the Qwen3.5-122B's
-                // offloaded experts) places it there; 0 leaves it unpinned.
-                expert_offload::place_engine_thread(instance_.program->engine_thread_cpus());
+                // offloaded experts) places it there; any other runs it on a hybrid CPU's fast cores (one class of
+                // cores: unpinned), so the OS never puts it on a slow one. The host's share of a drafted round
+                // (reading the drafts, choosing the width, launching the verify graph) is serial with the GPU:
+                // Qwen4-35B-A3B Dense8 drafted decode with this thread on the E-cores 546-562 / 489-493 / 903-952 /
+                // 1287-1325 tok/s (code / prose / math / edit), against 576-578 / 502-507 / 968-971 / 1345-1352 on
+                // the P-cores, with the same accepted counts; unpinned it ran as fast as on the P-cores in both
+                // starts measured (i9-13900K, RTX 5090, 2026-12-11).
+                const std::uint64_t placed = instance_.program->engine_thread_cpus();
+                expert_offload::place_engine_thread(placed != 0 ? placed : fast_core_cpus());
                 startup.set_value();
             } catch (...) {
                 startup.set_exception(std::current_exception());

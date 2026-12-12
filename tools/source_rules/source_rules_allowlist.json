@@ -1,0 +1,27 @@
+{
+  "families": ["qwen3_5", "qwen4", "inkling2"],
+  "reasons": {
+    "frontend": "Qwen4 (Qwen3.8-Flash-Next, Qwen4-35B-A3B) runs the Qwen3.5 chat frontend: its template, prompt preparation, tool calls and output session, and the prefix block keys over its prepared prompts.",
+    "vision": "Qwen4 runs the Qwen3.5 vision tower, its config, parameters, weight stream and control, unchanged.",
+    "loop": "Qwen4-35B-A3B's loop adapters use the Looped Qwen adapter files Qwen3.5 reads."
+  },
+  "cross_family": [
+    {"file": "src/models/qwen4/config.cpp", "include": "models/qwen3_5/vision_config.h", "reason": "vision"},
+    {"file": "src/models/qwen4/config.h", "include": "models/qwen3_5/config.h", "reason": "vision"},
+    {"file": "src/models/qwen4/execution/parameters.h", "include": "models/qwen3_5/execution/parameters.h", "reason": "vision"},
+    {"file": "src/models/qwen4/load.cpp", "include": "models/qwen3_5/load/vision_overlay.h", "reason": "vision"},
+    {"file": "src/models/qwen4/load.h", "include": "models/qwen3_5/execution/vision_tower.h", "reason": "vision"},
+    {"file": "src/models/qwen4/loop.cpp", "include": "models/qwen3_5/load/loop.h", "reason": "loop"},
+    {"file": "src/models/qwen4/model.h", "include": "models/qwen3_5/frontend/resources.h", "reason": "frontend"},
+    {"file": "src/models/qwen4/model.h", "include": "models/qwen3_5/load/vision_overlay.h", "reason": "vision"},
+    {"file": "src/models/qwen4/program/dynamic_ablation.cpp", "include": "models/qwen3_5/program/prefix/block_keys.h", "reason": "frontend"},
+    {"file": "src/models/qwen4/program/prefix/prefix_program.cpp", "include": "models/qwen3_5/program/prefix/block_keys.h", "reason": "frontend"},
+    {"file": "src/models/qwen4/program/program.h", "include": "models/qwen3_5/frontend/frontend.h", "reason": "frontend"},
+    {"file": "src/models/qwen4/program/program.h", "include": "models/qwen3_5/frontend/output_session.h", "reason": "frontend"},
+    {"file": "src/models/qwen4/program/program.h", "include": "models/qwen3_5/frontend/prepared_prompt.h", "reason": "frontend"},
+    {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/frontend/prepared_prompt.h", "reason": "frontend"},
+    {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/execution/vision_tower.h", "reason": "vision"},
+    {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/execution/vision_weight_stream.h", "reason": "vision"},
+    {"file": "src/models/qwen4/program/program_impl.h", "include": "models/qwen3_5/program/vision_control.h", "reason": "vision"}
+  ]
+}

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "infernix/types.h"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -7,6 +9,14 @@
 #include <filesystem>
 
 namespace infernix::runtime::prefix_cache {
+
+// The write budget a Program takes for ContextCacheOptions::ssd_write_bytes_per_hour: 0 (unset) is the default rate,
+// kSsdWritesUnlimited no budget (0 here, as SsdWriteBudget's callers take it).
+[[nodiscard]] inline std::uint64_t program_ssd_write_bytes_per_hour(std::uint64_t option) noexcept {
+    return option == ContextCacheOptions::kSsdWritesUnlimited ? 0U
+           : option == 0                                      ? ContextCacheOptions::kDefaultSsdWriteBytesPerHour
+                                                              : option;
+}
 
 // The SSD tier's write budget (docs/maintainer/hybrid-prefix-cache-spec.md §5.7): at most
 // `bytes_per_hour` written in any hour, as a bucket holding one hour's bytes that refills continuously.

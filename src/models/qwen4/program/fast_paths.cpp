@@ -1038,8 +1038,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Qwen4-35B-A3B's experts run 16-bit activations too (RadixArk's static input scales unused by default), whatever
     // its dense format; its prompt calls take the wide A4 residual routes (two or three terms) at its registered geometry
     // (2048 / 512), its decode and verification calls the exact route (Forward::expert_wide_a16). The narrow (decode)
-    // form is Flash-Next's geometry only. --a16-activations there means 16-bit expert activations in both classes
-    // (qwen4_35b_a3b-design.md §9.4, plan row 8a), so neither A4 prompt route applies under it.
+    // form is Flash-Next's geometry only. --a16-activations there keeps the 16-bit class (owner, 2026-12-12;
+    // qwen4_35b_a3b-design.md §9.4, plan row 8a): the three-term route, whose error measured that of 16-bit
+    // activations (Dense8 KL 0.019360 against 0.019344, the bit-exact artifact 0.018876 against 0.018633) in less time,
+    // applies under it; the two-term route (the 8-bit class) and three x terms with two h terms do not.
     // (Flash-Next's --a16-activations only runs W4A4 banks as 16-bit banks, where expert-a4-residual stays registered:
     // qwen3_8-flash-next-design.md §16.2.1.)
     // Block-FP8 banks (Qwen4-35B-A3B FP8, which shares the bit-exact artifact's configuration) have no A4 route.
@@ -1050,7 +1052,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
         if (!configuration.a4_experts && configuration.hidden == kQwen4MoeHidden) {
-            return !configuration.fp8_experts && !options.expert_a16_activations;
+            return !configuration.fp8_experts && (path == FastPath::ExpertA4Residual3 || !options.expert_a16_activations);
         }
         [[fallthrough]];
     case FastPath::ExpertA4ResidualDecode:
@@ -1185,12 +1187,12 @@ FastPathSelection select_fast_paths(const Config& config, bool output_head_scree
                                              (options.speculative.backend != SpeculativeBackend::None ||
                                               options.speculative.ngram_draft_tokens != 0)};
     for (const FastPath path : options.fast_path_candidates) {
-        if ((path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3 ||
-             path == FastPath::ExpertA4Residual3H2) &&
+        if ((path == FastPath::ExpertA4Residual || path == FastPath::ExpertA4Residual3H2) &&
             out.configuration.hidden == kQwen4MoeHidden && options.expert_a16_activations) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
-                                        ": --a16-activations runs Qwen4-35B-A3B's experts on 16-bit activations in "
-                                        "prompt and decode calls alike (no A4 terms)");
+                                        ": --a16-activations keeps Qwen4-35B-A3B's prompt experts in the 16-bit class "
+                                        "(three A4 terms, or 16-bit activations with --no-fast-path "
+                                        "expert-a4-residual-3)");
         }
         if (!fast_path_applies(path, out.configuration, options)) {
             throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
@@ -1296,6 +1298,26 @@ A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguratio
         config.text.moe.a4_prompts && configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     out.hc_prefill = out.q8_dense_prefill;
     return out;
+}
+
+bool a8_activations_by_default(const Config& config) noexcept {
+    // Dense8 against its previous default (three A4 prompt-expert terms, q8-dual-int8's two limbs, 16-bit mixer
+    // operands), RTX 5090, INT8 KV, 2026-12-11: prompts +24.9 / +27.6 / +23.3 % at ~1K / 8K / 64K tokens; plain decode
+    // level once the shared expert keeps its early fork (the routes are prompt routes); DFlash2 decode within ~1 % on
+    // code, edit and math prompts but -7.6 % on a prose prompt (its 8-bit prompt state lowered acceptance); perplexity
+    // sets' KL from the FP8 reference 0.068791 / 0.052546 against 0.066477 / 0.049695, SGLang's 0.070627 / 0.053554.
+    // The VRAM cost: the 10 BF16 attention parents' 8-bit prompt copies (205 MiB).
+    return config.text.hidden_size == kQwen4MoeHidden && dense_kernels(config.text.dense_format) == DenseKernels::Q8 &&
+           config.text.expert_format == QType::NVFP4_MUL && !config.text.moe.a4_native && config.text.ggml_projections == 0;
+}
+
+bool resolve_a8_activations(const Config& config, EngineOptions& options) noexcept {
+    if (options.a8_activations || !a8_activations_by_default(config) || !options.fast_paths || options.lossless ||
+        options.reference || options.expert_a16_activations || options.expert_a4_activations) {
+        return false;
+    }
+    options.a8_activations = true;
+    return true;
 }
 
 void A8Routes::apply(execution::ForwardFastPaths& fast) const noexcept {

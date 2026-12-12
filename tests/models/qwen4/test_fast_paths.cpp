@@ -7,6 +7,7 @@
 #include "models/qwen4/program/fast_paths.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -611,6 +612,9 @@ int main() {
                               iq3s_fast.a8_experts && iq3s_fast.a8_experts_wide,
                           "--a8-activations on a GGUF import: GgmlA8 on every call, GgmlA8Wide (ahead of the BF16 "
                           "tiles) on prefill calls, the experts' 8-bit routes");
+        failures += check(iq3s.decode_routes() && fp4_local.decode_routes() && recipe_c_a8.decode_routes() &&
+                              !fp4_local_a4.decode_routes(),
+                          "a decode route: the GGUF and W4A16 experts' (and dense) 8-bit routes; none with MXFP8 alone");
         failures += check(fp4_local_a4.describe().find("decode and verification: none") != std::string::npos &&
                               recipe_c_a8.describe().find("prefill: the routed experts") != std::string::npos,
                           "the startup line names what takes 8-bit activations in decode and in prefill");
@@ -752,30 +756,37 @@ int main() {
                                       a8_flags.expert_a4_h_terms == 2,
                                   "a --fast-path expert-a4-residual-3h2 request takes three x and two h A4 terms on "
                                   "Qwen4-35B-A3B, --a8-activations included; it is never selected unasked");
-                // --a16-activations: 16-bit expert activations in both classes (design §9.4, row 8a). The A4 prompt
-                // routes neither apply nor are selected; every other path stays; asking for one is refused, naming the
-                // option; --reproducible selects nothing (exact A16 everywhere).
+                // --a16-activations: the 16-bit class (owner, 2026-12-12; design §9.4, row 8a). The three-term prompt
+                // experts (16-bit error in less time) stay registered and every other path with them; the lossier A4
+                // routes (two terms, three x with two h) neither apply nor are selected, and asking for one is refused,
+                // naming the option; --no-fast-path expert-a4-residual-3 gives the prompt experts 16-bit activations;
+                // --reproducible selects nothing (exact A16 everywhere).
                 infernix::EngineOptions a16 = dflash2;
                 a16.expert_a16_activations  = true;
                 const q::FastPathSelection with_a16 = q::select_fast_paths(*config, true, a16);
                 failures += check(!q::fast_path_applies(FastPath::ExpertA4Residual, with_a16.configuration, a16) &&
-                                      !q::fast_path_applies(FastPath::ExpertA4Residual3, with_a16.configuration, a16) &&
+                                      q::fast_path_applies(FastPath::ExpertA4Residual3, with_a16.configuration, a16) &&
                                       !q::fast_path_applies(FastPath::ExpertA4Residual3H2, with_a16.configuration, a16) &&
                                       !with_a16.selected(FastPath::ExpertA4Residual) &&
-                                      !with_a16.selected(FastPath::ExpertA4Residual3) &&
-                                      with_a16.forward().expert_a4_terms == 0 && !with_a16.forward().expert_a4_narrow &&
-                                      with_a16.paths.size() + 1 == with_dflash2.paths.size() &&
-                                      with_a16.selected(FastPath::DFlash2Rows) &&
-                                      with_a16.selected(FastPath::FreeCacheResume),
-                                  "--a16-activations keeps Qwen4-35B-A3B's prompt experts on 16-bit activations and "
-                                  "every other path");
-                for (const FastPath a4_route :
-                     {FastPath::ExpertA4Residual, FastPath::ExpertA4Residual3, FastPath::ExpertA4Residual3H2}) {
+                                      with_a16.paths == with_dflash2.paths && with_a16.forward().expert_a4_terms == 3 &&
+                                      with_a16.forward().expert_a4_h_terms == 3 && !with_a16.forward().expert_a4_narrow,
+                                  "--a16-activations keeps Qwen4-35B-A3B's 16-bit-class paths: the default's, three A4 "
+                                  "prompt-expert terms among them");
+                for (const FastPath a4_route : {FastPath::ExpertA4Residual, FastPath::ExpertA4Residual3H2}) {
                     infernix::EngineOptions asked = a16;
                     asked.fast_path_candidates    = {a4_route};
                     failures += check(refusal(*config, asked).find("--a16-activations") != std::string::npos,
-                                      "an A4-residual candidate beside --a16-activations is refused, naming the option");
+                                      "a lossier A4-residual candidate beside --a16-activations is refused, naming the "
+                                      "option");
                 }
+                infernix::EngineOptions a16_without_three = a16;
+                a16_without_three.fast_path_exclusions    = {FastPath::ExpertA4Residual3};
+                const q::FastPathSelection a16_prompts    = q::select_fast_paths(*config, true, a16_without_three);
+                failures += check(!a16_prompts.selected(FastPath::ExpertA4Residual3) &&
+                                      a16_prompts.forward().expert_a4_terms == 0 &&
+                                      a16_prompts.paths.size() + 1 == with_dflash2.paths.size(),
+                                  "--no-fast-path expert-a4-residual-3 beside --a16-activations gives the prompt experts "
+                                  "16-bit activations and keeps every other path");
                 infernix::EngineOptions a16_reproducible = a16;
                 a16_reproducible.fast_paths              = false;
                 const q::FastPathSelection reproducible = q::select_fast_paths(*config, true, a16_reproducible);
@@ -873,6 +884,10 @@ int main() {
             failures += check(infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8) &&
                                   !infernix::ops::has_route(flags.dense_routes, infernix::ops::LinearRoutes::Q8Int8),
                               "the 35B's Q8 int8 route is a prefill route");
+            // The Engine gives an --a8-activations without a decode route the default's decode scheduling (the shared
+            // expert's early fork): both 35B artifacts' routes are prompt routes, Flash-Next's experts decode on theirs.
+            failures += check(!q35.decode_routes() && !bx.decode_routes() && flash.decode_routes(),
+                              "--a8-activations has no decode route on the 35B, its experts' on Flash-Next");
             // Both artifacts' defaults take three A4 terms; --a8-activations gives both artifacts' two terms (Dense8
             // also its Q8 int8 route), and leaves expert-a4-residual-3's three where a candidate asked for them.
             infernix::EngineOptions int8_a8 = int8;
@@ -1029,6 +1044,49 @@ int main() {
         const q::A8Routes local = q::a8_activation_routes(fp4_local, q::select_fast_paths(fp4_local, false, int8));
         failures += check(local.nvfp4_experts && local.mxfp8_dense && local.ggml_projections == 0,
                           "FP4-Local's W4A16 experts and MXFP8 dense take their 8-bit routes");
+        // Qwen4-35B-A3B Dense8's default route takes --a8-activations' routes (owner, 2026-12-12), which the resolved
+        // options record; no other artifact's does, and each option that sets the activations otherwise keeps them
+        // off: --a16-activations (the 16-bit class), --expert-a4-activations and the reproducible, lossless and
+        // reference routes.
+        {
+            const auto resolved = [](const q::Config& config, infernix::EngineOptions asked) {
+                q::resolve_a8_activations(config, asked);
+                return asked.a8_activations;
+            };
+            q::Config fp8_35b         = fp8_import;
+            fp8_35b.text.hidden_size  = 2048;
+            q::Config gguf_35b        = gguf_import;
+            gguf_35b.text.hidden_size = 2048;
+            infernix::EngineOptions reproducible = int8;
+            reproducible.fast_paths              = false;
+            infernix::EngineOptions lossless     = reproducible;
+            lossless.lossless                    = true;
+            infernix::EngineOptions reference    = int8;
+            reference.reference                  = true;
+            infernix::EngineOptions a16          = int8;
+            a16.expert_a16_activations           = true;
+            infernix::EngineOptions a4           = int8;
+            a4.expert_a4_activations             = true;
+            infernix::EngineOptions asked        = int8;
+            asked.a8_activations                 = true;
+            failures += check(q::a8_activations_by_default(qwen4_35b) && resolved(qwen4_35b, int8),
+                              "Qwen4-35B-A3B Dense8's default route takes 8-bit activations");
+            // The start replans its load (the 8-bit prompt copies) only where the resolution turned them on.
+            infernix::EngineOptions unasked = int8;
+            infernix::EngineOptions again   = asked;
+            failures += check(q::resolve_a8_activations(qwen4_35b, unasked) && !q::resolve_a8_activations(qwen4_35b, again) &&
+                                  !q::resolve_a8_activations(qwen4_35b_exact, unasked = int8),
+                              "the resolution says whether it turned the 8-bit routes on");
+            for (const q::Config* other : std::initializer_list<const q::Config*>{
+                     &qwen4_35b_exact, &fp8_35b, &gguf_35b, &nvfp4_dense8, &fp4_local, &gguf_import}) {
+                failures += check(!q::a8_activations_by_default(*other) && !resolved(*other, int8) && resolved(*other, asked),
+                                  "no other artifact takes 8-bit activations unasked; asking for them still does");
+            }
+            for (const infernix::EngineOptions* keeps : {&reproducible, &lossless, &reference, &a16, &a4}) {
+                failures += check(!resolved(qwen4_35b, *keeps),
+                                  "an option that sets Dense8's activations otherwise keeps its 8-bit default off");
+            }
+        }
     }
 
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Qwen3.8-Flash-Next fast-path selection\n";

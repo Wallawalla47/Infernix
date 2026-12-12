@@ -286,9 +286,9 @@ void ProgramImpl::prepare_graphs() {
                 dflash_host_ingress->sampling[row]                = {};
                 dflash_host_ingress->copy_rows[row]               = 1;
                 if (capture_ngram_tree) {
-                    const ops::SpeculativeTreeRow chain = ngram_chain_row(extent);
+                    const ops::SpeculativeTreeRow chain = runtime::speculative::ngram_chain_row(extent);
                     dflash_host_ingress->ngram_tree_rows[row] = chain;
-                    write_ngram_tree_masks(chain, width,
+                    runtime::speculative::write_ngram_tree_masks(chain, width,
                                            std::span<std::uint32_t>(dflash_host_ingress->ngram_tree_masks)
                                                .subspan(row * width, width));
                 }
@@ -349,9 +349,9 @@ void ProgramImpl::prepare_graphs() {
                 mtp_host_ingress->sampling[row]                = {};
                 if (capture_ngram_tree) {
                     // Chain rows of one-hot laws at the representative drafts.
-                    const ops::SpeculativeTreeRow chain = ngram_chain_row(extent);
+                    const ops::SpeculativeTreeRow chain = runtime::speculative::ngram_chain_row(extent);
                     mtp_host_ingress->ngram_tree_rows[row] = chain;
-                    write_ngram_tree_masks(chain, width,
+                    runtime::speculative::write_ngram_tree_masks(chain, width,
                                            std::span<std::uint32_t>(mtp_host_ingress->ngram_tree_masks)
                                                .subspan(row * width, width));
                     for (std::uint32_t step = 0; step < capture_drafts; ++step) {

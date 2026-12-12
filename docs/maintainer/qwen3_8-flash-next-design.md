@@ -12242,8 +12242,10 @@ round.
 q8_1 (int8 codes, a binary16 scale per 32 values) and takes one int8 dot per slice, where the exact route
 carries 21-bit activations as three int8 limbs with int128 sums (§16.2.2). The owner asked for that
 arithmetic as an opt-in route for the Quality Gates session to judge (IQS-1), named like
-`--expert-a4-activations`, one flag for every part. It is not a fast path: never on by default, never on
-the reproducible or lossless route, and its speeds are not quoted as the engine's.
+`--expert-a4-activations`, one flag for every part. It is not a fast path: never on the reproducible or
+lossless route, and on by default only where the owner made it an artifact's default route. Since 2026-12-12
+that is Qwen4-35B-A3B's Dense8 alone, whose prompt-only 8-bit routes are recorded in
+[qwen4_35b_a3b-design.md §9.4](qwen4_35b_a3b-design.md); elsewhere its speeds are not quoted as the engine's.
 
 **Arithmetic** (`ops/ggml/ggml_a8.h`). Per 32-element slice of a BF16 column: m = max |v|, d = fl32(m / 127),
 q = rne(fl32(v · fl32(127 / m))) in [-127, 127] (a slice below 2^-120 quantizes to zero; Inf or NaN gives

@@ -34,5 +34,6 @@ infernix_add_family_op_test(infernix_linear_add_residual_width_test FAMILY linea
 
 add_test(NAME infernix_linear_add_fp8_wide_test
   COMMAND ${infernix_linear_add_fp8_test_COMMAND} --wide-only)
+set_property(TEST infernix_linear_add_fp8_wide_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_linear_add_fp8_wide_test
   PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)

@@ -929,23 +929,31 @@ struct EngineOptions {
     // Inkling 2 artifact the routed experts' NVFP4 and MXFP8 layers take 16-bit activations (w4a4_sparse_moe.h's
     // ExpertActivation::A16), deterministic and request-invariant, which the reproducible route accepts.
     // Changes the output; the engine warns at launch that the default follows the checkpoint's specification and is
-    // recommended. Artifacts that already run 16-bit activations accept it unchanged; --expert-a4-activations,
-    // --a8-activations and the lossless route refuse it.
+    // recommended. On Qwen4-35B-A3B it keeps the 16-bit class (owner, 2026-12-12): the prompt experts' three A4 terms
+    // (expert-a4-residual-3, whose error measured that of 16-bit activations at less time; --no-fast-path
+    // expert-a4-residual-3 gives them 16-bit activations), q8-dual-int8's two limbs in the dense projections and 16-bit
+    // operands in the hyper-connection mixers, in place of Dense8's default 8-bit routes (a8_activations); the
+    // bit-exact artifact's default is that route already. Artifacts that already run 16-bit activations accept it
+    // unchanged; --expert-a4-activations, --a8-activations and the lossless route refuse it.
     bool expert_a16_activations        = false;
-    // The 8-bit activation routes (--a8-activations; approximate, opt-in, never a default), each where it
-    // measured faster than the route it replaces (or is being measured; docs/maintainer/qwen3_8-flash-next-design.md
-    // §19.3.31). Decode and verification calls: int8 codes with an FP32 scale per 32 values (llama.cpp's Q8_1
-    // form) in a GGUF import's dense projections (calls of 1-31 columns) and in routed experts (GGUF and NVFP4
-    // W4A16 banks, calls of at most 128 columns) with their CPU-served misses (the CPU returns the GPU's bits).
+    // The 8-bit activation routes (--a8-activations; approximate), each where it measured faster than the route it
+    // replaces (or is being measured; docs/maintainer/qwen3_8-flash-next-design.md §19.3.31). Opt-in on every artifact
+    // but Qwen4-35B-A3B's Dense8, whose default route takes them (owner, 2026-12-12: prompts +23-28 %, KL from Qwen's
+    // FP8 model still below SGLang's) unless --a16-activations, --expert-a4-activations or the reproducible, lossless or
+    // reference route; the Engine's resolved options (Engine::options()) then hold true. Decode and verification
+    // calls: int8 codes with an FP32 scale per 32 values (llama.cpp's Q8_1 form) in a GGUF import's dense projections
+    // (calls of 1-31 columns) and in routed experts (GGUF and NVFP4 W4A16 banks, calls of at most 128 columns) with
+    // their CPU-served misses (the CPU returns the GPU's bits).
     // Prefill calls: on the same codec, a GGUF import's dense projections (calls of 32 or more columns) and the
     // same routed experts (calls of more than 128 columns, in place of expert-a4-residual's A4 terms where that
     // runs); a groupwise Q4 MLP gate/up's int8 activations per token (q4-w4a8's route, calls of 256 or more
     // columns); MXFP8 dense projections' two E4M3 terms per 32 values (fp8-a8-pair-block32's route, in place of
     // f16-accumulate-prefill). Flash-Next routed experts that are W4A4 by their checkpoint (Dense8, recipe A) take
     // the 8-bit route in place of their 4-bit one (the engine warns at launch, as for expert_a16_activations).
-    // Every other call keeps its route. An artifact with none of these (the NVFP4 Qwen3.8-27B, whose FP8 and NVFP4
-    // projections already take the activations their artifact permits, the 35B-A3B and the official FP8 import),
-    // the reproducible route and the lossless route refuse it.
+    // Qwen4-35B-A3B (prompt calls alone): the NVFP4 experts on two A4 terms, Dense8's wide Q8 dense projections and
+    // hyper-connection mixers on one int8 code per value (int8 tensor cores), and FP8 experts' wide jobs on one MXFP8
+    // term. Every other call keeps its route. An artifact with none of these (the Qwen3.6-35B-A3B and the official
+    // Qwen3.8-Flash-Next FP8 import), the reproducible route and the lossless route refuse it.
     bool a8_activations                = false;
     // 8-bit weights (--q8-weights; approximate, opt-in, never a default): BF16 projections converted at load to Q8
     // (int8 codes, an FP16 scale per 32 values; include/infernix/ops/q8_g32.h) where that measured faster, and their

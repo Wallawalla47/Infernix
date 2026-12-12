@@ -2,7 +2,8 @@
 // (candidates §15 PR6-02; tests/models/resume_cold_probe.h). INFERNIX_QWEN4_ARTIFACT names the artifact,
 // INFERNIX_QWEN4_NGRAM its n-gram volume, INFERNIX_QWEN4_DFLASH2 the DFlash2 companion (dflash2 skips without it),
 // INFERNIX_QWEN4_KV the KV storage (default int8), INFERNIX_QWEN4_EXPERT_A4 (set) the routed experts W4A4
-// (--expert-a4-activations), INFERNIX_QWEN4_A8 (set) --a8-activations. Per drafter (arguments mtp, dflash2):
+// (--expert-a4-activations), INFERNIX_QWEN4_A8 (set) --a8-activations (Dense8's default already), INFERNIX_QWEN4_A16
+// (set) --a16-activations (Dense8's 16-bit class). Per drafter (arguments mtp, dflash2):
 // - the reproducible route (fast paths off): the resumed continuation equals the cold one, tokens and
 //   teacher-forced log-probability bits;
 // - the default route resumes from the endpoint the speculative request's decode left (the terminal frontier;
@@ -66,6 +67,8 @@ infernix::EngineOptions engine_options(const Setup& setup, std::string_view draf
     options.fast_paths                        = fast_paths;
     options.expert_a4_activations             = std::getenv("INFERNIX_QWEN4_EXPERT_A4") != nullptr;
     options.a8_activations                    = std::getenv("INFERNIX_QWEN4_A8") != nullptr;
+    // Qwen4-35B-A3B Dense8's default route is the 8-bit one: INFERNIX_QWEN4_A16 runs its 16-bit class instead.
+    options.expert_a16_activations            = std::getenv("INFERNIX_QWEN4_A16") != nullptr;
     if (drafter == "mtp") {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;

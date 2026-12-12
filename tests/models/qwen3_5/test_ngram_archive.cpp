@@ -1,5 +1,5 @@
-#include "models/qwen3_5/ngram.h"
-#include "models/qwen3_5/program/ngram_proposer.h"
+#include "runtime/speculative/ngram.h"
+#include "runtime/speculative/ngram_proposer.h"
 
 #include <algorithm>
 #include <array>
@@ -12,7 +12,7 @@
 #include <string>
 #include <thread>
 
-using namespace infernix::models::qwen3_5;
+using namespace infernix::runtime::speculative;
 using infernix::TokenId;
 
 namespace {
@@ -27,14 +27,14 @@ std::vector<TokenId> text(std::size_t count, TokenId first) {
     return out;
 }
 
-std::unique_ptr<NgramArchive::Request> begin(NgramArchive& archive, std::string_view key,
+std::unique_ptr<infernix::runtime::speculative::NgramArchive::Request> begin(infernix::runtime::speculative::NgramArchive& archive, std::string_view key,
                                              std::span<const TokenId> tokens,
-                                             NgramSourceKind kind = NgramSourceKind::Tool) {
-    const NgramSourceView source{tokens, kind};
+                                             infernix::runtime::speculative::NgramSourceKind kind = infernix::runtime::speculative::NgramSourceKind::Tool) {
+    const infernix::runtime::speculative::NgramSourceView source{tokens, kind};
     return archive.begin(key, std::span(&source, 1));
 }
 
-bool copied(const NgramSnapshot& snapshot, std::span<const TokenId> source, std::size_t offset = 64,
+bool copied(const infernix::runtime::speculative::NgramSnapshot& snapshot, std::span<const TokenId> source, std::size_t offset = 64,
             std::uint32_t count = 63) {
     const auto history = source.subspan(offset - std::min<std::size_t>(64, offset),
                                         std::min<std::size_t>(64, offset));
@@ -44,7 +44,7 @@ bool copied(const NgramSnapshot& snapshot, std::span<const TokenId> source, std:
 }
 
 void lifecycle() {
-    NgramArchive archive;
+    infernix::runtime::speculative::NgramArchive archive;
     const auto source = text(1000, 100), other = text(1000, 10000);
     auto seed = begin(archive, "root", source);
     require(seed && seed->snapshot()->source_count() == 0, "uncommitted input became visible");
@@ -57,7 +57,7 @@ void lifecycle() {
 
     auto fork = archive.begin("branch", {}, {}, "root", 2);
     require(fork && copied(*fork->snapshot(), source), "explicit ancestor was not inherited");
-    const NgramSourceView addition{other, NgramSourceKind::Tool};
+    const infernix::runtime::speculative::NgramSourceView addition{other, infernix::runtime::speculative::NgramSourceKind::Tool};
     require(archive.publish(std::move(fork), std::span(&addition, 1)), "fork publication");
     auto root = archive.begin("root", {});
     require(!copied(*root->snapshot(), other), "fork leaked into parent");
@@ -97,7 +97,7 @@ void lifecycle() {
 }
 
 void compaction_and_dedup() {
-    NgramArchive archive;
+    infernix::runtime::speculative::NgramArchive archive;
     const auto source = text(2048, 1000);
     require(archive.publish(begin(archive, "coding", source)), "seed copy corpus");
     const auto stable = archive.bytes();
@@ -112,17 +112,17 @@ void compaction_and_dedup() {
         require(archive.publish(std::move(compacted)), "compacted request publication");
         require(archive.bytes() == stable, "empty compaction inflated storage");
     }
-    NgramArchive restarted;
+    infernix::runtime::speculative::NgramArchive restarted;
     auto request = restarted.begin("coding", {});
     require(request && !copied(*request->snapshot(), source), "archive survived engine restart");
 }
 
 void owner_lifetime() {
-    std::shared_ptr<const NgramSnapshot> pinned;
-    std::unique_ptr<NgramArchive::Request> pending;
+    std::shared_ptr<const infernix::runtime::speculative::NgramSnapshot> pinned;
+    std::unique_ptr<infernix::runtime::speculative::NgramArchive::Request> pending;
     const auto source = text(1000, 100);
     {
-        NgramArchive archive;
+        infernix::runtime::speculative::NgramArchive archive;
         require(archive.publish(begin(archive, "lifetime", source)), "owner lifetime seed");
         pending = archive.begin("lifetime", {});
         pinned  = pending->snapshot();
@@ -135,7 +135,7 @@ void owner_lifetime() {
 }
 
 void snapshot_readers() {
-    NgramArchive archive;
+    infernix::runtime::speculative::NgramArchive archive;
     const auto source = text(4096, 1000);
     require(archive.publish(begin(archive, "readers", source)), "reader source seed");
     auto request  = archive.begin("readers", {});
@@ -168,7 +168,7 @@ void snapshot_readers() {
 void overlapping_clear() {
     const auto source = text(4096, 1000);
     for (int iteration = 0; iteration < 16; ++iteration) {
-        NgramArchive archive;
+        infernix::runtime::speculative::NgramArchive archive;
         require(archive.publish(begin(archive, "overlap", source)), "overlap source seed");
         auto request  = archive.begin("overlap", {});
         auto snapshot = request->snapshot();
@@ -206,11 +206,11 @@ void overlapping_clear() {
 }
 
 void maximal_live_match() {
-    using detail::NgramProposer;
+    using infernix::runtime::speculative::NgramProposer;
     for (std::uint32_t history = 4; history <= 64; history += 4) {
         for (std::uint32_t maximum = 3; maximum <= 65; ++maximum) {
-            NgramMatch live{std::vector<TokenId>(maximum, 1), history};
-            require(NgramProposer::maximal(live, history, maximum), "full live match not maximal");
+            infernix::runtime::speculative::NgramMatch live{std::vector<TokenId>(maximum, 1), history};
+            require(infernix::runtime::speculative::NgramProposer::maximal(live, history, maximum), "full live match not maximal");
             for (std::uint32_t matched = 0; matched <= history; ++matched) {
                 for (std::uint32_t count = 0; count <= maximum; ++count) {
                     require(!(matched > live.matched ||
@@ -219,23 +219,23 @@ void maximal_live_match() {
                 }
             }
             --live.matched;
-            require(!NgramProposer::maximal(live, history, maximum),
+            require(!infernix::runtime::speculative::NgramProposer::maximal(live, history, maximum),
                     "full draft hid a longer archive match");
             ++live.matched;
             live.tokens.pop_back();
-            require(!NgramProposer::maximal(live, history, maximum),
+            require(!infernix::runtime::speculative::NgramProposer::maximal(live, history, maximum),
                     "short draft hid a longer archive continuation");
         }
     }
 }
 
 void token_boundaries() {
-    NgramArchive archive;
+    infernix::runtime::speculative::NgramArchive archive;
     auto source = text(512, 100);
     source[128] = -1;
     source[256] = 99999;
     const std::array<TokenId, 1> boundaries{99999};
-    const NgramSourceView input{source, NgramSourceKind::Text};
+    const infernix::runtime::speculative::NgramSourceView input{source, infernix::runtime::speculative::NgramSourceKind::Text};
     auto seed = archive.begin("boundaries", std::span(&input, 1), boundaries);
     require(archive.publish(std::move(seed)), "segmented source publication");
     auto request        = archive.begin("boundaries", {});
@@ -249,7 +249,7 @@ void token_boundaries() {
     require(snapshot->propose(source, 0).tokens.empty(), "zero output budget");
     for (const auto count : {4U, 8U, 12U, 16U, 32U, 64U}) {
         const auto match = snapshot->propose(std::span(source).subspan(300, count), 31, 4);
-        require(match.matched == count && match.kind == NgramSourceKind::Text &&
+        require(match.matched == count && match.kind == infernix::runtime::speculative::NgramSourceKind::Text &&
                     match.tokens == std::vector<TokenId>(source.begin() + 300 + count,
                                                          source.begin() + 331 + count),
                 "exact contiguous lookup or provenance");
@@ -267,8 +267,8 @@ void token_boundaries() {
 }
 
 void pressure() {
-    const NgramArchiveLimits limits{512 * 1024, 2 * 1024 * 1024, 4, 64};
-    NgramArchive archive(limits);
+    const infernix::runtime::speculative::NgramArchiveLimits limits{512 * 1024, 2 * 1024 * 1024, 4, 64};
+    infernix::runtime::speculative::NgramArchive archive(limits);
     const auto code = text(16384, 100000);
     require(archive.publish(begin(archive, "coding", code)), "pressure seed");
     auto request = archive.begin("coding", {});
@@ -276,7 +276,7 @@ void pressure() {
     require(archive.publish(std::move(request)), "pin publication");
     for (int i = 0; i < 60; ++i) {
         const auto noise = text(16384, 200000 + i * 20000);
-        auto turn        = begin(archive, "coding", noise, NgramSourceKind::Reasoning);
+        auto turn        = begin(archive, "coding", noise, infernix::runtime::speculative::NgramSourceKind::Reasoning);
         if (turn) { (void)archive.publish(std::move(turn)); }
         require(archive.bytes() <= limits.total_bytes, "pinned memory escaped global bound");
     }
@@ -303,7 +303,7 @@ void pressure() {
 }
 
 void cursor_handoff() {
-    NgramArchive archive;
+    infernix::runtime::speculative::NgramArchive archive;
     for (std::uint32_t available = 0; available <= 65; ++available) {
         const auto source = text(64 + available, 1000);
         archive.clear("cursor");
@@ -317,8 +317,8 @@ void cursor_handoff() {
             for (const std::uint32_t neural : {1U, 3U, 5U, 7U, 15U}) {
                 auto indexed = snapshot->propose(history, maximum + 2);
                 auto cursor  = snapshot->continue_copy(start.source, 64, history, maximum + 2);
-                indexed = detail::NgramProposer::finish_round(std::move(indexed), maximum, neural);
-                cursor  = detail::NgramProposer::finish_round(std::move(cursor), maximum, neural);
+                indexed = infernix::runtime::speculative::NgramProposer::finish_round(std::move(indexed), maximum, neural);
+                cursor  = infernix::runtime::speculative::NgramProposer::finish_round(std::move(cursor), maximum, neural);
                 require(indexed.tokens == cursor.tokens, "cursor bypassed source-ending handoff");
                 if (!cursor.tokens.empty()) {
                     require(cursor.tokens.size() <= maximum && cursor.tokens.size() + 1 < available,
@@ -339,7 +339,7 @@ void cursor_handoff() {
 }
 
 void randomized_sources() {
-    NgramArchive archive;
+    infernix::runtime::speculative::NgramArchive archive;
     std::mt19937 random(91326);
     std::vector<std::vector<TokenId>> sources(24, std::vector<TokenId>(2048));
     for (auto& source : sources) {

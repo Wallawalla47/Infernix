@@ -69,6 +69,8 @@ constexpr Shape kShapes[] = {
     {2560, 6144, "GDN and QSA output projections"}, {12800, 2560, "PLE key/value"}, {96, 2560, "GDN a/b control"},
     {248320, 2560, "LM head (FP32 logits)", true}, {1280, 2560, "shared expert gate/up"},
     {2560, 640, "shared expert down"},
+    // Qwen4-35B-A3B Dense8's BF16 QSA parent (query, gate, key, value and the indexer's rows).
+    {9856, 2048, "Qwen4-35B QSA parent"},
 };
 
 constexpr int kTs[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
@@ -118,6 +120,8 @@ using TileR128Rows = Bf16A16TmaMmaSchedule<128, 128, 64, 64, 32, 3, 1, Bf16MmaRa
 using TileR64T128  = Bf16A16TmaMmaSchedule<64, 128, 64, 32, 32, 2>;
 using TileR64T64   = Bf16A16TmaMmaSchedule<64, 64, 64, 32, 32, 3>;
 using TileR64T32   = Bf16A16TmaMmaSchedule<64, 32, 64, 32, 16, 3>;
+// The Qwen4-35B BF16 shapes' T <= 128 tile (bf16/shapes/qwen4_35b.cu Tma128x64).
+using TileR128T64  = Bf16A16TmaMmaSchedule<128, 64, 64, 32, 32, 4>;
 
 template <class Tile, int DecodeWarps, int Stages, int PackedStages, bool Spin = false>
 Candidate tma_candidate(const char* name, int min_t, int max_t) {
@@ -275,6 +279,10 @@ std::vector<Candidate> candidates(WorkspaceArena& work, const Weight& decoded) {
     list.push_back(tma_candidate<TileR64T128, 4, 2, 3>("tm_64x128", 17, 1 << 30));
     list.push_back(tma_candidate<TileR64T64, 4, 3, 3>("tm_64x64", 17, 1 << 30));
     list.push_back(tma_candidate<TileR64T32, 4, 3, 3>("tm_64x32", 17, 1024));
+    list.push_back(tma_candidate<TileR128T64, 4, 2, 2>("tm_128x64", 9, 1 << 30));
+    list.push_back(tma_candidate<TileR128T64, 4, 3, 2>("tm_128x64s3", 9, 1 << 30));
+    list.push_back(tma_candidate<TileR128T64, 4, 2, 3>("tm_128x64p3", 9, 1 << 30));
+    list.push_back(tma_candidate<TileR128T128, 4, 2, 2>("tm_128x128n", 9, 64));
     // Reference (no production route): decode the matrix, then the BF16 route on it.
     list.push_back({"unpack", 17, 1 << 30,
                     [&work, &decoded](const Tensor& x, const Weight& p, const Weight&, Tensor& o, cudaStream_t s) {

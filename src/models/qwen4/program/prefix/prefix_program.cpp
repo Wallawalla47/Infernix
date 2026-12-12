@@ -1383,4 +1383,16 @@ std::array<std::span<const cudaEvent_t>, 2> ProgramImpl::prefix_waits(const Lane
             prefix_->capture_events(lane.prefix.capture)};
 }
 
+bool ProgramImpl::binding_room_possible(std::uint32_t index, std::uint32_t pages) const noexcept {
+    if (!prefix_) { return true; }
+    bool resident = false;
+    for (std::uint32_t other = 0; other < lanes_.size(); ++other) {
+        resident = resident || (other != index && lanes_[other].phase != Phase::Free);
+    }
+    const runtime::prefix_cache::PrefixCacheIndex& cache = prefix_->index();
+    return !resident || static_cast<std::uint64_t>(pages) <=
+                            static_cast<std::uint64_t>(pool_->available_pages()) + cache.device_evictable_blocks() +
+                                cache.device_transfer_held_blocks() + kv_grow_pages();
+}
+
 } // namespace infernix::models::qwen4::detail

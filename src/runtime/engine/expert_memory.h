@@ -26,16 +26,20 @@ inline constexpr std::uint64_t kLoadStagingBytes = 4ULL * (64ULL << 20) + (8ULL 
 inline constexpr std::uint32_t kFewExpertFrames = 2048;
 
 // What the artifact's load plan pins: the routed banks and everything else (the token embedding,
-// an offloaded vision tower).
+// an offloaded vision tower); and whether the routed experts are kept in RAM (offloaded), the only
+// case the full layout's margin covers.
 struct ExpertPinnedTerms {
     std::uint64_t expert_banks = 0;
     std::uint64_t other_pinned = 0;
+    bool experts_in_ram        = false;
 };
 
 // The RAM ledger's demand for these options: the reserve (--ram-free-mib), the load plan's pins,
 // the Program's allowance, the prefix cache's pinned Host tier (`prefix_cache_bytes`), the load
-// staging, --expert-ram-mib, --expert-pin-mib and what Windows still lets the process page-lock for
-// the device. The caller adds its own terms (pageable caches, later pins) before planning.
+// staging, the frontend's pageable caches (frontend_cache_bytes), the full layout's margin when the
+// experts are kept in RAM, --expert-ram-mib, --expert-pin-mib and what Windows still lets the process
+// page-lock for the device. The caller adds a family's own terms (Qwen4's n-gram row cache) before
+// planning.
 [[nodiscard]] expert_offload::HostMemoryDemand expert_ram_demand(const EngineOptions& options,
                                                                  const ExpertPinnedTerms& pinned,
                                                                  std::uint64_t prefix_cache_bytes,
@@ -81,6 +85,17 @@ inline constexpr std::uint64_t kMinAutoHostContextBytes = 1ULL << 30;
 [[nodiscard]] std::uint64_t auto_host_context_ceiling_bytes(HostMemorySnapshot snapshot,
                                                             const expert_offload::HostMemoryDemand& demand,
                                                             std::uint64_t startup) noexcept;
+
+// --host-context-mib auto beside the plan `demand` (expert_ram_demand's and the family's terms, without the tier): the
+// tier's size (auto_host_context_bytes) and, with --ram-resize auto, its growth room (auto_host_context_ceiling_bytes;
+// 0 when it has none). `report`: a start's Info line naming the size and the bound that set it, with the ledger at
+// Debug (a plan does not report).
+struct HostTierSize {
+    std::uint64_t bytes   = 0;
+    std::uint64_t ceiling = 0;
+};
+[[nodiscard]] HostTierSize auto_host_tier(const EngineOptions& options, const HostMemorySnapshot& snapshot,
+                                          const expert_offload::HostMemoryDemand& demand, bool report);
 
 // The automatic Host tier of a plan whose expert share is capped by the plan itself (Qwen3.8-Flash-Next's exclusive
 // RAM layout, HostMemoryDemand::expert_cap set by the instance, not by --expert-ram-mib). The cap is tested before

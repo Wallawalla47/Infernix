@@ -4547,7 +4547,7 @@ int test_ngram_proposal_only_sources() {
     auto retained_prompt = retaining.prepare(retained_input);
     const auto& retained = FrontendFactory::inspect(retained_prompt);
     using namespace infernix::models::qwen3_5;
-    const auto has_source = [&](std::string_view text, NgramSourceKind kind) {
+    const auto has_source = [&](std::string_view text, infernix::runtime::speculative::NgramSourceKind kind) {
         const auto expected = retaining.tokenize_text(text);
         return std::any_of(retained.ngram_archive_sources.begin(),
                            retained.ngram_archive_sources.end(), [&](const auto& source) {
@@ -4558,14 +4558,14 @@ int test_ngram_proposal_only_sources() {
                            });
     };
     failures +=
-        check(has_source("40: def f():", NgramSourceKind::Tool) &&
-                  has_source("Private reasoning about the edit.", NgramSourceKind::Reasoning) &&
-                  has_source("Final code goes here.", NgramSourceKind::Generated),
+        check(has_source("40: def f():", infernix::runtime::speculative::NgramSourceKind::Tool) &&
+                  has_source("Private reasoning about the edit.", infernix::runtime::speculative::NgramSourceKind::Reasoning) &&
+                  has_source("Final code goes here.", infernix::runtime::speculative::NgramSourceKind::Generated),
               "archive source roles or reasoning classification lost");
-    failures += check(!has_source("assistant\n", NgramSourceKind::Generated),
+    failures += check(!has_source("assistant\n", infernix::runtime::speculative::NgramSourceKind::Generated),
                       "archive indexed role header");
     const auto target_tokens = retained.token_ids;
-    NgramArchive archive;
+    infernix::runtime::speculative::NgramArchive archive;
     auto lease = retained_prompt.bind_ngram(archive, {.key = "frontend-session"});
     failures +=
         check(lease && retained.token_ids == target_tokens && archive.publish(std::move(lease)),

@@ -1,0 +1,143 @@
+"""Check the source tree's include layering and the temporary-switch registry.
+
+check (default): fails on any of
+  - an include between top-level areas (src/<area>, and include/infernix as "include") that LAYERS does not allow;
+  - a models/ header included from src/runtime outside src/runtime/engine (the Engine's model instances);
+  - an include from one model family into another (src/models/<family>) that source_rules_allowlist.json does not
+    list, or an allow-list entry that no longer occurs (the list only shrinks);
+  - an INFERNIX_TMP_* string in src/ or include/ that src/core/temporary_switches.cpp does not register, a direct
+    environment read of one outside that file, or a registration without its date on main.
+switches: lists the registered temporary switches oldest first, with their age in days.
+
+Adding an edge to LAYERS changes the architecture (docs/maintainer/engine-architecture.md, "Source layering"); a new
+cross-family include needs an allow-list entry with its reason, or a shared home instead (src/runtime, src/text, ...).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import pathlib
+import re
+import sys
+
+# Which areas each area may include (quoted includes, by their first path component).
+LAYERS: dict[str, frozenset[str]] = {
+    "core": frozenset({"include"}),
+    "artifact": frozenset({"core", "include"}),
+    "text": frozenset({"include"}),
+    "media": frozenset(),
+    "ops": frozenset({"core", "include"}),
+    "include": frozenset({"core", "ops"}),
+    "runtime": frozenset({"artifact", "core", "include", "ops", "models"}),
+    "models": frozenset({"artifact", "core", "include", "media", "ops", "runtime", "text"}),
+    "product": frozenset({"core", "include", "media"}),
+    "serve": frozenset({"core", "include", "media", "product", "text"}),
+    "launcher": frozenset({"serve"}),
+}
+SOURCE_SUFFIXES = {".h", ".hpp", ".cuh", ".cpp", ".cu", ".inl", ".inc"}
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+SWITCH_LITERAL = re.compile(r'"(INFERNIX_TMP_[A-Z0-9_]+)"')
+SWITCH_ENV_READ = re.compile(r'getenv\s*\(\s*"INFERNIX_TMP_')
+REGISTRATION = re.compile(r'\{"(INFERNIX_TMP_[A-Z0-9_]+)",\s*Scope::\w+,\s*Kind::\w+(?:,\s*"([^"]*)")?\}')
+REGISTRY = "src/core/temporary_switches.cpp"
+
+
+def sources(root: pathlib.Path):
+    for base in (root / "src", root / "include"):
+        for path in sorted(base.rglob("*")):
+            if path.suffix in SOURCE_SUFFIXES and path.is_file():
+                yield path.relative_to(root).as_posix(), path.read_text(encoding="utf-8", errors="replace")
+
+
+def area_of(rel: str) -> str:
+    return "include" if rel.startswith("include/") else rel.split("/")[1]
+
+
+def target_area(include: str, areas: set[str]) -> str | None:
+    head = include.split("/", 1)[0]
+    if head == "infernix":
+        return "include"
+    return head if head in areas and "/" in include else None
+
+
+def registrations(root: pathlib.Path) -> list[tuple[str, str | None]]:
+    text = (root / REGISTRY).read_text(encoding="utf-8")
+    return [(m.group(1), m.group(2)) for m in REGISTRATION.finditer(text)]
+
+
+def check(root: pathlib.Path, allowlist_path: pathlib.Path) -> list[str]:
+    allow = json.loads(allowlist_path.read_text(encoding="utf-8"))
+    families = set(allow["families"])
+    allowed_cross = {(e["file"], e["include"]) for e in allow["cross_family"]}
+    areas = {p.name for p in (root / "src").iterdir() if p.is_dir()}
+    missing_layers = sorted(areas - LAYERS.keys())
+    errors = [f"src/{a}: an area LAYERS does not describe" for a in missing_layers]
+    errors += [f"source_rules_allowlist.json: {e['file']} -> {e['include']} gives no reason from \"reasons\""
+               for e in allow["cross_family"] if e.get("reason") not in allow.get("reasons", {})]
+    registered = {name for name, _ in registrations(root)}
+    seen_cross: set[tuple[str, str]] = set()
+    for rel, text in sources(root):
+        area = area_of(rel)
+        for m in INCLUDE.finditer(text):
+            include = m.group(1)
+            target = target_area(include, areas)
+            if target is None or target == area:
+                if area == "models" and target == "models":
+                    family = rel.split("/")[2] if rel.count("/") >= 3 else None
+                    other = include.split("/")[1] if include.count("/") >= 2 else None
+                    if other in families and other != family:
+                        if family not in families:
+                            errors.append(f"{rel}: shared model code includes the {other} family ({include})")
+                        elif (rel, include) in allowed_cross:
+                            seen_cross.add((rel, include))
+                        else:
+                            errors.append(f"{rel}: includes another model family's header {include} "
+                                          "(not in tools/source_rules/source_rules_allowlist.json)")
+                continue
+            if target not in LAYERS.get(area, frozenset()):
+                errors.append(f"{rel}: the {area} area may not include {target} ({include})")
+            elif area == "runtime" and target == "models" and not rel.startswith("src/runtime/engine/"):
+                errors.append(f"{rel}: only src/runtime/engine may include model headers ({include})")
+        if rel != REGISTRY:
+            if SWITCH_ENV_READ.search(text):
+                errors.append(f"{rel}: reads an INFERNIX_TMP_ switch from the environment; use core/temporary_switches.h")
+            for name in sorted(set(SWITCH_LITERAL.findall(text)) - registered):
+                errors.append(f"{rel}: {name} is not registered in {REGISTRY}")
+    for rel, include in sorted(allowed_cross - seen_cross):
+        errors.append(f"source_rules_allowlist.json: {rel} no longer includes {include}; remove the entry")
+    for name, since in registrations(root):
+        try:
+            datetime.date.fromisoformat(since or "")
+        except ValueError:
+            errors.append(f"{REGISTRY}: {name} has no date on main (YYYY-MM-DD)")
+    return errors
+
+
+def main() -> int:
+    here = pathlib.Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", nargs="?", default="check", choices=["check", "switches"])
+    parser.add_argument("--root", type=pathlib.Path, default=here.parents[1])
+    parser.add_argument("--allowlist", type=pathlib.Path, default=here / "source_rules_allowlist.json")
+    args = parser.parse_args()
+    if args.command == "switches":
+        today = datetime.date.today()
+        rows = sorted(registrations(args.root), key=lambda r: r[1] or "")
+        for name, since in rows:
+            age = (today - datetime.date.fromisoformat(since)).days if since else "?"
+            print(f"{since or 'undated':10s} {age:>4} d  {name}")
+        return 0
+    errors = check(args.root, args.allowlist)
+    for error in errors:
+        print(error, file=sys.stderr)
+    if errors:
+        print(f"FAIL source rules: {len(errors)} problem(s)", file=sys.stderr)
+        return 1
+    print("PASS source rules")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace infernix::models::qwen3_5 {
+namespace infernix::runtime::speculative {
 
 // Per-request views, independent of the archive's retained per-session source limit.
 inline constexpr std::size_t kNgramRequestSourceCapacity = 1024;
@@ -101,4 +101,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace infernix::models::qwen3_5
+} // namespace infernix::runtime::speculative

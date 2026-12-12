@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwen3_5/ngram.h"
+#include "runtime/speculative/ngram.h"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +15,7 @@
 #include <xmmintrin.h>
 #endif
 
-namespace infernix::models::qwen3_5::detail {
+namespace infernix::runtime::speculative {
 
 // A bounded, position-indexed proposal corpus. It never owns target state.
 // Absolute positions make overwritten ring entries rejectable before a read.
@@ -306,4 +306,4 @@ private:
     }
 };
 
-} // namespace infernix::models::qwen3_5::detail
+} // namespace infernix::runtime::speculative

@@ -2470,12 +2470,14 @@ void run_storage_part(KvCacheStorage storage, std::uint32_t prepare_seed) {
     expect(ops::qsa_prepare_supports(storage), std::string("qsa_prepare supports ") + storage_name(storage));
     test_prepare(storage, prepare_seed);
     // Qwen4-35B-A3B: 16 query heads over the 2 KV heads (8 a KV head, its exact instance): decode across the
-    // dense/selected boundary, verification, a split-K prefill and the prompt route's dense, boundary and selected
-    // calls.
+    // dense/selected boundary, verification (3 columns: the narrowest call past one wave, which INT8, FP8, NVFP4 and
+    // FP8/NVFP4 KV run as two 256-thread CTAs an SM, as the 8-row decode does), a split-K prefill and the prompt
+    // route's dense, boundary and selected calls.
     kHeads          = 16;
     kGeometry.heads = 16;
     const AttentionCase cases16[] = {{"16 heads decode W=1 B=2", 1, {2050, 2051}},
                                      {"16 heads decode W=1 B=8", 1, {2051, 2300, 2700, 3001, 3500, 4000, 4500, 5003}},
+                                     {"16 heads verify W=3 B=1", 3, {3001}},
                                      {"16 heads verify W=5 B=2", 5, {3001, 4093}},
                                      {"16 heads prefill W=40 B=1", 40, {5000}},
                                      {"16 heads prompt W=256 B=1 dense", 256, {0}},

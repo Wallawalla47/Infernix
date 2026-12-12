@@ -829,7 +829,8 @@ Flash-Next kernel integer-issue-bound at 74 TFLOP/s.
 - **Workers.** Six by default, dynamic handout, worker 0 the miss service. Flash-Next measured
   that more workers lose. The Engine's round thread runs alone on the last P-core (both its logical
   CPUs), which the workers leave free (`OffloadOptions::engine_isolate`, placement.h): Ornith's
-  CPU-bound offloaded decode +0.3 % in 4/4 pairs (2026-10-28); Flash-Next measured flat or slower and stays unpinned.
+  CPU-bound offloaded decode +0.3 % in 4/4 pairs (2026-10-28); Flash-Next measured flat or slower on that one core
+  and runs its round thread on every P-core, the Engine's placement for a Program that places none (2026-12-11).
 - **Budget.** Memory-bound at ~55 GB/s: ~100 µs per 5.31 MB record at T = 1.
 - **Startup calibration.** The engine measures its rate per column count for the divisor and the
   CPU cap.

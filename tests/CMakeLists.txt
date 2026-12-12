@@ -28,6 +28,16 @@ foreach(test_name IN LISTS infernix_registered_tests)
     set_tests_properties(${test_name} PROPERTIES
       RUN_SERIAL TRUE LABELS "gpu;real" SKIP_RETURN_CODE 77)
   endif()
+  # Every entry says whether it needs a CUDA device (infernix_add_test's CPU / GPU), so `ctest -LE gpu` runs no
+  # device test: an unlabelled op test there once crashed two timed A/B arms beside them.
+  get_test_property(${test_name} LABELS test_labels)
+  if(NOT "cpu" IN_LIST test_labels AND NOT "gpu" IN_LIST test_labels)
+    message(FATAL_ERROR "${test_name}: label it cpu or gpu (infernix_add_test's CPU / GPU, or "
+                        "set_property(TEST ... APPEND PROPERTY LABELS ...) after an add_test)")
+  endif()
+  if("cpu" IN_LIST test_labels AND "gpu" IN_LIST test_labels)
+    message(FATAL_ERROR "${test_name}: labelled both cpu and gpu")
+  endif()
   get_test_property(${test_name} TIMEOUT test_timeout)
   if(NOT test_timeout)
     if(test_name MATCHES "_real")

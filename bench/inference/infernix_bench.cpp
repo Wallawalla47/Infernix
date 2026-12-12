@@ -379,6 +379,7 @@ int main(int argc, char** argv) {
             env.machine.h2d_bytes_per_second = measure_h2d(options.device);
         }
         env.prefill_chunk = engine.options().prefill_chunk; // the model's default when unset
+        env.a8_activations = engine.options().a8_activations; // Qwen4-35B-A3B Dense8's default takes them
         // --spec auto resolves to the artifact's drafter (or none); --draft-tokens auto to a ceiling,
         // or on Qwen3.5/3.6 without adaptive-mtp to a fixed length.
         env.speculative.backend           = engine.options().speculative.backend;

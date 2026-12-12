@@ -111,8 +111,9 @@ EngineCore requires one contract of every family's Program beyond its rounds and
 `runtime::EngineProgramContract` (`src/runtime/contract/program.h`), and `static_assert`s it: maintenance
 outside rounds and its waker, the round thread's CPU placement, the prefix cache's SSD polling, idle
 write-back and resume grid, the periodic save, the expert cache's totals, and what a finished or refused
-request reports. A family without a feature implements its member as a no-op (Flash-Next's round thread
-runs unpinned; Qwen3.5's binding never refuses on its own), so a new family's Program that lacks one fails
+request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
+thread, which then runs on a hybrid CPU's fast cores like every round thread its Program does not place;
+Qwen3.5's binding never refuses on its own), so a new family's Program that lacks one fails
 to compile instead of silently losing SSD polling, resizes or a periodic save.
 
 ### 2.3 HybridResourceManager
@@ -590,10 +591,10 @@ no cached prefix that external requests could hit.
 |---|---|
 | Public Engine facade | `include/infernix/engine.h`, `src/runtime/engine/engine.cpp` |
 | Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `request_record.h`, `scheduler.h`, `engine_metrics.inl`, `next_turn_prefill.inl` |
-| Instance construction | `src/runtime/engine/model_instance.*` |
+| Instance construction | each family's own start-up sequence: `src/runtime/engine/model_instance.*` (Qwen3.5 family), `qwen4_instance.*`, `inkling2_instance.*`; the steps they share as plain functions, no base class: `instance_common.*` (companion search, prefix-cache signature and restore record, load summary, shared refusals and reports), `engine_plan.*`, `expert_memory.*`, `kv_capacity.*`, `model_shelf.*` |
 | Engine connection to the prefix cache | `src/runtime/engine/context_cache/` |
 | Model-agnostic prefix index, tap planner and cost model | `src/runtime/prefix_cache/` |
-| Model-agnostic speculative policies (the block drafters' calibrated draft length) | `src/runtime/speculative/` |
+| Model-agnostic speculative policies and sources (the block drafters' calibrated draft length; the n-gram archive, proposer and tree) | `src/runtime/speculative/` |
 | Public request, execution and resource contracts | `src/runtime/contract/` |
 | Model config, binding and read-only data | `src/models/qwen3_5/config.*`, `load/`, `model.*` |
 | Native parameters and fixed model calls | `src/models/qwen3_5/execution/` |
@@ -604,6 +605,29 @@ no cached prefix that external requests could hit.
 | Closed compute and state-transition Ops | `src/ops/`, `include/infernix/ops/` |
 | Input conversion, media acquisition and the HTTP Gateway | `src/product/`, `src/media/decode/`, `src/serve/` |
 | Converter and Python container tools | `tools/convert/`, `tools/artifact/` |
+
+### Source layering
+
+`tools/source_rules/check_source_rules.py` (CTest `infernix_source_rules_check`) keeps the include
+structure that the table above describes:
+
+- An area (`src/<area>`, and `include/infernix` as `include`) includes only the areas its `LAYERS`
+  entry lists. `core` sits under everything; `ops` includes only `core` and the public headers;
+  `runtime` and `models` may use `artifact`, `core` and `ops`; `product`, `serve` and `launcher`
+  never include `runtime` or `models` (they reach a model through the public Engine).
+- In `src/runtime`, only the Engine's model instances (`src/runtime/engine`) include model
+  headers.
+- A model family (`src/models/qwen3_5`, `qwen4`, `inkling2`) includes another family only where
+  `tools/source_rules/source_rules_allowlist.json` lists that include with its reason. The list may
+  only shrink: an entry whose include is gone fails the check until it is removed. Code that two
+  families share and that needs nothing family-specific moves to a shared area instead (the n-gram
+  sources to `src/runtime/speculative`, the BPE tokenizer to `src/text`). Shared model code
+  (`src/models/*.h`, `src/models/ablate`) includes no family.
+- Every `INFERNIX_TMP_*` name in `src` and `include` is registered in
+  `src/core/temporary_switches.cpp` with the date it reached main, and nothing else reads one from
+  the environment. `check_source_rules.py switches` lists them oldest first.
+
+A new area edge is an architecture change: change `LAYERS` and this section together.
 
 The public C++ interface serves in-repository applications; Infernix does not install or export a C++
 SDK. The v3 container (`.infernix`, or `.ninfer` from NInfer) is the only C++ product artifact; the

@@ -482,10 +482,10 @@ struct AttentionShared {
     static_assert(kStage % 16 == 0 && kBytes <= 99 * 1024, "one CTA's shared memory on sm_120");
 };
 
-// Threads of attention_kernel: one warp per token in the score phase, and two threads per output
-// dimension in the value phase, each folding half of the group's heads.
+// attention_kernel's default threads: one warp per token in the score phase, and two threads per output dimension in
+// the value phase, each folding half of the group's heads. Its 256-thread instance folds every head of a dimension in
+// one thread.
 constexpr int kAttentionThreads = 512;
-constexpr int kAttentionWarps   = kAttentionThreads / 32;
 
 // One CTA per (split, KV head, column): the column's query heads of this KV head over one slice of
 // its attended tokens. Partials (max, sum, unnormalized output) go to workspace when split > 1.
@@ -500,10 +500,10 @@ constexpr int kAttentionWarps   = kAttentionThreads / 32;
 // reference order and does not depend on Group, the staging or the thread mapping: the score's fma
 // order over r and the butterfly, the tile's online-softmax update (an exact maximum, then l summed
 // serially in token order) and the in-order value fold, under the fixed split partition.
-// `MinBlocks` 2 caps the registers at 64 so two CTAs share an SM (the NVFP4 decode launch past one wave):
-// the same arithmetic, so the same bits.
-template <KvCacheStorage Storage, int Group, bool Exact, int Stages, int MinBlocks = 1>
-__global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
+// `MinBlocks` 2 caps the registers so two CTAs share an SM (the decode launches past one wave), and `Threads` 256 gives
+// each dimension one thread for all the heads (score tokens 8 warps at a time): the same arithmetic, so the same bits.
+template <KvCacheStorage Storage, int Group, bool Exact, int Stages, int MinBlocks = 1, int Threads = kAttentionThreads>
+__global__ void __launch_bounds__(Threads, MinBlocks)
     attention_kernel(const bf16* __restrict__ q, int heads, int kv_heads, PagedKVLayerView kv, QsaPageSpaces spaces,
                      const std::int32_t* __restrict__ tables, int table_stride,
                      const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
@@ -512,8 +512,10 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
                      float* __restrict__ partial, bf16* __restrict__ out, detail::QsaVqWindow vq) {
     using Tile   = KVTile<Storage>;
     using Shared = AttentionShared<Storage, Group, Stages>;
-    static_assert(Group % 2 == 0, "two threads per dimension split the heads");
-    constexpr int Half = Group / 2;
+    static_assert(Threads == 512 || Threads == 256, "two threads a dimension, or one");
+    constexpr int kThreads = Threads, kWarps = Threads / 32, kDimensionThreads = Threads / kHeadDim;
+    static_assert(Group % kDimensionThreads == 0, "a dimension's threads split the heads evenly");
+    constexpr int kOwnHeads = Group / kDimensionThreads; // the heads a thread folds in the value phase
     pdl::enter();
     const int split = blockIdx.x, kv_head = blockIdx.y, t = blockIdx.z;
     const int group = Exact ? Group : heads / kv_heads;
@@ -558,7 +560,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
                 return static_cast<std::size_t>(kv_head + kv_heads * page) * kPagedKVPageSize +
                        (tokens[buf][j] & kPagedKVPageMask);
             };
-            for (int c = threadIdx.x; c < n * (KC + VC); c += kAttentionThreads) {
+            for (int c = threadIdx.x; c < n * (KC + VC); c += kThreads) {
                 const int j = c / (KC + VC), r = c % (KC + VC);
                 const bool is_key = r < KC;
                 const int chunk   = is_key ? r : r - KC;
@@ -571,7 +573,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
                 cp_async<16, Cache::cg>(stage + (is_key ? Tile::kKeyCodes : Tile::kValueCodes) + j * bytes + 16 * chunk,
                                         static_cast<const unsigned char*>(base) + row_at(j, page) * bytes + 16 * chunk);
             }
-            for (int c = threadIdx.x; c < n * 32; c += kAttentionThreads) {
+            for (int c = threadIdx.x; c < n * 32; c += kThreads) {
                 const int j = c / 32, role = (c / 16) % 2, chunk = c % 16;
                 const int key  = tokens[buf][j];
                 const int mode = detail::vq_read_mode(vq, key, p, call_first);
@@ -583,7 +585,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
                                     detail::vq_window_row(window_row, kv_head, kv_heads, kv_window_slot(key)) * kHeadDim;
                 cp_async<16, Cache::cg>(stage + (role ? Tile::kValues : 0) + j * kHeadDim + 16 * chunk, src + 16 * chunk);
             }
-            for (int c = threadIdx.x; c < n * 2; c += kAttentionThreads) {
+            for (int c = threadIdx.x; c < n * 2; c += kThreads) {
                 const int j = c / 2, role = c % 2;
                 const int key = tokens[buf][j];
                 int page;
@@ -609,7 +611,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
     // VQ2 codebook for code decoding (in the first tile's copy group).
     const std::int8_t* codebook = reinterpret_cast<const std::int8_t*>(smem + Shared::kCodebook);
     if constexpr (Tile::kVq) {
-        for (int i = threadIdx.x; i < static_cast<int>(sizeof(kKVCacheVq2Codebook)) / 16; i += kAttentionThreads) {
+        for (int i = threadIdx.x; i < static_cast<int>(sizeof(kKVCacheVq2Codebook)) / 16; i += kThreads) {
             cp_async<16>(smem + Shared::kCodebook + 16 * i, g_kv_cache_vq2_codebook + 16 * i);
         }
     }
@@ -629,7 +631,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
                     (tokens[buf][j] & kPagedKVPageMask)) *
                    bytes;
         };
-        for (int c = threadIdx.x; c < n * (KC + VC); c += kAttentionThreads) {
+        for (int c = threadIdx.x; c < n * (KC + VC); c += kThreads) {
             const int j = c / (KC + VC), r = c % (KC + VC);
             const bool is_key = r < KC;
             const int chunk   = is_key ? r : r - KC;
@@ -644,7 +646,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
                                         offset(j, page, is_key ? Tile::kKeyRowBytes : Tile::kValueRowBytes) + 16 * chunk);
         }
         if constexpr (Tile::kKeyScaleBytes > 0) {
-            for (int j = threadIdx.x; j < n; j += kAttentionThreads) {
+            for (int j = threadIdx.x; j < n; j += kThreads) {
                 int page;
                 const void* base = detail::qsa_space_plane(spaces, kv.k_scale_pages.data, spaces.host_k_scale,
                                                            spaces.lent_k_scale, ids[buf][j], page);
@@ -654,7 +656,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
             }
         }
         if constexpr (Tile::kValueScaleBytes > 0) {
-            for (int j = threadIdx.x; j < n; j += kAttentionThreads) {
+            for (int j = threadIdx.x; j < n; j += kThreads) {
                 int page;
                 const void* base = detail::qsa_space_plane(spaces, kv.v_scale_pages.data, spaces.host_v_scale,
                                                            spaces.lent_v_scale, ids[buf][j], page);
@@ -673,7 +675,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
         issue(0, 0, 0);
     }
     // The query heads: one 16-byte load of eight elements per thread.
-    for (int i = threadIdx.x; i < group * kHeadDim / 8; i += kAttentionThreads) {
+    for (int i = threadIdx.x; i < group * kHeadDim / 8; i += kThreads) {
         const int h = i / (kHeadDim / 8), d0 = 8 * (i % (kHeadDim / 8));
         const uint4 raw = *reinterpret_cast<const uint4*>(
             q + (static_cast<std::size_t>(t) * heads + kv_head * group + h) * kHeadDim + d0);
@@ -691,7 +693,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
     __syncthreads();
     if constexpr (Tile::kRotatedKeys) {
         // Keys are stored in the normalized Hadamard domain; rotate each query head the same way.
-        for (int h = warp; h < group; h += kAttentionWarps) {
+        for (int h = warp; h < group; h += kWarps) {
             float v[8];
 #pragma unroll
             for (int r = 0; r < 8; ++r) { v[r] = qs[q_at(h, lane, r)]; }
@@ -701,12 +703,12 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
         }
         __syncthreads();
     }
-    // Value phase: this thread's dimension and its half of the heads.
-    const int d_own = threadIdx.x % kHeadDim, h_base = (threadIdx.x / kHeadDim) * Half;
+    // Value phase: this thread's dimension and its share of the heads (half, or all at 256 threads).
+    const int d_own = threadIdx.x % kHeadDim, h_base = (threadIdx.x / kHeadDim) * kOwnHeads;
     const auto mine = [&](int i) { return Exact || h_base + i < group; };
-    float acc[Half];
+    float acc[kOwnHeads];
 #pragma unroll
-    for (int i = 0; i < Half; ++i) { acc[i] = 0.0F; }
+    for (int i = 0; i < kOwnHeads; ++i) { acc[i] = 0.0F; }
     for (int i = 0; i < tiles; ++i) {
         const int n = min(kTokenTile, end - (begin + i * kTokenTile));
         const int s = Stages == 2 ? i % 2 : 0;
@@ -731,7 +733,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
             // Keep a row's exact copy when its tag matches the stored codes (staged rows always), and
             // decode the codes of every other row into the INT8 planes, the row scale as each group's.
             unsigned char* st = smem + s * Shared::kStage;
-            for (int c = threadIdx.x; c < n * 2; c += kAttentionThreads) {
+            for (int c = threadIdx.x; c < n * 2; c += kThreads) {
                 const int j = c / 2, role = c % 2;
                 const int key  = tokens[s][j];
                 const int mode = detail::vq_read_mode(vq, key, p, call_first);
@@ -754,7 +756,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
                 st[Tile::kKeep + 2 * j + role] = keep ? 1 : 0;
             }
             __syncthreads();
-            for (int c = threadIdx.x; c < n * 64; c += kAttentionThreads) {
+            for (int c = threadIdx.x; c < n * 64; c += kThreads) {
                 const int j = c / 64, role = (c / 32) % 2, w = c % 32;
                 if (st[Tile::kKeep + 2 * j + role] != 0) { continue; }
                 uint2 codes8;
@@ -780,7 +782,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
             // Each packed row rewritten in place as the bf16 storage holds it, a warp a row: every lane reads its
             // code bytes, nibbles and the side record, then (__syncwarp) writes its eight decoded values over them.
             unsigned char* st = smem + s * Shared::kStage;
-            for (int c = warp; c < n * 2; c += kAttentionWarps) {
+            for (int c = warp; c < n * 2; c += kWarps) {
                 const int j = c >> 1, role = c & 1;
                 unsigned char* row = st + (role ? Tile::kValues + j * Tile::kValueBytes : j * Tile::kKeyBytes);
                 const uint2 side   = *reinterpret_cast<const uint2*>(
@@ -796,7 +798,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
         }
         const unsigned char* stage = smem + s * Shared::kStage;
         // Scores: one warp per token, all query heads of the group.
-        for (int j = warp; j < n; j += kAttentionWarps) {
+        for (int j = warp; j < n; j += kWarps) {
             float k[8];
 #pragma unroll
             for (int r = 0; r < 8; ++r) { k[r] = Tile::key(stage, j, lane + 32 * r); }
@@ -818,7 +820,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
         __syncthreads();
         // Online softmax per head: the tile's exact maximum, the exponentials in parallel, then l
         // in token order.
-        for (int h = warp; h < group; h += kAttentionWarps) {
+        for (int h = warp; h < group; h += kWarps) {
             const float a = lane < n ? probs[h][lane] : -INFINITY;
             const float b = lane + 32 < n ? probs[h][lane + 32] : -INFINITY;
             const float m = fmaxf(m_run[h], warp_max(fmaxf(a, b)));
@@ -838,7 +840,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
             l_run[h] = l;
         }
 #pragma unroll
-        for (int i = 0; i < Half; ++i) {
+        for (int i = 0; i < kOwnHeads; ++i) {
             if (mine(i)) { acc[i] *= rescale[h_base + i]; }
         }
         // Values, folded in token order, four tokens' probabilities a load.
@@ -847,7 +849,7 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
 #pragma unroll
             for (int u = 0; u < 4; ++u) { v[u] = j0 + u < n ? Tile::value(stage, j0 + u, d_own) : 0.0F; }
 #pragma unroll
-            for (int i = 0; i < Half; ++i) {
+            for (int i = 0; i < kOwnHeads; ++i) {
                 if (mine(i)) {
                     const float4 pr = *reinterpret_cast<const float4*>(&probs[h_base + i][j0]);
                     acc[i] += pr.x * v[0];
@@ -865,11 +867,11 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
         __syncthreads(); // the query heads are no longer read
         float* rows = qs; // [Group][256]
 #pragma unroll
-        for (int i = 0; i < Half; ++i) {
+        for (int i = 0; i < kOwnHeads; ++i) {
             if (mine(i)) { rows[(h_base + i) * kHeadDim + d_own] = acc[i]; }
         }
         __syncthreads();
-        for (int h = warp; h < group; h += kAttentionWarps) {
+        for (int h = warp; h < group; h += kWarps) {
             float v[8];
 #pragma unroll
             for (int r = 0; r < 8; ++r) { v[r] = rows[h * kHeadDim + lane + 32 * r]; }
@@ -879,12 +881,12 @@ __global__ void __launch_bounds__(kAttentionThreads, MinBlocks)
         }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < Half; ++i) {
+        for (int i = 0; i < kOwnHeads; ++i) {
             if (mine(i)) { acc[i] = rows[(h_base + i) * kHeadDim + d_own]; }
         }
     }
 #pragma unroll
-    for (int i = 0; i < Half; ++i) {
+    for (int i = 0; i < kOwnHeads; ++i) {
         if (!mine(i)) { continue; }
         const int h = h_base + i, head = kv_head * group + h;
         if (splits == 1) {
@@ -1348,18 +1350,19 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     // A column attends to at most budget + ratio - 1 tokens (dense below the budget, selected blocks
     // and the open block above it), so this bounds every split's tiles.
     const int split_tokens = (geometry.budget + geometry.ratio - 1 + splits - 1) / splits;
-    const auto launch = [&]<KvCacheStorage Storage, int Group, bool Exact, int Stages, int MinBlocks = 1>() {
+    const auto launch = [&]<KvCacheStorage Storage, int Group, bool Exact, int Stages, int MinBlocks = 1,
+                             int Threads = kAttentionThreads>() {
         using Shared                = AttentionShared<Storage, Group, Stages>;
         constexpr std::size_t bytes = Shared::kBytes;
-        constexpr auto kernel       = attention_kernel<Storage, Group, Exact, Stages, MinBlocks>;
+        constexpr auto kernel       = attention_kernel<Storage, Group, Exact, Stages, MinBlocks, Threads>;
         static const bool reserved  = [] {
-            return cudaFuncSetAttribute(attention_kernel<Storage, Group, Exact, Stages, MinBlocks>,
+            return cudaFuncSetAttribute(attention_kernel<Storage, Group, Exact, Stages, MinBlocks, Threads>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(Shared::kBytes)) == cudaSuccess;
         }();
         require(reserved, "attention shared memory cannot be reserved");
         const cudaError_t error = pdl::launch_consumer(
-            {grid, dim3(kAttentionThreads), bytes, stream}, kernel, static_cast<const bf16*>(q.data), geometry.heads,
+            {grid, dim3(Threads), bytes, stream}, kernel, static_cast<const bf16*>(q.data), geometry.heads,
             geometry.kv_heads, layer.kv, layer.spaces, tables, stride, rows, pos, batch.width, geometry.ratio,
             static_cast<const std::int32_t*>(ws.selected), static_cast<const std::int32_t*>(ws.counts), top_blocks,
             splits, scale, ws.partial, static_cast<bf16*>(out.data), vq_args);
@@ -1380,6 +1383,24 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
         // slower), and only past one wave: at most one wave it ran 6-12 % slower at 8K (one or two columns) and equal
         // at 128K; past it, at three to eight columns, 6-14 % faster at 1K-4K, 4-9 % at 8K and 7-13 % at 128K against
         // a control that also drifted (op bench, 2026-12-03, design §19.3.14). The same arithmetic, so the same bits.
+        // Two 256-thread CTAs an SM past one wave at 8 heads a KV head (Qwen4-35B-A3B) for INT8, FP8, NVFP4 and FP8-key
+        // NVFP4-value KV: one thread a dimension folds all 8 heads, the same arithmetic, so the same bits (output
+        // digests equal at every case), and no instance spills. Op bench at 16 heads, 8K context, widths 3-8 (RTX
+        // 5090, 2026-12-12; the timer counts in ~2 us steps): INT8 20.3-34.8 -> 18.4-28.7 us (-8 to -18 %), FP8 -11 to
+        // -21 %, NVFP4 -6 to -17 %, FP8/NVFP4 -6 to -25 %; at one or two columns (one wave) it is not used. In a
+        // DFlash2 decode of a ~3.2K-token prompt (Dense8, INT8 KV, nsys) the kernel's time a round fell 191.9 -> 153.9
+        // us. VQ2 was mixed (-6 % at 3-4 columns, level past) and K4V2 one step slower at 4-5 columns, so they keep the
+        // 512-thread launch, as do BF16 and packed BF16 KV, whose stages do not fit two CTAs. At 12 heads a KV head the
+        // 256-thread instances spill (INT8, FP8, FP8/NVFP4: 12-17 local loads).
+        constexpr bool kTwo256 = Storage == KvCacheStorage::Int8Group64 || Storage == KvCacheStorage::Fp8E4M3Row256 ||
+                                 Storage == KvCacheStorage::Nvfp4Group16 || Storage == KvCacheStorage::Fp8KeyNvfp4Value;
+        if constexpr (Group == 8 && Exact && kTwo256) {
+            static_assert(2 * (One::kBytes + 1024) <= 100 * 1024, "two CTAs' shared memory fits an SM");
+            if (past_one_wave(grid)) {
+                launch.template operator()<Storage, Group, Exact, 1, 2, 256>();
+                return;
+            }
+        }
         if constexpr (Storage == KvCacheStorage::Nvfp4Group16 && Group == 12 && Exact) {
             if (past_one_wave(grid)) {
                 launch.template operator()<Storage, Group, Exact, 1, 2>();
