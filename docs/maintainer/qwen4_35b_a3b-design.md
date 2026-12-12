@@ -236,7 +236,7 @@ Written ~04:00 GMT; the survey (§23.2) corrected the first three points the sam
 | L1 kernel floor ~1.4 µs + bytes / 1.67 TB/s; empty graph kernel 2.82 µs | §8's model; ≤ 2 kernels a mixer, ≤ ~14 kernels a GDN layer |
 | L2 ≥ 32 KB of loads in flight per SM decides T ≤ 8 speed | every decode GEMV, mixer and expert kernel sized for it |
 | L3 a partial second wave costs 25-30 % | grids fixed per (B, T) at startup to whole waves; few-row matrices (router 257 rows, HC inject rows) one row per warp |
-| L4 `bf16_p12` 1.26× at T = 1-4 | the exact recipe binds BF16 dense, HC and head as `bf16_p12`; the P12 direct and TMA kernels get the 35B shapes |
+| L4 `bf16_p12` 1.26× at T = 1-4 | the exact recipe binds BF16 dense, HC and head as `bf16_p12`; the P12 direct and TMA kernels get the 35B shapes (the QSA parent [9,856, 2,048] measured slower past 4 columns and stays BF16, §21) |
 | L5 a norm in a GEMV prologue was 2-4× slower | the hyper-connection norm is its own pass inside the mixer's first kernel, not a GEMV prologue; projections read finished BF16 inputs |
 | L6 epilogues writing consumers' layouts +1.8 % | QSA parent projection writes q, gate, k, v, indexer q/k in their consumers' layouts |
 | L7 PDL pair boundaries ~0 µs | every decode chain is PDL; streaming kernels trigger after their main loop |
@@ -332,7 +332,7 @@ final mixer (no norm) → head logits FP32 → sampler; MTP or DFlash2 drafts fr
 | Artifact | Contents | Per-token bytes [E] | Resident weights [E] | Status |
 |---|---|---:|---:|---|
 | **RadixArk exact** | experts NVFP4 `rg16` byte for byte with their static input scales; dense, HC, router, shared expert, head and MTP dense BF16 word-exact (bound as `bf16_p12` at load, L4); embedding BF16 (or `--embedding-host`); MTP experts re-quantized `q4_g64_fp16` draft-only (0.43 GB; output unchanged, acceptance only; Flash-Next's drafter precedent); n-gram FP8 volume byte for byte | 4.06 GB | ~22.7 GB (+0.43 GB with MTP experts) | built together with Dense8 (owner); the quality anchor |
-| **RadixArk Dense8** (`qwen4_35b_a3b_nvfp4_dense8`) | recipe B's classes in `q8_g32_fp16`: GDN q/k/v/z/output, QSA output, shared experts, HC mixers, PLE projections, final mixer, head. The router, shared-expert gate, GDN a/b, embedding and the QSA q/gate/k/v/indexer parent (one group with the selection-sensitive indexer) stay BF16 (`bf16_p12` at load) | 3.24 GB (3.13 with the BF16 group as `bf16_p12`) | ~21.4 GB (+0.43 GB with MTP experts) | **primary implementation** (owner, O2); KLD reported. Candidate variant: the QSA group in Q8 (−0.19 GB a token), adopted only if KLD and top-k selection agreement stay within bounds |
+| **RadixArk Dense8** (`qwen4_35b_a3b_nvfp4_dense8`) | recipe B's classes in `q8_g32_fp16`: GDN q/k/v/z/output, QSA output, shared experts, HC mixers, PLE projections, final mixer, head. The router, shared-expert gate, GDN a/b, embedding and the QSA q/gate/k/v/indexer parent (one group with the selection-sensitive indexer) stay BF16 (not packed at load: the parent measured slower as `bf16_p12` past 4 columns, §21) | 3.24 GB | ~21.4 GB (+0.43 GB with MTP experts) | **primary implementation** (owner, O2); KLD reported. Candidate variant: the QSA group in Q8 (−0.19 GB a token), adopted only if KLD and top-k selection agreement stay within bounds |
 | **GGUF bit-exact** (ggml-org Q4_K_M / Q6_K / Q8_0; Unsloth UD) | Flash-Next's GGUF importer (`tools/convert --gguf`), Qwen4 tensor names (llama.cpp merges down + inject; `eh_proj`); engram tables separate | 2.52 GB (Q4_K_M-like) | ~17-20 GB | P3: llama.cpp quality by construction |
 | RadixArk DFlash2 companion | 5 layers Q8 (0.42 GB), selector codebooks Q8, fc [2048, 10240] Q8, `target_config` written by the converter. **Bundled** into both RadixArk artifacts, so `--spec auto` can choose it (§12.1) | – | 0.42 GB (bound only when it drafts) | P2 |
 | Amalgam (P3 experiment) | RadixArk Dense8 with the experts of a few sensitive layers taken from Qwen's FP8 release (FP8 block-128, the official W8A8 experts). Layers chosen by measured KLD gain per VRAM: each layer +352 MB VRAM and ~0.36 % more decode bytes. Needs FP8 block-128 expert kernels at 2048/512 (on main with the FP8 artifact below, GPU and CPU, offloaded banks) and the Qwen FP8 checkpoint (downloaded 2026-12-05 for that artifact). Built only if the exact-artifact KLD column (§14.5) shows quality left to buy | +0.4 % a layer | +0.35 GB a layer | P3, measured |
@@ -701,6 +701,20 @@ bounds.
   - **Splits.** 128-key splits (17 for 2,051 keys), cp.async 64-key tiles and register accumulators (L15), then an
     LSE merge fused with the sigmoid gate.
   - **Storages.** Each of the 8 KV storages decodes in registers. VQ2 and K4V2 keep their exact INT8 recent window.
+  - **As built.** Flash-Next's `attention_kernel` serves decode and verification, not the MMA mapping above: one
+    CTA a (split, KV head, column), 64-token splits, 512 threads. Past one wave (three or more columns at a full
+    selection), INT8, FP8, NVFP4 and FP8/NVFP4 KV launch two 256-thread CTAs an SM instead (2026-12-12). One thread
+    folds all 8 heads of its dimension, with the same arithmetic and the same bits.
+    - **Op bench, INT8, 8K, 3-8 columns:** 20.3-34.8 → 18.4-28.7 µs.
+    - **Long-context round:** 191.9 → 153.9 µs of attention per DFlash2 round at ~3.2K tokens.
+    - **End to end, DFlash2 (timed, fwd+rev, two runs an arm):** +0.4 to +1.2 % in the five categories (code, edit,
+      math, prose and a ~3K-token document), with identical accepted counts.
+    - **A/B floor:** the same two builds differ by +0.6 % in plain decode of the ~3K-token document, where the launch
+      never runs (66 CTAs at one column). So only edit (+1.2 %) stands above the noise.
+    - **Short contexts:** the grid follows the selection budget, not the context, so a 3-column call launches it even
+      at a few hundred tokens; most of its CTAs then have no keys.
+    - **Unchanged:** other plain categories (±0.3 %) and TTFT (server side ±1 ms at 1K and 8K).
+    - Rejected variants are in §21.
 - **Sparse prefill.** BF16, packed BF16 and INT8 KV take two 8-head kernels (2026-12-05). Both use NInfer's
   `qsa_shared_kv` MMA mapping: keys on the MMA's 16 rows, the 8 heads on n = 8. Flash-Next's per-column
   `qsa_prompt` pads the 8 heads to 16 rows. The other storages keep `qsa_prompt`.
@@ -1978,6 +1992,20 @@ All decided 2026-12-04.
 | Three A4 terms under `--a8-activations` (a8r3) | −6.04 % against two terms |
 | Four-over-six scales for the two-term route | would cut the error by 10-16 % (simulated; ceiling 21 %): not worth four encoders and requalification |
 | A launch-time FP8 repack of the dense weights under A4 | estimated +5-11 % prefill for ~1.2-1.4 GB of VRAM and 3.7× the weight error; the owner chose the exact levers (`d77afeccb`) |
+
+**Speed experiments rejected during the 2026-12-11/12 campaign** (Dense8, INT8 KV, RTX 5090; kept: the HC one-column
+K1a and up collapse, the single-trip HC partial loads, the decode thread on performance cores, the `--a8-activations`
+shared-expert fork and the QSA decode attention's 256-thread launch, §9.2).
+
+| Experiment | Result |
+|---|---|
+| `bf16_p12` for the BF16 QSA parent [9,856, 2,048] (a P12 route on the BF16 route's tiles, so the BF16 route's bits at every width) | correct (the bits checked at 1-300 columns), but faster only at 1-4 columns (1.11-1.18×, 25.7 → 23.1 µs at one); level at 5-7, slower at 8 (35.4 / 29.8 against 27.2 µs) and on every packed TMA tile past 8 columns: 50-54 against 29-31 µs at 9-128 on the BF16 route's 128 × 64 tile (34-44 µs on the best other tile at 32-128), 1.15× at 512-8,192 (`bf16_p12_sweep --shape 9856x2048`, 2026-12-12). Estimated +0.9 % plain decode, about zero drafted, −0.7 % long-prompt TTFT and slower multi-lane decode; not registered. The prompt route must keep one K order (resumed = cold), so the faster stream kernels cannot serve 9-64 columns |
+| HC decode fold (the down kernel's pending mix applied in K1a, D1) | plain +2.7 % against +3.2 % without it, drafted −1 to −4.6 % (each K1a CTA recomputes the pending rows) |
+| HC K1a with 4 warps of 2 rows (V1) | 8-17 % slower than 8 warps of 1 at two or more columns, without spills (the 2026-10-16 v4 note's slowdown recurs) |
+| Gated RMSNorm before the output projection: 128-thread blocks, or its weights read before the PDL wait | plain decode kernel time flat (2,912.0 / 2,914.0 / 2,914.5 µs a token): its own time fell 114 → 89 µs, which the next projection's wait absorbed |
+| QSA decode attention, two 512-thread CTAs an SM at 8 heads a KV head | the 64-register cap spills (33 stores, 46 loads on INT8); the 256-thread launch replaced it |
+| Hyper-connection mixers on tensor cores | not issue-bound: at verify widths the v4 kernels run 7 µs at FMA 8-9 %, SM 11 %, memory 16 %, stalled on long scoreboard (ncu) |
+| Router-chain fusion, L2 weight self-prefetch | tried on Flash-Next (its design §19.3.33, §19.3.20c); a PDL boundary ends 0.6-0.9 µs after its producer |
 
 ## 22. Qwen4-27B: deferred
 
