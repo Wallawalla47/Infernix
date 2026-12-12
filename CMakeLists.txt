@@ -1,15 +1,18 @@
 cmake_minimum_required(VERSION 3.28)
 
-# The current implementation is compiled only for sm_120a. Set and validate the
-# architecture before CUDA compiler detection so CMake never injects a generic
-# host-toolchain default or accepts an unsupported target.
+# The current implementation is compiled only for sm_120a, as machine code alone (`-real`): the
+# compute_120a PTX a plain `120a` adds is never loaded (an architecture-specific PTX compiles only for
+# compute capability 12.0, whose sm_120a code the build already holds), and it was most of the
+# executables' device images. Set and validate the architecture before CUDA compiler detection so
+# CMake never injects a generic host-toolchain default or accepts an unsupported target.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build")
+  set(CMAKE_CUDA_ARCHITECTURES 120a-real CACHE STRING "CUDA architectures to build")
 endif()
-if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
+if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a-real")
   message(FATAL_ERROR
-    "Infernix supports only CMAKE_CUDA_ARCHITECTURES=120a; got "
-    "'${CMAKE_CUDA_ARCHITECTURES}'")
+    "Infernix supports only CMAKE_CUDA_ARCHITECTURES=120a-real (sm_120a machine code, no PTX); got "
+    "'${CMAKE_CUDA_ARCHITECTURES}'. A build tree configured before 2026-12-11 holds 120a: "
+    "reconfigure it with -DCMAKE_CUDA_ARCHITECTURES=120a-real")
 endif()
 
 project(infernix LANGUAGES C CXX CUDA)

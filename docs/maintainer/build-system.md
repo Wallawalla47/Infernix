@@ -1,7 +1,11 @@
 # Build system
 
 Infernix builds from its source tree with CMake 3.28+ and C++/CUDA 20.
-The supported architecture is `sm_120a`; CUDA 13.4 is the validated development toolkit.
+The supported architecture is `sm_120a`, built as machine code only (`CMAKE_CUDA_ARCHITECTURES=120a-real`, the root
+`CMakeLists.txt`'s default and only accepted value): a plain `120a` also embeds `compute_120a` PTX, which the driver
+never loads, since an architecture-specific PTX compiles only for compute capability 12.0 and the build holds that
+machine code. That PTX was most of the device images (2026-12-11: 1,564 MiB of it, uncompressed, in the Ops objects'
+relocatable copies). CUDA 13.4 is the validated development toolkit.
 Product commands and prerequisites are in the
 [README](../../README.md#build-from-source); test and measurement workflows live in
 [tests](../../tests/README.md) and [benchmarks](../../bench/README.md).

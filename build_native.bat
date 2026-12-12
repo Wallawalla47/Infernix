@@ -44,7 +44,7 @@ cmake -S . -B build-windows -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=
   -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" ^
   -DCMAKE_PREFIX_PATH="C:\vcpkg\installed\x64-windows" ^
   -DPDFIUM_ROOT="%PDFIUM_ROOT%" ^
-  -DCMAKE_CUDA_ARCHITECTURES=120a ^
+  -DCMAKE_CUDA_ARCHITECTURES=120a-real ^
   -DINFERNIX_BUILD_APPS=ON ^
   -DBUILD_TESTING=ON
 exit /b %errorlevel%
