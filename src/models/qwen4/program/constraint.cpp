@@ -276,4 +276,65 @@ PromptReadout ProgramImpl::read_prompt_frontier(const Lane& lane, std::int32_t c
     return readout;
 }
 
+ops::SamplingMask ProgramImpl::grammar_mask(std::size_t row, std::span<const TokenId> drafts) {
+    grammar_dead_[row] = 0;
+    if (grammar_ == nullptr || !grammar_->constrained(row)) { return {}; }
+    if (drafts.size() + 1 > static_cast<std::size_t>(max_width_)) {
+        throw std::logic_error("Qwen4: a constrained row verifies more positions than its mask holds");
+    }
+    const std::size_t words     = (static_cast<std::size_t>(token_domain_) + 31) / 32;
+    const std::size_t offset    = row * static_cast<std::size_t>(max_width_) * words;
+    const std::size_t positions = drafts.size() + 1;
+    std::span<std::uint32_t> host(static_cast<std::uint32_t*>(grammar_host_.data()) + offset, positions * words);
+    // The slots keep a fixed mask (free text, the reasoning) across rounds: only the positions whose mask changed
+    // are written and uploaded.
+    const std::span<const std::uint32_t*> held(grammar_held_.data() + row * static_cast<std::size_t>(max_width_),
+                                               positions);
+    const runtime::MaskFill fill = grammar_->fill(row, drafts, host, held);
+    grammar_dead_[row]           = fill.dead;
+    auto* device_words           = static_cast<std::uint32_t*>(grammar_masks_.p) + offset;
+    std::size_t uploaded         = 0;
+    for (std::size_t first = 0; first < positions;) {
+        if (((fill.written >> first) & 1U) == 0) {
+            ++first;
+            continue;
+        }
+        std::size_t end = first + 1;
+        while (end < positions && ((fill.written >> end) & 1U) != 0) { ++end; }
+        // Read through the host mapping: a copy-engine copy would wait behind expert promotions.
+        const std::size_t bytes = (end - first) * words * sizeof(std::uint32_t);
+        upload_pinned(device_words + first * words, host.data() + first * words, bytes, device_.stream);
+        uploaded += bytes;
+        first = end;
+    }
+    grammar_->uploaded(row, uploaded);
+    return {device_words, static_cast<std::int32_t>(words)};
+}
+
+void ProgramImpl::mark_row_failures(PendingBatch& pending, std::span<const std::int32_t> counts) noexcept {
+    const auto rows = ContractAccess::rows(pending);
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        const auto count = counts.empty() ? 1 : counts[row];
+        const std::uint64_t reached = count >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << count) - 1U;
+        std::int32_t* const nonfinite = nonfinite_flag(ContractAccess::lane(rows[row]));
+        const bool nonfinite_row      = std::exchange(*nonfinite, 0) != 0;
+        // Likewise the packed BF16 KV's flag: a row with no packed form left the KV unlike the bf16 storage's. A
+        // tree round (one lane) also wrote its side rows' KV through their own table rows, after the lanes'.
+        bool unpackable_row = std::exchange(*unpackable_flag(ContractAccess::lane(rows[row])), 0) != 0;
+        if (rows.size() == 1) {
+            for (std::int32_t side = plan_.lanes; side < plan_.lanes + std::max(0, plan_.tree_paths - 1); ++side) {
+                unpackable_row = std::exchange(*unpackable_flag(static_cast<std::uint32_t>(side)), 0) != 0 ||
+                                 unpackable_row;
+            }
+        }
+        ContractAccess::set_row_failure(pending, row,
+                                        unpackable_row ? runtime::PendingRowFailure::UnpackableKv
+                                        : nonfinite_row || runtime::testing::take_nonfinite_fault()
+                                            ? runtime::PendingRowFailure::NonFiniteLogits
+                                        : (grammar_dead_[row] & reached) != 0
+                                            ? runtime::PendingRowFailure::ConstraintDeadEnd
+                                            : runtime::PendingRowFailure::None);
+    }
+}
+
 } // namespace infernix::models::qwen4::detail

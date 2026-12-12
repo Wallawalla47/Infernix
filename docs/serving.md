@@ -26,7 +26,8 @@ Requests acquire KV pages as execution advances, and pages no active request hol
 block cache: content-addressed 64-token KV blocks shared across requests. If concurrent growth
 exhausts the pool, cached blocks are evicted first, then the scheduler can pause a request and
 restore it later. One pinned Host pool holds the blocks and sparse state snapshots that leave the
-Device; by default (`--host-context-mib auto`) it takes the RAM the model leaves beyond `--ram-free-mib`,
+Device; by default (`--host-context-mib auto`) it takes the RAM the model leaves beyond `--ram-free-mib`
+(the startup line `Host tier auto: ...` names its size and the bound that set it),
 and every other cache capacity is derived from `--max-concurrency` and `--prefill-chunk`.
 
 Other artifacts use the same command shape with their own path. For 35B-A3B DFlash, replace the MTP

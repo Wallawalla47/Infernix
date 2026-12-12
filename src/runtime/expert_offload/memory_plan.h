@@ -57,8 +57,10 @@ struct HostMemoryDemand {
     std::optional<std::uint64_t> expert_pin_cap;
 };
 
-// Page-locking fails just below the adapter's shared system memory (VramSnapshot::shared_system:
-// 0.5 GiB below it on an RTX 5090); the ledger keeps this much further below it.
+// Page-locking fails just below the adapter's shared system memory (VramSnapshot::shared_system), and the driver's
+// own allocations fail a little before that (RTX 5090, shared 76.61 GiB, 2026-12-11: with 75.88 GiB page-locked
+// every call worked; at 75.94 GiB creating a stream failed, at 76.00 GiB page-locking was refused, and a refusal
+// left the CUDA context unusable). The ledger keeps this much below the shared size.
 inline constexpr std::uint64_t kPinRoomMarginBytes = 1ULL << 30;
 // What this process may still page-lock: the adapter's shared system memory less what is in use and
 // the margin (Windows WDDM, and WSL2 through DXCore); empty where the snapshot does not know the

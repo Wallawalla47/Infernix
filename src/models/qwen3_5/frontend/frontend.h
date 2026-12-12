@@ -1,7 +1,7 @@
 #pragma once
 
 #include "infernix/types.h"
-#include "models/qwen3_5/ngram.h"
+#include "runtime/speculative/ngram.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
@@ -74,7 +74,7 @@ public:
     // The prompt's target token ids, as the Engine will process them; empty for an empty prompt.
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept;
-    [[nodiscard]] std::unique_ptr<NgramArchive::Request> bind_ngram(NgramArchive& archive,
+    [[nodiscard]] std::unique_ptr<runtime::speculative::NgramArchive::Request> bind_ngram(runtime::speculative::NgramArchive& archive,
                                                                     const NgramSessionHints& hints);
 
 private:

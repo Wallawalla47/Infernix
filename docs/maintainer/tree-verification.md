@@ -432,7 +432,7 @@ along whichever source the target accepts.
 (longer match, then longer continuation), each with its own continuation. The round's copy (which
 may come from the archive) is the main chain; the row's own index gives the others.
 
-**Tree** (`program/ngram_tree.h`, `build_ngram_tree`). Column 0 is the anchor and columns
+**Tree** (`runtime/speculative/ngram_tree.h`, `build_ngram_tree`). Column 0 is the anchor and columns
 1..D the copy's first D drafts, so both layout rules hold. D is the depth limit
 (`min(15, N - 2)`, the row's output budget less its bonus, and its context room), shortened while
 the other sources' branches would not reach one draft short of it, but never below three quarters

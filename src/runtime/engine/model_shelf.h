@@ -105,4 +105,18 @@ private:
     std::unique_ptr<models::qwen4::Model> qwen4_;
 };
 
+// A start's guard over a Model it may give back to the EngineHost's shelf: if the start fails while `model` still
+// holds it (the instance did not take it) and `give_back` is set, the Model goes back to the shelf under `key`. Every
+// family's start keeps a Model taken from the shelf, and the Qwen3.5 family and Inkling 2 one loaded for keeping too.
+template <class Model>
+struct ShelfGiveBack {
+    const std::shared_ptr<ModelShelf>& shelf;
+    const std::optional<ModelKey>& key;
+    std::unique_ptr<Model>& model;
+    bool give_back = true;
+    ~ShelfGiveBack() {
+        if (give_back && model && shelf && key) { shelf->keep(*key, std::move(model)); }
+    }
+};
+
 } // namespace infernix::runtime

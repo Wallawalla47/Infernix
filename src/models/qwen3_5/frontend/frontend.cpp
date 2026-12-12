@@ -388,7 +388,7 @@ std::uint32_t checked_token_count(std::size_t count) {
 // The request's live ngram index over its final prompt tokens and tool sources, built on the
 // preparing thread so the Engine worker only moves it into the admitted request.
 void build_ngram_index(PreparedPromptData& prompt) {
-    auto index = std::make_unique<detail::NgramProposer>();
+    auto index = std::make_unique<runtime::speculative::NgramProposer>();
     index->set_boundaries(prompt.ngram_boundaries);
     index->ingest(prompt.token_ids);
     for (const auto& source : prompt.ngram_sources) { index->ingest(source); }
@@ -929,7 +929,7 @@ const PreparedPromptData& PreparedPromptAccess::view(const PreparedPrompt& promp
     return *prompt.data_;
 }
 
-std::unique_ptr<NgramArchive::Request> PreparedPrompt::bind_ngram(NgramArchive& archive,
+std::unique_ptr<runtime::speculative::NgramArchive::Request> PreparedPrompt::bind_ngram(runtime::speculative::NgramArchive& archive,
                                                                   const NgramSessionHints& hints) {
     if (!data_) { return {}; }
     data_->ngram_snapshot.reset();
@@ -937,13 +937,13 @@ std::unique_ptr<NgramArchive::Request> PreparedPrompt::bind_ngram(NgramArchive& 
     if (hints.reset) { archive.clear(hints.key); }
     // Bounded proposal-only views. The archive owns copied/indexed spans; it never
     // changes this prompt, its token positions, or its prefix-cache identity.
-    std::array<NgramSourceView, kNgramRequestSourceCapacity> sources;
+    std::array<runtime::speculative::NgramSourceView, runtime::speculative::kNgramRequestSourceCapacity> sources;
     std::size_t count = 0;
-    for (int priority = static_cast<int>(NgramSourceKind::Tool); priority >= 0; --priority) {
-        if (priority == static_cast<int>(NgramSourceKind::Tool)) {
+    for (int priority = static_cast<int>(runtime::speculative::NgramSourceKind::Tool); priority >= 0; --priority) {
+        if (priority == static_cast<int>(runtime::speculative::NgramSourceKind::Tool)) {
             for (const auto& source : data_->ngram_sources) {
                 if (count == sources.size()) { break; }
-                sources[count++] = {source, NgramSourceKind::Tool};
+                sources[count++] = {source, runtime::speculative::NgramSourceKind::Tool};
             }
         }
         for (const auto& source : data_->ngram_archive_sources) {
@@ -1118,22 +1118,22 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     (void)checked_token_count(result.token_ids.size());
     if (impl_->ngram_archive_enabled) {
         const std::span<const TokenId> tokens(result.token_ids);
-        auto add = [&](std::span<const TokenId> span, NgramSourceKind kind, int priority) {
+        auto add = [&](std::span<const TokenId> span, runtime::speculative::NgramSourceKind kind, int priority) {
             if (static_cast<int>(kind) == priority && span.size() >= 4 &&
-                result.ngram_archive_sources.size() < kNgramRequestSourceCapacity) {
+                result.ngram_archive_sources.size() < runtime::speculative::kNgramRequestSourceCapacity) {
                 result.ngram_archive_sources.push_back({span, kind});
             }
         };
         // Use already-encoded message frontiers, not re-tokenized rendered text.
         // Views move with the owning token vector and never participate in KV identity.
-        for (int priority = static_cast<int>(NgramSourceKind::Tool); priority >= 0; --priority) {
+        for (int priority = static_cast<int>(runtime::speculative::NgramSourceKind::Tool); priority >= 0; --priority) {
             for (std::size_t i = 0; i < message_roles.size() && i + 1 < message_boundaries.size();
                  ++i) {
                 fi::check_preparation_control(control, "ngram archive sources");
                 const auto role = message_roles[i];
-                const auto kind = role == ChatRole::Tool        ? NgramSourceKind::Tool
-                                  : role == ChatRole::Assistant ? NgramSourceKind::Generated
-                                                                : NgramSourceKind::Text;
+                const auto kind = role == ChatRole::Tool        ? runtime::speculative::NgramSourceKind::Tool
+                                  : role == ChatRole::Assistant ? runtime::speculative::NgramSourceKind::Generated
+                                                                : runtime::speculative::NgramSourceKind::Text;
                 if ((static_cast<int>(kind) != priority &&
                      !(role == ChatRole::Assistant && priority == 0)) ||
                     !message_boundaries[i + 1] || (!message_boundaries[i] && i != 0)) {
@@ -1159,7 +1159,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                         const auto reasoning = marker + open.size();
                         const auto closure =
                             std::search(reasoning, body.end(), close.begin(), close.end());
-                        add({reasoning, closure}, NgramSourceKind::Reasoning, priority);
+                        add({reasoning, closure}, runtime::speculative::NgramSourceKind::Reasoning, priority);
                         if (closure == body.end()) { continue; }
                         body = {closure + close.size(), body.end()};
                     }
@@ -1259,7 +1259,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
         build_ngram_index(result);
     }
     if (impl_->ngram_archive_enabled) {
-        result.ngram_archive_sources.push_back({result.token_ids, NgramSourceKind::Text});
+        result.ngram_archive_sources.push_back({result.token_ids, runtime::speculative::NgramSourceKind::Text});
     }
     assign_text_positions(result);
     impl_->assign_loop_depth(result, nullptr);

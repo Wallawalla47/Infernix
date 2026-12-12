@@ -17,77 +17,80 @@ struct Registration {
     std::string_view name;
     Scope scope;
     Kind kind;
+    // The date the switch reached main (YYYY-MM-DD), so a switch whose A/B has outlived its question shows its
+    // age: `python tools/source_rules/check_source_rules.py switches` lists them oldest first.
+    std::string_view since;
 };
 
 // Every switch, grouped by the change that added it; the reader named beside each parses it.
 constexpr Registration kSwitches[] = {
     // Groupwise Q4/Q5/Q6 sliced-K kernels (ops/linear/common/sliced_k_route.cpp): a forced <rows>x<stages>
     // shape of the one-wave pipelined kernel. Same bits.
-    {"INFERNIX_TMP_GW_SHAPE", Scope::Qwen3_5, Kind::Value},
+    {"INFERNIX_TMP_GW_SHAPE", Scope::Qwen3_5, Kind::Value, "2026-10-25"},
     // Qwen3.5 MTP drafting (models/qwen3_5/program/planning/startup.cpp, mtp_draft_switches): calibrated
     // extents and a per-round draft log path. Draft-only.
-    {"INFERNIX_TMP_QWEN35_MTP_CALIBRATED", Scope::Qwen3_5, Kind::Flag},
-    {"INFERNIX_TMP_QWEN35_MTP_DRAFT_LOG", Scope::Qwen3_5, Kind::Value},
+    {"INFERNIX_TMP_QWEN35_MTP_CALIBRATED", Scope::Qwen3_5, Kind::Flag, "2026-10-25"},
+    {"INFERNIX_TMP_QWEN35_MTP_DRAFT_LOG", Scope::Qwen3_5, Kind::Value, "2026-10-25"},
     // TEMPORARY: =<file> appends every instantiated CUDA graph's top-level edges and their dependency types
     // (core/decode_graph.cpp, dump_graph_edges; the PDL edge census, candidates §57). Diagnostic only.
-    {"INFERNIX_TMP_GRAPH_EDGES", Scope::Every, Kind::Value},
+    {"INFERNIX_TMP_GRAPH_EDGES", Scope::Every, Kind::Value, "2026-11-05"},
     // Diagnostic: the CPU team's rates on 32 records in three memories, logged at startup
     // (runtime/expert_offload/expert_offload.cpp, cpu_probe_detail; candidates §11.2 OR-08).
-    {"INFERNIX_TMP_CPU_PROBE_DETAIL", Scope::All, Kind::Flag},
+    {"INFERNIX_TMP_CPU_PROBE_DETAIL", Scope::All, Kind::Flag, "2026-10-25"},
     // The expert offload stack's placement switches (offload()).
-    {"INFERNIX_TMP_LINK_SHARE", Scope::All, Kind::Value},
-    {"INFERNIX_TMP_CPU_PLACEMENT", Scope::All, Kind::Value},
-    {"INFERNIX_TMP_STAGING_SLOTS", Scope::All, Kind::Value},
+    {"INFERNIX_TMP_LINK_SHARE", Scope::All, Kind::Value, "2026-10-25"},
+    {"INFERNIX_TMP_CPU_PLACEMENT", Scope::All, Kind::Value, "2026-10-25"},
+    {"INFERNIX_TMP_STAGING_SLOTS", Scope::All, Kind::Value, "2026-10-25"},
 
     // Debug diagnostic: the prefill projection inputs' FP16 headroom scan, written to this path
     // (models/qwen4/execution/activation_scan.cpp).
-    {"INFERNIX_TMP_ACTIVATION_SCAN", Scope::Qwen4, Kind::Value},
+    {"INFERNIX_TMP_ACTIVATION_SCAN", Scope::Qwen4, Kind::Value, "2026-10-25"},
     // Offloaded experts: =<n> (1-64) runs a routing-sequence predictor beside the expert cache whose next
     // n experts per layer and lane each eviction spares while another resident is left
     // (runtime/expert_offload/route_predictor.h; candidates §13 PUB-22; A/B only after its replay
     // gains 3 points). Same bits (placement only).
-    {"INFERNIX_TMP_ROUTE_PROTECT", Scope::All, Kind::Value},
+    {"INFERNIX_TMP_ROUTE_PROTECT", Scope::All, Kind::Value, "2026-10-25"},
     // =<rounds>: the replay bench (candidates §8.5 CF-03). The expert residency freezes after that many
     // rounds (its loads landed, then no admission, eviction, landing or prompt seed); Flash-Next's MTP
     // width cost keeps its prior, so greedy rounds repeat across runs; its release log reports the
     // decode rounds' device time and the CPU waits inside it (core/round_clock.h). Same bits.
-    {"INFERNIX_TMP_REPLAY_BENCH", Scope::All, Kind::Value},
+    {"INFERNIX_TMP_REPLAY_BENCH", Scope::All, Kind::Value, "2026-10-25"},
     // Flash-Next elastic KV: the idle shrink also runs while requests decode (after kKvIdleShrink without
     // an admission or release), releasing idle conversations' host-backed device blocks so the free top
-    // returns to the expert frames (models/qwen4/program/program_impl.h apply_vram_target;
+    // returns to the expert frames (models/qwen4/program/expert_state.cpp apply_vram_target;
     // candidates §8.3 CF-06). Same bits.
-    {"INFERNIX_TMP_KV_SHRINK_BUSY", Scope::Qwen4, Kind::Flag},
+    {"INFERNIX_TMP_KV_SHRINK_BUSY", Scope::Qwen4, Kind::Flag, "2026-10-25"},
     // Offloaded experts, the multiplicity miss planner (PR #97; ops/expert_miss_plan.h, the Program's
     // mult_miss_plan): it splits generation rounds' misses (decode and verification, up to the CPU
     // channel's max_columns) by its cost cut instead of the divisor/share plan, and raises those rounds'
     // CPU job cap to their column budget. Same bits (thin experts give the same bits on either device).
     // Unset: on for NVFP4 W4A4 banks (where it was measured), off elsewhere; =off: the divisor/share
     // plan everywhere; any other value: the planner on every bank.
-    {"INFERNIX_TMP_MULT_MISS_PLAN", Scope::Qwen4, Kind::Value},
+    {"INFERNIX_TMP_MULT_MISS_PLAN", Scope::Qwen4, Kind::Value, "2026-12-03"},
     // The planner's link factor (runtime/expert_offload/mult_miss_controller.h mult_link_factor):
     // =<factor> 0.1..20 fixes it in place of the one the measured link rate gives (tuning on other links).
-    {"INFERNIX_TMP_MULT_LINK_FACTOR", Scope::Qwen4, Kind::Value},
-    // TEMPORARY (2026-12-04): =N (2..16), dflash2-rows' rounds take up to N columns instead of 8 (program_impl.h,
+    {"INFERNIX_TMP_MULT_LINK_FACTOR", Scope::Qwen4, Kind::Value, "2026-12-04"},
+    // TEMPORARY (2026-12-04): =N (2..16), dflash2-rows' rounds take up to N columns instead of 8 (dflash2_program.cpp,
     // rows_max_columns): rounds past the narrow decode routes, measured and profiled. Draft-only.
-    {"INFERNIX_TMP_ROWS_MAX_COLUMNS", Scope::Qwen4, Kind::Value},
+    {"INFERNIX_TMP_ROWS_MAX_COLUMNS", Scope::Qwen4, Kind::Value, "2026-12-04"},
     // TEMPORARY (2026-12-08, candidates DP-02): =1, Flash-Next's W4A4 banks (NVIDIA's NVFP4 recipes) run decode and
     // verification on 16-bit activations, prompts on 4-bit (models/qwen4/config.cpp, MoeConfig::a16_decode); the
     // A/B arm until 16-bit decode is measured at least as fast. Changes the output.
-    {"INFERNIX_TMP_A16_DECODE", Scope::Qwen4, Kind::Flag},
+    {"INFERNIX_TMP_A16_DECODE", Scope::Qwen4, Kind::Flag, "2026-12-09"},
     // Qwen3.5 automatic KV capacity: =<percent> 1..20; idle-wide-prefill may take up to that share of the
     // automatic capacity's pages for its wider prefill buffers and workspace (runtime/engine/model_instance.cpp).
     // Unset: it takes pages only while every lane's full context still fits, so a pool below
     // max-concurrency x max-context prefills chunk-wide (review 2026-11-14, M4). Same bits on every route that
     // does not select idle-wide-prefill.
-    {"INFERNIX_TMP_IDLE_WIDE_KV_PERCENT", Scope::Qwen3_5, Kind::Value},
+    {"INFERNIX_TMP_IDLE_WIDE_KV_PERCENT", Scope::Qwen3_5, Kind::Value, "2026-11-15"},
     // Offloaded-expert caches: =<fraction> (0, 1]; a prompt whose reused prefix covers at least that much
     // of it neither scores its prefill routes nor seeds its experts (Flash-Next: models/qwen4/program/
-    // program_impl.h apply_prompt_routes; the 122B: models/qwen3_5/program/offload.cpp end_pass; candidates
+    // rounds.cpp apply_prompt_routes; the 122B: models/qwen3_5/program/offload.cpp end_pass; candidates
     // CF-01). Parsed by continuing_prompt(). Same bits (placement only).
-    {"INFERNIX_TMP_CONTINUING_PROMPT", Scope::All, Kind::Value},
+    {"INFERNIX_TMP_CONTINUING_PROMPT", Scope::All, Kind::Value, "2026-10-25"},
     // Diagnostic (2026-10-29): =<MB/s>; the artifact read queues (core/direct_read_queue.cpp) hold each finished read
     // until a device of that rate would have delivered it, to measure the SSD tier on a slower drive. Same bits.
-    {"INFERNIX_TMP_SSD_MBPS", Scope::All, Kind::Value},
+    {"INFERNIX_TMP_SSD_MBPS", Scope::All, Kind::Value, "2026-10-29"},
 };
 constexpr std::size_t kCount = std::size(kSwitches);
 

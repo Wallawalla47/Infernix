@@ -2,8 +2,8 @@
 // candidates (propose()'s choice first, one per source position) and the tree they build in
 // SpeculativeTreeRow layout (main chain first, side branches after it and no deeper, transport rows of
 // deterministic children whose parents' laws hold every child). CPU only.
-#include "models/qwen3_5/program/ngram_proposer.h"
-#include "models/qwen3_5/program/ngram_tree.h"
+#include "runtime/speculative/ngram_proposer.h"
+#include "runtime/speculative/ngram_tree.h"
 
 #include <iostream>
 #include <numeric>
@@ -11,11 +11,11 @@
 #include <string>
 #include <vector>
 
-using infernix::models::qwen3_5::detail::build_ngram_tree;
-using infernix::models::qwen3_5::detail::NgramProposer;
-using infernix::models::qwen3_5::detail::NgramTree;
-using infernix::models::qwen3_5::detail::NgramTreeLimits;
-using infernix::models::qwen3_5::NgramMatch;
+using infernix::runtime::speculative::build_ngram_tree;
+using infernix::runtime::speculative::NgramProposer;
+using infernix::runtime::speculative::NgramTree;
+using infernix::runtime::speculative::NgramTreeLimits;
+using infernix::runtime::speculative::NgramMatch;
 namespace ops = infernix::ops;
 
 namespace {
@@ -25,7 +25,7 @@ void require(bool condition, const std::string& message) {
 }
 
 // Every layout rule tree verification relies on (speculative_tree.h).
-void check_layout(const NgramTree& tree, const std::vector<NgramMatch>& candidates, NgramTreeLimits limits) {
+void check_layout(const infernix::runtime::speculative::NgramTree& tree, const std::vector<infernix::runtime::speculative::NgramMatch>& candidates, infernix::runtime::speculative::NgramTreeLimits limits) {
     const ops::SpeculativeTreeRow& row = tree.row;
     const int nodes = row.nodes, main = row.main_depth;
     require(nodes == static_cast<int>(tree.columns) && nodes <= static_cast<int>(limits.nodes), "column count");
@@ -76,29 +76,29 @@ void check_layout(const NgramTree& tree, const std::vector<NgramMatch>& candidat
     require(row.tree == 1 && row.transport == 1 && row.sampled == 0U, "a transport row of deterministic children");
 }
 
-NgramMatch candidate(std::vector<int> tokens, std::uint32_t matched) { return {std::move(tokens), matched}; }
+infernix::runtime::speculative::NgramMatch candidate(std::vector<int> tokens, std::uint32_t matched) { return {std::move(tokens), matched}; }
 
 } // namespace
 
 int main() {
     try {
         constexpr std::int32_t kDomain = 1000;
-        const NgramTreeLimits limits{.depth = 7, .nodes = 16, .paths = 4};
+        const infernix::runtime::speculative::NgramTreeLimits limits{.depth = 7, .nodes = 16, .paths = 4};
         // One candidate, or candidates agreeing within the depth: a chain.
         {
-            const std::vector<NgramMatch> one{candidate({1, 2, 3, 4, 5, 6, 7, 8, 9}, 20)};
-            const NgramTree chain = build_ngram_tree(one, limits, kDomain);
+            const std::vector<infernix::runtime::speculative::NgramMatch> one{candidate({1, 2, 3, 4, 5, 6, 7, 8, 9}, 20)};
+            const infernix::runtime::speculative::NgramTree chain = infernix::runtime::speculative::build_ngram_tree(one, limits, kDomain);
             require(!chain.tree() && chain.columns == 8, "a single candidate is a chain of the main depth");
-            const std::vector<NgramMatch> agree{candidate({1, 2, 3, 4, 5, 6, 7, 8}, 20),
+            const std::vector<infernix::runtime::speculative::NgramMatch> agree{candidate({1, 2, 3, 4, 5, 6, 7, 8}, 20),
                                                 candidate({1, 2, 3, 4, 5, 6, 7, 99}, 18)};
-            require(!build_ngram_tree(agree, limits, kDomain).tree(), "a divergence past the depth adds nothing");
+            require(!infernix::runtime::speculative::build_ngram_tree(agree, limits, kDomain).tree(), "a divergence past the depth adds nothing");
         }
         // Three sources: the second leaves the main chain at draft 3, the third at draft 1.
         {
-            const std::vector<NgramMatch> three{candidate({1, 2, 3, 4, 5, 6, 7, 8}, 30),
+            const std::vector<infernix::runtime::speculative::NgramMatch> three{candidate({1, 2, 3, 4, 5, 6, 7, 8}, 30),
                                                 candidate({1, 2, 3, 40, 50, 60, 70, 80}, 25),
                                                 candidate({10, 20, 30}, 12)};
-            const NgramTree tree = build_ngram_tree(three, limits, kDomain);
+            const infernix::runtime::speculative::NgramTree tree = infernix::runtime::speculative::build_ngram_tree(three, limits, kDomain);
             check_layout(tree, three, limits);
             require(tree.columns == 1 + 7 + 4 + 3 && tree.row.paths == 3, "main 7, a 4-column branch and a 3-column one");
             require(tree.row.parent[8] == 3 && tree.drafts[7] == 40, "the second branch hangs off draft 3");
@@ -112,9 +112,9 @@ int main() {
             std::iota(main.begin(), main.end(), 1);
             other = main;
             for (int i = 2; i < 20; ++i) { other[static_cast<std::size_t>(i)] = 500 + i; }
-            const std::vector<NgramMatch> two{candidate(main, 40), candidate(other, 30)};
-            const NgramTreeLimits wide{.depth = 14, .nodes = 16, .paths = 4};
-            const NgramTree tree = build_ngram_tree(two, wide, kDomain);
+            const std::vector<infernix::runtime::speculative::NgramMatch> two{candidate(main, 40), candidate(other, 30)};
+            const infernix::runtime::speculative::NgramTreeLimits wide{.depth = 14, .nodes = 16, .paths = 4};
+            const infernix::runtime::speculative::NgramTree tree = infernix::runtime::speculative::build_ngram_tree(two, wide, kDomain);
             check_layout(tree, two, wide);
             require(tree.row.main_depth == 12 && tree.columns == 16, "main 12 and a 3-column branch");
             require(tree.row.parent[13] == 2 && tree.drafts[12] == 502 && tree.drafts[14] == 504,
@@ -122,29 +122,29 @@ int main() {
             // A late divergence costs the main chain nothing: leaving at draft 12, the main chain keeps 14
             // and the branch takes the last column.
             for (int i = 2; i < 12; ++i) { other[static_cast<std::size_t>(i)] = main[static_cast<std::size_t>(i)]; }
-            const std::vector<NgramMatch> late{candidate(main, 40), candidate(other, 30)};
-            const NgramTree deep = build_ngram_tree(late, wide, kDomain);
+            const std::vector<infernix::runtime::speculative::NgramMatch> late{candidate(main, 40), candidate(other, 30)};
+            const infernix::runtime::speculative::NgramTree deep = infernix::runtime::speculative::build_ngram_tree(late, wide, kDomain);
             check_layout(deep, late, wide);
             require(deep.row.main_depth == 14 && deep.columns == 16 && deep.row.parent[15] == 12,
                     "main 14 and a 1-column branch after draft 12");
         }
         // Limits: columns and paths bound the tree; a cut branch still ends a path.
         {
-            std::vector<NgramMatch> many{candidate({1, 2, 3, 4, 5, 6, 7}, 40)};
+            std::vector<infernix::runtime::speculative::NgramMatch> many{candidate({1, 2, 3, 4, 5, 6, 7}, 40)};
             for (int k = 0; k < 8; ++k) { many.push_back(candidate({1, 100 + k, 200 + k, 300 + k, 400 + k}, 30 - k)); }
-            const NgramTree tree = build_ngram_tree(many, limits, kDomain);
+            const infernix::runtime::speculative::NgramTree tree = infernix::runtime::speculative::build_ngram_tree(many, limits, kDomain);
             check_layout(tree, many, limits);
             // Two 4-column branches fill the 16 columns; the third candidate finds no room.
             require(tree.columns == 16 && tree.row.paths == 3, "16 columns, 3 paths");
             bool rejected = false;
             try {
-                (void)build_ngram_tree(many, NgramTreeLimits{.depth = 16, .nodes = 32, .paths = 8}, kDomain);
+                (void)infernix::runtime::speculative::build_ngram_tree(many, infernix::runtime::speculative::NgramTreeLimits{.depth = 16, .nodes = 32, .paths = 8}, kDomain);
             } catch (const std::invalid_argument&) { rejected = true; }
             require(rejected, "a main chain deeper than 15 is refused");
         }
         // The proposer's candidates: propose()'s choice first, one per source, others after it.
         {
-            NgramProposer proposer(1U << 12, 1U << 10);
+            infernix::runtime::speculative::NgramProposer proposer(1U << 12, 1U << 10);
             std::vector<int> context(24);
             std::iota(context.begin(), context.end(), 500);
             std::vector<int> first = context, second = context;
@@ -158,8 +158,8 @@ int main() {
             require(candidates.front().tokens == best.tokens && candidates.front().matched == best.matched,
                     "the first candidate is propose()'s choice");
             require(candidates[0].tokens != candidates[1].tokens, "the sources continue differently");
-            const NgramTree tree = build_ngram_tree(candidates, NgramTreeLimits{.depth = 6, .nodes = 12, .paths = 2}, kDomain);
-            check_layout(tree, candidates, NgramTreeLimits{.depth = 6, .nodes = 12, .paths = 2});
+            const infernix::runtime::speculative::NgramTree tree = infernix::runtime::speculative::build_ngram_tree(candidates, infernix::runtime::speculative::NgramTreeLimits{.depth = 6, .nodes = 12, .paths = 2}, kDomain);
+            check_layout(tree, candidates, infernix::runtime::speculative::NgramTreeLimits{.depth = 6, .nodes = 12, .paths = 2});
             require(tree.columns == 1 + 6 + 4, "the second source branches after their two shared drafts");
             require(proposer.propose_candidates(context, 6, 12, 1).size() == 1, "the limit bounds the candidates");
             require(proposer.propose_candidates(context, 6, 40, 8).empty(), "the minimum match applies");

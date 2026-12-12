@@ -25,8 +25,8 @@
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
-#include "models/qwen3_5/program/ngram_proposer.h"
-#include "models/qwen3_5/program/ngram_tree.h"
+#include "runtime/speculative/ngram_proposer.h"
+#include "runtime/speculative/ngram_tree.h"
 #include "models/qwen3_5/program/offload.h"
 #include "models/qwen3_5/program/prefix/hybrid_cache.h"
 #include "runtime/expert_offload/ram_monitor.h"
@@ -64,7 +64,7 @@ enum class MtpBridgeMode : std::uint8_t {
 };
 
 struct PreparedNgramIndex {
-    std::unique_ptr<NgramProposer> index;
+    std::unique_ptr<runtime::speculative::NgramProposer> index;
 };
 
 // A TokenConstraint compiled for ops::constrain_logits: its distinct multi-token sets (written
@@ -253,12 +253,12 @@ struct SequenceState {
 };
 
 struct RequestControl {
-    std::unique_ptr<NgramProposer> ngram;
+    std::unique_ptr<runtime::speculative::NgramProposer> ngram;
     // N-gram trees (decode.cpp, ngram_tree_wanted): the request's tree rounds' tokens over their copies' alone,
     // and the eligible rounds it verified as chains since its gain fell below 1.
-    double ngram_tree_gain           = kNgramTreeGainPrior;
+    double ngram_tree_gain           = runtime::speculative::kNgramTreeGainPrior;
     std::uint32_t ngram_tree_skipped = 0;
-    std::shared_ptr<const NgramSnapshot> ngram_snapshot;
+    std::shared_ptr<const runtime::speculative::NgramSnapshot> ngram_snapshot;
     std::uint64_t ngram_copy_source = 0;
     std::uint32_t ngram_copy_offset = 0;
     std::size_t ngram_copy_ledger   = 0;
@@ -1023,12 +1023,12 @@ public:
     // split (adaptive-dflash width) families or the others.
     [[nodiscard]] SpeculativeRoundFamily& round_family(SpeculativeRoundKind kind,
                                                        std::uint32_t drafts = 0, bool split = false);
-    [[nodiscard]] std::vector<NgramProposer::Match>
+    [[nodiscard]] std::vector<runtime::speculative::NgramProposer::Match>
     propose_ngram(std::span<const std::uint32_t> lanes,
                   std::span<const runtime::RoundBudget> budgets);
     // A row's copy proposal; a copy replaces the neural proposal only when it offers more than
     // `neural_drafts` drafts or fills the n-gram window.
-    [[nodiscard]] NgramProposer::Match propose_ngram_one(std::uint32_t lane,
+    [[nodiscard]] runtime::speculative::NgramProposer::Match propose_ngram_one(std::uint32_t lane,
                                                          const runtime::RoundBudget& budget,
                                                          std::uint32_t neural_drafts,
                                                          std::uint32_t window);
@@ -1038,12 +1038,12 @@ public:
     // N-gram trees: the tree of a copy row's sources within `limits`, its round's copy `main` the main
     // chain and every other source the row's index finds a branch where it continues differently; a chain
     // (tree() false) when none does (docs/maintainer/tree-verification.md, "N-gram trees").
-    [[nodiscard]] NgramTree ngram_tree(std::uint32_t lane, const NgramProposer::Match& main,
-                                       NgramTreeLimits limits) const;
+    [[nodiscard]] runtime::speculative::NgramTree ngram_tree(std::uint32_t lane, const runtime::speculative::NgramProposer::Match& main,
+                                       runtime::speculative::NgramTreeLimits limits) const;
     // The limits of a row's n-gram tree in a round of ngram_tree_nodes columns: its context room and its
     // output budget (a tree may verify no more drafts than the row may still emit, less its bonus) bound
     // its columns and its depth. A depth of 0 leaves the row on its chain.
-    [[nodiscard]] NgramTreeLimits ngram_tree_limits(std::uint32_t frontier,
+    [[nodiscard]] runtime::speculative::NgramTreeLimits ngram_tree_limits(std::uint32_t frontier,
                                                     const runtime::RoundBudget& budget) const noexcept;
     // Moves the prepared prompt's ngram index and archive snapshot into an admitted request.
     static void take_ngram_index(RequestControl& request, const RequestBasePlanImpl& base);

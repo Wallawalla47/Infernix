@@ -18,6 +18,7 @@
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 #include "runtime/prefix_cache/source_policy.h"
+#include "runtime/prefix_cache/ssd_write_budget.h"
 
 #include <algorithm>
 #include <array>
@@ -231,8 +232,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     hybrid_ = std::make_unique<HybridPrefixCache>(
         config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images, host, locked,
         std::move(layers), phase ? &*phase : nullptr, context_cache.ssd_directory,
-        context_cache.ssd_write_bytes_per_hour == ContextCacheOptions::kSsdWritesUnlimited ? 0U
-                                                                                       : context_cache.ssd_write_bytes_per_hour,
+        pc::program_ssd_write_bytes_per_hour(context_cache.ssd_write_bytes_per_hour),
         // With a prefix cache file the SSD tier's content outlives the process too (spec §5.5).
         context_cache.ssd_capacity_bytes != 0 && !options.persistent_file.empty()
             ? pc::kept_ssd_file(context_cache.ssd_directory, options.persistent_file)
