@@ -1,4 +1,4 @@
-// ops::linear's 8-bit NVFP4 ring (nvfp4_a8_ring.cuh) in the non-RDC archive, which keeps its setmaxnreg.
+// ops::linear's 8-bit NVFP4 ring (nvfp4_a8_ring.cuh), built without relocatable device code, which keeps its setmaxnreg.
 #include "ops/linear/nvfp4/nvfp4_a8_ring.cuh"
 #include "ops/linear/nvfp4/nvfp4_a8_ring.h"
 

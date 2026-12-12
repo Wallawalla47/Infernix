@@ -562,8 +562,7 @@ it, and lower is closer. Full results with 95 % intervals: [Quality](docs/qualit
 ### Windows
 
 Prerequisites: Visual Studio 2026 (or 2022, MSVC 14.44) with its C++ CMake tools (they bring Ninja); the CUDA
-13.4 toolkit (CMake refuses an older one; later ones are untested, and 13.5's device link may need over 46 GB of
-RAM: [build system](docs/maintainer/build-system.md)); FFmpeg, libjpeg-turbo and curl from vcpkg
+13.4 toolkit (CMake refuses an older one; later ones are untested: [build system](docs/maintainer/build-system.md)); FFmpeg, libjpeg-turbo and curl from vcpkg
 (`x64-windows`, at `C:\vcpkg`; adjust the paths at the top of `build_native.bat`); and Python 3.11 or later
 for the PDFium download.
 

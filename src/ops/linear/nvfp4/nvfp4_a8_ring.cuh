@@ -12,7 +12,7 @@
 //
 // The producers hand registers to the consumers (setmaxnreg: 168 at launch, three warps a sub-partition; producers
 // 40, consumers 232), which relocatable device code drops (src/ops/CMakeLists.txt): the kernel is built only in the
-// families' non-RDC translation units, behind nvfp4_a8_ring.h's launchers. The grid runs the token tiles fastest, so
+// families' ring translation units, behind nvfp4_a8_ring.h's launchers. The grid runs the token tiles fastest, so
 // the CTAs running together share their weight rows in L2.
 //
 // Measured (RTX 5090, 2026-11-19, NVIDIA's NVFP4-QAD 27B shapes, op benches, ABBA, rounds within 0.5 %): against the
@@ -294,7 +294,7 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_a8_ring_kernel(
     }
 }
 
-// A family's launch_nvfp4_a8_ring (nvfp4_a8_ring.h) in its non-RDC translation unit.
+// A family's launch_nvfp4_a8_ring (nvfp4_a8_ring.h) in its ring translation unit.
 template <class Output, class Epilogue, class Rows>
 void launch_nvfp4_a8_ring_tiles(const Nvfp4A8Operands& p, Output output, Epilogue epilogue, Rows rows,
                                 cudaStream_t stream) {

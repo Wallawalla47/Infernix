@@ -86,20 +86,26 @@ def main() -> int:
     later = ("__nv_static_42__36334fb8_14_qsa_prepare_cu_eb9e1a4a_23356__ZN8infernix3ops53_GLOBAL__N__"
              "36334fb8_14_qsa_prepare_cu_eb9e1a4a_2335618qsa_prepare_kernelILi2EEEvNS1_11PrepareArgsE")
     assert tool.stable_name(first) == tool.stable_name(later), "per-file ids must not change the key"
-    assert tool.stable_name(later) == ("__nv_static__qsa_prepare_cu__ZN8infernix3ops_GLOBAL__N__qsa_prepare_cu"
-                                       "18qsa_prepare_kernelILi2EEEvNS1_11PrepareArgsE"), tool.stable_name(later)
+    prepare = "_ZN8infernix3ops_GLOBAL__N__qsa_prepare_cu18qsa_prepare_kernelILi2EEEvNS1_11PrepareArgsE"
+    assert tool.stable_name(later) == prepare, tool.stable_name(later)
+    # Without relocatable device code the same kernel has no file-static prefix and no link id.
+    whole = ("_ZN8infernix3ops47_GLOBAL__N__36334fb8_14_qsa_prepare_cu_eb9e1a4a18qsa_prepare_kernelILi2EEEvNS1_"
+             "11PrepareArgsE")
+    assert tool.stable_name(whole) == prepare, tool.stable_name(whole)
     nested = "_ZN8infernix3ops6detail16kernelILi2044_GLOBAL__N__2cce7e46_6_abc_cu_05678a3e_239882EEEvv"
     assert tool.stable_name(nested) == "_ZN8infernix3ops6detail16kernelILi20_GLOBAL__N__abc_cu2EEEvv", \
         tool.stable_name(nested)
     # A file with no id after its hash: the per-build path hash before the file's name leaves the key
-    # (two checkouts of the same tree), the file hash after it stays.
+    # (two checkouts of the same tree), and so does the file hash after it.
     here = ("__nv_static_27__fac0c9fe_6_qsa_cu_940f13ef__ZN8infernix3ops38_GLOBAL__N__fac0c9fe_6_qsa_cu_"
             "940f13ef11pool_kernelEv")
     there = ("__nv_static_27__2f914340_6_qsa_cu_940f13ef__ZN8infernix3ops38_GLOBAL__N__2f914340_6_qsa_cu_"
              "940f13ef11pool_kernelEv")
     assert tool.stable_name(here) == tool.stable_name(there), "the checkout path must not change the key"
-    assert tool.stable_name(there) == ("__nv_static__qsa_cu__ZN8infernix3ops38_GLOBAL__N__qsa_cu_940f13ef"
-                                       "11pool_kernelEv"), tool.stable_name(there)
+    assert tool.stable_name(there) == "_ZN8infernix3ops_GLOBAL__N__qsa_cu11pool_kernelEv", tool.stable_name(there)
+    # A template argument's digits before the namespace's length (`ILi2` then 47).
+    templated = "_Z1fILi247_GLOBAL__N__36334fb8_14_qsa_prepare_cu_eb9e1a4a1AEEvv"
+    assert tool.stable_name(templated) == "_Z1fILi2_GLOBAL__N__qsa_prepare_cu1AEEvv", tool.stable_name(templated)
     plain = "_Z6kernelPf"
     assert tool.stable_name(plain) == plain, "names without internal linkage stay as they are"
     print("check_cuda_stack checks passed")

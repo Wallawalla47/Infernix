@@ -8,8 +8,8 @@ of each inside its key-tile loop (candidates IP-03).
 `check` compares each kernel's STACK and LOCAL bytes and its STL and LDL counts with the allow-list
 (a kernel missing from it must have none); `update` rewrites the allow-list from the binary, after a
 reviewed change. Kernels are keyed by their mangled names, so a renamed or re-templated kernel is a
-new entry. Names of internal linkage (anonymous namespaces, file statics) carry a per-file id that
-changes with the file and the headers it includes; keys replace it with the file's name.
+new entry. Names of internal linkage (anonymous namespaces, file statics) carry per-build and
+per-file ids; keys replace them with the file's name (stable_name).
 
 Each host ABI has its own reviewed list, `cuda_stack_allowlist.json` on Windows and
 `cuda_stack_allowlist_linux.json` on Linux, and `check` and `update` use the running platform's by
@@ -60,41 +60,37 @@ FILE_STATIC = re.compile(r"^__nv_static_\d+__[0-9a-f]+_(\d+)_")
 
 
 def stable_name(name: str) -> str:
-    """The kernel's key: its mangled name with nvcc's per-file ids replaced by the file's name."""
+    """The kernel's key: its mangled name with each anonymous namespace written `_GLOBAL__N__<file>`.
+
+    nvcc names an internal-linkage kernel by the per-build hash of its file's path, the file's name and hash and, under
+    relocatable device code, a link id; a file-static prefix repeats them. Every such kernel sits in an anonymous
+    namespace, which carries the file's name, so the key keeps only that: the same kernel has one key whether or not
+    the build uses relocatable device code, in any checkout, whatever the file's headers."""
     match = FILE_STATIC.match(name)
     if match:
         file_end = match.end() + int(match.group(1))
         # The id after the file's hash is absent for some kernels (`qsa_cu_940f13ef__ZN...`).
-        tail = re.match(r"_[0-9a-f]+(?:_\d+)?__", name[file_end:])
+        tail = re.match(r"_[0-9a-f]+(?:_\d+)?_(?=_Z)", name[file_end:])
         if tail:
-            name = f"__nv_static__{name[match.end():file_end]}__{name[file_end + tail.end():]}"
+            name = name[file_end + tail.end():]
     out, pos = [], 0
     while (match := ANONYMOUS.search(name, pos)):
         start, file_end = match.start(2), match.end() + int(match.group(3))
-        suffix = re.match(r"_[0-9a-f]+_", name[file_end:])
         digits = match.group(1)
-        end = None
-        if suffix:
-            id_start = file_end + suffix.end()
-            # The identifier's length prefix may follow other digits of the mangled name: take the
-            # suffix of the digit run whose extent ends inside the id's digits.
-            for k in range(len(digits)):
-                if digits[k] == "0":  # a length has no leading zero
-                    continue
-                candidate = start + int(digits[k:])
-                if id_start < candidate <= len(name) and name[id_start:candidate].isdigit():
-                    end = candidate
-                    out.append(name[pos:match.start(1) + k])
-                    break
-        if end is None:
-            # A namespace with no id after the file's hash (`..._6_qsa_cu_940f13ef11pool_kernel`):
-            # only the per-build hash before the file's name is dropped.
-            out.append(name[pos:start])
-            out.append(f"_GLOBAL__N__{name[match.end():file_end]}")
-            pos = file_end
-            continue
-        out.append(f"_GLOBAL__N__{name[match.end():file_end]}")
-        pos = end
+        # The identifier's length prefix may follow other digits of the mangled name (a template argument), and the
+        # next identifier's length may follow the link id's digits: take the suffix of the digit run whose extent ends
+        # right after the file's hash or inside the link id.
+        for k in range(len(digits)):
+            if digits[k] == "0":  # a length has no leading zero
+                continue
+            end = start + int(digits[k:])
+            if file_end < end <= len(name) and re.fullmatch(r"_[0-9a-f]+(?:_\d+)?", name[file_end:end]):
+                out.append(name[pos:match.start(1) + k])
+                out.append(f"_GLOBAL__N__{name[match.end():file_end]}")
+                pos = end
+                break
+        else:
+            raise ValueError(f"unrecognised anonymous namespace in {name}")
     out.append(name[pos:])
     return "".join(out)
 

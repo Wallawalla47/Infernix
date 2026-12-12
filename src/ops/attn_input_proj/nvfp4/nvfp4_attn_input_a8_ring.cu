@@ -1,5 +1,5 @@
-// The NVFP4 attention input projection's 8-bit ring (nvfp4_a8_ring.cuh) writing the Q, K, gate and V outputs, in the
-// non-RDC archive, which keeps its setmaxnreg.
+// The NVFP4 attention input projection's 8-bit ring (nvfp4_a8_ring.cuh) writing the Q, K, gate and V outputs,
+// built without relocatable device code, which keeps its setmaxnreg.
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_output.cuh"
 #include "ops/linear/nvfp4/nvfp4_a8_ring.cuh"
 #include "ops/linear/nvfp4/nvfp4_a8_ring.h"

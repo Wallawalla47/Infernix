@@ -316,8 +316,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     __syncthreads();
 
 #ifdef __CUDACC_RDC__
-    // Relocatable device code makes ptxas drop setmaxnreg (src/ops/CMakeLists.txt): a split schedule is
-    // built only in f16acc_split_registers.cu, in the non-RDC archive.
+    // Relocatable device code makes ptxas drop setmaxnreg (src/ops/CMakeLists.txt): a split schedule needs a
+    // translation unit without it.
     static_assert(!requires { Schedule::kConsumerRegisters; },
                   "f16 accumulate split-register kernels need a non-RDC translation unit");
 #endif
@@ -629,8 +629,8 @@ void mxfp8_linear_f16acc(const Tensor& x, const Weight& w, Tensor& out, F16Accum
                                      stream);
 }
 
-// Every split-register launch the routes reach, each built once in f16acc_split_registers.cu (the non-RDC
-// archive: relocatable device code drops setmaxnreg) and declared here so that no including translation unit
+// Every split-register launch the routes reach, each built once in f16acc_split_registers.cu and declared
+// here so that no including translation unit
 // instantiates it. X(schedule, scales, output) for the row-scaled FP8 shapes (fp8/shapes: T128 and T64 x 256
 // rows) in the row-fast raster (kF16AccSplitRaster). A route that reaches another fails the RDC static_assert in
 // f16acc_mma_kernel.

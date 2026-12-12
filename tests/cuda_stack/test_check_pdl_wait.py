@@ -14,6 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "cuda_sta
 import check_pdl_wait as tool  # noqa: E402
 
 
+GRID = "_ZN45_INTERNAL_2793c70d_14_ggml_linear_cu_7a15d9e48infernix4ggml11d_iq2s_gridE"
+
+
 def listing(functions: dict[str, list[str]]) -> list[str]:
     """A `cuobjdump -sass` listing of the functions, each instruction followed by its encoding's second line."""
     lines = ["code for sm_120a"]
@@ -76,12 +79,14 @@ def main() -> int:
             ".rela.text.kernel": [(0x10, "_ZN8infernix3ops5tableE", 56, 0), (0x20, "_ZN8infernix3ops5tableE", 57, 0),
                                   (0x30, "helper", 75, 0), (0x40, "arena", 55, -8), (0x50, "x", 99, 0),
                                   (0x60, "x", 56, 0), (0x60, "x", 57, 0)],
+            ".rela.nv.constant4": [(0x20, GRID, 2, 0)],
             ".rela.debug_frame": [(0x0, "kernel", 1, 0)],
         }))
         assert tool.image_relocations(str(image)) == {"kernel": {
             0x10: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_LO_32", 0),
             0x20: ("_ZN8infernix3ops5tableE", "R_CUDA_ABS32_HI_32", 0), 0x30: ("helper", "R_CUDA_ABS55_16_34", 0),
-            0x40: ("arena", "R_CUDA_ABS32_32", -8), 0x50: ("x", "R_CUDA_99", 0), 0x60: ("", "", -1)}}
+            0x40: ("arena", "R_CUDA_ABS32_32", -8), 0x50: ("x", "R_CUDA_99", 0), 0x60: ("", "", -1)},
+            ".nv.constant4": {0x20: (GRID, "R_CUDA_64", 0)}}
 
         # A kernel's parameter layout is read from its .nv.info attributes, in parameter order (nvcc writes the last
         # parameter first); a by-value struct is one parameter of its whole size; a kernel without any is `none`.
@@ -204,6 +209,13 @@ def main() -> int:
     assert tool.parse_listing(absolute, absolute_relocations) == {"table": {"&infernix::ops::table", "p+0x0"}}
     # In an image whose relocations are known, an unrelocated immediate is a number.
     assert tool.parse_listing(absolute, {}) == {"table": {"?", "p+0x0"}}
+    # Without relocatable device code the address comes from the global-address bank (c[0x4]), relocated in the image;
+    # an object's listing leaves it for the image, and an unrelocated word of the bank is no known variable.
+    banked = listing({"grid": ["LDC.64 R4, c[0x4][0x20]", "LDG.E.CONSTANT R6, desc[UR4][R4.64]", "ACQBULK"]})
+    assert tool.parse_listing(banked) == {"grid": {"?absolute"}}
+    assert tool.parse_listing(banked, {".nv.constant4": {0x20: (GRID, "R_CUDA_64", 0)}}) == \
+        {"grid": {"&infernix::ggml::d_iq2s_grid"}}
+    assert tool.parse_listing(banked, {".nv.constant4": {0x28: (GRID, "R_CUDA_64", 0)}}) == {"grid": {"?"}}
 
     relative_call = listing({
         "caller": ["LDC.64 R10, c[0x0][0x380]", "MOV R4, 0x30", "CALL.REL.NOINC 0x70",
@@ -211,6 +223,16 @@ def main() -> int:
                    "LDG.E R7, desc[UR4][R10.64]", "RET.REL.NODEC R4 0x0"],
     })
     assert tool.parse_listing(relative_call) == {"caller": {"p+0x0", "p+0x8"}}
+    # Whole-program code sets another register and the callee copies it into the returned one; a copy of a register
+    # that never held the address leaves the return unresolved.
+    def copied_return(copy):
+        return listing({
+            "caller": ["LDC.64 R10, c[0x0][0x380]", "MOV R12, 0x30", "CALL.REL.NOINC 0x70",
+                       "LDC.64 R2, c[0x0][0x388]", "LDG.E R5, desc[UR4][R2.64]", "ACQBULK", "EXIT",
+                       "LDG.E R7, desc[UR4][R10.64]", copy, "RET.REL.NODEC R4 0x0"],
+        })
+    assert tool.parse_listing(copied_return("MOV R4, R12")) == {"caller": {"p+0x0", "p+0x8"}}
+    assert "?control" in tool.parse_listing(copied_return("MOV R4, R13"))["caller"]
 
     # Destinations after a leading predicate: a pointer broadcast by SHFL keeps its parameter (the shuffle is a copy of
     # its source register), and an atomic's returned value is a value read from memory, not the register's earlier

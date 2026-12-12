@@ -177,9 +177,9 @@ add_test(NAME infernix_pdl_wait_tool_test
 # PDL waits: no kernel may load, before its griddepcontrol.wait, from a parameter that
 # the platform's tools/cuda_stack/pdl_wait_allowlist*.json does not record as reviewed (a producer's output read
 # there is a race, whether the source or the compiler put the load above the wait).
-if(TARGET infernix_ops AND TARGET infernix_core AND TARGET infernix_nvfp4_non_rdc)
+if(TARGET infernix_ops AND TARGET infernix_core)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/pdl_wait_objects_$<CONFIG>.txt"
-       CONTENT "$<JOIN:$<TARGET_OBJECTS:infernix_ops>;$<TARGET_OBJECTS:infernix_core>;$<TARGET_OBJECTS:infernix_nvfp4_non_rdc>,\n>\n")
+       CONTENT "$<JOIN:$<TARGET_OBJECTS:infernix_ops>;$<TARGET_OBJECTS:infernix_core>,\n>\n")
   add_test(NAME infernix_pdl_wait_check
     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_pdl_wait.py check
             --objects-file "${CMAKE_BINARY_DIR}/pdl_wait_objects_$<CONFIG>.txt"

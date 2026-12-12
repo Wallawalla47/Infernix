@@ -312,7 +312,7 @@ When a launch becomes a programmatic dependent, list its successors' pre-wait lo
 the transitive chain check of candidates XB-05) against the new upstream set.
 
 `infernix_pdl_wait_check` keeps that audit: `tools/cuda_stack/check_pdl_wait.py` reads the SASS of every CUDA
-object of `infernix_ops`, `infernix_core` and `infernix_nvfp4_non_rdc`, follows each waiting kernel's control-flow
+object of `infernix_ops` and `infernix_core`, follows each waiting kernel's control-flow
 paths until they execute `ACQBULK`, and lists global loads on those paths with the parameter each address traces
 to (`p+0x18`, `*p+0x8` for an address read from memory, `&infernix::ops::table` for a `__device__` variable,
 `?` untraced: a pointer reloaded from shared or local memory, or read through more than three loads). Only
@@ -465,9 +465,8 @@ Enforce the boundary in code and build ownership:
 
 The owning family registers its implementation in `src/ops/<family>/sources.cmake`; Linear
 delegates to one explicit manifest per numeric format. A family manifest includes its wrappers
-even when they live in the horizontal `wrapper/` directory. Ordinary sources contribute to
-`infernix_ops`; the three NVFP4 sources requiring non-RDC compilation contribute to
-`infernix_nvfp4_non_rdc` from their owning manifests. Shape files retain their `.cpp` or `.cu`
+even when they live in the horizontal `wrapper/` directory. Sources contribute to
+`infernix_ops`. Shape files retain their `.cpp` or `.cu`
 language and separate translation units. See [Build system](build-system.md) for the target policy.
 
 ## 6. Qualification

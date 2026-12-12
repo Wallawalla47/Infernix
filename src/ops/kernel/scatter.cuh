@@ -48,11 +48,13 @@ __global__ void scatter_scalar_kernel(const __nv_bfloat16* src, const std::int32
 
 inline constexpr int kScatterBatchThreads = 128;
 
-// A 2 KiB feature tile exposes parallelism even when the block has few columns.
+// A 2 KiB feature tile exposes parallelism even when the block has few columns. A PDL consumer: its inputs carry no
+// __restrict__, whose non-coherent loads the compiler may move above the wait (without relocatable device code it
+// moved valid_columns[batch] there, 2026-12-12).
 __launch_bounds__(kScatterBatchThreads) __global__
-    void scatter_bf16_batch_kernel(const uint4* __restrict__ source,
-                                   const std::int32_t* __restrict__ lanes,
-                                   const std::int32_t* __restrict__ valid_columns,
+    void scatter_bf16_batch_kernel(const uint4* source,
+                                   const std::int32_t* lanes,
+                                   const std::int32_t* valid_columns,
                                    uint4* __restrict__ destination, std::int32_t vectors_per_column,
                                    std::int32_t width, std::int64_t destination_column_stride,
                                    std::int64_t destination_lane_stride) {

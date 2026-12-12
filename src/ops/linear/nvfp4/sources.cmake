@@ -17,7 +17,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k6144.cu"
 )
 
-target_sources(infernix_nvfp4_non_rdc PRIVATE
+target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_a4_tma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_a8_linear_ring.cu"
 )

@@ -1,5 +1,5 @@
-// The NVFP4 output and down projections' 8-bit ring (nvfp4_a8_ring.cuh) adding into the residual, in the non-RDC
-// archive, which keeps its setmaxnreg.
+// The NVFP4 output and down projections' 8-bit ring (nvfp4_a8_ring.cuh) adding into the residual,
+// built without relocatable device code, which keeps its setmaxnreg.
 #include "ops/linear/nvfp4/nvfp4_a8_ring.cuh"
 #include "ops/linear/nvfp4/nvfp4_a8_ring.h"
 #include "ops/lora/lora_device.cuh"

@@ -31,7 +31,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/../wrapper/gdn_input_proj.cpp"
 )
 
-target_sources(infernix_nvfp4_non_rdc PRIVATE
+target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_gdn_input_a4_tma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_gdn_input_a8_ring.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8/q8_gdn_conv_prefill.cu"

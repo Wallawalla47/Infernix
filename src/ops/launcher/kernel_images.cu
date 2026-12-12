@@ -19,7 +19,11 @@ std::atomic<bool> g_loaded{false};
 // The resident RAM the Ops module's first launch adds across a start's load_kernel_images (the debug line "CUDA
 // kernel images"), measured 2026-11-15 on the 27B, two starts each: 1,467 MiB for the default build, and 4,596 MiB
 // with CUDA line information (INFERNIX_CUDA_LINEINFO, a profiling build), whose image carries 1.5 GiB of embedded
-// PTX text and line tables beside the same machine code.
+// PTX text and line tables beside the same machine code. Without relocatable device code (2026-12-11) each translation
+// unit is a module of its own that CUDA's lazy loading reads at its first launch, so this launch reads only its own
+// unit and the rest arrive as kernels first run; the figure stays as their bound (27B, CUDA_MODULE_LOADING=EAGER,
+// every module at once: 1.2 GiB more private memory; lazily, the start's peak working set fell from 2.59 to 0.89 GiB
+// and the first 23-token prompt took 0.1 s longer, 2026-12-12).
 #ifdef INFERNIX_CUDA_LINEINFO
 constexpr std::uint64_t kImageBytes = 4600ULL << 20;
 #else

@@ -1,5 +1,5 @@
-// The NVFP4 GDN input projection's 8-bit ring (nvfp4_a8_ring.cuh) writing the QKV and Z outputs, in the non-RDC
-// archive, which keeps its setmaxnreg; without and with a LoRA term (nvfp4_gdn_input_a8_ring.h).
+// The NVFP4 GDN input projection's 8-bit ring (nvfp4_a8_ring.cuh) writing the QKV and Z outputs,
+// built without relocatable device code, which keeps its setmaxnreg; without and with a LoRA term (nvfp4_gdn_input_a8_ring.h).
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_output.cuh"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_a8_ring.h"
 #include "ops/linear/nvfp4/nvfp4_a8_ring.cuh"

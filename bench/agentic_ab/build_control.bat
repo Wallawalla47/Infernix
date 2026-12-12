@@ -24,7 +24,7 @@ REM Ninja Multi-Config, as Infernix's build_native.bat (the same build\apps\Rele
 REM another generator is deleted at configure and built anew.
 if "%~1"=="configure" if exist "%AB_CONTROL_BUILD%\CMakeCache.txt" if not exist "%AB_CONTROL_BUILD%\build.ninja" rmdir /s /q "%AB_CONTROL_BUILD%"
 if "%~1"=="configure" (
-  cmake -S "%AB_CONTROL_SRC%" -B "%AB_CONTROL_BUILD%" -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" -DVCPKG_TARGET_TRIPLET=x64-windows -DCMAKE_PREFIX_PATH="C:\vcpkg\installed\x64-windows" -DCMAKE_CUDA_ARCHITECTURES=120a -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF
+  cmake -S "%AB_CONTROL_SRC%" -B "%AB_CONTROL_BUILD%" -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" -DVCPKG_TARGET_TRIPLET=x64-windows -DCMAKE_PREFIX_PATH="C:\vcpkg\installed\x64-windows" -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF
 ) else if "%~1"=="build" (
   cmake --build "%AB_CONTROL_BUILD%" --config Release --target ninfer-serve
 ) else (

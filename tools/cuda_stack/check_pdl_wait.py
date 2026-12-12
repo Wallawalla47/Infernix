@@ -77,8 +77,12 @@ REGISTER = re.compile(r"(?<![\w.])(U?R)(\d+)\b")
 CONSTANT = re.compile(r"c\[0x0\]\[(0x[0-9a-f]+)\]")
 SHT_RELA = 4
 # The CUDA relocation types the trace acts on, by ELF type number (as `cuobjdump -elf` names them).
-RELOCATION_KINDS = {55: "R_CUDA_ABS32_32", 56: "R_CUDA_ABS32_LO_32", 57: "R_CUDA_ABS32_HI_32",
+RELOCATION_KINDS = {2: "R_CUDA_64", 55: "R_CUDA_ABS32_32", 56: "R_CUDA_ABS32_LO_32", 57: "R_CUDA_ABS32_HI_32",
                     75: "R_CUDA_ABS55_16_34"}
+# Without relocatable device code a kernel reads a __device__ variable's address from constant bank 4, whose words
+# the image relocates (R_CUDA_64 in .rela.nv.constant4); image_relocations keeps them under this key, by offset.
+GLOBAL_ADDRESSES = ".nv.constant4"
+GLOBAL_ADDRESS = re.compile(r"c\[0x4\]\[(0x[0-9a-f]+)\]")
 BRACKET = re.compile(r"\[([^\[\]]*)\]")
 # .nv.info attribute records: EIFMT_SVAL carries a length and bytes; EIATTR_KPARAM_INFO one kernel parameter's
 # ordinal, offset and (in its flags' top 14 bits) size.
@@ -198,15 +202,21 @@ def image_parameter_layouts(path: str) -> dict[str, str]:
 
 
 def image_relocations(path: str) -> dict[str, dict[int, tuple[str, str, int]]]:
-    """Read the code relocations of a single CUDA image, keyed by raw function name and instruction address."""
+    """Read the code relocations of a single CUDA image, keyed by raw function name and instruction address, and its
+    global-address constant bank's relocations under GLOBAL_ADDRESSES, keyed by offset in the bank."""
     image = read_image(path)
     data, sections, names, string = image.data, image.sections, image.names, image.string
     relocations: dict[str, dict[int, tuple[str, str, int]]] = {}
     for name, kind, _, _, offset, size, link, _, _, entry in sections:
         section_name = string(names, name)
-        if kind != SHT_RELA or not section_name.startswith(".rela.text.") or not entry:
+        if kind != SHT_RELA or not entry:
             continue
-        section = relocations.setdefault(section_name[len(".rela.text."):], {})
+        if section_name.startswith(".rela.text."):
+            section = relocations.setdefault(section_name[len(".rela.text."):], {})
+        elif section_name == ".rela" + GLOBAL_ADDRESSES:
+            section = relocations.setdefault(GLOBAL_ADDRESSES, {})
+        else:
+            continue
         _, _, _, _, symbols, _, strings, _, _, symbol_size = sections[link]
         for k in range(size // entry):
             address, info, addend = struct.unpack_from("<QQq", data, offset + k * entry)
@@ -240,26 +250,33 @@ class CallContext(NamedTuple):
 
 
 def has_return_address(node, register, expected, nodes, predecessors, node_relocations):
-    """Every path reaching the return must set this half of the expected return address."""
+    """Every path reaching the return must set this half of the expected return address.
+
+    The address may arrive through register copies: whole-program code sets another register before the call and the
+    callee copies it into the returned one (`MOV R42, 0x4300; CALL.REL.NOINC ...; ... MOV R2, R42; RET.REL.NODEC R2`)."""
     immediate, relocation = expected
-    pending = [node]
+    pending = [(node, register)]
     seen = set()
     while pending:
-        index = pending.pop()
-        if index in seen:
+        index, register = pending.pop()
+        if (index, register) in seen:
             continue
-        seen.add(index)
+        seen.add((index, register))
         if index == 0 or not predecessors[index]:
             return False
         for writer in predecessors[index]:
             ins = nodes[writer]
             if register in ins.written():
-                if (ins.opcode != "MOV" or ins.operands != [register, immediate]
+                copy = (ins.opcode == "MOV" and len(ins.operands) == 2 and ins.operands[0] == register
+                        and re.fullmatch(r"R[0-9]+", ins.operands[1]) and node_relocations[writer] is None)
+                if copy:
+                    pending.append((writer, ins.operands[1]))
+                elif (ins.opcode != "MOV" or ins.operands != [register, immediate]
                         or node_relocations[writer] != relocation):
                     return False
                 if not ins.predicated:
                     continue
-            pending.append(writer)
+            pending.append((writer, register))
     return True
 
 
@@ -438,6 +455,18 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
                     else:
                         found.add("?")
                     continue
+                if ins.base in ("LDC", "LDCU", "ULDC") and (banked := GLOBAL_ADDRESS.findall(" ".join(ins.operands[1:]))):
+                    # A __device__ variable's address from the global-address bank: named by the image's relocation
+                    # of that word; an object's listing leaves it for object_loads to resolve.
+                    if relocations is None:
+                        found.add("?absolute")
+                        continue
+                    table = relocations.get(GLOBAL_ADDRESSES, {})
+                    for offset in banked:
+                        symbol, kind, addend = table.get(int(offset, 16), ("", "", -1))
+                        found.add("&" + symbol_label(symbol) if ins.width() == 2 and kind == "R_CUDA_64"
+                                  and addend == 0 else "?")
+                    continue
                 if ins.base in ("LDC", "LDCU", "ULDC"):
                     if ins.width() == 2:
                         found |= {f"p+{int(offset, 16) - PARAMETER_BASE:#x}"
@@ -508,7 +537,9 @@ def parse_listing(lines, relocations=None, entries=None, waiting_helpers=None) -
         elif has_wait:
             # In a resolved image, a function without a relocation section has no relocated immediate.
             kernels.setdefault(stable_name(name), set()).update(
-                prewait_loads(instructions, addresses, name, {} if relocations is not None else None))
+                prewait_loads(instructions, addresses, name,
+                              {GLOBAL_ADDRESSES: relocations.get(GLOBAL_ADDRESSES, {})}
+                              if relocations is not None else None))
 
     for line in lines:
         if "Function :" in line:

@@ -108,8 +108,7 @@ struct alignas(128) ProbeDescriptor {
     std::uint64_t words[16];
 };
 
-// A template, so the header defines it in every translation unit without a duplicate device symbol
-// (relocatable device code links them all).
+// A template, so the header defines it in every translation unit without a duplicate symbol.
 template <class Descriptor = ProbeDescriptor>
 __global__ void probe_parameter_alignment(const __grid_constant__ TmaDescriptorArgument<Descriptor> argument,
                                           std::uint32_t* __restrict__ misalignment) {

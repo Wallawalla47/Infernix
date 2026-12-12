@@ -1,8 +1,8 @@
 #pragma once
 
 // The 8-bit NVFP4 ring's launchers (nvfp4_a8_ring.cuh): one per output, epilogue and row policy whose projection runs
-// the 128 x 128 tile, each defined in its family's non-RDC translation unit (the ring's setmaxnreg needs one;
-// src/ops/CMakeLists.txt). launch_nvfp4_a8 (nvfp4_a8_mma.cuh) calls the overload its arguments select.
+// the 128 x 128 tile, each defined in its family's ring translation unit (built without relocatable device code,
+// which the ring's setmaxnreg needs; src/ops/CMakeLists.txt). launch_nvfp4_a8 (nvfp4_a8_mma.cuh) calls the overload its arguments select.
 
 #include "ops/linear/common/epilogue.cuh"
 #include "ops/linear/common/output.cuh"

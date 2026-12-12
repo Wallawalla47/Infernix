@@ -41,13 +41,17 @@ inline constexpr std::int8_t kKVCacheVq2Codebook[kKVCacheVq2Patterns * 8] = {
 #include "ops/kv_cache/vq2_codebook.inc"
 };
 
-// Device copy of kKVCacheVq2Codebook (defined once in vq2_codebook.cu); kernels stage it into
-// shared memory. Only relocatable device code (the Op library) can reference it.
-#ifdef __CUDACC_RDC__
-extern __device__ __align__(16) std::int8_t g_kv_cache_vq2_codebook[kKVCacheVq2Patterns * 8];
-// The same table as FP32 values, the encoder's operands (staged without conversions).
-extern __device__ __align__(16) float g_kv_cache_vq2_codebook_f32[kKVCacheVq2Patterns * 8];
-#endif
+// Device copies of kKVCacheVq2Codebook, which kernels stage into shared memory 16 bytes a load (cp.async, int4):
+// aligned to 16 here rather than wherever the image places a byte array. The CUDA archives are compiled without
+// separable compilation, so each translation unit whose kernels read a table holds its own copy (4 KiB and 16 KiB).
+static __device__ __align__(16) std::int8_t g_kv_cache_vq2_codebook[kKVCacheVq2Patterns * 8] = {
+#include "ops/kv_cache/vq2_codebook.inc"
+};
+// The same table as FP32 values, the encoder's operands (staged without conversions); every entry is a small integer,
+// so each FP32 value is exact.
+static __device__ __align__(16) float g_kv_cache_vq2_codebook_f32[kKVCacheVq2Patterns * 8] = {
+#include "ops/kv_cache/vq2_codebook.inc"
+};
 
 // Spreads four mask bits to four bytes of 0x00/0xff.
 __device__ __forceinline__ unsigned kv_cache_vq2_byte_mask(unsigned bits4) {

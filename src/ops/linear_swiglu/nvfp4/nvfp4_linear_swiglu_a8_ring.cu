@@ -1,5 +1,5 @@
-// The NVFP4 gate/up's 8-bit ring (nvfp4_a8_ring.cuh) with the A16 tiles' SwiGLU rows and epilogue, in the non-RDC
-// archive, which keeps its setmaxnreg.
+// The NVFP4 gate/up's 8-bit ring (nvfp4_a8_ring.cuh) with the A16 tiles' SwiGLU rows and epilogue,
+// built without relocatable device code, which keeps its setmaxnreg.
 #include "ops/linear/nvfp4/nvfp4_a8_ring.cuh"
 #include "ops/linear/nvfp4/nvfp4_a8_ring.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_epilogue.cuh"
