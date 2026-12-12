@@ -166,4 +166,14 @@ struct A8Routes {
 // 8-bit option's. None elsewhere.
 [[nodiscard]] A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept;
 
+// Whether the artifact's default route takes --a8-activations' routes: Qwen4-35B-A3B's Dense8 (Q8 dense projections,
+// NVFP4 W4A16 experts; owner, 2026-12-12: prompts +23-28 % for a KL from Qwen's FP8 model still below SGLang's,
+// plain decode level, drafted decode level but on prose prompts, whose acceptance fell). Every other artifact keeps
+// them opt-in.
+[[nodiscard]] bool a8_activations_by_default(const Config& config) noexcept;
+// The options a start runs with: options.a8_activations set where a8_activations_by_default (read from the stored
+// formats: a load plan's config) and no option sets the activations otherwise: --a16-activations (the 16-bit class),
+// --expert-a4-activations, and the reproducible, lossless and reference routes. True where it turned them on.
+bool resolve_a8_activations(const Config& config, EngineOptions& options) noexcept;
+
 } // namespace infernix::models::qwen4

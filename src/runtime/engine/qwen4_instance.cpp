@@ -482,6 +482,12 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         return load;
     };
     auto plan = models::qwen4::plan_load(reader, qwen4_load(false));
+    // Qwen4-35B-A3B Dense8's default route takes --a8-activations' routes (models::qwen4::resolve_a8_activations), read
+    // from the stored formats the plan binds (config.json does not say them); the plan is redone with the load options
+    // that follow (the attention parents' 8-bit prompt copies), and the resolved options (Engine::options()) keep it.
+    if (models::qwen4::resolve_a8_activations(plan.config(), options)) {
+        plan = models::qwen4::plan_load(reader, qwen4_load(false));
+    }
     // Resident experts (LoadOptions::resident_experts): routed banks that fit the card beside the dense weights and a
     // margin for KV, workspace and graphs (Qwen4-35B-A3B's 18 GB of NVFP4 experts on 32 GB, never Flash-Next's 68 GB)
     // are bound in VRAM and read in place: no expert cache, RAM bank, CPU engine or SSD tier. The offload options have
@@ -572,9 +578,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         }
     }
     // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7) and
-    // --a8-activations' routes (LOSSY, opt-in; design §19.3.31; models::qwen4::A8Routes), from the stored
-    // formats: a --fast-path candidate or an --a8-activations that does not apply is refused before any weight
-    // is read, by a start and by Engine::plan alike.
+    // --a8-activations' routes (LOSSY; Dense8's default route, resolved above; design §19.3.31;
+    // models::qwen4::A8Routes), from the stored formats: a --fast-path candidate or an --a8-activations that does
+    // not apply is refused before any weight is read, by a start and by Engine::plan alike.
     const models::qwen4::FastPathSelection fast =
         models::qwen4::select_fast_paths(plan.config(), plan.has_output_head_screen(), options);
     const models::qwen4::A8Routes a8 = options.a8_activations
@@ -1366,7 +1372,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
             program_options.shared_expert_early         = true;
         }
         report(options, DiagnosticLevel::Info,
-               "--a8-activations (approximate): " + a8.describe() +
+               std::string(requested.a8_activations
+                               ? "--a8-activations (approximate): "
+                               : "8-bit activations (approximate; this artifact's default, --a16-activations keeps "
+                                 "the 16-bit class): ") +
+                   a8.describe() +
                    (instance->parameters.hc_q8_repacked > 0
                         ? "; the " + std::to_string(instance->parameters.hc_q8_repacked) +
                               " hyper-connection matrices repacked to 8-bit weights at load"
@@ -1529,8 +1539,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
         // W4A4 banks' decode on 16-bit activations (MoeConfig::a16_decode) changes the state decode writes.
         if (instance->model->config().text.moe.a16_decode) { signature += ";decode_experts=a16"; }
-        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: expert-a4-residual-3's three A4 terms by default,
-        // the BF16 prompt route under --reproducible or --a16-activations, two A4 terms under --a8-activations; its FP8
+        // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: two A4 terms under --a8-activations, Dense8's
+        // default, expert-a4-residual-3's three under --a16-activations and by default on the bit-exact artifact, the
+        // BF16 prompt route under --reproducible or without expert-a4-residual-3; its FP8
         // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the
         // exact limbs under --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under
         // --expert-a4-activations, MoeConfig::a4_prompts): prompt-computed state differs between them.
