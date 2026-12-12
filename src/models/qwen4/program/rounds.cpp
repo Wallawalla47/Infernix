@@ -1,0 +1,1000 @@
+// Execution: prefill calls, decode and verification rounds and their commits: ProgramImpl's members declared in program_impl.h.
+
+#include "models/qwen4/program/program_impl.h"
+
+namespace infernix::models::qwen4::detail {
+
+PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks) {
+    const GrammarScope grammar(*this, masks);
+    const auto start  = Clock::now();
+    const auto index  = lane_of(sequence);
+    Lane& lane        = lanes_[index];
+    if (lane.phase != Phase::Prefill) { throw std::logic_error("Qwen4: prefill on a lane that is not prefilling"); }
+    if (walk_.active) {
+        if (walk_.lane != index) { throw std::logic_error("Qwen4: another lane's prefill holds the layer walk"); }
+        return walk_step(lane, index, start);
+    }
+    const std::int32_t begin = static_cast<std::int32_t>(lane.state_tokens);
+    if (lane.next_call >= lane.calls.size() || lane.calls[lane.next_call] <= lane.state_tokens) {
+        throw std::logic_error(
+            "Qwen4: the lane's prefill plan does not continue its state (lane " + std::to_string(index) +
+            ", call " + std::to_string(lane.next_call) + " of " + std::to_string(lane.calls.size()) +
+            (lane.next_call < lane.calls.size() ? ", ending at " + std::to_string(lane.calls[lane.next_call]) : "") +
+            ", state " + std::to_string(lane.state_tokens) + ", prompt end " + std::to_string(lane.prefill_end) + ")");
+    }
+    fit_calls_to_cache();
+    ablation_fit_call(lane);
+    if (const std::size_t end = walk_span_end(lane, index); end > lane.next_call) {
+        walk_begin(lane, index, end);
+        return walk_step(lane, index, start);
+    }
+    if (pair_ready(lane)) { return pair_step(lane, index, start); }
+    const std::int32_t width = static_cast<std::int32_t>(lane.calls[lane.next_call++] - lane.state_tokens);
+    const bool last          = begin + width == static_cast<std::int32_t>(lane.prefill_end);
+    // The lossless route's call reads only its own keys and starts from zero state: it is the whole
+    // window (TextConfig::lossless).
+    if (c_.lossless && options_.causal_scoring && (begin != 0 || !last)) {
+        throw std::logic_error("Qwen4: the lossless route scores a window in one call from its first token");
+    }
+    // A call the CPU serves (an opener tail, a tiny suffix) promotes at the decode rate (design
+    // §19.3.1). Wider prefill calls promote nothing: the answer's staged misses land in free
+    // frames and pick its experts, while the prompt's would displace them (16 per layer per
+    // call measured slower than none in every regime: serve C = 4 fill -4.3 %, warm -5.6 %;
+    // design §19.3.17). Their routes still count toward the cache's scores.
+    const std::size_t promotions =
+        width <= kServedCallColumns ? decode_budget(static_cast<std::uint32_t>(width)) : 0;
+    // Host phases of a chunk for nsys attribution (the GPU side is in the CUDA trace).
+    const nvtx::ScopedRange chunk_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill,
+                                        static_cast<std::uint64_t>(width));
+    // A call wide enough to stream reads its n-gram rows behind the gate once it is enqueued (run_rows_behind);
+    // the others, and a call the stream turns down, read them first.
+    // FP4-Local from a volume (2026-10-30, three interleaved runs): pp16413 6,829 -> 6,999 tok/s, pp4096
+    // 2,727 -> 2,802 (every pair ahead).
+    // Without the expert stream, a call enqueued while no prompt call runs (a prompt's first) reads its rows behind
+    // the gate into gate_rows_host_, so the GPU embeds and runs the layers before ple.layer meanwhile: it otherwise
+    // waited for the whole read (Qwen4-35B-A3B, 4,096-token calls from an n-gram volume: 2.7-6.8 ms before the
+    // first kernel, nsys 2026-12-06). A later call's rows are read while the call before it runs.
+    const bool rows_gated = !expert_stream_ && io_prefix(width) > io_layout_.ngram &&
+                            gate_rows_host_.size() >= io_prefix(width) - io_layout_.ngram &&
+                            width >= kStreamMinColumns && !walk_.active && prompt_call_done_.ready() &&
+                            gate_rows_done_.ready();
+    const bool rows_behind = (expert_stream_ && width >= stream_min_columns() && !walk_.active) || rows_gated;
+    // Before the host reads the call's n-gram rows, so the gather has that time beside the running call too.
+    const bool gathered = !rows_behind && gather_beside(lane.history, begin, width);
+    {
+        const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
+                                           static_cast<std::uint64_t>(rows_behind ? 0 : width));
+        stage_sequence(index, begin, width, lane.history, !rows_behind);
+    }
+    const auto chunk = stage_mtp_chunk(lane, index, begin, width);
+    // --dynamic-ablation: the call reads the gate at the user messages' ends it holds (ablation_arm).
+    const bool probing = ablation_probe(lane, begin, width) != 0;
+    // A resumed lane's first call waits per layer for its restore; any call waits per layer for
+    // a copy-out of this lane's state still in flight (design §19.3.1).
+    next_waits_ = prefix_waits(lane);
+    const bool streamed = !walk_.active && stream_chunk(width);
+    score_column_       = begin;
+    const execution::VisionInput* vision = stage_vision(lane, static_cast<std::uint32_t>(begin), width);
+    if (rows_gated) {
+        run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, false,
+                        static_cast<std::byte*>(gate_rows_host_.data()), &gate_rows_done_);
+    } else if (rows_behind && streamed) {
+        run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, true, host_io() + io_layout_.ngram);
+    } else {
+        if (rows_behind) {
+            const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
+                                               static_cast<std::uint64_t>(width));
+            stage_ngram(lane, lane.history, begin, width, 0);
+        }
+        embed_gathered_ = gathered; // forward_call takes the rows (and clears it)
+        try {
+            run(1, width, 1, chunk ? &*chunk : nullptr, vision, streamed);
+        } catch (...) {
+            embed_gathered_ = false;
+            throw;
+        }
+        embed_gathered_ = false;
+    }
+    if (last && !prefilling_besides(index)) {
+        return_stream_lease();
+        return_wide_work();
+    }
+    lane.state_tokens += static_cast<std::uint32_t>(width);
+    if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+    prefix_after_prefill_call(lane, index, last);
+    // The probe decides before anything is sampled: a cut request prefills its prompt again with the cut.
+    if (probing && ablation_decide(lane, index)) {
+        // The stock call's routes reach the residency as any prompt call's (the stream is synchronized).
+        trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
+                    static_cast<std::uint32_t>(begin));
+        apply_prompt_routes(lane, width, promotions);
+        return ablation_restarted(lane, index, start);
+    }
+    // The handoff is read only by the prompt's calls: it returns once the last is enqueued.
+    if (last && lane.vision) { vision_release(lane); }
+    // A non-last call's routes reach the residency once the device has run it. Resident experts (Qwen4-35B-A3B in
+    // VRAM) keep no route log, frames or VRAM control, so with no route trace and no busy KV shrink nothing here
+    // reads the call's results: the host goes on to stage the next call (its n-gram rows; eager uploads copy
+    // through the pinned staging ring, so the io image is free at once) while this one runs. The sync left the
+    // GPU idle ~4 ms at every 4,096-token chunk boundary (nsys 2026-12-06: device wait, 2.2 ms of n-gram rows,
+    // then the launches). The prompt's last call still synchronizes (sample) and checks the device. The host still
+    // waits for the call before this one (prompt_call_done_), so at most two prompt calls are in flight: the device
+    // never runs more than one call ahead of the host, as a decode round or another lane's call enqueued next waits
+    // behind at most this call and the one before it.
+    const bool overlap_next = residency_->resident() && !trace_ && !kv_shrink_busy_;
+    if (!last && overlap_next) {
+        const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+        prompt_call_done_.synchronize(); // the previous call (a no-op once it has run, or before any call)
+        prompt_call_done_.record(device_.stream);
+    }
+    if (!last && !overlap_next) {
+        {
+            const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+            device_.synchronize();
+        }
+        check_device_error();
+        const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
+                                                static_cast<std::uint64_t>(width));
+        trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
+                    static_cast<std::uint32_t>(begin));
+        apply_prompt_routes(lane, width, promotions);
+        apply_vram_target(false);
+    } else if (!last) {
+        apply_vram_target(false); // host-only for resident experts: no VRAM control, and no KV shrink while busy
+    }
+
+    return prefill_progress(lane, index, begin, width, static_cast<std::uint32_t>(width), last, promotions, start);
+}
+
+void ProgramImpl::apply_prompt_routes(Lane& lane, std::int32_t width, std::size_t promotions, PairHead head) {
+    const double continuing = temporary_switches::continuing_prompt();
+    if (continuing > 0.0 && lane.prompt_tokens != 0 &&
+        static_cast<double>(lane.prefix.reused) >= continuing * static_cast<double>(lane.prompt_tokens)) {
+        prompt_silent_.assign(static_cast<std::size_t>(width), 0);
+        residency_->after_round(device_.stream, width, 0, prompt_silent_, staged_lane());
+        ++continuing_calls_;
+        return;
+    }
+    note_prompt_routes(lane, width);
+    if (head.columns > 0) {
+        const ExpertResidency::RoundPart parts[] = {
+            {.columns = head.columns, .budget = head.promotions, .lane = host_lanes_[0]},
+            {.columns = width - head.columns, .budget = promotions, .lane = host_lanes_[0]}};
+        residency_->after_parts(device_.stream, parts);
+    } else {
+        residency_->after_round(device_.stream, width, promotions, {}, staged_lane());
+    }
+}
+
+void ProgramImpl::note_prompt_routes(Lane& lane, std::int32_t width, std::int32_t first_column) {
+    if (width <= 0 || residency_->route_host() == nullptr) { return; } // resident experts keep no route log
+    const std::uint32_t L = c_.stored_layers(), E = c_.moe.experts, K = c_.moe.top_k;
+    if (lane.prompt_uses.size() != static_cast<std::size_t>(L) * E) {
+        lane.prompt_uses.assign(static_cast<std::size_t>(L) * E, 0);
+        lane.prompt_counted = 0;
+    }
+    const std::int32_t* routes = residency_->route_host() + static_cast<std::size_t>(K) * static_cast<std::size_t>(first_column);
+    const std::size_t stride   = residency_->route_stride();
+    for (std::uint32_t l = 0; l < L; ++l) {
+        const std::int32_t* ids = routes + static_cast<std::size_t>(l) * stride;
+        std::uint32_t* uses     = lane.prompt_uses.data() + static_cast<std::size_t>(l) * E;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(width) * K; ++i) {
+            const std::int32_t expert = ids[i];
+            if (expert >= 0 && static_cast<std::uint32_t>(expert) < E) { ++uses[expert]; }
+        }
+    }
+    lane.prompt_counted += static_cast<std::uint32_t>(width);
+}
+
+PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, std::int32_t begin, std::int32_t width,
+                                     std::uint32_t tokens, bool last, std::size_t promotions,
+                                     Clock::time_point start, PairHead head) {
+    PrefillProgress out;
+    out.summary                 = prefill_summary(lane);
+    out.processed_prompt_tokens = tokens;
+    out.recut_prompt_tokens     = ablation_recut(lane, begin, width);
+    out.complete                = last;
+    out.capacity_released       = !last && leases_returnable();
+    // A tap lands a copy time after the unit that took it: the unit that sees it published says so, the
+    // prompt's last unit included, so a request coalesced onto it is quoted again without waiting for more.
+    out.snapshot_published      = prefix_publications_observed();
+    if (last && lane.replay) {
+        // A replay ends at its paused frontier, whose next input the ledger already holds: the
+        // lane decodes from there (design §19.3.13).
+        build_proposer(lane); // while the device runs the replay's last call
+        {
+            const nvtx::ScopedRange wait_range(nvtx::Name::DeviceWait, nvtx::Category::Prefill);
+            device_.synchronize();
+        }
+        trace_round(RouteTraceKind::PrefillChunk, 1, width, static_cast<std::uint32_t>(width), promotions,
+                    static_cast<std::uint32_t>(begin));
+        apply_prompt_routes(lane, width, promotions);
+        seed_prompt_experts(lane);
+        apply_vram_target(false);
+        lane.replay = false;
+        lane.phase  = Phase::Decode;
+        out.timing.submit_host_ns = elapsed_ns(start);
+        lane.prefill_ns += out.timing.submit_host_ns;
+        return out;
+    }
+    // The Engine counts the prompt past the frontier it was told of: a lane resumed below it
+    // reports nothing until its walk passes it again. A replay's calls are all recomputation, which
+    // the Engine counts as replayed tokens, every call's (only its last call counted when they ran
+    // chunk-major: 317 of 1,341 tokens, FP8 Flash-Next, 2026-11-18).
+    if (!lane.replay) {
+        out.processed_prompt_tokens = lane.state_tokens > lane.counted_tokens ? lane.state_tokens - lane.counted_tokens : 0U;
+        lane.counted_tokens         = std::max(lane.counted_tokens, lane.state_tokens);
+    }
+    if (last) {
+        const std::uint32_t lanes[] = {index};
+        const std::int32_t positions[] = {begin + width - 1};
+        // The readout reads the logits before the sampler's constraints mask them.
+        if (!lane.readout.empty()) { out.readout = read_prompt_frontier(lane); }
+        build_proposer(lane); // while the device runs the prompt's last call (sample waits for it)
+        sample(lanes, positions);
+        {
+            const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
+                                                    static_cast<std::uint64_t>(width));
+            if (head.columns > 0) { // the trace holds the two calls' rounds, as the residency runs them
+                trace_round(RouteTraceKind::PrefillChunk, 1, head.columns, static_cast<std::uint32_t>(head.columns),
+                            head.promotions, static_cast<std::uint32_t>(begin));
+            }
+            const std::int32_t rest = width - head.columns;
+            trace_round(RouteTraceKind::PrefillChunk, 1, rest, static_cast<std::uint32_t>(rest), promotions,
+                        static_cast<std::uint32_t>(begin + head.columns), {}, {}, head.columns);
+            apply_prompt_routes(lane, width, promotions, head);
+            seed_prompt_experts(lane);
+            apply_vram_target(false);
+        }
+        const SequenceHandle rows[] = {handle(index)};
+        out.timing.submit_host_ns = elapsed_ns(start);
+        lane.prefill_ns += out.timing.submit_host_ns;
+        out.pending.emplace(ContractAccess::make_pending(this, ++next_transaction_, rows,
+                                                         {pending_tokens_.data(), 1}, out.timing));
+        mark_row_failures(*out.pending, {});
+        plain_round_ = false;
+        pending_transaction_ = next_transaction_;
+    } else {
+        out.timing.submit_host_ns = elapsed_ns(start);
+        lane.prefill_ns += out.timing.submit_host_ns;
+    }
+    return out;
+}
+
+PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets,
+                        runtime::TokenMaskProvider* masks) {
+    const GrammarScope grammar(*this, masks);
+    const auto start = Clock::now();
+    const auto batch = static_cast<std::int32_t>(sequences.size());
+    if (batch <= 0 || batch > static_cast<std::int32_t>(options_.max_concurrency)) {
+        throw std::logic_error("Qwen4: decode batch is empty or too large");
+    }
+    if (replay_clock_) { replay_clock_->begin(device_.stream); } // ends after its commit (end_round_clock)
+    std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+    std::array<std::int32_t, kMaximumConcurrency> positions{};
+    for (std::int32_t b = 0; b < batch; ++b) {
+        lanes[b]   = lane_of(sequences[b]);
+        Lane& lane = lanes_[lanes[b]];
+        if (lane.phase != Phase::Decode || lane.history.size() != lane.state_tokens + 1ULL) {
+            throw std::logic_error("Qwen4: decode row is not at a committed frontier");
+        }
+        positions[b] = static_cast<std::int32_t>(lane.state_tokens);
+    }
+    // Proposals: a round verifies 1 + the longest row's drafts; a row may draft at most one token
+    // fewer than it may still emit, so every verified position lies in its reservation. A longer
+    // n-gram copy proposal replaces a row's MTP drafts. By round size (design 11.3, 19.3.5):
+    // - one row: its own draft length, maximizing its expected tokens per round time;
+    // - two rows, with the adaptive-speculation fast path: one draft length for both
+    //   (choose_pair_draft_length), so no row is padded to the other's; its at most 2 x 3 = 6
+    //   columns stay on the column-invariant dense routes, so greedy output equals C = 1, and
+    //   below the 7-column fork and CPU-job limits; the shared length couples the rows, and a
+    //   pair round's output differed from the rows alone in 1-4 of 96 segments (2026-10-14);
+    //   with DFlash2 (dflash2-pairs) both rows take the proposal's first drafts and, with
+    //   --draft-tokens auto, the round's one width is chosen after it (dflash2_pair_width);
+    // - otherwise two or more rows decode plain (one MTP draft each measured slower at four rows on
+    //   Qwen3.8-Flash-Next, 197 against 155 tok/s, 2026-10; design 19.3.5), but with dflash2-rows or mtp-rows.
+    // A plain round's W = 1 catch-up keeps each drafter current.
+    // DFlash2 rounds of three or four rows at one shared length lost on offloaded experts (4 rows 0.78x, removed
+    // 2026-10-28). dflash2-rows takes rounds of two to rows_max_rows() rows (rows_ceiling, rows_width): a round of
+    // at most rows_columns() columns, its drafts per row chosen after the proposal, and a plain round without a
+    // proposal where the rows' recent rounds expect drafting not to pay (rows_propose). mtp-rows takes the same
+    // rounds with MTP, whose draft steps cost by their count: one chain length for every row, chosen before
+    // drafting (mtp_rows_length), 0 a plain round.
+    const bool rows_round = row_speculation_ && batch >= 2 && batch <= plan_.verify_rows;
+    const bool pair_round = !rows_round && options_.pair_speculation && batch == 2 && (mtp_ || dflash2_);
+    const std::span<const std::uint32_t> round_rows(lanes.data(), static_cast<std::size_t>(batch));
+    const std::int32_t pair_k = rows_round   ? (mtp_ ? mtp_rows_length(round_rows)
+                                                     : (rows_propose(batch) ? rows_ceiling(batch) : 0))
+                                : pair_round ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
+                                             : 0;
+    const bool speculate = batch == 1 || pair_k > 0;
+    std::array<std::int32_t, kMaximumConcurrency> wanted{};
+    std::int32_t steps = 0;
+    if (mtp_ || dflash2_) {
+        for (std::int32_t b = 0; b < batch; ++b) {
+            Lane& lane = lanes_[lanes[b]];
+            wanted[b]  = speculate && drafter_live(lane) ? (batch == 1 ? choose_draft_length(lane) : pair_k) : 0;
+            steps      = std::max(steps, wanted[b]);
+        }
+    }
+    observe_round(start, batch);
+    // Each row's draft count and source are fixed before the drafter runs (an MTP row's count
+    // is its draft length; a longer n-gram copy proposal replaces its drafts), so the round's
+    // width, and with it every row's n-gram landing columns, is known while it drafts.
+    std::array<std::int32_t, kMaximumConcurrency> extents{};
+    std::int32_t width = 1;
+    for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
+        Lane& lane = lanes_[lanes[b]];
+        drafts_[b].clear();
+        from_ngram_[b]     = false;
+        copy_available_[b] = false;
+        const std::uint32_t remaining =
+            static_cast<std::size_t>(b) < budgets.size() ? budgets[b].generated_tokens_remaining : 0U;
+        if (remaining < 2) { continue; }
+        auto limit = std::min<std::uint32_t>(static_cast<std::uint32_t>(chain_width_ - 1), remaining - 1U);
+        if (batch > 1) { limit = std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(pair_k)); }
+        if (drafter_live(lane) && wanted[b] > 0) {
+            extents[b] = static_cast<std::int32_t>(std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(wanted[b])));
+        }
+        ngram_bucket_[b] = -1;
+        if (speculate && lane.proposer) {
+            auto match = lane.proposer->propose(lane.history, limit, options_.ngram_min_match);
+            const int bucket   = ngram_bucket(match.matched);
+            copy_available_[b] = !match.tokens.empty();
+            // A longer copy proposal replaces a pair round's drafts. A one-row round takes the copy's first
+            // drafts that maximize its expected tokens per measured round time (its bucket's learned
+            // acceptance per position), when they beat the drafter's round (copy_choice).
+            bool take = match.tokens.size() > static_cast<std::size_t>(extents[b]);
+            if (batch == 1) {
+                const std::int32_t copy = copy_choice(lane, bucket, match.tokens.size(), extents[b]);
+                take = copy > 0;
+                if (take) { match.tokens.resize(static_cast<std::size_t>(copy)); }
+            }
+            if (take) {
+                drafts_[b]       = std::move(match.tokens);
+                from_ngram_[b]   = true;
+                ngram_bucket_[b] = bucket;
+                extents[b]       = static_cast<std::int32_t>(drafts_[b].size());
+            }
+        }
+        width = std::max(width, 1 + extents[b]);
+    }
+    if (batch == 1 && mtp_ && !from_ngram_[0]) { last_round_steps_ = steps; }
+    // Columns of each verification row whose n-gram rows are already staged: the drafter's
+    // wait reads every committed-token column (the anchor's) and all of a copy row's.
+    std::array<std::int32_t, kMaximumConcurrency> staged{};
+    if (mtp_) {
+        mtp_draft(std::span<const std::uint32_t>(lanes.data(), batch), steps, [&] {
+            if (width == 1) { return; }
+            for (std::int32_t b = 0; b < batch; ++b) {
+                staged[b] = from_ngram_[b] ? width : 1;
+                stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], width, 0, staged[b]);
+            }
+        });
+        for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
+            if (!from_ngram_[b] && extents[b] > 0) {
+                drafts_[b].assign(mtp_drafts_[b].begin(), mtp_drafts_[b].begin() + extents[b]);
+            }
+        }
+        // A one-row round verifies only its confident drafts: those its cumulative cut keeps
+        // (read_mtp_drafts; every draft of a sampled row with sampled-mtp-drafts). Its width may
+        // still shrink, as the drafter staged only column 0's n-gram rows; a pair or mtp-rows round's
+        // columns are staged at their offsets, so it keeps its length (and its measured cycle its width's).
+        if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
+            extents[0] = std::min(extents[0], mtp_confident_[0]);
+            drafts_[0].resize(static_cast<std::size_t>(extents[0]));
+            width = 1 + extents[0];
+        }
+    } else if (dflash2_ && width > 1) {
+        // One proposal for every row that takes the drafter's tokens (none when every speculating
+        // row copies an n-gram), while the host stages the verification's n-gram rows.
+        bool neural = false;
+        for (std::int32_t b = 0; b < batch; ++b) { neural = neural || (!from_ngram_[b] && extents[b] > 0); }
+        // While the proposal drafts, the host settles the previous round's cache update (DeferredRound), then stages
+        // the verification's n-gram rows.
+        const auto stage_rows = [&] {
+            settle_round();
+            for (std::int32_t b = 0; b < batch; ++b) {
+                staged[b] = from_ngram_[b] ? width : 1;
+                stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], width, 0, staged[b]);
+            }
+        };
+        if (!neural) { settle_round(); }
+        if (neural) {
+            dflash2_propose(std::span<const std::uint32_t>(lanes.data(), batch), stage_rows);
+            for (std::int32_t b = 0; b < batch; ++b) {
+                if (!from_ngram_[b] && extents[b] > 0) {
+                    drafts_[b].assign(dflash_drafts_[b].begin(), dflash_drafts_[b].begin() + extents[b]);
+                }
+            }
+            // A one-row round verifies its drafts up to the first whose selector probability is
+            // below --spec-min-p, and with --draft-tokens auto only the calibrated length of them
+            // (draft_length.h). The proposal staged only column 0's n-gram rows.
+            if (batch == 1 && !from_ngram_[0] && extents[0] > 0) {
+                extents[0] = std::min(extents[0], dflash_confident_[0]);
+                if (options_.auto_draft_length) { extents[0] = dflash2_auto_length(lanes_[lanes[0]], extents[0]); }
+                drafts_[0].resize(static_cast<std::size_t>(extents[0]));
+                width = 1 + extents[0];
+            } else if (batch >= 2 && options_.auto_draft_length) {
+                // A pair round (dflash2-pairs) or a rows round (dflash2-rows) verifies one width for every
+                // row, chosen from all rows' drafts (dflash2_pair_width, rows_width); its drafter rows keep
+                // that many.
+                const auto rows = static_cast<std::size_t>(batch);
+                const std::span<const std::uint32_t> round_lanes(lanes.data(), rows);
+                const std::span<const std::int32_t> round_extents(extents.data(), rows);
+                const std::int32_t k = rows_round ? rows_width(round_lanes, round_extents)
+                                                  : dflash2_pair_width(round_lanes, round_extents);
+                std::int32_t pair_width = 1;
+                for (std::int32_t b = 0; b < batch; ++b) {
+                    if (!from_ngram_[b] && extents[b] > k) {
+                        extents[b] = k;
+                        drafts_[b].resize(static_cast<std::size_t>(k));
+                    }
+                    pair_width = std::max(pair_width, 1 + extents[b]);
+                }
+                // The proposal staged row b's columns at b x the earlier width: row 0's stay in
+                // place, row 1's are read again at the round's width.
+                if (pair_width != width) {
+                    for (std::int32_t b = 1; b < batch; ++b) { staged[b] = 0; }
+                    width = pair_width;
+                }
+            }
+            neural = false;
+            for (std::int32_t b = 0; b < batch; ++b) { neural = neural || (!from_ngram_[b] && extents[b] > 0); }
+        }
+        dflash_round_ = neural && width > 1;
+    }
+    // N-gram trees: a one-row copy round whose sources continue differently verifies their tree when it beats
+    // the copy by expected tokens per measured round time (never a grammar's or a constraint's row: their
+    // masks follow one chain).
+    if (width > 1 && batch == 1 && from_ngram_[0] && plan_.ngram_tree_paths > 1 &&
+        (grammar_ == nullptr || !grammar_->constrained(0)) && lanes_[lanes[0]].constraint == nullptr) {
+        const runtime::speculative::NgramTree tree = ngram_tree_for(lanes[0], budgets[0]);
+        if (tree.tree()) { return verify_paths(sequences, lanes[0], positions[0], tree, start, false); }
+    }
+    // DFlash2 trees: a one-row DFlash2 round verifies its drafter's tree over the chain it would verify (its
+    // drafts after the cut, so the budget's and the calibrated length's bounds hold) when the tree beats the
+    // chain by expected tokens per measured round time (never a grammar's or a constraint's row).
+    if (width > 1 && batch == 1 && dflash_round_ && !from_ngram_[0] && plan_.neural_tree_paths > 1 &&
+        (grammar_ == nullptr || !grammar_->constrained(0)) && lanes_[lanes[0]].constraint == nullptr) {
+        const NeuralTreeShape shape = neural_tree_choice(lanes_[lanes[0]], extents[0]);
+        if (shape.paths > 1) {
+            const runtime::speculative::NgramTree tree = dflash2_tree(lanes[0], extents[0], shape);
+            if (tree.tree()) { return verify_paths(sequences, lanes[0], positions[0], tree, start, true); }
+        }
+    }
+    // The round's kind and columns, whose cycle the next one-row round measures (copy_choice).
+    if (batch == 1) {
+        last_kind_    = from_ngram_[0] ? CycleKind::Copy : width > 1 ? CycleKind::Drafter : CycleKind::Plain;
+        last_columns_ = width;
+    }
+    // A rows round's width, whose cycle the next round of as many rows measures (rows_cost); a plain round counts
+    // only when it proposed nothing.
+    if (rows_round) {
+        rows_last_         = batch;
+        rows_last_width_   = width;
+        rows_last_drafted_ = pair_k > 0;
+    }
+    if (width > 1) {
+        return verify(sequences, std::span<const std::uint32_t>(lanes.data(), batch),
+                      std::span<const std::int32_t>(positions.data(), batch), width,
+                      std::span<const std::int32_t>(staged.data(), batch), start);
+    }
+    for (std::int32_t b = 0; b < batch; ++b) { ++lanes_[lanes[b]].speculative.fallback_steps; }
+    round_width_ = 1;
+    plain_round_ = true;
+    const std::span<const std::uint32_t> round_lanes(lanes.data(), static_cast<std::size_t>(batch));
+    const std::span<const std::int32_t> round_positions(positions.data(), static_cast<std::size_t>(batch));
+    // A replayed round reads its rows after the launch, while the GPU embeds and runs layer 0,
+    // and releases them to the gate before ple_embed (design §12.3, n-gram S4b); a round that
+    // warms or captures its graph reads them first.
+    // A round whose rows are all in the host cache reads nothing, so it stages them first.
+    const bool screened = screened_round(round_lanes, batch);
+    DecodeGraph& graph  = decode_graph(batch, screened);
+    const bool gated    = graph.executable.ready() && !decode_rows_cached(round_lanes, round_positions);
+    stage_decode(round_lanes, round_positions);
+    const std::uint32_t word = next_gate_word();
+    if (!gated) {
+        stage_decode_rows(round_lanes, round_positions);
+        publish_pinned_word(gate_ready(), word);
+    }
+    run_decode(batch, round_positions[0], graph, screened);
+    if (gated) {
+        read_behind_gate(lanes_[lanes[0]], word, io_prefix(batch) - io_layout_.ngram,
+                         [&] { stage_decode_rows(round_lanes, round_positions); });
+    }
+    residency_->enqueue_route_download(device_.stream, batch);
+    for (std::int32_t b = 0; b < batch; ++b) { ++lanes_[lanes[b]].state_tokens; }
+    sample(round_lanes, round_positions);
+    defer_round(batch, 1, false, 1, round_lanes);
+    runtime::ExecutionTiming timing;
+    timing.submit_host_ns = elapsed_ns(start);
+    for (std::int32_t b = 0; b < batch; ++b) {
+        lanes_[lanes[b]].decode_ns += timing.submit_host_ns;
+        lanes_[lanes[b]].decode_share_ns += timing.submit_host_ns / static_cast<std::uint64_t>(batch);
+    }
+    pending_transaction_  = ++next_transaction_;
+    auto pending = ContractAccess::make_pending(this, pending_transaction_, sequences,
+                                                {pending_tokens_.data(), static_cast<std::size_t>(batch)}, timing);
+    mark_row_failures(pending, {});
+    return pending;
+}
+
+runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHandle> sequences, std::span<const TokenId> tokens,
+                                           std::uint32_t stride) {
+    const auto start = Clock::now();
+    if (stride == 0 || tokens.size() != static_cast<std::size_t>(stride) * sequences.size()) {
+        throw std::invalid_argument("Qwen4: forced tokens do not match their rows");
+    }
+    for (std::size_t row = 0; row < sequences.size(); ++row) {
+        const auto index = lane_of(sequences[row]);
+        Lane& lane       = lanes_[index];
+        if (lane.phase != Phase::Decode || lane.history.size() != lane.state_tokens + 1ULL) {
+            throw std::logic_error("Qwen4: forced tokens on a lane that is not at a committed frontier");
+        }
+        const auto forced = tokens.subspan(row * stride, stride);
+        // The model reads the pending input token and every forced token but the last, which
+        // becomes the next decode input.
+        lane.history.insert(lane.history.end(), forced.begin(), forced.end());
+        if (lane.proposer) {
+            for (const auto token : forced) { lane.proposer->append(token); }
+        }
+        count_forced_tokens(lane, forced);
+        const auto begin = static_cast<std::int32_t>(lane.state_tokens);
+        stage_sequence(index, begin, static_cast<std::int32_t>(stride), lane.history);
+        const auto chunk = stage_mtp_chunk(lane, index, begin, static_cast<std::int32_t>(stride));
+        run(1, static_cast<std::int32_t>(stride), 1, chunk ? &*chunk : nullptr);
+        device_.synchronize();
+        check_device_error();
+        trace_round(RouteTraceKind::ForcedTokens, 1, static_cast<std::int32_t>(stride), stride,
+                    kDecodePromotionsPerLayer, static_cast<std::uint32_t>(begin));
+        residency_->after_round(device_.stream, static_cast<std::int32_t>(stride), kDecodePromotionsPerLayer, {},
+                                staged_lane());
+        apply_vram_target(false);
+        lane.state_tokens += stride;
+        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+    }
+    runtime::ExecutionTiming timing;
+    timing.submit_host_ns = elapsed_ns(start);
+    return timing;
+}
+
+CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime::CommitDecision> decisions) {
+    const auto start = Clock::now();
+    if (ContractAccess::owner(pending) != this || ContractAccess::transaction(pending) != pending_transaction_ ||
+        pending_transaction_ == 0) {
+        throw std::logic_error("Qwen4: commit of a foreign or stale pending batch");
+    }
+    const auto rows = ContractAccess::rows(pending);
+    if (decisions.size() != rows.size()) { throw std::logic_error("Qwen4: commit decisions are not row aligned"); }
+    // A failed row (its PendingRowFailure) commits nothing and is released like a cancelled one.
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        const auto& d = decisions[row];
+        if ((d.cancelled && d.failed) ||
+            (!d.cancelled && d.failed != (pending.row_failure(row) != runtime::PendingRowFailure::None)) ||
+            (d.failed && (d.accepted_tokens != 0 || !d.terminal))) {
+            throw std::logic_error("Qwen4: a commit decision is invalid");
+        }
+    }
+    if (round_width_ > 1) { return commit_verified(std::move(pending), decisions, start); }
+    CommitResult out;
+    out.row_count = rows.size();
+    // After a plain decode round the drafter writes the round's cell (its pending cell moves
+    // one position); after the prefill's first token the pending cell stays the prompt's last.
+    const bool catch_up = (mtp_ || dflash2_) && plain_round_;
+    std::int32_t* commit = catch_up ? spec_host(spec_layout_.commit) : nullptr;
+    bool any_cell        = false;
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        const auto index = lane_of(rows[row]);
+        Lane& lane       = lanes_[index];
+        const auto& d    = decisions[row];
+        if (commit != nullptr) { commit[row] = 0; }
+        out.rows[row].speculative_counters = speculative_counters(lane.speculative);
+        if (d.cancelled || d.failed) {
+            if (catch_up && lane.mtp_live) {
+                // MR2: decode() advanced the state past the round's position at submission and
+                // a cancelled row skips the catch-up, so that position's cell becomes the
+                // pending one: its residual, which the round exported, becomes the saved one.
+                CUDA_CHECK(cudaMemcpyAsync(saved_column(index).data,
+                                           static_cast<const std::byte*>(mtp_residuals_.p) + 2ULL * width_ * row,
+                                           2ULL * width_, cudaMemcpyDeviceToDevice, device_.stream));
+                lane.mtp_cells = lane.state_tokens - 1;
+            }
+            // Non-finite logits, or KV with no packed form: what the request published may hold that state,
+            // so its release withdraws it (prefix_withdraw).
+            lane.prefix.withdraw =
+                pending.row_failure(row) == runtime::PendingRowFailure::NonFiniteLogits ||
+                pending.row_failure(row) == runtime::PendingRowFailure::UnpackableKv;
+            lane.constraint_round.clear();
+            out.rows[row].speculative = lane.speculative;
+            out.rows[row].disposition = d.failed ? runtime::CommitDisposition::FailedReleased
+                                                 : runtime::CommitDisposition::CancelledReleased;
+            continue;
+        }
+        if (d.accepted_tokens != 1) { throw std::logic_error("Qwen4: a row commits exactly one token"); }
+        commit_constraint_draws(lane, 1);
+        lane.history.push_back(pending_tokens_[row]);
+        if (commit != nullptr && (lane.mtp_live || dflash2_)) {
+            commit[row] = 1;
+            any_cell    = true;
+        }
+        if (lane.proposer) { lane.proposer->append(pending_tokens_[row]); }
+        if (lane.phase == Phase::Prefill) { lane.phase = Phase::Decode; }
+        if (d.terminal) {
+            lane.phase                = Phase::Finishable;
+            out.rows[row].disposition = runtime::CommitDisposition::Finishable;
+        } else {
+            out.rows[row].disposition = runtime::CommitDisposition::Active;
+        }
+    }
+    if (any_cell) {
+        upload_pinned(spec_device(spec_layout_.commit), commit, 4ULL * rows.size(), device_.stream);
+        if (mtp_) {
+            mtp_catch_up(rows, 1, commit);
+        } else {
+            dflash2_catch_up(rows, 1, commit);
+        }
+    }
+    for (const auto& row : rows) { require_mtp_settled(lanes_[ContractAccess::lane(row)]); }
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        if (!decisions[row].cancelled && !decisions[row].failed) {
+            Lane& lane = lanes_[ContractAccess::lane(rows[row])];
+            prefix_publish(lane, prefix_frontier(lane, false));
+        }
+    }
+    settle_round();
+    if (replay_clock_) { replay_clock_->end(device_.stream); }
+    charge_commit(rows, start, plain_round_);
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        if (decisions[row].cancelled || decisions[row].failed) {
+            out.rows[row].timings = timings(lanes_[ContractAccess::lane(rows[row])]);
+            release(ContractAccess::lane(rows[row]));
+        }
+    }
+    plain_round_ = false;
+    ContractAccess::consume(pending);
+    pending_transaction_ = 0;
+    return out;
+}
+
+DiscardResult ProgramImpl::discard(PendingBatch&& pending) noexcept {
+    DiscardResult out;
+    if (ContractAccess::owner(pending) != this || ContractAccess::transaction(pending) != pending_transaction_) {
+        return out;
+    }
+    abandon_commit_gate(); // before a release may wait for the device
+    const auto rows = ContractAccess::rows(pending);
+    for (const auto& row : rows) {
+        const auto index = ContractAccess::lane(row);
+        if (index < options_.max_concurrency && lanes_[index].phase != Phase::Free) { release(index); }
+    }
+    out.status    = runtime::ConsumeStatus::Consumed;
+    out.row_count = rows.size();
+    ContractAccess::consume(pending);
+    pending_transaction_ = 0;
+    round_width_         = 1;
+    deferred_.pending    = false;
+    return out;
+}
+
+void ProgramImpl::release_finished(SequenceHandle sequence) noexcept {
+    try {
+        const auto index = lane_of(sequence);
+        if (lanes_[index].phase != Phase::Published) {
+            diagnostic("Qwen4: release of a lane that is not published", DiagnosticLevel::Error);
+            return;
+        }
+        release(index);
+    } catch (...) {
+        diagnostic("Qwen4: release of a published lane failed", DiagnosticLevel::Error);
+    }
+}
+
+FinishResult ProgramImpl::finish_lane(SequenceHandle sequence, bool release_lane) noexcept {
+    FinishResult out;
+    try {
+        const auto index = lane_of(sequence);
+        if (lanes_[index].phase != Phase::Finishable) {
+            diagnostic("Qwen4: finish of a lane that is not finishable", DiagnosticLevel::Error);
+            return out;
+        }
+        if (!mtp_settled(lanes_[index])) {
+            diagnostic("Qwen4: a finished request's MTP cells are out of step with its state", DiagnosticLevel::Warning);
+        }
+        out.timings           = timings(lanes_[index]);
+        out.speculative       = lanes_[index].speculative;
+        out.ablation_gate     = ablation_decision(lanes_[index]);
+        out.constrained_draws = std::move(lanes_[index].constraint_trace);
+        if (residency_) {
+            const auto& s = residency_->stats();
+            const auto& a = lanes_[index].cache_at_admission;
+            out.expert_cache = ExpertCacheStats{.routed        = s.routed - a.routed,
+                                                .hits          = s.hits - a.hits,
+                                                .decode_routed = s.decode_routed - a.decode_routed,
+                                                .decode_hits   = s.decode_hits - a.decode_hits};
+        }
+        report_cache(lanes_[index]);
+        report_ngram(lanes_[index]);
+        prefix_finish(lanes_[index], index);
+        // The prompt tokens past the reused prefix that this request's accepted captures made
+        // reusable for a later request (Anthropic's cache_creation_input_tokens).
+        if (const Lane& lane = lanes_[index]; prefix_ && lane.prefix.reuse) {
+            const std::uint32_t deepest     = std::min(lane.prefix.deepest, lane.prompt_tokens);
+            out.cache_created_prompt_tokens = deepest > lane.prefix.reused ? deepest - lane.prefix.reused : 0U;
+        }
+        if (release_lane) {
+            release(index);
+        } else {
+            lanes_[index].phase = Phase::Published;
+            testing::count_held_finish();
+        }
+        out.status = runtime::ConsumeStatus::Consumed;
+    } catch (...) {
+        // The reply is whole on the host; finishing failed (the device under the enqueued work, a publication).
+        // The lane is released (or held published) without more publication, the request completes, and the
+        // Engine then recovers the device with this error. A lane that cannot be released fails the Engine.
+        out.device_error = std::current_exception();
+        try {
+            const auto index = lane_of(sequence);
+            if (lanes_[index].phase == Phase::Finishable) {
+                if (release_lane) {
+                    release(index);
+                } else {
+                    lanes_[index].phase = Phase::Published;
+                    testing::count_held_finish();
+                }
+            }
+            out.status = runtime::ConsumeStatus::Consumed;
+        } catch (const std::exception& error) {
+            diagnostic(std::string("Qwen4: a lane whose finish failed could not be released: ") + error.what(),
+                       DiagnosticLevel::Error);
+        } catch (...) {
+            diagnostic("Qwen4: a lane whose finish failed could not be released", DiagnosticLevel::Error);
+        }
+    }
+    return out;
+}
+
+AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
+    AbortResult out;
+    try {
+        const auto index = lane_of(sequence);
+        out.timings      = timings(lanes_[index]);
+        out.speculative  = lanes_[index].speculative;
+        out.ablation_gate = ablation_decision(lanes_[index]);
+        // A consistent abort (no unit in flight) leaves an endpoint a resend resumes from; inside
+        // a layer walk the layers are at different positions, so it leaves none. A published lane
+        // has already published its endpoint.
+        if (pending_transaction_ == 0 && lanes_[index].phase != Phase::Free &&
+            lanes_[index].phase != Phase::Published && !(walk_.active && walk_.lane == index)) {
+            lanes_[index].prefix.abandoned = true;
+            prefix_finish(lanes_[index], index);
+        }
+        release(index);
+        out.status = runtime::ConsumeStatus::Consumed;
+    } catch (...) {
+        // A device failure while the lane published its endpoint or was released: released here without one,
+        // and the Engine recovers the device once this request is answered (FinishResult::device_error).
+        out.device_error = std::current_exception();
+        try {
+            const auto index = lane_of(sequence);
+            if (lanes_[index].phase != Phase::Free) { release(index); }
+            out.status = runtime::ConsumeStatus::Consumed;
+        } catch (...) {}
+    }
+    return out;
+}
+
+bool ProgramImpl::recover_after_failure() noexcept {
+    abandon_commit_gate(); // a failed round's gated commit, before anything waits for the device
+    try {
+        for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
+            if (lanes_[i].phase != Phase::Free) { release(i); }
+        }
+        transaction_lane_.reset();
+        pause_.reset(); // an open Pause the failure kept poll_context from collecting: in_transaction() would stay true
+        pending_transaction_ = 0;
+        round_width_         = 1;
+        deferred_.pending    = false; // the failed round's cache update
+        device_.synchronize();
+        if (prefix_) {
+            prefix_->drain();
+            if (clear_prefix_on_release_) {
+                prefix_->clear();
+                prefix_withdrawal_ = {}; // its references would name the rebuilt index's entries
+            }
+        }
+        clear_prefix_on_release_ = false;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ProgramImpl::release_all() noexcept {
+    abandon_commit_gate(); // a failed round's gated commit, before anything waits for the device
+    for (std::uint32_t i = 0; i < options_.max_concurrency; ++i) {
+        if (lanes_[i].phase != Phase::Free) { release(i); }
+    }
+    transaction_lane_.reset();
+    pause_.reset(); // likewise an open Pause
+    pending_transaction_ = 0;
+    round_width_         = 1; // an abandoned verification round leaves no width behind (candidates QA-16)
+    deferred_.pending    = false; // after a failure the last round's cache update is dropped (shutdown settles it first)
+    try { device_.synchronize(); } catch (...) {}
+    if (clear_prefix_on_release_) { // a failed round may have published state it never computed
+        if (prefix_) { prefix_->clear(); }
+        prefix_withdrawal_       = {};
+        clear_prefix_on_release_ = false;
+    }
+}
+
+MemorySummary ProgramImpl::memory() const noexcept {
+    MemorySummary out;
+    out.max_context             = options_.max_context;
+    out.kv_capacity             = kv_pages_ * static_cast<std::uint32_t>(kPagedKVPageSize);
+    out.kv_capacity_page_groups = kv_pages_;
+    out.kv_capacity_max_page_groups = kv_pages_;
+    out.kv_cache                = options_.kv_cache;
+    out.kv_payload_bytes        = kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes;
+    out.workspace_logical_peak_bytes = work_capacity_;
+    const std::uint64_t weights = parameters_.model.device_weight_bytes();
+    out.weights                 = ArenaMemorySummary{weights, weights, weights};
+    out.workspace               = ArenaMemorySummary{work_capacity_, work_capacity_, work_capacity_};
+    // --ablate's direction and a --lora adapter's factors beside the weights' arena (0 without either).
+    out.adapter_bytes           = parameters_.ablate_bytes() + parameters_.lora_bytes();
+    // The graphs' share of the frames' sizing reserve, and what their startup capture took (serve warns when it
+    // took more).
+    out.cuda_graph_measured_bytes  = graph_set_.bytes > 0 ? static_cast<std::size_t>(graph_set_.bytes) : 0;
+    // A topped-up pool (top_up_kv) was sized after the startup capture: what that took is in its allowance, and
+    // the reserve top_up_kv kept is for the graphs still uncaptured; before the top-up, the frames' reserve.
+    out.cuda_graph_allowance_bytes =
+        sizing_.reserve + (kv_top_up_vmm_ && kv_topped_up_ ? out.cuda_graph_measured_bytes : 0);
+    // An elastic pool keeps a fixed reserve and takes the rest back by chunks (internal_reserve, VM-04).
+    out.cuda_graph_excess_absorbed = residency_ && residency_->elastic();
+    if (residency_) {
+        // As the 122B's ExpertOffload::memory_summary reports its cache; the cache only resizes
+        // under the VRAM monitor, so without it the startup frames are today's.
+        ExpertCacheMemorySummary cache;
+        cache.frames         = residency_->frames();
+        cache.startup_frames = monitor_ ? startup_frames_ : cache.frames;
+        cache.routed_experts = static_cast<std::uint64_t>(c_.stored_layers()) * c_.moe.experts;
+        cache.frame_bytes    = residency_->frame_bytes();
+        cache.staging_bytes  = plan_.staging;
+        cache.ssd_tier       = tier_ != nullptr;
+        cache.host_ram_bytes = tier_ ? options_.expert_ram_bytes + options_.expert_unpinned_bytes : bank_host_bytes_;
+        if (kv_vmm_ && residency_->elastic()) {
+            cache.kv_backed_pages   = pool_->backed_pages();
+            cache.kv_capacity_pages = pool_->capacity_pages();
+            cache.kv_backed_bytes   = kv_vmm_->mapped_bytes();
+        }
+        out.expert_cache = cache;
+    }
+    return out;
+}
+
+MemoryUsage ProgramImpl::memory_usage() const noexcept {
+    MemoryUsage out;
+    const auto& model           = parameters_.model;
+    const std::uint64_t draft   = model.draft_device_bytes();
+    out.device.weights          = model.device_weight_bytes() - draft;
+    out.device.drafter          = draft + plan_.bytes.drafter;
+    out.device.adapter          = parameters_.ablate_bytes() + parameters_.lora_bytes(); // --ablate, --lora
+    out.device.state            = plan_.bytes.state + plan_.bytes.io - plan_.bytes.drafter;
+    out.device.workspace        = work_capacity_;
+    out.device.staging          = plan_.bytes.staging + plan_.bytes.residency;
+    out.device.cuda_graphs      = graph_set_.bytes > 0 ? static_cast<std::uint64_t>(graph_set_.bytes) : 0;
+    out.device.kv               = kv_vmm_ ? kv_vmm_->mapped_bytes()
+                                  : kv_top_up_vmm_ ? kv_top_up_vmm_->mapped_bytes()
+                                                   : kv_backing_.bytes;
+    if (const std::uint32_t backed = kv_vmm_ ? pool_->backed_pages() : pool_->capacity_pages(); backed != 0) {
+        // The pages only the prefix cache holds are its part (each page's share of the pool with its tables).
+        const std::uint64_t page      = out.device.kv / backed;
+        const std::uint32_t allocated = std::min(pool_->allocated_pages(), backed);
+        const std::uint32_t cached    = prefix_ ? std::min(prefix_->index().device_evictable_blocks(), allocated) : 0;
+        out.device.prefix  = page * cached;
+        out.device.kv     -= out.device.prefix;
+        out.device.kv_used = page * (allocated - cached);
+    }
+    if (residency_) {
+        // Frames lent to a prompt's wide arena, its stream ring or a vision window are workspace while lent.
+        const std::uint64_t lent  = std::min<std::uint64_t>(residency_->stats().lent_frames, residency_->frames());
+        const std::uint64_t pools = residency_->pool_bytes();
+        const std::uint64_t lent_bytes = std::min(pools, lent * residency_->frame_bytes());
+        out.device.experts       = pools - lent_bytes;
+        out.device.expert_frames = residency_->frames() - static_cast<std::uint32_t>(lent);
+        out.device.workspace += lent_bytes;
+        const std::uint64_t keys = static_cast<std::uint64_t>(c_.stored_layers()) * c_.moe.experts;
+        if (tier_) {
+            // The pinned slots and the committed unpinned records; the keys they hold (a slot's resident or shadow,
+            // a record's) are disjoint. The rest are read from the artifact on the SSD (at the largest record).
+            const std::uint64_t record = tier_->record_bytes();
+            out.host.experts           = tier_->pinned_bytes() + static_cast<std::uint64_t>(tier_->unpinned_committed()) * record;
+            const std::uint64_t held =
+                std::min<std::uint64_t>(keys, tier_->controller().resident_count() + tier_->unpinned_held());
+            out.host.expert_records = held;
+            out.ssd.expert_records  = keys - held;
+            out.ssd.experts         = out.ssd.expert_records * record;
+        } else {
+            out.host.experts        = bank_host_bytes_;
+            out.host.expert_records = keys;
+        }
+    }
+    // The banks' records are among the model's host objects when every expert is loaded into RAM.
+    const std::uint64_t host_weights = model.host_weight_bytes();
+    out.host.weights = tier_ || !residency_ ? host_weights : host_weights - std::min(host_weights, bank_host_bytes_);
+    // The n-gram table: in RAM whole, or (--ngram-residency volume) on the SSD behind a row cache, whose filled rows
+    // are the table's only part in RAM.
+    const NgramTableConfig& table      = volume_.table();
+    const std::uint64_t table_bytes    = NgramVolume::resident_bytes(table);
+    const std::uint64_t rows_in_ram    = std::min(volume_.rows_in_ram(), table.rows);
+    out.host.ngram      = volume_.resident() ? table_bytes : NgramVolume::cache_bytes(table);
+    out.host.ngram_used = volume_.resident() ? table_bytes : rows_in_ram * table.row_bytes;
+    if (!volume_.resident() && table.rows != 0) {
+        out.ssd.ngram = table_bytes - static_cast<std::uint64_t>(static_cast<double>(table_bytes) *
+                                                                 (static_cast<double>(rows_in_ram) /
+                                                                  static_cast<double>(table.rows)));
+    }
+    out.host.staging = kUploadStagingRingBytes + pinned_buffer_bytes();
+    out.vram_headroom = sizing_.headroom; // the frames' sizing kept it free
+    return out;
+}
+
+std::size_t ProgramImpl::decode_budget(std::uint32_t tokens) {
+    // The fill phase: until this session promoted or landed as many experts as there are frames.
+    // Seeded frames (a warm start) do not end it: promotions only follow misses, so a workload
+    // the saved state matches promotes little anyway, while one it does not match replaces the
+    // seeded experts at the fill rate instead of the steady-state rate.
+    const ExpertResidency::Stats& stats = residency_->stats();
+    if (stats.promotions + stats.landed < residency_->frames()) {
+        return kDecodePromotionsPerLayer * tokens;
+    }
+    const std::uint64_t interval = promotion_interval();
+    budget_tokens_ += tokens;
+    const std::uint64_t due = budget_tokens_ / interval;
+    budget_tokens_ %= interval;
+    return static_cast<std::size_t>(due) * kDecodePromotionsPerLayer;
+}
+
+void ProgramImpl::defer_round(std::int32_t columns, std::uint32_t tokens, bool live, std::int32_t width,
+                     std::span<const std::uint32_t> lanes, bool to_proposal) {
+    settle_round();
+    deferred_ = {.columns     = columns,
+                 .tokens      = tokens,
+                 .live        = live,
+                 .pending     = true,
+                 .width       = width,
+                 .to_proposal = to_proposal};
+    for (std::size_t b = 0; b < lanes.size() && b < deferred_.lanes.size(); ++b) {
+        deferred_.lanes[b] = static_cast<std::int32_t>(lanes[b]);
+    }
+}
+
+void ProgramImpl::settle_round() {
+    if (!deferred_.pending) { return; }
+    deferred_.pending = false;
+    const std::size_t budget = decode_budget(deferred_.tokens);
+    if (trace_) {
+        const std::int32_t width = deferred_.live ? deferred_.width : 1;
+        trace_round(deferred_.live ? RouteTraceKind::Verify : RouteTraceKind::Decode, deferred_.columns / width,
+                    width, deferred_.tokens, budget, RouteTrace::kUnknownPosition,
+                    deferred_.live ? std::span<const std::uint8_t>(live_.data(),
+                                                                   static_cast<std::size_t>(deferred_.columns))
+                                   : std::span<const std::uint8_t>{},
+                    std::span<const std::int32_t>(deferred_.lanes.data(),
+                                                  static_cast<std::size_t>(deferred_.columns / width)));
+    }
+    const std::int32_t rows = deferred_.live ? deferred_.columns / deferred_.width : deferred_.columns;
+    residency_->after_round(device_.stream, deferred_.columns, budget,
+                            deferred_.live ? std::span<const std::uint8_t>(live_.data(),
+                                                                           static_cast<std::size_t>(deferred_.columns))
+                                           : std::span<const std::uint8_t>{},
+                            std::span<const std::int32_t>(deferred_.lanes.data(), static_cast<std::size_t>(rows)));
+    if (drafter_pool_) { // the drafter pool: before the next round's drafts
+        drafter_pool_->step(device_.stream);
+        report_drafter_pool();
+    }
+    apply_vram_target(false);
+}
+
+} // namespace infernix::models::qwen4::detail

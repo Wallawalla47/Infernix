@@ -1,4 +1,5 @@
 #include "runtime/engine/inkling2_instance.h"
+#include "runtime/engine/instance_common.h"
 
 #include "core/device.h"
 #include "core/host_memory.h"
@@ -13,6 +14,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "runtime/prefix_cache/persist_file.h"
+#include "runtime/prefix_cache/ssd_write_budget.h"
 
 #include <cuda_runtime_api.h>
 
@@ -169,15 +171,12 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .prefix_min_gap_tokens = options.context_cache.hybrid.tap_min_gap_tokens.value_or(1024U),
             // A request waiting for a sibling's snapshot stays in the FIFO, so the predicted wait is kept well inside
             // its queue timeout (as the Qwen families keep it).
-            .prefix_coalesce_wait_seconds = static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0,
+            .prefix_coalesce_wait_seconds = prefix_coalesce_wait_seconds(options),
             .prefix_save           = options.context_cache.hybrid.persistent_save,
             .prefix_ssd_bytes      = options.context_cache.ssd_capacity_bytes,
             .prefix_ssd_directory  = options.context_cache.ssd_directory,
             .prefix_ssd_write_bytes_per_hour =
-                options.context_cache.ssd_write_bytes_per_hour == ContextCacheOptions::kSsdWritesUnlimited
-                    ? 0U
-                    : (options.context_cache.ssd_write_bytes_per_hour == 0 ? ContextCacheOptions::kDefaultSsdWriteBytesPerHour
-                                                                           : options.context_cache.ssd_write_bytes_per_hour),
+                runtime::prefix_cache::program_ssd_write_bytes_per_hour(options.context_cache.ssd_write_bytes_per_hour),
             // With a prefix cache file the SSD tier's file is kept beside it across restarts.
             .prefix_ssd_kept_file = options.context_cache.ssd_capacity_bytes != 0 &&
                                             !options.context_cache.hybrid.persistent_file.empty()
@@ -211,48 +210,15 @@ std::uint64_t pool_tokens(std::uint32_t pages) {
     return std::uint64_t{pages > 0 ? pages - 1U : 0U} * static_cast<std::uint64_t>(ops::inkling2::kKeyUnit);
 }
 
-// --host-context-mib auto: the Host tier takes the RAM the plan (its pinned weights) leaves beyond --ram-free-mib, as
-// the other models' tiers do (expert_memory.h); with --ram-resize auto, its growth room too
-// (auto_host_context_ceiling_bytes: what the plan would give it with the RAM other programs hold now free, within what
-// Windows lets the process page-lock). `report`: the start's line naming the tier's size and the bound that set it.
-struct HostTier {
-    std::uint64_t bytes   = 0;
-    std::uint64_t ceiling = 0; // 0: no growth room
-};
-HostTier cache_host_tier(const EngineOptions& options, std::uint64_t pinned_bytes, const VramSnapshot& vram, bool report) {
+// --host-context-mib auto: the Host tier takes the RAM the plan (its pinned weights and the frontend's caches) leaves
+// beyond --ram-free-mib, as the other models' tiers do (auto_host_tier). A start (`start`) reports it and, as Qwen3.5's
+// resident weights do, asks Windows to keep the process's pageable growth resident: the tier page-locks RAM down to
+// the reserve.
+HostTierSize cache_host_tier(const EngineOptions& options, std::uint64_t pinned_bytes, const VramSnapshot& vram, bool start) {
     if (options.context_cache.host_capacity_bytes) { return {*options.context_cache.host_capacity_bytes, 0}; }
-    const expert_offload::HostMemoryDemand demand =
-        expert_ram_demand(options, {.expert_banks = 0, .other_pinned = pinned_bytes}, 0, vram);
-    const HostMemorySnapshot snapshot              = host_memory_snapshot();
-    const expert_offload::HostMemoryLedger ledger = expert_offload::plan_host_memory(snapshot, demand);
-    HostTier out;
-    out.bytes = auto_host_context_bytes(ledger);
-    if (options.ram_resize) { out.ceiling = auto_host_context_ceiling_bytes(snapshot, demand, out.bytes); }
-    if (report) {
-        // Which bound set it: the RAM left beyond the reserve and the plan, the commit left, or the page-lock room.
-        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-        const std::uint64_t used        = demand.reserve + ledger.planned + ledger.expert_ram;
-        const std::uint64_t physical    = ledger_left_bytes(ledger);
-        const std::uint64_t commit      = snapshot.available_commit > used ? snapshot.available_commit - used : 0U;
-        const std::optional<std::uint64_t> pins = ledger_pin_left_bytes(ledger);
-        const char* bound = pins && *pins <= std::min(physical, commit) ? "the room Windows lets the GPU page-lock"
-                            : commit < physical                         ? "the commit limit (the page file)"
-                                                                        : "the RAM available beyond --ram-free-mib";
-        char ceiling[96] = "";
-        if (out.ceiling > out.bytes) {
-            std::snprintf(ceiling, sizeof(ceiling), "; up to %.1f GiB as RAM frees", static_cast<double>(out.ceiling) / kGiB);
-        }
-        char room[48] = "unlimited";
-        if (pins) { std::snprintf(room, sizeof(room), "%.1f GiB left", static_cast<double>(*pins) / kGiB); }
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Inkling 2: Host tier auto: %.1f GiB, set by %s (RAM %.1f of %.1f GiB available, reserve "
-                           "%.1f, the plan %.1f; commit left %.1f GiB; page-lock room %s)%s",
-                           static_cast<double>(out.bytes) / kGiB, bound,
-                           static_cast<double>(snapshot.available_physical) / kGiB,
-                           static_cast<double>(snapshot.total_physical) / kGiB, static_cast<double>(demand.reserve) / kGiB,
-                           static_cast<double>(ledger.planned) / kGiB, static_cast<double>(commit) / kGiB, room, ceiling);
-        report_engine(options, DiagnosticLevel::Debug, ledger.describe());
-    }
+    const expert_offload::HostMemoryDemand demand = expert_ram_demand(options, {.other_pinned = pinned_bytes}, 0, vram);
+    const HostTierSize out = auto_host_tier(options, host_memory_snapshot(), demand, start);
+    if (start) { reserve_expert_working_set(options, demand); }
     return out;
 }
 
@@ -281,27 +247,9 @@ bool artifact_has_inkling2_drafter(const artifact::Reader& reader) {
 
 std::vector<std::filesystem::path> inkling2_dflash2_companions_beside(const std::filesystem::path& artifact_path,
                                                                       const artifact::Directory& target) {
-    std::vector<std::filesystem::path> out;
-    const std::filesystem::path folder =
-        artifact_path.has_parent_path() ? artifact_path.parent_path() : std::filesystem::path(".");
-    std::error_code error;
-    for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-        const std::filesystem::path& path = it->path();
-        std::string extension             = path.extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        std::error_code ignored;
-        if ((extension != ".infernix" && extension != ".ninfer") || !it->is_regular_file(ignored) ||
-            std::filesystem::equivalent(path, artifact_path, ignored)) {
-            continue;
-        }
-        try {
-            const artifact::Reader reader(path); // a continuation part or an unreadable file throws
-            if (models::inkling2::dflash2_companion_of(reader.directory(), target)) { out.push_back(path); }
-        } catch (const std::exception&) {}
-    }
-    std::sort(out.begin(), out.end());
-    return out;
+    return artifacts_beside(artifact_path, [&](const artifact::Directory& candidate) {
+        return models::inkling2::dflash2_companion_of(candidate, target);
+    });
 }
 
 EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_drafter,
@@ -517,9 +465,9 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                   "--draft-tree-paths", "bounds the paths of --draft-tree-nodes' and --ngram-tree-nodes' trees, which this "
                   "start verifies none of");
     refuse(options.max_context_auto && options.purpose != EnginePurpose::Generation,
-           "--max-context auto sizes a generation server: causal scoring takes N");
+           kMaxContextAutoScoring);
     refuse(options.max_concurrency == 0 || options.max_concurrency > models::inkling2::kMaximumConcurrency,
-           "max_concurrency must be 1-8");
+           kMaxConcurrencyRange);
     // 4,096: the fastest chunk measured on the prompt route (2026-11-21, infernix_bench C = 1, pp2048 / pp10000 tok/s:
     // 9,514 / 8,514 at 512, 13,827 / 12,851 at 1,024, 16,400 / 14,926 at 2,048, 16,387 / 16,312 at 4,096); every
     // chunk gives the same bits.
@@ -786,14 +734,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         key  = model_key(models::Architecture::Inkling2Loop, options, load, reader);
         kept = shelf->take_inkling2(*key);
     }
-    struct GiveBack {
-        const std::shared_ptr<ModelShelf>& shelf;
-        std::optional<ModelKey>& key;
-        std::unique_ptr<models::inkling2::Model>& model;
-        ~GiveBack() {
-            if (model && shelf && key) { shelf->keep(*key, std::move(model)); }
-        }
-    } give_back{shelf, key, kept};
+    const ShelfGiveBack<models::inkling2::Model> give_back{shelf, key, kept};
     if (kept) { models::inkling2::adopt_options(*kept, load); }
     const bool reused = kept != nullptr;
     std::optional<models::inkling2::LoadPlan> load_plan;
@@ -826,7 +767,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         planned->max_context = largest_context(options, plan.config(), vision_host, lora_rank, sizing_after, headroom);
         if (options.max_context_auto) {
             if (!planned->max_context) {
-                plan_refuse(*planned, "--max-context auto: no context fits beside the weights in the free VRAM");
+                plan_refuse(*planned, kMaxContextNoFit);
             } else {
                 options.max_context = *planned->max_context;
             }
@@ -891,27 +832,19 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     std::unique_ptr<models::inkling2::Model> model;
     if (reused) {
         model = std::move(kept);
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Debug,
-                           "Inkling 2: weights kept on the EngineHost by an earlier Engine (%.1f GiB), not read again",
-                           static_cast<double>(model->device_weight_bytes()) / (1024.0 * 1024.0 * 1024.0));
+        report_weights_reused(options, "Inkling 2: ", model->device_weight_bytes());
     } else {
         model = models::inkling2::materialize_model(std::move(*load_plan), device, &options.startup_observer);
     }
-    struct GiveBackLoaded { // a Model loaded on the host goes to its shelf too if the start fails from here
-        const std::shared_ptr<ModelShelf>& shelf;
-        std::optional<ModelKey>& key;
-        std::unique_ptr<models::inkling2::Model>& model;
-        ~GiveBackLoaded() {
-            if (model && shelf && key) { shelf->keep(*key, std::move(model)); }
-        }
-    } give_back_loaded{shelf, key, model};
+    // A Model loaded on the host goes to its shelf too if the start fails from here.
+    const ShelfGiveBack<models::inkling2::Model> give_back_loaded{shelf, key, model};
     device.synchronize();
     report_kernel_images(options, kernel_images.finish());
     const auto* vision_host = model->vision_host() ? &*model->vision_host() : nullptr;
     if (options.max_context_auto) {
         const VramSnapshot after = open_vram_budget_source(device.device, options.vram_past_budget)->query();
         const auto context = largest_context(options, model->config(), vision_host, lora_rank, sizing_of(after, 0), headroom);
-        if (!context) { throw std::runtime_error("--max-context auto: no context fits beside the weights in the free VRAM"); }
+        if (!context) { throw std::runtime_error(kMaxContextNoFit); }
         options.max_context = *context;
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "--max-context auto: %u tokens, the largest context one request holds here (the %u lanes "
@@ -920,6 +853,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     }
     models::inkling2::ProgramOptions program = program_options(options, lora_rank);
     program.vision_host                      = vision_host;
+    // A prefix cache file no longer used leaves its kept SSD file behind, which nothing removes: the start names each
+    // (another running server's is among them, so none is deleted), as the Qwen families' starts do.
+    if (program.prefix_cache && !program.prefix_ssd_kept_file.empty()) {
+        report_unused_kept_ssd_files(options, options.context_cache.ssd_directory, program.prefix_ssd_kept_file);
+    }
     // An automatic Host tier (sized below from the RAM free now): trimmed after the start and grown as RAM frees under
     // --ram-resize auto.
     const bool host_auto = program.prefix_cache && !options.context_cache.host_capacity_bytes;
@@ -929,7 +867,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (!program.causal_scoring) {
         const VramSnapshot now = open_vram_budget_source(device.device, options.vram_past_budget)->query();
         if (program.prefix_cache) {
-            const HostTier tier                       = cache_host_tier(options, pinned_bytes, now, true);
+            const HostTierSize tier                   = cache_host_tier(options, pinned_bytes, now, true);
             options.context_cache.host_capacity_bytes = tier.bytes;
             program.prefix_host_bytes                 = tier.bytes;
             program.prefix_host_ceiling_bytes         = tier.ceiling;
@@ -998,13 +936,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
                            lora->adapter->weights_path().parent_path().string().c_str(), lora->describe().c_str(),
                            static_cast<unsigned long long>((instance->parameters.lora->factors.bytes + (1U << 20) - 1) >> 20));
     }
-    if (const auto* ablate = instance->model->ablate()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "ablation sidecar %s: %s",
-                           ablate->path.string().c_str(), ablate->describe().c_str());
-        if (const std::string warning = ablate->artifact_mismatch(instance->model->info().artifact_id); !warning.empty()) {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s", warning.c_str());
-        }
-    }
+    report_ablate_sidecar(options, instance->model->ablate(), instance->model->info().artifact_id);
     if (!options.chat_template_path.empty()) {
         models::inkling2::FrontendResources resources = instance->model->resources();
         resources.chat_template_jinja                 = template_override;
@@ -1027,12 +959,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         }
         program.gate_user_token = static_cast<TokenId>(user->id);
         program.gate_end_token  = static_cast<TokenId>(end_message->id);
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "--dynamic-ablation on: each request runs on the stock model unless its gate score (%zu "
-                           "layer(s), at the end of one of its user messages) reaches %.6g with thinking off or %.6g on, "
-                           "and then with the sidecar's cut (its conversation's later requests too)",
-                           ablate->sidecar.gate->layers.size(), ablate->sidecar.gate->threshold_off,
-                           ablate->sidecar.gate->threshold_on);
+        report_ablation_gate(options, *ablate->sidecar.gate);
     }
     // This process's device memory (DXGI's local usage where the OS reports it, else the drop in free memory): under
     // --vram-past-budget cudaMemGetInfo stops at the OS budget, so what the Program took read short there.
@@ -1055,17 +982,16 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         const std::string what = error.what();
         if (program.causal_scoring || options.kv_capacity.mode != KvCapacityMode::Automatic) { throw; }
         (void)cudaGetLastError(); // an allocation failure is not sticky; clear its record
-        constexpr std::uint64_t kRetryHeadroom = 1ULL << 30U;
         const VramSnapshot now       = open_vram_budget_source(device.device, options.vram_past_budget)->query();
-        pool_sizing_bytes = sizing_of(now, kRetryHeadroom);
-        pool_headroom     = headroom + kRetryHeadroom;
+        pool_sizing_bytes = sizing_of(now, kGraphRetryHeadroomBytes);
+        pool_headroom     = headroom + kGraphRetryHeadroomBytes;
         program.kv_pages  = pool_pages(options, program, instance->model->config(), pool_sizing_bytes, pool_headroom);
         const models::inkling2::ProgramDevicePlan retried =
             models::inkling2::Program::plan_device(program, instance->model->config());
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                            "Inkling 2: %s at startup; retrying with %llu MiB more VRAM headroom (a smaller automatic KV "
                            "pool: %llu tokens)",
-                           what.c_str(), static_cast<unsigned long long>(kRetryHeadroom >> 20U),
+                           what.c_str(), static_cast<unsigned long long>(kGraphRetryHeadroomBytes >> 20U),
                            static_cast<unsigned long long>(pool_tokens(retried.kv_pages)));
         used_before_program = device_use();
         instance->program = std::make_unique<models::inkling2::Program>(instance->parameters, device, program);
@@ -1127,30 +1053,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         signature += ";prompt=" + std::to_string(program.prompt_pv16 ? 1 : 0) + std::to_string(program.prompt_int8_scores ? 1 : 0);
         signature += ";window=" + std::to_string(static_cast<int>(program.window_codec)); // the windows' storage
         // A DFlash2 drafter's rings ride in every snapshot: they belong to that companion artifact.
-        if (const auto& draft = instance->model->info().draft_artifact_id) {
-            signature += ";draft=";
-            for (const std::byte byte : *draft) {
-                constexpr char kHex[] = "0123456789abcdef";
-                signature += kHex[std::to_integer<unsigned>(byte) >> 4U];
-                signature += kHex[std::to_integer<unsigned>(byte) & 15U];
-            }
-        }
+        append_draft_signature(signature, instance->model->info().draft_artifact_id);
         const runtime::prefix_cache::PersistResult loaded = instance->program->attach_prefix_cache_file(
             options.context_cache.hybrid.persistent_file, hybrid_cache_fingerprint(options, signature, device.props),
             options.startup_observer);
-        restore = LoadSummary::PrefixCacheRestore{
-            .attempted           = true,
-            .restored            = loaded.ok,
-            .message             = loaded.message,
-            .blocks              = loaded.blocks,
-            .snapshots           = loaded.snapshots,
-            .bytes               = loaded.bytes,
-            .seconds             = loaded.seconds,
-            .saved_blocks        = loaded.saved_blocks,
-            .saved_snapshots     = loaded.saved_snapshots,
-            .required_host_bytes = loaded.required_host_bytes,
-            .host_bytes          = loaded.host_bytes,
-        };
+        restore = restore_summary(loaded);
     }
     // --ram-resize auto: the Host tier follows the RAM other programs need (an automatic tier also trims to the reserve
     // after the start and grows into its room as RAM frees), as the Qwen families' do.
@@ -1163,15 +1070,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     LoadSummary summary;
     summary.architecture         = std::string(models::architecture_name(models::Architecture::Inkling2Loop));
     summary.model_name           = instance->model->info().name;
-    summary.load_seconds         = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    // A start that took a kept Model read and uploaded nothing.
-    summary.weights_reused       = reused;
-    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds;
-    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes;
-    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes;
-    summary.peak_staging_bytes   = reused ? 0U : stats.peak_staging_bytes;
-    summary.device_object_count  = stats.device_object_count;
-    summary.host_object_count    = stats.host_object_count;
+    fill_load_stats(summary, stats, reused, start);
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul", "fp8_e4m3fn_g32_e8m0"};
     if (instance->model->packed().source_bytes != 0) { summary.weight_formats.push_back("bf16_p12"); }
     if (instance->model->q8().source_bytes != 0) { summary.weight_formats.push_back("q8_g32_fp16"); }
@@ -1190,11 +1089,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     }
     summary.dynamic_ablation = options.dynamic_ablation;
 
-    ModelMetadata metadata;
-    metadata.model_id       = instance->model->info().name;
-    metadata.vocab_size     = text.vocab_size;
-    metadata.embedding_size = text.hidden_size;
-    metadata.native_context = text.max_position_embeddings;
+    ModelMetadata metadata  = base_metadata(instance->model->info().name, text.vocab_size, text.hidden_size,
+                                            text.max_position_embeddings);
     metadata.weights_id     = "nvfp4_mul";
     metadata.weight_bytes   = instance->model->device_weight_bytes();
     return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved)};

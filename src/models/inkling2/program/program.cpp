@@ -21,8 +21,8 @@
 #include "models/inkling2/execution/vision.h"
 #include "models/inkling2/program/prefix_cache.h"
 #include "models/inkling2/program/test_taps.h"
-#include "models/qwen3_5/program/ngram_proposer.h"
-#include "models/qwen3_5/program/ngram_tree.h"
+#include "runtime/speculative/ngram_proposer.h"
+#include "runtime/speculative/ngram_tree.h"
 #include "runtime/expert_offload/ram_monitor.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
@@ -712,7 +712,7 @@ public:
                 std::min<std::size_t>(std::size_t{1} << 20U,
                                       std::bit_ceil(std::max<std::size_t>(64, std::size_t{o_.max_context} + 64)));
             for (std::size_t i = 0; i < lanes_.size(); ++i) {
-                proposers_.push_back(std::make_unique<qwen3_5::detail::NgramProposer>(tokens, tokens / 2));
+                proposers_.push_back(std::make_unique<runtime::speculative::NgramProposer>(tokens, tokens / 2));
             }
         }
         if (shadows_ != 0) { build_tree_rings(); }
@@ -1102,7 +1102,7 @@ private:
     void index_copies(std::uint32_t index, std::size_t end) {
         if (proposers_.empty()) { return; }
         Lane& lane                               = lanes_[index];
-        qwen3_5::detail::NgramProposer& proposer = *proposers_[index];
+        runtime::speculative::NgramProposer& proposer = *proposers_[index];
         if (proposer_fresh_[index]) {
             proposer.clear();
             proposer_fresh_[index] = false;
@@ -1981,7 +1981,7 @@ public:
                 // --ngram-tree-nodes: a tree of the copy and the history's other sources where the policy takes one
                 // (a grammar's row verifies chains).
                 if (ngram_trees() && !(masks != nullptr && masks->constrained(0))) {
-                    if (const qwen3_5::detail::NgramTree tree = ngram_tree_for(lane_of(sequences[0]), remaining); tree.tree()) {
+                    if (const runtime::speculative::NgramTree tree = ngram_tree_for(lane_of(sequences[0]), remaining); tree.tree()) {
                         return decode_tree(sequences[0], tree.row, tree.drafts,
                                            {.neural = false, .chain = copy_count_, .remaining = remaining}, masks, start);
                     }
@@ -3206,7 +3206,7 @@ public:
     }
 
     // ---- RAM pressure (Program::start_ram_resize, runtime::expert_offload::RamMonitor) ----
-    // As Qwen3.8-Flash-Next's (qwen4 program_impl.h maintain_ram), for the one RAM tier this Program has: the
+    // As Qwen3.8-Flash-Next's (qwen4 ram_pressure.cpp maintain_ram), for the one RAM tier this Program has: the
     // prefix cache's Host tier.
     void set_maintenance_waker(std::function<void()> waker) {
         const std::lock_guard<std::mutex> lock(waker_mutex_);
@@ -4130,7 +4130,7 @@ private:
         index_copies(index, lane.tokens.size());
         const std::uint32_t limit = std::min({copy_window(), remaining - 1U, o_.max_context - 1U - lane.processed});
         if (limit == 0) { return 0; }
-        qwen3_5::detail::NgramProposer::Match match =
+        runtime::speculative::NgramProposer::Match match =
             proposers_[index]->propose(lane.tokens, limit, o_.ngram_min_match);
         if (match.tokens.empty()) { return 0; }
         copy_available_      = true;
@@ -4553,8 +4553,8 @@ private:
     // the lane history's other sources, best first, at most the copy deep (and a draft fewer than the row's budget, and a
     // path of kCopyStride columns); of the trees of 2 .. 1 + shadows_ paths, the one with the most expected tokens per
     // estimated round time, where it beats the copy alone (or the offer is a probe and it does not).
-    [[nodiscard]] qwen3_5::detail::NgramTree ngram_tree_for(std::uint32_t index, std::uint32_t remaining) {
-        using qwen3_5::detail::NgramTree;
+    [[nodiscard]] runtime::speculative::NgramTree ngram_tree_for(std::uint32_t index, std::uint32_t remaining) {
+        using runtime::speculative::NgramTree;
         const inkling2::testing::TreePolicy policy = inkling2::testing::tree_policy();
         Lane& lane = lanes_[index];
         if (policy == inkling2::testing::TreePolicy::Never || copy_count_ < 2 || remaining < 3) { return {}; }
@@ -4565,7 +4565,7 @@ private:
         const std::uint32_t depth   = std::min({copy, remaining - 1U, kCopyStride - 1U, o_.ngram_tree_nodes - 2U,
                                                 static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxPathLength - 1)});
         if (depth < 2) { return {}; }
-        std::vector<qwen3_5::NgramMatch> candidates{qwen3_5::NgramMatch{
+        std::vector<runtime::speculative::NgramMatch> candidates{runtime::speculative::NgramMatch{
             .tokens = std::vector<TokenId>(copy_drafts_.begin(), copy_drafts_.begin() + static_cast<std::ptrdiff_t>(copy)),
             .matched = 0}};
         // (the first candidate is usually the copy's own source again: build_ngram_tree drops the repeat)
@@ -4576,11 +4576,11 @@ private:
         const OneRowCost& cost = one_row_cost(lane.processed);
         const double p         = lane.ngram_accept[static_cast<std::size_t>(copy_bucket_)];
         double best_score      = -1.0;
-        NgramTree best;
+        runtime::speculative::NgramTree best;
         for (std::uint32_t r = 2; r <= paths; ++r) {
             const std::uint32_t nodes = std::min(o_.ngram_tree_nodes, r * (depth + 1U));
             if (nodes < depth + 2U) { continue; }
-            NgramTree tree = qwen3_5::detail::build_ngram_tree(candidates, {.depth = depth, .nodes = nodes, .paths = r}, vocab_);
+            runtime::speculative::NgramTree tree = runtime::speculative::build_ngram_tree(candidates, {.depth = depth, .nodes = nodes, .paths = r}, vocab_);
             if (!tree.tree()) { continue; }
             std::int32_t W = 0;
             for (std::int32_t q = 0; q < tree.row.paths; ++q) { W = std::max<std::int32_t>(W, tree.row.path_length[q]); }
@@ -4594,7 +4594,7 @@ private:
         if (!best.tree() || policy == inkling2::testing::TreePolicy::Always) { return best; }
         // A probe takes what the estimates did not choose (both stay measured).
         const double alone = copy_tokens(p, copy_count_) / copy_estimate(cost, lane.processed, copy + 1U);
-        return ngram_tree_probes_.take(best_score > alone) ? std::move(best) : NgramTree{};
+        return ngram_tree_probes_.take(best_score > alone) ? std::move(best) : runtime::speculative::NgramTree{};
     }
 
     // A DFlash2 round's tree over the k drafts its chain would verify (k + 1 columns a path): its paths (1 + shadows_)
@@ -4927,7 +4927,7 @@ private:
                 std::min({copy_window(), static_cast<std::uint32_t>(ops::inkling2::kMarkovSteps),
                           budgets[r].generated_tokens_remaining - 1U, o_.max_context - 1U - lane.processed});
             if (limit == 0) { continue; }
-            const qwen3_5::detail::NgramProposer::Match match =
+            const runtime::speculative::NgramProposer::Match match =
                 proposers_[index]->propose(lane.tokens, limit, o_.ngram_min_match);
             if (match.tokens.empty()) { continue; }
             copy.count  = static_cast<std::int32_t>(match.tokens.size());
@@ -6196,7 +6196,7 @@ private:
     // N-gram copies (--ngram-draft-tokens; none without): a proposer a lane (index_copies), which a binding marks to be
     // emptied; one-row rounds' times by context bucket and the drafter's tokens a round over every lane (copy_choice);
     // and the round's copy (propose_copy).
-    std::vector<std::unique_ptr<qwen3_5::detail::NgramProposer>> proposers_;
+    std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> proposers_;
     std::array<bool, kMaximumConcurrency> proposer_fresh_{};
     std::array<OneRowCost, kContextBuckets> one_row_cost_{};
     std::uint64_t copy_policy_rounds_ = 0, drafter_rounds_ = 0;

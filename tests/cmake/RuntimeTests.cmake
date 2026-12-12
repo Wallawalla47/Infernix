@@ -1,60 +1,60 @@
-infernix_add_test(infernix_scheduler_test
+infernix_add_test(infernix_scheduler_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_scheduler.cpp"
   LIBRARIES infernix_runtime_support)
 
-infernix_add_test(infernix_context_cost_test
+infernix_add_test(infernix_context_cost_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_cost.cpp"
   LIBRARIES infernix_runtime_support infernix::json)
 
-infernix_add_test(infernix_prefix_cache_index_test
+infernix_add_test(infernix_prefix_cache_index_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefix_cache_index.cpp"
   LIBRARIES infernix_runtime_support)
 
 # The prefix cache's Host slab store over a real index and page-locked memory: its release and growth under RAM
 # pressure (a CUDA device; skips without one).
-infernix_add_test(infernix_host_slab_store_test
+infernix_add_test(infernix_host_slab_store_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_host_slab_store.cpp"
   LIBRARIES infernix_runtime_support)
 set_tests_properties(infernix_host_slab_store_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # The prefix cache's SSD tier driver over a real index and scratch file (CPU and disk only).
-infernix_add_test(infernix_ssd_tier_test
+infernix_add_test(infernix_ssd_tier_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_ssd_tier.cpp"
   LIBRARIES infernix_runtime_support)
 
 # The block drafters' draft-length policy (--draft-tokens auto with DFlash or DFlash2): the calibrated
 # length, the expected tokens of a prefix and the calibration's updates.
-infernix_add_test(infernix_draft_length_test
+infernix_add_test(infernix_draft_length_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_length.cpp"
   LIBRARIES infernix_runtime_support)
 
-infernix_add_test(infernix_hybrid_cache_defaults_test
+infernix_add_test(infernix_hybrid_cache_defaults_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_hybrid_cache_defaults.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 
-infernix_add_test(infernix_kv_capacity_test
+infernix_add_test(infernix_kv_capacity_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_kv_capacity.cpp"
   LIBRARIES infernix_runtime_support)
 
 # Engine::plan's shared steps (infernix-serve --plan): the start's capacity resolution and refusals.
-infernix_add_test(infernix_engine_plan_test
+infernix_add_test(infernix_engine_plan_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_engine_plan.cpp"
   LIBRARIES infernix_engine infernix_runtime_support infernix_core)
 
-infernix_add_test(infernix_sampling_defaults_test
+infernix_add_test(infernix_sampling_defaults_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES infernix_engine infernix_core)
 
 # The hybrid prefix cache's counters reach RuntimeStats per counter (Flash-Next's taps_retried).
-infernix_add_test(infernix_hybrid_runtime_stats_test
+infernix_add_test(infernix_hybrid_runtime_stats_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_hybrid_runtime_stats.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 
-infernix_add_test(infernix_grammar_test
+infernix_add_test(infernix_grammar_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_grammar.cpp"
   LIBRARIES infernix_grammar)
 
-infernix_add_test(infernix_regex_choice_test
+infernix_add_test(infernix_regex_choice_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_regex_choice.cpp"
   LIBRARIES infernix_grammar infernix::json)
 
@@ -62,8 +62,9 @@ add_test(NAME infernix_regex_choice_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "INFERNIX_REGEX_PROBE=$<TARGET_FILE:infernix_regex_choice_test>"
     ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_regex_choice.py)
+set_property(TEST infernix_regex_choice_oracle_test APPEND PROPERTY LABELS cpu)
 
-infernix_add_test(infernix_json_schema_test
+infernix_add_test(infernix_json_schema_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_json_schema.cpp"
   LIBRARIES infernix_grammar infernix::json)
 
@@ -71,8 +72,9 @@ add_test(NAME infernix_json_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "INFERNIX_SCHEMA_PROBE=$<TARGET_FILE:infernix_json_schema_test>"
     ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_json_schema.py)
+set_property(TEST infernix_json_schema_oracle_test APPEND PROPERTY LABELS cpu)
 
-infernix_add_test(infernix_engine_options_test
+infernix_add_test(infernix_engine_options_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_options.cpp"
   LIBRARIES infernix_engine infernix_core)
 

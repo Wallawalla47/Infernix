@@ -14,7 +14,7 @@
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
-#include "models/qwen3_5/ngram.h"
+#include "runtime/speculative/ngram.h"
 #include "models/qwen4/config.h"
 #include "models/qwen4/expert_offload.h"
 #include "models/qwen4/execution/fast_path_flags.h"
@@ -68,7 +68,7 @@ using PreparedPrompt  = qwen3_5::PreparedPrompt;
 using Frontend        = qwen3_5::Frontend;
 using OutputSession   = qwen3_5::OutputSession;
 using PublishedOutput = qwen3_5::PublishedOutput;
-using NgramArchive    = qwen3_5::NgramArchive;
+using NgramArchive    = runtime::speculative::NgramArchive;
 
 // Read-only diagnostics of the Program's physical stores.
 struct PhysicalUsageSnapshot {

@@ -155,7 +155,7 @@ struct RowReference {
 
 } // namespace
 
-qwen3_5::detail::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index, const runtime::RoundBudget& budget) const {
+runtime::speculative::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index, const runtime::RoundBudget& budget) const {
     const Lane& lane = lanes_[index];
     const auto& main = drafts_[0];
     if (!lane.proposer || main.empty() || plan_.ngram_tree_paths < 2) { return {}; }
@@ -167,8 +167,8 @@ qwen3_5::detail::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index, cons
     const std::uint32_t deepest = std::min({widest / 2U - 1U, emit, copy});
     if (deepest < 2) { return {}; }
     const auto history = std::span<const std::int32_t>(lane.history)
-                             .last(std::min<std::size_t>(qwen3_5::kNgramMatchHistoryTokens, lane.history.size()));
-    std::vector<qwen3_5::NgramMatch> candidates{qwen3_5::NgramMatch{.tokens = main, .matched = 0}};
+                             .last(std::min<std::size_t>(runtime::speculative::kNgramMatchHistoryTokens, lane.history.size()));
+    std::vector<runtime::speculative::NgramMatch> candidates{runtime::speculative::NgramMatch{.tokens = main, .matched = 0}};
     for (auto& other : lane.proposer->propose_candidates(history, deepest, options_.ngram_min_match,
                                                          2U * static_cast<std::uint32_t>(plan_.ngram_tree_paths))) {
         candidates.push_back(std::move(other));
@@ -183,14 +183,14 @@ qwen3_5::detail::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index, cons
                             ? -1.0
                             : copy_tokens(p, static_cast<std::int32_t>(copy)) /
                                   cycle_seconds(CycleKind::Copy, 1 + static_cast<std::int32_t>(copy));
-    qwen3_5::detail::NgramTree best;
+    runtime::speculative::NgramTree best;
     for (std::uint32_t paths = 2; paths <= static_cast<std::uint32_t>(plan_.ngram_tree_paths); ++paths) {
         const std::uint32_t depth = std::min({widest / paths - 1U, emit, copy,
                                               static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxPathLength - 1)});
         if (depth < 2) { break; }
         const std::uint32_t nodes = std::min(static_cast<std::uint32_t>(plan_.ngram_tree_nodes), paths * (depth + 1U));
         if (nodes < depth + 2U) { continue; }
-        qwen3_5::detail::NgramTree tree = qwen3_5::detail::build_ngram_tree(
+        runtime::speculative::NgramTree tree = runtime::speculative::build_ngram_tree(
             candidates, {.depth = depth, .nodes = nodes, .paths = paths}, token_domain_);
         if (!tree.tree()) { continue; }
         const double score = tree_score(lane, tree, bucket);
@@ -260,7 +260,7 @@ void ProgramImpl::promote_path_row(std::int32_t row, std::int32_t rows, std::int
 }
 
 PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences, std::uint32_t index,
-                                       std::int32_t position, const qwen3_5::detail::NgramTree& tree,
+                                       std::int32_t position, const runtime::speculative::NgramTree& tree,
                                        Clock::time_point start, bool neural) {
     const cudaStream_t s = device_.stream;
     Lane& lane           = lanes_[index];

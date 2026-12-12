@@ -1,61 +1,62 @@
-infernix_add_test(infernix_ngram_proposer_test
+infernix_add_test(infernix_ngram_proposer_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp")
 
 # N-gram trees on the host: the proposer's candidates and the tree rows they build.
-infernix_add_test(infernix_ngram_tree_test
+infernix_add_test(infernix_ngram_tree_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_tree.cpp"
   LIBRARIES infernix_ops)
 
-infernix_add_test(infernix_ngram_archive_test SOURCES
+infernix_add_test(infernix_ngram_archive_test CPU SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/test_ngram_archive.cpp"
-  "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/ngram.cpp")
+  "${PROJECT_SOURCE_DIR}/src/runtime/speculative/ngram.cpp")
 
 # Fast-path selection rules: where each path applies and which configurations qualify it, and the routes
 # --a8-activations gives each configuration.
-infernix_add_test(infernix_qwen3_5_fast_paths_test
+infernix_add_test(infernix_qwen3_5_fast_paths_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fast_paths.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json)
 
 # The Qwen3.5-122B-A10B's calibrated expert order (offload design §9.2.1): its shape guard and conversion, the
 # built-in table, and a saved state's precedence over it at the warm start (host only).
-infernix_add_test(infernix_qwen3_5_calibrated_order_test
+infernix_add_test(infernix_qwen3_5_calibrated_order_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_calibrated_order.cpp"
   LIBRARIES infernix_qwen3_5_calibrated_order)
 
 # idle-wide-prefill planning rules: the idle width ladder and the flexible-tap step limit.
-infernix_add_test(infernix_qwen3_5_idle_prefill_test
+infernix_add_test(infernix_qwen3_5_idle_prefill_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_idle_prefill.cpp")
 
 # The prefix cache's online cost corrections: the measured Host-to-Device rate and the prefill scale (host only).
-infernix_add_test(infernix_qwen3_5_online_cost_test
+infernix_add_test(infernix_qwen3_5_online_cost_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_online_cost.cpp")
 
-infernix_add_test(infernix_qwen3_5_tree_width_controller_test SOURCES
+infernix_add_test(infernix_qwen3_5_tree_width_controller_test CPU SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/test_tree_width_controller.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/program/speculative/tree_width_controller.cpp")
 
 # adaptive-mtp draft-length policy (host logic only).
-infernix_add_test(infernix_qwen3_5_mtp_draft_policy_test SOURCES
+infernix_add_test(infernix_qwen3_5_mtp_draft_policy_test CPU SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/test_mtp_draft_policy.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/program/speculative/mtp_draft_policy.cpp")
 
 # Confidence-gated MTP extents (host logic only).
-infernix_add_test(infernix_qwen3_5_mtp_confidence_policy_test SOURCES
+infernix_add_test(infernix_qwen3_5_mtp_confidence_policy_test CPU SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/test_mtp_confidence_policy.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/program/speculative/mtp_confidence_policy.cpp")
 
 # The adaptive-dflash verify-width policy: its width ladders, the rate-maximizing choice against an
 # exhaustive evaluation, row limits, probes and calibration updates.
-infernix_add_test(infernix_qwen3_5_dflash_width_policy_test SOURCES
+infernix_add_test(infernix_qwen3_5_dflash_width_policy_test CPU SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/test_dflash_width_policy.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/program/speculative/dflash_width_policy.cpp"
   LIBRARIES infernix_core)
 
-infernix_add_test(infernix_ngram_graph_planning_test
+infernix_add_test(infernix_ngram_graph_planning_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_graph_planning.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 add_test(NAME infernix_ngram_graph_planning_real
   COMMAND infernix_ngram_graph_planning_test --real)
+set_property(TEST infernix_ngram_graph_planning_real APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_ngram_graph_planning_real PROPERTIES SKIP_RETURN_CODE 77)
 
 # The Qwen3.5 real tests below are cases of the qwen3_5 real family (tests/real_family.h): each keeps its entry, labelled
@@ -67,46 +68,46 @@ foreach(check lifecycle archive thinking stop_chat concurrent)
     LIBRARIES infernix_engine)
 endforeach()
 
-infernix_add_test(infernix_qwen3_5_loading_real_test
+infernix_add_test(infernix_qwen3_5_loading_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading_real.cpp"
   LIBRARIES infernix_model_loading)
 
-infernix_add_test(infernix_qwen3_5_loading_test
+infernix_add_test(infernix_qwen3_5_loading_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp"
   LIBRARIES infernix_model_loading)
 
 # --lora: a PEFT adapter's modules bound to a Qwen3.5 text configuration, and every refusal (host only).
-infernix_add_test(infernix_qwen3_5_lora_binding_test
+infernix_add_test(infernix_qwen3_5_lora_binding_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_binding.cpp"
   LIBRARIES infernix_model_loading infernix::json)
 
-infernix_add_test(infernix_qwen3_5_frontend_test
+infernix_add_test(infernix_qwen3_5_frontend_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES infernix_engine infernix_core infernix::json)
 
 # The reasoning-loop guard's repeated-passage measure (CPU only).
-infernix_add_test(infernix_qwen3_5_reasoning_loop_test
+infernix_add_test(infernix_qwen3_5_reasoning_loop_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reasoning_loop.cpp"
   LIBRARIES infernix_model_runtime)
 
-infernix_add_test(infernix_qwen3_5_runtime_mechanisms_test
+infernix_add_test(infernix_qwen3_5_runtime_mechanisms_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_runtime_mechanisms.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 
-infernix_add_test(infernix_qwen3_5_state_image_test
+infernix_add_test(infernix_qwen3_5_state_image_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state_image.cpp"
   LIBRARIES infernix_engine infernix_core)
 
-infernix_add_test(infernix_qwen3_5_state_image_layout_test
+infernix_add_test(infernix_qwen3_5_state_image_layout_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state_image_layout.cpp"
   LIBRARIES infernix_engine infernix_core)
 
-infernix_add_test(infernix_qwen3_5_context_store_test
+infernix_add_test(infernix_qwen3_5_context_store_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_store.cpp"
   LIBRARIES infernix_engine infernix_core)
 
-infernix_add_test(infernix_qwen3_5_native_transactions_test
+infernix_add_test(infernix_qwen3_5_native_transactions_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_native_transactions.cpp"
   LIBRARIES infernix_model_runtime infernix_model_loading infernix_core)
 
@@ -230,7 +231,7 @@ infernix_add_real_case(infernix_qwen3_5_constraint_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_constraint_real.cpp"
   LIBRARIES infernix_engine)
 
-infernix_add_test(infernix_qwen3_5_vision_workspace_test
+infernix_add_test(infernix_qwen3_5_vision_workspace_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_workspace.cpp"
   LIBRARIES infernix_model_runtime infernix_engine)
 
@@ -312,7 +313,7 @@ infernix_add_real_case(infernix_qwen3_5_dflash_real_test
 
 # The tokenizer against Hugging Face `tokenizers` ids on a real tokenizer.json: skips without
 # INFERNIX_TEST_TOKENIZER_DIR (generate_tokenizer_golden.py writes the directory from an artifact).
-infernix_add_test(infernix_qwen3_5_tokenizer_golden_real_test
+infernix_add_test(infernix_qwen3_5_tokenizer_golden_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tokenizer_golden_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json
   NEEDS_SOURCE_DIR)
@@ -320,7 +321,7 @@ set_tests_properties(infernix_qwen3_5_tokenizer_golden_real_test PROPERTIES SKIP
 
 # Video messages against the reference processor's whole prompt ids (candidates VK-03): skips without
 # INFERNIX_TEST_VIDEO_RESOURCES_DIR (generate_video_golden.py writes the directory from an artifact); CPU only.
-infernix_add_test(infernix_qwen3_5_video_golden_real_test
+infernix_add_test(infernix_qwen3_5_video_golden_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_video_golden_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json
   NEEDS_SOURCE_DIR)
@@ -328,7 +329,7 @@ set_tests_properties(infernix_qwen3_5_video_golden_real_test PROPERTIES SKIP_RET
 
 # Past replies in the history encoded as the reference tokenizer encodes them, in one pass (GitHub #95), through
 # the real Frontend on the same INFERNIX_TEST_TOKENIZER_DIR; CPU only.
-infernix_add_test(infernix_qwen3_5_echoed_empty_reasoning_test
+infernix_add_test(infernix_qwen3_5_echoed_empty_reasoning_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_echoed_empty_reasoning.cpp"
   LIBRARIES infernix_engine infernix_core
   NEEDS_SOURCE_DIR)
@@ -341,7 +342,7 @@ add_executable(infernix_output_replay "${CMAKE_CURRENT_LIST_DIR}/output_replay.c
 infernix_test_includes(infernix_output_replay)
 target_link_libraries(infernix_output_replay PRIVATE infernix_serve infernix_engine infernix::json)
 
-infernix_add_test(infernix_tool_call_parser_test
+infernix_add_test(infernix_tool_call_parser_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../../test_tool_call_parser.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json)
 # Qwen's declarative response_template (tokenizer_config.json, 2026-11-07) as a second oracle for the
@@ -350,8 +351,9 @@ add_test(NAME infernix_qwen3_5_response_template_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "INFERNIX_TOOL_PARSER_PROBE=$<TARGET_FILE:infernix_tool_call_parser_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_response_template_oracle.py")
+set_property(TEST infernix_qwen3_5_response_template_oracle_test APPEND PROPERTY LABELS cpu)
 
-infernix_add_test(infernix_qwen3_5_visual_scatter_test
+infernix_add_test(infernix_qwen3_5_visual_scatter_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_visual_scatter.cpp"
   LIBRARIES infernix_engine infernix_core)
 
@@ -436,13 +438,13 @@ set_tests_properties(
   infernix_qwen3_5_visual_scatter_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
 
-infernix_add_test(infernix_qwen3_5_tool_constraints_test
+infernix_add_test(infernix_qwen3_5_tool_constraints_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_constraints.cpp"
   LIBRARIES infernix_model_runtime infernix_grammar infernix::json)
 
 # The constrained tool route's companion and its token table against CallFraming's reading of every token, CPU only:
 # a synthetic vocabulary always, and INFERNIX_TEST_TOKENIZER_DIR's tokenizer when it is set.
-infernix_add_test(infernix_qwen3_5_tool_call_rules_test
+infernix_add_test(infernix_qwen3_5_tool_call_rules_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_call_rules.cpp"
   LIBRARIES infernix_model_runtime infernix_grammar infernix_text infernix::json)
 
@@ -450,8 +452,9 @@ add_test(NAME infernix_qwen3_5_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "INFERNIX_TOOL_PROBE=$<TARGET_FILE:infernix_qwen3_5_tool_constraints_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_tool_schema.py")
+set_property(TEST infernix_qwen3_5_tool_schema_oracle_test APPEND PROPERTY LABELS cpu)
 
-infernix_add_test(infernix_qwen3_5_text_qk_norm_rope_test
+infernix_add_test(infernix_qwen3_5_text_qk_norm_rope_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_text_qk_norm_rope.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 

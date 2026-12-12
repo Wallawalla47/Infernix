@@ -1,4 +1,4 @@
-#include "models/qwen3_5/ngram.h"
+#include "runtime/speculative/ngram.h"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 #include <xmmintrin.h>
 #endif
 
-namespace infernix::models::qwen3_5 {
+namespace infernix::runtime::speculative {
 namespace {
 
 constexpr std::size_t allocation_overhead = 128;
@@ -646,4 +646,4 @@ NgramArchiveStats NgramArchive::stats(std::string_view key) const noexcept {
     return out;
 }
 
-} // namespace infernix::models::qwen3_5
+} // namespace infernix::runtime::speculative

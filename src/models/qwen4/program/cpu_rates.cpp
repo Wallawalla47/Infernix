@@ -312,4 +312,59 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
     }
 }
 
+void ProgramImpl::measure_link() {
+    {
+        std::vector<const ExpertBank*> banks;
+        for (const execution::BlockParameters* stored : stored_layer_parameters()) { banks.push_back(stored->moe.bank); }
+        if (const std::string csf = runtime::expert_offload::csf_summary(banks); !csf.empty()) {
+            diagnostic(csf, DiagnosticLevel::Debug);
+        }
+    }
+    double rate = options_.link_bytes_per_second;
+    const void* source = parameters_.layers.front().moe.bank->planes.records;
+    if (source == nullptr && tier_) { source = tier_->slot_bytes(0); }
+    if (rate <= 0.0 && source != nullptr && staging_.p != nullptr && plan_.staging > 0) {
+        rate = measure_h2d_bytes_per_second(source, staging_.p, plan_.staging, 3);
+    }
+    if (rate <= 0.0) { return; } // no frames to probe with: keep the reference rate
+    link_bytes_per_second_ = rate;
+    options_.prefix_cost.h2d_bytes_per_second = rate;
+    options_.prefix_span_seconds *= kReferenceLinkBytesPerSecond / rate;
+    if (prefix_) { prefix_->index().set_cost(options_.prefix_cost); }
+    char text[256];
+    std::snprintf(text, sizeof(text),
+                  "PCIe link to the GPU: %.1f GB/s%s; decode promotes every %llu tokens; prefill CPU split up to "
+                  "%d columns",
+                  rate / 1e9, options_.link_bytes_per_second > 0.0 ? " (fixed)" : " measured",
+                  static_cast<unsigned long long>(promotion_interval()),
+                  options_.prefill_cpu_split ? split_columns() : 0);
+    diagnostic(text, DiagnosticLevel::Debug);
+}
+
+int ProgramImpl::pcie_share() const noexcept {
+    if (options_.cpu_pcie_divisor > 0) { return 0; }
+    const auto& switches = temporary_switches::offload();
+    const auto& bank     = *parameters_.layers.front().moe.bank;
+    const auto record    = static_cast<double>(bank.planes.record_stride);
+    const bool a16_decode = bank.activation == ops::offloaded_moe::ExpertActivation::kA16 || c_.moe.a16_decode;
+    if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor && a16_decode &&
+        bank.planes.gate_up_format == QType::NVFP4_MUL) {
+        return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_decode_expert_rate(), record);
+    }
+    return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_decode_expert_rate(), record);
+}
+
+ProgramImpl::AssistShare ProgramImpl::assist_link_share() const {
+    const bool fixed = options_.cpu_pcie_divisor > 0 ||
+                       temporary_switches::offload().link_share != temporary_switches::OffloadSwitches::LinkShare::kDivisor;
+    if (fixed || !wide_assist()) { return {}; }
+    if (parameters_.layers.front().moe.bank->activation == ops::offloaded_moe::ExpertActivation::kA4) {
+        return {kA4AssistLinkShare256, kA4AssistLinkShare256, 0};
+    }
+    const int top  = assist_max_columns();
+    const int wide = std::min(256, kAssistLinkShare256 + (kAssistLinkShareWide256 - kAssistLinkShare256) *
+                                                             (top - kAssistRampFrom) / (kAssistMaxColumns - kAssistRampFrom));
+    return {kAssistLinkShare256, wide, kAssistRampFrom};
+}
+
 } // namespace infernix::models::qwen4::detail

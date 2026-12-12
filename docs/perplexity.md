@@ -127,9 +127,10 @@ same route as generation; `--ngram-volume FILE` names their n-gram volume when i
 ([FP4-Local](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint), [Qwen4-35B-A3B](qwen4-35b-a3b.md#routes-and-precision)); `report.json` records it as
 `expert_a4_activations`. `--a16-activations` scores the artifacts whose routed experts NVIDIA specifies as W4A4
 (NVFP4, NVFP4 Dense8 and NVFP4-QAD) with 16-bit expert activations and NVIDIA's NVFP4 Qwen3.8-27B artifacts with
-16-bit activations at every text projection, and `--a8-activations` scores infernix-serve's
-8-bit route, which the reproducible and lossless routes refuse; `report.json` records them as
-`expert_a16_activations` and `a8_activations`. `--q8-weights` scores Inkling 2 with infernix-serve's 8-bit weights
+16-bit activations at every text projection (on Qwen4-35B-A3B Dense8, its 16-bit-class prompt routes), and
+`--a8-activations` scores infernix-serve's 8-bit route, which the reproducible and lossless routes refuse (Qwen4-35B-A3B
+Dense8 takes it by default); `report.json` records them as `expert_a16_activations` and `a8_activations` (as resolved:
+true on a Dense8 default run). `--q8-weights` scores Inkling 2 with infernix-serve's 8-bit weights
 (the same refusals), recorded as `q8_weights`. `--kv-window-dtype auto|bf16|bf16p|int8` scores Inkling 2 with its
 sliding windows in that format, as in `infernix-serve` (`auto`, the default, follows `--kv-dtype`: `int8` under the
 default `fp8`), recorded as `kv_window_dtype`. `--lora PATH` scores the model with a LoRA adapter applied

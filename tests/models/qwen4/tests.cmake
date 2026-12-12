@@ -1,6 +1,6 @@
 # The Qwen4 tokenizer pipeline against tiktoken ids (Qwen4's reference) on the real tokenizer.json: skips without
 # INFERNIX_TEST_QWEN4_TOKENIZER_DIR (generate_qwen4_tokenizer_golden.py writes the directory from an artifact).
-infernix_add_test(infernix_qwen4_tokenizer_golden_real_test
+infernix_add_test(infernix_qwen4_tokenizer_golden_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_tokenizer_golden_real.cpp"
   LIBRARIES infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -8,7 +8,7 @@ set_tests_properties(infernix_qwen4_tokenizer_golden_real_test PROPERTIES SKIP_R
 
 # Qwen4's chat encoding: the compat template through the frontend's renderer and encoder against the reference encoder's
 # text and ids (generate_qwen4_chat_golden.py); skips without INFERNIX_TEST_QWEN4_TOKENIZER_DIR. CPU only.
-infernix_add_test(infernix_qwen4_chat_golden_real_test
+infernix_add_test(infernix_qwen4_chat_golden_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_chat_golden_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json
   NEEDS_SOURCE_DIR)
@@ -17,7 +17,7 @@ set_tests_properties(infernix_qwen4_chat_golden_real_test PROPERTIES SKIP_RETURN
 # Qwen4's replies (reasoning, text, calls joined directly, a thinking budget's control) through the real Frontend's
 # output session and back into the next request's history as the same ids, so the prefix cache resumes from a reply's
 # end; skips without INFERNIX_TEST_QWEN4_TOKENIZER_DIR. CPU only.
-infernix_add_test(infernix_qwen4_reply_echo_real_test
+infernix_add_test(infernix_qwen4_reply_echo_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_reply_echo_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 set_tests_properties(infernix_qwen4_reply_echo_real_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -25,77 +25,79 @@ set_tests_properties(infernix_qwen4_reply_echo_real_test PROPERTIES SKIP_RETURN_
 # Infernix's tool-call parser (strict and tolerant) against Qwen4-35B-A3B's release parser, qwen4_detector.py
 # (generate_qwen4_tool_call_golden.py), fed whole and in pieces, on the unconstrained and constrained routes, with its
 # differences listed. CPU only.
-infernix_add_test(infernix_qwen4_tool_calls_test
+infernix_add_test(infernix_qwen4_tool_calls_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_tool_calls.cpp"
   LIBRARIES infernix_engine infernix_core infernix_grammar infernix::json
   NEEDS_SOURCE_DIR)
 
-infernix_add_test(infernix_qwen4_expert_cache_test
+infernix_add_test(infernix_qwen4_expert_cache_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
   LIBRARIES infernix_qwen4_calibrated_order
   NEEDS_SOURCE_DIR)
 
 # The SSD tier's host level (design §19.3.7, R10 host part): slots, read agent, admission. CPU and disk.
-infernix_add_test(infernix_qwen4_host_expert_tier_test
+infernix_add_test(infernix_qwen4_host_expert_tier_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_host_expert_tier.cpp"
   LIBRARIES infernix_model_runtime)
 # --fetch: the tier also as the responder of a fetch channel (mapped words, so a CUDA context).
 add_test(NAME infernix_qwen4_host_expert_tier_fetch_test COMMAND infernix_qwen4_host_expert_tier_test --fetch)
+set_property(TEST infernix_qwen4_host_expert_tier_fetch_test APPEND PROPERTY LABELS gpu)
 set_tests_properties(infernix_qwen4_host_expert_tier_fetch_test PROPERTIES LABELS "gpu")
 
 # The SSD tier's RAM-level controller (design §19.3.7 RT2), host only.
-infernix_add_test(infernix_qwen4_host_tier_test
+infernix_add_test(infernix_qwen4_host_tier_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_host_tier.cpp"
   LIBRARIES infernix_expert_offload_cache)
 
 # The fused multiplicity miss planner inside moe_route_dispatch_plan, startup calibration, skew
 # controller and link factor, and a non-pinned miss read through the CPU service's RecordProvider. Skips GPU
 # sections without a GPU.
-infernix_add_test(infernix_qwen4_multiplicity_planner_test
+infernix_add_test(infernix_qwen4_multiplicity_planner_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_multiplicity_planner.cpp"
   LIBRARIES infernix_model_runtime)
 set_tests_properties(infernix_qwen4_multiplicity_planner_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 600)
 
 # --loop-adapter: a Looped Qwen adapter read against a text configuration in both layouts, the gate-slot rule, the
 # visit expansion, the device bytes a plan counts and every refusal (host only, synthetic adapters).
-infernix_add_test(infernix_qwen4_loop_adapter_test
+infernix_add_test(infernix_qwen4_loop_adapter_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_adapter.cpp"
   LIBRARIES infernix_model_loading infernix::json)
 
 # --lora on Qwen4-35B-A3B: a PEFT adapter's modules bound to the text configuration, q_proj's row order, the device
 # bytes a plan counts on both routes, and every refusal (host only, synthetic adapters).
-infernix_add_test(infernix_qwen4_lora_binding_test
+infernix_add_test(infernix_qwen4_lora_binding_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_binding.cpp"
   LIBRARIES infernix_model_loading infernix::json)
 
-infernix_add_test(infernix_qwen4_ngram_hash_test
+infernix_add_test(infernix_qwen4_ngram_hash_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash.cpp"
   LIBRARIES infernix_model_loading
   NEEDS_SOURCE_DIR)
 
 # The routed experts' activation precision as the config resolves it, with --expert-a4-activations
 # (host only, a synthetic directory).
-infernix_add_test(infernix_qwen4_expert_activations_test
+infernix_add_test(infernix_qwen4_expert_activations_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_activations.cpp"
   LIBRARIES infernix_model_loading)
 # TEMPORARY (candidates DP-02): the same resolution with W4A4 banks' 16-bit decode switched on.
 add_test(NAME infernix_qwen4_expert_activations_a16_decode_test COMMAND infernix_qwen4_expert_activations_test)
+set_property(TEST infernix_qwen4_expert_activations_a16_decode_test APPEND PROPERTY LABELS cpu)
 set_tests_properties(infernix_qwen4_expert_activations_a16_decode_test PROPERTIES ENVIRONMENT "INFERNIX_TMP_A16_DECODE=1")
 
 # The n-gram volume reader on a synthetic volume (CPU and disk only).
-infernix_add_test(infernix_qwen4_ngram_volume_test
+infernix_add_test(infernix_qwen4_ngram_volume_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES infernix_model_runtime)
 
 # The forward pass on the real artifact (INFERNIX_QWEN4_ARTIFACT) against the FP64 reference.
-infernix_add_test(infernix_qwen4_forward_real_test
+infernix_add_test(infernix_qwen4_forward_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward_real.cpp"
   LIBRARIES infernix_model_runtime)
 set_tests_properties(infernix_qwen4_forward_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # Causal scoring through the Engine against the Forward's teacher-forced logits (a --dump-logits
 # reference of the same ids). Skips without INFERNIX_QWEN4_ARTIFACT and its arguments.
-infernix_add_test(infernix_qwen4_score_real_test
+infernix_add_test(infernix_qwen4_score_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_score_real.cpp"
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_qwen4_score_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
@@ -114,7 +116,7 @@ infernix_add_real_case(infernix_qwen4_lossless_generation_real_test
 
 # The SSD tier's in-place records on the real artifact (memory track R6, RT3/RT4): streamed records
 # read through DirectReadQueue equal the pinned load's bytes. Skips without INFERNIX_QWEN4_ARTIFACT.
-infernix_add_test(infernix_qwen4_expert_store_real_test
+infernix_add_test(infernix_qwen4_expert_store_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_store_real.cpp"
   LIBRARIES infernix_model_loading)
 # Also in the further artifact's pass (label artifact_pass): it reads that artifact's own expert records.
@@ -124,7 +126,7 @@ set_tests_properties(infernix_qwen4_expert_store_real_test PROPERTIES SKIP_RETUR
 # The internal route trace through the public Engine on the real artifact (memory track R0): ids
 # identical with the trace on, the trace consistent with the requests, and the graph executables'
 # device memory. Skips without INFERNIX_QWEN4_ARTIFACT and a prompt list (arguments).
-infernix_add_test(infernix_qwen4_route_trace_real_test
+infernix_add_test(infernix_qwen4_route_trace_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_route_trace_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json)
 set_tests_properties(infernix_qwen4_route_trace_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
@@ -205,44 +207,44 @@ infernix_add_real_case(infernix_qwen4_memory_exhausted_real_test
   LIBRARIES infernix_engine infernix_model_runtime)
 
 # The Vision encode window's placement and visual columns (host only).
-infernix_add_test(infernix_qwen4_vision_window_test
+infernix_add_test(infernix_qwen4_vision_window_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_window.cpp"
   LIBRARIES infernix_model_runtime)
 
 # FP4-Local's nvfp4_rg16_v1 vision MLP and merger at binding, Linear planning and offload staging
 # (host only).
-infernix_add_test(infernix_qwen4_vision_rg16_test
+infernix_add_test(infernix_qwen4_vision_rg16_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_rg16.cpp"
   LIBRARIES infernix_model_loading)
 
 # The prefix cache's prefill call planner: coverage, grids, exact-tap admission (host only).
-infernix_add_test(infernix_qwen4_call_plan_test
+infernix_add_test(infernix_qwen4_call_plan_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_call_plan.cpp"
   LIBRARIES infernix_model_runtime)
 
 # --dynamic-ablation's host pieces (host only): the gate score against an FP64 oracle, the decision table, its saved
 # bytes, the cut's prefix-cache tag and Qwen4-35B-A3B's user turn ends.
-infernix_add_test(infernix_qwen4_dynamic_ablation_test
+infernix_add_test(infernix_qwen4_dynamic_ablation_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_ablation.cpp"
   LIBRARIES infernix_model_runtime)
 
 # What a pause leaves in the prefix cache, as pause_replay_tokens prices it (host only).
-infernix_add_test(infernix_qwen4_prefix_pause_test
+infernix_add_test(infernix_qwen4_prefix_pause_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_pause.cpp"
   LIBRARIES infernix_model_runtime)
 
 # RoPE staging of a lane: prompt M-RoPE, later tokens, block starts, MTP sub-chunks (host only).
-infernix_add_test(infernix_qwen4_rope_positions_test
+infernix_add_test(infernix_qwen4_rope_positions_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rope_positions.cpp"
   LIBRARIES infernix_model_runtime)
 
 # The startup RAM ledger (host only).
-infernix_add_test(infernix_qwen4_memory_plan_test
+infernix_add_test(infernix_qwen4_memory_plan_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_memory_plan.cpp"
   LIBRARIES infernix_engine infernix_model_loading)
 
 # Prefix-cache state images and page records on synthetic Device pools (no model; skips without a GPU).
-infernix_add_test(infernix_qwen4_prefix_state_test
+infernix_add_test(infernix_qwen4_prefix_state_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_state_image.cpp"
   LIBRARIES infernix_model_runtime)
 set_tests_properties(infernix_qwen4_prefix_state_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
@@ -250,7 +252,7 @@ set_tests_properties(infernix_qwen4_prefix_state_test PROPERTIES SKIP_RETURN_COD
 # ExpertResidency::shrink_bytes on an unevenly mapped cache (three record strides, a grow its limit stopped after the
 # first pool): the bytes asked for unmapped and no pool grown, where frames at the average frame freed less (GPU with
 # VMM, synthetic: no model; skips without one).
-infernix_add_test(infernix_qwen4_expert_residency_shrink_test
+infernix_add_test(infernix_qwen4_expert_residency_shrink_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_residency_shrink.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 set_tests_properties(infernix_qwen4_expert_residency_shrink_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
@@ -419,7 +421,7 @@ infernix_add_real_case(infernix_qwen4_engine_host_real_test
 
 # Fast-path selection rules: where each path applies and which configurations qualify it, and the routes
 # --a8-activations gives each configuration.
-infernix_add_test(infernix_qwen4_fast_paths_test
+infernix_add_test(infernix_qwen4_fast_paths_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fast_paths.cpp"
   LIBRARIES infernix_model_runtime)
 

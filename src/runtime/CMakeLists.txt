@@ -16,6 +16,7 @@ add_library(infernix_runtime_support STATIC
   prefix_cache/fp32_row_codec.cpp
   prefix_cache/source_policy.cpp
   prefix_cache/tap_planner.cpp
+  speculative/ngram.cpp
 )
 infernix_internal_includes(infernix_runtime_support)
 target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infernix::json)
@@ -23,6 +24,7 @@ target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infe
 # Public Engine and common contracts; model execution remains in the model layer.
 add_library(infernix_engine STATIC
   engine/engine_plan.cpp
+  engine/instance_common.cpp
   engine/expert_memory.cpp
   engine/model_instance.cpp
   engine/qwen4_instance.cpp

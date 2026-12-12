@@ -56,4 +56,9 @@ private:
 // topology (set_current_thread_cpus then changes nothing).
 [[nodiscard]] std::uint64_t slow_core_cpus();
 
+// The logical CPUs of a hybrid CPU's fastest cores (its P-cores): where the Engine's round thread runs when its
+// Program places it nowhere else, so the host's share of each round (reading results, staging and launching the next
+// graphs) never lands on a slow core. 0 on a CPU of one class or without a topology.
+[[nodiscard]] std::uint64_t fast_core_cpus();
+
 } // namespace infernix

@@ -140,6 +140,10 @@ struct A8Routes {
         return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
                q8_dense_prefill || a4r_experts_prefill || fp8_experts_wide || hc_prefill;
     }
+    // A route in decode and verification calls (else the option changes prompt calls alone).
+    [[nodiscard]] bool decode_routes() const noexcept {
+        return ggml_dense || ggml_experts || (nvfp4_experts && !nvfp4_prompts_only);
+    }
     // Adds the routes to the Forward's flags.
     void apply(execution::ForwardFastPaths& fast) const noexcept;
     // What takes 8-bit activations in decode and in prefill (the startup line).
@@ -161,5 +165,15 @@ struct A8Routes {
 // hyper-connection mixers (hc_prefill), so the 4-bit option's prompts are never more precise, nor slower, than the
 // 8-bit option's. None elsewhere.
 [[nodiscard]] A8Routes a4_prompt_dense_routes(const Config& config, const FastPathConfiguration& configuration) noexcept;
+
+// Whether the artifact's default route takes --a8-activations' routes: Qwen4-35B-A3B's Dense8 (Q8 dense projections,
+// NVFP4 W4A16 experts; owner, 2026-12-12: prompts +23-28 % for a KL from Qwen's FP8 model still below SGLang's,
+// plain decode level, drafted decode level but on prose prompts, whose acceptance fell). Every other artifact keeps
+// them opt-in.
+[[nodiscard]] bool a8_activations_by_default(const Config& config) noexcept;
+// The options a start runs with: options.a8_activations set where a8_activations_by_default (read from the stored
+// formats: a load plan's config) and no option sets the activations otherwise: --a16-activations (the 16-bit class),
+// --expert-a4-activations, and the reproducible, lossless and reference routes. True where it turned them on.
+bool resolve_a8_activations(const Config& config, EngineOptions& options) noexcept;
 
 } // namespace infernix::models::qwen4

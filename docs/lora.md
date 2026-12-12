@@ -178,7 +178,8 @@ How it is computed:
   PEFT rounds twice; the prompt calls, the attention input (q/k/v and the indexer), the control rows (`a`, `b`), and
   the FP8 and NVFP4 artifacts' projections keep PEFT's order above.
 - Dense8's prompt calls take that term **in the projection's epilogue, after its rounding**, at sites of rank up to
-  64, where the projection runs on `q8-dual-int8`'s two-limb route (the default prompt route) or, for the shared
+  64, where the projection runs on `q8-dual-int8`'s two-limb route (the 16-bit class's prompt route: Dense8's default
+  until 2026-12-12, `--a16-activations` since) or, for the shared
   expert's down from 2,048 columns, on the staging ring (a wider site's prompt calls run the projection and
   `lora_term_add`, measured faster there: the epilogue cost 2.0 % of prefill at rank 96 and 3.5 % at 128, and saved
   1.9 % at rank 32 and 0.6 % at 64): each output's FP32 sum is rounded to BF16, takes `fl32(c s)` and is rounded again,
@@ -186,9 +187,10 @@ How it is computed:
   rewrites `y`. The sites: the Gated DeltaNet input's q/k/v and z rows (inside its fused projection and convolution,
   which so keeps running under an adapter; on the plain projection when a loop checkpoint's nonzero input updates
   keep that composed), `out_proj` and `o_proj`, the shared expert's gate and up, and its down. The attention input
-  (a BF16 parent on Dense8's default route), the control rows, the down below 2,048 columns, the one-limb prompt route
-  (`--a8-activations`, `--expert-a4-activations`) and the FP8 and NVFP4 artifacts add the term after the projection
-  (`lora_term_add`).
+  (a BF16 parent on the 16-bit class), the control rows, the down below 2,048 columns, the one-limb prompt route
+  (`--a8-activations`, Dense8's default since 2026-12-12, and `--expert-a4-activations`) and the FP8 and NVFP4
+  artifacts add the term after the projection (`lora_term_add`). An adapter's prompt cost on Dense8's 8-bit default
+  has not been measured.
 - The projections are the kernels the model runs without an adapter. Where a fused producer would skip the BF16
   output a prompt call's term adds to and does not take the term itself, an adapted site runs composed instead: the
   Gated DeltaNet input's fused projection and convolution in decode (`gdn-conv-fused`) and on the one-limb prompt
@@ -222,8 +224,9 @@ Accuracy. A route's rounding moves the model's discrete choices (its routed expe
 sharpest attention keys), and an adapter changes which tokens sit near those choices, so the routes' distance from the
 exact model under an adapter is that of an ideal implementation, not smaller. On Dense8 over 1,500 tokens of WikiText
 (2026-12-09), with an adapter of every module on every layer that moves the lossless route by 0.35 nats a token, the
-reproducible route stays 0.107 nats a token from the lossless route (0.099 without the adapter) and the default route
-0.106 (0.099). Measured the same day with the fast routes' previous FP32 term, the lossless route's noise twin, an ideal
+reproducible route stays 0.107 nats a token from the lossless route (0.099 without the adapter) and the default route then (the 16-bit class)
+0.106 (0.099); Dense8's 8-bit default (2026-12-12, the same test) stays 0.123 (0.110), the adapter's effect
+correlating at 0.865 with the lossless route's. Measured on 2026-12-09 with the fast routes' previous FP32 term, the lossless route's noise twin, an ideal
 BF16 implementation off by at most one unit in the last place at each rounding
 ([lossless route §5](maintainer/lossless-route.md#5-the-noise-twin)), stays 0.106-0.114 from it with an adapter of
 layer 39's `k_proj` (0.100-0.104 without) where the reproducible route stayed 0.109, and one token of that window shows

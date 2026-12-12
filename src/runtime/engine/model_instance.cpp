@@ -1,4 +1,5 @@
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/instance_common.h"
 #include "artifact/ablate_sidecar.h"
 #include "artifact/reader.h"
 #include "artifact/formats.h"
@@ -43,10 +44,6 @@ namespace infernix::runtime {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-// The extra VRAM headroom of the one startup retry after the CUDA Graphs found no device memory
-// (NInfer 193675826's calibration retry, adapted): their allowance is measured at 2.2-4.1 MiB per
-// executable, and 1 GiB covers the largest graph set (~274 MiB) several times.
-constexpr std::size_t kGraphRetryHeadroomBytes = std::size_t{1} << 30;
 } // namespace
 
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
@@ -126,13 +123,10 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.max_context_auto) {
         if ((architecture != models::Architecture::Qwen3_5 && architecture != models::Architecture::Qwen4) ||
             offloaded_experts) {
-            throw std::invalid_argument(
-                "--max-context auto sizes one request to the whole KV cache, which offloaded experts share the VRAM "
-                "with (their expert cache would shrink to nothing): give --max-context N (infernix-serve --plan "
-                "reports the largest that fits)");
+            throw std::invalid_argument(kMaxContextAutoOffloaded);
         }
         if (options.purpose != EnginePurpose::Generation) {
-            throw std::invalid_argument("--max-context auto sizes a generation server: causal scoring takes N");
+            throw std::invalid_argument(kMaxContextAutoScoring);
         }
     }
     switch (options.kv_capacity.mode) {
@@ -159,7 +153,7 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+        throw std::invalid_argument(kMaxConcurrencyRange);
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
@@ -684,7 +678,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         throw std::invalid_argument("Engine purpose is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+        throw std::invalid_argument(kMaxConcurrencyRange);
     }
     if (options.decision_lanes >= options.max_concurrency) {
         throw std::invalid_argument(
@@ -1041,14 +1035,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         key  = model_key(models::Architecture::Qwen3_5, options, load, reader);
         kept = shelf->take_qwen3_5(*key);
     }
-    struct GiveBack {
-        const std::shared_ptr<ModelShelf>& shelf;
-        std::optional<ModelKey>& key;
-        std::unique_ptr<models::qwen3_5::Model>& model;
-        ~GiveBack() {
-            if (model && shelf && key) { shelf->keep(*key, std::move(model)); }
-        }
-    } give_back{shelf, key, kept};
+    const ShelfGiveBack<models::qwen3_5::Model> give_back{shelf, key, kept};
     if (kept) { models::qwen3_5::adopt_options(*kept, load); }
     const bool reused = kept != nullptr;
     auto plan     = models::qwen3_5::plan_load(reader, load);
@@ -1109,19 +1096,18 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     const bool prefix_auto = options.context_cache.enabled && !options.context_cache.host_capacity_bytes;
     // With --ram-resize auto an automatic tier may grow later, into RAM other programs free.
     options.context_cache.host_growth_capacity_bytes.reset();
-    const auto set_growth = [&](const HostMemorySnapshot& snapshot, const expert_offload::HostMemoryDemand& demand) {
-        if (!options.ram_resize) { return; }
-        const std::uint64_t startup = *options.context_cache.host_capacity_bytes;
-        const std::uint64_t growth  = auto_host_context_ceiling_bytes(snapshot, demand, startup);
-        if (growth > startup) { options.context_cache.host_growth_capacity_bytes = growth; }
+    const auto size_tier = [&](const HostMemorySnapshot& snapshot, const expert_offload::HostMemoryDemand& demand) {
+        const HostTierSize tier                   = auto_host_tier(options, snapshot, demand, !plan_only);
+        options.context_cache.host_capacity_bytes = tier.bytes;
+        if (tier.ceiling != 0) { options.context_cache.host_growth_capacity_bytes = tier.ceiling; }
     };
     if (plan.offloaded_experts()) {
         const auto vram   = open_vram_budget_source(device.device, options.vram_past_budget);
         auto demand = expert_ram_demand(
-            options, {.expert_banks = plan.pinned_expert_bytes(), .other_pinned = plan.pinned_other_bytes()},
+            options,
+            {.expert_banks = plan.pinned_expert_bytes(), .other_pinned = plan.pinned_other_bytes(), .experts_in_ram = true},
             options.context_cache.enabled ? options.context_cache.host_capacity_bytes.value_or(0U) : 0U,
             vram->query());
-        demand.pageable = frontend_cache_bytes(options);
         // --expert-ram-layout exclusive (design §11.3; the 122B's default is full): RAM keeps only the experts the
         // frames do not, and shadows for what VRAM gives back without a promotion. The Program's engine sizes it once
         // its frames are known (ExpertOffload::plan_exclusive), so the banks load as the SSD tier's with the ledger's
@@ -1131,9 +1117,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         const HostMemorySnapshot snapshot = host_memory_snapshot();
         if (prefix_auto) {
             // After the experts, as Qwen3.8-Flash-Next: the ledger places them first.
-            options.context_cache.host_capacity_bytes =
-                auto_host_context_bytes(expert_offload::plan_host_memory(snapshot, demand));
-            set_growth(snapshot, demand);
+            size_tier(snapshot, demand);
             demand.prefix_cache = *options.context_cache.host_capacity_bytes;
         }
         if (plan_only) {
@@ -1169,15 +1153,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             // The weights sit in VRAM: the tier takes the RAM beside the model's pinned weights, the Program's later
             // pins and the frontend's caches, down to --ram-free-mib, within what the process may still page-lock.
             const auto vram = open_vram_budget_source(device.device, options.vram_past_budget);
-            auto demand =
-                expert_ram_demand(options, {.expert_banks = 0, .other_pinned = placement.pinned_capacity_bytes + tail_mirror},
-                                  0U, vram->query());
-            demand.full_margin = 0; // no experts to keep in RAM
-            demand.pageable    = frontend_cache_bytes(options);
-            const HostMemorySnapshot snapshot = host_memory_snapshot();
-            options.context_cache.host_capacity_bytes =
-                auto_host_context_bytes(expert_offload::plan_host_memory(snapshot, demand));
-            set_growth(snapshot, demand);
+            const auto demand = expert_ram_demand(
+                options, {.other_pinned = placement.pinned_capacity_bytes + tail_mirror}, 0U, vram->query());
+            size_tier(host_memory_snapshot(), demand);
             // The tier page-locks RAM down to the reserve, so the process's own pageable memory (its heap, the
             // driver's pages, the kernel images) is what Windows would trim first under pressure: the growth the
             // plan counted stays resident, as beside offloaded experts.
@@ -1324,24 +1302,14 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     std::unique_ptr<models::qwen3_5::Model> model;
     if (reused) {
         model = std::move(kept);
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Debug,
-                           "weights kept on the EngineHost by an earlier Engine (%.1f GiB), not read again",
-                           static_cast<double>(model->storage_stats().device_capacity_bytes +
-                                               model->draft_artifact_device_bytes()) /
-                               (1024.0 * 1024.0 * 1024.0));
+        report_weights_reused(options, "",
+                              model->storage_stats().device_capacity_bytes + model->draft_artifact_device_bytes());
     } else {
         model = plan_only ? models::qwen3_5::plan_model(std::move(plan))
                           : models::qwen3_5::materialize_model(std::move(plan), device, &options.startup_observer);
     }
-    struct GiveBackLoaded { // a keepable Model goes to the shelf too if the start fails from here
-        const std::shared_ptr<ModelShelf>& shelf;
-        std::optional<ModelKey>& key;
-        std::unique_ptr<models::qwen3_5::Model>& model;
-        bool keepable;
-        ~GiveBackLoaded() {
-            if (model && keepable) { shelf->keep(*key, std::move(model)); }
-        }
-    } give_back_loaded{shelf, key, model, keepable};
+    // A keepable Model goes to the shelf too if the start fails from here.
+    const ShelfGiveBack<models::qwen3_5::Model> give_back_loaded{shelf, key, model, keepable};
     device.synchronize();
     if (kernel_images) { report_kernel_images(options, kernel_images->finish()); }
     if (spill) {
@@ -1403,13 +1371,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                            static_cast<unsigned long long>((instance->parameters.lora_bytes() + (1U << 20) - 1) >> 20));
     }
     // --ablate: the cut applied, and a warning when the sidecar was fitted on another artifact.
-    if (const auto* ablate = instance->model->ablate()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "ablation sidecar %s: %s",
-                           ablate->path.string().c_str(), ablate->describe().c_str());
-        if (const std::string warning = ablate->artifact_mismatch(instance->model->info().artifact_id); !warning.empty()) {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s", warning.c_str());
-        }
-    }
+    report_ablate_sidecar(options, instance->model->ablate(), instance->model->info().artifact_id);
     if (spill) {
         const std::uint64_t screen = instance->parameters.draft_screen.bytes;
         const std::uint64_t lora   = instance->parameters.allocated_adapter_bytes();
@@ -1656,7 +1618,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             EnginePlan probe;
             plan_qwen3_5_context(probe, options, instance->parameters, device, offload, free_bytes, headroom);
             if (!probe.max_context) {
-                throw std::runtime_error("--max-context auto: no context fits beside the weights in the free VRAM");
+                throw std::runtime_error(kMaxContextNoFit);
             }
             if (*probe.max_context != options.max_context) {
                 options.max_context = *probe.max_context;
@@ -1841,57 +1803,33 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             throw std::invalid_argument("--dynamic-ablation on: the tokenizer does not hold the Qwen chat template's "
                                         "<|im_start|>, user, <|im_end|> and <tool_response> as one token each");
         }
+        // The Program's start refused a sidecar without a gate (planning/startup.cpp).
+        const auto* ablate = instance->model->ablate();
+        if (options.dynamic_ablation && options.purpose == EnginePurpose::Generation && ablate != nullptr &&
+            ablate->sidecar.gate) {
+            report_ablation_gate(options, *ablate->sidecar.gate);
+        }
     }
     LoadSummary::PrefixCacheRestore restore;
     if (options.context_cache.enabled) {
         instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
         // A request waiting for a sibling's snapshot stays in the FIFO, so the predicted wait
         // is kept well inside its queue timeout.
-        instance->program->set_hybrid_coalesce_wait_limit(
-            static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
+        instance->program->set_hybrid_coalesce_wait_limit(prefix_coalesce_wait_seconds(options));
         const std::filesystem::path& file = options.context_cache.hybrid.persistent_file;
-        // A prefix cache file no longer used leaves its kept SSD file behind, which nothing removes: the start names
-        // each (another running server's is among them, so none is deleted).
         if (!file.empty() && options.context_cache.ssd_capacity_bytes != 0) {
-            for (const runtime::prefix_cache::KeptSsdFile& other : runtime::prefix_cache::other_kept_ssd_files(
-                     options.context_cache.ssd_directory,
-                     runtime::prefix_cache::kept_ssd_file(options.context_cache.ssd_directory, file))) {
-                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                                   "SSD prefix cache: %s (%llu MiB) is not used by this server",
-                                   other.path.string().c_str(), static_cast<unsigned long long>(other.bytes >> 20));
-            }
+            report_unused_kept_ssd_files(options, options.context_cache.ssd_directory,
+                                         runtime::prefix_cache::kept_ssd_file(options.context_cache.ssd_directory, file));
         }
         if (!file.empty()) {
             // A DSpine drafter's ring rides in every snapshot: it belongs to that drafter artifact.
             std::string cache_signature = signature;
-            if (const auto& draft = instance->model->info().draft_artifact_id) {
-                cache_signature += ";draft=";
-                for (const std::byte byte : *draft) {
-                    constexpr char kHex[] = "0123456789abcdef";
-                    cache_signature += kHex[std::to_integer<unsigned>(byte) >> 4U];
-                    cache_signature += kHex[std::to_integer<unsigned>(byte) & 15U];
-                }
-            }
+            append_draft_signature(cache_signature, instance->model->info().draft_artifact_id);
             const runtime::prefix_cache::PersistResult loaded =
                 instance->program->attach_hybrid_cache_file(
                     file, hybrid_cache_fingerprint(options, cache_signature, device.props),
                     options.startup_observer);
-            restore = LoadSummary::PrefixCacheRestore{
-                .attempted           = true,
-                .restored            = loaded.ok,
-                .message             = loaded.message,
-                .blocks              = loaded.blocks,
-                .snapshots           = loaded.snapshots,
-                .bytes               = loaded.bytes,
-                .seconds             = loaded.seconds,
-                .saved_blocks        = loaded.saved_blocks,
-                .saved_snapshots     = loaded.saved_snapshots,
-                .required_host_bytes = loaded.required_host_bytes,
-                .host_bytes          = loaded.host_bytes,
-                .ssd_blocks          = loaded.ssd_blocks,
-                .ssd_snapshots       = loaded.ssd_snapshots,
-                .ssd_message         = loaded.ssd_message,
-            };
+            restore = restore_summary(loaded);
         }
     }
     device.synchronize();
@@ -1948,26 +1886,16 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         summary.prefill_chunk       = planned_prefill_chunk;
         if (fast.selected(FastPath::IdleWidePrefill)) { summary.idle_prefill_width = planned_idle_width; }
     }
-    summary.load_seconds         = std::chrono::duration<double>(Clock::now() - start).count();
-    // A start that took a kept Model read and uploaded nothing.
-    summary.weights_reused       = reused;
-    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds;
-    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes;
-    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes;
-    summary.peak_staging_bytes   = reused ? 0U : stats.peak_staging_bytes;
-    summary.device_object_count  = stats.device_object_count;
-    summary.host_object_count    = stats.host_object_count;
+    fill_load_stats(summary, stats, reused, start);
     summary.context_cost         = std::move(context_cost.summary);
     summary.prefix_cache         = std::move(restore);
 
     // Model metadata for /v1/models. The architecture owns the dimension facts; the Engine adds the
     // registered identity and the artifact-measured element and payload totals. The effective
     // context ceiling is a property of this instance, so it is not part of the model facts.
-    ModelMetadata metadata;
-    metadata.model_id       = instance->model->info().name;
-    metadata.vocab_size     = instance->model->config().text.vocab_size;
-    metadata.embedding_size = instance->model->config().text.hidden_size;
-    metadata.native_context = instance->model->config().text.max_position_embeddings;
+    ModelMetadata metadata = base_metadata(instance->model->info().name, instance->model->config().text.vocab_size,
+                                           instance->model->config().text.hidden_size,
+                                           instance->model->config().text.max_position_embeddings);
     // Total logical elements and encoded payload bytes over the artifact's distinct weight parents.
     // Several logical weights (tied embeddings, packed projections) can share one encoded parent,
     // so count each parent once. ftype is the format covering the most weights (a single

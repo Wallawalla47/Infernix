@@ -46,6 +46,10 @@ expert_offload::HostMemoryDemand expert_ram_demand(const EngineOptions& options,
     // The prefix cache pins its whole Host tier at startup, beside the experts.
     demand.prefix_cache = prefix_cache_bytes;
     demand.load_staging = kLoadStagingBytes;
+    // The frontend's caches grow after planning, in pageable RAM.
+    demand.pageable = frontend_cache_bytes(options);
+    // Full mode needs its margin beyond the banks only where RAM keeps the routed experts.
+    if (!pinned.experts_in_ram) { demand.full_margin = 0; }
     // A start has read the kernel images into RAM before planning (load_kernel_images); Engine::plan has not, and
     // counts them as the process's growth.
     demand.process_growth = expert_offload::kLedgerGiB + ops::kernel_images_pending_bytes();
@@ -55,6 +59,43 @@ expert_offload::HostMemoryDemand expert_ram_demand(const EngineOptions& options,
     demand.pin_room       = expert_offload::pin_room(vram);
     demand.expert_pin_cap = options.expert_pin_bytes;
     return demand;
+}
+
+HostTierSize auto_host_tier(const EngineOptions& options, const HostMemorySnapshot& snapshot,
+                            const expert_offload::HostMemoryDemand& demand, bool report) {
+    const expert_offload::HostMemoryLedger ledger = expert_offload::plan_host_memory(snapshot, demand);
+    HostTierSize out;
+    out.bytes = auto_host_context_bytes(ledger);
+    if (options.ram_resize) {
+        const std::uint64_t ceiling = auto_host_context_ceiling_bytes(snapshot, demand, out.bytes);
+        if (ceiling > out.bytes) { out.ceiling = ceiling; }
+    }
+    if (!report) { return out; }
+    // Which bound set it: the RAM left beyond the reserve and the plan, the commit left, or the page-lock room.
+    constexpr double kGiB                   = 1024.0 * 1024.0 * 1024.0;
+    const std::uint64_t used                = demand.reserve + ledger.planned + ledger.expert_ram;
+    const std::uint64_t physical            = ledger_left_bytes(ledger);
+    const std::uint64_t commit              = snapshot.available_commit > used ? snapshot.available_commit - used : 0U;
+    const std::optional<std::uint64_t> pins = ledger_pin_left_bytes(ledger);
+    const char* bound = pins && *pins <= std::min(physical, commit) ? "the room Windows lets the GPU page-lock"
+                        : commit < physical                         ? "the commit limit (the page file)"
+                                                                    : "the RAM available beyond --ram-free-mib";
+    char ceiling[96] = "";
+    if (out.ceiling != 0) {
+        std::snprintf(ceiling, sizeof(ceiling), "; up to %.1f GiB as RAM frees", static_cast<double>(out.ceiling) / kGiB);
+    }
+    char room[48] = "unlimited";
+    if (pins) { std::snprintf(room, sizeof(room), "%.1f GiB left", static_cast<double>(*pins) / kGiB); }
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "Host tier auto: %.1f GiB, set by %s (RAM %.1f of %.1f GiB available, reserve %.1f, the plan %.1f; "
+                  "commit left %.1f GiB; page-lock room %s)%s",
+                  static_cast<double>(out.bytes) / kGiB, bound, static_cast<double>(snapshot.available_physical) / kGiB,
+                  static_cast<double>(snapshot.total_physical) / kGiB, static_cast<double>(demand.reserve) / kGiB,
+                  static_cast<double>(ledger.planned) / kGiB, static_cast<double>(commit) / kGiB, room, ceiling);
+    report_engine(options, DiagnosticLevel::Info, line);
+    report_engine(options, DiagnosticLevel::Debug, ledger.describe());
+    return out;
 }
 
 std::uint64_t ledger_left_bytes(const expert_offload::HostMemoryLedger& ledger) noexcept {

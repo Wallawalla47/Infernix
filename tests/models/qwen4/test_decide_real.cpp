@@ -5,7 +5,8 @@
 //   readout      A prompt's readout names its greedy first token and 15 others: the top token is the
 //                one generated, no named token outscores it, and a resumed prompt reads what its cold
 //                run reads (within rounding: their prefill calls differ; with expert-a4-residual or its
-//                narrow form alone, whose expert arithmetic depends on an expert's column count, or
+//                narrow form alone or --a8-activations' two A4 terms (Qwen4-35B-A3B Dense8's default), whose expert
+//                arithmetic depends on an expert's column count, or
 //                ggml-bf16-prefill, whose arithmetic depends on how the calls are cut and walked, within
 //                those paths' measured drift, which can reorder near-tied top candidates). With
 //                INFERNIX_DECIDE_DUMP=DIR the prompt ids and readout are written there for the FP64
@@ -183,8 +184,11 @@ int readout(infernix::Engine& engine, bool dump, std::size_t suffix) {
     // same bound.
     const bool narrow_terms = has("expert-a4-residual-decode");
     const bool wide_terms   = has("expert-a4-residual") || has("expert-a4-residual-3") || has("expert-a4-residual-3h2");
+    // --a8-activations' routes are no fast path: Qwen4-35B-A3B Dense8's default takes them (since 2026-12-12; this test
+    // asks for them nowhere else), whose prompt experts take expert-a4-residual's two A4 terms past eight columns.
     const bool width_arithmetic = narrow_terms != wide_terms || has("expert-a4-residual-3") ||
-                                  has("expert-a4-residual-3h2") || has("ggml-bf16-prefill");
+                                  has("expert-a4-residual-3h2") || has("ggml-bf16-prefill") ||
+                                  engine.options().a8_activations;
     const bool same_top = a.readout && b.readout && a.readout->top_token == b.readout->top_token;
     if (width_arithmetic) {
         constexpr double kWidthDrift = 0.75; // the largest drift measured (0.53 nats), with room
@@ -195,7 +199,8 @@ int readout(infernix::Engine& engine, bool dump, std::size_t suffix) {
         failures += check(worst <= kWidthDrift && top_gap <= kWidthDrift,
                           "readout: resumed reads cold's named and top log-probabilities within " +
                               std::to_string(kWidthDrift) + " nats (a width-dependent path: expert-a4-residual or "
-                              "its narrow form alone, or ggml-bf16-prefill; worst " + std::to_string(worst) +
+                              "its narrow form alone, --a8-activations' A4 terms, or ggml-bf16-prefill; worst " +
+                              std::to_string(worst) +
                               ", top gap " + std::to_string(top_gap) + (same_top ? "" : ", the top token flipped") +
                               ")");
     } else {
