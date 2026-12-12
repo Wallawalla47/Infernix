@@ -136,22 +136,35 @@ std::uint64_t set_current_thread_cpus(std::uint64_t cpus) noexcept {
 #endif
 }
 
+namespace {
+
+// The logical CPUs of the cores of the lowest (`slowest`) or highest efficiency class; 0 on a CPU of one class.
+std::uint64_t class_cpus(bool slowest) {
+    const std::vector<PhysicalCore> cores = physical_cores();
+    if (cores.empty()) { return 0; }
+    std::uint8_t lowest = 255, highest = 0;
+    for (const PhysicalCore& core : cores) {
+        lowest  = std::min(lowest, core.efficiency);
+        highest = std::max(highest, core.efficiency);
+    }
+    std::uint64_t mask = 0;
+    if (lowest != highest) {
+        const std::uint8_t wanted = slowest ? lowest : highest;
+        for (const PhysicalCore& core : cores) { mask |= core.efficiency == wanted ? core.cpus : 0; }
+    }
+    return mask;
+}
+
+} // namespace
+
 std::uint64_t slow_core_cpus() {
-    static const std::uint64_t slow = [] {
-        const std::vector<PhysicalCore> cores = physical_cores();
-        if (cores.empty()) { return std::uint64_t{0}; }
-        std::uint8_t lowest = 255, highest = 0;
-        for (const PhysicalCore& core : cores) {
-            lowest  = std::min(lowest, core.efficiency);
-            highest = std::max(highest, core.efficiency);
-        }
-        std::uint64_t mask = 0;
-        if (lowest != highest) {
-            for (const PhysicalCore& core : cores) { mask |= core.efficiency == lowest ? core.cpus : 0; }
-        }
-        return mask;
-    }();
+    static const std::uint64_t slow = class_cpus(true);
     return slow;
+}
+
+std::uint64_t fast_core_cpus() {
+    static const std::uint64_t fast = class_cpus(false);
+    return fast;
 }
 
 } // namespace infernix

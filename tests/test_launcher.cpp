@@ -536,7 +536,7 @@ void test_library() {
             check(supports_option(q35_model, "--expert-a4-activations"),
                   "the 35B offers its checkpoint's W4A4 experts as an opt-in");
             check(supports_option(q35_model, "--a16-activations"),
-                  "the NVFP4 35B offers --a16-activations (its prompt experts run three A4 terms by default)");
+                  "the NVFP4 35B offers --a16-activations (the 16-bit-class prompt routes; Dense8 takes 8-bit ones by default)");
             Args saved_a16 = q35_args;
             saved_a16.emplace_back("--a16-activations");
             const std::vector<std::string> a16_removed = strip_unsupported_options(saved_a16, q35_model);
@@ -544,7 +544,7 @@ void test_library() {
                       std::find(a16_removed.begin(), a16_removed.end(), "--a16-activations") == a16_removed.end(),
                   "a saved --a16-activations reaches the NVFP4 35B's launch");
             check(supports_option(q35_model, "--a8-activations"),
-                  "the Dense8 35B offers --a8-activations (its two-term prompt experts and one-limb Q8 dense)");
+                  "the Dense8 35B offers --a8-activations (its default: two-term prompt experts and one-limb Q8 dense)");
             ScannedModel bitexact = q35_model;
             bitexact.name      = "Qwen4-35B-A3B-NVFP4-Infernix";
             bitexact.file_name = "q35-bitexact.infernix";

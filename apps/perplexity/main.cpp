@@ -690,7 +690,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"reference", options.reference},
           {"expert_a4_activations", options.expert_a4_activations},
           {"expert_a16_activations", options.expert_a16_activations},
-          {"a8_activations", options.a8_activations},
+          {"a8_activations", engine.options().a8_activations}, // resolved: Qwen4-35B-A3B Dense8 takes it by default
           {"lora_adapter", load.lora_adapter.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.lora_adapter)},
           {"loop_adapter", load.loop_adapter.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.loop_adapter)},
           {"ablate_sidecar",

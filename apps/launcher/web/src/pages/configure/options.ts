@@ -1041,8 +1041,8 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--a8-activations",
       label: "8-bit activations (approximate)",
-      help: "Runs projections and experts on 8-bit activations where that measured faster (which ones depends on the model). Changes the output slightly. Refused where the artifact has no such route, and with the reproducible and lossless routes. Off by default.",
-      usage: "Mainly for GGUF imports, where it is faster. On NVIDIA's W4A4 Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower; on the NVFP4 27Bs it is for precision comparisons, not speed.",
+      help: "Runs projections and experts on 8-bit activations where that measured faster (which ones depends on the model). Changes the output slightly. Refused where the artifact has no such route, and with the reproducible and lossless routes. Off by default, except on Qwen4-35B-A3B Dense8, whose default route already takes it.",
+      usage: "Mainly for GGUF imports, where it is faster. On NVIDIA's W4A4 Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower; on the NVFP4 27Bs it is for precision comparisons, not speed. Qwen4-35B-A3B Dense8 reads prompts 23-28 % faster with it (its default; the 16-bit activations switch turns it off).",
     },
     {
       kind: "switch",
@@ -1062,7 +1062,7 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--a16-activations",
       label: "16-bit activations",
-      help: "Runs 16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts on Flash-Next (Dense8, recipe A, NVFP4-QAD), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, Inkling 2's prompt experts (three A4 terms on its NVFP4 layers by default; its decode runs 16-bit by default) and Qwen4-35B-A3B's NVFP4 prompt experts (three A4 terms by default). Changes the output. Off by default.",
+      help: "Runs 16-bit activations where the checkpoint specifies fewer bits: NVIDIA's W4A4 experts on Flash-Next (Dense8, recipe A, NVFP4-QAD), the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B, Inkling 2's prompt experts (three A4 terms on its NVFP4 layers by default; its decode runs 16-bit by default). On Qwen4-35B-A3B Dense8 it keeps 16-bit-class prompts in place of the default 8-bit ones: three 4-bit terms for the prompt experts, whose error matches 16-bit activations at less time (the bit-exact artifact's default already). Changes the output. Off by default.",
       usage: "The default follows the checkpoint and is recommended. Use this for precision comparisons: the default reads long prompts faster (Qwen3.8-Flash-Next Dense8, 128K tokens: 12.2 s against 16.7 s).",
     },
     {
