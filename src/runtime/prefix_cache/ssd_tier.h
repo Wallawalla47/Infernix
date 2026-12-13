@@ -255,4 +255,10 @@ private:
     std::function<void()> waker_;
 };
 
+namespace testing {
+// The next `count` posts to any SSD tier's codec workers throw std::bad_alloc, as a full heap would: an encode not
+// posted writes the image raw, a zeroing not posted leaves the landing to fill the slabs.
+void refuse_ssd_codec_posts(std::uint32_t count) noexcept;
+} // namespace testing
+
 } // namespace infernix::runtime::prefix_cache

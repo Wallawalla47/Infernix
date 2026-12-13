@@ -521,6 +521,66 @@ void test_packed_tier(const std::filesystem::path& directory) {
     index.check_invariants();
 }
 
+// QW-02: the codec's posts refused (testing::refuse_ssd_codec_posts). A packed image whose encode cannot be posted is
+// written raw (one SSD slab more, nothing lost), and a promotion whose slab zeroing cannot be posted lands with the
+// landing filling them: both images read back as their bytes, and the index stays consistent.
+void test_refused_codec_posts(const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory);
+    Backend backend;
+    PrefixCacheIndex index(config(9), backend);
+    SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, 0, true);
+    std::vector<std::vector<std::byte>> images;
+    std::vector<Conversation> conversations;
+    for (std::uint32_t seed = 1; seed <= 2; ++seed) {
+        conversations.push_back(publish(index, backend, 140 + seed, 2 + seed));
+        const SnapshotView view = index.snapshot(conversations.back().endpoint);
+        std::vector<std::byte> copy;
+        for (std::size_t k = 0; k < view.host_slabs.size(); ++k) {
+            fill_state(backend.slab(view.host_slabs[k]), kSlabBytes, 300U * seed + static_cast<std::uint32_t>(k));
+            copy.insert(copy.end(), backend.slab(view.host_slabs[k]), backend.slab(view.host_slabs[k]) + kSlabBytes);
+        }
+        images.push_back(std::move(copy));
+        infernix::runtime::prefix_cache::testing::refuse_ssd_codec_posts(seed == 1 ? 1 : 0); // the first encode only
+        (void)tier.poll(index);
+        settle(tier, index);
+    }
+    infernix::runtime::prefix_cache::testing::refuse_ssd_codec_posts(0);
+    std::vector<HostImageReservation> reservations;
+    for (;;) {
+        (void)tier.poll(index);
+        settle(tier, index);
+        auto image = index.reserve_host_image(false, kAny);
+        if (!image) { break; }
+        for (const std::uint32_t slab : image->slabs) { std::memset(backend.slab(slab), 0, kSlabBytes); }
+        reservations.push_back(std::move(*image));
+    }
+    require(tier.counters().image_writes == 2 && tier.counters().packed_images == 1,
+            "the image whose encode was refused was written raw, the other packed (" +
+                std::to_string(tier.counters().packed_images) + " packed)");
+    for (HostImageReservation& reservation : reservations) { index.release_host_image(std::move(reservation)); }
+    for (std::size_t c = 0; c < conversations.size(); ++c) {
+        // Every post of the promotion refused: its slab zeroing (where the image leaves slabs out) and its decode.
+        infernix::runtime::prefix_cache::testing::refuse_ssd_codec_posts(8);
+        const SsdTier::Promotion started = tier.promote(index, conversations[c].endpoint);
+        infernix::runtime::prefix_cache::testing::refuse_ssd_codec_posts(0);
+        if (started == SsdTier::Promotion::Pending) {
+            settle(tier, index);
+            require(tier.promote(index, conversations[c].endpoint) == SsdTier::Promotion::Ready,
+                    "a promotion whose codec posts were refused lands");
+        } else {
+            require(started == SsdTier::Promotion::Ready, "a promotion with its posts refused starts or lands");
+        }
+        const SnapshotView view = index.snapshot(conversations[c].endpoint);
+        for (std::size_t k = 0; k < view.host_slabs.size(); ++k) {
+            require(std::memcmp(backend.slab(view.host_slabs[k]), images[c].data() + k * kSlabBytes, kSlabBytes) == 0,
+                    "an image read back with its codec posts refused holds its bytes");
+        }
+        index.check_invariants();
+    }
+    tier.drain(index);
+    index.check_invariants();
+}
+
 // The write budget (--ssd-context-gib-per-hour): an hour's bytes, refilled over the hour and kept across
 // restarts; everything is written while it is at least half full, then only the most valuable share
 // (2 x fill, by bytes) of the recent candidates, and nothing larger than what is left.
@@ -1063,6 +1123,7 @@ int main() {
         test_codec();
         if (const char* dump = std::getenv("INFERNIX_TEST_CODEC_DUMP"); dump != nullptr && *dump != '\0') { bench_codec(dump); }
         test_packed_tier(directory / "packed");
+        test_refused_codec_posts(directory / "refused-codec");
         test_packed_partial(directory / "partial");
         test_kept_restart(directory / "kept");
         test_room_wait(directory / "room");

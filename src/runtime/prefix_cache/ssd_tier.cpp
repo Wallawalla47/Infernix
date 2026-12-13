@@ -3,6 +3,7 @@
 #include "runtime/prefix_cache/fp32_row_codec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -36,7 +37,11 @@ constexpr std::chrono::seconds kBudgetSaveInterval{60};
 // Staging buffers kept for reuse (a fresh one costs its first-touch page faults on the read path).
 constexpr std::size_t kSpareStaging = 1;
 
+std::atomic<std::uint32_t> g_refused_codec_posts{0}; // testing::refuse_ssd_codec_posts
+
 } // namespace
+
+void testing::refuse_ssd_codec_posts(std::uint32_t count) noexcept { g_refused_codec_posts.store(count); }
 
 // The codec's worker threads: a FIFO of tasks, and a wait for all of them.
 class SsdTier::Workers {
@@ -59,6 +64,9 @@ public:
 
     [[nodiscard]] unsigned count() const noexcept { return static_cast<unsigned>(threads_.size()); }
     void post(std::function<void()> task) {
+        for (std::uint32_t left = g_refused_codec_posts.load(); left != 0;) {
+            if (g_refused_codec_posts.compare_exchange_weak(left, left - 1)) { throw std::bad_alloc(); }
+        }
         {
             std::lock_guard lock(mutex_);
             tasks_.push_back(std::move(task));
