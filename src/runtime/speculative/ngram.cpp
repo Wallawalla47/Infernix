@@ -214,6 +214,15 @@ struct Session {
     }
 };
 
+// Runs `undo` when the scope ends unless disarmed.
+template <typename Undo> struct Rollback {
+    Undo undo;
+    bool armed = true;
+    ~Rollback() {
+        if (armed) { undo(); }
+    }
+};
+
 auto weakest(std::vector<Entry>& entries) {
     return std::min_element(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         if (a.kind != b.kind) { return a.kind < b.kind; }
@@ -414,6 +423,15 @@ struct NgramArchive::Impl {
         return true;
     }
 
+    // Removes a session as clear() does: its views and requests are revoked (the epoch) and its entries released.
+    void drop(const std::shared_ptr<Session>& session) noexcept {
+        const auto it = std::find(sessions.begin(), sessions.end(), session);
+        if (it == sessions.end()) { return; }
+        ++session->epoch;
+        session->entries.clear();
+        sessions.erase(it);
+    }
+
     std::shared_ptr<Session> create(std::string_view key) {
         if (sessions.size() == limits.sessions) {
             auto victim = sessions.end();
@@ -532,13 +550,26 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
     }
     try {
         auto session = impl_->find(key);
+        // Inheritance commits at publication (RX-37): a session no request has published (a fork that failed or was
+        // dropped before its publication, or a plain bind dropped the same way) holds nothing committed, so it is
+        // removed here, on the worker, and the key binds as new; its inherited references never outlive the fork.
+        if (session && !session->active && session->generation == 0) {
+            impl_->drop(session);
+            session.reset();
+        }
         if (session && (session->active || !parent.empty())) { return {}; }
         auto ancestor = impl_->find(parent);
         if (!parent.empty() && (!ancestor || ancestor->generation != parent_generation)) {
             return {};
         }
-        if (!session) { session = impl_->create(key); }
+        const bool created = !session;
+        if (created) { session = impl_->create(key); }
         if (!session) { return {}; }
+        // A session this call created leaves again unless the call returns its request: a failed bind (a refusal or
+        // an allocation) leaves the key as it found it, so the same fork can be retried.
+        Rollback undo{[&]() noexcept {
+            if (created) { impl_->drop(session); }
+        }};
         if (ancestor) {
             // A fixed copy of references is sufficient: sources themselves are immutable.
             const auto temporary_bytes =
@@ -576,6 +607,7 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
         if (!view_charge) { return {}; }
         request->impl_->snapshot = std::shared_ptr<const NgramSnapshot>(new NgramSnapshot(
             std::make_unique<NgramSnapshot::Impl>(std::move(*view_charge), session)));
+        undo.armed = false;
         return request;
     } catch (const std::bad_alloc&) { return {}; }
 }

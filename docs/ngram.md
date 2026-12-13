@@ -282,7 +282,9 @@ correctly.
 its old views/cursors. Restarting the Engine clears all archives. A new identity starts
 empty. Explicit-header clients can fork the parent's latest completed generation using
 `X-Infernix-Draft-Parent` and `X-Infernix-Draft-Generation`; a missing/stale parent or an
-already existing destination does not merge histories. Native client forks receive
+already existing destination does not merge histories. A fork commits its inheritance when its
+request publishes: a fork that fails or is cancelled before that leaves no destination behind, so
+the client can retry it. Native client forks receive
 their own identity; inheritance is not guessed from similar prompts. Deleting a stored
 Responses object is separate from clearing a draft session.
 Generation numbers are opaque, Engine-lifetime identifiers, not per-session turn

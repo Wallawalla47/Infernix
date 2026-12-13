@@ -83,7 +83,9 @@ public:
     NgramArchive& operator=(const NgramArchive&) = delete;
 
     // Unknown parents, stale generations and exhausted capacity fall back to no
-    // archive. Fork inheritance is explicit; an existing destination is never merged.
+    // archive. Fork inheritance is explicit; an existing destination is never merged. Inheritance
+    // commits at publication: a destination no request has published yet (a failed or dropped
+    // fork) holds nothing, so the same fork can be retried.
     [[nodiscard]] std::unique_ptr<Request> begin(std::string_view key,
                                                  std::span<const NgramSourceView> input,
                                                  std::span<const TokenId> boundaries = {},
