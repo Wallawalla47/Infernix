@@ -388,6 +388,11 @@ std::optional<float> CudaEventTimer::try_elapsed_ms() const {
     return elapsed_ms();
 }
 
+float CudaEventTimer::settled_elapsed_ms() const {
+    CUDA_CHECK(cudaEventSynchronize(stop_));
+    return elapsed_ms();
+}
+
 float CudaEventTimer::stop_ms() {
     record_stop();
     CUDA_CHECK(cudaEventSynchronize(stop_));

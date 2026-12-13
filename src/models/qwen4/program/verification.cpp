@@ -393,7 +393,7 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending, std::span<cons
     for (std::int32_t row = 0; row < batch; ++row) {
         const auto& d = decisions[static_cast<std::size_t>(row)];
         if (d.cancelled || d.failed) {
-            out.rows[row].timings = timings(lanes_[ContractAccess::lane(rows[row])]);
+            out.rows[row].timings = final_timings(lanes_[ContractAccess::lane(rows[row])]);
             release(ContractAccess::lane(rows[row]));
         }
     }

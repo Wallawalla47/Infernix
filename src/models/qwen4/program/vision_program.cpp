@@ -244,7 +244,8 @@ void ProgramImpl::vision_release(Lane& lane) noexcept {
         // Compute is ordered after every upload into the window before its memory goes back.
         if (v.stream) { v.stream->finish(s); }
         // Release follows the last prefill call's enqueue, so the tower's stop may still be in
-        // flight: its time is read once it has completed (vision_seconds_of), never waited for.
+        // flight: its time is read once it has completed (vision_seconds_of) and waited for when the
+        // request ends or pauses (settled_vision_seconds), never here.
         if (v.encoded && v.timer) {
             if (const auto ms = v.timer->try_elapsed_ms()) {
                 lane.vision_seconds = *ms * 1e-3;

@@ -9,7 +9,7 @@ void ProgramImpl::save_request(const Lane& lane, ResumeStateImpl& r) const {
     r.prefill_ns              = lane.prefill_ns;
     r.decode_ns               = lane.decode_ns;
     r.decode_share_ns         = lane.decode_share_ns;
-    r.vision_seconds          = vision_seconds_of(lane);
+    r.vision_seconds          = settled_vision_seconds(lane);
     r.speculative             = lane.speculative;
     r.mtp_accept              = lane.mtp_accept;
     r.mtp_policy_rounds       = lane.mtp_policy_rounds;

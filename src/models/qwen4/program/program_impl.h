@@ -595,7 +595,8 @@ public:
         std::unique_ptr<LaneVision> vision; // the encode window and handoff of a media prompt
         double vision_seconds = 0;          // the tower's GPU time
         // The tower's timer when its stop had not completed at release: read later
-        // (vision_seconds_of), never waited for.
+        // (vision_seconds_of) without waiting, and waited for when the request ends or pauses
+        // (settled_vision_seconds).
         std::optional<CudaEventTimer> vision_timer;
         ops::SamplingConfig sampling;
         // /v1/decide: the tokens the prompt's readout names, the constraint, the draws of the pending
@@ -1605,6 +1606,27 @@ private:
             if (const auto ms = lane.vision_timer->try_elapsed_ms()) { return *ms * 1e-3; }
         }
         return lane.vision_seconds;
+    }
+
+    // The tower's time when a request ends or pauses (ML-03: it read 0): its stop may still have been in flight at the
+    // lane's release, or the lane may end or pause before that release, so the stop is waited for here. By then it has
+    // long completed, so the wait is a query. A failed device reports the time already known.
+    static double settled_vision_seconds(const Lane& lane) noexcept {
+        try {
+            if (lane.vision_timer) { return lane.vision_timer->settled_elapsed_ms() * 1e-3; }
+            if (lane.vision && lane.vision->encoded && lane.vision->timer) {
+                return lane.vision->timer->settled_elapsed_ms() * 1e-3;
+            }
+        } catch (const std::exception&) {
+        }
+        return lane.vision_seconds;
+    }
+
+    // A request's timings as it ends (finish, abort, a cancelled or failed row).
+    GenerationTimings final_timings(const Lane& lane) const {
+        GenerationTimings out = timings(lane);
+        out.vision_seconds    = settled_vision_seconds(lane);
+        return out;
     }
 
     GenerationTimings timings(const Lane& lane) const {
