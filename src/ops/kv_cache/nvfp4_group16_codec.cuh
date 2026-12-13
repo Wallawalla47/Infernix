@@ -3,6 +3,7 @@
 // D256 KV-cache NVFP4 codec. Unlike weight artifacts, cache rows have no matrix-level divisor:
 // every represented value is exactly E2M1(code) * E4M3(scale) for its contiguous G16 group.
 
+#include "ops/common/fp_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
@@ -167,16 +168,12 @@ __device__ __forceinline__ int4 kv_cache_nvfp4_dequant_f16x8(const std::uint8_t*
     // therefore the exact FP16 expansion boundary, not an additional approximation.
     // Bytes by shifts, not through a byte pointer into the loaded word.
     const std::uint32_t packed = load_vec<std::uint32_t>(codes);
-    __nv_fp8_e4m3 encoded_scale;
-    encoded_scale.__x    = scale_code;
-    const __half scale   = static_cast<__half>(encoded_scale);
+    const __half scale   = ::infernix::ops::e4m3_to_half(scale_code);
     const __half2 scale2 = __halves2half2(scale, scale);
     unsigned half_bits[4];
 #pragma unroll
     for (int pair = 0; pair < 4; ++pair) {
-        __nv_fp4x2_e2m1 encoded;
-        encoded.__x         = static_cast<std::uint8_t>(packed >> (8 * pair));
-        const __half2 value = __hmul2(static_cast<__half2>(encoded), scale2);
+        const __half2 value = __hmul2(::infernix::ops::e2m1x2_to_half2(static_cast<std::uint8_t>(packed >> (8 * pair))), scale2);
         half_bits[pair]     = *reinterpret_cast<const unsigned*>(&value);
     }
     return make_int4(static_cast<int>(half_bits[0]), static_cast<int>(half_bits[1]),
@@ -193,16 +190,13 @@ kv_cache_nvfp4_dequant_f16x16(const std::uint8_t* codes, std::uint8_t scale_code
     const int2 packed         = load_vec<int2>(codes);
     const std::uint32_t words[2] = {static_cast<std::uint32_t>(packed.x),
                                     static_cast<std::uint32_t>(packed.y)};
-    __nv_fp8_e4m3 encoded_scale;
-    encoded_scale.__x    = scale_code;
-    const __half scale   = static_cast<__half>(encoded_scale);
+    const __half scale   = ::infernix::ops::e4m3_to_half(scale_code);
     const __half2 scale2 = __halves2half2(scale, scale);
     unsigned half_bits[8];
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {
-        __nv_fp4x2_e2m1 encoded;
-        encoded.__x         = static_cast<std::uint8_t>(words[pair / 4] >> (8 * (pair % 4)));
-        const __half2 value = __hmul2(static_cast<__half2>(encoded), scale2);
+        const __half2 value =
+            __hmul2(::infernix::ops::e2m1x2_to_half2(static_cast<std::uint8_t>(words[pair / 4] >> (8 * (pair % 4)))), scale2);
         half_bits[pair]     = *reinterpret_cast<const unsigned*>(&value);
     }
     return {

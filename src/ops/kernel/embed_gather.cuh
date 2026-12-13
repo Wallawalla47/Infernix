@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/math.h"
 #include "core/device.h" // DeviceFault
 #include "core/pdl.cuh"
@@ -70,9 +71,7 @@ __launch_bounds__(Threads) __global__
         const unsigned word = *reinterpret_cast<const unsigned*>(code_row + offset);
 #pragma unroll
         for (int pair = 0; pair < 2; ++pair) {
-            __nv_fp8x2_e4m3 values;
-            values.__x           = static_cast<std::uint16_t>(word >> (pair * 16));
-            const float2 decoded = static_cast<float2>(values);
+            const float2 decoded = ::infernix::ops::e4m3x2_to_float2(static_cast<std::uint16_t>(word >> (pair * 16)));
             reinterpret_cast<__nv_bfloat162*>(output_column + offset + pair * 2)[0] =
                 __floats2bfloat162_rn(decoded.x * scale, decoded.y * scale);
         }

@@ -10,6 +10,7 @@
 #include "core/grid_rows.h"
 #include "core/paged_kv_storage.h"
 #include "core/pdl.cuh"
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/append/launch.h"
@@ -320,11 +321,7 @@ __device__ __forceinline__ float fp16_at(const unsigned char* p, int i) {
     return __half2float(reinterpret_cast<const __half*>(p)[i]);
 }
 
-__device__ __forceinline__ float e4m3_at(const unsigned char* p, int i) {
-    __nv_fp8_e4m3 v;
-    v.__x = p[i];
-    return static_cast<float>(v);
-}
+__device__ __forceinline__ float e4m3_at(const unsigned char* p, int i) { return ::infernix::ops::e4m3_to_float(p[i]); }
 
 // E2M1 element d of a packed row (dimension 2j in the low nibble of byte j).
 __device__ __forceinline__ float e2m1_at(const unsigned char* p, int d) {

@@ -27,6 +27,7 @@
 
 #include "core/device.h"
 #include "core/tma_descriptor_staging.cuh"
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/math.h"
 #include "ops/common/mbarrier.cuh"
@@ -67,9 +68,8 @@ struct F16AccOperands {
 
 // Exact E4M3 pair widening into an FP16 pair (every E4M3 value is an FP16 value).
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_f16x2_bits(unsigned packed) {
-    unsigned result;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
-    return result;
+    const __half2 pair = ::infernix::ops::e4m3x2_to_half2(static_cast<std::uint16_t>(packed));
+    return *reinterpret_cast<const unsigned*>(&pair);
 }
 
 // Shared storage: the schedule's activation and weight stages, the MXFP8 group-scale stages, the

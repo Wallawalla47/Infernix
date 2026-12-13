@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 
@@ -12,9 +13,7 @@
 namespace infernix::ops::detail {
 
 __device__ __forceinline__ float2 decode_nvfp4_e2m1x2(std::uint8_t storage) {
-    __nv_fp4x2_e2m1 value;
-    value.__x = storage;
-    return static_cast<float2>(value);
+    return ::infernix::ops::e2m1x2_to_float2(storage);
 }
 
 __device__ __forceinline__ float decode_nvfp4_e4m3(std::uint8_t storage) {

@@ -5,6 +5,7 @@
 // into the tile's represented words (BF16 K, FP16 V).
 
 #include "infernix/ops/inkling2_attention.h"
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/canonical_math.h"
 #include "ops/inkling2/kv_bf16p_piece.cuh"
 #include "ops/inkling2/kv_int8_piece.cuh"
@@ -66,11 +67,7 @@ __device__ __forceinline__ std::uint32_t kv_word(float x, bool value) {
     return value ? std::uint32_t{__half_as_ushort(__float2half_rn(x))} : std::uint32_t{canon::f32_to_bf16_rn(x)};
 }
 
-__device__ __forceinline__ float e4m3_value(std::uint8_t code) {
-    __nv_fp8_e4m3 v;
-    v.__x = code;
-    return static_cast<float>(v);
-}
+__device__ __forceinline__ float e4m3_value(std::uint8_t code) { return ::infernix::ops::e4m3_to_float(code); }
 
 // ---------------------------------------------------------------------------- encoders (a warp, one row)
 

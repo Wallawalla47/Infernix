@@ -1,5 +1,6 @@
 #include "infernix/ops/ple.h"
 
+#include "ops/common/fp_codec.cuh"
 #include "core/grid_rows.h"
 
 #include <cuda_bf16.h>
@@ -50,9 +51,7 @@ __global__ void embed_kernel(const std::uint8_t* __restrict__ rows, const bf16* 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= elements) { return; }
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
-        __nv_fp8_e4m3 code;
-        code.__x      = rows[static_cast<std::size_t>(t) * elements + i];
-        const float v = static_cast<float>(code) * __bfloat162float(scale[0]);
+        const float v = ::infernix::ops::e4m3_to_float(rows[static_cast<std::size_t>(t) * elements + i]) * __bfloat162float(scale[0]);
         out[static_cast<std::size_t>(t) * elements + i] = __float2bfloat16_rn(v);
     }
 }
@@ -117,9 +116,7 @@ __global__ void __launch_bounds__(kThreads)
     for (int task = threadIdx.x; task < heads * blocks; task += blockDim.x) {
         const int h = task / blocks, b = task % blocks;
         const std::uint8_t* row = rows + (static_cast<std::size_t>(t) * heads + h) * row_bytes;
-        __nv_fp8_e4m3 code;
-        code.__x       = row[width / 2 + b];
-        const float s  = static_cast<float>(code);
+        const float s  = ::infernix::ops::e4m3_to_float(row[width / 2 + b]);
         std::uint16_t* o = out + static_cast<std::size_t>(t) * heads * width + static_cast<std::size_t>(h) * width + 16 * b;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {

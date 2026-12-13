@@ -7,6 +7,7 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/warp.cuh"
 
@@ -20,14 +21,7 @@ namespace infernix::ops::detail {
 namespace {
 
 // The exact value of a finite E4M3 code (the saturating encoder never produces NaN).
-__device__ __forceinline__ float fp8_e4m3_value(unsigned code) {
-    const unsigned exponent = (code >> 3) & 0xFU;
-    const unsigned mantissa = code & 0x7U;
-    const float magnitude =
-        exponent == 0U ? static_cast<float>(mantissa) * 0.001953125F // 2^-9: subnormal
-                       : __uint_as_float(((exponent + 120U) << 23) | (mantissa << 20));
-    return (code & 0x80U) != 0U ? -magnitude : magnitude;
-}
+__device__ __forceinline__ float fp8_e4m3_value(unsigned code) { return ::infernix::ops::e4m3_finite_to_float(code); }
 
 // The least exponent s with maximum * 2^-s <= 448 (E4M3's largest finite value) for a positive
 // maximum, within [-126, 126] so that 2^s and 2^-s are normal FP32 values. Power-of-two scales keep

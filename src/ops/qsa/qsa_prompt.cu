@@ -3,6 +3,7 @@
 #include "ops/qsa/qsa_prompt.h"
 
 
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -230,8 +231,8 @@ __device__ __forceinline__ void widen_codes(unsigned codes, unsigned& lo, unsign
 
 // Two E4M3 codes (low byte first) as an FP16 pair, exactly.
 __device__ __forceinline__ unsigned e4m3x2_to_f16x2(unsigned pair) {
-    const __half2_raw raw = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);
-    return static_cast<unsigned>(raw.x) | (static_cast<unsigned>(raw.y) << 16);
+    const __half2 value = ::infernix::ops::e4m3x2_to_half2(static_cast<std::uint16_t>(pair));
+    return load_vec<unsigned>(&value);
 }
 
 // Four E4M3 codes (dimensions d..d+3 of one key) as {c0, c1} and {c2, c3}, exactly.
@@ -242,17 +243,11 @@ __device__ __forceinline__ void widen_e4m3(unsigned codes, unsigned& lo, unsigne
 
 // Two E2M1 codes (low nibble first) times an FP16 scale pair, exactly.
 __device__ __forceinline__ unsigned e2m1x2_times(unsigned byte, __half2 scale) {
-    __nv_fp4x2_e2m1 codes;
-    codes.__x       = static_cast<__nv_fp4x2_storage_t>(byte);
-    const __half2 v = __hmul2(static_cast<__half2>(codes), scale);
+    const __half2 v = __hmul2(::infernix::ops::e2m1x2_to_half2(static_cast<std::uint8_t>(byte)), scale);
     return load_vec<unsigned>(&v);
 }
 
-__device__ __forceinline__ __half e4m3_to_half(unsigned char code) {
-    __nv_fp8_e4m3 v;
-    v.__x = code;
-    return static_cast<__half>(v);
-}
+__device__ __forceinline__ __half e4m3_to_half(unsigned char code) { return ::infernix::ops::e4m3_to_half(code); }
 
 // One ldmatrix.trans b16 lane of an 8-bit [key][d] tile holds {V[k][d], V[k][d+1], V[k+1][d],
 // V[k+1][d+1]}: the FP16 B halves {V[k][d], V[k+1][d]} and {V[k][d+1], V[k+1][d+1]}, each code

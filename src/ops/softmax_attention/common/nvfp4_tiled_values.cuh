@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
 
@@ -88,16 +89,12 @@ struct Nvfp4G16TiledValues {
     __device__ __forceinline__ static int4 expand(const std::uint8_t* codes, Scale scale,
                                                   __half mul) {
         const std::uint32_t packed = load_vec<std::uint32_t>(codes);
-        __nv_fp8_e4m3 encoded_scale;
-        encoded_scale.__x    = scale;
-        const __half value   = __hmul(static_cast<__half>(encoded_scale), mul);
+        const __half value   = __hmul(::infernix::ops::e4m3_to_half(static_cast<std::uint8_t>(scale)), mul);
         const __half2 scale2 = __halves2half2(value, value);
         unsigned half_bits[4];
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
-            __nv_fp4x2_e2m1 encoded;
-            encoded.__x     = static_cast<std::uint8_t>(packed >> (8 * pair));
-            const __half2 v = __hmul2(static_cast<__half2>(encoded), scale2);
+            const __half2 v = __hmul2(::infernix::ops::e2m1x2_to_half2(static_cast<std::uint8_t>(packed >> (8 * pair))), scale2);
             half_bits[pair] = *reinterpret_cast<const unsigned*>(&v);
         }
         return make_int4(static_cast<int>(half_bits[0]), static_cast<int>(half_bits[1]),

@@ -319,6 +319,11 @@ infernix_add_family_op_test(infernix_vq_attention_test FAMILY attention
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vq_attention.cu"
   LIBRARIES infernix_ops)
 
+# The shared FP8 / FP4 decodes (ops/common/fp_codec.cuh, CU-05): every code and pair against the exact field oracle.
+infernix_add_family_op_test(infernix_fp_codec_test FAMILY elementwise
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp_codec.cu"
+  LIBRARIES infernix_ops)
+
 infernix_add_family_op_test(infernix_rmsnorm_rope_test FAMILY elementwise
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rmsnorm_rope.cpp"
   LIBRARIES infernix_ops)

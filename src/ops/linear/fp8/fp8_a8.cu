@@ -3,6 +3,7 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "ops/common/fp_codec.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/fp8/fp8_instances.cuh"
@@ -80,7 +81,7 @@ __global__ __launch_bounds__(Threads,
         if (residual_pairs != nullptr) {
             // The A8 residual profile: what the code left, in units of scale / 16. E4M3 rounds to
             // within 2^-4 of a value, so the remainder of a value within the row's 448 fits.
-            const float2 decoded = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(code, __NV_E4M3)));
+            const float2 decoded = ::infernix::ops::e4m3x2_to_float2(code);
             const float2 left    = make_float2(__fmul_rn(__fsub_rn(scaled.x, decoded.x), 16.0F),
                                                __fmul_rn(__fsub_rn(scaled.y, decoded.y), 16.0F));
             residual_pairs[pair] = __nv_cvt_float2_to_fp8x2(left, __NV_SATFINITE, __NV_E4M3);
