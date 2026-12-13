@@ -725,7 +725,14 @@ rewritten:
    spill for a kernel spilling inside its key-tile loop); fix the spill, or after review record it
    with `python tools/cuda_stack/check_cuda_stack.py update BINARY` on each platform (the host ABIs
    name some kernels differently, as for the PDL lists; on Windows the Linux list comes from a WSL
-   build of `infernix-serve`); a programmatic
+   build of `infernix-serve`); a hot kernel (one the reference workloads run) whose registers change either
+   way fails `infernix_cuda_register_check` against `tools/cuda_stack/cuda_register_record.json` (Linux:
+   `cuda_register_record_linux.json`), since an allocation can move with no spill and no source change (a
+   compilation mode, toolchain or flag: about 64 registers instead of up to 171 made GGUF expert kernels 20-68 %
+   slower); check the kernel's speed, declare its intended blocks an SM in `__launch_bounds__` where the allocation
+   is wrong, or after review run `python tools/cuda_stack/check_cuda_registers.py update BINARY` on each platform
+   (`--add FILE` records more kernels, `--drop` forgets vanished ones);
+   a programmatic
    dependent's load before its PDL wait from a parameter not yet reviewed fails
    `infernix_pdl_wait_check` (see the PDL rules above);
 9. integrate models only through semantic contract headers and explicit operands;

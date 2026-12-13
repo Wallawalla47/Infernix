@@ -184,7 +184,15 @@ if(TARGET infernix-serve)
     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_cuda_stack.py check
             $<TARGET_FILE:infernix-serve> --cuobjdump "${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX}")
   set_property(TEST infernix_cuda_stack_check APPEND PROPERTY LABELS cpu)
+  # The hot kernels' registers (tools/cuda_stack/cuda_register_record*.json; op-development.md, rule 8).
+  add_test(NAME infernix_cuda_register_check
+    COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_cuda_registers.py check
+            $<TARGET_FILE:infernix-serve> --cuobjdump "${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX}")
+  set_property(TEST infernix_cuda_register_check APPEND PROPERTY LABELS cpu)
 endif()
+add_test(NAME infernix_cuda_register_tool_test
+  COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_registers.py)
+set_property(TEST infernix_cuda_register_tool_test APPEND PROPERTY LABELS cpu)
 
 add_test(NAME infernix_pdl_wait_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_pdl_wait.py)
