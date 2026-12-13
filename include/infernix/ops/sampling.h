@@ -116,7 +116,10 @@ struct SamplingConfig {
  * kSamplePurposePrefill (the prompt's next position), logical_positions[b] + 1 otherwise (the
  * input token's position). On a call with full_vocabulary_rows, a full_vocabulary row with positive temperature
  * takes the token maximizing adjusted_v/temperature + g_v over the whole token domain (the same key, a finite noise,
- * lower id on ties), with no top_k, top_p or min_p; without it the call runs the kernels that have no such route
+ * lower id on ties), with no top_k, top_p or min_p; when that winning key reaches 2^16 in magnitude or is infinite
+ * (a tiny temperature: the key has lost the noise), the row maximizes (adjusted_v - M)/temperature + g_v instead, M
+ * the row's largest adjusted value, so tied best tokens share the draws (RX-09). Without it the call runs the
+ * kernels that have no such route
  * (they cost the top-20 rows nothing) and such a row samples as if the flag were unset. In every mode the selected
  * token atomically increments configs[b].token_counts when it is non-null.
  *

@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <sstream>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1175,6 +1177,85 @@ int full_vocabulary_contract() {
     return failures;
 }
 
+// RX-09: a full_vocabulary row at a positive temperature so low that its keys lose the noise (|logit| / T of 2^16 or
+// more) still draws its FP64 law, on the single-block (64) and multi-block (4,096 and the real vocabulary) routes, with
+// FP32 logits: two tied best tokens share the draws at T 1e-7, 1e-9, 1.2e-38 and the smallest subnormal (the
+// uncentred keys gave the lower token every draw, and flagged the row non-finite where the quotient overflowed), and a
+// pair one float step apart at T of that step keeps its e : 1 odds. Nothing is flagged.
+int full_vocabulary_low_temperature_contract() {
+    int failures = 0;
+    for (const int domain : {64, 4096, 248077}) {
+        std::vector<float> column(static_cast<std::size_t>(domain), -8.0f);
+        column[1] = column[2] = 16.0f;
+        column[3]             = 8.0f;
+        const float step      = 16.0f - std::nextafter(16.0f, 0.0f); // 2^-20
+        const std::vector<float> temperatures =
+            domain == 248077 ? std::vector<float>{1e-7f, step}
+                             : std::vector<float>{1e-7f, 1e-9f, 1.2e-38f, std::numeric_limits<float>::denorm_min(), step};
+        for (const float temperature : temperatures) {
+            std::vector<float> fixture = column;
+            if (temperature == step) { fixture[2] = std::nextafter(16.0f, 0.0f); }
+            GuardedDeviceBuffer flag(sizeof(std::int32_t));
+            const int zero = 0;
+            flag.copy_from_host(&zero, sizeof(zero));
+            ops::SamplingConfig config;
+            config.temperature     = temperature;
+            config.full_vocabulary = true;
+            config.seed            = 20261213;
+            config.nonfinite       = static_cast<std::int32_t*>(flag.data());
+            std::ostringstream at;
+            at << std::scientific << std::setprecision(2) << temperature;
+            const std::string label = "full vocabulary at T " + at.str() + " over " +
+                                      std::to_string(domain) + (temperature == step ? " (one step apart)" : " (tied)");
+            const int draws  = domain == 248077 ? 1024 : 4096;
+            const RunResult r = run_repeated(fixture, domain, draws, 8, config, 600, ops::kSamplePurposeDecode,
+                                             DType::FP32);
+            failures += r.integrity_failures;
+            failures += verify_distribution(label.c_str(), r.tokens,
+                                            full_vocabulary_oracle(fixture, domain, config.temperature));
+            failures += verify_exact((label + ": no flag").c_str(), from_device<int>(flag.data(), 1),
+                                     std::vector<int>{0});
+        }
+    }
+    {
+        // At T 1e-7 (the exact pass) a row draws the same token at each position on one column, sixteen (multi-block)
+        // and seventeen (the single-block route over 4,096 tokens), and beside greedy, top-20 and ordinary
+        // full-vocabulary rows it draws what it draws alone.
+        constexpr int domain = 4096;
+        std::vector<float> column(static_cast<std::size_t>(domain), -8.0f);
+        column[1] = column[2] = 16.0f;
+        column[3]             = 8.0f;
+        ops::SamplingConfig tiny;
+        tiny.temperature     = 1e-7f;
+        tiny.full_vocabulary = true;
+        tiny.seed            = 4711;
+        const RunResult one    = run_repeated(column, domain, 16 * 17, 1, tiny, 900, ops::kSamplePurposeDecode, DType::FP32);
+        const RunResult multi  = run_repeated(column, domain, 16 * 17, 16, tiny, 900, ops::kSamplePurposeDecode, DType::FP32);
+        const RunResult single = run_repeated(column, domain, 16 * 17, 17, tiny, 900, ops::kSamplePurposeDecode, DType::FP32);
+        failures += one.integrity_failures + multi.integrity_failures + single.integrity_failures;
+        failures += verify_exact("full vocabulary at T 1e-7: 16 columns", multi.tokens, one.tokens);
+        failures += verify_exact("full vocabulary at T 1e-7: 17 columns (single-block)", single.tokens, one.tokens);
+        std::vector<ops::SamplingConfig> mixed(4);
+        mixed[1].temperature = 1.0f;
+        mixed[1].seed        = 5;
+        mixed[2]             = tiny;
+        mixed[2].temperature = 1.0f;
+        mixed[3]             = tiny;
+        const std::vector<int> positions{40, 41, 42, 43};
+        const RunResult together = run_batch(repeat_column(column, 4), domain, domain, mixed, positions,
+                                             ops::kSamplePurposeDecode, {}, DType::FP32);
+        failures += together.integrity_failures;
+        for (std::size_t row = 0; row < mixed.size(); ++row) {
+            const RunResult alone = run_batch(column, domain, domain, {mixed[row]}, {positions[row]},
+                                              ops::kSamplePurposeDecode, {}, DType::FP32, true);
+            failures += alone.integrity_failures;
+            failures += verify_exact("full vocabulary at T 1e-7: a mixed launch's row as alone",
+                                     std::vector<int>{together.tokens[row]}, alone.tokens);
+        }
+    }
+    return failures;
+}
+
 int increment_counts_contract() {
     const std::vector<std::int32_t> ids{1, 3, 1, 7};
     const std::vector<std::int32_t> initial{0, 2, 0, 4, 0, 0, 0, 1};
@@ -1279,6 +1360,7 @@ INFERNIX_OP_TEST(sampling) {
     failures += workspace_route_rng_contract();
     failures += fp32_gumbel_route_contract();
     failures += full_vocabulary_contract();
+    failures += full_vocabulary_low_temperature_contract();
     failures += gumbel_bounded_noise_contract();
     failures += increment_counts_contract();
     failures += increment_licensed_counts_contract();

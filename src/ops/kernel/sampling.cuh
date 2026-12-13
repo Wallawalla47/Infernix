@@ -72,6 +72,19 @@ __launch_bounds__(kSamplerBlock) __global__
             }
             __syncthreads();
         }
+        if constexpr (Full) {
+            // RX-09: a winning key past the bound is drawn again over centred keys (every thread: red_val[0] is set).
+            if (full && sampling_full_exceptional(red_val[0])) {
+                const int picked = sampling_full_exact_pick(
+                    logits, base, token_domain, cfg, sampling_produced_position(logical_positions[row], purpose));
+                if (tid == 0) {
+                    const int token = picked >= 0 ? picked : sampling_report_nonfinite(cfg);
+                    out[row]        = token;
+                    if (cfg.token_counts != nullptr) { atomicAdd(&cfg.token_counts[token], 1); }
+                }
+                return;
+            }
+        }
         if (tid == 0) {
             const int picked = isfinite(red_val[0]) ? red_idx[0] : sampling_report_nonfinite(cfg);
             out[row]         = picked;
@@ -223,11 +236,16 @@ __launch_bounds__(kSamplerBlock) __global__
                                             physical_rows, workspace);
 }
 
-template <bool Full>
-__launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sample_kernel(
-    std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
-    std::int32_t purpose, std::int32_t token_domain, std::int32_t partial_blocks,
-    std::int32_t group_count, SamplingWorkspace workspace) {
+// Full: the launch declares full_vocabulary rows; their last group block reads `logits` (row stride `physical_rows`)
+// again when a row's winning key is past the exact bound (RX-09, sampling_full_exceptional). Without Full neither is
+// read.
+template <class Logit, bool Full>
+__device__ __forceinline__ void sampling_group_finalize_body(std::int32_t* out, const SamplingConfig* cfg_ptr,
+                                                             const std::int32_t* logical_positions,
+                                                             std::int32_t purpose, std::int32_t token_domain,
+                                                             std::int32_t partial_blocks, std::int32_t group_count,
+                                                             SamplingWorkspace workspace, const Logit* logits,
+                                                             std::int32_t physical_rows) {
     const int group          = static_cast<int>(blockIdx.x);
     const int col            = static_cast<int>(blockIdx.y);
     const int tid            = threadIdx.x;
@@ -274,6 +292,27 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sa
             if (workspace.partial_keys[off] > best) { best = workspace.partial_keys[off]; }
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
+        if constexpr (Full) {
+            // RX-09: a winning key past the bound is drawn again over centred keys, by the whole block.
+            __shared__ int exceptional;
+            if (tid == 0) { exceptional = sampling_full(cfg) && sampling_full_exceptional(sampling_key_float(best)); }
+            __syncthreads();
+            if (exceptional) {
+                const int picked = sampling_full_exact_pick(logits, static_cast<std::int64_t>(col) * physical_rows,
+                                                            token_domain, cfg,
+                                                            sampling_produced_position(logical_positions[col], purpose));
+                if (tid == 0) {
+                    const int token = picked >= 0 ? picked : sampling_report_nonfinite(cfg);
+                    out[col]        = token;
+                    if (cfg.token_counts != nullptr) { atomicAdd(&cfg.token_counts[token], 1); }
+                    workspace.group_done[col] = 0;
+                }
+                return;
+            }
+        } else {
+            (void)logits;
+            (void)physical_rows;
+        }
         if (tid == 0) {
             const int picked = isfinite(sampling_key_float(best)) ? sampling_key_index(best)
                                                                   : sampling_report_nonfinite(cfg);
@@ -366,6 +405,25 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sa
         if (cfg.token_counts != nullptr) { atomicAdd(&cfg.token_counts[picked], 1); }
         workspace.group_done[col] = 0;
     }
+}
+
+template <bool Full>
+__launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sample_kernel(
+    std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
+    std::int32_t purpose, std::int32_t token_domain, std::int32_t partial_blocks,
+    std::int32_t group_count, SamplingWorkspace workspace) {
+    static_assert(!Full, "a launch with full_vocabulary rows takes sampling_group_finalize_full_kernel");
+    sampling_group_finalize_body<float, false>(out, cfg_ptr, logical_positions, purpose, token_domain, partial_blocks,
+                                               group_count, workspace, nullptr, 0);
+}
+
+template <class Logit>
+__launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_full_kernel(
+    std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
+    std::int32_t purpose, std::int32_t token_domain, std::int32_t partial_blocks,
+    std::int32_t group_count, SamplingWorkspace workspace, const Logit* logits, std::int32_t physical_rows) {
+    sampling_group_finalize_body<Logit, true>(out, cfg_ptr, logical_positions, purpose, token_domain, partial_blocks,
+                                              group_count, workspace, logits, physical_rows);
 }
 
 } // namespace infernix::ops

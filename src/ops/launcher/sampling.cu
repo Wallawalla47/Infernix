@@ -62,9 +62,15 @@ void sample_batch(const Logit* logits, Tensor& out, std::int32_t token_domain, s
     }
     CUDA_CHECK(cudaGetLastError());
     const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch));
-    sampling_group_finalize_sample_kernel<Full><<<group_grid, kSamplerGroupBlock, 0, stream>>>(
-        static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
-        partial_blocks, groups, scratch);
+    if constexpr (Full) {
+        sampling_group_finalize_full_kernel<Logit><<<group_grid, kSamplerGroupBlock, 0, stream>>>(
+            static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain, partial_blocks, groups,
+            scratch, logits, physical_rows);
+    } else {
+        sampling_group_finalize_sample_kernel<false><<<group_grid, kSamplerGroupBlock, 0, stream>>>(
+            static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
+            partial_blocks, groups, scratch);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

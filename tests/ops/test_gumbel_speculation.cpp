@@ -338,7 +338,10 @@ double oracle_full_noise(std::uint64_t seed, std::int32_t position, std::int32_t
 // uniform), and the greedy and gumbel_max rows are plain sampling's tokens (the Gumbel-max coupling of candidates
 // ZH-01). The rows' proposal-uniform drafts (no couple_draws) match plain sampling only by chance; their count is
 // printed, not checked, and their proposal_q must equal the coupled call's (coupling changes the draw, not the law).
-int coupled_draws_case(int k, int batch, bool softcap, bool whole, std::mt19937& rng) {
+// `tiny` (RX-09): the sampled rows run at temperature 1e-7, where |edge| / T passes the exact bound, and two candidates
+// of every column tie for the best edge: the target draws over keys centred on its best logit and the draft over
+// edges centred on its best candidate, so each tie is decided by the noise alone, as the FP64 oracle decides it.
+int coupled_draws_case(int k, int batch, bool softcap, bool whole, std::mt19937& rng, bool tiny = false) {
     // Inkling 2 Mini's logits: its real vocabulary's rows (the Program samples [vocab, columns], the domain its rows).
     constexpr int kVocab = 200058, kRows = kVocab, kRank = 256, kCandidates = 16;
     std::normal_distribution<float> normal(0.0F, 2.0F);
@@ -351,12 +354,17 @@ int coupled_draws_case(int k, int batch, bool softcap, bool whole, std::mt19937&
             ids[column * kCandidates + c]   = first + 37 * c;
             unary[column * kCandidates + c] = normal(rng);
         }
+        if (tiny) {
+            float top = unary[column * kCandidates];
+            for (int c = 1; c < kCandidates; ++c) { top = std::max(top, unary[column * kCandidates + c]); }
+            unary[column * kCandidates + 3] = unary[column * kCandidates + 9] = top + 1.0F;
+        }
     }
     std::vector<ops::SamplingConfig> target(batch);
     std::vector<std::int32_t> lengths(batch), anchors(batch, 5);
     for (int b = 0; b < batch; ++b) {
         ops::SamplingConfig c;
-        c.temperature     = b % 4 == 1 ? 0.0F : (b % 2 == 0 ? 1.0F : 0.7F);
+        c.temperature     = b % 4 == 1 ? 0.0F : (tiny ? 1e-7F : (b % 2 == 0 ? 1.0F : 0.7F));
         c.top_k           = whole ? 0 : 20;
         c.top_p           = 1.0F;
         c.min_p           = 0.0F;
@@ -425,7 +433,7 @@ int coupled_draws_case(int k, int batch, bool softcap, bool whole, std::mt19937&
         plain_tokens[static_cast<std::size_t>(i)] = from_device<std::int32_t>(d_out, static_cast<std::size_t>(batch));
     }
     const Walk coupled = walk(true), proposal = walk(false);
-    const std::string mode = whole ? "whole-vocabulary" : "top-20";
+    const std::string mode = std::string(whole ? "whole-vocabulary" : "top-20") + (tiny ? " at T 1e-7" : "");
     int failures = 0, matched = 0, chance = 0, off_argmax = 0, judged = 0;
     for (int b = 0; b < batch; ++b) {
         const double T = target[b].temperature;
@@ -635,6 +643,8 @@ INFERNIX_OP_TEST(gumbel_speculation) {
         failures += coupled_draws_case(7, 5, true, true, rng);
         failures += coupled_draws_case(7, 8, false, false, rng);
         failures += coupled_draws_case(7, 5, true, false, rng);
+        failures += coupled_draws_case(7, 8, false, true, rng, true);
+        failures += coupled_draws_case(7, 5, true, true, rng, true);
         failures += couple_drafts_case(4, 0, false, rng);
         failures += couple_drafts_case(5, 1, true, rng);
         failures += couple_drafts_case(6, 2, false, rng);

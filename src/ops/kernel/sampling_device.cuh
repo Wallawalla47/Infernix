@@ -504,6 +504,99 @@ __device__ __forceinline__ float sampling_full_score(float adjusted, const Sampl
     return __fadd_rn(__fdiv_rn(adjusted, c.temperature), sampling_full_noise(c.seed, position, token));
 }
 
+// RX-09: a full-vocabulary row whose winning key adjusted / T + g has a magnitude of 2^16 or more, or is infinite, has
+// lost the noise's precision: the key's float step is then at least 2^-7 (at T 1e-7 and a logit of 16 it is 16, so
+// equal logits tied and the lower token won every draw; below about 1e-38 the quotient overflowed and the row was
+// flagged non-finite). Such a row is drawn again with keys centred on its largest adjusted value M,
+// (adjusted - M) / T + g, so a tied best token's key is its noise alone and a near one keeps its difference. A row
+// whose winning key stays below the bound (|adjusted| / T < 2^16: every temperature of 0.001 or more with logits within
+// +-65) keeps its keys and its bits; a NaN key keeps its non-finite report.
+constexpr float kSamplerFullExactBound = 65536.0f;
+
+__device__ __forceinline__ bool sampling_full_exceptional(float key) {
+    return !isnan(key) && !(fabsf(key) < kSamplerFullExactBound);
+}
+
+__device__ __forceinline__ float sampling_full_centred_score(float adjusted, float maximum, const SamplingConfig& c,
+                                                             int position, int token) {
+    return __fadd_rn(__fdiv_rn(__fsub_rn(adjusted, maximum), c.temperature),
+                     sampling_full_noise(c.seed, position, token));
+}
+
+// Block-wide (every thread of the block calls it, blockDim.x a multiple of 32): the best (value, index) under
+// sampling_better, returned to every thread.
+__device__ inline void sampling_block_best(float& value, int& index) {
+    __shared__ float warp_value[32];
+    __shared__ int warp_index[32];
+    constexpr unsigned int kMask = 0xffffffffu;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float v = __shfl_down_sync(kMask, value, offset);
+        const int i   = __shfl_down_sync(kMask, index, offset);
+        if (sampling_better(v, i, value, index)) {
+            value = v;
+            index = i;
+        }
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    __syncthreads(); // a previous call's readers are done with the slots
+    if (lane == 0) {
+        warp_value[warp] = value;
+        warp_index[warp] = index;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const bool held = lane < static_cast<int>(blockDim.x >> 5);
+        value           = held ? warp_value[lane] : -CUDART_INF_F;
+        index           = held ? warp_index[lane] : INT_MAX;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float v = __shfl_down_sync(kMask, value, offset);
+            const int i   = __shfl_down_sync(kMask, index, offset);
+            if (sampling_better(v, i, value, index)) {
+                value = v;
+                index = i;
+            }
+        }
+        if (lane == 0) {
+            warp_value[0] = value;
+            warp_index[0] = index;
+        }
+    }
+    __syncthreads();
+    value = warp_value[0];
+    index = warp_index[0];
+}
+
+// Block-wide: an exceptional full-vocabulary row's draw over the centred keys (sampling_full_exceptional), or -1 when
+// the row's largest adjusted value or its winning key is not finite (the caller reports the row non-finite).
+template <class Logit>
+__device__ int sampling_full_exact_pick(const Logit* logits, std::int64_t base, int token_domain,
+                                        const SamplingConfig& cfg, int produced) {
+    float maximum = -CUDART_INF_F;
+    int at        = INT_MAX;
+    for (int v = threadIdx.x; v < token_domain; v += blockDim.x) {
+        const float x = sampling_adjusted_logit(sampling_logit(logits[base + v]), v, cfg);
+        if (sampling_better(x, v, maximum, at)) {
+            maximum = x;
+            at      = v;
+        }
+    }
+    sampling_block_best(maximum, at);
+    if (!isfinite(maximum)) { return -1; }
+    float best   = -CUDART_INF_F;
+    int best_idx = INT_MAX;
+    for (int v = threadIdx.x; v < token_domain; v += blockDim.x) {
+        const float x   = sampling_adjusted_logit(sampling_logit(logits[base + v]), v, cfg);
+        const float key = sampling_full_centred_score(x, maximum, cfg, produced, v);
+        if (sampling_better(key, v, best, best_idx)) {
+            best     = key;
+            best_idx = v;
+        }
+    }
+    sampling_block_best(best, best_idx);
+    return isfinite(best) ? best_idx : -1;
+}
+
 // thread-local: the Gumbel-max token over support entries 0..n-1 (idx_at(j), prob_at(j)); ties to
 // the lower entry (the higher-probability one).
 template <class IdxAt, class ProbAt>

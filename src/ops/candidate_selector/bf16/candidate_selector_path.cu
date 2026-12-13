@@ -74,11 +74,19 @@ __device__ __forceinline__ int coupled_rank(float probability, bool available, i
 // coupled_rank's. The edges stand for the target's logits there, so the draft is the target's own draw whenever that
 // token is a candidate and the edges order it as the logits do; it is the Gumbel-max draw of softmax(edge /
 // temperature), the proposal law q, so the drafts' distribution is unchanged. Ties go to the lower rank.
+// Past sampling_full_exceptional's bound the verification draws over keys centred on the row's largest value (RX-09),
+// so the draft centres on its largest available edge the same way: a tie among the best is then decided by the noise
+// alone, as the target decides it.
 __device__ __forceinline__ int coupled_full_rank(float edge, float temperature, bool available, int token,
                                                  unsigned long long seed, int position) {
-    const float score =
-        available ? __fadd_rn(__fdiv_rn(edge, temperature), sampling_full_noise(seed, position, token)) : -CUDART_INF_F;
-    const float best       = warp_max(score);
+    const float noise = sampling_full_noise(seed, position, token);
+    float score       = available ? __fadd_rn(__fdiv_rn(edge, temperature), noise) : -CUDART_INF_F;
+    float best        = warp_max(score);
+    if (sampling_full_exceptional(best)) {
+        const float top = warp_max(available ? edge : -CUDART_INF_F);
+        score = available ? __fadd_rn(__fdiv_rn(__fsub_rn(edge, top), temperature), noise) : -CUDART_INF_F;
+        best  = warp_max(score);
+    }
     const unsigned winners = __ballot_sync(kFullWarpMask, available && score == best);
     return winners == 0 ? -1 : __ffs(winners) - 1;
 }

@@ -33,6 +33,9 @@ enum class Mode : std::uint8_t {
     Greedy,
     Stochastic,
     Mixed,
+    // Inkling 2's unlimited rows: full_vocabulary at temperature 0.8 with the drafts coupled to the target's noise
+    // (couple_draws), the route its DFlash2 rounds take.
+    CoupledFull,
 };
 
 struct Options {
@@ -84,6 +87,7 @@ Options parse_options(int argc, char** argv) {
 const char* mode_name(Mode mode) {
     if (mode == Mode::Greedy) return "greedy";
     if (mode == Mode::Stochastic) return "stochastic";
+    if (mode == Mode::CoupledFull) return "coupled-full";
     return "mixed";
 }
 
@@ -137,6 +141,7 @@ struct Fixture {
             host[static_cast<std::size_t>(batch)].temperature =
                 mode == Mode::Greedy || (mode == Mode::Mixed && (batch & 1) != 0) ? 0.0F : 0.8F;
             host[static_cast<std::size_t>(batch)].seed = 20260905ULL + batch;
+            host[static_cast<std::size_t>(batch)].full_vocabulary = mode == Mode::CoupledFull;
         }
         configs.copy_from_host(host.data(), host.size() * sizeof(ops::SamplingConfig));
     }
@@ -179,7 +184,7 @@ void run(std::int32_t batch_size, Mode mode, const Options& options, Fixture& fi
     TimedGraph graph;
     graph.capture(stream, [&](cudaStream_t s) {
         ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor, positions,
-                                     configs, draft, q, nullptr, workspace, s);
+                                     configs, draft, q, nullptr, workspace, s, 0.0F, mode == Mode::CoupledFull);
     });
     const auto timing = measure_cold_graph(graph, flush, stream, options.warmup, options.repeat);
     std::printf("%d,%d,%s,%s,%.3f,%.3f,%.3f,%zu,%zu\n", fixture.kSteps, batch_size, mode_name(mode),
@@ -213,7 +218,7 @@ int main(int argc, char** argv) {
             Fixture fixture(steps);
             for (std::int32_t batch_size = 1; batch_size <= 8; ++batch_size) {
                 if (options.batch_size != 0 && options.batch_size != batch_size) continue;
-                for (const Mode mode : std::array{Mode::Greedy, Mode::Stochastic, Mode::Mixed}) {
+                for (const Mode mode : std::array{Mode::Greedy, Mode::Stochastic, Mode::Mixed, Mode::CoupledFull}) {
                     if (mode == Mode::Mixed && batch_size == 1) continue;
                     run(batch_size, mode, options, fixture, flush, stream);
                 }
