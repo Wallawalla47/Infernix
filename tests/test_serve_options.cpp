@@ -160,12 +160,19 @@ int main() {
             }
         }
         for (const auto& [flag, option] : listed) {
-            if (flag != "--help" && flag != "--config" && !table.contains(flag)) {
+            // --help and --option-table are queries read before parsing (as the first argument); --config is the
+            // parser's own.
+            if (flag != "--help" && flag != "--option-table" && flag != "--config" && !table.contains(flag)) {
                 std::cerr << "serve help lists " << flag << ", which the parser refuses\n";
                 ++failures;
             }
         }
     }
+    // --option-table is a query like --help: the first argument, no artifact; after a model it is an unknown option.
+    failures += check(parse({"infernix-serve", "--option-table"}).option_table_requested,
+                      "--option-table as the first argument is not the table query");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--option-table"}).empty(),
+                      "--option-table after the model was accepted as a server option");
     // Integer options past int's range are refused, not saturated (Windows' long is int's size), and the pending
     // queue (one HTTP worker each) is bounded (candidates QA-13).
     for (const auto* option : {"--max-http-clients", "--pending-timeout-ms", "--max-pending-requests"}) {
@@ -2039,6 +2046,7 @@ int main() {
             listed.insert(help.substr(at, end - at));
         }
         listed.erase("--help");
+        listed.erase("--option-table");
         listed.erase("--config");
         failures += check(listed.contains("--port") && listed.contains("--greedy") &&
                               listed.contains("--claude-code-prompt"),
