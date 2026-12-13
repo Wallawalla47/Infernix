@@ -549,7 +549,7 @@ struct SparseAcceptSuite {
                 threshold                = denominator > 0.0 ? s / denominator : 1.0;
             }
             if (oracle_uniform(config.seed, length + i, ops::kSamplePurposeSpeculativeBlockAccept,
-                               static_cast<std::uint32_t>(i)) <= threshold) {
+                               static_cast<std::uint32_t>(i)) < threshold) {
                 tau             = i;
                 accepted_weight = weight;
             }
@@ -1134,6 +1134,62 @@ struct SparseAcceptSuite {
                                                          (block ? " block" : ""),
                                                      targets, logits, drafts, ids, q, extents, lengths, anchors,
                                                      configs, history, envelope);
+    }
+
+    // Block verification with a zero draw (RX-10): one draft b that the target's mask excludes (P(b) = 0, so the
+    // chain's threshold p_1 is 0) and a seed whose block uniform at that position is exactly 0 on the 24-bit grid.
+    // The chain must fail (accepted 0, the correction a: the only token the target allows); eta <= threshold accepted
+    // b, a token the target gives no probability.
+    int zero_draw_block_case() {
+        std::vector<int> targets(kSparseColumns * kSparseBatch, 0), drafts(kSparseDrafts * kSparseBatch, 0),
+            ids(kSparseCandidates * kSparseDrafts * kSparseBatch), extents(kSparseBatch, 1),
+            lengths(kSparseBatch, 300), anchors(kSparseBatch, 0);
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) * kSparseColumns *
+                                              kSparseBatch,
+                                          f32_to_bf16(12.0f));
+        std::vector<float> q(ids.size(), 0.0f);
+        std::vector<ops::SamplingConfig> configs(kSparseBatch);
+        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 0);
+        masks.assign(kSparseColumns * kSparseBatch * mask_words, 0);
+        const int a = kSparseTokenDomain - 2, b = kSparseTokenDomain - 1;
+        // The uniform's key holds no row: one seed serves every row at the same position. About 2^24 seeds a hit.
+        std::uint64_t seed = 1;
+        while (oracle_uniform(seed, lengths[0] + 1, ops::kSamplePurposeSpeculativeBlockAccept, 1) != 0.0f) { ++seed; }
+        for (int row = 0; row < kSparseBatch; ++row) {
+            configs[row].temperature = 1.0f;
+            configs[row].seed        = seed;
+            for (int col = 0; col < kSparseColumns; ++col) {
+                masks[(row * kSparseColumns + col) * mask_words + a / 32] |= 1u << (a % 32);
+                logits[sparse_logit_index(row, col, a)] = f32_to_bf16(0.0f);
+                logits[sparse_logit_index(row, col, b)] = f32_to_bf16(1.0f);
+                targets[row * kSparseColumns + col]     = a;
+            }
+            for (int col = 0; col < kSparseDrafts; ++col) {
+                const std::size_t base = sparse_candidate_index(row, col, 0);
+                for (int c = 0; c < kSparseCandidates; ++c) { ids[base + c] = 100 + c; }
+                ids[base]     = a;
+                ids[base + 1] = b;
+                q[base]       = 0.5f;
+                q[base + 1]   = 0.5f;
+            }
+            drafts[row * kSparseDrafts] = b;
+        }
+        const ops::SpeculativeAcceptExecutionEnvelope envelope{.all_rows_greedy_without_penalties = false,
+                                                               .block_verification         = true};
+        const SparseExpected oracle =
+            sparse_accept_oracle(logits, drafts, ids, q, extents, lengths, configs, history, true);
+        int failures = 0;
+        for (int row = 0; row < kSparseBatch; ++row) {
+            if (oracle.accepted[row] != 0 || oracle.anchors[row] != a) {
+                std::cerr << "zero-draw block oracle row " << row << ": accepted " << oracle.accepted[row]
+                          << ", token " << oracle.anchors[row] << " (expected 0 and the allowed a)\n";
+                ++failures;
+            }
+        }
+        std::cout << "zero-draw block case: seed " << seed << '\n';
+        return failures + execute_sparse_accept_case("sparse block zero draw against a zero threshold", targets, logits,
+                                                     drafts, ids, q, extents, lengths, anchors, configs, history,
+                                                     envelope);
     }
 
     int repeated_history_case(bool stochastic, bool mtp_onehot = false) {
@@ -2956,6 +3012,7 @@ INFERNIX_OP_TEST(speculative_round) {
         failures += SparseAcceptSuite(k, 8).grammar_mask_case();
         failures += SparseAcceptSuite(k, 8).zero_residual_mask_case(false);
         failures += SparseAcceptSuite(k, 8).zero_residual_mask_case(true);
+        failures += SparseAcceptSuite(k, 8).zero_draw_block_case();
         failures += suite.sparse_greedy_direct_case(0, true);
         failures += SparseAcceptSuite(k, 1).repeated_history_case(false);
         failures += SparseAcceptSuite(k, 1).repeated_history_case(true);

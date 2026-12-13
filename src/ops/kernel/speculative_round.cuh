@@ -335,8 +335,9 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
 // its expected accepted length. With P_c the processed target and Q_c the proposal law of
 // column c, p_0 = 1 and p_i = min(p_{i-1} P_{i-1}(d_{i-1}) / Q_{i-1}(d_{i-1}), 1) (0 for a draft
 // outside its candidates, which was not drawn from Q). Each prefix i < extent passes when
-// eta_i <= S_i / (S_i + 1 - p_i), S_i = sum_x max(p_i P_i(x) - Q_i(x), 0) over column i's support,
-// and the full chain when eta_extent <= p_extent; eta_i is (seed, L+i, SpeculativeBlockAccept, i),
+// eta_i < S_i / (S_i + 1 - p_i), S_i = sum_x max(p_i P_i(x) - Q_i(x), 0) over column i's support,
+// and the full chain when eta_extent < p_extent (eta on the 24-bit grid of [0, 1) passes with probability exactly
+// the threshold: a zero threshold passes nothing, not even a zero draw); eta_i is (seed, L+i, SpeculativeBlockAccept, i),
 // unique to the round, since tau depends on every eta_i and the token rule's (seed, L+i,
 // SpeculativeAccept, 0) would meet the next round again. The longest passing prefix tau is accepted:
 // a bonus from P_extent when it is the chain, else a correction from max(p_tau P_tau - Q_tau, 0) with
@@ -389,7 +390,7 @@ __device__ __forceinline__ void speculative_sparse_warp_block_accept(
         }
         const float eta = sampling_uniform(cfg.seed, old_length + i, kSamplePurposeSpeculativeBlockAccept,
                                            static_cast<unsigned>(i));
-        if (eta <= threshold) {
+        if (eta < threshold) {
             tau   = i;
             p_tau = p;
         }
