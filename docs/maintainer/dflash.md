@@ -466,8 +466,12 @@ has the 27B drafter's mathematics at the geometry above; the fused Ops register 
   verifies by sparse rejection sampling with the selector's laws (one-hot for its greedy rows and
   at an n-gram row's copies); a round of greedy rows, whose drafts are deterministic, takes the
   greedy acceptance. Greedy output equals plain decoding either way.
-- **Implementation.** [`execution/dflash2.cpp`](../../src/models/qwen4/execution/dflash2.cpp)
-  (the drafter's Op sequence, no state) and
+- **Implementation.** [`models/dflash2/backbone.cpp`](../../src/models/dflash2/backbone.cpp)
+  (the operands, the context materializer, the block's layer stack and its workspace terms,
+  shared with Qwen3.5's and Inkling 2's drafters; Qwen3.5 materializes its context in
+  `execution/draft.cpp`, the path its DSpine drafter shares),
+  [`execution/dflash2.cpp`](../../src/models/qwen4/execution/dflash2.cpp) (the block's
+  embeddings, the head's candidates and the selector, no state) and
   [`program/dflash2_program.cpp`](../../src/models/qwen4/program/dflash2_program.cpp) (ring,
   features, io, graphs).
 

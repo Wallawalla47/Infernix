@@ -7,11 +7,9 @@
 
 #include "core/nvtx.h"
 #include "infernix/ops/argmax.h"
-#include "infernix/ops/dynamic_grouped_conv.h"
 #include "infernix/ops/context_kv_materialize.h"
 #include "infernix/ops/dspine.h"
 #include "infernix/ops/rmsnorm_rope.h"
-#include "infernix/ops/rmsnorm_pack_tail.h"
 #include "infernix/ops/linear_topk.h"
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
@@ -275,31 +273,6 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
     }
 }
 
-void prepare_dynamic_branch(ExecutionCore& execution, const Tensor& residual, const Tensor& norm,
-                            float eps, const DynamicConvParameters& weights,
-                            workspace::DFlash2BranchRoots& branch) {
-    auto scope      = execution.work.scope();
-    const int width = residual.ne[1], batch = residual.ne[2];
-    WorkspaceArena scratch(execution.work.alloc_bytes(
-        ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(residual.ne[0], width, width, batch,
-                                                                           batch)));
-    ops::rmsnorm_dynamic_grouped_conv_prepare(
-        residual, norm, eps, weights.base_kernel, weights.kernel_projection.weight, branch.prepared,
-        branch.finish_delta, scratch, execution.device.stream);
-}
-
-void finish_dynamic_branch(ExecutionCore& execution, const Tensor& input,
-                           const LinearParameters& projection, const DynamicConvParameters& weights,
-                           const Tensor& finish_delta, Tensor& residual) {
-    auto scope      = execution.work.scope();
-    const int width = input.ne[1], batch = input.ne[2];
-    WorkspaceArena scratch(
-        execution.work.alloc_bytes(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-            residual.ne[0], input.ne[0], width, width, batch, batch)));
-    ops::linear_dynamic_grouped_conv_add(input, projection.weight, weights.base_kernel,
-                                         finish_delta, residual, scratch, execution.device.stream);
-}
-
 // Copies the leading columns of a dense [inner, source_columns, B] staging tensor into the
 // [inner, destination_columns, B] frame tensor.
 void copy_leading_columns(const Tensor& source, const Tensor& destination, std::int32_t batch,
@@ -448,67 +421,18 @@ void propose_dflash2_rows(DFlashBatchContext& state, qwen3_5::DFlashDecodeState&
         Tensor flat_residual = residual.view({dimension(target.hidden_size), columns});
         ops::embedding(ids.view({columns}), state.execution.parameters.text.token_embedding,
                        flat_residual, stream);
-        for (std::size_t layer_index = 0; layer_index < weights.layers.size(); ++layer_index) {
-            const auto& layer = weights.layers[layer_index];
-            nvtx::ScopedRange layer_range(nvtx::Name::DFlashLayer, nvtx::Category::DFlash,
-                                          layer_index);
-            {
-                auto scope  = work.scope();
-                auto branch = workspace::dflash2_branch(work, target, config, width, batch);
-                prepare_dynamic_branch(state.execution, residual, layer.input_norm,
-                                       config.rms_norm_eps, *layer.attention_conv, branch);
-                Tensor query = work.alloc(
-                    DType::BF16, {dimension(config.attention.head_dim),
-                                  dimension(config.attention.num_attention_heads), width, batch});
-                Tensor key = work.alloc(
-                    DType::BF16, {dimension(config.attention.head_dim),
-                                  dimension(config.attention.num_key_value_heads), width, batch});
-                Tensor value = work.alloc(
-                    DType::BF16, {dimension(config.attention.head_dim),
-                                  dimension(config.attention.num_key_value_heads), width, batch});
-                Tensor query_flat =
-                    query.view({dimension(config.attention.query_width()), columns});
-                Tensor key_flat   = key.view({dimension(config.attention.key_width()), columns});
-                Tensor value_flat = value.view({dimension(config.attention.key_width()), columns});
-                ops::attn_input_proj(branch.prepared.view({dimension(target.hidden_size), columns}),
-                                     layer.query_key_value.weight, query_flat, key_flat, value_flat,
-                                     stream);
-                ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm,
-                                  weights.rope, query, key, stream);
-                Tensor attention = work.alloc(
-                    DType::BF16, {dimension(config.attention.head_dim),
-                                  dimension(config.attention.num_attention_heads), width, batch});
-                ops::sliding_window_attention(
-                    query, key, value, positions, valid_columns, state_slots,
-                    {dimension(config.attention.head_dim),
-                     dimension(config.attention.num_attention_heads),
-                     dimension(config.attention.num_key_value_heads)},
-                    dimension(config.sliding_window.value_or(0)), ops::SlidingWindowMask::Symmetric,
-                    static_cast<float>(1.0 / std::sqrt(double(config.attention.head_dim))),
-                    state.dflash.local_layer(static_cast<std::uint32_t>(layer_index)),
-                    envelopes.local, work, attention, stream);
-                finish_dynamic_branch(
-                    state.execution,
-                    attention.view({dimension(config.attention.query_width()), width, batch}),
-                    layer.output, *layer.attention_conv, branch.finish_delta, residual);
-            }
-            {
-                auto scope  = work.scope();
-                auto branch = workspace::dflash2_branch(work, target, config, width, batch);
-                prepare_dynamic_branch(state.execution, residual, layer.post_attention_norm,
-                                       config.rms_norm_eps, *layer.mlp_conv, branch);
-                Tensor intermediate =
-                    work.alloc(DType::BF16, {dimension(config.intermediate_size), width, batch});
-                Tensor intermediate_flat =
-                    intermediate.view({dimension(config.intermediate_size), columns});
-                project_swiglu(branch.prepared.view({dimension(target.hidden_size), columns}),
-                               layer.mlp.gate_up, intermediate_flat, work, stream);
-                finish_dynamic_branch(state.execution, intermediate, layer.mlp.down,
-                                      *layer.mlp_conv, branch.finish_delta, residual);
-            }
+        // The layers (the shared backbone's stack over each layer's context ring), then the mask columns' final
+        // hidden.
+        std::array<CyclicKVCacheLayerView, ops::kContextKVMaterializeMaxLayers> ring{};
+        const std::size_t layers = weights.layers.size();
+        if (layers > ring.size()) { throw std::invalid_argument("DFlash2: more drafter layers than context rings"); }
+        for (std::size_t layer = 0; layer < layers; ++layer) {
+            ring[layer] = state.dflash.local_layer(static_cast<std::uint32_t>(layer));
         }
-        Tensor hidden = work.alloc(DType::BF16, {dimension(target.hidden_size), mask_columns});
-        ops::rmsnorm_pack_tail(residual, weights.final_norm, hidden, stream);
+        const Tensor hidden = models::dflash2::block(*state.execution.parameters.dflash2,
+                                                     dflash2_geometry(target, config), residual, positions,
+                                                     valid_columns, state_slots, std::span(ring.data(), layers),
+                                                     envelopes.local, work, stream);
         // A proposal landing in another frame keeps the lattice's per-position candidates apart
         // from the per-column candidates the verifier reads.
         const bool staged = into != nullptr;

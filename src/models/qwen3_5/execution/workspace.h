@@ -280,22 +280,6 @@ DFlashAttentionRoots dflash_attention(Allocator& allocator, const TextConfig& ta
     };
 }
 
-// Dynamic-convolution outputs remain live through the corresponding attention/MLP branch.
-struct DFlash2BranchRoots {
-    Tensor prepared;
-    Tensor finish_delta;
-};
-
-template <class Allocator>
-DFlash2BranchRoots dflash2_branch(Allocator& allocator, const TextConfig& target,
-                                  const DraftConfig& config, std::int32_t width,
-                                  std::int32_t batch) {
-    return {allocator.alloc(DType::BF16, {dimension(target.hidden_size), width, batch}),
-            allocator.alloc(DType::BF16,
-                            {dimension(target.hidden_size / config.dflash2->conv_group_size), 2,
-                             width, batch})};
-}
-
 struct DFlashMlpRoots {
     Tensor hidden;
     Tensor intermediate;

@@ -4,7 +4,9 @@ add_library(infernix_model_loading STATIC registry.cpp ablate/binding.cpp bf16_p
 infernix_internal_includes(infernix_model_loading)
 target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_text infernix_ops)
 
-add_library(infernix_model_runtime STATIC ablate/parameters.cpp ablate/gate.cpp ablate/request_gate.cpp output_text.cpp)
+# The DFlash2 drafter backbone (dflash2/backbone.h) is shared by the families that bind a DFlash2 companion.
+add_library(infernix_model_runtime STATIC ablate/parameters.cpp ablate/gate.cpp ablate/request_gate.cpp dflash2/backbone.cpp
+  output_text.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support

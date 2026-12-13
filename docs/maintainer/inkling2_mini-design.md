@@ -1720,8 +1720,8 @@ Inkling `get_input_embeddings` applies `embed_norm`), the selector's softcap com
 (`selector_softcap_mode` `after_correction`, `candidate_selector_path`'s `edge_softcap`), and the candidates come from
 the real vocabulary (the checkpoint's codebooks are its 201,024-row padded storage; the companion keeps 200,058).
 
-- **Ops.** The Flash-Next drafter's fused Ops at Inkling 2 Mini's widths (`execution/dflash2.cpp`): the context
-  materializer, the dynamic convolutions' prepare and finish, the Q/K/V projection, SwiGLU, sliding-window attention,
+- **Ops.** The Flash-Next drafter's backbone (`models/dflash2/backbone.cpp`, from `execution/dflash2.cpp`) and fused
+  Ops at Inkling 2 Mini's widths: the context materializer, the dynamic convolutions' prepare and finish, the Q/K/V projection, SwiGLU, sliding-window attention,
   the final norm over the mask columns, the selector path; the head is the target's (`Forward::project_head`, on 8-bit
   inputs where the head is 8-bit) with `logits_topk`; the selector's hidden projection Inkling's `projections_dmma`.
 - **Context.** Each lane's five rings (BF16 K, FP16 V, 2,048 slots: exactly the window, 40 MiB a lane) hold committed

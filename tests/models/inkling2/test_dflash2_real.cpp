@@ -250,7 +250,7 @@ std::vector<double> head_norm_rope(const std::vector<double>& x, int heads, cons
 struct LayerHost {
     std::vector<double> input_norm, post_norm, q_norm, k_norm, attention_base, mlp_base;
     Matrix qkv, ck, cv, o, gate_up, down, attention_delta, mlp_delta;
-    explicit LayerHost(const m::DFlash2LayerOperands& l)
+    explicit LayerHost(const infernix::models::dflash2::LayerOperands& l)
         : input_norm(vec(l.input_norm)), post_norm(vec(l.post_attention_norm)), q_norm(vec(l.query_norm)),
           k_norm(vec(l.key_norm)), attention_base(vec(l.attention_base)), mlp_base(vec(l.mlp_base)),
           qkv(l.query_key_value), ck(l.context_key), cv(l.context_value), o(l.output), gate_up(l.gate_up), down(l.down),
@@ -336,7 +336,7 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
     cuda(cudaStreamSynchronize(device.stream), "draft");
 
     // The oracle's weights and inputs.
-    const m::DFlash2Operands& d = *p.dflash2;
+    const infernix::models::dflash2::Operands& d = *p.dflash2;
     const Matrix fc(d.feature_projection), selector(d.selector_hidden);
     const std::vector<double> context_norm = vec(d.context_norm), final_norm = vec(d.final_norm);
     std::vector<LayerHost> layers;

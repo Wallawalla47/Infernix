@@ -1,0 +1,202 @@
+#include "models/dflash2/backbone.h"
+
+#include "core/nvtx.h"
+#include "infernix/ops/attn_input_proj.h"
+#include "infernix/ops/context_kv_materialize.h"
+#include "infernix/ops/dynamic_grouped_conv.h"
+#include "infernix/ops/linear_swiglu.h"
+#include "infernix/ops/rmsnorm.h"
+#include "infernix/ops/rmsnorm_pack_tail.h"
+#include "infernix/ops/rmsnorm_rope.h"
+#include "infernix/ops/silu_mul.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+namespace infernix::models::dflash2 {
+namespace {
+
+constexpr std::size_t kSlack = 256; // an arena allocation's alignment
+constexpr auto kQ8           = QType::Q8_G32_FP16;
+constexpr auto kA16          = ops::LinearPolicy::A16Only;
+
+// The norm and dynamic-conv prepare in an arena of its own carved from `work` and released on return, so the branch's
+// later buffers reuse it (block_terms counts the larger of it and the next scratch); a call that needs no scratch (the
+// fused route: H 2560, at most 16 columns) runs in `work` itself, as an arena cannot be empty.
+void prepare(const Tensor& residual, const Tensor& norm, float eps, const Tensor& base, const Weight& projection,
+             Tensor& prepared, Tensor& delta, WorkspaceArena& work, cudaStream_t s) {
+    const std::size_t bytes = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+        residual.ne[0], residual.ne[1], residual.ne[1], residual.ne[2], residual.ne[2]);
+    if (bytes == 0) {
+        ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, eps, base, projection, prepared, delta, work, s);
+        return;
+    }
+    auto scope = work.scope();
+    WorkspaceArena scratch(work.alloc_bytes(bytes));
+    ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, eps, base, projection, prepared, delta, scratch, s);
+}
+
+} // namespace
+
+void materialize(const Operands& operands, const Geometry& geometry, const Tensor& features, std::int32_t width,
+                 std::int32_t rows, const Tensor& positions, const Tensor& counts, const Tensor& slots,
+                 std::span<const CyclicKVCacheLayerView> ring, std::uint32_t count_min, std::uint32_t count_max,
+                 WorkspaceArena& work, cudaStream_t s) {
+    const std::int32_t H = geometry.hidden, cells = width * rows;
+    if (ring.size() != operands.layers.size() || operands.layers.size() > ops::kContextKVMaterializeMaxLayers) {
+        throw std::invalid_argument("DFlash2: one context ring layer per drafter layer");
+    }
+    const nvtx::ScopedRange range(nvtx::Name::DFlashContextAppend, nvtx::Category::DFlash, static_cast<std::uint64_t>(cells));
+    Tensor projected = work.alloc(DType::BF16, {H, cells});
+    ops::linear(features, operands.feature_projection, projected, operands.feature_policy, work, s);
+    Tensor context = work.alloc(DType::BF16, {H, width, rows});
+    Tensor flat    = context.view({H, cells});
+    ops::rmsnorm(projected, operands.context_norm, geometry.rms_norm_eps, false, flat, s);
+    std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeMaxLayers> layers;
+    for (std::size_t l = 0; l < operands.layers.size(); ++l) {
+        const LayerOperands& layer = operands.layers[l];
+        layers[l]                  = {layer.context_key, layer.context_value, layer.key_norm, ring[l]};
+    }
+    ops::context_kv_materialize(context, positions, counts, slots, std::span(layers.data(), operands.layers.size()),
+                                geometry.rope_theta, {count_min, count_max}, work, s);
+}
+
+Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residual, const Tensor& positions,
+             const Tensor& valid, const Tensor& slots, std::span<const CyclicKVCacheLayerView> ring,
+             ops::SlidingWindowAttentionExecutionEnvelope envelope, WorkspaceArena& work, cudaStream_t s) {
+    const std::int32_t H = geometry.hidden, W = residual.ne[1], B = residual.ne[2], columns = W * B;
+    const std::int32_t D = geometry.head_dim, Hq = geometry.heads, Hk = geometry.kv_heads, I = geometry.intermediate;
+    const std::int32_t G = H / geometry.conv_group;
+    if (ring.size() != operands.layers.size()) { throw std::invalid_argument("DFlash2: one ring layer per drafter layer"); }
+    const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+    for (std::size_t l = 0; l < operands.layers.size(); ++l) {
+        const LayerOperands& layer = operands.layers[l];
+        const nvtx::ScopedRange layer_range(nvtx::Name::DFlashLayer, nvtx::Category::DFlash, l);
+        {
+            // Attention: prepare (norm, dynamic conv), Q/K/V, Q/K norm and RoPE, attention over the ring and the
+            // block, then the output projection, conv finish and residual add.
+            auto scope      = work.scope();
+            Tensor prepared = work.alloc(DType::BF16, {H, W, B});
+            Tensor delta    = work.alloc(DType::BF16, {G, 2, W, B});
+            prepare(residual, layer.input_norm, geometry.rms_norm_eps, layer.attention_base, layer.attention_projection,
+                    prepared, delta, work, s);
+            Tensor q = work.alloc(DType::BF16, {D, Hq, W, B});
+            Tensor k = work.alloc(DType::BF16, {D, Hk, W, B});
+            Tensor v = work.alloc(DType::BF16, {D, Hk, W, B});
+            {
+                Tensor qf = q.view({D * Hq, columns}), kf = k.view({D * Hk, columns}), vf = v.view({D * Hk, columns});
+                ops::attn_input_proj(prepared.view({H, columns}), layer.query_key_value, qf, kf, vf, s);
+            }
+            ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, operands.rope, q, k, s);
+            Tensor attention = work.alloc(DType::BF16, {D, Hq, W, B});
+            ops::sliding_window_attention(q, k, v, positions, valid, slots, {D, Hq, Hk}, geometry.window, geometry.mask,
+                                          scale, ring[l], envelope, work, attention, s);
+            WorkspaceArena scratch(work.alloc_bytes(
+                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B)));
+            ops::linear_dynamic_grouped_conv_add(attention.view({D * Hq, W, B}), layer.output, layer.attention_base,
+                                                 delta, residual, scratch, s);
+        }
+        {
+            // MLP: prepare, SwiGLU(gate, up), then down, conv finish and residual add.
+            auto scope      = work.scope();
+            Tensor prepared = work.alloc(DType::BF16, {H, W, B});
+            Tensor delta    = work.alloc(DType::BF16, {G, 2, W, B});
+            prepare(residual, layer.post_attention_norm, geometry.rms_norm_eps, layer.mlp_base, layer.mlp_projection,
+                    prepared, delta, work, s);
+            Tensor product = work.alloc(DType::BF16, {I, W, B});
+            {
+                Tensor flat = product.view({I, columns});
+                if (layer.gate_up.qtype == QType::NVFP4 && geometry.nvfp4_gate_up == Nvfp4GateUp::LinearThenSwiGlu) {
+                    // The NVFP4 linear's A16 route over the stacked parent, then SwiGLU of its gate rows [0, I) and
+                    // up rows [I, 2I).
+                    auto inner     = work.scope();
+                    Tensor gate_up = work.alloc(DType::BF16, {2 * I, columns});
+                    ops::linear(prepared.view({H, columns}), layer.gate_up, gate_up, layer.gate_up_policy, work, s);
+                    ops::silu_mul(gate_up.slice(0, 0, I), gate_up.slice(0, I, I), flat, s);
+                } else {
+                    // The fused SwiGLU of the Q8 or NVFP4 parent (gate rows [0, I), up rows [I, 2I)).
+                    ops::linear_swiglu(prepared.view({H, columns}), layer.gate_up, flat, layer.gate_up_policy, work, s);
+                }
+            }
+            WorkspaceArena scratch(work.alloc_bytes(
+                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B, layer.down.qtype)));
+            ops::linear_dynamic_grouped_conv_add(product, layer.down, layer.mlp_base, delta, residual, scratch, s);
+        }
+    }
+    // The mask columns' final hidden.
+    Tensor hidden = work.alloc(DType::BF16, {H, (W - 1) * B});
+    ops::rmsnorm_pack_tail(residual, operands.final_norm, hidden, s);
+    return hidden;
+}
+
+std::size_t materialize_bytes(const Geometry& geometry, std::int32_t layers, std::int32_t feature_width,
+                              std::int32_t columns, std::int32_t rows) {
+    const std::size_t H = static_cast<std::size_t>(geometry.hidden);
+    const std::size_t cells = static_cast<std::size_t>(columns) * static_cast<std::size_t>(rows);
+    return 2 * (H * cells * 2 + kSlack) +
+           ops::linear_workspace_capacity_bytes(kQ8, geometry.hidden, feature_width, kA16, 1,
+                                                static_cast<std::int32_t>(cells)) +
+           ops::context_kv_materialize_workspace_capacity_bytes(layers, geometry.kv_heads, rows, 1, columns);
+}
+
+BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b, std::uint32_t max_context,
+                       const Operands* bound) {
+    const std::int32_t H = geometry.hidden, I = geometry.intermediate, q = geometry.heads * geometry.head_dim;
+    const std::int32_t cells = w * b;
+    BlockTerms t;
+    t.prepare       = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(H, w, w, b, b);
+    t.window        = ops::sliding_window_attention_workspace_capacity_bytes(
+        {geometry.head_dim, geometry.heads, geometry.kv_heads}, geometry.window, {0, max_context}, w, w, b);
+    t.add_attention = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, q, w, w, b, b);
+    if (bound != nullptr) {
+        if (geometry.nvfp4_gate_up != Nvfp4GateUp::FusedSwiGlu) {
+            throw std::invalid_argument("DFlash2: bound operands size the fused SwiGLU only");
+        }
+        for (const LayerOperands& layer : bound->layers) {
+            t.swiglu  = std::max(t.swiglu, ops::linear_swiglu_workspace_capacity_bytes(
+                                                layer.gate_up.qtype, layer.gate_up.n, layer.gate_up.k,
+                                                layer.gate_up_policy, 1, cells));
+            t.add_mlp = std::max(t.add_mlp, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                                 H, I, w, w, b, b, layer.down.qtype));
+        }
+        return t;
+    }
+    // The MLP's gate/up and down Q8 or NVFP4 (the plan sees only the configuration): the larger.
+    struct Nvfp4Mlp {
+        std::size_t gate_up = 0, add = 0;
+    };
+    const Nvfp4Mlp nvfp4 = [&]() -> Nvfp4Mlp {
+        if (geometry.nvfp4_gate_up == Nvfp4GateUp::LinearThenSwiGlu) {
+            // The [2I] product, then the linear's scratch; its Ops register every shape this form is used at, so an
+            // unregistered one fails the plan.
+            return {(2 * static_cast<std::size_t>(I) * static_cast<std::size_t>(cells) * 2 + kSlack) +
+                        ops::linear_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
+                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
+        }
+        // The fused SwiGLU registers NVFP4 only at the shapes of the drafters that have an NVFP4 MLP (Qwen4-35B-A3B's);
+        // elsewhere (Flash-Next's drafter, Q8 only) nothing is planned for it.
+        try {
+            return {ops::linear_swiglu_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
+                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
+        } catch (const std::invalid_argument&) { return {}; }
+    }();
+    t.add_mlp = std::max(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b), nvfp4.add);
+    t.swiglu  = std::max(ops::linear_swiglu_workspace_capacity_bytes(kQ8, 2 * I, H, kA16, 1, cells), nvfp4.gate_up);
+    return t;
+}
+
+std::size_t branch_bytes(const Geometry& geometry, const BlockTerms& t, std::size_t cells) {
+    const auto H = static_cast<std::size_t>(geometry.hidden), I = static_cast<std::size_t>(geometry.intermediate);
+    const auto q  = static_cast<std::size_t>(geometry.heads) * static_cast<std::size_t>(geometry.head_dim);
+    const auto kv = static_cast<std::size_t>(geometry.kv_heads) * static_cast<std::size_t>(geometry.head_dim);
+    const std::size_t G = H / static_cast<std::size_t>(geometry.conv_group);
+    const std::size_t branch    = (H * cells * 2 + kSlack) + (G * 2 * cells * 2 + kSlack);
+    const std::size_t attention = branch + (q + 2 * kv) * cells * 2 + 3 * kSlack + (q * cells * 2 + kSlack) +
+                                  std::max(t.prepare, t.window) + t.add_attention + 2 * kSlack;
+    const std::size_t mlp = branch + (I * cells * 2 + kSlack) + std::max(t.prepare, t.swiglu) + t.add_mlp + 2 * kSlack;
+    return std::max(attention, mlp);
+}
+
+} // namespace infernix::models::dflash2

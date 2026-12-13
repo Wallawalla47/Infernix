@@ -632,7 +632,8 @@ structure that the table above describes:
   only shrink: an entry whose include is gone fails the check until it is removed. Code that two
   families share and that needs nothing family-specific moves to a shared area instead (the n-gram
   sources to `src/runtime/speculative`, the BPE tokenizer to `src/text`). Shared model code
-  (`src/models/*.h`, `src/models/ablate`) includes no family.
+  (`src/models/*.h`, `src/models/ablate`, the DFlash2 drafter's backbone `src/models/dflash2`)
+  includes no family.
 - Every `INFERNIX_TMP_*` name in `src` and `include` is registered in
   `src/core/temporary_switches.cpp` with the date it reached main, and nothing else reads one from
   the environment. `check_source_rules.py switches` lists them oldest first.
