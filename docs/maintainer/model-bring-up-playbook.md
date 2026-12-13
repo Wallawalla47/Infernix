@@ -1,19 +1,81 @@
 # Model bring-up playbook
 
 How to add the next model, or the next member of a supported family, to Infernix with full functionality and
-optimised kernels in the fewest working days. Agents should run it in order: each phase has an entry gate, work and
-an exit gate. It does not replace the authorities it names:
+optimised kernels in the fewest working days. Start with §0. Phase numbers identify deliverables. Independent
+work can start as soon as its inputs exist. The following references govern the work:
 
 - [engine architecture](engine-architecture.md): ownership
 - [op development](op-development.md): Op qualification and performance evidence
 - [model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths): fast paths
 - the model's own design document: model facts, decisions and status
 
-Written 2026-12-10 from the Qwen4-35B-A3B bring-up (2026-12-04 to 2026-12-10). It also draws on the Inkling 2 and
+The historical record below was written 2026-12-10 from the Qwen4-35B-A3B bring-up (2026-12-04 to 2026-12-10). It also draws on the Inkling 2 and
 Qwen3.8-Flash-Next records:
 
 - [Inkling 2 design §3.2](inkling2_mini-design.md#32-lessons-from-infernixs-record-applied-here), lessons L1-L27
 - [Flash-Next design §19.3](qwen3_8-flash-next-design.md), the measured results
+
+---
+
+## 0. Start here
+
+### Choose the work from the diff
+
+Read the checkpoint and compare it with a supported model (§2). Choose per component, since a derivative
+can reuse the decoder and still need a new frontend or drafter. All three cases owe the same applicable
+features and release checks.
+
+| What changed | Shortest route to evidence |
+|---|---|
+| Training weights, packaging or recipe, same kernel configuration | Exercise the existing converter and Engine first. Verify binding, stored formats, activation permissions, tokenizer, template, sampling defaults and components. Cite the existing census and qualifications that apply. Run the artifact's own real and release checks. No checkpoint-specific execution registration. |
+| New shapes, packing, residency or route in a known family | Diff the census against that family. Probe and tune the affected rows, including tails and dispatch boundaries. Recheck planning, graphs, cache state and callers that depend on them. |
+| New mathematics or state | Specify the equations, independent oracle, casts and state transitions before implementing the affected Ops. For a new family, check the Program contract and shared startup steps (§4.2) early. Reuse the existing Engine and serving contracts. |
+
+A shared name or parameter count proves no equivalence. Check the selected kernels, operand formats, shapes,
+options and costs under [model quality §6.1](model-quality.md#61-the-reproducible-route-and-the-fast-paths).
+If any differ, reopen the affected rows. Keep valid evidence for the rest, including negative results.
+
+### First GPU window
+
+Aim for one real artifact through conversion, planning, load, prefill, decode and teacher-forced scoring in
+the first available GPU window. For a supported configuration, try this before writing code. Check token
+IDs and the first scored positions against an independent reference. Trace the first mismatch back to
+the earliest divergent boundary. Run a second request with a warm prefix and a short concurrent peer
+to expose ownership and state errors early.
+
+For a new architecture, run the longest correct prefix of that path available. Exercise the first new
+block at its actual shape against its oracle while the remaining blocks are being built. Record the
+first missing dependency and attack it next. Keep partial work on the development branch. An existing
+generic implementation can unblock an experiment if its use is visible in the census. It cannot close
+a tuned row, supply a release timing or silently reach the shipped default.
+
+### Keep the next build moving
+
+Review competing designs at the next integration build. Give each a rejection criterion, the smallest
+real workload that can decide it and the next test if inconclusive. Drop a design on a decisive failure.
+For example, change a tile that exceeds the shared memory limit before spending a whole-model window
+on it. A close untuned timing is inconclusive (§3.3).
+
+Order GPU time by the decision it unlocks. Reproduce the first wrong score or missing route, run short
+discriminating comparisons, then batch stable qualification runs. Schedule long reference jobs in
+available windows from the start. Keep comparable arms on the same fixtures and build options.
+
+### Plan by dependency
+
+1. **From the checkpoint headers** start the parity table (§2.4), provisional census, converter checks,
+   reference fixtures and performance targets. Identify missing inputs and tests while the first run starts.
+2. **From confirmed interfaces and shapes** work on binding, frontend, launcher, test fixtures, Ops and
+   Program planning together. Size for the agreed envelope. Race plausible precision choices in isolated
+   builds against the same fixtures. Use provisional settings for experiments and record what can change.
+3. **As each route is runnable** exercise it through the public Engine (§6). Bring up prefill,
+   decode and scoring together, then each applicable feature as its dependencies land. Begin qualification
+   on stable configurations. Keep experimental paths out of automatic selection.
+4. **Before declaring parity** join the completed routes, check their interactions, qualify the combined
+   defaults and verify the final profiles (§7). Revisit only evidence invalidated by changes. Finish §8.
+
+For example, a derivative with identical kernels and a different chat template can go straight to token-ID
+goldens and real artifact checks while reusing the kernel evidence. A new hidden width reopens projection
+and norm coverage even if the template is identical.
 
 ---
 
@@ -71,8 +133,7 @@ was built from Qwen3.8-27B's feature inventory alone and left out features Infer
 Each was added as its own round afterwards (`f07ff163c`, `7faa18ab7`, `3aff2b72a`, `a3708d8af`), and each went back
 over kernels, the memory plan and the launcher. That cost was avoidable: the omission was the design's failing, not
 new scope. The release's engine comparison and README tables were likewise owed by the requirement "fastest in the
-world", and needed a harness planned from the start. §10 is the complete inventory that closes this gap for the next
-model.
+world", and needed a harness planned from the start. §10 records what the 35B ran. §2.4 checks the next design against all families.
 
 Not avoidable:
 
@@ -140,7 +201,7 @@ implementation", but the scope was incomplete and four mechanisms that would enf
 4. **No integration gate on a whole-model profile.** Integration shipped once tests passed. The first whole-model
    profile then turned up bin-A items for two more days.
 
-This playbook adds the complete inventory (§10) and those four mechanisms, plus durable records (§9.3) so that
+This playbook adds the cross-family check (§2.4 and §10) and those four mechanisms, plus durable records (§9.3) so that
 rejected ideas are not tried again.
 
 ### 1.4 The same pattern in earlier bring-ups
@@ -205,9 +266,9 @@ precision class. Each addition cost its own round of fixes and validation.
 
 ---
 
-## 2. Phase 0: intake (hours; no engine code)
+## 2. Phase 0: intake and first execution attempt
 
-**Entry:** the owner names the model and the checkpoints.
+**Entry:** the model, available checkpoints and requested deliverable are identified.
 
 ### 2.1 Facts
 
@@ -225,43 +286,76 @@ precision class. Each addition cost its own round of fixes and validation.
 
 ### 2.2 Downloads and references
 
-- Get the owner's approval for every download in one list (size, destination, phase). Start them at once.
+- Check local inputs by explicit path. Start in-scope downloads together. Bundle any outstanding decisions on
+  large or external inputs with size, destination and first dependent check.
 - Store the reference logits (llama.cpp BF16 GGUF or Transformers, cross-checked) for the KLD corpus
   ([quality reference](../quality.md)).
 
 ### 2.3 The survey: other engines, and when to look again
 
-- For each of NInfer, Basalt, Strata, SGLang, vLLM, TokenSpeed and llama.cpp, note what it implements for this model
-  and whether it runs on SM120.
+- Reuse current findings on NInfer, Basalt, Strata, SGLang, vLLM, TokenSpeed and llama.cpp. Investigate
+  changes that could affect a decision or requested comparison on SM120 alongside the first build.
 - **Schedule re-surveys** at the start of Phases 4 and 6, and before the release. A new port of the same model by a
   faster engine changes the targets: NInfer's 35B appeared hours after the 35B design was written.
 
-**Copy §10 into the new design's parity table now**, so the census (§4) and the register (§3.3) start from the
-whole inventory.
+### 2.4 Build the parity table from the whole engine
 
-**Exit:** the facts and diff written into the new design document (§9.1), semantic questions answered or assigned to
-an acceptance run, downloads running, and reference logits stored or scheduled.
+Use §10 as a starting example. Check the [CLI](../cli.md), [serving](../serving.md), executable help,
+[model guides](../README.md), launcher options and [tests](../../tests/README.md) for **all** families.
+Do this at intake and reconcile changes before sign-off. Keep one table in the model design, outside the
+runtime. Split a row whenever its expected behaviour, implementation or evidence differs.
+
+| Feature and source | Applicable artifact, route and conditions | Expected behaviour | Work and dependency | Check and evidence | Result |
+|---|---|---|---|---|---|
+| Example from Qwen4, fixed DFlash2 tree with VQ2 KV | Explicit tree size | Startup refuses it | Reuse validation | Exercise the refusal and check its reason | Pending |
+| Same configuration, automatic tree selection | Automatic size | Warn and verify chains | Reuse dispatch | Check warning and actual chain rounds | Pending |
+| Same drafter, supported KV and shape | Eligible tree forced in a test | Verify a tree and commit the accepted branch | Instantiate verifier and state updates | Count tree rounds and check committed state | Pending |
+
+These examples describe Qwen4, not limits to impose on another model. Include at least these cross-family
+differences when deciding applicability:
+
+- **Drafting** covers MTP, DFlash, DFlash2, DSpark and DSpine, bundled and external companions,
+  proposal heads, copies, chains, rows and trees. Qwen3.5-family MTP trees exist even though the 35B
+  refuses them. Check explicit selection, automatic choice, absent components and mismatched companions.
+- **Memory and precision** include sliding-window KV separate from main KV, weight and activation options,
+  expert scale compression, striping and tail skipping. Check [CLI options](../cli.md#common-options)
+  for restrictions. A model without RoPE cannot use YaRN.
+- **Frontend and integrations** include sampling presets, special tokens, stops, continuation, custom
+  templates, constraints, media, adapters, loop pass controls, request overrides, streaming and scoring.
+  Compare CLI, API and launcher behaviour where each exposes the feature.
+
+Track work (reuse, instantiate, build) separately from results (pending, blocked, failed, passed).
+Give each inapplicable row its architectural reason and record scope decisions per §3.3. An unavailable
+test artifact is a blocker for that check. For example, a missing published LoRA need not block a
+generated adapter test. A documented refusal is evidence only for that restriction. It cannot close
+a missing applicable capability.
+
+**Exit:** the design records the diff, the applicable features, open questions with their deciding checks,
+inputs and expected test coverage. Settle each open question before its dependent implementation.
 
 ---
 
-## 3. Phase 1-2: targets and the one-sitting decision register
+## 3. Phases 1 and 2: targets and decisions
 
 ### 3.1 Byte and FLOP floors (Phase 1)
 
-For every Op on the critical path, compute the floor at:
+Reuse valid targets for unchanged rows. For new or changed critical Ops, estimate bytes, FLOPs, calls
+per token or chunk and launch cost at the applicable widths:
 
 - decode widths (1, 2, 4, 8, 16 columns)
 - verify widths
 - prompt chunks (512, 4K, 16K)
 
 Use the calibrated costs (L1: ~1.4 µs + bytes / 1.67 TB/s; the tensor-core peaks on record), not the specification
-sheet. The 35B's `perfmodel35.py` / `budget35.py` (`.local/qwen4-27b-plan/`) are the template.
+sheet. Record the inputs in the design. The local 35B scripts are optional examples (§9.3).
 
 ### 3.2 Reference profile (Phase 1)
 
-If any other engine runs this model, or one of the same family, on the RTX 5090:
+For new targets, use a comparable implementation on the RTX 5090 when available. Check the arithmetic,
+fusion boundaries and work per call before comparing times. For an unmatched Op, use the calibrated model
+and nearest measured kernel, label estimates and keep the external comparison open if requested.
 
-1. Build it and profile it with nsys at prefill 4K and decode C1.
+1. Reuse a matching profile or profile the comparator with nsys at prefill 4K and decode C1.
 2. Write the **per-op target table**. For each Op, record:
    - its floor
    - the reference kernel's time
@@ -277,7 +371,7 @@ measured cause.
 
 ### 3.3 Precision probe, then the decision register (Phase 2)
 
-Before integration, measure every candidate arithmetic per **route class**: decode, verify, prompt experts, prompt
+For changed rows, compare applicable candidates per **route class** before selecting defaults: decode, verify, prompt experts, prompt
 dense, head and KV. The candidates are:
 
 - A16
@@ -290,9 +384,9 @@ Measure each at the model's real shapes:
 
 - **Speed:** op benches across the width envelope.
 - **Error:** an op-level error against the FP64 oracle, and a short-corpus KLD estimate where a quick end-to-end run
-  is possible on the nearest family.
-- **Invariance:** for each route, is it chunk-width and column invariant? That decides whether it can be a default or
-  only a fast path ([model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)).
+  is possible on the nearest family. Use this estimate for triage only.
+- **Invariance:** for each route, is it chunk-width and column invariant? Use the result to check eligibility for the reproducible route. A fast path can be on
+  by default after qualification ([model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)).
 
 **What the probe instantiates.** The probe uses the existing kernels of each arithmetic, templated on geometry and
 instantiated at the new shapes with their default tiles: no tuning and no new kernels. Where an arithmetic has no
@@ -303,7 +397,10 @@ kernel at all, an estimate from the floors stands in, labelled as such. Two cons
 - The register records a provisional entry as "default X, reopen after Phase 4 with Y". It does not record a final
   choice.
 
-Then present **one decision register** for the owner to answer in one sitting:
+Record existing requirements and inherited decisions first. Present unresolved choices together. For
+comparisons, fix the baseline, workloads, metrics, aggregation and pass criteria before measuring. Identify
+the model-level quality criterion to use, since [model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)
+describes the policy but leaves the standard under revision.
 
 | Item | Options presented with their numbers | Owner answer |
 |---|---|---|
@@ -311,18 +408,22 @@ Then present **one decision register** for the owner to answer in one sitting:
 | Default arithmetic per route class and artifact | the probe matrix | |
 | Opt-ins (`--a8-activations`, `--expert-a4-activations`, `--a16-activations`) and what each maps to | | |
 | Envelope (§3.4) | | |
-| Feature scope | **Every row of §10 is in scope by default.** Present only the rows that cannot apply to this model (no MoE, no vision tower, no drafter released, no adapter published), each with the reason. A row leaves scope only by the owner's word, never by an agent's "later" | |
+| Feature scope | **Every applicable row of §2.4 is in scope.** Record architecture exclusions and missing inputs separately. Only the owner reduces scope | |
 | Comparators and release tables: engines, quality reference, workloads | | |
 | Publication bar | | |
 
-**The rule for reopening a decision:** a later measurement that reverses an entry's ranking reopens that entry only.
-The register records each change with its date and reason.
+Reopen a decision when evidence changes its assumptions or ranking. Record the reason and date, and
+recheck dependent rows, including memory, graphs, default selection and joint quality where affected.
 
-**Exit:** the register is answered and written into the design document's decisions table.
+**Exit:** the register records settled and provisional choices, the evidence that decides each open
+choice and its dependent work. Only a decision that changes an interface or envelope holds up work
+that needs that interface or envelope. Resolve provisional entries before selecting shipping defaults.
 
-### 3.4 The envelope, fixed once
+### 3.4 Size for the full envelope
 
-Fix these before any narrow kernel is written:
+Derive the supported combinations from the model, companions and product contracts before sizing narrow
+kernels. The numbers below are examples from existing families. Record the limit, the behaviour beyond
+it and which call shapes actually occur:
 
 - **Columns per call.** Decode and verify up to 16 (and 32, if trees need it); prompt chunk widths.
 - **Lanes:** 1-8.
@@ -341,15 +442,16 @@ version.
 
 ## 4. Phase 3: census and reuse map
 
-**Entry:** the register is answered.
+**Entry:** draft from the model diff during the probe. Finalise affected rows once decisions are known.
 
 ### 4.1 The census
 
-Generate a table, ideally with a script that reads the instance config, with one row per
-(Op, shape, width band, route, artifact, KV format):
+Use the instance config and actual dispatch conditions to list reachable calls. Include partial prompt
+chunks, ragged groups, the widths on either side of dispatch boundaries and the largest legal calls.
+Group identical rows with the reason and evidence for equivalence. Link back to §2.4.
 
-| Op | Shape | Widths | Route (default / fast path / reproducible / lossless / opt-in) | Artifact | Existing kernel and tuned entry? | Registration key | Target (§3.2) | Status |
-|---|---|---|---|---|---|---|---|---|
+| Op | Shape | Widths | Route | Artifact and residency | KV format | Kernel and tuned entry | Registration key | Target (§3.2) | Evidence and status |
+|---|---|---|---|---|---|---|---|---|---|
 
 - Every row whose "existing tuned entry" is *generic*, *fallback* or *none* is work for Phase 4. It must not be left
   for a profile to find.
@@ -364,6 +466,10 @@ Generate a table, ideally with a script that reads the instance config, with one
 Map each new requirement onto the existing family, Program and Ops: reuse, template on geometry, or build. Prefer a
 mode inside the existing Program to a duplicate: the 35B design §5.1 counted 450 lines of change against
 5,500-6,500 of duplication. Follow [engine architecture](engine-architecture.md) for ownership.
+
+For a new family, compile against [EngineProgramContract](../../src/runtime/contract/program.h) early
+and use the [shared startup functions](../../src/runtime/engine/instance_common.h). Check scheduling,
+cache maintenance and lifecycle behaviour through the Engine. A compile-time check alone cannot verify them.
 
 A model in a new family still takes the engine's standard contracts from the first version, never a model-local
 stand-in to be replaced later (I3):
@@ -380,9 +486,16 @@ List every `ProgramOptions` / `LoadOptions` field that `plan_device` or the RAM 
 them *before* planning, as `1a6fd419d` had to fix. The startup warning ("the VRAM plan counted … the Program plans …")
 must stay silent on every route of every artifact.
 
-### 4.4 Before trying an idea
+### 4.4 Prove the checks will run
 
-Check the tried-before and candidates lists before proposing any speed idea:
+Map each required row to a real test case, fixture and explicit artifact or companion path. Inspect the
+[certification planner](../../tools/quality/certify.py) configuration list, conformance representatives,
+functional suites and generated steps. Compare planned arms with the register. Adding a file path alone
+does not create a configuration. Extend the affected harness early where coverage is missing.
+
+### 4.5 Before trying an idea
+
+Before spending a GPU window on a speed idea, check the following records where available:
 
 - each design's rejected-alternatives table (checked in)
 - the local candidates list, `.local/improvement-candidates-2026-11-07.md` (§34 onwards hold the 35B-era items), and
@@ -395,12 +508,13 @@ listed.
 
 ## 5. Phase 4: Ops at target, in parallel
 
-**Entry:** the census is complete. Re-survey the reference engines (§2.3).
+**Entry per Op:** its semantics, shape and oracle are known. Start independent rows immediately.
+Re-survey the reference engines (§2.3) alongside this work.
 
 Work through the census rows ordered by their share of the token or chunk time from §3.1. Independent Ops go to
 sub-agents in their own worktrees. They build in parallel; GPU windows are queued through the GPU lock.
 
-Every Op meets all of these before it is merged into the model branch:
+Every changed Op meets the following before it is accepted. Link existing evidence for reused Ops.
 
 1. **Oracle:** FP32/FP64 or exact, at the real shapes and across the whole envelope, with packed inputs decoded from
    their stored scales ([op development](op-development.md)).
@@ -414,78 +528,102 @@ Every Op meets all of these before it is merged into the model branch:
    - the TMA proxy fence (L20)
    - route-only code in its own instance, so that narrow calls do not carry wide-only code (I9)
    - every format and instance timed before it ships (I4)
-4. **Invariance:** reproducible-route Ops are column-invariant in their band, and prompt Ops are chunk-width
-   invariant, or the Op is registered as a fast path only.
+4. **Invariance:** check column and prompt chunk invariance wherever scheduling can vary them. A route
+   that couples requests is a fast-path candidate only. Every route still meets the Op's required invariants.
 5. **Fusions decided now:** every fusion the design names is built, or rejected by its op bench, in this phase. On
    the 35B the combine into the next norm, encode-once, the side-stream control projection and the shared-expert
    overlap all came later.
 6. **Adapter hooks:** if LoRA or loop adapters are in scope, the projection epilogues take the LoRA terms from the
    first version (the 35B needed a second round, LF-01 `62b69e819`).
-7. **Fast-path registration** goes in with the Op: geometry-keyed rows, every KV format qualified
-   ([qualify every KV format](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)), and registered only
-   where measured faster.
+7. **Fast-path candidates** ship to integration with an explicit measurement switch and workspace sizing.
+   Keep automatic selection limited to qualified configurations. Use §7 to admit a new candidate.
 
-Port the reference's structure where it is faster (Apache-2.0 sources). Keep Infernix's numerical contract: one
-rounding per norm, FP32 router and head logits, the precision boundaries of the nearest family's design.
+Use faster reference structures where applicable. Preserve the target model's verified rounding and
+state boundaries, including any differences from the nearest family.
 
-**Exit:** every census row is done. A table of Op time against target, with the explained gaps, goes into the
-design document.
-
----
-
-## 6. Phase 5: integration with the whole-model gate
-
-**Entry:** the Phase 4 Ops are merged on the model branch.
-
-1. Converter recipes for every artifact in the register. Do the artifacts' persisted names and ids follow §2.1?
-2. Model config, binding, Forward and Program mode. Frontend: the segment encoder, tool calls and thinking controls
-   against golden files.
-3. **All routes at once:** default, `--reproducible`, `--lossless`, every opt-in and every registered fast path.
-4. **Memory planning:** on every artifact × route × KV format, the residual (free after startup − unused graph
-   reserve − plan's left bytes) is flat at the planned headroom. The startup plan warning is silent. The launcher's
-   options, native context and "Will it fit?" match the engine, and its defaults match the recommended configuration
-   (I6).
-5. **Real tests:** decode-width bit check, `startup_capture`, preemption, prefix cache / `resume_cold` (against the
-   exact model), `prefill_width`, drafters' engagement, vision.
-6. **The whole-model gate** (this is what the 35B lacked): an nsys profile of prefill 4K / 16K and of decode C1 / C8,
-   plain and drafted. Compare it with the per-op target table *and* with the reference engine's profile. Any kernel
-   that is more than its target, any generic or fallback kernel, any host sync between chunks, and any offload or
-   staging plumbing on a resident path is fixed before Phase 6 starts.
-
-   Every later change is judged on the profile rows of the stages it touches, as well as on the total (I10).
-
-**Exit:** all routes and real tests pass, the memory plan is exact, and the whole-model profile has no unexplained
-row.
+**Exit per row:** record oracle results, timings against target and explained gaps. Integration can
+exercise a candidate earlier. Keep its result provisional until these checks pass.
 
 ---
 
-## 7. Phase 6: features and speculation across the envelope
+## 6. Phase 5: continuous integration through the public Engine
 
-**Entry:** Phase 5 is done. Re-survey the reference engines.
+**Entry per route:** the required components can run together. Start with §0. Add each feature and
+its test as its dependencies become available, including the speculation work in §7.
 
-- Build every §10 row in scope in one pass, each with its test:
-  - KV formats, `--max-context auto`, lanes, decision lanes, prefix cache tiers, constraints, tools and APIs
-  - causal scoring
-  - vision
-  - static and dynamic ablation
-  - LoRA and loop adapters (if in scope)
-  - the launcher
-- **Speculation:** MTP and DFlash2 with calibrated lengths from day one (L21). Also:
-  - rows rounds for both drafters up to the envelope's row count
-  - trees
-  - n-gram copies
-  - `--draft-tokens auto`, `--spec auto` refit on this model
+1. **Artifact.** Verify every recipe's names, tensor bindings, scales, companion pairing and stored
+   resources. Exercise a real conversion and load where semantics changed.
+2. **Frontend and model.** Compare rendered bytes, token IDs, stops, tool calls and reasoning controls
+   with goldens. Check prefill and decode logits at fixed positions and causal scores through the Engine.
+   Use the independent reference at each semantic boundary. Plausible text cannot establish correctness.
+3. **Route behaviour.** Check default, opt-ins and candidates explicitly. For `--reproducible`, compare
+   exact request outputs at fixed options and seed across lanes, peers, warm and cold caches and pressure,
+   including greedy and sampled speculation where supported. For [lossless](lossless-route.md), check
+   exact oracles and bit equality across legal chunk and execution boundaries. Exercise documented
+   refusals separately, such as explicit non-BF16 KV with lossless execution.
+4. **Resources and launcher.** For each supported artifact, route and KV combination, compare `--plan`,
+   actual startup, graph reserve, steady headroom and the RAM plan. Require silent plan checks and explain
+   any discrepancy. Check the launcher's native context, fit forecast, defaults and actual server options.
+5. **State and recovery.** Exercise grouped prompts, decode widths, startup capture, prefix restore, cold
+   resume and preemption with Replay on routes that admit it. Prove the event occurred. Check cancellation
+   and lane reuse, pressure at the memory boundary and a successful request after a recoverable failure.
+   Include adapter and media cache separation where applicable.
+6. **Profile early.** Trace the first runnable prefill and decode. Compare stage times and totals with
+   §3.2, flag unexpected dispatch, synchronisation between chunks and resident-path staging immediately.
+   Feed discrepancies to the responsible workstream while the remaining features are being built.
 
-  Every round shape in §3.4 gets its graphs at startup (L22).
-- Re-check before opening a new speed campaign: read round and plain-step counts before reading a speed cell as a
-  drafter comparison.
+**Exit per route:** record the observed behaviour and open gaps. A pending feature can continue in
+parallel. The complete configuration must pass §7.
 
-**Exit:** every parity row passes its test. Every speculation shape is measured at C1-C8, plain and drafted, greedy
-and sampled.
+---
+
+## 7. Phase 6: feature parity, selection and final profiles
+
+**Entry:** start each feature from its contract. Complete this phase on the integrated build.
+Re-survey references alongside it.
+
+### 7.1 Prove each feature runs
+
+- Exercise every applicable §2.4 row, including reused functionality. Cover CLI and launcher settings,
+  scoring, tools and constraints, media, adapters, static and dynamic ablation, and serving. Pair schema
+  checks with real streaming and non-streaming requests for affected protocols.
+- Calibrate each applicable drafter and automatic choice. Check chains, rows, trees, copies, accepted
+  state and startup graphs across the supported envelope. Record drafted, verified, accepted and plain
+  work. Force an eligible case in a test when automatic selection would never exercise it.
+- Test combinations that share mutable state or compete for resources. Examples include adapter changes
+  across cache restores, a rejected draft across a page boundary, concurrent vision and long text, and
+  a short KV pool with offloaded experts. Verify the expected outcome at the limit and just beyond it.
+- Run [grouped real cases](../../tests/README.md) with explicit inputs. Use `ctest -L real -LE real_case`
+  in the build tree with the relevant family filter, and individual cases for diagnosis. Inspect per-case
+  results. A group can pass while a required member skips. Reconcile expected, executed and skipped cases.
+
+### 7.2 Select defaults as evidence arrives
+
+For each changed configuration follow [model quality §6.1](model-quality.md#61-the-reproducible-route-and-the-fast-paths).
+Test a candidate with `--fast-path NAME` alongside the other selected paths. Check Op qualification,
+joint fidelity against the stored reference and a resolved speedup at the claimed scope before registering
+a new arithmetic path. Cover every required KV format for attention or KV changes. Use the policy's
+distribution checks for sampling paths that change no logits. Confirm the final selection in the load
+summary. Retain failed results and recheck affected combinations after any change of defaults.
+
+### 7.3 Close the whole-model gate
+
+On the final routes, reconcile the census with nsys profiles of 4K and 16K prefill and C1 and C8 decode,
+plain and drafted where supported. Compare with targets and comparable reference profiles. Resolve
+unplanned fallbacks, host syncs between chunks, staging on resident routes and unexplained gaps. Read
+each touched stage as well as the total. Reuse valid profiles from §6. Measure each applicable speculation
+shape across supported C1–C8 counts, greedy and sampled, against matching plain runs.
+
+**Exit:** each required row has passing evidence on the intended configuration. No required case is
+missing, skipped or blocked. Plans, realised routes and final profiles agree. Report remaining measured
+costs and explained target gaps.
 
 ---
 
 ## 8. Phase 7: quality, comparison, docs, release
+
+**Entry for sign-off:** §7 is complete. Reconcile the parity table with current product changes and
+the actual certification steps and results. Reuse applicable evidence gathered earlier.
 
 - **Quality:**
   - KLD against the agreed reference for every default and opt-in route
@@ -496,7 +634,9 @@ and sampled.
 - **Docs:** the model guide, CLI and serving references, performance and quality pages, README, the deploy `.bat`, and
   the model cards. Cards are written once the feature set in the register is final. Changing a published card needs
   the owner's word (I5).
-- **Publication:** only with the owner's approval, verified before upload.
+- **Exit:** report supported configurations, exclusions, adverse findings and evidence against the
+  agreed criteria. Distinguish Engine readiness from any requested publication. Publish only with
+  the owner's approval, verified before upload.
 
 ---
 
@@ -514,8 +654,7 @@ Create `docs/maintainer/<model>-design.md` in Phase 0 from the 35B design's skel
 - architecture
 - census
 - per-op targets
-- parity table: §10 copied in, with one status per row (reuse / instantiate at the new geometry / build / N/A and the
-  owner's word) and its test
+- parity table from §2.4 with dependencies, expected behaviour and evidence per row
 - milestones
 - owner decisions
 - risks
@@ -557,14 +696,18 @@ The 35B's rejected speed experiments, with their numbers, are now in its design'
 
 ### 9.4 Parallel work
 
-- Ops, converter recipes, frontend goldens and launcher work are independent; run them in parallel worktrees once the
-  census exists.
-- Precision and envelope decisions are not parallel work: they are settled in Phase 2.
+- Assign one integration owner. Start independent work as in §0, using separate worktrees where useful.
+  Share fixtures and interface decisions immediately. Merge the smallest testable changes into the
+  development branch. Keep competing implementations isolated and remove losers once the evidence decides.
+- Run CPU tests, conversion and builds while GPU checks run. Start the slow reference and quality arms
+  as soon as their inputs are stable. Restart only invalidated work.
 - Timed GPU windows follow the GPU lock protocol and are batched: several arms in one window, interleaved ABBA.
 
 ### 9.5 A day budget (estimate, from the 35B)
 
-Elapsed days on the critical path. Work off the critical path runs beside it:
+This is the original 35B-based estimate. Measure the next port from intake to first correct scored
+tokens, full applicable parity and release readiness separately. Record GPU queue time and rework.
+Compare like scopes before claiming time savings. The original overlap assumptions were:
 
 - the converter, frontend goldens and launcher during Phase 4
 - quality runs during Phase 6
@@ -580,24 +723,19 @@ Elapsed days on the critical path. Work off the critical path runs beside it:
 | 7 quality, tables, release | 12-05..12-08 | 0.5 day after Phase 6 |
 | **Total** | **~4 days to release, ~2 more of follow-ups** | **~3.25-4.5 days** |
 
-These are estimates, not commitments. The total is only modestly shorter in calendar time. The larger saving is in
-work: no reversed defaults, no re-widened kernels, and no late memory-plan, launcher or audit fix rounds. Owner scope
-added mid-way adds its own time.
+The estimate has not been validated for the overlapping schedule or for a new mathematical family.
 
 ---
 
-## 10. The complete inventory: what Infernix runs on Qwen4-35B-A3B (2026-12-10)
+## 10. Worked inventory for Qwen4-35B-A3B (2026-12-10)
 
-This is the scope of a feature-complete bring-up. Every row is in scope unless it cannot apply to the model, and only
-the owner removes one (§3.3).
+Use this dated example to seed §2.4. Check the [35B guide](../qwen4-35b-a3b.md#routes-and-precision),
+[CLI](../cli.md) and [serving](../serving.md) for current behaviour. For example, on 2026-12-12 Dense8
+adopted 8-bit-class prompt routes by default and decode and verification began using the 8-bit attention
+parent copies. Copying the 2026-12-10 defaults into a new plan would also misstate the memory budget.
 
-The authorities for each row:
-- what a row does: the [35B guide](../qwen4-35b-a3b.md), [CLI](../cli.md) and [serving](../serving.md)
-- where it stood on the 35B: the 35B design's parity table (§16)
-
-The *where* column says which phase builds the row. A row marked **instantiate** needs the existing implementation at
-the new geometry: shape tables, registrations, tile plans and tests. Those rows go into the census (§4). Re-read this
-list against the current guide when a bring-up starts: features added since 2026-12-10 belong in it too.
+The *Where* column indicates the work involved. **Instantiate** means include the new geometry's shape
+tables, registrations, tile plans and tests in the census. All new fast-path registrations require §7.2.
 
 ### 10.1 Artifacts, conversion and stored resources
 
