@@ -159,9 +159,10 @@ For a DFlash2 companion artifact:
 
 `--concurrency` submits that many prepared requests per repetition. Each row's prompt starts its own share of
 the corpus (`--rows distinct`, the default), so a MoE model's rows route to different experts as separate requests
-do. The baked corpus repeats, so distinct starts can still build identical prompts: the bench checks the rows it
-built, prints how many differ and the longest prefix two share, and refuses a distinct run with identical rows
-(candidates RX-41; distinct prompts can still choose the same experts). `--rows same` repeats the first row's prompt, which routes every row to the same experts and understates the
+do. The baked corpus repeats, so distinct starts can still build identical prompts (a decode test's one-token
+seeds often coincide): every test records how many of its rows' prompts differ and the longest prefix two share
+(`rows_distinct`, `rows_shared_prefix`; candidates RX-41), and a run that compares expert work across concurrency
+should check them (distinct prompts can still choose the same experts). `--rows same` repeats the first row's prompt, which routes every row to the same experts and understates the
 expert work of real concurrency (rows before 2026-10-27 ran that way). `--prompt-ids` gives every row its one
 prompt. `--grammar-file`,
 `--json-schema-file`, `--json-object`, `--regex` and repeated `--choice` select mutually exclusive output constraints and enable

@@ -1461,8 +1461,9 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
             << "      \"kind\": \"" << kind_string(result.test.kind) << "\",\n"
             << "      \"n_prompt\": " << result.test.n_prompt << ",\n"
             << "      \"n_gen\": " << result.test.n_gen << ",\n"
-            << "      \"requested_output_tokens\": " << result.test.requested_output_tokens()
-            << ",\n";
+            << "      \"requested_output_tokens\": " << result.test.requested_output_tokens() << ",\n"
+            << "      \"rows_distinct\": " << result.rows.distinct << ",\n"
+            << "      \"rows_shared_prefix\": " << result.rows.shared_prefix << ",\n";
         append_stat(out, "prefill_tok_s", prefill_tok_s_series(result), "      ");
         out << ",\n";
         append_stat(out, "decode_output_tok_s", decode_output_tok_s_series(result), "      ");

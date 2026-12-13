@@ -140,8 +140,17 @@ struct RepTiming {
     double constraint_draft_wait_exposed_seconds = 0.0;
 };
 
+// The concurrent rows' prompts as built (RX-41): how many differ, and the longest prefix two of them share. Equal
+// starts do not make distinct prompts: the corpus repeats (a decode test's one-token seeds often coincide), so each
+// test reports what its rows share rather than assuming --rows distinct made them differ.
+struct RowDiversity {
+    std::size_t distinct      = 0;
+    std::size_t shared_prefix = 0;
+};
+
 struct TestResult {
     BenchTest test;
+    RowDiversity rows; // the measured repetitions' prompts (the same every repetition)
     // Request samples are repetition-major. Wall times cover all requests in each repetition.
     std::uint32_t concurrency = 1;
     std::vector<RepTiming> reps;
@@ -293,12 +302,6 @@ std::optional<CorpusProbe> load_corpus_probe(const std::string& corpus_path);
 // (--prompt-ids: the caller's own ids).
 std::string corpus_tokenizer_label(const std::optional<CorpusProbe>& probe,
                                    const std::optional<std::vector<TokenId>>& artifact_ids, bool prompt_ids);
-// The concurrent rows' prompts as built (RX-41): how many differ, and the longest prefix two of them share. Equal
-// starts do not make distinct prompts: the corpus repeats, so --rows distinct checks the rows themselves.
-struct RowDiversity {
-    std::size_t distinct      = 0;
-    std::size_t shared_prefix = 0;
-};
 RowDiversity row_diversity(const std::vector<std::vector<TokenId>>& rows);
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);
