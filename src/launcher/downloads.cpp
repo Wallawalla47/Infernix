@@ -767,7 +767,14 @@ bool Downloads::download_file(DownloadJob& job, DownloadFile& file, const std::f
     for (const char flag : done) { pending += flag == 0 ? 1 : 0; }
     const auto threads = static_cast<std::size_t>(std::min<std::uint64_t>(pending, static_cast<std::uint64_t>(connections)));
     std::vector<std::thread> pool;
-    for (std::size_t i = 0; i < threads; ++i) { pool.emplace_back(worker); }
+    try {
+        pool.reserve(threads);
+        for (std::size_t i = 0; i < threads; ++i) { pool.emplace_back(worker); }
+    } catch (const std::exception& error) {
+        // A thread that fails to start ends the file as a failed chunk does: the started workers see `abort` and
+        // stop, and are joined below. Left to unwind, the vector would destroy joinable threads (std::terminate).
+        fail(std::string("cannot start a download thread: ") + error.what());
+    }
     for (std::thread& thread : pool) { thread.join(); }
     save_meta(true);
     const bool complete = std::all_of(done.begin(), done.end(), [](char flag) { return flag != 0; });
