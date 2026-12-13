@@ -600,10 +600,10 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     } else {
         spec.draft_model.clear();
     }
-    // The shortlist took DSpark's decode 2.4-5.8 % faster on nine prompts (docs/inkling2-mini.md), the output
-    // unchanged: ProposalHead::Auto takes it there. Under DFlash2 it cut the draft from 2.40 to 0.93 ms but drafted
-    // worse (235 of 2,760 drafts accepted against the whole head's 305 of 2,320) and decoded 13.2 % slower (2,048 +
-    // 128 tokens, 2026-12-13): the whole head stays DFlash2's default.
+    // Over eight chat prompts (docs/inkling2-mini.md, 2026-12-13) the shortlist took DSpark's decode 2.9 % faster
+    // (-8.4 % on a translation into French, German and Spanish, whose words it mostly lacks), the output unchanged:
+    // ProposalHead::Auto takes it there. Under DFlash2 it was 1-5.4 % faster in English but 24 % slower on that
+    // translation, 1.2 % slower overall: the whole head stays DFlash2's default.
     if (spec.proposal_head == ProposalHead::Auto) {
         const bool drafts = spec.backend == SpeculativeBackend::DSpark || spec.backend == SpeculativeBackend::DFlash2;
         const bool dspark = spec.backend == SpeculativeBackend::DSpark;

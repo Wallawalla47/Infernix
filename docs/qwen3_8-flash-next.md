@@ -506,8 +506,8 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
   before loading, so the same options on the same GPU always get the same chunk. If other programs
   hold more and the cache cannot lend that chunk, a warning names the narrower one this launch uses;
   `--prefill-chunk` at that value pins it on every launch.
-- **`--spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto
-  --lm-head-draft` (recommended)** drafts with Inco AI's DFlash2 drafter, a separate 776 MB
+- **`--spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto`
+  (recommended)** drafts with Inco AI's DFlash2 drafter, a separate 776 MB
   companion artifact ([Qwen3.8-Flash-Next-DFlash2-Infernix](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix)) that runs beside any Flash-Next
   conversion.
   - Each round drafts a block of seven tokens in one pass. With `auto` it verifies the number of
@@ -526,10 +526,13 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
   - `--lm-head-draft` (the 178 MB proposal head) decodes faster than the full head on every
     conversion measured (2026-10-25, the same workload, one request; two on Dense8 docs): Dense8
     (8-bit head) 1.5 %, FP4-Local (BF16 head, as FP8's and the bit-exact conversion's) 3.0 %, IQ3_S
-    1.5 %, each better in every setting. Under DFlash2 a start without the option drafts from the full head: on
-    2026-12-13 (Dense8, the merged lean build, three chat prompts greedy to 512 tokens, A B B A, five repetitions a
-    run) the proposal head decoded 0.8 % slower (+0.2 % on the word problem, -1.4 % on the code, -1.3 % on the
-    quadratic). MTP still takes the proposal head without the option (`--no-lm-head-draft`: the full head).
+    1.5 %, each better in every setting. On chat prompts it was not: on 2026-12-13 (the merged lean build, three chat
+    prompts, a word problem, Python code and a quadratic, greedy to 512 tokens, A B B A, five repetitions a run) the
+    proposal head against the full head decoded 0.8 % slower on Dense8 (+0.2 / -1.4 / -1.3 %), level on FP4-Local
+    (-0.01 %: -5.1 / +3.0 / +2.3 %) and 0.6 % slower on IQ3_S (-0.3 / -2.6 / +1.0 %). By the rule fixed before those
+    runs (the proposal head only where it is at least level and neither half below 0.995), a start without the option
+    drafts DFlash2 from the full head on every conversion, and MTP from the proposal head (+1.6 % at MTP 3);
+    `--lm-head-draft` and `--no-lm-head-draft` force one head.
   - Greedy output is the same as without it when one request runs at a time; sampling keeps the
     sampler's distribution. With two or more requests decoding together, rounds decode without
     drafts (as MTP's do without `adaptive-speculation`), except under the default fast path

@@ -446,8 +446,10 @@ enum class ProposalHead : std::uint8_t {
     // Startup resolves it, per artifact, to the head measured fastest (Engine::options() then reports Full or
     // Optimized): Optimized where the artifact carries a proposal head and a drafter that takes it runs, except the
     // Qwen3.8-27B FP8 and NVFP4 heads under DFlash2 and DSpine, whose screened full head decoded 1.7-1.8 % faster
-    // (docs/maintainer/dflash.md), and the offloaded-expert Qwen3.5 artifacts (the 122B's MTP rounds gained nothing);
-    // Full everywhere else.
+    // (docs/maintainer/dflash.md), Qwen3.8-Flash-Next and Inkling 2 under DFlash2 (chat prompts, 2026-12-13: the
+    // proposal head 0.8 % slower on Dense8 and level on FP4-Local and IQ3_S; Inkling's shortlist 1.2 % slower over
+    // eight, 1-5.4 % faster in English but 24 % slower on a translation whose words it mostly lacks), and the
+    // offloaded-expert Qwen3.5 artifacts (the 122B's MTP rounds gained nothing); Full everywhere else.
     Auto,
 };
 

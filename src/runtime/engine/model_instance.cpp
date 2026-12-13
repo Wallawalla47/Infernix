@@ -758,8 +758,9 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // artifact carries one (Qwen4 needs its indexed form), except under DSpine, which drafts from the full head; under
     // DFlash2 on a 5,120-wide FP8 or NVFP4 head, whose screen decoded 1.7-1.8 % faster than the proposal head over code
     // and sampled docs at one to eight requests (Qwen3.8-27B NVFP4 and NVFP4-QAD, docs/maintainer/dflash.md); under
-    // DFlash2 on Qwen3.8-Flash-Next (Dense8, offloaded experts: the proposal head decoded 0.8 % slower over three chat
-    // prompts, 2026-12-13, where Qwen4-35B-A3B's resident experts gained 3.0 % from it); and on
+    // DFlash2 on Qwen3.8-Flash-Next (offloaded experts: over three chat prompts, 2026-12-13, the proposal head decoded
+    // 0.8 % slower on Dense8 and level on FP4-Local and IQ3_S, where Qwen4-35B-A3B's resident experts gained 3.0 % from
+    // it); and on
     // the offloaded-expert Qwen3.5 artifacts, whose MTP rounds (Qwen3.5-122B-A10B) gained nothing from it.
     SpeculativeOptions& speculative = options.speculative;
     if (speculative.proposal_head == ProposalHead::Auto) {

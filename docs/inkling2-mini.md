@@ -73,7 +73,7 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
   incoai's [DFlash2 drafter](#dflash2-drafting) downloaded or converted beside it: DFlash2 took 2.4 % more wall time
   over the agentic replay. Name the DFlash2 companion with `--draft-model` for short prompts (measured up to about 600
   tokens of context), where it is faster, and for 10 % more KV capacity.
-- `--lm-head-draft` is optional: without it the drafter uses the shortlist anyway wherever the artifact holds its
+- `--lm-head-draft` is optional: without it DSpark uses the shortlist anyway wherever the artifact holds its
   ranking (`--no-lm-head-draft` drafts from the whole vocabulary). It changes the speed of drafting, never the output.
 - Add `--vision` for images. Its tower and image buffers stay in VRAM and reduce the context.
 - Add `--max-concurrency N` (1 to 8) for several lanes. The lanes share one KV pool, and each
@@ -168,9 +168,13 @@ Infernix builds the shortlist at load from the ranking stored in the artifact
 so **the output does not change**. An artifact without a ranking refuses the option, and it needs a
 drafter: a start that runs none (`--spec off`, an artifact without DSpark and no DFlash2 companion,
 `--lossless`) refuses it. Without the option (or `--no-lm-head-draft`) a start that drafts with DSpark uses the
-shortlist whenever the artifact holds its ranking (it decoded 2.4-5.8 % faster); DFlash2 drafts from the whole head,
-because the shortlist, though it took DFlash2's draft from 2.40 to 0.93 ms, decoded 13.2 % slower (2,048 + 128 tokens,
-`--draft-tokens 7`, 235 of 2,760 drafts accepted against 305 of 2,320; 2026-12-13).
+shortlist whenever the artifact holds its ranking; DFlash2 drafts from the whole head. On eight chat prompts (the DFlash2
+real test's, in Inkling's own tokens, greedy to 512 tokens, A B B A, RTX 5090, 2026-12-13) the shortlist took DSpark
+2.9 % faster (+2.4 to +5.5 % on seven, -8.4 % on a translation into French, German and Spanish) and DFlash2 1.2 %
+slower (+1.2 to +5.4 % on six, -0.8 % on one, -24 % on the translation). A token outside the shortlist is never
+drafted, and that translation's words mostly are: 14.6 % of a French text's tokens, 20.0 % of a German one's and
+15.3 % of a Spanish one's lie outside it, against 1.5 % of an English one's. For English-only work under DFlash2,
+`--lm-head-draft` is the faster choice.
 
 On nine English, code, Chinese and other-language prompts (RTX 5090, DSpark `auto`, two runs each) it decoded 2.4 to 5.8 %
 faster than DSpark on the full head on the default route, 2.9 to 4.9 % faster with `--q8-weights` and 2.5 to 4.0 % faster
@@ -192,7 +196,7 @@ it needs Infernix `main` at `6dbeb011d` or later. The converter makes it, or the
 
 ```bat
 hf download wallawalla47/Inkling-2-Mini-Infernix drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix --local-dir .
-infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-model drafter\Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix --draft-tokens auto --lm-head-draft
+infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-model drafter\Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix --draft-tokens auto
 ```
 
 - Verification is DSpark's: each verify column samples as plain decoding would, and a draft stands only while it equals
@@ -200,6 +204,8 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
 - With `--spec dflash2` the bundled DSpark drafter is not loaded: none of its weights or KV pages take VRAM, which goes
   to the context instead.
 - `--lm-head-draft` drafts from the same shortlist of 65,536 tokens, and needs the artifact's ranking as with DSpark.
+  A start without it drafts from the whole head: over eight chat prompts the shortlist was 1-5.4 % faster in English
+  but 24 % slower on a translation, 1.2 % slower overall ([`--lm-head-draft`](#--lm-head-draft)).
 - `--draft-tokens auto` verifies the calibrated number of the block's 7 drafts each round, a draft costing more on a
   longer context; a fixed count from 1 to 7
   also works, but `auto` beat every fixed count from 3 to 7 by 5-8 % one request at a time and tied the best at four
