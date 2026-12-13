@@ -124,6 +124,10 @@ public:
     [[nodiscard]] PreparedMedia await(const PendingMedia& pending,
                                       const PreparationControl& control,
                                       MediaCacheRequestStats& request_stats) const;
+    // Returns once a flight the caller produced has finished, whatever its outcome, with no deadline: its builder,
+    // which may read the producing request's stack, no longer runs. A hit or a single-flight waiter returns at once:
+    // a waiter's flight is another request's. Copies and allocates nothing (RX-28).
+    void settle(const PendingMedia& pending) const noexcept;
 
     [[nodiscard]] MediaCacheStats stats() const;
 

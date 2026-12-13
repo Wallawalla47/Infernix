@@ -4407,6 +4407,97 @@ int test_processor_waiter_survives_cancelled_producer() {
     return failures + check(exercised > 0, "no attempt cancelled the producer while its waiter waited");
 }
 
+// RX-28: a request waiting on another request's media leaves as soon as its own control trips, while that request's
+// build still runs, and the producer then succeeds. The waiter's cleanup used to wait for the foreign build with no
+// deadline. Whether the producer was still building when the waiter left is timing (a 4096 x 4096 build), so the
+// attempt repeats until it was; no attempt may fail the producer.
+int test_processor_waiter_leaves_running_producer() {
+    auto cache = std::make_shared<fi::MediaPreprocessCache>(infernix::kDefaultMediaCacheBytes,
+                                                            infernix::kDefaultMediaLiveBytes, 0,
+                                                            infernix::kDefaultMediaLiveBytes / 4);
+    const fi::MediaPreprocessCache& view = *cache;
+    fi::Processor processor(fixture_tokenizer(), thinking_toggle_template(), fi::ProcessorOptions{}, cache);
+    int failures = 0, exercised = 0;
+    for (int attempt = 0; attempt < 6 && exercised == 0; ++attempt) {
+        fi::ChatMessage message;
+        message.role = infernix::ChatRole::User;
+        message.parts.push_back(fi::ChatPart::image(fi::MediaData{
+            .bytes       = block_ppm(4096, 4096, static_cast<std::uint8_t>(90 + attempt)), // a slow build
+            .media_type  = "image/x-portable-pixmap",
+            .source_name = "shared.ppm"}));
+        const std::uint64_t waits_before = view.stats().singleflight_waits;
+        std::atomic<bool> cancel_b{false}, b_left_while_building{false};
+        std::exception_ptr error_a, error_b;
+        std::thread a([&] {
+            try {
+                (void)processor.process(std::vector<fi::ChatMessage>{message});
+            } catch (...) { error_a = std::current_exception(); }
+        });
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (view.stats().inflight == 0 && std::chrono::steady_clock::now() < limit) { std::this_thread::yield(); }
+        std::thread b([&] {
+            try {
+                (void)processor.process(std::vector<fi::ChatMessage>{message}, {},
+                                        infernix::PreparationControl{
+                                            .deadline     = {},
+                                            .cancellation = infernix::CancellationView([&] { return cancel_b.load(); })});
+            } catch (...) { error_b = std::current_exception(); }
+            b_left_while_building.store(view.stats().inflight != 0);
+        });
+        while (view.stats().singleflight_waits == waits_before && view.stats().inflight != 0 &&
+               std::chrono::steady_clock::now() < limit) {
+            std::this_thread::yield();
+        }
+        cancel_b.store(true);
+        b.join();
+        a.join();
+        failures += check(!error_a, "a request whose waiter was cancelled failed");
+        if (error_b && b_left_while_building.load()) { ++exercised; }
+    }
+    return failures + check(exercised > 0, "no cancelled waiter left while the other request's build still ran");
+}
+
+// RX-28: settle() waits for a flight the caller produced and for nothing else: a single-flight waiter's flight is
+// another request's.
+int test_media_cache_settle_waits_for_own_flights_only() {
+    auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20, 1);
+    fi::MediaCacheKey key;
+    key.digest.front() = 0x28;
+    std::promise<void> started;
+    std::future<void> started_future = started.get_future();
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    const fi::PendingMedia producer = cache->begin_prepare(key, {}, [&]() {
+        started.set_value();
+        released.wait();
+        auto payload = cache->allocate_payload(1536, {});
+        fi::VisionItem item;
+        item.grid = {1, 1, 1};
+        return fi::PreparedMedia{std::move(item), std::move(payload)};
+    });
+    started_future.wait();
+    const fi::PendingMedia waiter =
+        cache->begin_prepare(key, {}, []() -> fi::PreparedMedia { throw std::logic_error("never built"); });
+    int failures = check(producer.disposition == fi::MediaCacheDisposition::Producer &&
+                             waiter.disposition == fi::MediaCacheDisposition::SingleflightWaiter,
+                         "the second begin_prepare did not wait on the first's flight");
+    cache->settle(waiter);
+    failures += check(cache->stats().inflight == 1, "settle on a waiter waited for the other request's build");
+    std::atomic<bool> settled{false};
+    std::thread own([&] {
+        cache->settle(producer);
+        settled.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    failures += check(!settled.load(), "settle on a producer returned while its build ran");
+    release.set_value();
+    own.join();
+    fi::MediaCacheRequestStats stats;
+    failures += check(settled.load() && cache->await(producer, {}, stats).payload != nullptr,
+                      "the producer's flight did not finish with its media");
+    return failures;
+}
+
 int test_media_cache_runs_independent_misses_in_parallel() {
     auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20, 4);
     std::array<fi::PendingMedia, 4> pending;
@@ -5126,6 +5217,8 @@ int main() try {
     failures += test_media_cache_singleflight();
     failures += test_media_cache_producer_failures();
     failures += test_processor_waiter_survives_cancelled_producer();
+    failures += test_processor_waiter_leaves_running_producer();
+    failures += test_media_cache_settle_waits_for_own_flights_only();
     failures += test_media_cache_runs_independent_misses_in_parallel();
     failures += test_many_images_prepare_in_one_parallel_batch();
     failures += test_media_preparation_cancellation();

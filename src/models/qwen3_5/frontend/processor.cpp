@@ -974,6 +974,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     ProcessedInput output;
     std::vector<VisionItem> items;
     items.reserve(parts.size());
+    output.media_payloads.reserve(parts.size());
     PreprocessStats stats;
     stats.media_items      = parts.size();
     stats.media_bytes      = media_bytes;
@@ -990,6 +991,19 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     std::vector<MediaSource> sources;
     sources.reserve(parts.size());
     ConcurrentMediaBudget request_budget(options_);
+    // Every flight this request produced closes over its stack (policy, budget, worker control) and reads `parts`'
+    // media bytes: on every exit, a throw anywhere below included, those builds finish before this frame goes. A
+    // single-flight waiter's flight is another request's, and this request leaves it running (RX-28). Declared after
+    // what the builders reference, so it is destroyed first.
+    struct OwnedFlights {
+        const MediaPreprocessCache& cache;
+        std::atomic<bool>& stop;
+        const std::vector<PendingMedia>& pending;
+        ~OwnedFlights() {
+            stop.store(true, std::memory_order_relaxed);
+            for (const PendingMedia& item : pending) { cache.settle(item); }
+        }
+    } owned_flights{*media_cache_, stop_preparation, pending_items};
     std::exception_ptr preparation_error;
     // The builder closes over this request's stack (its policy, budget and worker control): every flight it starts is
     // awaited below before this function returns, on every path.
@@ -1028,42 +1042,34 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     MediaCacheRequestStats cache_stats;
     std::size_t patch_cursor = 0;
     for (std::size_t index = 0; index < pending_items.size(); ++index) {
+        // A failed request waits for nothing more here: its own flights are settled below, before `parts`' bytes go.
+        if (preparation_error) { break; }
         PendingMedia& pending = pending_items[index];
         PreparedMedia media;
         try {
             for (;;) {
                 try {
-                    media = media_cache_->await(pending, preparation_error ? PreparationControl{} : control,
-                                                cache_stats);
+                    media = media_cache_->await(pending, control, cache_stats);
                     break;
                 } catch (const MediaFlightAbandoned&) {
                     // Another request's flight failed for that request's own reasons: prepare it under this one's,
-                    // in place, so the drain below waits for the new flight too. Not once this request has failed:
-                    // it only drains then (and the flight may be its own, for media it holds twice).
-                    if (preparation_error) { break; }
+                    // in place, so this request now owns the new flight and its drain waits for it.
                     pending = media_cache_->begin_prepare(sources[index].key, worker_control,
                                                           builder_for(sources[index]));
                 }
             }
         } catch (...) {
-            if (!preparation_error) {
-                preparation_error = std::current_exception();
-                stop_preparation.store(true, std::memory_order_relaxed);
-            }
-            MediaCacheRequestStats discarded;
-            try {
-                (void)media_cache_->await(pending, {}, discarded);
-            } catch (...) {}
+            preparation_error = std::current_exception();
+            stop_preparation.store(true, std::memory_order_relaxed);
             continue;
         }
-        if (preparation_error) { continue; }
         if (!media.payload || media.payload->patch_elements % kPatchFeatures != 0) {
             preparation_error = std::make_exception_ptr(
                 std::logic_error("preprocessed patch buffer is not row aligned"));
             stop_preparation.store(true, std::memory_order_relaxed);
             continue;
         }
-        VisionItem item  = media.item;
+        VisionItem item  = std::move(media.item);
         item.patch_begin = patch_cursor;
         item.patch_count = media.payload->patch_elements / kPatchFeatures;
         patch_cursor += item.patch_count;
@@ -1082,6 +1088,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         items.push_back(std::move(item));
         output.media_payloads.push_back(std::move(media.payload));
     }
+    // This request's own builds read `parts`' bytes: they finish (a failed request stopped them) before those go.
+    for (const PendingMedia& pending : pending_items) { media_cache_->settle(pending); }
     for (ChatPart* part : parts) { std::vector<std::uint8_t>().swap(part->media.bytes); }
     if (preparation_error) {
         try {

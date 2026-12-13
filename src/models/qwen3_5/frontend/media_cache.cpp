@@ -465,6 +465,12 @@ PreparedMedia MediaPreprocessCache::await(const PendingMedia& pending,
     return pending.flight->result;
 }
 
+void MediaPreprocessCache::settle(const PendingMedia& pending) const noexcept {
+    if (pending.disposition != MediaCacheDisposition::Producer || !pending.flight) { return; }
+    std::unique_lock lock(pending.flight->mutex);
+    pending.flight->changed.wait(lock, [&] { return pending.flight->done; });
+}
+
 MediaCacheStats MediaPreprocessCache::stats() const {
     MediaCacheStats out;
     {
