@@ -126,6 +126,25 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
     return hits ? __ffs(hits) - 1 : kCandidates - 1;
 }
 
+// The rank of the best edge (the lowest attaining the maximum, as a greedy draw takes; a warp-wide call).
+__device__ __forceinline__ int best_rank(float edge) {
+    const int lane         = threadIdx.x & 31;
+    const float maximum    = warp_max(edge);
+    const unsigned winners = __ballot_sync(kFullWarpMask, lane < kCandidates && edge == maximum);
+    return winners == 0 ? 0 : __ffs(winners) - 1;
+}
+
+// A row whose reported confidence follows the pilot (RX-01): a sampled row whose draft is verified by the
+// rejection rule (uncoupled). Its confidence at a step is the pilot's: at the row reached by taking the best edge at
+// every step from the real anchor, sum_r q_T(r) q_1(r) (write_expected_confidence), a function of the context
+// alone. The width policies choose how many drafts to verify from these confidences; the drawn token's own
+// probability made a draft's verification depend on its value, skewing the output law (section 44.1 of the
+// candidates review: with p = q, P(A) = p(A) + (1 - p(A)) p(A)). Greedy rows draw the pilot itself; coupled rows are
+// verified by equality with the target's own draw, whose law no width choice changes: both report the drawn rank.
+__device__ __forceinline__ bool pilot_confidence(float temperature, int couple) {
+    return temperature > 0.0F && couple == kUncoupled;
+}
+
 // Lane 0 writes the temperature-1 softmax over the 16 edges at `selected` (a warp-wide call).
 __device__ __forceinline__ void write_confidence(float edge, int selected, float* out) {
     const int lane      = threadIdx.x & 31;
@@ -134,6 +153,22 @@ __device__ __forceinline__ void write_confidence(float edge, int selected, float
     const float total   = warp_sum(weight);
     const float chosen  = __shfl_sync(kFullWarpMask, weight, selected);
     if (lane == 0) *out = chosen / total;
+}
+
+// The pilot's confidence at a row (RX-01): the mean, over the row's temperature-T draw, of the drawn rank's
+// temperature-1 softmax, sum_r q_T(r) q_1(r): the drawn token's confidence in expectation, read without a draw. The
+// best edge's own q_1, the first pilot, overstated a sampled draft's acceptance: the automatic length verified more
+// drafts (Qwen3.8-27B 2.6 % slower sampled than main over 24 seeds, this 0.15 %, 2026-12-13). Lane 0 writes it
+// (a warp-wide call).
+__device__ __forceinline__ void write_expected_confidence(float edge, float temperature, float* out) {
+    const int lane      = threadIdx.x & 31;
+    const float maximum = warp_max(edge);
+    const float one     = lane < kCandidates ? __expf(edge - maximum) : 0.0F;
+    const float drawn   = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
+    const float cross   = warp_sum(one * drawn);
+    const float total1  = warp_sum(one);
+    const float totalT  = warp_sum(drawn);
+    if (lane == 0) *out = cross / (total1 * totalT);
 }
 
 __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& shared) {
@@ -170,6 +205,9 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
 __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
     pdl::enter();
     __shared__ SelectorShared shared;
+    __shared__ int pilot;         // the pilot's predecessor token
+    __shared__ int drawn;         // the drawn chain's, while a step scores the pilot's row
+    __shared__ bool diverged;     // the pilot's chain has left the drawn one
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, batch = blockIdx.x;
     if (tid == 0) {
         shared.predecessor   = a.anchors[batch];
@@ -177,17 +215,52 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         shared.temperature   = a.configs[batch].temperature;
         shared.seed          = a.configs[batch].seed;
         shared.couple        = couple_mode(a.configs[batch], a.couple_draws);
+        pilot                = a.anchors[batch];
+        diverged             = false;
     }
+    __syncthreads();
+    const bool follow_pilot = a.confidence != nullptr && pilot_confidence(shared.temperature, shared.couple);
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
         const int column = batch * a.steps + step;
+        if (follow_pilot) { __syncthreads(); } // the step before set diverged (warp 0); block-uniform
+        if (follow_pilot && diverged) {
+            // The pilot's own row first (score_row publishes the predecessor before it reads it).
+            if (tid == 0) {
+                drawn              = shared.predecessor;
+                shared.predecessor = pilot;
+            }
+            score_row(a, column, shared);
+            if (warp == 0) {
+                const float edge = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
+                const int best   = best_rank(edge);
+                write_expected_confidence(edge, shared.temperature, a.confidence + column);
+                if (lane == 0) {
+                    pilot              = a.ids[column * kCandidates + best];
+                    shared.predecessor = drawn;
+                }
+            }
+        }
         score_row(a, column, shared);
         if (warp == 0) {
             const float edge   = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
             const int token    = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
             const int selected = draw_rank(edge, shared.temperature, shared.seed, shared.base_position, step,
                                            a.q + column * kCandidates, shared.couple, token);
-            if (a.confidence != nullptr) { write_confidence(edge, selected, a.confidence + column); }
+            if (a.confidence != nullptr && !(follow_pilot && diverged)) {
+                // On the drawn chain: the pilot's expected confidence (its best edge leads on), a greedy or coupled
+                // row's its draw's.
+                const int best = follow_pilot ? best_rank(edge) : selected;
+                if (follow_pilot) {
+                    write_expected_confidence(edge, shared.temperature, a.confidence + column);
+                } else {
+                    write_confidence(edge, best, a.confidence + column);
+                }
+                if (follow_pilot && lane == 0) {
+                    pilot    = a.ids[column * kCandidates + best];
+                    diverged = best != selected;
+                }
+            }
             if (lane == 0) {
                 shared.predecessor = a.ids[column * kCandidates + selected];
                 a.drafts[column]   = shared.predecessor;
@@ -218,7 +291,9 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
     const float temperature = a.configs[batch].temperature;
     const int couple        = couple_mode(a.configs[batch], a.couple_draws);
     const int position      = a.positions[batch];
+    const bool follow_pilot = a.confidence != nullptr && pilot_confidence(temperature, couple);
     int predecessor_rank    = 0;
+    int pilot_rank          = 0; // the pilot's predecessor (step 0: the anchor's row, as the drawn chain's)
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
         const int column = batch * a.steps + step;
@@ -230,7 +305,16 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
                 : -CUDART_INF_F;
         const int token = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
         int selected = draw_rank(edge, temperature, seed, position, step, a.q + column * kCandidates, couple, token);
-        if (a.confidence != nullptr) { write_confidence(edge, selected, a.confidence + column); }
+        if (follow_pilot) {
+            const float pilot_edge =
+                lane < kCandidates
+                    ? edges[(static_cast<std::int64_t>(column) * kCandidates + pilot_rank) * kCandidates + lane]
+                    : -CUDART_INF_F;
+            pilot_rank = best_rank(pilot_edge);
+            write_expected_confidence(pilot_edge, temperature, a.confidence + column);
+        } else if (a.confidence != nullptr) {
+            write_confidence(edge, selected, a.confidence + column);
+        }
         predecessor_rank = selected;
         if (lane == 0) a.drafts[column] = a.ids[column * kCandidates + selected];
     }

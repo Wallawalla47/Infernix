@@ -207,7 +207,10 @@ float oracle_uniform(std::uint64_t seed, std::int32_t base, std::int32_t step) {
 struct WalkResult {
     std::vector<std::int32_t> drafts;
     std::vector<double> probabilities;
-    std::vector<double> confidence; // [K, B]: the selected rank's temperature-1 softmax
+    // [K, B]: the temperature-1 softmax at the drawn rank (greedy rows), or (sampled rows: RX-01, their confidence
+    // must not depend on their draws) sum_r q_T(r) q_1(r) at the pilot's row along the chain of best edges from the
+    // anchor
+    std::vector<double> confidence;
     std::array<double, kMaxBatch> minimum_decision_margin;
 };
 
@@ -222,6 +225,7 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
     result.minimum_decision_margin.fill(std::numeric_limits<double>::infinity());
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         std::int32_t predecessor_rank = 0;
+        std::int32_t pilot_rank       = 0; // the pilot's predecessor (step 0: the anchor's row)
         for (std::int32_t step = 0; step < kSteps; ++step) {
             const std::size_t edge_base = lattice_offset(batch, step, predecessor_rank, 0);
             std::int32_t selected       = 0;
@@ -279,12 +283,30 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
             result.drafts[static_cast<std::size_t>(batch) * kSteps + step] =
                 candidate_ids[candidate_offset(batch, step, selected)];
             {
-                double maximum = lattice[edge_base];
-                for (std::int32_t c = 1; c < kCandidates; ++c) { maximum = std::max(maximum, lattice[edge_base + c]); }
-                double sum = 0.0;
-                for (std::int32_t c = 0; c < kCandidates; ++c) { sum += std::exp(lattice[edge_base + c] - maximum); }
-                result.confidence[static_cast<std::size_t>(batch) * kSteps + step] =
-                    std::exp(lattice[edge_base + selected] - maximum) / sum;
+                // A sampled row reports the pilot's row (its best rank, the lowest attaining the maximum, leads on):
+                // the drawn rank's temperature-1 softmax in expectation over the row's temperature-T draw.
+                const bool pilot     = configs[batch].temperature > 0.0F;
+                const std::size_t at = pilot ? lattice_offset(batch, step, pilot_rank, 0) : edge_base;
+                std::int32_t best    = 0;
+                for (std::int32_t c = 1; c < kCandidates; ++c) {
+                    if (lattice[at + c] > lattice[at + best]) { best = c; }
+                }
+                const double maximum = lattice[at + best];
+                double sum           = 0.0;
+                for (std::int32_t c = 0; c < kCandidates; ++c) { sum += std::exp(lattice[at + c] - maximum); }
+                double reported = std::exp(lattice[at + selected] - maximum) / sum;
+                if (pilot) {
+                    const double temperature = configs[batch].temperature;
+                    double sum_t = 0.0, cross = 0.0;
+                    for (std::int32_t c = 0; c < kCandidates; ++c) {
+                        const double drawn = std::exp((lattice[at + c] - maximum) / temperature);
+                        sum_t += drawn;
+                        cross += drawn * std::exp(lattice[at + c] - maximum);
+                    }
+                    reported = cross / (sum * sum_t);
+                }
+                result.confidence[static_cast<std::size_t>(batch) * kSteps + step] = reported;
+                pilot_rank = best;
             }
             predecessor_rank = selected;
         }

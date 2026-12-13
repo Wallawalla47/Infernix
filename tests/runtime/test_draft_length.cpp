@@ -89,6 +89,128 @@ std::vector<double> copy_tokens(double a, int n, int most) {
 
 } // namespace
 
+namespace {
+
+// RX-01: the output law of sampled drafting with the rejection rule, enumerated exactly, when the width policy reads
+// the drafts' confidences. Three tokens, two positions of target law p1 and p2(.|x1) and proposal law q1 and
+// q2(.|d1) (p != q, the second step depending on the first), three output tokens left: round 1 drafts at most two,
+// and when it commits one token, round 2 (one token left to judge) drafts at most one. A verified draft d is accepted
+// with min(1, p(d) / q(d)), else replaced from max(p - q, 0); a fully accepted chain adds the target's own token.
+// The joint law of the first two output tokens must be p1(x1) p2(x2 | x1) whatever the width, provided the width is
+// chosen from confidences that do not depend on the drafts it decides about.
+enum class Confidence {
+    Pilot,      // the selector's pilot: each step's sum q(x)^2 along the chain of best tokens (no draw read)
+    Drawn,      // the drawn token's probability (the defect)
+    StepMaxima, // each step's maximum along the drawn chain (depends on earlier draws)
+};
+
+using Law = std::array<double, 3>;
+
+struct Laws {
+    Law p1, q1;
+    std::array<Law, 3> p2, q2; // given the first token
+};
+
+std::size_t best_of(const Law& law) {
+    return static_cast<std::size_t>(std::max_element(law.begin(), law.end()) - law.begin());
+}
+
+// The residual law max(p - q, 0), normalized (p itself when q covers it everywhere: then nothing is rejected).
+Law residual(const Law& p, const Law& q) {
+    Law r{};
+    double total = 0.0;
+    for (std::size_t x = 0; x < 3; ++x) { total += (r[x] = std::max(p[x] - q[x], 0.0)); }
+    if (total <= 0.0) { return p; }
+    for (double& v : r) { v /= total; }
+    return r;
+}
+
+// One position's verification of draft d (law q, target p): P(output x) when d is verified.
+Law verify_one(const Law& p, const Law& q, std::size_t d) {
+    Law out{};
+    const double accept = std::min(1.0, p[d] / q[d]);
+    out[d] += accept;
+    const Law r = residual(p, q);
+    for (std::size_t x = 0; x < 3; ++x) { out[x] += (1.0 - accept) * r[x]; }
+    return out;
+}
+
+std::array<std::array<double, 3>, 3> sampled_law(const Laws& L, Confidence mode, double per_draft, double proposal,
+                                                 double verify) {
+    DraftCalibration c;
+    c.reset();
+    std::array<std::array<double, 3>, 3> joint{};
+    // Round 2 (after round 1 committed x1 alone): one draft at most, from q2(.|x1).
+    const auto round2 = [&](std::size_t x1) {
+        Law out{};
+        const Law& p = L.p2[x1];
+        const Law& q = L.q2[x1];
+        for (std::size_t d = 0; d < 3; ++d) {
+            if (q[d] == 0.0) { continue; }
+            const float conf = static_cast<float>(mode == Confidence::Drawn ? q[d] : q[best_of(q)]);
+            const std::array<float, 1> probabilities{conf};
+            const int k = calibrated_draft_length(c, probabilities, 1, per_draft, proposal, verify);
+            const Law token = k == 0 ? p : verify_one(p, q, d);
+            for (std::size_t x = 0; x < 3; ++x) { out[x] += q[d] * token[x]; }
+        }
+        return out;
+    };
+    for (std::size_t d1 = 0; d1 < 3; ++d1) {
+        if (L.q1[d1] == 0.0) { continue; }
+        for (std::size_t d2 = 0; d2 < 3; ++d2) {
+            const double drawn = L.q1[d1] * L.q2[d1][d2];
+            if (drawn == 0.0) { continue; }
+            std::array<float, 2> probabilities{};
+            switch (mode) {
+            case Confidence::Pilot: { // sum_x q_T(x) q_1(x) at T = 1, the pilot's rows
+                const auto expected = [](const Law& law) { return law[0] * law[0] + law[1] * law[1] + law[2] * law[2]; };
+                probabilities = {static_cast<float>(expected(L.q1)), static_cast<float>(expected(L.q2[best_of(L.q1)]))};
+                break;
+            }
+            case Confidence::Drawn:
+                probabilities = {static_cast<float>(L.q1[d1]), static_cast<float>(L.q2[d1][d2])};
+                break;
+            case Confidence::StepMaxima:
+                probabilities = {static_cast<float>(L.q1[best_of(L.q1)]), static_cast<float>(L.q2[d1][best_of(L.q2[d1])])};
+                break;
+            }
+            const int k = calibrated_draft_length(c, probabilities, 2, per_draft, proposal, verify);
+            if (k == 0) { // the target's own token, then round 2
+                for (std::size_t x1 = 0; x1 < 3; ++x1) {
+                    const Law second = round2(x1);
+                    for (std::size_t x2 = 0; x2 < 3; ++x2) { joint[x1][x2] += drawn * L.p1[x1] * second[x2]; }
+                }
+                continue;
+            }
+            // Position 1: d1 accepted, or replaced (the round ends there: round 2 gives the second token).
+            const double accept1 = std::min(1.0, L.p1[d1] / L.q1[d1]);
+            const Law r1         = residual(L.p1, L.q1);
+            for (std::size_t x1 = 0; x1 < 3; ++x1) {
+                if (r1[x1] == 0.0) { continue; }
+                const Law second = round2(x1);
+                for (std::size_t x2 = 0; x2 < 3; ++x2) { joint[x1][x2] += drawn * (1.0 - accept1) * r1[x1] * second[x2]; }
+            }
+            // Position 2 after an accepted d1: d2 verified when k = 2 (accepted or replaced), else the target's token.
+            const Law second = k >= 2 ? verify_one(L.p2[d1], L.q2[d1], d2) : L.p2[d1];
+            for (std::size_t x2 = 0; x2 < 3; ++x2) { joint[d1][x2] += drawn * accept1 * second[x2]; }
+        }
+    }
+    return joint;
+}
+
+// The largest difference between the enumerated joint law and p1(x1) p2(x2 | x1).
+double law_error(const Laws& L, const std::array<std::array<double, 3>, 3>& joint) {
+    double worst = 0.0;
+    for (std::size_t x1 = 0; x1 < 3; ++x1) {
+        for (std::size_t x2 = 0; x2 < 3; ++x2) {
+            worst = std::max(worst, std::abs(joint[x1][x2] - L.p1[x1] * L.p2[x1][x2]));
+        }
+    }
+    return worst;
+}
+
+} // namespace
+
 int main() {
     try {
         DraftCalibration c;
@@ -186,6 +308,31 @@ int main() {
             const double best  = best_pair_score(ta, 0, na, tb, copy ? nb : 0, nb, w, f);
             require(std::abs(score - best) < 1e-12,
                     "the width's score equals the best pair of row lengths (trial " + std::to_string(trial) + ")");
+        }
+        // RX-01: the pilot's confidences keep the law at every width the policy picks; the drawn token's and the
+        // drawn chain's step maxima skew it (two controls: a test that saw neither could not see the leak).
+        {
+            Laws L;
+            L.p1    = {0.5, 0.3, 0.2};
+            L.q1    = {0.6, 0.25, 0.15};
+            L.p2[0] = {0.7, 0.2, 0.1};
+            L.q2[0] = {0.95, 0.03, 0.02}; // confident after token 0
+            L.p2[1] = {0.2, 0.5, 0.3};
+            L.q2[1] = {0.4, 0.35, 0.25};  // doubtful after token 1
+            L.p2[2] = {0.3, 0.3, 0.4};
+            L.q2[2] = {0.34, 0.33, 0.33};
+            // Costs: cheap drafts (both drafts paying), a verify call's fixed cost (two drafts or none), dear drafts.
+            const std::array<std::array<double, 3>, 3> costs{{{0.05, 0.05, 0.0}, {0.3, 0.1, 0.5}, {2.0, 0.1, 0.0}}};
+            for (const auto& cost : costs) {
+                const double pilot = law_error(L, sampled_law(L, Confidence::Pilot, cost[0], cost[1], cost[2]));
+                require(pilot < 1e-12, "the pilot's confidences keep the sampled law (error " + std::to_string(pilot) +
+                                           ", costs " + std::to_string(cost[0]) + " " + std::to_string(cost[2]) + ")");
+            }
+            const double drawn = law_error(L, sampled_law(L, Confidence::Drawn, 0.3, 0.1, 0.5));
+            const double maxima = law_error(L, sampled_law(L, Confidence::StepMaxima, 0.3, 0.1, 0.5));
+            std::printf("RX-01 law error: pilot 0, drawn token %.4f, drawn chain's step maxima %.4f\n", drawn, maxima);
+            require(drawn > 1e-3, "the drawn token's confidence skews the law (the control sees the defect)");
+            require(maxima > 1e-3, "the drawn chain's step maxima with a whole-chain choice skew it too");
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

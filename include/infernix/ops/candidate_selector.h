@@ -59,10 +59,14 @@ namespace infernix::ops {
  * SamplingConfig fields and never updates token_counts.
  *
  * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. Both outputs are
- * completely overwritten. When `confidence` is non-null (contiguous FP32 [K,B]), it receives each
- * draft's FP32 temperature-1 softmax over that position's 16 edges at the selected rank, for greedy
- * and sampled rows alike: the drafter's own probability of draft i given the path before it, a
- * draft-length signal that changes neither drafts nor proposal_q. Inputs, outputs, codebooks, and
+ * completely overwritten. When `confidence` is non-null (contiguous FP32 [K,B]), it receives a
+ * draft-length signal per draft that changes neither drafts nor proposal_q: for a greedy or coupled
+ * row, the FP32 temperature-1 softmax over that position's 16 edges at the selected rank (the
+ * drafter's own probability of draft i given the path before it); for a sampled uncoupled row, the
+ * pilot's: at the row reached by taking the best edge at every step from the anchor, sum_r q_T(r)
+ * q_1(r) over its 16 edges (q_T the row's temperature-T softmax, q_1 the temperature-1 one: the
+ * drawn rank's q_1 in expectation over the draw), a function of the context alone, so a width
+ * chosen from it never depends on the draws it verifies (RX-01). Inputs, outputs, codebooks, and
  * the config array must be pairwise non-overlapping. The Op has no persistent state or internal
  * allocation. Caller workspace is transient and must not overlap any input or output.
  */

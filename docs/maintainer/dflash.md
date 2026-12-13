@@ -453,8 +453,11 @@ has the 27B drafter's mathematics at the geometry above; the fused Ops register 
   DFlash2 pairs. Rounds of three or more rows decode plain. The drafter always proposes its configured block of K + 1
   columns (one CUDA Graph per batch size) and the round verifies a prefix of its drafts. K is at
   most 7, the block the drafter was trained with and the widest column-invariant verification.
-- **Draft length.** The selector also writes each draft's temperature-1 probability at its
-  selected rank (`candidate_selector_path`'s optional `confidence`), read back with the drafts.
+- **Draft length.** The selector also writes a confidence per draft (`candidate_selector_path`'s
+  optional `confidence`), read back with the drafts: the temperature-1 probability at the drafted
+  rank for a greedy or coupled row, and for a sampled row verified by the rejection rule the
+  pilot's (the drawn token's probability in expectation over its draw, along the chain of best edges
+  from the anchor; see *Confidence of a sampled row* below).
   A fixed `--draft-tokens N` verifies all N, or with `--spec-min-p P` those before the first below
   P. `--draft-tokens auto` verifies the k maximizing (1 + sum of products of the drafts'
   calibrated acceptances) / (1 + 0.1 + 0.31 k) plain rounds, each draft's acceptance read from its
@@ -605,8 +608,8 @@ n-gram copy, no tree) splits its Forward graph in two:
 1. A proposal graph per batch size and drafter profile appends the pending context and drafts the
    whole block of K drafts (the ceiling unless given: the 27B's DFlash2 15, the 35B-A3B's DFlash
    7) into a block region of the round frame, with each draft's probability under the drafter:
-   DFlash2 the candidate selector's temperature-1 softmax at the drafted rank
-   (`candidate_selector_path`'s confidence), DFlash the head's log-probability at its argmax
+   DFlash2 the candidate selector's confidence (`candidate_selector_path`'s: the temperature-1 softmax
+   at the drafted rank, the pilot's for a sampled row), DFlash the head's log-probability at its argmax
    (`target_logprobs` on the proposal logits). Drafts and probabilities reach the host with one
    event.
 2. The host picks the round's width W among the captured widths (one row: 2-8, 10, 12, 14, 16;
@@ -624,9 +627,36 @@ n-gram copy, no tree) splits its Forward graph in two:
 
 Each width is a split round family (one verify executable per batch size: target verification has
 no context-dependent topology) and its Finish; the proposal graphs keep the drafter's profiles.
-Because the choice reads the round's own proposal and never the target's draws, acceptance and
-sampling stay exact for any width; only the verification width varies, which is why the policy is
-a fast path.
+A width chosen from the proposal keeps the output's law only when it does not depend on the drafts
+it decides to verify. Not reading the target's draws is not enough: with the rejection rule, a draft
+verified because of its own value is no longer a draw from q (one draft, p = q at temperature 1, the
+width verifying draft A and not B: A comes out with probability p(A) + (1 - p(A)) p(A), 15/16 at 3/4;
+the candidates review's RX-01, 2026-12-13). Until 2026-12-13 a sampled row's confidence was the drawn
+token's own probability, so this policy, Qwen3.8-Flash-Next's and Qwen4-35B-A3B's (the cut, the
+calibrated length, the pair and rows widths) skewed sampled output on the default route. A sampled
+row verified by the rejection rule now reports the pilot's confidences (*Confidence of a sampled row*),
+a function of the context alone, and every width policy keeps the law; greedy rows draw the pilot
+itself, and a coupled row (`--reproducible`, Gumbel-max drafts) is verified by equality with the
+target's own draw, whose law no width changes. Only the verification width varies, which is why the
+policy is a fast path.
+
+#### Confidence of a sampled row
+
+The pilot follows the best edge at every step from the real anchor through the same 16 candidates
+(the lattice route reads its rows from the lattice it built; the direct route, at most 4 steps,
+scores the pilot's own predecessor once the pilot has left the drawn chain, one more selector row a
+step), and reports at each step sum_r q_T(r) q_1(r) over its row's 16 edges: the temperature-1
+probability of the token a draw at the row's temperature takes, in expectation (the drawn token's
+confidence averaged over its draw, read without one). Its best edge's own probability, the first pilot,
+overstated a sampled draft's acceptance: the calibrated length verified more drafts per accepted one and
+Qwen3.8-27B decoded 2.6 % slower sampled than with the drawn token's own probability,
+against 0.15 % with the expectation (three chat prompts, 24 seeds each, RTX 5090, 2026-12-13). The drawn chain keeps its own predecessors, draws and q. Each step's maximum along the drawn chain would not do: it depends
+on the earlier draws, and a width chosen over the whole chain then selects on them.
+`tests/runtime/test_draft_length.cpp` enumerates the output law exactly with the calibrated policy
+for both (the pilot's error is zero; the drawn token's and the drawn chain's maxima skew it), and
+`tests/ops/test_candidate_selector.cpp` checks the pilot's confidences on both routes. Sampled
+output on the default route changes with this (its drafts and widths do); greedy and reproducible
+output do not.
 
 A configuration with a batch length (`dflash_batch_drafts`: the NVFP4 27B's 7) runs its rounds of
 several rows without the split: one plain neural family of that length, serving batch sizes 2 and
