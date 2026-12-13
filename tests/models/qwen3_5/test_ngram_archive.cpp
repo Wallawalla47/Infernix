@@ -6,6 +6,8 @@
 #include <atomic>
 #include <barrier>
 #include <iostream>
+#include <new>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -14,6 +16,29 @@
 
 using namespace infernix::runtime::speculative;
 using infernix::TokenId;
+
+namespace {
+
+// This binary's operator new keeps each block's requested size in a 16-byte header, so g_live_bytes is the bytes
+// every live allocation asked for (RX-36's measure).
+std::atomic<long long> g_live_bytes{0};
+
+} // namespace
+
+void* operator new(std::size_t bytes) {
+    void* block = std::malloc(bytes + 16);
+    if (block == nullptr) { throw std::bad_alloc(); }
+    *static_cast<std::size_t*>(block) = bytes;
+    g_live_bytes.fetch_add(static_cast<long long>(bytes), std::memory_order_relaxed);
+    return static_cast<char*>(block) + 16;
+}
+void operator delete(void* p) noexcept {
+    if (p == nullptr) { return; }
+    void* block = static_cast<char*>(p) - 16;
+    g_live_bytes.fetch_sub(static_cast<long long>(*static_cast<std::size_t*>(block)), std::memory_order_relaxed);
+    std::free(block);
+}
+void operator delete(void* p, std::size_t) noexcept { operator delete(p); }
 
 namespace {
 
@@ -367,8 +392,36 @@ void randomized_sources() {
 
 } // namespace
 
+// RX-36: a pinned snapshot's charge covers what the view allocates (its copied entries and its lookup probes): bind an
+// empty request over N published sources, keep its snapshot, drop the request, and compare the live bytes it left
+// with the growth of archive.bytes(). Single-threaded, so the global live count is the view's alone.
+void snapshot_charge_covers_its_allocations() {
+    for (const std::uint32_t n : {16U, 128U, 1024U}) {
+        NgramArchive archive(NgramArchiveLimits{256ULL << 20, 512ULL << 20, 4, 1024});
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto source = text(32, static_cast<TokenId>(1000 + 64 * i));
+            require(archive.publish(begin(archive, "s", source)), "seed publication");
+        }
+        const long long live_before    = g_live_bytes.load();
+        const std::size_t charge_before = archive.bytes();
+        auto request = archive.begin("s", {});
+        require(request != nullptr, "the bind was refused");
+        auto snapshot = request->snapshot();
+        request.reset();
+        const long long live      = g_live_bytes.load() - live_before;
+        const long long charged   = static_cast<long long>(archive.bytes()) - static_cast<long long>(charge_before);
+        if (charged < live) {
+            std::cerr << "sources " << n << ": the snapshot holds " << live << " bytes, charged " << charged << "\n";
+        }
+        require(charged >= live, "a pinned snapshot holds more bytes than it is charged");
+        snapshot.reset();
+        require(archive.bytes() == charge_before, "the released snapshot left a charge");
+    }
+}
+
 int main() {
     try {
+        snapshot_charge_covers_its_allocations();
         lifecycle();
         compaction_and_dedup();
         owner_lifetime();

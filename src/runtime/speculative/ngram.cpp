@@ -565,8 +565,12 @@ std::unique_ptr<NgramArchive::Request> NgramArchive::begin(std::string_view key,
         session->active = true;
         session->seen   = ++impl_->clock;
         impl_->stage(*request->impl_, input);
+        // The view's five allocations (the snapshot, its Impl, the shared_ptr's control block and its two arrays) and
+        // both arrays: a copied Entry and a lookup Probe a source (RX-36: the probes went uncharged, about 40 bytes a
+        // source on top of the entry's 48).
         const auto view_bytes = sizeof(NgramSnapshot) + sizeof(NgramSnapshot::Impl) +
-                                session->entries.size() * sizeof(Entry) + 4 * allocation_overhead;
+                                session->entries.size() * (sizeof(Entry) + sizeof(NgramSnapshot::Impl::Probe)) +
+                                5 * allocation_overhead;
         if (!impl_->room(session, view_bytes, view_bytes)) { return {}; }
         auto view_charge = Charge::acquire(impl_->budget, session->budget, view_bytes, view_bytes);
         if (!view_charge) { return {}; }
