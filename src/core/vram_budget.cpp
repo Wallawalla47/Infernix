@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -364,6 +365,19 @@ std::uint64_t spill_rise(std::uint64_t nonlocal_before, std::uint64_t nonlocal_a
     const std::uint64_t rise    = nonlocal_after > nonlocal_before ? nonlocal_after - nonlocal_before : 0;
     const std::uint64_t spilled = rise > pinned_bytes ? rise - pinned_bytes : 0;
     return spilled > tolerance ? (spilled < bytes ? spilled : bytes) : 0;
+}
+
+GraphMemoryReading graph_memory(const VramSnapshot& before, const VramSnapshot& after, bool spill_checked) noexcept {
+    GraphMemoryReading out;
+    if (before.has_local_usage && after.has_local_usage) {
+        out.bytes = after.local_usage > before.local_usage ? after.local_usage - before.local_usage : 0;
+    } else {
+        out.bytes = before.device_free > after.device_free ? before.device_free - after.device_free : 0;
+    }
+    if (spill_checked && before.shared_system != 0 && after.shared_system != 0) {
+        out.spilled = spill_rise(before.nonlocal_usage, after.nonlocal_usage, std::numeric_limits<std::uint64_t>::max(), 0);
+    }
+    return out;
 }
 
 std::uint64_t SpillGuard::end(std::uint64_t bytes, std::uint64_t pinned_bytes) {

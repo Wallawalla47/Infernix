@@ -77,10 +77,10 @@ void ProgramImpl::capture_graph_set() {
     if (c_.lossless || options_.causal_scoring) { return; }
     const auto began = std::chrono::steady_clock::now();
     device_.synchronize();
-    // The budget source's free memory: past the OS budget (--vram-past-budget) cudaMemGetInfo stops at the budget
-    // and read 0 MiB for 116 MiB of executables.
-    const auto free_now = [&] { return static_cast<std::size_t>(vram_->query().device_free); };
-    const std::size_t free_before = free_now();
+    // The budget source's readings (past the OS budget, --vram-past-budget, cudaMemGetInfo stops at the budget and
+    // read 0 MiB for 116 MiB of executables), judged by core/vram_budget.h graph_memory (CU-01): this process's own
+    // device memory, not the device-wide drop in free memory another program's allocation moves.
+    const VramSnapshot before = vram_->query();
 
     const std::int32_t lanes = plan_.lanes;
     // The rounds that verify, by rows, with their widest verification (decode()): one row up to max_width_
@@ -196,8 +196,18 @@ void ProgramImpl::capture_graph_set() {
             if (mtp_ && dflash2_) { ++graph_set_.first_use; }
         }
     }
-    const std::size_t free_after = free_now();
-    graph_set_.bytes = static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
+    const VramSnapshot after          = vram_->query();
+    const GraphMemoryReading reading  = graph_memory(before, after, options_.resident_experts);
+    graph_set_.bytes                  = static_cast<std::int64_t>(reading.bytes);
+    if (reading.spilled != 0) {
+        // Every replay of a spilled executable reads it over the link. The start has no smaller retry here: say so.
+        char warning[256];
+        std::snprintf(warning, sizeof(warning),
+                      "CUDA graphs: %.0f MiB of the startup executables were placed in shared system memory by the "
+                      "driver's sysmem fallback; free VRAM or start with a smaller KV capacity",
+                      static_cast<double>(reading.spilled) / (1 << 20));
+        diagnostic(warning, DiagnosticLevel::Warning);
+    }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     char line[256];
     std::snprintf(line, sizeof(line),

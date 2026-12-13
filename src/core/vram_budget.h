@@ -102,6 +102,24 @@ inline constexpr std::uint64_t kSpillToleranceBytes = 32ULL << 20;
                                             std::uint64_t bytes,
                                             std::uint64_t tolerance = kSpillToleranceBytes) noexcept;
 
+// The device memory a step that prepares CUDA Graph executables took, and what of them the driver's sysmem fallback
+// placed off the device, from one source's readings before and after the step (CU-01: every family's rule).
+// bytes: this process's own device-memory rise where the OS reports it (DXGI's local usage on Windows, DXCore's under
+// WSL2), else the drop in free memory. Under WDDM cudaMemGetInfo's free figure is device-wide, so another program's
+// allocation during the step counted as graph memory: 2026-11-18, four consecutive real tests read 44,810,240 B more
+// than the same configurations ever did again; on a quiet card the two readings agree to the byte. Every allocation of
+// this process still counts, so an overrun of the graphs' own is never hidden.
+// spilled: under the Windows sysmem fallback the driver never reports the shortage: executables past the free device
+// memory land in shared system memory, where every replay reads them over the link, and the drop in free memory misses
+// them. This process's shared system memory use shows them (spill_rise), when `spill_checked` (a step that page-locks
+// host memory, as offloaded experts' tiers and promotions do, raises it too) and the source reads it; else 0.
+struct GraphMemoryReading {
+    std::uint64_t bytes   = 0;
+    std::uint64_t spilled = 0;
+};
+[[nodiscard]] GraphMemoryReading graph_memory(const VramSnapshot& before, const VramSnapshot& after,
+                                              bool spill_checked) noexcept;
+
 // Checks device allocation steps against a source's readings. A spill is confirmed by a second
 // reading, since another program or thread can change a reading during the step.
 class SpillGuard {

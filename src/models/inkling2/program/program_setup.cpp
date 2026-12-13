@@ -217,9 +217,20 @@ for (const DSparkStatePart& part : dflash2_->snapshot_parts()) {
             prefix_ = std::make_unique<prefix::PrefixCache>(config, *pool_, images, o_.prefix_host_bytes, device_.stream);
         }
         if (o_.use_cuda_graph && !o_.causal_scoring && !o_.lossless) {
+            const std::unique_ptr<VramBudgetSource> graph_vram = open_vram_budget_source(device_.device);
+            const VramSnapshot before                          = graph_vram->query();
             capture_decode_graphs();
             capture_round_graphs();
             CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+            // Executables the sysmem fallback placed in shared system memory fail the attempt (core/vram_budget.h
+            // graph_memory; CU-01), as the Qwen3.5 resident start does: an automatic KV pool starts again with more
+            // headroom (inkling2_instance.cpp), an explicit one fails by name instead of every replay reading them
+            // over the link. Inkling page-locks nothing during the capture.
+            if (const GraphMemoryReading reading = graph_memory(before, graph_vram->query(), true); reading.spilled != 0) {
+                throw GraphMemoryExhausted("CUDA Graph preparation: " + std::to_string(reading.spilled >> 20) +
+                                           " MiB of the startup executables were placed in shared system memory by "
+                                           "the driver's sysmem fallback");
+            }
             round_captured_ = false;
             if (o_.diagnostics.callback) {
 char text[200];

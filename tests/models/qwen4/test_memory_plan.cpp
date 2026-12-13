@@ -564,6 +564,26 @@ void test_spill() {
     require(spill_rise(200 * kMiB, 200 * kMiB + 3 * kGiB, n, 0) == n, "at most the step's bytes");
     require(spill_rise(900 * kMiB, 200 * kMiB, n, 0) == 0, "pins released during the step");
     {
+        // CU-01: graph memory is this process's own usage where the source reads it, the free-memory drop otherwise;
+        // a spill is the rise of its shared system memory use, only where checked.
+        VramSnapshot before, after;
+        before.device_free = 10 * kGiB;
+        after.device_free  = 9 * kGiB; // another program took 1 GiB during the step
+        before.has_local_usage = after.has_local_usage = true;
+        before.local_usage = 2 * kGiB;
+        after.local_usage  = 2 * kGiB + 64 * kMiB;
+        require(graph_memory(before, after, true).bytes == 64 * kMiB, "graph memory counted another program's allocation");
+        before.has_local_usage = false;
+        require(graph_memory(before, after, true).bytes == kGiB, "graph memory without local usage is the free drop");
+        before.shared_system = after.shared_system = 76 * kGiB;
+        before.nonlocal_usage = 200 * kMiB;
+        after.nonlocal_usage  = 200 * kMiB + 256 * kMiB;
+        require(graph_memory(before, after, true).spilled == 256 * kMiB, "a spilled executable was not counted");
+        require(graph_memory(before, after, false).spilled == 0, "an unchecked step reported a spill");
+        after.nonlocal_usage = 200 * kMiB + 16 * kMiB;
+        require(graph_memory(before, after, true).spilled == 0, "a rise within the tolerance counted as a spill");
+    }
+    {
         // Another program freed 1 GiB during the step: free memory did not move, nothing spilled.
         ScriptedSource freed({10 * kGiB, 10 * kGiB, 10 * kGiB}, {200 * kMiB, 200 * kMiB, 200 * kMiB});
         SpillGuard by_free(freed);
