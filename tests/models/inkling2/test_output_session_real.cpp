@@ -448,6 +448,22 @@ void notation_cases(const Harness& h) {
         }
     }
     std::cout << cases.size() << " notation cases\n";
+    // RX-52: a number is an integer property's value only when its decimals make it an integer (spelling kept); a
+    // fraction stays text, as the guide says of values outside the declared type. 0001 is not a JSON number: text.
+    const std::vector<std::pair<std::string, bool>> numbers = {
+        {"42", true},    {"-2", true},   {"1.0", true},   {"10e-1", true}, {"1e400", true},   {"0", true},
+        {"-0.0", true},  {"0e-5", true}, {"1.50e1", true}, {"2500e-2", true}, {"1.5", false}, {"1e-1", false},
+        {"0.01", false}, {"12.345e2", false}, {"1e-400", false}, {"0001", false}};
+    for (const auto& [value, integral] : numbers) {
+        ink::OutputSession session(settings(true));
+        const std::string invoke =
+            "<invoke name=\"edit_file\">\n<parameter name=\"count\">" + value + "</parameter>\n</invoke>";
+        const Turn turn = Harness::run(session, cat({M, CX, h.encode(invoke), E, EOS}), 3, true);
+        const std::string expected = "{\"count\":" + (integral ? value : Json(value).dump()) + "}";
+        check(turn.calls.size() == 1 && turn.calls.front().arguments_json == expected,
+              "notation: integer property given " + value + ": " +
+                  (turn.calls.empty() ? std::string("no call") : turn.calls.front().arguments_json));
+    }
 }
 
 } // namespace

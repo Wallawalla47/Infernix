@@ -560,7 +560,9 @@ declared with `strict: true`, `parallel_tool_calls: false`, and the protection o
   block a stop string ends (matched as if never held). A value ends at the `</parameter>` that a parameter or
   `</invoke>` follows (one quoted inside the value is the value's); it is the model's text, entities undecoded;
   `string="true"` keeps it as a string; otherwise it is the JSON it holds when that is a type its property declares
-  (any when it declares none) and a string otherwise. Such a block publishes nothing until it is decided; text then
+  (any when it declares none; a number is an `integer` property's value only when its decimals make it an integer, so
+  `1.0` and `10e-1` are numbers and `1.5` is text, digits kept either way) and a string otherwise. Such a block
+  publishes nothing until it is decided; text then
   publishes exactly as unheld. `tool_call_parse.notation_calls` and `infernix_tool_call_notation_total` count these
   calls.
 - A constrained request needs the model's own end of turn: custom stop strings and raw output are refused beside a
