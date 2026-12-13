@@ -1498,7 +1498,8 @@ void parse_custom_tool_fields(const Json& item, ParsedTool& parsed, const char* 
 void parse_common_tool_fields(const Json& item, ParsedTool& parsed, const char* param) {
     if (item.contains("strict") && !item.at("strict").is_null()) {
         if (!item.at("strict").is_boolean()) { bad_request("tool strict must be a boolean", param); }
-        parsed.definition.strict = item.at("strict").get<bool>();
+        parsed.definition.strict       = item.at("strict").get<bool>();
+        parsed.definition.strict_given = true;
     }
     if (item.contains("defer_loading") && !item.at("defer_loading").is_null()) {
         if (!item.at("defer_loading").is_boolean()) { bad_request("tool defer_loading must be a boolean", param); }

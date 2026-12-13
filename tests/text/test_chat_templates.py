@@ -269,6 +269,32 @@ class ChatTemplates(unittest.TestCase):
                 preserve_thinking=False,
             ),
             dict(messages=[message("system", "no user")], add_generation_prompt=True),
+            # MN-01: tools as clients send them (serve passes an OpenAI Chat tool through unchanged): members in the
+            # client's order, a non-ASCII description, strict and a member the server does not know.
+            dict(
+                messages=[message("user", "Wetter?")],
+                add_generation_prompt=True,
+                tools=[
+                    {
+                        "function": {
+                            "strict": True,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"ort": {"type": "string", "minimum": 0.1}},
+                                "required": ["ort"],
+                            },
+                            "description": "Wetter für einen Ort 🌦",
+                            "name": "wetter",
+                            "x_client": {"tag": "北京", "n": 12345678901234567},
+                        },
+                        "type": "function",
+                    },
+                    {
+                        "type": "function",
+                        "function": {"name": "inspect", "parameters": {"type": "object"}},
+                    },
+                ],
+            ),
         ]
         cases = [(name, context) for name in SOURCES for context in contexts]
         result = subprocess.run(
