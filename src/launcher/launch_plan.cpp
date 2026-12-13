@@ -83,11 +83,16 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
         out["summary"]   = "this infernix-serve cannot plan (no --plan); update it";
         return out;
     }
+    if (!serve.options.empty() && serve.option_table.rows.empty()) {
+        out["supported"] = false;
+        out["summary"]   = serve.error.value_or("infernix-serve gave no option table");
+        return out;
+    }
     const TakesValue takes = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args argv              = {path_utf8(model.path)};
     Args own               = args;
     strip_managed_flags(own, takes);
-    strip_unsupported_options(own, model, takes); // the plan of what a load would run
+    strip_unsupported_options(serve.option_table, own, model, takes); // the plan of what a load would run
     argv.insert(argv.end(), own.begin(), own.end());
     std::error_code ignored;
     std::filesystem::create_directories(options_.data_dir / "plans", ignored);
@@ -227,7 +232,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     // An offload option on a model whose experts would stay resident (Qwen4-35B-A3B's NVFP4 artifacts) keeps them
     // offloaded, which refuses --max-context auto: the strip below drops it, said here as what it is.
     const bool offloaded_auto = context_auto(args) && supports_context_auto(model) && !supports_context_auto(model, args);
-    std::vector<std::string> unsupported = strip_unsupported_options(args, model, takes);
+    std::vector<std::string> unsupported = strip_unsupported_options(serve.option_table, args, model, takes);
     if (offloaded_auto) {
         std::erase(unsupported, std::string("--max-context"));
         warnings.push_back("--max-context auto is left out: the expert offload options (--expert-ram-mib N, --expert-csf, "

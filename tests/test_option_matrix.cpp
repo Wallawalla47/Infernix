@@ -5,6 +5,7 @@
 // (INFERNIX_UPDATE_GOLDEN=1 rewrites it). Load-time refusals (a LoRA on a MoE model, a loop adapter on the resident
 // Qwen3.5 MoE) are not in it: nothing here reads an artifact. CPU only.
 
+#include "infernix/option_table.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/model_instance.h"
 #include "serve/generation_service.h"
@@ -77,6 +78,7 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--spec", "dflash2", "--draft-tokens", "8", "--draft-model", "drafter.infernix"},
     {"--spec", "dflash2", "--draft-tokens", "4", "--draft-tree-nodes", "8"},
     {"--spec", "dflash2", "--draft-tokens", "4", "--draft-tree-nodes", "8", "--draft-tree-paths", "2"},
+    {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "0.1"},
     {"--spec", "dflash2", "--draft-tokens", "8", "--spec-min-p", "0.1"},
     {"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "8"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8"},
@@ -91,6 +93,7 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--media-cache-mib", "256"},
     {"--media-live-mib", "256"},
     {"--media-preprocess-threads", "2"},
+    {"--ablate", "sidecar.safetensors", "--dynamic-ablation", "on"},
     // Family-neutral checks.
     {"--max-context", "0"},
     {"--max-concurrency", "0"},
@@ -192,9 +195,46 @@ std::string matrix() {
     return out.str();
 }
 
+// The table (infernix/option_table.h) against what the starts do: no start refuses an option, by its flag, on a
+// model the table says it applies to, and every model a row's `enforced` names refuses it when given alone.
+int table_consistency() {
+    int failures = 0;
+    for (const OptionRule& rule : option_rules()) {
+        const auto probe = std::find_if(kRows.begin(), kRows.end(), [&](const std::vector<std::string>& row) {
+            return std::find(row.begin(), row.end(), std::string(rule.flag)) != row.end();
+        });
+        if (probe == kRows.end()) { continue; }
+        for (std::size_t m = 0; m < std::size(kKinds); ++m) {
+            const OptionModels model = OptionModels{1} << m;
+            const std::string result = outcome(kKinds[m], *probe);
+            // A refusal of the option itself names it first ("<flag> <why>", "<flag>: ...", after the family's
+            // prefix); one of its value or of what it needs is not this row's question.
+            const std::string flag(rule.flag);
+            const bool refused = result.starts_with("refused: ");
+            const std::string message = refused ? result.substr(9) : std::string();
+            const bool refused_by_flag =
+                message.starts_with(flag + " ") || message.starts_with(flag + ":") ||
+                message.starts_with("Inkling 2: " + flag + " ") || message.starts_with("Inkling 2: " + flag + ":");
+            if (refused_by_flag && (rule.applies & model) != 0) {
+                std::cerr << "FAIL: " << kKinds[m].name << " refuses " << rule.flag << ", which the table says applies: "
+                          << result << '\n';
+                ++failures;
+            }
+            // Enforced: refused, by the option or by what its probe needs (a loop adapter, refused there as well).
+            if ((rule.enforced & model) != 0 && !refused) {
+                std::cerr << "FAIL: " << kKinds[m].name << " does not refuse " << rule.flag << ", which the table enforces there: "
+                          << result << '\n';
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
+    if (table_consistency() != 0) { return 1; }
     const std::filesystem::path golden =
         std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "option_matrix.golden.txt";
     const std::string now = matrix();
@@ -209,7 +249,6 @@ int main() {
     // A checkout may give the golden CRLF line ends.
     std::string text = read.str();
     std::erase(text, '\r');
-    const std::istringstream expected(text);
     if (text == now) {
         std::cout << "option matrix matches its golden\n";
         return 0;

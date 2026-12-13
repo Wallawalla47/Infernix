@@ -10,6 +10,7 @@
 #include "serve/http_transport.h"
 #include "serve/plan_report.h"
 #include "serve/serve_options.h"
+#include "infernix/option_table.h"
 #include "serve/stop_control.h"
 
 #include "infernix/engine.h"
@@ -268,6 +269,10 @@ int main(int argc, char** argv) {
     }
     if (options.help_requested) {
         std::cout << infernix::serve::serve_usage_text(argv[0]);
+        return 0;
+    }
+    if (options.option_table_requested) {
+        std::cout << infernix::option_table_json() << '\n';
         return 0;
     }
     if (!options.context_cache.hybrid.persistent_file.empty()) {

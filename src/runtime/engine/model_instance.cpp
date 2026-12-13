@@ -46,8 +46,7 @@ using Clock = std::chrono::steady_clock;
 
 } // namespace
 
-void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
-                             bool offloaded_experts) {
+void validate_common_engine_options(const EngineOptions& options) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
@@ -59,6 +58,77 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
+    switch (options.kv_capacity.mode) {
+    case KvCapacityMode::Explicit:
+        if (options.kv_capacity.explicit_tokens == 0) {
+            throw std::invalid_argument("Engine explicit kv_capacity must be nonzero");
+        }
+        break;
+    case KvCapacityMode::Automatic:
+        if (options.kv_capacity.explicit_tokens != 0) {
+            throw std::invalid_argument(
+                "Engine automatic kv_capacity must not carry explicit tokens");
+        }
+        break;
+    default:
+        throw std::invalid_argument("Engine kv_capacity mode is invalid");
+    }
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
+        throw std::invalid_argument(kMaxConcurrencyRange);
+    }
+    if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
+        throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
+    }
+    if (const auto interval = options.context_cache.hybrid.persistent_save_interval; interval.count() != 0) {
+        // Added to a steady_clock time at every save (int64 nanoseconds): past a year it would overflow there.
+        if (interval.count() < 0 || interval > std::chrono::hours(24 * 366)) {
+            throw std::invalid_argument("prefix cache save interval must be in [0, one year]");
+        }
+        if (options.context_cache.hybrid.persistent_file.empty()) {
+            throw std::invalid_argument("a periodic prefix cache save needs a prefix cache file");
+        }
+    }
+    if (options.enable_vision && options.media_live_bytes == 0) {
+        throw std::invalid_argument(
+            "Engine media_live_bytes must be nonzero when Vision is enabled");
+    }
+    if (options.media_preprocess_threads > 64) {
+        throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
+    }
+    // The lossless route computes the model's own forward correctly rounded, and a cut is not part of it.
+    if (!options.ablate_sidecar_path.empty() && options.lossless) {
+        throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
+    }
+    if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
+        throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
+    }
+    // The design reference and the noise twin are the lossless route's causal scoring.
+    if (options.reference && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
+        throw std::invalid_argument("the design reference (--reference) is the lossless route's causal scoring");
+    }
+    if (options.lossless_noise_seed != 0 && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
+        throw std::invalid_argument("the noise twin (lossless_noise_seed) is the lossless route's causal scoring");
+    }
+    if (!(options.lossless_noise_scale > 0.0F && options.lossless_noise_scale <= 1.0F)) {
+        throw std::invalid_argument("lossless_noise_scale must be in (0, 1]");
+    }
+}
+
+OptionModels option_models_of(models::Architecture architecture, bool offloaded_experts) noexcept {
+    switch (architecture) {
+    case models::Architecture::Qwen3_5:
+        // The start tells the offloaded MoE apart; the resident MoE and the dense models only at their load.
+        return offloaded_experts ? option_models(OptionModel::Qwen35MoeOffloaded)
+                                 : option_models(OptionModel::Qwen35Dense) | option_models(OptionModel::Qwen35Moe);
+    case models::Architecture::Qwen4: return kQwen4Models;
+    case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
+    }
+    return 0;
+}
+
+void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
+                             bool offloaded_experts) {
+    validate_common_engine_options(options);
     // Qwen3.8-27B (dense Qwen3.5 family) and the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B), whose loader
     // checks the rest (models/qwen4/loop.h).
     if (!options.loop_adapter_path.empty() &&
@@ -94,11 +164,6 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         throw std::invalid_argument("--no-cuda-graph: Qwen3.8-Flash-Next runs its decode rounds as CUDA graphs (its "
                                     "--lossless route runs them eagerly)");
     }
-    // The lossless route computes the model's own forward correctly rounded; a cut is not part of it. Refused here,
-    // before anything loads.
-    if (!options.ablate_sidecar_path.empty() && options.lossless) {
-        throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
-    }
     // --dynamic-ablation: Inkling 2's, the Qwen4 family's (Qwen4-35B-A3B, Qwen3.8-Flash-Next) and the dense Qwen3.5
     // Program's (Qwen3.8-27B) gate their lanes (Inkling 2's start does not run this validation).
     if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop &&
@@ -109,9 +174,6 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     // A loop adapter's gate would read the looped model's rows, which no sidecar's gate was fitted on.
     if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && !options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on does not combine with --loop-adapter (docs/ablate.md)");
-    }
-    if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
-        throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
     // The lossless route's passes have no probe: its prompts would never be gated.
     if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && options.lossless) {
@@ -129,50 +191,11 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
             throw std::invalid_argument(kMaxContextAutoScoring);
         }
     }
-    switch (options.kv_capacity.mode) {
-    case KvCapacityMode::Explicit:
-        if (options.kv_capacity.explicit_tokens == 0) {
-            throw std::invalid_argument("Engine explicit kv_capacity must be nonzero");
-        }
-        // Qwen3.5's headroom is what automatic KV capacity leaves; an explicit capacity has none
-        // (with offloaded experts, as on Qwen3.8-Flash-Next, it is what the expert cache leaves,
-        // with any KV capacity).
-        if (architecture == models::Architecture::Qwen3_5 && !offloaded_experts &&
-            options.vram_headroom_bytes.has_value()) {
-            throw std::invalid_argument(
-                "Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto");
-        }
-        break;
-    case KvCapacityMode::Automatic:
-        if (options.kv_capacity.explicit_tokens != 0) {
-            throw std::invalid_argument(
-                "Engine automatic kv_capacity must not carry explicit tokens");
-        }
-        break;
-    default:
-        throw std::invalid_argument("Engine kv_capacity mode is invalid");
-    }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument(kMaxConcurrencyRange);
-    }
-    if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
-        throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
-    }
-    if (const auto interval = options.context_cache.hybrid.persistent_save_interval; interval.count() != 0) {
-        // Added to a steady_clock time at every save (int64 nanoseconds): past a year it would overflow there.
-        if (interval.count() < 0 || interval > std::chrono::hours(24 * 366)) {
-            throw std::invalid_argument("prefix cache save interval must be in [0, one year]");
-        }
-        if (options.context_cache.hybrid.persistent_file.empty()) {
-            throw std::invalid_argument("a periodic prefix cache save needs a prefix cache file");
-        }
-    }
-    if (options.enable_vision && options.media_live_bytes == 0) {
-        throw std::invalid_argument(
-            "Engine media_live_bytes must be nonzero when Vision is enabled");
-    }
-    if (options.media_preprocess_threads > 64) {
-        throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
+    // Qwen3.5's headroom is what automatic KV capacity leaves; an explicit capacity has none (with offloaded experts,
+    // as on Qwen3.8-Flash-Next, it is what the expert cache leaves, with any KV capacity).
+    if (options.kv_capacity.mode == KvCapacityMode::Explicit && architecture == models::Architecture::Qwen3_5 &&
+        !offloaded_experts && options.vram_headroom_bytes.has_value()) {
+        throw std::invalid_argument("Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto");
     }
     // The prompt-kernel choice exists only for INT8 KV; accepting it elsewhere would select a
     // kernel that never runs.
@@ -196,15 +219,6 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (!options.fast_path_exclusions.empty() && (!options.fast_paths || options.lossless)) {
         throw std::invalid_argument("--no-fast-path leaves a path out of the default route's selection: the "
                                     "reproducible and lossless routes select none");
-    }
-    if (options.reference && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
-        throw std::invalid_argument("the design reference (--reference) is the lossless route's causal scoring");
-    }
-    if (options.lossless_noise_seed != 0 && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
-        throw std::invalid_argument("the noise twin (lossless_noise_seed) is the lossless route's causal scoring");
-    }
-    if (!(options.lossless_noise_scale > 0.0F && options.lossless_noise_scale <= 1.0F)) {
-        throw std::invalid_argument("lossless_noise_scale must be in (0, 1]");
     }
 }
 
@@ -841,11 +855,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     if (options.a8_activations && !options.fast_paths) {
         throw std::invalid_argument("--a8-activations is approximate; the reproducible route (--reproducible) refuses it");
     }
-    // Inkling 2's options are normalized apart (inkling2_instance.cpp): every artifact reaching here refuses it.
-    if (options.q8_weights) { throw std::invalid_argument("--q8-weights applies to Inkling 2 artifacts only"); }
-    if (options.kv_window_cache) {
-        throw std::invalid_argument("--kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)");
-    }
+    // The option table's refusals for this family (infernix/option_table.h): Inkling 2's own options.
+    refuse_inapplicable_options(options, option_models_of(architecture, offloaded_experts), "");
     // An automatic draft length chooses up to the model's most drafts unless given a ceiling: MTP on
     // Qwen3.8-Flash-Next verifies 8 columns column-invariantly, the Qwen3.5 planner captures 5. The
     // block drafters propose their whole block: Qwen3.8-Flash-Next's DFlash2 7; the Qwen3.5 planner

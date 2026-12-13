@@ -511,8 +511,8 @@ void Launcher::request_scan() {
 }
 
 void Launcher::scan_loop() {
-    // Runs `infernix-serve --help` now, so the first API calls find it cached.
-    (void)serve_options();
+    // Runs `infernix-serve --help` and `--option-table` now, so the first API calls find them cached.
+    refresh_option_table();
     std::unique_lock lock(library_mutex_);
     while (!stopping_) {
         // Rescan on request, and every minute to notice files copied in by hand.
@@ -523,6 +523,7 @@ void Launcher::scan_loop() {
         scanning_            = true;
         lock.unlock();
         if (requested) { publish_library(); }
+        refresh_option_table(); // a new infernix-serve (path or build) may take other options
         const Settings settings = store_.settings();
         std::vector<std::filesystem::path> dirs;
         for (const std::string& dir : settings.model_dirs) { dirs.push_back(utf8_path(dir)); }
@@ -555,7 +556,7 @@ Args Launcher::effective_args(const std::string& config_id, const ScannedModel& 
         // bare by an earlier launcher gets the value it meant.
         Args args = *stored->args;
         complete_former_switches(args);
-        strip_unsupported_options(args, model);
+        strip_unsupported_options(option_table(), args, model);
         return args;
     }
     return model_default_args(model, scan);
@@ -596,7 +597,7 @@ std::string Launcher::config_default_alias(const std::string& config_id, const S
 }
 
 Args Launcher::model_default_args(const ScannedModel& model, const LibraryScan& scan) const {
-    return default_args(scan, model);
+    return default_args(option_table(), scan, model);
 }
 
 std::uint64_t Launcher::advertised_context(const std::string& config_id, const ScannedModel& model,
@@ -653,8 +654,10 @@ Json Launcher::library_json() const {
     std::lock_guard lock(library_mutex_);
     Json library        = to_json(library_);
     library["scanning"] = scanning_;
+    const OptionTable table = option_table();
     for (Json& model : library["models"]) {
         if (const ScannedModel* scanned = library_.model(model["key"].get<std::string>())) {
+            model["option_support"] = option_support_json(table, *scanned);
             Json configs = Json::array();
             for (const std::string& id : config_ids(*scanned)) { configs.push_back(model_config_json(id, *scanned, library_)); }
             model["config"]  = configs.front();
@@ -710,6 +713,17 @@ std::filesystem::path Launcher::serve_executable() const {
 }
 
 ServeOptions Launcher::serve_options() const { return load_serve_options(serve_executable()); }
+
+OptionTable Launcher::option_table() const {
+    std::lock_guard lock(option_table_mutex_);
+    return option_table_;
+}
+
+void Launcher::refresh_option_table() {
+    OptionTable table = serve_options().option_table;
+    std::lock_guard lock(option_table_mutex_);
+    option_table_ = std::move(table);
+}
 
 std::optional<std::string> Launcher::resolve_model(const std::string& name) const {
     if (name.empty()) { return std::nullopt; }
@@ -864,6 +878,13 @@ Router::Loaded Launcher::load_model(const std::string& key) {
         result.error = "infernix-serve was not found at " + path_utf8(executable) + " (Settings, Server)";
         return result;
     }
+    // Which options this model takes is the server's option table: without it the launch would pass what the model
+    // refuses.
+    const ServeOptions serve = serve_options();
+    if (serve.option_table.rows.empty()) {
+        result.error = serve.error.value_or("infernix-serve gave no option table");
+        return result;
+    }
     const Settings settings = store_.settings();
     // The switch's split (Router::Switch): which server this load replaces and how long stopping it takes.
     const InstanceSnapshot previous = supervisor_->snapshot();
@@ -874,7 +895,6 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     const double stop_seconds =
         replacing ? std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_began).count() : 0.0;
 
-    const ServeOptions serve = serve_options();
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args args                = effective_args(key, *model, scan);
     strip_managed_flags(args, takes);

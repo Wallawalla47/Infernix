@@ -8,95 +8,8 @@
 namespace infernix::launcher {
 namespace {
 
-constexpr unsigned bit(ModelKind kind) { return 1U << static_cast<unsigned>(kind); }
 
-constexpr unsigned kDense    = bit(ModelKind::Qwen35Dense);
-constexpr unsigned kMoe      = bit(ModelKind::Qwen35Moe);
-constexpr unsigned kMoeOff   = bit(ModelKind::Qwen35MoeOffloaded);
-constexpr unsigned kFlash    = bit(ModelKind::FlashNext);
-constexpr unsigned kInkling  = bit(ModelKind::Inkling2);
-constexpr unsigned kQwen35   = kDense | kMoe | kMoeOff;
-constexpr unsigned kQwen     = kQwen35 | kFlash;
-constexpr unsigned kOffload  = kMoeOff | kFlash;
-
-struct Rule {
-    std::string_view flag;
-    unsigned kinds;
-};
-
-// The options that do not apply to every model. Why, for the model types left out:
-constexpr std::array kRules = {
-    // Adapters and weights.
-    // The Qwen3.5 MoE models and Flash-Next refuse it (validate_engine_options, bind_lora); Qwen4-35B-A3B takes it
-    // (supports_option).
-    Rule{"--lora", kDense | kFlash | kInkling},
-    // The Looped Qwen adapters (Qwen3.8-27B; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's at a fixed depth without
-    // LoopCD-Hidden, qwen4::read_loop_adapter; prompt split: supports_option): the Qwen3.5 MoE models and Inkling 2
-    // refuse them (validate_engine_options, Inkling 2's normalize).
-    Rule{"--loop-adapter", kDense | kFlash},
-    Rule{"--loop-passes", kDense | kFlash},
-    Rule{"--loop-prompt-split", kFlash},
-    Rule{"--loop-default-passes", kDense},
-    Rule{"--loop-cd-omega", kDense},
-    Rule{"--q8-weights", kInkling},         // normalize_engine_options refuses it elsewhere
-    // Routed experts held off the GPU.
-    Rule{"--expert-ram-mib", kOffload},
-    Rule{"--expert-ram-layout", kOffload},
-    Rule{"--expert-csf", kOffload},
-    Rule{"--expert-pin-mib", kOffload},
-    Rule{"--expert-state", kOffload},
-    Rule{"--cpu-rates", kFlash},             // only Flash-Next's start reads the stored rates
-    Rule{"--expert-stripe", kOffload},
-    Rule{"--expert-tail-skip", kOffload},   // refused without offloaded experts
-    Rule{"--route-trace", kOffload},
-    // Memory.
-    Rule{"--kv-window-dtype", kInkling},    // Inkling's sliding windows; normalize_engine_options refuses it elsewhere
-    Rule{"--ram-resize", kQwen | kInkling}, // the prefix cache's Host tier (and Flash-Next's expert RAM)
-    Rule{"--embedding-host", kDense | kMoe | kInkling}, // Flash-Next does not read it; offloaded Qwen pins it anyway
-    Rule{"--prefill-split-workspace-mib", kQwen35},
-    Rule{"--use-original-int8-prefill-kernel", kQwen35},
-    Rule{"--use-original-nvfp4-prefill-kernel", kQwen35},
-    // Numerics and routes.
-    Rule{"--rope-yarn-factor", kQwen},      // Inkling has no RoPE and refuses it
-    Rule{"--logits-dtype", kQwen | kInkling},
-    // The 2-bit head screens: the 27B drafter's (Qwen35Dense) and Qwen4's (FlashNext); the Qwen3.5 MoE heads (2,048 and
-    // 3,072 wide) have none, and Inkling 2 refuses the option.
-    Rule{"--no-head-screens", kDense | kFlash},
-    Rule{"--fast-path", kQwen},             // Inkling registers no selectable fast path
-    Rule{"--no-fast-path", kQwen},
-    Rule{"--no-cuda-graph", kQwen35 | kInkling}, // Flash-Next does not read it
-    // The prefix cache.
-    Rule{"--cache-host-state", kQwen35},    // Flash-Next and Inkling refuse everything but fp32
-    Rule{"--device-snapshot-slots", kQwen35}, // refused by Flash-Next and Inkling
-    Rule{"--cache-tool-hold-secs", kQwen35},  // refused by Flash-Next and Inkling
-    Rule{"--context-cost-presets", kQwen},  // Inkling's prefix cache has no cost model
-    // Speculative decoding.
-    Rule{"--draft-model", kFlash | kDense | kInkling}, // DFlash2 companions (Flash-Next, Inkling 2), DSpine (dense)
-    // Qwen4 (Flash-Next and Qwen4-35B-A3B: 16 columns a tree round with the experts in VRAM, 8 offloaded) and Inkling
-    // 2: DFlash2 trees in one-row rounds, their paths at most 3.
-    Rule{"--draft-tree-nodes", kQwen | kInkling},
-    Rule{"--draft-tree-paths", kQwen | kInkling},
-    Rule{"--spec-min-p", kQwen},
-    Rule{"--ngram-tree-nodes", kQwen | kInkling},
-    Rule{"--ngram-archive-mib", kQwen35},   // Flash-Next refuses the archive
-    Rule{"--ngram-session-mib", kQwen35},
-    Rule{"--ngram-native-sessions", kQwen35},
-    Rule{"--ngram-volume", kFlash},
-    Rule{"--ngram-residency", kFlash},
-    // Thinking and tools: Inkling's template has an effort instead of preserve_thinking, its output session has no loop
-    // guard or tolerant tool-call parsing, and its constrained tool route has no parameter-name policy (infernix-serve
-    // refuses each: serve::refuse_unsupported_options). Its thinking budgets work as every model's.
-    Rule{"--preserve-thinking", kQwen},
-    Rule{"--tolerant-tool-calls", kQwen},
-    Rule{"--tool-parameter-names", kQwen},
-    Rule{"--reasoning-loop", kQwen},
-    // Vision's media pipeline (the Qwen frontends'; with `needs_vision` below).
-    Rule{"--media-cache-mib", kQwen},
-    Rule{"--media-live-mib", kQwen},
-    Rule{"--media-preprocess-threads", kQwen},
-};
-
-// Options that also need something of the artifact.
+// Options that need something of the artifact.
 constexpr std::array<std::string_view, 6> kNeedsVision = {"--vision",          "--vision-offload",  "--vision-max-merged",
                                                           "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};
 
@@ -152,7 +65,16 @@ ModelKind model_kind(const ScannedModel& model) {
     return ModelKind::Unknown;
 }
 
-bool supports_option(const ScannedModel& model, std::string_view flag) {
+std::string_view option_model_name(const ScannedModel& model) {
+    if (model.model_type == "qwen3_5_text") { return "qwen35-dense"; }
+    if (model.model_type == "qwen3_5_moe_text") { return model.offloaded_experts ? "qwen35-moe-offloaded" : "qwen35-moe"; }
+    if (model.model_type == "qwen4_exp_text") { return "flash-next"; }
+    if (model.model_type == "qwen4_moe_text") { return "qwen4-moe"; }
+    if (model.model_type == "inkling2_loop_text") { return "inkling2"; }
+    return {};
+}
+
+bool supports_option(const OptionTable& table, const ScannedModel& model, std::string_view flag) {
     const ModelKind kind = model_kind(model);
     if (kind == ModelKind::Unknown) { return true; }
     // The artifacts whose routed experts offer 4-bit activations as an option: NVIDIA FP4-Local and Qwen4-35B-A3B's
@@ -162,18 +84,6 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    // The refusal gate runs on Inkling 2, the dense Qwen3.8-27B and the Qwen4 family (Qwen4-35B-A3B,
-    // Qwen3.8-Flash-Next); the Qwen3.5 MoE models refuse --dynamic-ablation on (model_instance.cpp), and off is every
-    // model's default.
-    if (flag == "--dynamic-ablation") {
-        return kind == ModelKind::Inkling2 || kind == ModelKind::FlashNext || kind == ModelKind::Qwen35Dense;
-    }
-    // The Qwen4 family runs both models' loop adapters (any expert placement; the kRules rows above). Only
-    // Qwen4-35B-A3B takes a LoRA adapter (qwen4::bind_lora refuses one on Flash-Next) and --loop-prompt-split, which
-    // the Qwen4 load refuses for an adapter with low-rank updates, as Flash-Next's has (docs/looped-qwen.md).
-    if (kind == ModelKind::FlashNext && (flag == "--loop-prompt-split" || flag == "--lora")) {
-        return model.model_type == "qwen4_moe_text";
-    }
     // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions
     // (qwen4 TextConfig::context_ceiling): a model whose native length is already that (Qwen4-35B-A3B) has nothing to
     // gain from it.
@@ -189,8 +99,9 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (std::find(kNeedsVision.begin(), kNeedsVision.end(), flag) != kNeedsVision.end() && !model.has_vision) {
         return false;
     }
-    const auto rule = std::find_if(kRules.begin(), kRules.end(), [&](const Rule& r) { return r.flag == flag; });
-    return rule == kRules.end() || (rule->kinds & bit(kind)) != 0;
+    // The model kind's: infernix-serve's option table.
+    const OptionTable::Row* row = table.row(flag);
+    return row == nullptr || std::find(row->applies.begin(), row->applies.end(), option_model_name(model)) != row->applies.end();
 }
 
 std::vector<std::string> spec_values(const ScannedModel& model) {
@@ -219,7 +130,8 @@ bool supports_context_auto(const ScannedModel& model, const Args& args) {
     return model_kind(model) == ModelKind::Unknown || (!model.offloaded_experts && !keeps_experts_offloaded(args));
 }
 
-std::vector<std::string> strip_unsupported_options(Args& args, const ScannedModel& model, const TakesValue& takes_value) {
+std::vector<std::string> strip_unsupported_options(const OptionTable& table, Args& args, const ScannedModel& model,
+                                                   const TakesValue& takes_value) {
     std::vector<std::string> removed;
     if (model_kind(model) == ModelKind::Unknown) { return removed; }
     const auto drop = [&](const std::string& flag) {
@@ -232,7 +144,7 @@ std::vector<std::string> strip_unsupported_options(Args& args, const ScannedMode
             continue;
         }
         const std::string flag = args[i].substr(0, args[i].find('='));
-        if (!supports_option(model, flag)) {
+        if (!supports_option(table, model, flag)) {
             drop(flag); // every occurrence goes, so the walk continues at the same index
         } else {
             ++i;
@@ -248,19 +160,16 @@ std::vector<std::string> strip_unsupported_options(Args& args, const ScannedMode
     return removed;
 }
 
-nlohmann::json option_support_json(const ScannedModel& model) {
+nlohmann::json option_support_json(const OptionTable& table, const ScannedModel& model) {
     nlohmann::json unsupported = nlohmann::json::array();
     const auto note = [&](std::string_view flag) {
-        if (!supports_option(model, flag)) { unsupported.push_back(std::string(flag)); }
+        if (!supports_option(table, model, flag)) { unsupported.push_back(std::string(flag)); }
     };
-    for (const Rule& rule : kRules) { note(rule.flag); }
+    for (const OptionTable::Row& row : table.rows) { note(row.flag); }
     for (const std::string_view flag : kNeedsVision) {
-        if (std::find_if(kRules.begin(), kRules.end(), [&](const Rule& r) { return r.flag == flag; }) == kRules.end()) {
-            note(flag);
-        }
+        if (table.row(flag) == nullptr) { note(flag); }
     }
-    for (const std::string_view flag :
-         {"--expert-a4-activations", "--a16-activations", "--lm-head-draft", "--dynamic-ablation"}) {
+    for (const std::string_view flag : {"--expert-a4-activations", "--a16-activations", "--lm-head-draft"}) {
         note(flag);
     }
     return {{"unsupported", unsupported}, {"spec_values", spec_values(model)}, {"context_auto", supports_context_auto(model)}};

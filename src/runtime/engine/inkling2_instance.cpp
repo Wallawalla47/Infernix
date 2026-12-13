@@ -11,6 +11,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
+#include "infernix/option_table.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "runtime/prefix_cache/persist_file.h"
@@ -42,12 +43,6 @@ void refuse_option(bool given, const char* flag, const char* why) {
     if (given) { throw std::invalid_argument(std::string("Inkling 2: ") + flag + " " + why); }
 }
 
-constexpr const char* kResidentExperts = "applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM";
-constexpr const char* kQwenPromptKernel =
-    "selects a Qwen3.5 prompt-attention kernel; Inkling 2 has its own prompt route for every KV format";
-constexpr const char* kQwenMedia =
-    "sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it";
-constexpr const char* kNgramVolume = "configures Qwen3.8-Flash-Next's n-gram embedding volume";
 constexpr const char* kNoNgramArchive =
     "sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own "
     "history: --ngram-draft-tokens)";
@@ -254,7 +249,9 @@ std::vector<std::filesystem::path> inkling2_dflash2_companions_beside(const std:
 
 EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_drafter,
                                          const std::vector<std::filesystem::path>& dflash2_companions, bool ranking) {
-    refuse(options.reference && !options.lossless, "--reference implies --lossless");
+    // Every model's checks (CU-04: this family's start once skipped them, so a .bin artifact, a zero context or a
+    // periodic save without a file reached the load).
+    validate_common_engine_options(options);
     refuse(options.reference && options.kv_cache != KvCacheStorage::BFloat16,
            "the design reference is built for --kv-dtype bf16 only (V stored as FP16); the coded formats are not yet");
     if (options.lossless) {
@@ -272,32 +269,10 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     }
     refuse(options.expert_a4_activations,
            "--expert-a4-activations belongs to Qwen3.8-Flash-Next's FP4-Local artifact and Qwen4-35B-A3B");
-    // As every model (validate_engine_options, which this family's start does not run): the lossless route computes
-    // the model's own forward correctly rounded, and a cut is not part of it.
-    refuse(!options.ablate_sidecar_path.empty() && options.lossless, "--ablate does not combine with --lossless (docs/ablate.md)");
-    refuse(options.dynamic_ablation && options.ablate_sidecar_path.empty(),
-           "--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
-    // As every model (validate_engine_options): the design reference and the noise twin are the lossless route's
-    // causal scoring.
-    refuse(options.reference && options.purpose != EnginePurpose::CausalScoring,
-           "the design reference (--reference) is the lossless route's causal scoring");
-    refuse(options.lossless_noise_seed != 0 && (!options.lossless || options.purpose != EnginePurpose::CausalScoring),
-           "the noise twin (lossless_noise_seed) is the lossless route's causal scoring");
-    refuse(!(options.lossless_noise_scale > 0.0F && options.lossless_noise_scale <= 1.0F),
-           "lossless_noise_scale must be in (0, 1]");
-    // The other families' options, which nothing on Inkling 2's path reads (docs/inkling2-mini.md, "Not supported").
+    // The other families' options, which nothing on Inkling 2's path reads (docs/inkling2-mini.md, "Not supported"),
+    // as the option table states them (infernix/option_table.h; the rest below, in this family's words).
     // Options that take a default are refused when they differ from it: a default given explicitly asks for nothing.
-    // The loop adapter is the Qwen3.8-27B's (docs/looped-qwen.md); its options ask for nothing here.
-    constexpr const char* kQwenLoop = "applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only";
-    refuse_option(!options.loop_adapter_path.empty(), "--loop-adapter", kQwenLoop);
-    refuse_option(options.loop_passes != 0, "--loop-passes", kQwenLoop);
-    refuse_option(options.loop_default_passes != 0, "--loop-default-passes", kQwenLoop);
-    refuse_option(options.loop_cd_omega != 0.0F, "--loop-cd-omega", kQwenLoop);
-    refuse_option(options.loop_prompt_split, "--loop-prompt-split", kQwenLoop);
-    refuse_option(options.original_int8_prefill_kernel, "--use-original-int8-prefill-kernel", kQwenPromptKernel);
-    refuse_option(options.original_nvfp4_prefill_kernel, "--use-original-nvfp4-prefill-kernel", kQwenPromptKernel);
-    refuse_option(options.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB, "--prefill-split-workspace-mib",
-                  "sizes the Qwen3.5 prompt-attention split; Inkling 2's prompt attention takes no split workspace");
+    refuse_inapplicable_options(options, option_models(OptionModel::Inkling2), "Inkling 2: ");
     for (const FastPath path : options.fast_path_candidates) {
         refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores && path != FastPath::ExpertA4Residual3,
                       "--fast-path",
@@ -335,22 +310,6 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                         "their BF16 x and h as three 4-bit terms each on the FP4 tensor cores (KLD slightly below the BF16 A16 "
                         "experts'; --reproducible or --no-fast-path expert-a4-residual-3 leave it out)");
     }
-    refuse_option(options.expert_tail_skip != 0, "--expert-tail-skip", kResidentExperts);
-    refuse_option(options.expert_ram_bytes.has_value(), "--expert-ram-mib", kResidentExperts);
-    refuse_option(options.expert_ram_layout.has_value(), "--expert-ram-layout", kResidentExperts);
-    refuse_option(options.expert_csf, "--expert-csf", kResidentExperts);
-    refuse_option(options.expert_pin_bytes.has_value(), "--expert-pin-mib", kResidentExperts);
-    // --expert-state FILE cannot be told from infernix-serve's and the CLI's default path here: they refuse it
-    // (serve::refuse_unsupported_options, the CLI's start).
-    refuse_option(options.expert_state_off, "--expert-state", kResidentExperts);
-    refuse_option(!options.expert_stripe_path.empty(), "--expert-stripe", kResidentExperts);
-    refuse_option(!options.route_trace_path.empty(), "--route-trace", kResidentExperts);
-    refuse_option(!options.context_cost.preset_path.empty(), "--context-cost-presets",
-                  "calibrates the Qwen prefix caches' measured cost model; Inkling 2's prefix cache weighs a read "
-                  "against a re-prefill with a fixed fit of its own rates");
-    refuse_option(options.media_cache_bytes != kDefaultMediaCacheBytes, "--media-cache-mib", kQwenMedia);
-    refuse_option(options.media_live_bytes != kDefaultMediaLiveBytes, "--media-live-mib", kQwenMedia);
-    refuse_option(options.media_preprocess_threads != 0, "--media-preprocess-threads", kQwenMedia);
     refuse_option(!options.enable_vision && options.vision_max_merged_tokens != 0 &&
                       options.vision_max_merged_tokens != 32768U,
                   "--vision-max-merged", "bounds an image's tokens: it needs --vision");
@@ -424,8 +383,6 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     }
     const SpeculativeOptions defaults;
     const SpeculativeOptions& asked = options.speculative;
-    refuse_option(!options.ngram_volume_path.empty(), "--ngram-volume", kNgramVolume);
-    refuse_option(options.ngram_residency != NgramResidency::Auto, "--ngram-residency", kNgramVolume);
     // N-gram copies (--ngram-draft-tokens N, ProgramOptions::ngram_draft_tokens): proposals from the request's own
     // history, verified as a drafter's are. No measured configuration enables them, so auto is refused.
     refuse_option(asked.ngram_draft_tokens_auto, "--ngram-draft-tokens auto",
@@ -468,8 +425,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                   "start verifies none of");
     refuse(options.max_context_auto && options.purpose != EnginePurpose::Generation,
            kMaxContextAutoScoring);
-    refuse(options.max_concurrency == 0 || options.max_concurrency > models::inkling2::kMaximumConcurrency,
-           kMaxConcurrencyRange);
+    static_assert(models::inkling2::kMaximumConcurrency == kMaximumConcurrency,
+                  "Inkling 2's lane bound is every model's (validate_common_engine_options)");
     // 4,096: the fastest chunk measured on the prompt route (2026-11-21, infernix_bench C = 1, pp2048 / pp10000 tok/s:
     // 9,514 / 8,514 at 512, 13,827 / 12,851 at 1,024, 16,400 / 14,926 at 2,048, 16,387 / 16,312 at 4,096); every
     // chunk gives the same bits.

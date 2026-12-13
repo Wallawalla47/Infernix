@@ -72,8 +72,8 @@ def test_the_form_names_only_server_options() -> None:
     serve = serve_options()
     stale = sorted(set(form_controls()) - set(serve))
     assert not stale, f"controls for options infernix-serve does not have: {stale}"
-    # --help and --config are read before the option table; the rest must be in it.
-    unknown = sorted(string_list(FORM_OPTIONS, "LAUNCHER_FLAGS") - set(serve) - {"--help", "--config"})
+    # --help, --option-table and --config are read before the option table; the rest must be in it.
+    unknown = sorted(string_list(FORM_OPTIONS, "LAUNCHER_FLAGS") - set(serve) - {"--help", "--option-table", "--config"})
     assert not unknown, f"LAUNCHER_FLAGS names options infernix-serve does not have: {unknown}"
 
 
@@ -97,14 +97,18 @@ def test_switches_match_the_server() -> None:
 
 
 def test_the_support_table_names_only_server_options() -> None:
-    """src/launcher/option_support.cpp, the one owner of which model takes which option, and the form holds no gate."""
-    text = (ROOT / "src" / "launcher" / "option_support.cpp").read_text(encoding="utf-8")
-    named = set(re.findall(r'"(--[a-z0-9-]+)"', text))
-    assert len(named) > 40, "option_support.cpp: the option table was not found"
+    """Which model takes which option: the Engine's option table (src/runtime/contract/option_table.cpp, read by the
+    launcher from infernix-serve --option-table) and the launcher's artifact checks (src/launcher/option_support.cpp);
+    the form holds no gate."""
+    table = (ROOT / "src" / "runtime" / "contract" / "option_table.cpp").read_text(encoding="utf-8")
+    rows = set(re.findall(r'OptionRule\{"(--[a-z0-9-]+)"', table))
+    assert len(rows) > 40, "option_table.cpp: the option table was not found"
+    launcher = (ROOT / "src" / "launcher" / "option_support.cpp").read_text(encoding="utf-8")
+    named = rows | set(re.findall(r'"(--[a-z0-9-]+)"', launcher))
     stale = sorted(named - set(serve_options()))
-    assert not stale, f"the support table names options infernix-serve does not have: {stale}"
+    assert not stale, f"the support tables name options infernix-serve does not have: {stale}"
     form = FORM_OPTIONS.read_text(encoding="utf-8")
-    assert not re.search(r"^\s*when:", form, re.M), "options.ts gates a control by model: use option_support.cpp"
+    assert not re.search(r"^\s*when:", form, re.M), "options.ts gates a control by model: use the option table"
 
 
 def test_every_tooltip_states_its_default() -> None:

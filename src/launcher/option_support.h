@@ -1,14 +1,16 @@
 #pragma once
 
-// Which infernix-serve options each model type takes: the one owner of that question in the launcher. The Configure
-// form reads it through the library's `option_support`, and the default arguments, the launch, the preview and the fit
-// plan apply it, so they cannot disagree. The table follows what the Engine accepts, refuses or reads for each
-// architecture (normalize_inkling2_options, validate_engine_options, normalize_engine_options, the Qwen4 checks and
-// which code reads each option); an option no entry names applies to every model. A model type the launcher does not
-// know is not restricted: infernix-serve is the one to say.
+// Which infernix-serve options each model takes: the one owner of that question in the launcher. The Configure form
+// reads it through the library's `option_support`, and the default arguments, the launch, the preview and the fit plan
+// apply it, so they cannot disagree. Which model kinds an option applies to is the Engine's option table
+// (include/infernix/option_table.h), read from the infernix-serve the launcher runs (`--option-table`, ServeOptions);
+// what the artifact holds (vision, a proposal head, a drafter, its expert formats) is decided here. A model type the
+// launcher does not know is not restricted: infernix-serve is the one to say. A server that gives no table is an error
+// (ServeOptions::error), and the launcher loads nothing with it.
 
 #include "launcher/args.h"
 #include "launcher/artifact_scan.h"
+#include "launcher/serve_help.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,9 +35,12 @@ enum class ModelKind {
 };
 
 [[nodiscard]] ModelKind model_kind(const ScannedModel& model);
+// The option table's name of this model's kind ("qwen35-dense", ..., "inkling2"); empty for an unknown type.
+[[nodiscard]] std::string_view option_model_name(const ScannedModel& model);
 
-// Whether this model takes the option at all (its type, and what the artifact holds: vision, a proposal head, ...).
-[[nodiscard]] bool supports_option(const ScannedModel& model, std::string_view flag);
+// Whether this model takes the option at all (its kind, by `table`, and what the artifact holds: vision, a proposal
+// head, ...).
+[[nodiscard]] bool supports_option(const OptionTable& table, const ScannedModel& model, std::string_view flag);
 
 // The --spec values this model takes (off and auto always; each drafter it bundles or, on Flash-Next, can be given).
 [[nodiscard]] std::vector<std::string> spec_values(const ScannedModel& model);
@@ -50,10 +55,10 @@ enum class ModelKind {
 
 // Removes every option this model does not take, and a --spec or --max-context value it refuses (the server's default
 // then applies). Returns the removed options, each once and in order.
-std::vector<std::string> strip_unsupported_options(Args& args, const ScannedModel& model,
+std::vector<std::string> strip_unsupported_options(const OptionTable& table, Args& args, const ScannedModel& model,
                                                    const TakesValue& takes_value = {});
 
 // The form's view: {unsupported: [flags of the table this model lacks], spec_values: [...], context_auto: bool}.
-[[nodiscard]] nlohmann::json option_support_json(const ScannedModel& model);
+[[nodiscard]] nlohmann::json option_support_json(const OptionTable& table, const ScannedModel& model);
 
 } // namespace infernix::launcher

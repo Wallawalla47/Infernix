@@ -224,12 +224,15 @@ cannot be deleted.
 Each model's page edits its launch parameters, the `infernix-serve` options after the artifact
 path. The form and the **Launch parameters** text are two views of the same list: a control changes
 its option in the text, an edit to the text moves the controls, and options without a control are
-kept. The form shows only what the model takes: one table in the launcher (`src/launcher/option_support.cpp`) says
-which options each model type (Qwen3.5 dense, Qwen3.5-MoE with resident or offloaded experts, Qwen3.8-Flash-Next,
-Inkling 2) accepts, from what the engine accepts and reads for it, and which `--spec` values and whether
-`--max-context auto` apply. The same table builds the default arguments and filters every launch, preview and
-**Will it fit?** plan: a saved value for an option the model does not take is left out of the command line, and the
-preview names it. A model type the launcher does not know is not restricted. Inkling 2's defaults are
+kept. The form shows only what the model takes. Which options each model kind (Qwen3.5 dense, Qwen3.5-MoE with
+resident or offloaded experts, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2) takes is the Engine's one option table
+(`include/infernix/option_table.h`), which the launcher reads from the `infernix-serve` it runs (`--option-table`);
+what the artifact holds (vision, a proposal head, a drafter, its expert formats), which `--spec` values and whether
+`--max-context auto` apply are the launcher's own (`src/launcher/option_support.cpp`). Together they build the default
+arguments and filter every launch, preview and **Will it fit?** plan: a saved value for an option the model does not
+take is left out of the command line, and the preview names it. A model type the launcher does not know is not
+restricted: `infernix-serve` says what it refuses. An `infernix-serve` that gives no option table (one older than the
+launcher) is reported as the server's error, and the launcher loads no model with it. Inkling 2's defaults are
 `--max-context auto` and `--spec auto --draft-tokens auto` (DSpark when the artifact bundles it). The form offers **Sliding-window KV format**
 (`--kv-window-dtype`) beside **KV cache format** for Inkling 2 only. The **DFlash2 drafter** and **N-gram volume**
 pickers (Qwen3.8-Flash-Next) list the compatible

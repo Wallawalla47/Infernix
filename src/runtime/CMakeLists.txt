@@ -22,6 +22,13 @@ infernix_internal_includes(infernix_runtime_support)
 target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infernix::json)
 
 # Public Engine and common contracts; model execution remains in the model layer.
+# Which model kinds each launch option applies to (include/infernix/option_table.h): the Engine's starts and
+# infernix-serve enforce it; the launcher's test reads its JSON (the launcher itself reads it from infernix-serve).
+add_library(infernix_option_table STATIC contract/option_table.cpp)
+infernix_internal_includes(infernix_option_table)
+target_include_directories(infernix_option_table PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(infernix_option_table PRIVATE infernix::json)
+
 add_library(infernix_engine STATIC
   engine/engine_plan.cpp
   engine/instance_common.cpp
@@ -35,6 +42,7 @@ add_library(infernix_engine STATIC
 )
 infernix_internal_includes(infernix_engine)
 target_include_directories(infernix_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(infernix_engine PUBLIC infernix_option_table)
 target_link_libraries(infernix_engine PRIVATE
   infernix_model_runtime
   infernix_artifact

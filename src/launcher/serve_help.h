@@ -26,11 +26,26 @@ struct ServeOption {
 
 [[nodiscard]] std::vector<ServeOption> parse_serve_help(std::string_view help);
 
+// `infernix-serve --option-table` (include/infernix/option_table.h, the Engine's one table): the model kinds each option
+// that does not apply to every model applies to, by the table's model names ("qwen35-dense", ..., "inkling2").
+struct OptionTable {
+    struct Row {
+        std::string flag;
+        std::vector<std::string> applies;
+    };
+    std::vector<Row> rows; // in the table's order; none: the server gave none (ServeOptions::error says so)
+    // The row naming `flag`, or null (the option applies to every model).
+    [[nodiscard]] const Row* row(std::string_view flag) const;
+};
+// Null when `json` is not such a table.
+[[nodiscard]] std::optional<OptionTable> parse_option_table(std::string_view json);
+
 struct ServeOptions {
     std::filesystem::path executable;
     bool found = false;
     std::optional<std::string> error;
     std::vector<ServeOption> options;
+    OptionTable option_table;
 
     // Whether `flag` takes a value; nullopt when the help does not list it.
     [[nodiscard]] std::optional<bool> takes_value(std::string_view flag) const;
@@ -41,27 +56,29 @@ struct ServeOptions {
 
 // The parsed `--help` per executable path and modification time. The capture runs outside the
 // cache's lock, and callers asking for the same executable meanwhile share its result. Only a help
-// that lists options is kept: a run that did not start, timed out or listed nothing is tried again
-// by the next call.
+// that lists options, with the option table, is kept: a run that did not start, timed out, listed nothing or gave no
+// table is tried again by the next call.
 class ServeHelpCache {
 public:
     // The executable's `--help` output; nullopt when it did not run.
     using Capture = std::function<std::optional<std::string>(const std::filesystem::path& executable)>;
 
-    explicit ServeHelpCache(Capture capture);
+    // `table_capture`: the executable's `--option-table` output, read after a help that lists options.
+    explicit ServeHelpCache(Capture capture, Capture table_capture = {});
     [[nodiscard]] ServeOptions get(const std::filesystem::path& executable);
 
 private:
     [[nodiscard]] ServeOptions capture_options(const std::filesystem::path& executable) const;
 
     Capture capture_;
+    Capture table_capture_;
     std::mutex mutex_;
     std::string key_;
     std::shared_future<ServeOptions> options_; // valid while key_'s capture runs or after it listed options
     std::uint64_t capture_number_ = 0;         // of the capture options_ belongs to
 };
 
-// Runs `executable --help` through the launcher's one ServeHelpCache. A caller may wait for the
+// Runs `executable --help` and `--option-table` through the launcher's one ServeHelpCache. A caller may wait for the
 // capture (up to 20 s), so none calls it holding a lock other requests need.
 [[nodiscard]] ServeOptions load_serve_options(const std::filesystem::path& executable);
 

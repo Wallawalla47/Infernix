@@ -1,4 +1,5 @@
 #include "serve/serve_options.h"
+#include "infernix/option_table.h"
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
@@ -308,6 +309,9 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "Serves the OpenAI Responses/Chat Completions and Anthropic Messages APIs.\n"
            "  --help, -h                 show this help and exit\n"
+           "  --option-table             print which model kinds each option applies to, as JSON,\n"
+           "                             and exit (the table the Engine enforces; the launcher\n"
+           "                             reads it)\n"
            "  --config FILE              read options from a TOML file keyed by the long option\n"
            "                             names without the dashes, e.g. port = 8080,\n"
            "                             kv-dtype = \"int8\", greedy = true (a flag takes true or\n"
@@ -928,29 +932,28 @@ void resolve_model_defaults(ServeOptions& options, std::string_view architecture
 }
 
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
-    // Only the Qwen4 start (Qwen3.8-Flash-Next, Qwen4-35B-A3B) reads the stored CPU rates
-    // (EngineOptions::cpu_rates_saved); the offloaded Qwen3.5 MoE settles its CPU team's rates on every start, and the
-    // resident models have no CPU team.
-    if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM" && architecture != "Qwen4MoeForCausalLM") {
-        throw std::invalid_argument("--cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; " +
-                                    std::string(architecture) + " does not read stored CPU rates");
-    }
-    if (architecture != "Inkling2LoopForCausalLM") { return; }
-    // The Engine refuses the options it can tell (normalize_inkling2_options); these are the server's own, or have
-    // a default the Engine's options cannot tell from a given value.
-    const auto refuse = [](bool given, const char* flag, const char* why) {
-        if (given) { throw std::invalid_argument(std::string("Inkling 2: ") + flag + " " + why); }
+    // The option table's refusals of the server's own options, and of --expert-state FILE and --cpu-rates, which the
+    // Engine's options cannot tell from their defaults (infernix/option_table.h); the Engine refuses the rest.
+    using infernix::OptionModel;
+    const infernix::OptionModels possible =
+        architecture == "Qwen3_5ForCausalLM"      ? infernix::option_models(OptionModel::Qwen35Dense)
+        : architecture == "Qwen3_5MoeForCausalLM" ? infernix::option_models(OptionModel::Qwen35Moe) |
+                                                        infernix::option_models(OptionModel::Qwen35MoeOffloaded)
+        : architecture == "Qwen4ExpForCausalLM"   ? infernix::option_models(OptionModel::FlashNext)
+        : architecture == "Qwen4MoeForCausalLM"   ? infernix::option_models(OptionModel::Qwen4Moe)
+        : architecture == "Inkling2LoopForCausalLM" ? infernix::option_models(OptionModel::Inkling2)
+                                                    : infernix::OptionModels{0};
+    if (possible == 0) { return; }
+    const std::string_view prefix = possible == infernix::option_models(OptionModel::Inkling2) ? "Inkling 2: " : "";
+    const infernix::GivenOption given[] = {
+        {"--cpu-rates", options.cpu_rates_explicit},
+        {"--expert-state", options.expert_state.has_value()},
+        {"--reasoning-loop", options.reasoning_loop != infernix::ReasoningLoopAction::Off},
+        {"--preserve-thinking", options.preserve_thinking.has_value()},
+        {"--tolerant-tool-calls", options.tolerant_tool_calls == true},
+        {"--tool-parameter-names", options.tool_parameter_names == ToolParameterNames::Declared},
     };
-    refuse(options.expert_state.has_value(), "--expert-state",
-           "applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM");
-    refuse(options.reasoning_loop != infernix::ReasoningLoopAction::Off, "--reasoning-loop",
-           "stop and conclude: Inkling 2 has no reasoning-loop guard (use off)");
-    refuse(options.preserve_thinking.has_value(), "--preserve-thinking",
-           "is a Qwen chat template option; Inkling 2's template renders the history's reasoning as given");
-    refuse(options.tolerant_tool_calls == true, "--tolerant-tool-calls on",
-           "recovers malformed Qwen tool calls; Inkling 2's tool-call parser has no tolerant mode");
-    refuse(options.tool_parameter_names == ToolParameterNames::Declared, "--tool-parameter-names declared",
-           "limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no such policy");
+    infernix::refuse_given_options(given, possible, prefix);
 }
 
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept {
@@ -1004,6 +1007,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     const char* cache_option_flag = nullptr;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         options.help_requested = true;
+        return options;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--option-table") {
+        options.option_table_requested = true;
         return options;
     }
     product::ProgramArguments program = product::read_program_arguments(argc, argv, serve_config_program());

@@ -82,7 +82,9 @@ void accepted(const std::vector<std::string>& arguments, bool bundled_drafter = 
     check(result.error.empty(), joined(arguments) + ": refused: " + result.error);
 }
 
+// The Engine options an in-tree caller builds name an artifact (every start refuses an empty path first).
 std::string engine_error(EngineOptions options) {
+    if (options.artifact_path.empty()) { options.artifact_path = "model.infernix"; }
     try {
         (void)runtime::normalize_inkling2_options(std::move(options), true);
     } catch (const std::exception& error) { return error.what(); }

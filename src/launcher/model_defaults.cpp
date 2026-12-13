@@ -48,11 +48,11 @@ const ScannedNgramVolume* best_ngram_volume(const LibraryScan& scan, const Scann
     return best;
 }
 
-Args default_args(const LibraryScan& scan, const ScannedModel& model) {
+Args default_args(const OptionTable& table, const LibraryScan& scan, const ScannedModel& model) {
     Args args;
     // Only what this model takes (option_support.h).
     const auto add = [&](std::string_view flag, std::string_view value = {}) {
-        if (!supports_option(model, flag)) { return; }
+        if (!supports_option(table, model, flag)) { return; }
         args.emplace_back(flag);
         if (!value.empty()) { args.emplace_back(value); }
     };

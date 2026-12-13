@@ -823,7 +823,6 @@ Json to_json(const LibraryScan& scan) {
             {"has_dflash2", m.has_dflash2},
             {"has_dspark", m.has_dspark},
             {"has_proposal", m.has_proposal},
-            {"option_support", option_support_json(m)},
             {"offloaded_experts", m.offloaded_experts},
             {"needs_ngram_volume", m.needs_ngram_volume},
             {"accepts_draft_model", m.accepts_draft_model},

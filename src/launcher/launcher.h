@@ -142,6 +142,10 @@ private:
                                     Args args, const EnvVars& env) const;
     [[nodiscard]] std::filesystem::path serve_executable() const;
     [[nodiscard]] ServeOptions serve_options() const;
+    // infernix-serve's option table as the scan loop last read it (option_support.h): never waits for a capture, so
+    // callers may hold the library lock. refresh_option_table reads it (may wait for --help; no lock held).
+    [[nodiscard]] OptionTable option_table() const;
+    void refresh_option_table();
     [[nodiscard]] std::optional<std::string> resolve_model(const std::string& name) const;
 
     // Model lifecycle and the watchdog's incidents.
@@ -307,6 +311,8 @@ private:
     EventHub model_events_; // llama.cpp's /models/sse
     Json catalog_;
 
+    mutable std::mutex option_table_mutex_;
+    OptionTable option_table_; // option_table_mutex_
     mutable std::mutex library_mutex_;
     LibraryScan library_;
     bool scanning_ = false;

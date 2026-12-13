@@ -10,6 +10,7 @@
 #include "product/speculative_options.h"
 
 #include "infernix/engine.h"
+#include "infernix/option_table.h"
 
 #include <algorithm>
 #include <chrono>
@@ -448,16 +449,13 @@ int main(int argc, char** argv) {
 
         infernix::Engine engine(std::move(engine_options));
         if (engine.load_summary().architecture == "Inkling2LoopForCausalLM") {
-            // What the Engine's options cannot tell from their defaults, or the CLI's own (the Engine refuses the
-            // rest before the load).
-            if (cli.reasoning_loop != infernix::ReasoningLoopAction::Off) {
-                throw std::invalid_argument("Inkling 2: --reasoning-loop stop and conclude: Inkling 2 has no "
-                                            "reasoning-loop guard (use off)");
-            }
-            if (cli.expert_state) {
-                throw std::invalid_argument("Inkling 2: --expert-state applies to models with offloaded experts; "
-                                            "Inkling 2 keeps its experts in VRAM");
-            }
+            // What the Engine's options cannot tell from their defaults, or the CLI's own, as the option table
+            // states them (the Engine refuses the rest before the load).
+            const infernix::GivenOption given[] = {
+                {"--reasoning-loop", cli.reasoning_loop != infernix::ReasoningLoopAction::Off},
+                {"--expert-state", cli.expert_state.has_value()},
+            };
+            infernix::refuse_given_options(given, infernix::option_models(infernix::OptionModel::Inkling2), "Inkling 2: ");
             if (cli.kv_capacity_explicit) {
                 throw std::invalid_argument("Inkling 2: --kv-capacity sizes the KV pool infernix-serve's lanes share; "
                                             "the CLI serves one request, whose pool is its context (--max-context)");

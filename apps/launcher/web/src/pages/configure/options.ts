@@ -31,8 +31,9 @@ import {
 
 import type { Control } from "./controls";
 
-// Which of these a model shows is the server-side table's to say (src/launcher/option_support.cpp, sent as the model's
-// option_support): nothing here gates by model type.
+// Which of these a model shows is the server side's to say (the Engine's option table from infernix-serve
+// --option-table and the artifact's facts, src/launcher/option_support.cpp, sent as the model's option_support):
+// nothing here gates by model type.
 
 export const KV_OPTIONS = [
   { value: "int8", label: "INT8 (recommended)" },
@@ -1371,6 +1372,7 @@ export const LAUNCHER_FLAGS: readonly string[] = [
   "--config",
   "--plan",
   "--help",
+  "--option-table",
 ];
 
 /** Every flag the form renders (the options drawer marks them). */

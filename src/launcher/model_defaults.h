@@ -6,6 +6,7 @@
 
 #include "launcher/args.h"
 #include "launcher/artifact_scan.h"
+#include "launcher/serve_help.h"
 
 #include <cstdint>
 #include <optional>
@@ -17,8 +18,9 @@ namespace infernix::launcher {
 [[nodiscard]] const ScannedDrafter* best_drafter(const LibraryScan& scan, const ScannedModel& model);
 [[nodiscard]] const ScannedNgramVolume* best_ngram_volume(const LibraryScan& scan, const ScannedModel& model);
 
-// Launch parameters, without the artifact path and the managed flags.
-[[nodiscard]] Args default_args(const LibraryScan& scan, const ScannedModel& model);
+// Launch parameters, without the artifact path and the managed flags: only options this model takes (`table`, the
+// server's option table).
+[[nodiscard]] Args default_args(const OptionTable& table, const LibraryScan& scan, const ScannedModel& model);
 
 // The artifact's file name without its part numbering and extension; unique within the library
 // (a numeric suffix separates two artifacts that would share one).

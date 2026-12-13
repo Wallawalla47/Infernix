@@ -6,6 +6,7 @@
 #include "models/qwen3_5/program/planning/fast_paths.h"
 #include "models/qwen3_5/program/runtime_types.h"
 #include "models/registry.h"
+#include "infernix/option_table.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_shelf.h"
@@ -91,6 +92,12 @@ struct ConstructedModel {
 // The option checks that need no artifact (shared by every architecture, and the Qwen3.5-only
 // pairing of --vram-headroom-mib with automatic KV capacity unless the artifact offloads its
 // experts); the Engine runs them before it opens the artifact.
+// The checks every start makes whatever the model (an artifact named .infernix or .ninfer, a context, the KV capacity
+// form, the lane and queue bounds, the prefix cache's periodic save, the media pipeline's bounds, and the lossless
+// route's exclusions): validate_engine_options's first part, and Inkling 2's normalization's (CU-04).
+void validate_common_engine_options(const EngineOptions& options);
+// The option table's model kinds a start of `architecture` can tell (infernix/option_table.h).
+[[nodiscard]] OptionModels option_models_of(models::Architecture architecture, bool offloaded_experts) noexcept;
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
                              bool offloaded_experts = false);
 

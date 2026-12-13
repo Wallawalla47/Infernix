@@ -112,7 +112,29 @@ bool ServeOptions::lists_value(std::string_view flag, std::string_view value) co
     return false;
 }
 
-ServeHelpCache::ServeHelpCache(Capture capture) : capture_(std::move(capture)) {}
+const OptionTable::Row* OptionTable::row(std::string_view flag) const {
+    const auto it = std::find_if(rows.begin(), rows.end(), [&](const Row& row) { return row.flag == flag; });
+    return it == rows.end() ? nullptr : &*it;
+}
+
+std::optional<OptionTable> parse_option_table(std::string_view json) {
+    try {
+        const Json parsed = Json::parse(json);
+        OptionTable table;
+        for (const Json& option : parsed.at("options")) {
+            OptionTable::Row row{.flag = option.at("flag").get<std::string>(), .applies = {}};
+            for (const Json& model : option.at("applies")) { row.applies.push_back(model.get<std::string>()); }
+            table.rows.push_back(std::move(row));
+        }
+        if (table.rows.empty()) { return std::nullopt; }
+        return table;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+ServeHelpCache::ServeHelpCache(Capture capture, Capture table_capture)
+    : capture_(std::move(capture)), table_capture_(std::move(table_capture)) {}
 
 ServeOptions ServeHelpCache::capture_options(const std::filesystem::path& executable) const {
     ServeOptions result;
@@ -123,7 +145,17 @@ ServeOptions ServeHelpCache::capture_options(const std::filesystem::path& execut
         result.error = "infernix-serve was not found at " + path_utf8(executable);
     } else if (const std::optional<std::string> help = capture_(executable)) {
         result.options = parse_serve_help(*help);
-        if (result.options.empty()) { result.error = "infernix-serve --help listed no options"; }
+        if (result.options.empty()) {
+            result.error = "infernix-serve --help listed no options";
+        } else {
+            const std::optional<std::string> json = table_capture_ ? table_capture_(executable) : std::nullopt;
+            if (std::optional<OptionTable> table = json ? parse_option_table(*json) : std::nullopt) {
+                result.option_table = std::move(*table);
+            } else {
+                result.error = "infernix-serve --option-table gave no option table: use the infernix-serve of this "
+                               "launcher's build";
+            }
+        }
     } else {
         result.error = "infernix-serve --help did not run";
     }
@@ -160,17 +192,23 @@ ServeOptions ServeHelpCache::get(const std::filesystem::path& executable) {
         promise->set_exception(std::current_exception());
         throw;
     }
-    if (result.options.empty()) { forget(); }
+    if (result.options.empty() || result.error) { forget(); }
     promise->set_value(result);
     return result;
 }
 
 ServeOptions load_serve_options(const std::filesystem::path& executable) {
-    static ServeHelpCache cache([](const std::filesystem::path& path) -> std::optional<std::string> {
-        const std::optional<CaptureResult> help = run_capture(path, {"--help"}, std::chrono::seconds(20));
-        if (!help) { return std::nullopt; }
-        return help->output;
-    });
+    static ServeHelpCache cache(
+        [](const std::filesystem::path& path) -> std::optional<std::string> {
+            const std::optional<CaptureResult> help = run_capture(path, {"--help"}, std::chrono::seconds(20));
+            if (!help) { return std::nullopt; }
+            return help->output;
+        },
+        [](const std::filesystem::path& path) -> std::optional<std::string> {
+            const std::optional<CaptureResult> table = run_capture(path, {"--option-table"}, std::chrono::seconds(20));
+            if (!table || table->exit_code != 0) { return std::nullopt; }
+            return table->output;
+        });
     return cache.get(executable);
 }
 

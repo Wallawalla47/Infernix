@@ -47,6 +47,9 @@ struct RequestLogRotation {
 
 struct ServeOptions {
     bool help_requested = false;
+    // --option-table (alone): print which model kinds each option applies to as JSON (runtime::option_table_json, what
+    // the launcher reads) and exit.
+    bool option_table_requested = false;
     // --plan FILE: size a start with these options without loading the model (Engine::plan), write
     // the plan to FILE as JSON (serve/plan_report.h) and exit.
     std::filesystem::path plan_path;

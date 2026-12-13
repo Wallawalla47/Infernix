@@ -126,7 +126,7 @@ infernix_add_test(infernix_console_stats_test CPU
 
 infernix_add_test(infernix_launcher_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher.cpp"
-  LIBRARIES infernix_launcher)
+  LIBRARIES infernix_launcher infernix_option_table)
 
 # The launcher's Configure form has a control for every infernix-serve option (it reads the
 # server's option table and the form's option list; nothing is built or run).

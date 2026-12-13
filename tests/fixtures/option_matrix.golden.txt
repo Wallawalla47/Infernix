@@ -15,31 +15,31 @@ qwen35-moe	--loop-adapter loop.safetensors	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors	ok
 qwen4-moe	--loop-adapter loop.safetensors	ok
-inkling2	--loop-adapter loop.safetensors	refused: Inkling 2: --loop-adapter applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only
+inkling2	--loop-adapter loop.safetensors	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
 qwen35-dense	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
-inkling2	--loop-adapter loop.safetensors --loop-passes 2	refused: Inkling 2: --loop-adapter applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only
+inkling2	--loop-adapter loop.safetensors --loop-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
 qwen35-dense	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-prompt-split	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
-inkling2	--loop-adapter loop.safetensors --loop-prompt-split	refused: Inkling 2: --loop-adapter applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only
+inkling2	--loop-adapter loop.safetensors --loop-prompt-split	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
 qwen35-dense	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-default-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
-inkling2	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Inkling 2: --loop-adapter applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only
+inkling2	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
 qwen35-dense	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
-inkling2	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Inkling 2: --loop-adapter applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only
+inkling2	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
 qwen35-dense	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe-offloaded	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
@@ -76,12 +76,12 @@ qwen35-moe-offloaded	--expert-state off	ok
 flash-next	--expert-state off	ok
 qwen4-moe	--expert-state off	ok
 inkling2	--expert-state off	refused: Inkling 2: --expert-state applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-qwen35-dense	--cpu-rates measure	refused: --cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; Qwen3_5ForCausalLM does not read stored CPU rates
-qwen35-moe	--cpu-rates measure	refused: --cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; Qwen3_5MoeForCausalLM does not read stored CPU rates
-qwen35-moe-offloaded	--cpu-rates measure	refused: --cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; Qwen3_5MoeForCausalLM does not read stored CPU rates
+qwen35-dense	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
+qwen35-moe	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
+qwen35-moe-offloaded	--cpu-rates measure	refused: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
 flash-next	--cpu-rates measure	ok
 qwen4-moe	--cpu-rates measure	ok
-inkling2	--cpu-rates measure	refused: --cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; Inkling2LoopForCausalLM does not read stored CPU rates
+inkling2	--cpu-rates measure	refused: Inkling 2: --cpu-rates applies to the Qwen4 family's CPU expert team (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model does not read stored CPU rates
 qwen35-dense	--expert-stripe stripe.bin	ok
 qwen35-moe	--expert-stripe stripe.bin	ok
 qwen35-moe-offloaded	--expert-stripe stripe.bin	ok
@@ -202,6 +202,12 @@ qwen35-moe-offloaded	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draf
 flash-next	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
+qwen35-dense	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
+qwen35-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
+qwen35-moe-offloaded	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
+flash-next	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
+qwen4-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
+inkling2	--spec mtp --draft-tokens 4 --spec-min-p 0.1	refused: Inkling 2: --spec-min-p tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens
 qwen35-dense	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: --spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only
@@ -286,6 +292,12 @@ qwen35-moe-offloaded	--media-preprocess-threads 2	ok
 flash-next	--media-preprocess-threads 2	ok
 qwen4-moe	--media-preprocess-threads 2	ok
 inkling2	--media-preprocess-threads 2	refused: Inkling 2: --media-preprocess-threads sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+qwen35-dense	--ablate sidecar.safetensors --dynamic-ablation on	ok
+qwen35-moe	--ablate sidecar.safetensors --dynamic-ablation on	ok
+qwen35-moe-offloaded	--ablate sidecar.safetensors --dynamic-ablation on	ok
+flash-next	--ablate sidecar.safetensors --dynamic-ablation on	ok
+qwen4-moe	--ablate sidecar.safetensors --dynamic-ablation on	ok
+inkling2	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen35-dense	--max-context 0	refused: --max-context must be positive
 qwen35-moe	--max-context 0	refused: --max-context must be positive
 qwen35-moe-offloaded	--max-context 0	refused: --max-context must be positive
@@ -309,70 +321,70 @@ qwen35-moe	--lossless --ablate sidecar.safetensors	refused: --ablate does not co
 qwen35-moe-offloaded	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 flash-next	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 qwen4-moe	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
-inkling2	--lossless --ablate sidecar.safetensors	refused: Inkling 2: --ablate does not combine with --lossless (docs/ablate.md)
+inkling2	--lossless --ablate sidecar.safetensors	refused: --ablate does not combine with --lossless (docs/ablate.md)
 qwen35-dense	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen35-moe	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen35-moe-offloaded	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 flash-next	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen4-moe	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
-inkling2	--dynamic-ablation on	refused: Inkling 2: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
+inkling2	--dynamic-ablation on	refused: --dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)
 qwen35-dense	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen35-moe	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen35-moe-offloaded	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 flash-next	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen4-moe	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
-inkling2	engine: artifact model.bin	ok
+inkling2	engine: artifact model.bin	refused: Infernix accepts only .infernix and .ninfer artifacts
 qwen35-dense	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen35-moe	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen35-moe-offloaded	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 flash-next	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen4-moe	engine: artifact (empty)	refused: Engine artifact_path must not be empty
-inkling2	engine: artifact (empty)	ok
+inkling2	engine: artifact (empty)	refused: Engine artifact_path must not be empty
 qwen35-dense	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen35-moe	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen35-moe-offloaded	engine: max_context 0	refused: Engine max_context must be nonzero
 flash-next	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen4-moe	engine: max_context 0	refused: Engine max_context must be nonzero
-inkling2	engine: max_context 0	ok
+inkling2	engine: max_context 0	refused: Engine max_context must be nonzero
 qwen35-dense	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe-offloaded	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 flash-next	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen4-moe	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
-inkling2	engine: max_concurrency 0	refused: Inkling 2: Engine max_concurrency must be in [1,8]
+inkling2	engine: max_concurrency 0	refused: Engine max_concurrency must be in [1,8]
 qwen35-dense	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen35-moe-offloaded	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 flash-next	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen4-moe	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
-inkling2	engine: max_concurrency 9	refused: Inkling 2: Engine max_concurrency must be in [1,8]
+inkling2	engine: max_concurrency 9	refused: Engine max_concurrency must be in [1,8]
 qwen35-dense	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen35-moe	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen35-moe-offloaded	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 flash-next	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen4-moe	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
-inkling2	engine: max_pending_requests 0	ok
+inkling2	engine: max_pending_requests 0	refused: Engine pending request capacity and timeout must be nonzero
 qwen35-dense	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen35-moe	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen35-moe-offloaded	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 flash-next	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen4-moe	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
-inkling2	engine: kv_capacity explicit 0	refused: Inkling 2: --kv-capacity N must hold one request's whole context (--max-context)
+inkling2	engine: kv_capacity explicit 0	refused: Engine explicit kv_capacity must be nonzero
 qwen35-dense	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen35-moe	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen35-moe-offloaded	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 flash-next	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen4-moe	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
-inkling2	engine: prefix cache save interval without a file	ok
+inkling2	engine: prefix cache save interval without a file	refused: a periodic prefix cache save needs a prefix cache file
 qwen35-dense	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen35-moe	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen35-moe-offloaded	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 flash-next	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen4-moe	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
-inkling2	engine: media_preprocess_threads 65	refused: Inkling 2: --media-preprocess-threads sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+inkling2	engine: media_preprocess_threads 65	refused: Engine media_preprocess_threads must be in [0,64]
 qwen35-dense	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 qwen35-moe	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 qwen35-moe-offloaded	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 flash-next	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
 qwen4-moe	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
-inkling2	engine: vision with media_live_bytes 0	refused: Inkling 2: --media-live-mib sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+inkling2	engine: vision with media_live_bytes 0	refused: Engine media_live_bytes must be nonzero when Vision is enabled
