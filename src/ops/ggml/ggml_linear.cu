@@ -1133,6 +1133,28 @@ void launch_narrow(QType format, GgmlLayout layout, const RowsGroup& g, int k, c
 #undef INFERNIX_GGML_NARROW
 }
 
+// A tiled segment's plane (plane_kernel's or bf16_plane_kernel's Tiled form), or a logic error for a format without
+// tiled kernels. Function templates, so that an untiled format's discarded branch is never instantiated: outside a
+// template `if constexpr` instantiates both branches, and whole-program nvcc then emits stubs of kernels it has no
+// definition for (warning #20280).
+template <QType Q>
+void tiled_plane(dim3 grid, const GgmlSegment& s, int row_bytes, std::uint8_t* plane, cudaStream_t stream) {
+    if constexpr (kTiledFormat<Q>) {
+        plane_kernel<Q, true><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);
+    } else {
+        throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");
+    }
+}
+
+template <QType Q>
+void tiled_bf16_plane(dim3 grid, const GgmlSegment& s, int row_bytes, std::uint8_t* plane, cudaStream_t stream) {
+    if constexpr (kTiledFormat<Q>) {
+        bf16_plane_kernel<Q, true><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);
+    } else {
+        throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");
+    }
+}
+
 void decode_plane(const GgmlSegment& s, int k, std::uint8_t* plane, cudaStream_t stream) {
     const int slices = k / 32;
     const dim3 grid((s.rows + ggml::tile::kTileRows - 1) / ggml::tile::kTileRows, slices / ggml::tile::kStageSlices);
@@ -1140,11 +1162,8 @@ void decode_plane(const GgmlSegment& s, int k, std::uint8_t* plane, cudaStream_t
     case Q: {                                                                                                          \
         const int row_bytes = static_cast<int>(k / ggml_block_elems(Q) * ggml_block_bytes(Q));                         \
         if (s.layout == GgmlLayout::Tiles16) {                                                                         \
-            if constexpr (kTiledFormat<Q>) {                                                                           \
-                plane_kernel<Q, true><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);   \
-                break;                                                                                                 \
-            }                                                                                                          \
-            throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");                      \
+            tiled_plane<Q>(grid, s, row_bytes, plane, stream);                                                         \
+            break;                                                                                                     \
         }                                                                                                              \
         plane_kernel<Q, false><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);          \
         break;                                                                                                         \
@@ -1165,11 +1184,8 @@ void decode_bf16_plane(const GgmlSegment& s, int k, std::uint8_t* plane, cudaStr
     case Q: {                                                                                                          \
         const int row_bytes = static_cast<int>(k / ggml_block_elems(Q) * ggml_block_bytes(Q));                         \
         if (s.layout == GgmlLayout::Tiles16) {                                                                         \
-            if constexpr (kTiledFormat<Q>) {                                                                           \
-                bf16_plane_kernel<Q, true><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane); \
-                break;                                                                                                 \
-            }                                                                                                          \
-            throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");                      \
+            tiled_bf16_plane<Q>(grid, s, row_bytes, plane, stream);                                                    \
+            break;                                                                                                     \
         }                                                                                                              \
         bf16_plane_kernel<Q, false><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);     \
         break;                                                                                                         \
