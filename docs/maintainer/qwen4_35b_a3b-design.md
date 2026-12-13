@@ -1216,6 +1216,12 @@ and battery.
   adopted, its hash and UVA gather become graph nodes.
 - **Rounds.** A round is graph → sampler → drafter graph → verify graph, with the n-gram rows supplied as §7
   describes. Decision lanes, FIFO ingress, preemption and Replay are the Flash-Next Program's.
+- **The DFlash2 commit forks (resident experts, 2026-12-12).** A graphed commit with the drafter's context runs the
+  GDN fold, the QSA tails and the PLE commit on a side branch beside the context's ring writes, which read none of
+  them; the graph joins both. The commit after its gate took 67-85 instead of 80-107 µs at W2-8 (node traces), and
+  DFlash2 decode on Dense8 gained +0.20 / +0.47 / +0.46 / +0.36 % on code / edit / math / prose (six server starts an
+  arm in both orders, the same tokens; every pair's mean +0.37 ± 0.22 %, code's own interval including zero); four
+  lanes were level. The offloaded expert cache's configurations keep the serial commit (not measured).
 
 ## 11. Prefill
 
@@ -2024,6 +2030,7 @@ shared-expert fork and the QSA decode attention's 256-thread launch, §9.2).
 | Router-chain fusion, L2 weight self-prefetch | tried on Flash-Next (its design §19.3.33, §19.3.20c); a PDL boundary ends 0.6-0.9 µs after its producer |
 | QSA decode and verification attention on tensor cores (§9.2's M64N8 mapping) | not built. The SIMT kernel is latency-bound, not issue-bound (ncu: 12.7 µs at one column, 66 CTAs, SM 19 %, occupancy 33 %; 23.2 µs at four, 1.55 waves). The 256-thread launch took the occupancy instead; the estimated remaining gain was ≤ ~1.5 %, drafted at long contexts only |
 | GDN gated RMSNorm folded into the output projection's operand load | not built: the norm's own time is absorbed by the projection's wait (the row above), leaving ≤ ~1 % from one fewer boundary |
+| The router's narrow calls split by column (one or two columns a CTA, the same sums a column) | the op won (1.4-1.6× at 2-8 columns on [257, 2,048], the same bits), but DFlash2 decode moved −0.17 to +0.03 % (2026-12-12): the MoE layer is at its DRAM floor from the router's start, so an earlier expert gate/up start (−1 to −1.7 µs) did not move the layer's end, and the dispatch lost its co-residency beside the router's CTAs. Router + dispatch fusion, aimed at the same earlier start, was dropped on the same evidence |
 
 Open, not built: the GDN verification recurrence as chunk-8 products on tensor cores (the prompt route's chunk math).
 - **Cost:** `record_conv` takes 208 µs of a 4.8 ms short-context DFlash2 round, at occupancy 12.8 % and FMA 9.5 % (ncu).
