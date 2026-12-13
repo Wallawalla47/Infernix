@@ -2203,8 +2203,12 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   the model answers without a thinking block (the prompts were measured on Qwen; Inkling's accuracy on them is not).
 - **Evidence placement and reuse.** JSON evidence follows the instruction in the system message, and
   content parts lead the user turn and end at an explicit prefix-cache boundary. The first question
-  runs alone; the rest run in waves of `--max-concurrency` and resume from the cached evidence, so
-  N questions over one state (an image included) prefill and encode it once.
+  runs alone; the rest run in waves of `--max-concurrency`, and a question resumes from the cached
+  evidence when its prompt up to the evidence is the same as an earlier question's. The system
+  instruction differs by question type (the readout types share one; `number`, `scalar`, `point`
+  and `box` each have their own, which also changes with their `digits`), and it comes before the
+  evidence, so N questions with one instruction over one state (an image included) prefill and
+  encode it once; each further instruction pays its own prefill of the evidence.
   `usage.cached_input_tokens` and `usage.computed_prefill_tokens` show the split.
   `usage.output_tokens` counts the generated primitives' output steps; readout questions add none.
 - **Failures after validation are per question**: a question that fails during execution answers

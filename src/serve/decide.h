@@ -110,7 +110,8 @@ struct DecideRequest {
                                                  std::size_t alphabet_size);
 
 // The chat turns one question is asked as. JSON evidence rides in the system message after the
-// instruction, so every question over one state shares it as a prompt prefix; content parts stay
+// instruction, so questions over one state share it as a prompt prefix only when their instructions
+// match (it differs by question type and a generated type's digits, RX-59); content parts stay
 // in the user turn, ahead of the question.
 [[nodiscard]] std::vector<ChatTurn> decide_messages(const DecideRequest& request,
                                                     const DecideQuestion& question,
