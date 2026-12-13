@@ -2615,6 +2615,9 @@ struct RuntimeStats {
     // Units that ran out of device memory, recovered by failing the running and paused requests while the
     // Engine kept serving (cumulative).
     std::uint64_t device_memory_recoveries = 0;
+    // Units whose workspace arena was too small for them (a plan that missed an allocation, ArenaExhausted),
+    // recovered the same way (cumulative). Any is a defect to report.
+    std::uint64_t workspace_overflow_recoveries = 0;
     std::uint64_t preemptions               = 0;
     std::uint64_t snapshot_restores         = 0;
     std::uint64_t replay_restores           = 0;

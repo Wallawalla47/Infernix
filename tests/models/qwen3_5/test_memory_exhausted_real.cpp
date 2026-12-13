@@ -1,8 +1,10 @@
-// Recovery from a unit out of device memory on the Qwen3.5 dense artifact (fix sweep FS-01): see
-// tests/memory_exhausted_recovery.h for the steps. Exact route, one lane, the artifact's own drafter.
-// Skips (77) unless INFERNIX_TEST_ARTIFACT names the artifact (real_test_artifact.h).
+// Recovery from a unit out of device memory on the Qwen3.5 dense artifact (fix sweep FS-01), or with the argument
+// `workspace` from a unit whose workspace overflowed (GitHub #115): see tests/memory_exhausted_recovery.h for the
+// steps. Exact route, one lane, the artifact's own drafter. Skips (77) unless INFERNIX_TEST_ARTIFACT names the
+// artifact (real_test_artifact.h).
 //
 //   INFERNIX_TEST_ARTIFACT=out.infernix infernix_qwen3_5_memory_exhausted_real_test
+//   INFERNIX_TEST_ARTIFACT=out.infernix infernix_qwen3_5_workspace_overflow_real_test
 
 #include "real_family.h"
 #include "memory_exhausted_recovery.h"
@@ -14,7 +16,8 @@
 INFERNIX_REAL_TEST(memory_exhausted) {
     const char* artifact = infernix::test::real_test_artifact(infernix::test::kDenseArtifactVariable);
     if (artifact == nullptr) { return 77; }
-    int failures = 0;
+    const auto fault = infernix::test::memory_exhausted::Fault::from_argument(argc > 1 ? argv[1] : "");
+    int failures     = 0;
     try {
         infernix::EngineOptions options;
         options.artifact_path        = artifact;
@@ -25,9 +28,9 @@ INFERNIX_REAL_TEST(memory_exhausted) {
         options.max_pending_requests = 2;
         options.fast_paths           = false;
         infernix::Engine engine(options);
-        failures = infernix::test::memory_exhausted::run_all(engine, 700, 24, true);
+        failures = infernix::test::memory_exhausted::run_all(engine, 700, 24, true, true, fault);
     } catch (const std::exception& error) {
-        infernix::runtime::testing::request_memory_fault(0);
+        fault.request(0);
         std::printf("  FAIL exception: %s\n", error.what());
         return 1;
     }

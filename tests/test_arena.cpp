@@ -9,6 +9,7 @@
 #include <iostream>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace {
@@ -173,6 +174,45 @@ int main() {
     }
     failures += expect_size(arena.used(), used_before_failures, "arena.used after oom");
     failures += expect_size(arena.peak_used(), peak_before_failures, "arena.peak after oom");
+    // A layer's context goes before the message and the figures stay (runtime::rethrow_with_context).
+    {
+        const infernix::ArenaExhausted inner(1200, 256, 1024);
+        const infernix::ArenaExhausted outer(inner, "qwen4/layers/39: ");
+        failures += expect_size(outer.requested(), 1200, "ArenaExhausted with context: requested");
+        const std::string expected = std::string("qwen4/layers/39: ") + inner.what();
+        if (expected != outer.what()) {
+            ++failures;
+            std::cerr << "ArenaExhausted with context: \"" << outer.what() << "\"\n";
+        }
+    }
+    // A test's injected overflow (testing::arm_arena_exhausted_here), in an arena of its own: the second allocation
+    // from the arming throws although it fits, says it was injected, and leaves the arena as it was; disarmed,
+    // allocations fit again.
+    {
+        infernix::DeviceArena injected_arena(4096);
+        const std::uint64_t injected_before = infernix::testing::arena_exhausted_injections();
+        infernix::testing::arm_arena_exhausted_here(2);
+        (void)injected_arena.alloc(infernix::DType::U8, {4});
+        const std::size_t used_before_injection = injected_arena.used();
+        try {
+            (void)injected_arena.alloc(infernix::DType::U8, {4});
+            ++failures;
+            std::cerr << "the injected overflow did not throw\n";
+        } catch (const infernix::ArenaExhausted& e) {
+            if (std::strstr(e.what(), "(injected by a test)") == nullptr) {
+                ++failures;
+                std::cerr << "injected ArenaExhausted.what: \"" << e.what() << "\"\n";
+            }
+        }
+        failures += expect_size(injected_arena.used(), used_before_injection, "arena.used after the injected overflow");
+        failures += expect_size(infernix::testing::arena_exhausted_injections() - injected_before, 1,
+                                "arena_exhausted_injections after one injection");
+        infernix::testing::arm_arena_exhausted_here(2);
+        infernix::testing::disarm_arena_exhausted_everywhere();
+        for (int i = 0; i < 3; ++i) { (void)injected_arena.alloc(infernix::DType::U8, {4}); }
+        failures += expect_size(infernix::testing::arena_exhausted_injections() - injected_before, 1,
+                                "no injection after disarm_arena_exhausted_everywhere");
+    }
 
     arena.reset();
     failures += expect_size(arena.used(), 0, "arena.used after reset");

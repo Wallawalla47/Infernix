@@ -257,6 +257,15 @@ How failures end:
   device memory (...); the request can be retried`; `infernix_device_memory_recoveries_total` and
   `live.device_memory_recoveries` count these recoveries. The prefix cache keeps what earlier units
   completed and nothing of the failed one.
+- A unit whose workspace turns out too small for it (an engine defect: the plan that sized the
+  workspace missed an allocation, as in GitHub #115) is recovered the same way. Nothing is written
+  past the workspace, so only the running and paused requests and a request being bound fail, with
+  HTTP 500 `internal_error` (an error event once their stream has started) and a message such as
+  `qwen4/layers/39: workspace arena exhausted: 1128448 bytes asked at offset 116083456 of a
+  117117696-byte arena (0.1 MiB short)`; the log adds `: failed N running request(s); the Engine
+  keeps serving`. `infernix_workspace_overflow_recoveries_total` and
+  `live.workspace_overflow_recoveries` count them. A retry of the same request may meet the same
+  overflow, so report one with that message.
 - Logits with no finite value to sample from (NaN or infinity, a numerical failure of the model's
   execution) fail only the request whose row produced them, with an HTTP 500 `internal_error`
   (an error event once its stream has started), and log `the model produced non-finite logits:
@@ -270,7 +279,9 @@ How failures end:
   constraint or media item these options cannot serve) fails alone too, logging `...: the request
   cannot be planned and failed; the Engine keeps serving` as a Warning.
 - A failure after eight such recoveries in a row, with no successful unit between them, fails every
-  queued and running request and stops the Engine. Any other exception on the worker ends the
+  queued and running request and stops the Engine. A workspace overflow that failed at least one
+  request does not count toward the eight, so retrying a request that meets one fails that request
+  each time and the Engine keeps serving. Any other exception on the worker ends the
   Engine the same way. The log names the cause first, as the error with `: the Engine failed; all
   requests failed`, then each request's failure. Nothing can be served until a restart, so within
   about 250 ms the server stops accepting connections, logs `inference engine failed; server stopped,
@@ -2628,6 +2639,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_no_progress_seconds` | How long the Engine has held requests without completing any unit, control row or context transaction; 0 while it progresses or is idle |
 | `infernix_no_progress_recoveries_total` | Stalls healed after two minutes by failing the running and paused requests (see How failures end) |
 | `infernix_device_memory_recoveries_total` | Units that ran out of GPU memory, recovered by failing the running and paused requests (see How failures end) |
+| `infernix_workspace_overflow_recoveries_total` | Units whose workspace was too small for them (an engine defect), recovered by failing the running and paused requests (see How failures end) |
 | `infernix_prompt_tokens_total`, `infernix_prompt_tokens_cached_total` | Full input and reused tokens counted once on initial binding |
 | `infernix_prefill_tokens_total`, `infernix_replayed_tokens_total` | Actual initial prefill and separate recovery recomputation |
 | `infernix_generation_tokens_total`, `infernix_decode_tokens_total` | All committed outputs, or decode/control outputs excluding the first token; include thinking and injected control tokens |

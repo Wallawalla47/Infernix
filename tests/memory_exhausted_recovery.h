@@ -19,6 +19,12 @@
 //   bound    eight failures in a row with no successful unit between them stop the Engine (docs/serving.md,
 //            "How failures end").
 //
+// The same steps check a workspace overflow (Fault::from_argument("workspace"), GitHub #115): request_arena_fault
+// makes the N-th DeviceArena allocation of the worker's work throw ArenaExhausted, as a plan that missed an
+// allocation does, and the failed requests end with the internal "workspace arena exhausted" error. The release step
+// is the shortage's alone (its finish and abort injection arms CUDA_CHECKs). And the bound is the other way round:
+// an overflow that failed a request does not count toward the eight, so nine in a row leave the Engine serving.
+//
 // Exact route (the caller's options turn fast paths off), so prefix reuse may not change any token.
 
 #include "core/device.h"
@@ -35,6 +41,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -112,9 +119,32 @@ inline bool state_slots_kept(Engine& engine, std::int64_t expected, std::string&
     return false;
 }
 
-inline bool out_of_memory(const Outcome& outcome) {
-    return outcome.error.find("out of device memory") != std::string::npos;
-}
+// The injected failure: a device shortage at the N-th CUDA_CHECK (the default) or a workspace overflow at the N-th
+// DeviceArena allocation of the worker's work.
+struct Fault {
+    bool workspace = false;
+    [[nodiscard]] static Fault memory() { return {}; }
+    [[nodiscard]] static Fault from_argument(std::string_view argument) { return {.workspace = argument == "workspace"}; }
+    [[nodiscard]] const char* name() const { return workspace ? "workspace overflow" : "out-of-memory"; }
+    void request(std::uint64_t n) const {
+        if (workspace) {
+            runtime::testing::request_arena_fault(n);
+        } else {
+            runtime::testing::request_memory_fault(n);
+        }
+    }
+    [[nodiscard]] std::uint64_t injections() const {
+        return workspace ? infernix::testing::arena_exhausted_injections() : infernix::testing::memory_exhausted_injections();
+    }
+    // The failed request's error is this fault's.
+    [[nodiscard]] bool failed_with(const Outcome& outcome) const {
+        return outcome.error.find(workspace ? "workspace arena exhausted" : "out of device memory") != std::string::npos;
+    }
+    [[nodiscard]] std::uint64_t recoveries(Engine& engine) const {
+        const RuntimeStats stats = engine.runtime_stats();
+        return workspace ? stats.workspace_overflow_recoveries : stats.device_memory_recoveries;
+    }
+};
 
 // A request on its own thread.
 class Async {
@@ -145,13 +175,20 @@ private:
 // `cancel_aborts`: cancelling a decoding request releases its lane through Program::abort (Qwen3.5); Qwen3.8-Flash-Next
 // releases it inside the round's commit, so its abort faults are not reached there.
 // `finish_device_work`: the finishing request's Program::finish issues device work a fault can land in (every Qwen3.5
-// engine; a Qwen4 engine with offloaded experts, whose finish downloads the expert cache's counters). A resident
-// Qwen4 engine on the exact route has none for these prompts (its blocks reached the Host tier at their taps and it
-// captures no endpoint), so a fault armed there finds no check to fire at; its outcomes are checked all the same.
+// engine). A Qwen4 engine's finish issues some only when the request's rounds met the n-gram gate (it downloads the
+// gate's counters), which a table held in RAM never closes and a volume-read one only on its row cache's misses, and
+// on the exact route it captures no endpoint (its blocks reached the Host tier at their taps): a fault armed there
+// may find no check to fire at, so the faults that fired are reported, and their outcomes checked all the same.
+// `coverage`: what the sweep must reach; the defaults hold for every Qwen engine.
+struct Coverage {
+    std::uint32_t swept_failures  = 6; // swept requests that fail with the fault
+    std::uint32_t decode_failures = 3; // short-prompt requests that fail with it (0: its decode rounds have none)
+};
 inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t outputs, bool cancel_aborts,
-                   bool finish_device_work = true) {
+                   bool finish_device_work = true, Fault fault = Fault::memory(), Coverage coverage = {}) {
     namespace testing = runtime::testing;
     int failures = 0;
+    std::printf("   injected fault: %s\n", fault.name());
     const std::vector<TokenId> fresh = synthetic_tokens(prompt_tokens, 7);
     const std::vector<TokenId> queued = synthetic_tokens(prompt_tokens, 8);
     const Outcome fresh_reference = run(engine, fresh, outputs, false);
@@ -189,7 +226,7 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
     }
 
     std::printf("== sweep\n");
-    const std::uint64_t recoveries_before = engine.runtime_stats().device_memory_recoveries;
+    const std::uint64_t recoveries_before = fault.recoveries(engine);
     std::int64_t idle_slots = 0;
     for (int i = 0; i < 200; ++i) { // settled before the first injection
         idle_slots = idle_state_slots(engine);
@@ -205,31 +242,31 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
     // The first swept count that failed its request: the bound step's. (A shortage while a request binds can
     // leave it queued, so it binds again and completes; Flash-Next gives a failed binding back that way.)
     std::uint64_t failing_count = 0;
-    std::vector<std::uint64_t> failing_counts; // every swept count whose request failed with the shortage
+    std::vector<std::uint64_t> failing_counts; // every swept count whose request failed with the injected fault
     for (std::size_t i = 0; i < sweep.size(); ++i) {
-        const std::uint64_t injected = infernix::testing::memory_exhausted_injections();
-        testing::request_memory_fault(sweep[i]);
+        const std::uint64_t injected = fault.injections();
+        fault.request(sweep[i]);
         const Outcome outcome = run(engine, swept[i].prompt, outputs, true);
-        testing::request_memory_fault(0); // disarms at once what did not fire, before the next request's work
-        const bool fired = infernix::testing::memory_exhausted_injections() > injected;
+        fault.request(0); // disarms at once what did not fire, before the next request's work
+        const bool fired = fault.injections() > injected;
         const std::string label = "N = " + std::to_string(sweep[i]) + (fired ? " (fired)" : " (not reached)");
         if (outcome.error.empty()) {
             failures += check(outcome.tokens == swept[i].reference.tokens, label + ": completed with its reference tokens");
         } else {
             ++failed;
-            if (failing_count == 0 && out_of_memory(outcome)) { failing_count = sweep[i]; }
-            if (out_of_memory(outcome)) { failing_counts.push_back(sweep[i]); }
-            failures += check(out_of_memory(outcome), label + ": failed with the out-of-memory error (got '" +
-                                                          outcome.error + "')");
+            if (failing_count == 0 && fault.failed_with(outcome)) { failing_count = sweep[i]; }
+            if (fault.failed_with(outcome)) { failing_counts.push_back(sweep[i]); }
+            failures += check(fault.failed_with(outcome), label + ": failed with the " + fault.name() + " error (got '" +
+                                                              outcome.error + "')");
         }
         const Outcome after = run(engine, fresh, outputs, false);
         failures += check(after.error.empty() && after.tokens == fresh_reference.tokens,
                           label + ": a fresh request after it returned its reference" +
                               (after.error.empty() ? std::string() : " (error '" + after.error + "')"));
         // Whatever the failure unwound left no cached block pinned (a pin or a fill not given back) and no state slot
-        // held by nothing. Checked after the fresh request, which reuses nothing: its admission polls the swept
-        // request's Host writes, and Flash-Next polls none while it idles (a request that reuses a prefix leaves its
-        // write-through pinned until the next admission).
+        // held by nothing. Checked after the fresh request, which reuses nothing: its admission (Qwen3.5, Inkling 2)
+        // or its lane's release (Qwen4, Inkling 2) polls the swept request's Host writes, and no Program polls them
+        // while it idles (a request's last writes keep its blocks pinned until the next request).
         std::string pinned, slots;
         const bool unpinned = nothing_pinned(engine, pinned);
         failures += check(unpinned, label + ": no cached block is left pinned" +
@@ -242,14 +279,16 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
                           label + ": its extension, with prefix reuse, returned its cold tokens" +
                               (extended.error.empty() ? std::string() : " (error '" + extended.error + "')"));
     }
-    const std::uint64_t recoveries = engine.runtime_stats().device_memory_recoveries - recoveries_before;
-    std::printf("   %u of %zu swept requests failed; %llu out-of-memory recoveries\n", failed, sweep.size(),
-                static_cast<unsigned long long>(recoveries));
-    failures += check(failed >= 6 && failing_count != 0, "at least six swept requests failed with the injected shortage");
+    const std::uint64_t recoveries = fault.recoveries(engine) - recoveries_before;
+    std::printf("   %u of %zu swept requests failed; %llu %s recoveries\n", failed, sweep.size(),
+                static_cast<unsigned long long>(recoveries), fault.name());
+    failures += check(failed >= coverage.swept_failures && failing_count != 0,
+                      "at least " + std::to_string(coverage.swept_failures) +
+                          " swept request(s) failed with the injected fault");
     failures += check(recoveries >= failed, "RuntimeStats counted a recovery for every failed request");
 
-    std::printf("== release\n");
-    {
+    std::printf("== release%s\n", fault.workspace ? " (the shortage's alone: skipped)" : "");
+    if (!fault.workspace) {
         // A device failure inside the Program's finish (testing::request_finish_fault: at the count-th check of the finish
         // call; before, the Engine failed with 'terminal native sequence could not finish'): the reply is whole, so the
         // request completes with its reference; the Engine then recovers the device (one more out-of-memory recovery) and
@@ -293,7 +332,8 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
         if (finish_device_work) {
             failures += check(fired_finishes >= 1, "a finish fault fired (" + std::to_string(fired_finishes) + " of 5)");
         } else {
-            std::printf("   finish faults fired: %u of 5 (this engine's finish issues no device work here)\n", fired_finishes);
+            std::printf("   finish faults fired: %u of 5 (this engine's finish need not issue device work here)\n",
+                        fired_finishes);
         }
 
         // A device failure inside the Program's abort, the release of a request cancelled while it decodes: it ends
@@ -356,11 +396,11 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
         std::uint32_t decode_failed = 0;
         // One count: false once the request no longer reaches it.
         const auto inject = [&](std::uint64_t n) {
-            const std::uint64_t injected = infernix::testing::memory_exhausted_injections();
-            testing::request_memory_fault(n);
+            const std::uint64_t injected = fault.injections();
+            fault.request(n);
             const Outcome outcome = run(engine, short_prompt, long_output, false);
-            testing::request_memory_fault(0);
-            const bool fired      = infernix::testing::memory_exhausted_injections() > injected;
+            fault.request(0);
+            const bool fired      = fault.injections() > injected;
             const std::string label = "N = " + std::to_string(n);
             if (!fired && outcome.error.empty()) {
                 failures += check(outcome.tokens == short_reference.tokens, label + " (not reached): completed with its reference");
@@ -370,8 +410,8 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
                 failures += check(outcome.tokens == short_reference.tokens, label + ": completed with its reference");
             } else {
                 ++decode_failed;
-                failures += check(out_of_memory(outcome), label + ": failed with the out-of-memory error at '" +
-                                                              outcome.error.substr(0, 150) + "'");
+                failures += check(fault.failed_with(outcome), label + ": failed with the " + fault.name() +
+                                                                  " error at '" + outcome.error.substr(0, 150) + "'");
             }
             const Outcome after = run(engine, fresh, outputs, false);
             failures += check(after.error.empty() && after.tokens == fresh_reference.tokens,
@@ -394,21 +434,33 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
                 if (!inject(n)) { break; }
             }
         }
-        failures += check(decode_failed >= 3, "at least three short-prompt requests failed with the shortage (" +
-                                                  std::to_string(decode_failed) + ")");
+        if (coverage.decode_failures != 0) {
+            failures += check(decode_failed >= coverage.decode_failures,
+                              "at least " + std::to_string(coverage.decode_failures) +
+                                  " short-prompt requests failed with the injected fault (" + std::to_string(decode_failed) + ")");
+        } else {
+            std::printf("   %u short-prompt requests failed (this engine's decode rounds make no such call)\n", decode_failed);
+        }
     }
 
     std::printf("== queued\n");
     {
-        testing::request_memory_fault(377);
+        // Deep enough into the held request's work that the second one is queued by then: 377 CUDA checks, or the
+        // deepest swept count that failed its request for the overflow (arena allocations are fewer than checks).
+        const std::uint64_t count = fault.workspace && !failing_counts.empty() ? failing_counts.back() : 377;
+        const std::uint64_t injected = fault.injections();
+        fault.request(count);
         Async held(engine, swept[0].prompt, outputs, false);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         Async waiting(engine, queued, outputs, false);
         const Outcome first  = held.get();
         const Outcome second = waiting.get();
-        testing::request_memory_fault(0);
-        failures += check(first.error.empty() ? first.tokens == swept[0].reference.tokens : out_of_memory(first),
-                          "the held request failed with the shortage or returned its reference");
+        fault.request(0);
+        std::printf("   count %llu: %llu injected, held request %s\n", static_cast<unsigned long long>(count),
+                    static_cast<unsigned long long>(fault.injections() - injected),
+                    first.error.empty() ? "completed" : "failed");
+        failures += check(first.error.empty() ? first.tokens == swept[0].reference.tokens : fault.failed_with(first),
+                          "the held request failed with the injected fault or returned its reference");
         failures += check(second.error.empty() && second.tokens == queued_reference.tokens,
                           "the request queued behind it completed with its reference" +
                               (second.error.empty() ? std::string() : " (error '" + second.error + "')"));
@@ -422,33 +474,42 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
         // Engine's state has moved on, so the count can land in work the Engine absorbs (a binding Flash-Next gives
         // back and binds again: QAD Dense8, 2026-11-18, counts 5 and 89). The sweep's failing counts are tried in
         // order; a request that completes is a successful unit, so the eight in a row start again at the next count.
+        // A workspace overflow that fails its request does not count toward the bound: nine in a row, past it.
+        const std::uint32_t row = fault.workspace ? 9 : 8;
         if (failing_counts.empty()) { failing_counts.push_back(1); }
         std::uint32_t refused = 0;
         std::uint32_t seed    = 300;
         for (const std::uint64_t count : failing_counts) {
             refused = 0;
-            for (int i = 0; i < 8; ++i) {
-                const std::uint64_t injected = infernix::testing::memory_exhausted_injections();
-                testing::request_memory_fault(count);
+            for (std::uint32_t i = 0; i < row; ++i) {
+                const std::uint64_t injected = fault.injections();
+                fault.request(count);
                 const Outcome outcome = run(engine, synthetic_tokens(prompt_tokens, seed++), outputs, false);
-                std::printf("   check %llu, request %d: %llu injected, %s\n", static_cast<unsigned long long>(count), i,
-                            static_cast<unsigned long long>(infernix::testing::memory_exhausted_injections() - injected),
+                std::printf("   check %llu, request %u: %llu injected, %s\n", static_cast<unsigned long long>(count), i,
+                            static_cast<unsigned long long>(fault.injections() - injected),
                             outcome.error.empty() ? "completed" : outcome.error.substr(0, 120).c_str());
                 // Any other error is a defect of its own, not a successful unit: moving on would pass it unseen, or,
                 // when the Engine it leaves refuses every later request, report it as a missed bound below.
-                failures += check(outcome.error.empty() || out_of_memory(outcome),
+                failures += check(outcome.error.empty() || fault.failed_with(outcome),
                                   "check " + std::to_string(count) + ", request " + std::to_string(i) +
-                                      ": completed or failed with the shortage (got '" + outcome.error + "')");
-                if (!out_of_memory(outcome)) { break; }
+                                      ": completed or failed with the injected fault (got '" + outcome.error + "')");
+                if (!fault.failed_with(outcome)) { break; }
                 ++refused;
             }
-            if (refused == 8) { break; }
+            if (refused == row) { break; }
         }
-        testing::request_memory_fault(0);
-        failures += check(refused == 8, "eight requests in a row failed with the shortage (" + std::to_string(refused) + ")");
-        const Outcome stopped = run(engine, fresh, outputs, false);
-        failures += check(!stopped.error.empty(), "the eighth failure in a row stopped the Engine: a request after it "
-                                                  "failed ('" + stopped.error + "')");
+        fault.request(0);
+        failures += check(refused == row, std::to_string(row) + " requests in a row failed with the injected fault (" +
+                                              std::to_string(refused) + ")");
+        const Outcome after = run(engine, fresh, outputs, false);
+        if (fault.workspace) {
+            failures += check(after.error.empty() && after.tokens == before.tokens,
+                              "the Engine serves on after nine overflows in a row: a request after them returned its "
+                              "reference" + (after.error.empty() ? std::string() : " (error '" + after.error + "')"));
+        } else {
+            failures += check(!after.error.empty(), "the eighth failure in a row stopped the Engine: a request after "
+                                                    "it failed ('" + after.error + "')");
+        }
     }
     return failures;
 }

@@ -898,7 +898,13 @@ public:
         SourceCandidate root;
         const BasePlanImpl& b = *base.impl_;
         prefix_ssd_wait_ = false;
-        if (!prefix_ || !b.reuse || prefix_failed_) { return {root}; }
+        if (!prefix_ || !b.reuse || prefix_failed_) {
+            // A request that reuses nothing still retires the Host writes and captures that have landed, as every
+            // admission does in the Qwen3.5 family: until then their blocks count as unevictable
+            // (RuntimeStats::hybrid_evictable_blocks), however long only such requests come.
+            if (prefix_ && !prefix_failed_) { prefix_->poll(); }
+            return {root};
+        }
         namespace pc = runtime::prefix_cache;
         const ResumeStateImpl* r = ContractAccess::resume_impl(resume);
         const std::vector<TokenId>& tokens       = r != nullptr ? r->lane.tokens : b.tokens;
@@ -3518,6 +3524,9 @@ private:
                 CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0));
             }
             if (!p.path.empty()) { prefix_->index().release_path(p.path); }
+            // The Host writes and captures that have landed since (an earlier request's, which a request that reuses
+            // nothing never polled before its release) publish now, as Qwen4's lane release does.
+            prefix_->poll();
             // A lane released (cancelled) after a stalled MoE call and before the next check: what it published may
             // hold the incomplete expert output, so it goes too (the word stays set for check_moe_error, which fails
             // the other lanes the call may have reached).
