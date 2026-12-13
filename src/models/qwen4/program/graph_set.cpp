@@ -224,15 +224,32 @@ void ProgramImpl::commit_body(std::int32_t batch, std::int32_t W, std::span<cons
     const auto layers = dim(c_.attention_layers);
     Tensor tails(tails_backing_.p, DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), layers});
     Tensor ple_states(ple_backing_.p, DType::BF16, {width_, span_, dim(options_.max_concurrency)});
+    // A graphed commit with the drafter's context: the fold, QSA tails and PLE commit (no workspace; the recurrent
+    // state, tails and PLE history) run on a branch beside the context (the drafter's ring), which touches none of
+    // them, and the graph joins both. Same kernels, same inputs: same bits. Qwen4-35B-A3B Dense8, DFlash2 auto, INT8
+    // KV, RTX 5090, 2026-12-12: the commit after the gate 80-107 -> 67-85 us at W2-8 (node traces); decode against
+    // the serial commit, six server starts an arm in both orders, the same tokens: code / edit / math / prose +0.20 /
+    // +0.47 / +0.46 / +0.36 %, every pair's mean +0.37 +- 0.22 % (95 %); four lanes level (4.35 -> 4.35 s for 4,096
+    // tokens). Resident experts only: the offloaded expert cache's configurations (Flash-Next, FP4-Local) were not
+    // measured and keep the serial commit.
+    const bool context    = rows.empty() && dflash2_ && !mtp_;
+    const bool fork       = context && options_.resident_experts;
+    const cudaStream_t cs = fork ? overlap_.commit_stream : s;
+    if (fork) {
+        CUDA_CHECK(cudaEventRecord(overlap_.commit_events[0], s));
+        CUDA_CHECK(cudaStreamWaitEvent(cs, overlap_.commit_events[0], 0));
+    }
     if (rows.empty()) {
-        fold(W).execute_device(slots, commit_columns, batch, s);
+        fold(W).execute_device(slots, commit_columns, batch, cs);
     } else {
-        fold(W).execute(rows, s);
+        fold(W).execute(rows, cs);
     }
     ops::qsa_commit_tails(Tensor(qsa_records_.p, DType::BF16, {di_, W, batch, layers}), positions, commit_columns,
-                          tails, slots, execution::qsa_geometry(c_), s);
-    ops::ple_conv_commit(Tensor(ple_records_.p, DType::BF16, {width_, W, batch}), commit_columns, ple_states, slots, s);
-    if (rows.empty() && dflash2_ && !mtp_) { drafter_->materialize(dflash2_context_call(batch, W)); }
+                          tails, slots, execution::qsa_geometry(c_), cs);
+    ops::ple_conv_commit(Tensor(ple_records_.p, DType::BF16, {width_, W, batch}), commit_columns, ple_states, slots, cs);
+    if (fork) { CUDA_CHECK(cudaEventRecord(overlap_.commit_events[1], cs)); }
+    if (context) { drafter_->materialize(dflash2_context_call(batch, W)); }
+    if (fork) { CUDA_CHECK(cudaStreamWaitEvent(s, overlap_.commit_events[1], 0)); }
 }
 
 void ProgramImpl::mtp_catch_body(std::int32_t batch, std::int32_t W) {

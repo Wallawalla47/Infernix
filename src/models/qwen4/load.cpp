@@ -663,8 +663,8 @@ std::uint64_t LoadPlan::pinned_expert_bytes() const {
     return pinned > other ? pinned - other : 0;
 }
 
-std::uint64_t LoadPlan::prompt_q8_bytes() const {
-    if (!impl_->options.prompt_q8) { return 0; }
+std::uint64_t LoadPlan::parent_q8_bytes() const {
+    if (!impl_->options.parent_q8) { return 0; }
     const artifact::Reader& reader = *impl_->materialization.source;
     // The parent object each weight's parts lie in, when they all lie in one.
     const auto parent = [&](WeightId id) -> std::optional<artifact::ObjectHandle> {
@@ -682,7 +682,7 @@ std::uint64_t LoadPlan::prompt_q8_bytes() const {
     };
     // As execution::Parameters makes them: only on an artifact whose GDN projections are Q8 (Dense8), one copy per
     // attention block whose six input projections are one BF16 Contiguous parent with k a multiple of 32, laid out in
-    // one allocation at kPromptQ8Alignment.
+    // one allocation at kParentQ8Alignment.
     const auto& layers = impl_->weights.layers;
     const bool q8_dense = std::any_of(layers.begin(), layers.end(), [&](const BlockWeights& block) {
         const auto* gdn = std::get_if<GdnWeights>(&block.mixer);
@@ -706,7 +706,7 @@ std::uint64_t LoadPlan::prompt_q8_bytes() const {
         for (const WeightId id : ids) { rows += impl_->pending.at(id.index).reference.shape.at(0); }
         const std::uint64_t k = impl_->pending.at(ids[0].index).reference.shape.at(1);
         if (k % 32 != 0) { continue; }
-        bytes = (bytes + kPromptQ8Alignment - 1) / kPromptQ8Alignment * kPromptQ8Alignment +
+        bytes = (bytes + kParentQ8Alignment - 1) / kParentQ8Alignment * kParentQ8Alignment +
                 ops::q8_g32_bytes(static_cast<std::int32_t>(rows), static_cast<std::int32_t>(k));
     }
     return bytes;

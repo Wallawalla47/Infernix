@@ -841,7 +841,7 @@ int main() {
             failures += check(dense.q8_dense_prefill && dense.hc_prefill && !dense.a4r_experts_prefill &&
                                   !dense.nvfp4_experts && !dense.mxfp8_dense && !dense.fp8_experts_wide &&
                                   infernix::ops::has_route(flags.prefill_routes, infernix::ops::LinearRoutes::Q8Int8) &&
-                                  flags.a8_hc_prefill && !flags.a8_experts &&
+                                  flags.a8_hc_prefill && !flags.a8_experts && !dense.qsa_parent_q8 && !flags.qsa_parent_q8 &&
                                   !q::a4_prompt_dense_routes(bitexact_prompt_a4,
                                                              q::select_fast_paths(bitexact_prompt_a4, true, int8).configuration)
                                        .any() &&
@@ -916,6 +916,11 @@ int main() {
                                   !bx_flags.a8_hc_prefill &&
                                   q35.describe().find("the hyper-connection mixers") != std::string::npos,
                               "--a8-activations' hyper-connection prefill route: Dense8's Q8 mixers only");
+            // Decode and verification read Dense8's QSA parents through their 8-bit copies, on 16-bit activations: a
+            // weight route that decode_routes() leaves out (the shared expert keeps its early fork).
+            failures += check(q35.qsa_parent_q8 && !bx.qsa_parent_q8 && !flash.qsa_parent_q8 && d8_flags.qsa_parent_q8 &&
+                                  !bx_flags.qsa_parent_q8 && !q35.decode_routes(),
+                              "--a8-activations' QSA parent route: Dense8 only, not an 8-bit activation decode route");
             auto three = q::FastPathSelection{.configuration = bitexact_paths.configuration,
                                               .paths         = {FastPath::ExpertA4Residual3}}
                              .forward();

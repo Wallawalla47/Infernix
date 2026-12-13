@@ -52,6 +52,7 @@ constexpr std::array kShapes{
     ShapeEntry{8192, 256, select_q8_n8192_k256},
     ShapeEntry{2048, 512, select_q8_n2048_k512},
     ShapeEntry{2048, 2048, select_q8_n2048_k2048},
+    shape<Q8N9856K2048>(select_q8_n9856_k2048),
     shape<Q8N2048K10240>(select_q8_n2048_k10240),
     // NInfer's tunings for its own 2560-wide groupings.
     shape<Q8N6144K2560>(select_q8_n6144_k2560),   shape<Q8N10240K2560>(select_q8_n10240_k2560),

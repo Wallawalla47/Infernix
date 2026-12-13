@@ -161,7 +161,7 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
 std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::uint32_t max_context);
 
 // What a start's allocations take of free VRAM before the expert frames (planned_offload_start_device_bytes): those it
-// makes apart before its Program (`beside`: the weights', the 8-bit prompt copies, the adapters'), the Program's block
+// makes apart before its Program (`beside`: the weights', the 8-bit parent copies, the adapters'), the Program's block
 // and its expert cache's route log, and an elastic KV pool's mapped pages. Engine::plan, the start's checks and
 // --max-context auto take this, and the start compares it with its own reading.
 std::uint64_t start_device_bytes(std::span<const std::uint64_t> beside, const models::qwen4::ProgramDevicePlan& program) {
@@ -365,20 +365,21 @@ std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesyst
     });
 }
 
-// The 8-bit prompt copies of the attention parents (Parameters' prompt_q8), for the route's Info line.
-static std::string prompt_q8_note(const models::qwen4::execution::Parameters& parameters) {
-    if (parameters.prompt_q8_copies == 0) { return {}; }
-    return "; the " + std::to_string(parameters.prompt_q8_copies) + " BF16 attention parents read through 8-bit copies (" +
-           std::to_string((parameters.prompt_q8_bytes + (1 << 20) - 1) >> 20) + " MiB)";
+// The 8-bit copies of the attention parents (Parameters' parent_q8), for the route's Info line.
+static std::string parent_q8_note(const models::qwen4::execution::Parameters& parameters, bool every_call) {
+    if (parameters.parent_q8_copies == 0) { return {}; }
+    return "; the " + std::to_string(parameters.parent_q8_copies) + " BF16 attention parents read through 8-bit copies (" +
+           std::to_string((parameters.parent_q8_bytes + (1 << 20) - 1) >> 20) + " MiB) in " +
+           (every_call ? "every call" : "prompt calls");
 }
 
 Qwen4Instance::Qwen4Instance(std::unique_ptr<models::qwen4::Model> source, const EngineOptions& options)
     // --a8-activations: a GGUF import's hyper-connection matrices repacked to Q8 at load (execution::Parameters'
     // hc_q8; the loader left them unpacked for it). --a8-activations / --expert-a4-activations: the attention
-    // parents' Q8 prompt copies on a Dense8 artifact (prompt_q8).
+    // parents' Q8 copies on a Dense8 artifact (parent_q8).
     : model(std::move(source)),
       parameters(*model, models::load_options(options, models::Architecture::Qwen4).hc_q8_repack,
-                 models::load_options(options, models::Architecture::Qwen4).prompt_q8),
+                 models::load_options(options, models::Architecture::Qwen4).parent_q8),
       frontend(models::qwen3_5::make_frontend(
           model->resources(), frontend_options(options, model->loop() != nullptr ? model->loop()->config.passes : 0))),
       capacity(options.max_context) {}
@@ -457,7 +458,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     auto plan = models::qwen4::plan_load(reader, qwen4_load(false));
     // Qwen4-35B-A3B Dense8's default route takes --a8-activations' routes (models::qwen4::resolve_a8_activations), read
     // from the stored formats the plan binds (config.json does not say them); the plan is redone with the load options
-    // that follow (the attention parents' 8-bit prompt copies), and the resolved options (Engine::options()) keep it.
+    // that follow (the attention parents' 8-bit copies), and the resolved options (Engine::options()) keep it.
     if (models::qwen4::resolve_a8_activations(plan.config(), options)) {
         plan = models::qwen4::plan_load(reader, qwen4_load(false));
     }
@@ -577,7 +578,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (plan_only) {
         planned->architecture = plan.config().text.architecture_name;
         plan_readings(*planned, device.props.name, vram->query(), host_memory_snapshot(), options);
-        planned->vram.weights_bytes = plan.device_bytes() + plan.prompt_q8_bytes();
+        planned->vram.weights_bytes = plan.device_bytes() + plan.parent_q8_bytes();
         planned->vram.planned_bytes = planned->vram.weights_bytes;
     }
     // --host-context-mib auto (the size unset, the default): the prefix cache's Host tier is sized after the experts
@@ -788,20 +789,20 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    " or lower; output changes (lower quality) for faster decode");
     }
 
-    // The dense weights, with the attention parents' 8-bit prompt copies the Parameters make beside them (Dense8 under
+    // The dense weights, with the attention parents' 8-bit copies the Parameters make beside them (Dense8 under
     // --a8-activations or --expert-a4-activations: 205 MiB on Qwen4-35B-A3B).
-    const std::uint64_t prompt_q8 = plan.prompt_q8_bytes();
-    const std::uint64_t dense     = plan.device_bytes() + prompt_q8;
+    const std::uint64_t parent_q8 = plan.parent_q8_bytes();
+    const std::uint64_t dense     = plan.device_bytes() + parent_q8;
     // --ablate: the sidecar's direction; --lora: the adapter's FP32 factors; --loop-adapter: the loop's FP32 operands; all
     // beside the dense weights (the Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
                                   (plan.lora() != nullptr ? plan.lora()->device_bytes() : 0) +
                                   (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
     // The same as the load and the Parameters allocate them, each apart (start_device_bytes): the weights' arena, packed
-    // block and companion arena, the prompt copies, the sidecar's direction, the LoRA's factors, the loop's operands and
+    // block and companion arena, the parent copies, the sidecar's direction, the LoRA's factors, the loop's operands and
     // its shared expert's planes.
     std::vector<std::uint64_t> beside = plan.device_allocations();
-    beside.push_back(prompt_q8);
+    beside.push_back(parent_q8);
     if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
     if (plan.lora() != nullptr) { beside.push_back(plan.lora()->device_bytes()); }
     if (const auto* loop = plan.loop()) {
@@ -1219,12 +1220,12 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         instance->shelf_key = shelf_key;
     }
     frontend.complete();
-    // The VRAM checks above counted the prompt copies the plan predicted (LoadPlan::prompt_q8_bytes); a difference is
+    // The VRAM checks above counted the parent copies the plan predicted (LoadPlan::parent_q8_bytes); a difference is
     // a planning defect, which this start reports rather than hides.
-    if (instance->parameters.prompt_q8_bytes != prompt_q8) {
+    if (instance->parameters.parent_q8_bytes != parent_q8) {
         report(options, DiagnosticLevel::Warning,
-               "the VRAM plan counted " + std::to_string(prompt_q8) + " bytes of 8-bit prompt copies, the load made " +
-                   std::to_string(instance->parameters.prompt_q8_bytes));
+               "the VRAM plan counted " + std::to_string(parent_q8) + " bytes of 8-bit parent copies, the load made " +
+                   std::to_string(instance->parameters.parent_q8_bytes));
     }
     check_selection_formats(instance->parameters, instance->model->config());
     report_ablate_sidecar(options, instance->model->ablate(), instance->model->info().artifact_id);
@@ -1330,14 +1331,14 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                         ? "; the " + std::to_string(instance->parameters.hc_q8_repacked) +
                               " hyper-connection matrices repacked to 8-bit weights at load"
                         : std::string()) +
-                   prompt_q8_note(instance->parameters) + "; every other call keeps its route");
+                   parent_q8_note(instance->parameters, a8.qsa_parent_q8) + "; every other call keeps its route");
     }
     // --expert-a4-activations on Qwen4-35B-A3B: the dense projections' 8-bit prompt routes (applied before the plan).
     if (a4_dense.any()) {
         report(options, DiagnosticLevel::Info,
                "--expert-a4-activations (approximate): prompt calls run the routed experts W4A4 and the wide Q8 "
                "dense projections and hyper-connection mixers on 8-bit activations (int8 codes per 32 values, as "
-               "--a8-activations)" + prompt_q8_note(instance->parameters) + "; decode and verification stay 16-bit");
+               "--a8-activations)" + parent_q8_note(instance->parameters, false) + "; decode and verification stay 16-bit");
     }
     // Every default route forks the shared expert at the layer's input (after the routed experts' early encoding,
     // where the call has one), and the routes with NVFP4 W4A16 experts (FP4-Local, Huihui, recipe C) also put the side
@@ -1356,8 +1357,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // (2026-11-08, FP4-Local --reproducible, DFlash2 and n-gram auto, BF16 KV, three ABBA blocks of fresh processes,
     // the same tokens): conv 207.2 -> 209.3 tok/s (0.7-1.4 % in each block), struct 481.5 -> 485.4 (0.7-0.9 %); the
     // reproducible ids byte-equal, DFlash2 and plain. The lossless route keeps its own kernels unforked.
-    // An --a8-activations with no decode or verification route (Qwen4-35B-A3B's, prompt calls alone) keeps them too: its
-    // decode is the default's. Unforked, Qwen4-35B-A3B Dense8 --a8-activations decoded 327.1-327.6 tok/s plain against
+    // An --a8-activations with no decode or verification activation route (Qwen4-35B-A3B's, whose decode reads only the
+    // attention parents' 8-bit weight copies, qsa_parent_q8) keeps them too: its decode activations are the default's. Unforked, Qwen4-35B-A3B Dense8 --a8-activations decoded 327.1-327.6 tok/s plain against
     // the default's 339.6-339.7, its shared expert waiting for the route and then sharing the device with the routed
     // experts (85 -> 224 us a token; node traces, RTX 5090, 2026-12-11).
     if (const auto& text = instance->model->config().text;

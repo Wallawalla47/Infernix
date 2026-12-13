@@ -1,4 +1,5 @@
 #include "ops/linear/q8/q8_shapes.h"
+#include "ops/linear/q8/q8_instance_launch.cuh"
 #include "ops/linear/q8/q8_stream_launch.cuh"
 
 // Qwen4-35B-A3B's Dense8 Q8 problems at H 2,048 that would otherwise run the runtime-shape templates (design §9.5):
@@ -79,6 +80,21 @@ Q8Launch select_q8_n2048_k2048(std::int32_t tokens) {
     if (tokens <= 64) return launch_q8_a16_mma_r32_t64;
     if (tokens <= 96) return launch_q8_a16_mma_r32_t96;
     return launch_q8_a16_mma_r32_t128;
+}
+
+// The QSA parent's Q8 copy [9,856, 2,048] that Dense8's --a8-activations decode and verification calls read (its
+// prompt calls take linear_qsa_group's int8 route): the GDN input projection's sliced-K schedule (8 K warps) to 8
+// columns, R16T16W8S2 to 16; a column's bits are the same at 1-16 columns. Against the BF16 parent's skinny GEMV
+// (infernix_qsa_parent_q8_bench, graph-timed, 16 weight sets past L2, RTX 5090, 2026-12-12; us at 1 / 4 / 8 / 12 /
+// 16 columns): 23.7 / 23.7 / 24.3 / 26.6 / 26.7 -> 13.0 / 12.9 / 13.2 / 14.7 / 15.6 (Q8SlicedKDefault<8, 4> at 1-4:
+// 13.7-13.8). Past 16 the MMA tiles: 23.8 / 23.8 / 25.3 / 27.0 at 24 / 32 / 48 / 64 against 26.8 / 26.9 / 26.9 / 26.9.
+Q8Launch select_q8_n9856_k2048(std::int32_t tokens) {
+    if (tokens <= 8) return launch_q8_a16_sliced<Q8N9856K2048, 8, Q8SlicedKDefault<8, 8>>;
+    if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
+    if (tokens <= 64) return launch_q8_a16_mma_r32_t64;
+    if (tokens <= 96) return launch_q8_a16_mma_r32_t96;
+    if (tokens <= 128) return launch_q8_a16_mma_r32_t128;
+    return launch_q8_a16_wide_t128;
 }
 
 } // namespace infernix::ops::detail

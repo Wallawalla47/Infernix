@@ -46,6 +46,8 @@ constexpr std::array kGeometries{
     // mixer down, hyper-connection up, shared expert down, the MTP projections, the DFlash2 feature projection.
     Geometry{260, 8192, 491U},   Geometry{256, 8192, 499U},   Geometry{8192, 256, 503U},
     Geometry{2048, 512, 509U},   Geometry{2048, 2048, 521U},  Geometry{2048, 10240, 523U},
+    // Its QSA parent [9,856, 2,048] as the --a8-activations Q8 copy that decode and verification read.
+    Geometry{9856, 2048, 587U},
     // An unregistered geometry on the runtime-shape route (predicated SIMT, then MMA tiles).
     Geometry{2560, 4096, 331U}};
 
@@ -142,6 +144,7 @@ int q8_a16_column_invariance() {
           std::pair{Geometry{8192, 256, 557U}, 8},   std::pair{Geometry{2048, 512, 563U}, 16},
           std::pair{Geometry{2048, 2048, 569U}, 8},  std::pair{Geometry{2048, 10240, 571U}, 8},
           std::pair{Geometry{2048, 4096, 577U}, 8},
+          std::pair{Geometry{9856, 2048, 593U}, 16},
           std::pair{Geometry{2560, 4096, 409U}, 8}}) {
         const auto host = make_q8_g32_fp16_weight(shape.n, shape.k, shape.seed);
         std::vector<std::uint16_t> activation(static_cast<std::size_t>(shape.k) * kColumns);

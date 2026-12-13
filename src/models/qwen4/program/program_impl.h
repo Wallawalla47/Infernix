@@ -3592,10 +3592,14 @@ private:
             for (auto event : split_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (auto event : commit_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
             if (embed_stream != nullptr) { cudaStreamDestroy(embed_stream); }
+            if (commit_stream != nullptr) { cudaStreamDestroy(commit_stream); }
         }
         cudaStream_t embed_stream = nullptr; // prompt calls' embeddings gathered beside the call before (gather_beside)
         cudaStream_t stream = nullptr;
@@ -3604,6 +3608,8 @@ private:
         std::array<cudaEvent_t, 6> shared_events{};
         cudaStream_t split_stream = nullptr;         // forked calls' staged misses
         std::array<cudaEvent_t, 2> split_events{};
+        cudaStream_t commit_stream = nullptr;        // a graphed DFlash2 commit's fold, tails and PLE commit
+        std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
     };
     OverlapResources overlap_;
     std::unique_ptr<execution::Forward> forward_;
