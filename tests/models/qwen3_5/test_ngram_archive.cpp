@@ -333,6 +333,87 @@ void pressure() {
     require(oldest && !copied(*oldest->snapshot(), code), "evicted session resurrected source");
 }
 
+// RX-39: eviction passes over entries whose erasure frees nothing (a snapshot's copies keep their sources and
+// charges) and erases nothing when it cannot make the room; released pins make the entries evictable again.
+std::size_t retained_count(infernix::runtime::speculative::NgramArchive& archive, const std::string& key) {
+    auto request = archive.begin(key, {});
+    require(request != nullptr, "a retained-count bind was refused");
+    const std::size_t count = request->snapshot()->source_count();
+    require(archive.publish(std::move(request)), "a retained-count publication was refused");
+    return count;
+}
+
+void pinned_entries_are_not_evicted_for_nothing() {
+    using infernix::runtime::speculative::NgramSourceKind;
+    const infernix::runtime::speculative::NgramArchiveLimits limits{1 << 20, 1 << 20, 4, 256};
+    for (const bool pin : {true, false}) {
+        infernix::runtime::speculative::NgramArchive archive(limits);
+        for (TokenId i = 0; i < 64; ++i) {
+            require(archive.publish(begin(archive, "small", text(32, 1000 + i * 100))), "small source publication");
+        }
+        std::shared_ptr<const infernix::runtime::speculative::NgramSnapshot> pinned;
+        if (pin) {
+            auto request = archive.begin("small", {});
+            pinned       = request->snapshot();
+            require(archive.publish(std::move(request)), "pin publication");
+        }
+        std::vector<TokenId> big = text(16384, 500000);
+        for (int turn = 0; turn < 4; ++turn) {
+            big[0] = static_cast<TokenId>(900000 + turn);
+            auto request = begin(archive, "big", big);
+            if (request) { (void)archive.publish(std::move(request)); }
+            require(archive.bytes() <= limits.total_bytes, "the archive escaped its bound");
+        }
+        const std::size_t small = retained_count(archive, "small");
+        if (pin) {
+            require(small == 64, "entries a pinned snapshot keeps alive were evicted for no room");
+            require(retained_count(archive, "big") >= 1, "the big session kept no source");
+            // Released, the pin's entries free their sources and the next admission may evict them.
+            pinned.reset();
+            big[0] = 999999;
+            require(archive.publish(begin(archive, "big", big)), "a publication after the pin's release");
+            require(archive.bytes() <= limits.total_bytes, "the archive escaped its bound after the release");
+        } else {
+            require(small < 64, "the unpinned control kept every entry under pressure");
+        }
+    }
+    // An admission no eviction can satisfy erases nothing: every entry pinned, a source larger than what is left.
+    infernix::runtime::speculative::NgramArchive archive(limits);
+    for (TokenId i = 0; i < 32; ++i) {
+        require(archive.publish(begin(archive, "small", text(32, 1000 + i * 100))), "small source publication");
+    }
+    require(archive.publish(begin(archive, "big", text(16384, 500000))), "big source publication");
+    auto small_request = archive.begin("small", {});
+    const auto small_pin = small_request->snapshot();
+    require(archive.publish(std::move(small_request)), "small pin publication");
+    auto big_request = archive.begin("big", {});
+    const auto big_pin = big_request->snapshot();
+    require(archive.publish(std::move(big_request)), "big pin publication");
+    for (int turn = 0; turn < 3; ++turn) {
+        std::vector<TokenId> bigger = text(32768, 2000000 + static_cast<TokenId>(turn) * 100000);
+        auto request = begin(archive, "big", bigger);
+        if (request) { (void)archive.publish(std::move(request)); }
+    }
+    require(retained_count(archive, "small") == 32, "a refused admission erased pinned entries");
+    require(copied(*big_pin, text(16384, 500000)), "the pinned snapshot lost its source");
+
+    // A source a fork shares with its parent is freed by evicting both entries: an admission that needs its room
+    // succeeds (each entry alone frees only its ownership charge).
+    infernix::runtime::speculative::NgramArchive shared(limits);
+    require(shared.publish(begin(shared, "parent", text(16384, 500000))), "parent publication");
+    auto fork = shared.begin("fork", {}, {}, "parent", 1);
+    require(fork != nullptr, "fork bind");
+    require(shared.publish(std::move(fork)), "fork publication");
+    require(shared.publish(begin(shared, "other", text(16384, 3000000))), "other publication");
+    std::vector<TokenId> third = text(16384, 4000000);
+    require(shared.publish(begin(shared, "other", third)), "third source publication");
+    third[0] = 1;
+    require(shared.publish(begin(shared, "other", third)), "fourth source publication");
+    auto other = shared.begin("other", {});
+    require(other && copied(*other->snapshot(), third), "an admission the shared source's room allowed was refused");
+    require(shared.bytes() <= limits.total_bytes, "the fork case escaped its bound");
+}
+
 void cursor_handoff() {
     infernix::runtime::speculative::NgramArchive archive;
     for (std::uint32_t available = 0; available <= 65; ++available) {
@@ -470,6 +551,7 @@ int main() {
         maximal_live_match();
         token_boundaries();
         pressure();
+        pinned_entries_are_not_evicted_for_nothing();
         cursor_handoff();
         randomized_sources();
         std::cout << "ngram archive lifecycle, compaction, bounds and lookup passed\n";
