@@ -6,6 +6,7 @@
 
 #include <array>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -209,7 +210,13 @@ Tensor tensor(const Model& model, WeightId id) {
     if (view.shape.empty() || view.shape.size() > 4) { throw std::invalid_argument(w.name + ": a direct tensor of rank 1-4"); }
     std::array<std::int32_t, 4> axes{1, 1, 1, 1};
     for (std::size_t i = 0; i < view.shape.size(); ++i) {
-        axes[i] = static_cast<std::int32_t>(view.shape[view.shape.size() - 1 - i]);
+        // As the Qwen families' bindings: an extent past int32 is refused by name, not wrapped into a shape whose
+        // element count then mismatches (CU-15).
+        const std::uint64_t extent = view.shape[view.shape.size() - 1 - i];
+        if (extent > std::uint64_t(std::numeric_limits<std::int32_t>::max())) {
+            throw std::invalid_argument(w.name + ": a direct tensor extent past int32");
+        }
+        axes[i] = static_cast<std::int32_t>(extent);
     }
     try {
         return weight_tensor(view, {axes[0], axes[1], axes[2], axes[3]});
