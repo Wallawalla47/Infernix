@@ -2359,10 +2359,12 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     }
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr &&
                       (!p.index_projection || (p.index_projection->is_ggml() && p.index_projection->input_perm == nullptr));
-    // A prompt call on the 8-bit dense route reads the BF16 parent's Q8 copy (Parameters' prompt_q8).
-    const LinearParameters& parent = p.prompt_projection && ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8)
-                                         ? *p.prompt_projection
-                                         : p.projection;
+    // The BF16 parent's Q8 copy (Parameters' parent_q8): prompt calls on the 8-bit dense route read it, and under
+    // --a8-activations' qsa_parent_q8 decode and verification calls too (on 16-bit activations).
+    const LinearParameters& parent =
+        p.q8_projection && (ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8) || fast_.qsa_parent_q8)
+            ? *p.q8_projection
+            : p.projection;
     Tensor qf = q.view({QW, T}), kf = k.view({KW, T}), vf = v.view({KW, T}), iqf = iq.view({IH * ID, T});
     // linear_qsa_group_supported reads its parts' data, which a plan's tensors do not have (with_data).
     const std::array<Tensor, 6> group_parts{with_data(qf),  with_data(gate), with_data(kf),

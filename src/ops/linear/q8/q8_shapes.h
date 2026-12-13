@@ -25,6 +25,7 @@ using Q8N5120K25600  = Q8LinearGeometry<5120, 25600>;
 using Q8N6144K2560   = Q8LinearGeometry<6144, 2560>;
 using Q8N6144K5120   = Q8LinearGeometry<6144, 5120>;
 using Q8N9216K2048   = Q8LinearGeometry<9216, 2048>;
+using Q8N9856K2048   = Q8LinearGeometry<9856, 2048>;
 using Q8N10240K2560  = Q8LinearGeometry<10240, 2560>;
 using Q8N12288K2048  = Q8LinearGeometry<12288, 2048>;
 using Q8N12288K2560  = Q8LinearGeometry<12288, 2560>;
@@ -105,6 +106,9 @@ void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
 [[nodiscard]] Q8Launch select_q8_n8192_k256(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2048_k512(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2048_k2048(std::int32_t tokens);
+// The QSA parent [9,856, 2,048] (query, gate, key, value, index query and index key of one projection) as its Q8
+// copy (execution::Parameters' q8 copy of a BF16 parent) at decode and verification widths.
+[[nodiscard]] Q8Launch select_q8_n9856_k2048(std::int32_t tokens);
 // The feature projection of Qwen4-35B-A3B's DFlash2 drafter (five taps of 2048; shapes/n2048_k10240.cu).
 [[nodiscard]] Q8Launch select_q8_n2048_k10240(std::int32_t tokens);
 

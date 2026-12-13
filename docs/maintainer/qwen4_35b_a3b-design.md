@@ -412,7 +412,7 @@ Outside Phase A:
     plain decoding on 14 of 16 segments ([Routes](../qwen4-35b-a3b.md#routes-and-precision)). Resident experts with
     DFlash2 and `--draft-tokens auto` take rounds of five and six rows at one draft a row since 2026-12-08
     (`kRowsResidentMaxRows`; 10 and 12 columns, the experts on their exact route: the narrow kernels, then the limb
-    route, the same bits; the dense projections on the Exact route, whose 8-bit fast paths take prompt calls only).
+    route, the same bits; the dense projections on the Exact route, whose 8-bit activation routes take prompt calls only).
     A row count without a measured prior (five to eight rows) leaves every 8th round plain until it has its own plain
     cycles (`rows_propose`), and its gain average restarts then (`RowsCycles::gain_rounds`), so the prior's guess does
     not price drafting for good. Dense8, sampled: five lanes +2.9 %, six level, seven and eight level; rounds of seven
@@ -928,13 +928,24 @@ and battery.
   route in prefill calls (below). **`--lossless`** keeps its own correctly rounded kernels.
 - **Dense8's default prompt class is int8 A8 and two-term FP4 (owner, 2026-12-12).** Dense8's default route takes
   `--a8-activations`' prompt routes (`models::qwen4::resolve_a8_activations`). It reads the stored formats from the
-  first load plan, since config.json does not say them, and the start then replans with the 8-bit prompt copies; the
+  first load plan, since config.json does not say them, and the start then replans with the 8-bit parent copies; the
   resolved options record it. Against the 16-bit class (RTX 5090, INT8 KV, 2026-12-11):
   - **Prompts:** +27.6 % at ~8K tokens, +23.3 % at ~64K.
   - **KL from Qwen's FP8 model:** 0.068791 against 0.066477 (512-token windows) and 0.052546 against 0.049695 (4,096),
     below SGLang's 0.070627 and 0.053554.
   - **Decode:** level, plain and DFlash2, except one prose prompt (−7.6 %, acceptance).
   - **VRAM:** 205 MiB more for the 8-bit parent copies.
+  - **Decode reads the 8-bit parents too (`A8Routes::qsa_parent_q8`, owner, 2026-12-12).** Decode and verification read
+    the QSA parents [9,856, 2,048] through those copies on 16-bit activations (`select_q8_n9856_k2048`: 23.7-26.7 →
+    12.9-15.6 µs at 1-16 columns, level at 64). It is a weight route, so the shared expert keeps its early fork.
+    Against the BF16 parents: plain decode +4.2 to +4.4 % on code, edit, math and prose prompts; one-lane DFlash2 +1.4 /
+    +2.1 / +6.8 % on code, edit and prose but −2.9 % on math, whose text and acceptance changed (403 of 569 drafts
+    accepted against 395 of 523; a verified column 2.7 % cheaper, its rounds 10.6 % longer each; code / edit 2.0 /
+    2.3 % cheaper a column, prose 0.4 % dearer); four lanes level (+1.4 %, inside the 1.8 % between identical runs);
+    64 WikiText-2 segments of 512 + 256 tokens at one lane +1.0 % (three processes an arm, ranges apart: 2.8 % less a
+    round, 1.7 % fewer accepted drafts). KL 0.066850 against 0.066930 (512) and 0.049648 against 0.050128 (4,096).
+    It failed its pre-registered bar (every category faster, plain and drafted) on math alone; the owner adopted it
+    with that prompt's loss, as long as everything else was faster.
 
   `--a16-activations` keeps the 16-bit class on both NVFP4 artifacts: three A4 prompt-expert terms (16-bit's error in
   less time, below), two int8 limbs and 16-bit mixer operands. `--no-fast-path expert-a4-residual-3` beside it gives
@@ -1134,8 +1145,9 @@ and battery.
   - the shared expert, gate/up projected on int8 tensor cores and then SwiGLU from BF16 gate and up (the fused
     BF16-rate call took 123 us a layer at 4,096 columns), and its [2,048, 512] down, since the one-limb kernel admits
     K >= 512 (41.1 against the row-split ring's 57.5 us at 4,096 columns);
-  - the QSA parent through a Q8 copy made at load (`Parameters`' prompt_q8, about 215 MiB): Dense8 stores it in BF16,
-    which decode and verification keep reading (745 us a 4,096-column call on BF16 tensor cores).
+  - the QSA parent through a Q8 copy made at load (`Parameters`' parent_q8, about 215 MiB): Dense8 stores it in BF16,
+    which decode and verification read through the same copy since 2026-12-12 (§9.4's `qsa_parent_q8`; 745 us a
+    4,096-column call on BF16 tensor cores).
   Both changes left the routes' prompt KLD within its interval (WikiText-2, 200 chunks against the lossless NVFP4
   reference: `--expert-a4-activations` 0.0731 -> 0.0736, `--a8-activations` 0.0330 -> 0.0333).
 - **The TMA feeds of the q8-dual-int8 linear (2026-12-06, op bench, the same bits).** At [12,288, 2,048] x 4,096
