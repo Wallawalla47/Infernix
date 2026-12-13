@@ -4,6 +4,7 @@
 #include "serve/citations.h"
 #include "serve/completion_timings.h"
 #include "serve/generation_service.h"
+#include "text/json_input.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
@@ -42,13 +43,50 @@ std::string event(const char* type, Json payload) {
     return std::string("event: ") + type + "\ndata: " + payload.dump() + "\n\n";
 }
 
-OrderedJson parse_tool_input(const ToolCall& call) {
-    OrderedJson input = OrderedJson::parse(call.arguments_json, nullptr, false);
-    if (input.is_discarded() || !input.is_object()) {
-        throw std::logic_error("Engine produced non-object Anthropic tool input");
+// A tool call's input as the response carries it (RX-51): the arguments the model wrote, which must be one JSON object
+// by syntax (text::json_object_text: a number of any size keeps its digits, an escape must be a scalar value). A DOM
+// would round a 20-digit integer to a double and refuse 1e400, so the input is never re-serialized.
+const std::string& tool_input_text(const ToolCall& call) {
+    if (!text::json_object_text(call.arguments_json)) {
+        throw std::logic_error("Engine produced an Anthropic tool input that is not one JSON object");
     }
-    return input;
+    return call.arguments_json;
 }
+
+// The aggregate response embeds each call's input text as written: its block holds a placeholder string unique to the
+// response (a random nonce), replaced by that text once the response is serialized.
+struct InputSplices {
+    std::string nonce;
+    std::vector<std::pair<std::string, std::string>> items; // the placeholder as serialized, the input text
+
+    InputSplices() {
+        std::random_device device;
+        const auto word = [&] {
+            return (static_cast<std::uint64_t>(device()) << 32) ^ static_cast<std::uint64_t>(device());
+        };
+        char buffer[40];
+        std::snprintf(buffer, sizeof buffer, "%016llx%016llx", static_cast<unsigned long long>(word()),
+                      static_cast<unsigned long long>(word()));
+        nonce = buffer;
+    }
+
+    OrderedJson placeholder(const ToolCall& call) {
+        const std::string text = std::string(1, '\0') + "infernix-input:" + nonce + ":" + std::to_string(items.size());
+        items.emplace_back(OrderedJson(text).dump(), tool_input_text(call));
+        return OrderedJson(text);
+    }
+
+    // Each placeholder occurs exactly once in `serialized` (the response's own JSON).
+    void apply(std::string& serialized) const {
+        for (const auto& [placeholder, input] : items) {
+            const std::size_t at = serialized.find(placeholder);
+            if (at == std::string::npos || serialized.find(placeholder, at + 1) != std::string::npos) {
+                throw std::logic_error("an Anthropic tool input placeholder is not unique in its response");
+            }
+            serialized.replace(at, placeholder.size(), input);
+        }
+    }
+};
 
 // A single-generation response: every call is a client call.
 AnthropicResponseSegment client_segment(const GenerationOutcome& outcome) {
@@ -68,14 +106,14 @@ void validate_segment(const AnthropicResponseSegment& segment) {
 
 // A generation's calls in call order, then the results of the searches among them: the order in
 // which the server ran them, and the one history lowering reads back as one generation.
-std::vector<OrderedJson> call_blocks_json(const AnthropicResponseSegment& segment) {
+std::vector<OrderedJson> call_blocks_json(const AnthropicResponseSegment& segment, InputSplices& splices) {
     std::vector<OrderedJson> blocks;
     for (std::size_t index = 0; index < segment.calls.size(); ++index) {
         const ToolCall& call = segment.calls[index];
         blocks.push_back(OrderedJson{{"type", segment.search_results[index] ? "server_tool_use" : "tool_use"},
                                      {"id", call.id},
                                      {"name", call.name},
-                                     {"input", parse_tool_input(call)}});
+                                     {"input", splices.placeholder(call)}});
     }
     for (std::size_t index = 0; index < segment.calls.size(); ++index) {
         if (const auto& result = segment.search_results[index]) {
@@ -446,6 +484,7 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
                                              std::optional<std::string_view> stop_reason,
                                              bool hide_thinking, const CitationRegistry* citations) {
     if (segments.empty()) { throw std::logic_error("Anthropic response has no generation"); }
+    InputSplices splices;
     OrderedJson content = OrderedJson::array();
     for (const AnthropicResponseSegment& segment : segments) {
         validate_segment(segment);
@@ -462,7 +501,7 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
                                             : identity.message_id}});
         }
         append_text_blocks(content, outcome.text, citations);
-        for (OrderedJson& block : call_blocks_json(segment)) { content.push_back(std::move(block)); }
+        for (OrderedJson& block : call_blocks_json(segment, splices)) { content.push_back(std::move(block)); }
     }
     const GenerationOutcome& final_outcome = *segments.back().outcome;
     const StopPresentation stop            = stop_presentation(final_outcome, stop_reason);
@@ -477,7 +516,9 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
     if (final_outcome.constraint)
         response["constraint"] = product::constraint_observation_json(final_outcome.constraint);
     response["timings"] = timings_json(outcome_timings(totals));
-    return response.dump();
+    std::string serialized = response.dump();
+    splices.apply(serialized);
+    return serialized;
 }
 
 std::string make_anthropic_prewarm_response(const AnthropicResponseIdentity& identity,
@@ -768,7 +809,7 @@ std::vector<std::string> AnthropicMessagesStream::call_blocks(const AnthropicRes
     for (std::size_t position = calls_.empty() ? 0 : segment.calls.size(); position < segment.calls.size();
          ++position) {
         const ToolCall& call = segment.calls[position];
-        (void)parse_tool_input(call);
+        (void)tool_input_text(call);
         const int index = next_index_++;
         const char* type = segment.search_results[position] ? "server_tool_use" : "tool_use";
         events.push_back(

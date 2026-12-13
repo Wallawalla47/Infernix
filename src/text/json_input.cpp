@@ -2,6 +2,7 @@
 #include "json_number.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace infernix::text {
@@ -180,6 +181,227 @@ ParsedJsonNumbers parse_json_numbers(std::string_view source) {
     NumberSax sax(parsed);
     Json::sax_parse(source, &sax);
     return parsed;
+}
+
+namespace {
+
+// RFC 8259 syntax over text, for json_object_text.
+class JsonTextScanner {
+public:
+    explicit JsonTextScanner(std::string_view text) : s_(text) {}
+
+    bool object(std::vector<std::string>* keys) {
+        space();
+        if (i_ >= s_.size() || s_[i_] != '{' || !value(0, keys)) { return false; }
+        space();
+        return i_ == s_.size();
+    }
+
+private:
+    bool take(char c) {
+        if (i_ < s_.size() && s_[i_] == c) {
+            ++i_;
+            return true;
+        }
+        return false;
+    }
+
+    void space() {
+        while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\n' || s_[i_] == '\r')) { ++i_; }
+    }
+
+    // `keys`: non-null only for the outermost object, whose member names it receives.
+    bool value(std::size_t depth, std::vector<std::string>* keys) {
+        if (i_ >= s_.size()) { return false; }
+        const char c = s_[i_];
+        if (c == '{' || c == '[') {
+            if (depth >= kMaxJsonNesting) { return false; }
+            ++i_;
+            space();
+            const char close = c == '{' ? '}' : ']';
+            if (take(close)) { return true; }
+            while (true) {
+                if (c == '{') {
+                    std::string name;
+                    if (!string(keys != nullptr ? &name : nullptr)) { return false; }
+                    if (keys != nullptr) { keys->push_back(std::move(name)); }
+                    space();
+                    if (!take(':')) { return false; }
+                    space();
+                }
+                if (!value(depth + 1, nullptr)) { return false; }
+                space();
+                if (take(',')) {
+                    space();
+                    continue;
+                }
+                return take(close);
+            }
+        }
+        if (c == '"') { return string(nullptr); }
+        if (c == 't') { return word("true"); }
+        if (c == 'f') { return word("false"); }
+        if (c == 'n') { return word("null"); }
+        return number();
+    }
+
+    bool word(std::string_view literal) {
+        if (s_.substr(i_, literal.size()) != literal) { return false; }
+        i_ += literal.size();
+        return true;
+    }
+
+    bool digits() {
+        const std::size_t from = i_;
+        while (i_ < s_.size() && s_[i_] >= '0' && s_[i_] <= '9') { ++i_; }
+        return i_ > from;
+    }
+
+    bool number() {
+        take('-');
+        if (take('0')) {
+            if (i_ < s_.size() && s_[i_] >= '0' && s_[i_] <= '9') { return false; } // a leading zero
+        } else if (!digits()) {
+            return false;
+        }
+        if (take('.') && !digits()) { return false; }
+        if (i_ < s_.size() && (s_[i_] == 'e' || s_[i_] == 'E')) {
+            ++i_;
+            if (!take('+')) { take('-'); }
+            if (!digits()) { return false; }
+        }
+        return true;
+    }
+
+    std::optional<std::uint32_t> hex4() {
+        if (s_.size() - i_ < 4) { return std::nullopt; }
+        std::uint32_t unit = 0;
+        for (int k = 0; k < 4; ++k) {
+            const char h = s_[i_++];
+            unit <<= 4;
+            if (h >= '0' && h <= '9') {
+                unit |= static_cast<std::uint32_t>(h - '0');
+            } else if (h >= 'a' && h <= 'f') {
+                unit |= static_cast<std::uint32_t>(h - 'a' + 10);
+            } else if (h >= 'A' && h <= 'F') {
+                unit |= static_cast<std::uint32_t>(h - 'A' + 10);
+            } else {
+                return std::nullopt;
+            }
+        }
+        return unit;
+    }
+
+    static void append_utf8(std::string& out, std::uint32_t cp) {
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+
+    // One UTF-8 scalar value's bytes (no overlong form, no surrogate, at most U+10FFFF).
+    bool utf8() {
+        const auto lead = static_cast<unsigned char>(s_[i_]);
+        std::size_t length = 0;
+        std::uint32_t cp   = 0;
+        if (lead >= 0xC2 && lead <= 0xDF) {
+            length = 2;
+            cp     = lead & 0x1Fu;
+        } else if (lead >= 0xE0 && lead <= 0xEF) {
+            length = 3;
+            cp     = lead & 0x0Fu;
+        } else if (lead >= 0xF0 && lead <= 0xF4) {
+            length = 4;
+            cp     = lead & 0x07u;
+        } else {
+            return false;
+        }
+        if (s_.size() - i_ < length) { return false; }
+        for (std::size_t k = 1; k < length; ++k) {
+            const auto byte = static_cast<unsigned char>(s_[i_ + k]);
+            if ((byte & 0xC0u) != 0x80u) { return false; }
+            cp = (cp << 6) | (byte & 0x3Fu);
+        }
+        if ((length == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) || (length == 4 && (cp < 0x10000 || cp > 0x10FFFF))) {
+            return false;
+        }
+        i_ += length;
+        return true;
+    }
+
+    bool string(std::string* out) {
+        if (!take('"')) { return false; }
+        while (i_ < s_.size()) {
+            const auto c = static_cast<unsigned char>(s_[i_]);
+            if (c == '"') {
+                ++i_;
+                return true;
+            }
+            if (c < 0x20) { return false; }
+            if (c == '\\') {
+                ++i_;
+                if (i_ >= s_.size()) { return false; }
+                const char e = s_[i_++];
+                std::uint32_t cp = 0;
+                switch (e) {
+                case '"': cp = '"'; break;
+                case '\\': cp = '\\'; break;
+                case '/': cp = '/'; break;
+                case 'b': cp = '\b'; break;
+                case 'f': cp = '\f'; break;
+                case 'n': cp = '\n'; break;
+                case 'r': cp = '\r'; break;
+                case 't': cp = '\t'; break;
+                case 'u': {
+                    const auto unit = hex4();
+                    if (!unit || (*unit >= 0xDC00 && *unit <= 0xDFFF)) { return false; } // a lone low surrogate
+                    cp = *unit;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (!take('\\') || !take('u')) { return false; } // a lone high surrogate
+                        const auto low = hex4();
+                        if (!low || *low < 0xDC00 || *low > 0xDFFF) { return false; }
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (*low - 0xDC00);
+                    }
+                    break;
+                }
+                default:
+                    return false;
+                }
+                if (out != nullptr) { append_utf8(*out, cp); }
+                continue;
+            }
+            if (c < 0x80) {
+                if (out != nullptr) { out->push_back(static_cast<char>(c)); }
+                ++i_;
+                continue;
+            }
+            const std::size_t from = i_;
+            if (!utf8()) { return false; }
+            if (out != nullptr) { out->append(s_.substr(from, i_ - from)); }
+        }
+        return false;
+    }
+
+    std::string_view s_;
+    std::size_t i_ = 0;
+};
+
+} // namespace
+
+bool json_object_text(std::string_view text, std::vector<std::string>* keys) {
+    if (keys != nullptr) { keys->clear(); }
+    return JsonTextScanner(text).object(keys);
 }
 
 std::size_t json_text_nesting(std::string_view text) noexcept {

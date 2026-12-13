@@ -3,6 +3,7 @@
 #include "models/output_text.h"
 #include "runtime/contract/execution.h"
 #include "text/grammar.h"
+#include "text/json_input.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 
@@ -550,8 +551,10 @@ public:
                 return true;
             } catch (const std::exception&) { return false; }
         }();
+        // The arguments are published as written, so they must be one JSON object whose escapes are scalar values
+        // (RX-51: a lone surrogate's escape, which CallJson's syntax allows, is a malformed call).
         if (!utf8 || !CallJson(body).members(name_token, args) || args.empty() || args.front() != '{' ||
-            name_token.empty()) {
+            name_token.empty() || !text::json_object_text(args)) {
             fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted);
             return;
         }

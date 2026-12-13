@@ -168,6 +168,11 @@ infernix_add_test(infernix_jinja_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_jinja.cpp"
   LIBRARIES infernix_jinja infernix::json)
 
+# One JSON object by syntax alone, numbers of any size kept (RX-51).
+infernix_add_test(infernix_json_object_text_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_json_object_text.cpp"
+  LIBRARIES infernix_grammar infernix::json)
+
 add_test(NAME infernix_cuda_stack_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_stack.py)
 set_property(TEST infernix_cuda_stack_tool_test APPEND PROPERTY LABELS cpu)

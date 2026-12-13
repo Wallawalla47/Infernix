@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace infernix::text {
 struct ParsedJsonNumbers {
@@ -37,4 +38,11 @@ ParsedJsonNumbers parse_json_numbers(std::string_view source);
 std::size_t json_text_nesting(std::string_view text) noexcept;
 std::optional<std::string> inexact_schema_number(const ParsedJsonNumbers& parsed,
                                                  const std::string& schema_pointer = {});
+
+// Whether `text` is one JSON object (whitespace around it allowed) by RFC 8259's syntax alone: numbers of any size or
+// precision (a 20-digit integer, 1e400; a DOM would round or refuse them), strings of valid UTF-8 whose escapes are
+// Unicode scalar values (a lone surrogate's escape is not), at most kMaxJsonNesting levels. `keys`, when given,
+// receives the object's member names, decoded, in order (a repeated name repeats). The check a model's tool-call
+// arguments pass before they are published as written (RX-51).
+bool json_object_text(std::string_view text, std::vector<std::string>* keys = nullptr);
 } // namespace infernix::text

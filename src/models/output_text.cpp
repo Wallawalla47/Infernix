@@ -1,5 +1,7 @@
 #include "models/output_text.h"
 
+#include "text/json_input.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -110,10 +112,13 @@ std::vector<std::string> required_properties(const nlohmann::ordered_json& schem
 
 bool omits_required(std::string_view arguments_json, std::span<const std::string> required) {
     if (required.empty()) { return false; }
-    const nlohmann::json arguments = nlohmann::json::parse(arguments_json, nullptr, false);
-    if (!arguments.is_object()) { return false; } // published arguments are always an object
-    return std::any_of(required.begin(), required.end(),
-                       [&](const std::string& name) { return !arguments.contains(name); });
+    // The decoded member names alone (RX-51): a value a DOM cannot hold (1e400, a 20-digit integer) must not hide a
+    // missing property.
+    std::vector<std::string> keys;
+    if (!text::json_object_text(arguments_json, &keys)) { return false; } // published arguments are always an object
+    return std::any_of(required.begin(), required.end(), [&](const std::string& name) {
+        return std::find(keys.begin(), keys.end(), name) == keys.end();
+    });
 }
 
 } // namespace infernix::models
