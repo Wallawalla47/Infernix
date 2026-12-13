@@ -737,8 +737,10 @@ void parse_tools(const Json& body, GenerationRequest& output) {
             if (!function.at("strict").is_boolean()) {
                 bad_request("function strict must be a boolean", prefix + ".function.strict");
             }
-            tool.strict = function.at("strict").get<bool>();
+            tool.strict       = function.at("strict").get<bool>();
+            tool.strict_given = true;
         }
+        tool.prompt_json = item.dump();
         output.tools.push_back(std::move(tool));
     }
 }

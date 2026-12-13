@@ -92,11 +92,18 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     return sampling;
 }
 
+// A tool as the chat template reads it, which is what the reference rendering gives it (MN-01): an OpenAI Chat
+// function tool is the client's own object (every member, in its order); the other protocols' tools take the reference
+// form and order, name, description and parameters, with strict and input_examples only where the client sent them.
+// (A rebuilt {name, parameters, strict} with the description last and `"strict":false` always written put a different
+// tool block in front of the model than the reference template's.)
 std::string render_tool_definition(const ToolDefinition& tool) {
-    using Json  = RequestJson;
-    Json schema = Json::parse(tool.input_schema_json);
-    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", tool.strict}};
+    using Json = RequestJson;
+    if (tool.prompt_json) { return *tool.prompt_json; }
+    Json function{{"name", tool.name}};
     if (!tool.description.empty()) { function["description"] = tool.description; }
+    function["parameters"] = Json::parse(tool.input_schema_json);
+    if (tool.strict_given) { function["strict"] = tool.strict; }
     if (tool.input_examples_json) {
         function["input_examples"] = Json::parse(*tool.input_examples_json);
     }

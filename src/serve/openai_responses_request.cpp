@@ -992,7 +992,8 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
         if (!item.at("strict").is_boolean()) {
             bad_request("function strict must be a boolean", "tools");
         }
-        parsed.definition.strict = item.at("strict").get<bool>();
+        parsed.definition.strict       = item.at("strict").get<bool>();
+        parsed.definition.strict_given = true;
     }
     if (item.contains("defer_loading") && !item.at("defer_loading").is_null()) {
         if (!item.at("defer_loading").is_boolean()) {

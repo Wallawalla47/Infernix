@@ -166,6 +166,10 @@ struct ToolDefinition {
     std::string input_schema_json;
     std::string schema_param; // Original protocol path; never included in the model prompt.
     bool strict = false;
+    bool strict_given = false; // the client sent `strict` (rendered only then)
+    // An OpenAI Chat function tool: the client's tool object as sent (every member, unknown ones included, in its
+    // order), which the prompt's tool list renders unchanged, as the reference chat template reads it (MN-01).
+    std::optional<std::string> prompt_json;
     // A deferred tool is declared for parsing and constraints but left out of the prompt's tool
     // list; the model sees its definition only where a later turn loads it (ChatTurn::loaded_tools).
     bool deferred = false;

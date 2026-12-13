@@ -898,7 +898,10 @@ explicitly disabled (top-level or `chat_template_kwargs` `enable_thinking`, or
 `reasoning_effort: "none"`) is refused with `invalid_prompt`.
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
-rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments
+rendering, including tool schemas and historical tool inputs. A Chat Completions function tool reaches the
+model's chat template exactly as the client sent it (every member, unknown ones included, in its order), as the
+reference template reads it; Responses and Messages tools reach it in the reference form, `name`, `description`
+and `parameters`, with `strict` only when the client sent it. Canonical model-origin tool arguments
 retain that member order in aggregate and streaming responses, so an unmodified replay reconstructs
 the same ordered tool call. Infernix does not canonicalize semantically equivalent JSON: if a client
 reorders members, inserts defaults, or otherwise rewrites a tool object, the changed rendered input

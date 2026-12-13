@@ -429,6 +429,22 @@ std::shared_ptr<const frontend::ToolCallOutputContract> contract(bool declared_n
         frontend::build_tool_call_output_contract(definitions, {}, false, declared_names, {}, joined), choice);
 }
 
+// MN-01: serve passes an OpenAI Chat tool through as the client sent it, so `strict` may be null or not a boolean; only
+// a boolean true makes a tool strict (a null used to throw where the value was read as a boolean).
+void client_strict_values() {
+    const auto tool = [](std::string_view name, Json strict) {
+        Json function{{"name", std::string(name)}, {"parameters", {{"type", "object"}}}};
+        if (!strict.is_discarded()) { function["strict"] = std::move(strict); }
+        return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
+    };
+    const std::vector<std::string> definitions{tool("absent", Json(Json::value_t::discarded)), tool("null", nullptr),
+                                               tool("text", "yes"), tool("off", false), tool("on", true)};
+    const auto built = frontend::build_tool_call_output_contract(definitions, {}, false, false, {}, false);
+    require(built->tools.size() == 5 && !built->tools[0].strict && !built->tools[1].strict && !built->tools[2].strict &&
+                !built->tools[3].strict && built->tools[4].strict,
+            "a client's strict value other than a boolean true made a tool strict, or failed to parse");
+}
+
 infernix::ToolChoice required_single() {
     infernix::ToolChoice choice;
     choice.mode     = infernix::ToolChoiceMode::Required;
@@ -1000,6 +1016,7 @@ void check(const Vocabulary& vocabulary, bool every_depth) {
 
 int main() {
     try {
+        client_strict_values();
         check(synthetic(), true);
         if (const std::optional<Vocabulary> vocabulary = real()) {
             check(*vocabulary, false);

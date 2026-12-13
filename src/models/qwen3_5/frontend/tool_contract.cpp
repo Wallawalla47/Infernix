@@ -498,7 +498,9 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons,
                 continue;
             if (tool.name.empty() || !names.insert(tool.name).second)
                 fail("tool names must be nonempty and unique", "/" + std::to_string(i));
-            tool.strict = function.value("strict", false);
+            // The client's own tool object reaches here (MN-01): only a boolean true makes it strict, as on Inkling.
+            const auto strict = function.find("strict");
+            tool.strict       = strict != function.end() && strict->is_boolean() && strict->get<bool>();
             if (tool.strict) {
                 if (const auto pointer =
                         text::inexact_schema_number(parsed, "/function/parameters"))

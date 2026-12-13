@@ -492,12 +492,13 @@ int test_tools() {
     body.erase("tool_choice");
     body.erase("tool_constraints");
 
-    body["tools"][0]["future_item_field"]                 = "ignored";
-    body["tools"][0]["function"]["future_function_field"] = "ignored";
-    const std::string normalized_definition = prompt(parse(body).generation).options.tool_jsons[0];
-    failures += check(normalized_definition.find("future_item_field") == std::string::npos &&
-                          normalized_definition.find("future_function_field") == std::string::npos,
-                      "unknown tool fields do not silently alter the model prompt");
+    // MN-01: the chat template reads the client's tool object as sent, as the reference rendering does: every member,
+    // unknown ones included, in its order.
+    body["tools"][0]["future_item_field"]                 = "kept";
+    body["tools"][0]["function"]["future_function_field"] = "kept";
+    const std::string passed_definition = prompt(parse(body).generation).options.tool_jsons[0];
+    failures += check(passed_definition == body["tools"][0].dump(),
+                      "an OpenAI Chat tool does not reach the chat template as the client sent it");
 
     body["tool_choice"]          = "none";
     body["parallel_tool_calls"]  = false;
@@ -680,8 +681,15 @@ int test_tools() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
         "OpenAI Chat changed tool-schema member order before PromptInput");
+    // MN-01: a function written in another member order, with a non-ASCII description and strict, reaches the
+    // template exactly as sent (no member moved, none added).
+    const Json shuffled = Json::parse(
+        R"({"model":"qwen","messages":[{"role":"user","content":"probe"}],"tools":[{"function":{"strict":true,"parameters":{"type":"object","properties":{"ort":{"type":"string"}},"required":["ort"],"additionalProperties":false},"description":"Wetter für einen Ort 🌦","name":"wetter"},"type":"function"}]})");
+    failures += check(prompt(parse(shuffled).generation).options.tool_jsons ==
+                          std::vector<std::string>{shuffled["tools"][0].dump()},
+                      "OpenAI Chat moved or added a tool member before PromptInput");
     return failures;
 }
 
