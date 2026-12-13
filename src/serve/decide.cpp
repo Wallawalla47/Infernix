@@ -540,6 +540,17 @@ double draw_probability(const infernix::ConstrainedDraw& draw, int digit) {
                : 0.0;
 }
 
+// A scalar digit's probability among the ten digits (docs/serving.md): a scalar's steps after its first also permit
+// the point and the closing brace, whose mass says whether the number continues, not which digit it is (RX-63). No
+// mass on any digit gives 0.
+double scalar_digit_probability(const infernix::ConstrainedDraw& draw, int digit) {
+    double digits = 0.0;
+    for (std::size_t slot = 0; slot < 10 && slot < draw.probabilities.size(); ++slot) {
+        digits += static_cast<double>(draw.probabilities[slot]);
+    }
+    return digits > 0.0 ? draw_probability(draw, digit) / digits : 0.0;
+}
+
 // sigma = sum((1 - p_k) * 10^place): ignis's self-declared uncertainty in units of the value. A
 // left-padded field (number) skips its padding zeros, which the model fills rather than chooses.
 std::optional<AxisReading> read_axis(const DecideSchedule& schedule, const DecideAxis& axis,
@@ -716,7 +727,7 @@ RequestJson decide_generated_answer(const DecideQuestion& question, const Decide
                     return run_error("off_schedule", "a step committed a token it does not permit");
                 }
                 text.push_back(static_cast<char>('0' + digit));
-                probabilities.push_back(draw_probability(draw, digit));
+                probabilities.push_back(scalar_digit_probability(draw, digit));
                 digits.push_back(digit_draw(digit, probabilities.back()));
             }
         }

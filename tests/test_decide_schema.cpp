@@ -287,9 +287,10 @@ std::vector<infernix::TokenId> qwen_like(std::string_view text) {
     return ids;
 }
 
-// A run whose step i drew the i-th token of `text` with the given probability of the drawn token.
+// A run whose step i drew the i-th token of `text` with the given probability of the drawn token; `normalized` puts the
+// rest of a step's mass on its first other permitted token, as a real draw's distribution sums to one.
 std::vector<infernix::ConstrainedDraw> run_of(const DecideSchedule& schedule, std::string_view text,
-                                            float probability = 0.9F) {
+                                            float probability = 0.9F, bool normalized = false) {
     const std::vector<infernix::TokenId> tokens = qwen_like(text);
     std::vector<infernix::ConstrainedDraw> run;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
@@ -300,6 +301,7 @@ std::vector<infernix::ConstrainedDraw> run_of(const DecideSchedule& schedule, st
         if (slot < static_cast<std::ptrdiff_t>(step.size())) {
             draw.probabilities[static_cast<std::size_t>(slot)] = step.size() == 1 ? 1.0F
                                                                                    : probability;
+            if (normalized && step.size() > 1) { draw.probabilities[slot == 0 ? 1 : 0] = 1.0F - probability; }
         }
         run.push_back(std::move(draw));
     }
@@ -409,7 +411,7 @@ void test_schedules_and_answers() {
           "a bare sign token, which the tokenizer never writes after a colon, is never offered");
     const auto scalar_answer = [&](std::string_view text) {
         return decide_generated_answer(generated(DecideKind::Scalar, 4), scalar,
-                                       run_of(scalar, text, 0.9F), {});
+                                       run_of(scalar, text, 0.9F, true), {});
     };
     const Json half = scalar_answer("{\"value\":3.5}");
     check(half.at("value").get<double>() == 3.5 && half.at("text") == "3.5" &&
@@ -423,6 +425,28 @@ void test_schedules_and_answers() {
           "more digits than the ceiling is its own error");
     check(scalar_answer("{\"value\":12").at("code") == "run_cut_short",
           "an unclosed run that did not spend its schedule is cut short");
+    { // RX-63: a scalar digit's probability is among the ten digits. The second step of 12 drew 2 at 0.375 beside 1 at
+      // 0.125 and the point and the brace at 0.25 each: 2 is 0.75 of the digits' mass, so the uncertainty is 0.25
+      // (the point and brace mass is whether the number continues, not which digit it is).
+        auto run = run_of(scalar, "{\"value\":12}", 1.0F, true);
+        for (std::size_t i = 0; i < run.size(); ++i) {
+            if (run[i].token != token('2')) { continue; }
+            const auto& step = scalar.constraint.steps[i];
+            const auto at    = [&](infernix::TokenId id) {
+                return static_cast<std::size_t>(std::find(step.begin(), step.end(), id) - step.begin());
+            };
+            std::fill(run[i].probabilities.begin(), run[i].probabilities.end(), 0.0F);
+            run[i].probabilities[at(token('2'))] = 0.375F;
+            run[i].probabilities[at(token('1'))] = 0.125F;
+            run[i].probabilities[at(token('.'))] = 0.25F;
+            run[i].probabilities[at(token('}'))] = 0.25F;
+        }
+        const Json twelve = decide_generated_answer(generated(DecideKind::Scalar, 4), scalar, run, {});
+        check(twelve.at("value").get<double>() == 12.0 &&
+                  near(twelve.at("digits")[1].at("probability").get<double>(), 0.75, 1e-6) &&
+                  near(twelve.at("uncertainty").get<double>(), 0.25, 1e-6),
+              "a scalar digit's probability is not conditioned on the ten digits");
+    }
 
     // A tokenizer that writes a number's digits as one token (o200k's groups; Inkling 2) never
     // writes a number one digit a step: every generated type is refused, before any prefill.

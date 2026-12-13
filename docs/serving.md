@@ -2156,7 +2156,9 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   step, verified speculatively like any other generation. Each takes `instructions` and an optional
   `digits`, and answers with the per-digit trace (`digits`: each digit and its probability among the
   ten) and an `uncertainty` in units of the value, `sum((1 - p) * 10^place)` — the model's own
-  statement of its resolution, not a bound:
+  statement of its resolution, not a bound. A scalar's steps after its first also offer the point and
+  the closing brace; a digit's probability there is its share of the ten digits' mass, so whether the
+  number continues is not counted as uncertainty about the digit:
   - `number`: a whole number in a field of `digits` digits (1-6, default 3), right-aligned and padded
     with zeros, which carry no uncertainty; answers `number`.
   - `scalar`: a number of at most `digits` digits (1-15, default 8) that may be negative or have a
