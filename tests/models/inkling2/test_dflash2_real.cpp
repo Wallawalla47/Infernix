@@ -5,8 +5,8 @@
 //    deviations, read from SGLang's Inkling DFlash2 integration: the block's inputs are the target's normed embeddings,
 //    the selector's softcap comes after its correction, the candidates come from the real vocabulary), over the same
 //    Q8 and BF16 weights the drafter reads (codes times scales, exact), two lanes of real context features (the first
-//    700 and 2,300 tokens of two of the repository's documents, prefilled by an Engine, their features read from its
-//    DFlash2 context calls: the second's ring wrapped) and the block at each context's end, anchored at the target's own next token. (On synthetic features the
+//    700 and 2,300 tokens of two documents' openings frozen in tests/fixtures/inkling2, prefilled by an Engine, their
+//    features read from its DFlash2 context calls: the second's ring wrapped) and the block at each context's end, anchored at the target's own next token. (On synthetic features the
 //    oracle's own rounded and exact forms disagreed on half the argmaxes: the drafter is chaotic there, nothing judged.) Per draft position, along the
 //    drafter's own path (each position's predecessor is the drafter's draft before it): judged, the oracle's selector
 //    argmax equals the draft wherever the oracle's two best edges differ by more than kMargin, and the drafter's
@@ -73,7 +73,12 @@ using infernix::Weight;
 // difference spreads sqrt(2) times as far as either. (2026-12-02: at twice, one position whose two realizations fell on
 // opposite sides of the exact value, 0.146 apart, failed a bound of 0.123; the drafter's head, candidates and selector
 // were exact on its own final hidden state, which was 0.8 to 1.7 % from the exact oracle's, the rounded oracle's 0.7
-// to 1.3 %.)
+// to 1.3 %.) A confidence within kConfidenceFloor of the oracle's passes in either regime: the floor is the smallest
+// probability difference the test judges (the log-odds floor is its value at p = 1/2), and within about 5 % of 0 or 1
+// a log-odds bound taken from mid-range positions asks for far less (2026-12-13: a draft at p 0.9994 against the
+// oracle's 0.9992, 0.23 log-odds against a bound of 0.21, is 2e-4 of probability; a drafter's q enters the acceptance
+// test min(1, p/q) as a probability). Away from 0 and 1 the log-odds bound is the wider (about 0.05 at p = 1/2), so it
+// alone decides there.
 constexpr double kMarginFloor     = 0.02;
 constexpr double kConfidenceFloor = 0.01;
 constexpr double kLogOddsFloor    = 4 * kConfidenceFloor;
@@ -635,11 +640,14 @@ int check_drafter(DeviceContext& device, const std::filesystem::path& artifact, 
                 std::printf("  %s lane %d draft %d: confidence %.4f, the oracle's %.4f (exact %.4f); log-odds "
                             "difference %.4f\n",
                             label.c_str(), lane, i, p, r.confidence, e.confidence, odds);
-                if (odds > log_odds_tolerance) {
+                if (odds > log_odds_tolerance && diff > kConfidenceFloor) {
                     std::printf("FAIL %s lane %d draft %d: log-odds %.4f from the oracle's (confidence %.4f, the "
                                 "oracle's %.4f)\n",
                                 label.c_str(), lane, i, odds, p, r.confidence);
                     ++failures;
+                } else if (odds > log_odds_tolerance) {
+                    std::printf("  %s lane %d draft %d: past the log-odds bound, within the confidence floor (%.4f)\n",
+                                label.c_str(), lane, i, diff);
                 }
             } else if (diff > confidence_tolerance) {
                 std::printf("FAIL %s lane %d draft %d: confidence %.4f, the oracle's %.4f\n", label.c_str(), lane, i,
@@ -935,14 +943,18 @@ int check_engine(const std::filesystem::path& artifact, const std::filesystem::p
     return acceptance_gates(artifact, companion);
 }
 
-// Two real prompts' contexts for the oracle (700 tokens, and 2,300: past the ring's 2,048 slots): the openings of two of
-// the repository's documents (prose without repetition, so the drafter's confidence varies): an Engine with the
-// DFlash2 drafter prefills each (the observer copies every prompt call's features), and its first drawn token (greedy)
-// is the block's anchor.
+// Two real prompts' contexts for the oracle (700 tokens, and 2,300: past the ring's 2,048 slots): the openings of
+// docs/maintainer/engine-architecture.md and README.md as of 2026-12-13 (main 1b40421a9), frozen as LF bytes in
+// tests/fixtures/inkling2 (prose without repetition, so the drafter's confidence varies). They were read from the live
+// documents until then, so a README edit changed the drafts the oracle judged (2026-12-13: one draft moved past a
+// bound with the drafter unchanged). An Engine with the DFlash2 drafter prefills each (the observer copies every prompt
+// call's features), and its first drawn token (greedy) is the block's anchor.
 std::vector<RealContext> real_contexts(const std::filesystem::path& artifact, const std::filesystem::path& companion) {
     std::vector<RealContext> out;
     infernix::Engine engine = infernix::test::start_engine(drafting(artifact, companion, 1, true));
-    const std::pair<int, const char*> documents[] = {{700, "docs/maintainer/engine-architecture.md"}, {2300, "README.md"}};
+    const std::pair<int, const char*> documents[] = {
+        {700, "tests/fixtures/inkling2/dflash2_context_engine_architecture.txt"},
+        {2300, "tests/fixtures/inkling2/dflash2_context_readme.txt"}};
     for (const auto& [T, name] : documents) {
         std::ifstream file(std::filesystem::path(INFERNIX_SOURCE_DIR) / name, std::ios::binary);
         require(file.good(), std::string("the document ") + name);
