@@ -340,7 +340,13 @@ template ([constrained decoding](constrained-decoding.md), `ReasoningFormat`, `c
 and logits keep their bits, but on that model the tokens of a request with a constraint (a tool grammar or
 an output constraint after thinking) and of a request whose thinking budget closes its thinking (the
 control now ends with the bare `</think>`) change; Qwen3.5, Qwen3.6, Qwen3.8 and Qwen3.8-Flash-Next
-artifacts, whose templates keep Qwen3.5's framing, keep theirs. The prefix cache's
+artifacts, whose templates keep Qwen3.5's framing, keep theirs. **A sampling fix, 2026-12-13 (RX-09, under
+the owner's rule of 2026-12-08 that a fix may change bits):** at a positive temperature so low that the top
+candidate's logit over it overflows (1.2e-38 and below for a logit of 16), the capped support's weights were NaN and
+every draw went to the first support entry (the last under the default route's CDF draw); they now come from the differences, so tied best tokens share the draws
+again. Only such temperatures change; at every temperature where that quotient is finite the arithmetic and the bits
+are unchanged. The whole-vocabulary draw (`full_vocabulary`, Inkling 2's unlimited requests) still breaks such ties
+to the lower id below about 1e-7: its fix is the owner's call. The prefix cache's
 file records the route, so a lossless Engine never resumes another route's state.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more

@@ -334,11 +334,22 @@ __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, flo
             prob[0]     = 1.0f;
             *n_support  = 1;
         } else {
+            // The support's weights exp(v_j / T - v_0 / T). At a temperature so low that v_0 / T is not finite (or 1 / T
+            // overflows), the scaled terms are infinite and their difference NaN: the weights are then taken from the
+            // differences, exp((v_j - v_0) / T), where an exact tie weighs 1 at any positive T and every other entry 0
+            // once its quotient overflows (RX-09, 2026-12-13). A finite v_0 / T keeps the scaled arithmetic and its bits.
+            // The quotient is (v_j - v_0) s times 1 / (T s), one reciprocal outside the loop (a division in it calls the
+            // division's slow path and spills): s = 1 where 1 / T is finite, there every nonzero difference is at least
+            // 2^-24 |v_0| > 2^-24 T FLT_MAX and weighs 0 either way; s = 2^24 where 1 / T overflows (T s is normal).
             const float inv_temp = 1.0f / cfg.temperature;
             const float m        = cand_val[0] * inv_temp;
+            const bool centred   = !isfinite(m);
+            const float scale    = isfinite(inv_temp) ? 1.0f : 0x1p24f;
+            const float inv_diff = centred && !isfinite(inv_temp) ? 1.0f / (cfg.temperature * scale) : inv_temp;
             float sum            = 0.0f;
             for (int j = 0; j < n; ++j) {
-                const float e = __expf(cand_val[j] * inv_temp - m);
+                const float e = centred ? __expf((cand_val[j] - cand_val[0]) * scale * inv_diff)
+                                        : __expf(cand_val[j] * inv_temp - m);
                 prob[j]       = e;
                 sum += e;
             }

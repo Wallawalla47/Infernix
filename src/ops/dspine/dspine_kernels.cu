@@ -333,8 +333,13 @@ __global__ void path_walk_kernel(DSpinePathArgs a) {
         } else {
             const float temperature = config.temperature;
             const float logit_max   = maximum / scale / temperature;
-            const float weight =
-                slot && edge > -CUDART_INF_F ? expf(edge / scale / temperature - logit_max) : 0.0F;
+            // A scaled maximum that is not finite (a temperature so low that the quotient overflows) takes the weights
+            // from the differences, an exact tie weighing 1, as sampling_normalize_support does (RX-09, 2026-12-13);
+            // a finite one keeps this arithmetic and its bits.
+            const bool centred = !isfinite(logit_max);
+            const float weight = !(slot && edge > -CUDART_INF_F) ? 0.0F
+                                 : centred ? expf((edge - maximum) / scale / temperature)
+                                           : expf(edge / scale / temperature - logit_max);
             const float p = weight / warp_sum(weight);
             // Rank by p, the lower slot first on a tie; the mass ranked before.
             int rank       = 0;

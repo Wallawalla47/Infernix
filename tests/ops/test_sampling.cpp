@@ -638,6 +638,40 @@ int tied_boundary_distribution_contract() {
     return failures;
 }
 
+// RX-09: at a positive temperature so low that the top logit over it overflows (1.2e-38, and the smallest subnormal),
+// two tied best tokens still share the draws and nothing is flagged non-finite, on the CDF and the Gumbel routes of the
+// capped support. The scaled normalizer made every weight NaN there: the CDF fell to the last retained token (id 3)
+// and Gumbel-max to the first.
+int low_temperature_tie_contract() {
+    int failures = 0;
+    std::vector<float> column(24, -8.0f);
+    column[1] = column[2] = 16.0f;
+    column[3]             = 8.0f;
+    for (const float temperature : {1.2e-38f, std::numeric_limits<float>::denorm_min()}) {
+        for (const bool gumbel : {false, true}) {
+            GuardedDeviceBuffer flag(sizeof(std::int32_t));
+            const int zero = 0;
+            flag.copy_from_host(&zero, sizeof(zero));
+            ops::SamplingConfig config;
+            config.temperature = temperature;
+            config.top_k       = 3;
+            config.top_p       = 1.0f;
+            config.gumbel_max  = gumbel;
+            config.seed        = 20261213;
+            config.nonfinite   = static_cast<std::int32_t*>(flag.data());
+            const Distribution oracle = distribution_oracle(column, static_cast<int>(column.size()), config);
+            const std::string label   = std::string("low temperature tie, ") + (gumbel ? "Gumbel" : "CDF") +
+                                      (temperature < 1e-40f ? ", subnormal T" : ", T 1.2e-38");
+            const RunResult r = run_repeated(column, static_cast<int>(column.size()), 4096, 8, config, 700,
+                                              ops::kSamplePurposeDecode);
+            failures += r.integrity_failures + verify_distribution(label.c_str(), r.tokens, oracle);
+            failures += verify_exact((label + ": no flag").c_str(), from_device<int>(flag.data(), 1),
+                                     std::vector<int>{0});
+        }
+    }
+    return failures;
+}
+
 int real_shape_distribution_contract() {
     constexpr int physical_rows = 248320;
     constexpr int token_domain  = 248077;
@@ -1236,6 +1270,7 @@ INFERNIX_OP_TEST(sampling) {
     failures += filtered_distribution_contract();
     failures += capped_distribution_contract();
     failures += tied_boundary_distribution_contract();
+    failures += low_temperature_tie_contract();
     failures += real_shape_distribution_contract();
     failures += fp32_greedy_contract();
     failures += fp32_distribution_contract();
