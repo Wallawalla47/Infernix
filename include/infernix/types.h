@@ -980,6 +980,14 @@ struct EngineOptions {
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.
     bool embedding_host                = false;
+    // The 2-bit head screens (--no-head-screens: false). With them a head ranks or scores the vocabulary from a 2-bit
+    // copy and computes only the near-best rows exactly: the Qwen3.8-27B drafter's screened full head (FP8, NVFP4 and
+    // row-split Q8 heads under DFlash2 and DSpine, fitted at load), Qwen4's MTP proposal-head screen and its LM head's
+    // (the screened-lm-head fast path, artifacts converted with --screen-heads). False: every head is computed whole.
+    // A drafter's screen never changes the output (verification decides), only its speed; without the LM head's
+    // screen the default route does not select screened-lm-head, and asking for it (--fast-path) is refused.
+    // Inkling 2 has no head screens and refuses false.
+    bool head_screens                  = true;
     // Run every fast path qualified for this configuration (model geometry, activation precision
     // and KV format): routes whose arithmetic differs from the reproducible route but whose measured cost
     // stays within Infernix's numerical acceptance policy (docs/maintainer/model-quality.md

@@ -195,6 +195,7 @@ export const KNOWN_SWITCHES: ReadonlySet<string> = new Set([
   "--embedding-host",
   "--lm-head-draft",
   "--no-lm-head-draft",
+  "--no-head-screens",
   "--no-thinking-answer-room",
   "--vision",
   "--no-cuda-graph",

@@ -59,6 +59,9 @@ constexpr std::array kRules = {
     // Numerics and routes.
     Rule{"--rope-yarn-factor", kQwen},      // Inkling has no RoPE and refuses it
     Rule{"--logits-dtype", kQwen | kInkling},
+    // The 2-bit head screens: the 27B drafter's (Qwen35Dense) and Qwen4's (FlashNext); the Qwen3.5 MoE heads (2,048 and
+    // 3,072 wide) have none, and Inkling 2 refuses the option.
+    Rule{"--no-head-screens", kDense | kFlash},
     Rule{"--fast-path", kQwen},             // Inkling registers no selectable fast path
     Rule{"--no-fast-path", kQwen},
     Rule{"--no-cuda-graph", kQwen35 | kInkling}, // Flash-Next does not read it

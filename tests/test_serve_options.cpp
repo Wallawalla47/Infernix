@@ -788,6 +788,9 @@ int main() {
                               parse({"infernix-serve", "model.ninfer", "--no-lm-head-draft"}).speculative.proposal_head ==
                                   infernix::ProposalHead::Full,
                           "the server's drafting head is not automatic by default, or --no-lm-head-draft was ignored");
+        failures += check(parse({"infernix-serve", "model.ninfer"}).head_screens &&
+                              !parse({"infernix-serve", "model.ninfer", "--no-head-screens"}).head_screens,
+                          "the head screens are not on by default, or --no-head-screens was ignored");
         // The default: a --draft-model alone makes auto take it; --spec off decodes plain; one drafter's fixed
         // length still needs its --spec.
         const ServeOptions companion = parse({"infernix-serve", "model.ninfer", "--draft-model", "drafter.infernix"});

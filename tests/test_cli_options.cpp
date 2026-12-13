@@ -135,6 +135,9 @@ int run_tests() {
                           parse({"infernix", "model.ninfer", "--prompt", "hello", "--no-lm-head-draft"})
                                   .speculative.proposal_head == infernix::ProposalHead::Full,
                       "the CLI's drafting head is not automatic by default, or a head flag was ignored");
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello"}).head_screens &&
+                          !parse({"infernix", "model.ninfer", "--prompt", "hello", "--no-head-screens"}).head_screens,
+                      "the CLI's head screens are not on by default, or --no-head-screens was ignored");
     const auto off = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "off"});
     failures += check(!off.speculative.backend_auto && !off.speculative.draft_tokens_auto &&
                           off.speculative.backend == infernix::SpeculativeBackend::None,

@@ -466,7 +466,7 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
             head.k == ops::kScreenedTopkHidden && head.n % 16 == 0;
         // A DSpine drafter ranks the same full head's top sixteen.
         if (model.config().draft && (model.config().draft->dflash2 || model.config().draft->dspine) &&
-            options.proposal_head == ProposalHead::Full && !options.lossless && screened_head) {
+            options.proposal_head == ProposalHead::Full && !options.lossless && options.head_screens && screened_head) {
             if (model.weights_resident()) {
                 draft_screen      = DeviceBuffer(ops::screened_head_wide_screen_bytes(head.n));
                 draft_head_screen = ops::screened_head_wide_screen(draft_screen.p, head.n);

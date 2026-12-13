@@ -70,6 +70,9 @@ struct LoadOptions {
     bool proposal_head_screen = false;
     bool lm_head_screen       = false;
     bool screened_lm_head     = false;
+    // EngineOptions::head_screens: false binds and fits no head screen (Qwen4's above, and the Qwen3.5 drafter's
+    // screened full head).
+    bool head_screens = true;
     // Qwen3.5 and Inkling 2 (EngineOptions::embedding_host): the token embedding stays in pinned host memory,
     // gathered zero-copy, as an artifact with offloaded experts already keeps it.
     bool embedding_host = false;
@@ -183,12 +186,13 @@ struct LoadOptions {
             .proposal_head_screen     = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation &&
                                     options.speculative.backend == SpeculativeBackend::Mtp &&
-                                    options.speculative.proposal_head == ProposalHead::Optimized,
+                                    options.speculative.proposal_head == ProposalHead::Optimized && options.head_screens,
             .lm_head_screen           = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation && options.fast_paths &&
-                                    !options.lossless,
+                                    !options.lossless && options.head_screens,
             .screened_lm_head         = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                                   FastPath::ScreenedLmHead) != options.fast_path_candidates.end(),
+            .head_screens             = options.head_screens,
             .embedding_host           = options.embedding_host,
             // The pool follows every request's drafts, so drafts depend on the other requests; outputs do not where
             // verification decides alone (the fast route, and the reproducible route, whose verification is

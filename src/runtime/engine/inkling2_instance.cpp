@@ -404,6 +404,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                                 (packed ? "; a request with a row that has no packed form fails" : ""));
         }
     }
+    refuse(!options.head_screens, "--no-head-screens does not apply: Inkling 2 has no head screens (its DSpark and "
+                                  "DFlash2 shortlist is --lm-head-draft)");
     refuse(options.rope_yarn_factor != 1.0F, "--rope-yarn does not apply: the model has no RoPE (its relative attention "
                                              "and log-scaled scores reach 1,048,576 positions natively)");
     if (options.embedding_host) {

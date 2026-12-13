@@ -95,6 +95,7 @@ struct ServeOptions {
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
     bool embedding_host            = false; // EngineOptions::embedding_host
+    bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::uint32_t max_concurrency      = 1;
     // --decision-lanes: lanes beside max_concurrency that only /v1/decide questions take
     // (EngineOptions::decision_lanes; the Engine runs max_concurrency + decision_lanes lanes).

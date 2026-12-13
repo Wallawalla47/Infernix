@@ -289,6 +289,7 @@ int main(int argc, char** argv) {
         engine_options.a8_activations        = options.a8_activations;
         engine_options.q8_weights            = options.q8_weights;
         engine_options.embedding_host        = options.embedding_host;
+        engine_options.head_screens          = options.head_screens;
         engine_options.context_cache.enabled            = false;
         engine_options.context_cache.host_capacity_bytes = 0;
         engine_options.speculative                       = options.speculative;

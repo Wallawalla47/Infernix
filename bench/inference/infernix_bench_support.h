@@ -78,6 +78,7 @@ struct BenchOptions {
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
     bool embedding_host            = false; // EngineOptions::embedding_host
+    bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::string corpus_path{kDefaultCorpusPath};
     // Prompts start this many tokens into the corpus (wrapping), so A/B blocks can vary them.
     std::size_t corpus_offset = 0;

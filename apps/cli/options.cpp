@@ -130,6 +130,7 @@ constexpr std::array kCliOptions{
     CliOption{"--ngram-tree-nodes"},
     CliOption{"--lm-head-draft", false},
     CliOption{"--no-lm-head-draft", false},
+    CliOption{"--no-head-screens", false},
     CliOption{"--raw-output", false},
     CliOption{"--print-token-ids", false},
     CliOption{"--log-colours"},
@@ -215,6 +216,7 @@ std::string usage_text(const char* argv0) {
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a16-activations]\n"
            "       [--a8-activations] [--q8-weights]\n"
            "       [--embedding-host]\n"
+           "       [--no-head-screens]\n"
            "       [--ram-free-mib N] [--expert-ram-mib N|auto] [--expert-ram-layout exclusive|full]\n"
            "       [--expert-pin-mib N|auto] [--expert-csf]\n"
            "       [--grammar-file FILE | --json-object | --json-schema-file FILE |\n"
@@ -466,6 +468,9 @@ std::string usage_text(const char* argv0) {
            "  --lm-head-draft          draft from the artifact's proposal head\n"
            "  --no-lm-head-draft       draft from the full head (screened where it is); neither\n"
            "                           flag: the head measured fastest for the artifact's drafter\n"
+           "  --no-head-screens        compute every head whole: no 2-bit head screen (the\n"
+           "                           Qwen3.8-27B drafter's full head, Qwen4's MTP proposal head\n"
+           "                           and LM head; screened-lm-head is then not run)\n"
            "  --spec-min-p P           mtp (on Qwen3.8-Flash-Next with a fixed --draft-tokens N\n"
            "                           only), Qwen3.8-Flash-Next dflash2: one-request rounds\n"
            "                           verify drafts only up to the first below probability P,\n"
@@ -691,6 +696,8 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft") {
             options.speculative.proposal_head =
                 arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
+        } else if (arg == "--no-head-screens") {
+            options.head_screens = false;
         } else if (arg == "--raw-output") {
             options.raw_output = true;
         } else if (arg == "--print-token-ids") {

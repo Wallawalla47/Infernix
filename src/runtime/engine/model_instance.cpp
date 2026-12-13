@@ -775,10 +775,24 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         if (options.purpose == EnginePurpose::Generation && backend != SpeculativeBackend::None) {
             const bool screened = !optimized && heads.screened_target && backend == SpeculativeBackend::DFlash2;
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "drafting head: %s",
-                               optimized  ? "the proposal head (--lm-head-draft), measured fastest for this drafter"
-                               : screened ? "the screened full head, measured fastest for this drafter"
+                               optimized ? "the proposal head (--lm-head-draft), measured fastest for this drafter"
+                               : screened && options.head_screens
+                                   ? "the screened full head, measured fastest for this drafter"
+                               : screened ? "the full head, measured fastest for this drafter (its screen off: "
+                                            "--no-head-screens)"
                                           : "the full head");
         }
+    }
+    // --no-head-screens binds no LM head screen, which a screened-lm-head candidate needs.
+    if (!options.head_screens) {
+        if (std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
+                      FastPath::ScreenedLmHead) != options.fast_path_candidates.end()) {
+            throw std::invalid_argument("--fast-path screened-lm-head needs the LM head's screen, which "
+                                        "--no-head-screens leaves unbound");
+        }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "--no-head-screens: every head is computed whole (no 2-bit screen; screened-lm-head is not "
+                           "selected)");
     }
     // The automatic copy window is measured on the Qwen3.5 family's drafters only.
     if (options.speculative.ngram_draft_tokens_auto && qwen4) {

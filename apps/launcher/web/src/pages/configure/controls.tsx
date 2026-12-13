@@ -25,6 +25,8 @@ interface Base {
   usage?: string;
   /** A less common option: listed under the section's "More options" (open while one is set). */
   more?: boolean;
+  /** A switch's opposites: turning it on clears them (two flags that force opposite choices). */
+  excludes?: string[];
 }
 
 export type Control =
@@ -220,7 +222,18 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       return (
         <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} form={form}>
           <div className="flex sm:justify-end">
-            <Switch checked={current !== undefined} onCheckedChange={(checked) => set(checked)} aria-label={control.label} />
+            <Switch
+              checked={current !== undefined}
+              onCheckedChange={(checked) =>
+                setArgs(
+                  (checked ? (control.excludes ?? []) : []).reduce(
+                    (next, other) => setFlag(next, other, null, takesValue),
+                    setFlag(args, control.flag, checked, takesValue),
+                  ),
+                )
+              }
+              aria-label={control.label}
+            />
           </div>
         </Row>
       );

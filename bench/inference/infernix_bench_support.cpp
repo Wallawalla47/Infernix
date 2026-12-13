@@ -600,6 +600,8 @@ std::string usage_text(std::string_view program) {
            "speculative backend\n"
         << "  --no-lm-head-draft          draft from the full head (screened where it is); neither "
            "flag: the head measured fastest for the artifact's drafter\n"
+        << "  --no-head-screens           compute every head whole (no 2-bit head screen; screened-lm-head is not "
+           "run)\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
@@ -845,6 +847,8 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--ngram-tree-nodes") {
             options.speculative.ngram_tree_nodes =
                 parse_u32(value("--ngram-tree-nodes"), "ngram-tree-nodes", true);
+        } else if (arg == "--no-head-screens") {
+            options.head_screens = false;
         } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft") {
             options.speculative.proposal_head =
                 arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
