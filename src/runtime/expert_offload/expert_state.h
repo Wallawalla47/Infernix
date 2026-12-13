@@ -13,6 +13,7 @@
 #include <string>
 #include <cstdint>
 #include <string_view>
+#include <vector>
 
 namespace infernix::runtime::expert_offload::expert_cache {
 
@@ -50,5 +51,12 @@ struct WarmStartSeed {
 // else none.
 [[nodiscard]] WarmStartSeed choose_warm_start(const std::filesystem::path& path, std::string_view identity,
                                               std::uint32_t keys, bool seed, const SavedState* calibrated);
+
+// A warm start that fills an SSD tier's RAM along `fill_order` (which begins with the seed's own ranking) seeds the
+// frames along it too: a ranking shorter than the order (saved by a session with fewer frames, or with the full RAM
+// layout, whose warm start seeds half the frames) continues with the order's next keys, so the frames and RAM
+// together hold the experts the tier sized RAM for (RX-46: a 512-key saved ranking left 1,024 of the 122B's keys
+// outside RAM and VRAM on the exclusive layout). Both offloaded families' warm starts apply it.
+void continue_ranking(SavedState& seed, const std::vector<std::uint32_t>& fill_order);
 
 } // namespace infernix::runtime::expert_offload::expert_cache

@@ -10,12 +10,9 @@ void ProgramImpl::warm_start_experts() {
     TierFill fill;
     if (tier_) {
         fill = prefill_tier(state, source);
-        // The frames seed along the whole fill order, which starts with the saved ranking: when that ranking
-        // holds fewer experts than the frames' share (a session of the full layout, whose warm start seeds half
-        // the frames), the next keys of the order take the rest, so the frames and RAM together hold every expert
-        // as the exclusive layout sizes RAM for (2026-10-27: Dense8 seeded 5,188 of its 6,306 and left 796 experts
-        // on the SSD).
-        if (load.state && load.state->ranked.size() < fill.order.size()) { load.state->ranked = fill.order; }
+        // The frames seed along the whole fill order (expert_cache::continue_ranking; 2026-10-27: Dense8 seeded
+        // 5,188 of its 6,306 and left 796 experts on the SSD without it).
+        if (load.state) { expert_cache::continue_ranking(*load.state, fill.order); }
     }
     const std::uint32_t seeded = warm_start_frames(load, source);
     if (tier_) { finish_tier_fill(fill, seeded); }

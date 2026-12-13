@@ -1258,8 +1258,9 @@ void ExpertOffload::warm_start(cudaStream_t compute) {
             diagnostic("expert cache: no saved state used: " + choice.message, DiagnosticLevel::Debug);
         }
     }
-    const Seed seed                       = choice.source;
-    const expert_cache::SavedState* state = choice.state ? &*choice.state : nullptr;
+    const Seed seed                 = choice.source;
+    expert_cache::SavedState* state = choice.state ? &*choice.state : nullptr;
+    const std::size_t saved_ranked  = state != nullptr ? state->ranked.size() : 0;
     // The tier's first RAM pass.
     std::vector<std::uint32_t> order;
     std::uint32_t filled = 0;
@@ -1271,6 +1272,9 @@ void ExpertOffload::warm_start(cudaStream_t compute) {
                                            options_.expert_seed ? setup_.calibrated_state : nullptr);
         if (state != nullptr && state->counts.size() == keys) { tier_->controller().seed_uses(state->counts, kSeedCountCap); }
         filled       = tier_->prefill(order);
+        // The frames seed along the fill order too (expert_cache::continue_ranking): a saved ranking shorter than
+        // the frames' seed budget no longer leaves the exclusive layout's experts on the SSD (RX-46).
+        if (state != nullptr) { expert_cache::continue_ranking(*state, order); }
         tier_seconds = std::chrono::duration<double>(Clock::now() - began).count();
     }
     // The frames.
@@ -1293,7 +1297,12 @@ void ExpertOffload::warm_start(cudaStream_t compute) {
             const double seconds = std::chrono::duration<double>(Clock::now() - began).count();
             const double gib = static_cast<double>(seeded) * static_cast<double>(residency_->frame_bytes()) / (1ULL << 30);
             char line[256];
-            if (seed == Seed::Saved) {
+            if (seed == Seed::Saved && seeded > saved_ranked) {
+                std::snprintf(line, sizeof(line),
+                              "expert cache: restored the %zu experts the last session ranked and %zu more along the "
+                              "fill order (%.1f GiB in %.2f s)",
+                              saved_ranked, static_cast<std::size_t>(seeded) - saved_ranked, gib, seconds);
+            } else if (seed == Seed::Saved) {
                 std::snprintf(line, sizeof(line),
                               "expert cache: restored the %u most-used experts from the last session (%.1f GiB in %.2f s)",
                               seeded, gib, seconds);

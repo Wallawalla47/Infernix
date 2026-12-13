@@ -137,6 +137,10 @@ SavedState calibrated_order_state(std::uint32_t layers, std::uint32_t experts,
     return out;
 }
 
+void continue_ranking(SavedState& seed, const std::vector<std::uint32_t>& fill_order) {
+    if (seed.ranked.size() < fill_order.size()) { seed.ranked = fill_order; }
+}
+
 WarmStartSeed choose_warm_start(const std::filesystem::path& path, std::string_view identity, std::uint32_t keys,
                                 bool seed, const SavedState* calibrated) {
     WarmStartSeed out;

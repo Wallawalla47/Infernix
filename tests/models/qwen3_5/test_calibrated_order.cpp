@@ -173,7 +173,29 @@ void test_precedence() {
 
 } // namespace
 
+// RX-46: a saved ranking shorter than the tier's fill order continues along it (the frames then seed their whole
+// budget, saved keys first); a full ranking (the calibrated order's) and an empty order leave it as it is.
+void test_continue_ranking() {
+    std::vector<std::uint32_t> order(48 * 256);
+    for (std::uint32_t i = 0; i < order.size(); ++i) { order[i] = (i * 7919u) % static_cast<std::uint32_t>(order.size()); }
+    SavedState saved;
+    saved.ranked.assign(order.begin(), order.begin() + 512);
+    saved.counts.assign(order.size(), 1);
+    continue_ranking(saved, order);
+    check(saved.ranked == order, "a 512-key saved ranking did not continue along the fill order");
+    SavedState full;
+    full.ranked.assign(order.rbegin(), order.rend());
+    const std::vector<std::uint32_t> kept = full.ranked;
+    continue_ranking(full, order);
+    check(full.ranked == kept, "a full ranking was replaced");
+    SavedState short_kept;
+    short_kept.ranked.assign(order.begin(), order.begin() + 8);
+    continue_ranking(short_kept, {});
+    check(short_kept.ranked.size() == 8, "an empty fill order changed the ranking");
+}
+
 int main() {
+    test_continue_ranking();
     test_shape_guard();
     test_conversion();
     test_built_in_table();
