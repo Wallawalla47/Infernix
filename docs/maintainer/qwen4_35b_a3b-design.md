@@ -1475,7 +1475,9 @@ and battery.
     same with the rounds kept from drafting (924-940) and with the rows shapes left out of the startup capture (84 ->
     59 graphs: 922-923), all with plain decoding's tokens on 16 of 16 segments: within the spread. A temporary switch
     lifting the resident cap to 8 rows (BQ-01's ceiling) gave at six lanes +12.0 / +8.6 % (Dense8) and at eight -0.9 /
-    -1.2 % (Dense8) and +5.2 / +2.8 % (bit-exact), greedy / sampled; it is BQ-01's to land. Greedy tokens against MTP
+    -1.2 % (Dense8) and +5.2 / +2.8 % (bit-exact), greedy / sampled. BQ-01 (`91151d175`, 2026-12-08) landed rounds of
+    five and six rows for DFlash2 with `--draft-tokens auto` (`kRowsResidentMaxRows`; seven and eight rows lost on Dense8,
+    0.977 and 0.938, and decode plain); `mtp-rows` keeps its rounds within 8 columns. Greedy tokens against MTP
     auto (16 segments): Dense8 14 / 14 / 15 equal at C = 2 / 3 / 4, bit-exact 12 / 15 at C = 2 / 4, first apart
     between the 11th and 175th token; MTP auto's own two runs parted on one segment at C = 2, and DFlash2 parted from
     MTP auto at C = 4 on the same segment and token as `mtp-rows`. Qwen3.8-Flash-Next (QAD Dense8, its n-gram table):
@@ -1496,8 +1498,8 @@ and battery.
     faster sampled at one lane on the NVFP4 artifacts (3 % slower on FP8) and 1.5-2.3 times as fast on the CLI's chat
     prompts at one lane (chat prompts at C >= 2 not measured); the cells left are within 2 %. The owner kept one
     drafter on general experience rather than give MTP a lane-count range of its own at C = 3-4.
-  - **Still owed:** the served corpus (B3); C = 5-8 once rounds of five to eight rows draft at resident experts
-    (BQ-01).
+  - **Still owed:** the served corpus (B3); the drafters at C = 5-8, now that DFlash2 drafts rounds of five and six
+    rows at resident experts (BQ-01) and `mtp-rows` does not.
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range
     gets its own.
   - **Lengths and companions.** `--draft-tokens auto`, the n-gram copy setting and the head choice come from the same
