@@ -189,8 +189,10 @@ How it is computed:
   keep that composed), `out_proj` and `o_proj`, the shared expert's gate and up, and its down. The attention input
   (a BF16 parent on the 16-bit class), the control rows, the down below 2,048 columns, the one-limb prompt route
   (`--a8-activations`, Dense8's default since 2026-12-12, and `--expert-a4-activations`) and the FP8 and NVFP4
-  artifacts add the term after the projection (`lora_term_add`). An adapter's prompt cost on Dense8's 8-bit default
-  has not been measured.
+  artifacts add the term after the projection (`lora_term_add`). With an adapter, Dense8's 8-bit default still
+  prefills faster than its 16-bit prompts (`--a16-activations`): Qwen4-35B-A3B Dense8, a rank-16 adapter on 360
+  modules in all 40 layers, 2,048-token prompts, 23,252 -> 28,390 tok/s (+22.1 %, halves +22.6 / +21.6 %; A B B A,
+  RTX 5090, 2026-12-13).
 - The projections are the kernels the model runs without an adapter. Where a fused producer would skip the BF16
   output a prompt call's term adds to and does not take the term itself, an adapted site runs composed instead: the
   Gated DeltaNet input's fused projection and convolution in decode (`gdn-conv-fused`) and on the one-limb prompt
