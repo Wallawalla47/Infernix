@@ -108,7 +108,7 @@ infernix::EngineOptions engine_options(const std::filesystem::path& artifact, st
     if (std::getenv("INFERNIX_INKLING2_NO_PREFIX_CACHE") != nullptr) { options.context_cache.enabled = false; }
     options.prefill_chunk        = chunk;
     options.use_cuda_graph       = graphs;
-    // The drafters read the whole head unless a case names the shortlist (--lm-head-draft): the Engine's default would
+    // The drafters read the whole head unless a case names the shortlist (--lm-head-draft): DSpark's default would
     // take it wherever the artifact holds its ranking, leaving the whole head untested.
     options.speculative.proposal_head = infernix::ProposalHead::Full;
     // Every diagnostic, Debug included (a failed request's cause is one).

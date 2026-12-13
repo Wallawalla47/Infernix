@@ -755,6 +755,7 @@ int main() {
         };
         const ArtifactHeads proposal{.proposal = true, .proposal_indexed = true};
         const ArtifactHeads screened{.proposal = true, .proposal_indexed = true, .screened_target = true};
+        const ArtifactHeads flash_next{.proposal = true, .proposal_indexed = true, .flash_next = true};
         failures += check(EngineOptions{}.speculative.proposal_head == ProposalHead::Auto,
                           "the drafting head is not chosen automatically by default");
         failures += check(head(SpeculativeBackend::DFlash2, Architecture::Qwen3_5, false, screened) == ProposalHead::Full &&
@@ -774,6 +775,11 @@ int main() {
                               head(SpeculativeBackend::DFlash2, Architecture::Qwen4, false,
                                    ArtifactHeads{.proposal = true}) == ProposalHead::Full,
                           "Qwen4: the indexed proposal head under MTP and DFlash2");
+        failures += check(head(SpeculativeBackend::DFlash2, Architecture::Qwen4, false, flash_next) == ProposalHead::Full &&
+                              head(SpeculativeBackend::Mtp, Architecture::Qwen4, false, flash_next) ==
+                                  ProposalHead::Optimized,
+                          "Qwen4 with offloaded experts (Flash-Next): the full head under DFlash2, the proposal head "
+                          "under MTP");
         failures += check(head(SpeculativeBackend::DFlash2, Architecture::Qwen3_5, false, {}) == ProposalHead::Full &&
                               head(SpeculativeBackend::None, Architecture::Qwen3_5, false, proposal) ==
                                   ProposalHead::Full &&

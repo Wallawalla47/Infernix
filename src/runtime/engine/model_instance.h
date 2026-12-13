@@ -30,6 +30,7 @@ struct ArtifactHeads {
     bool proposal         = false; // a proposal head (tools.convert --proposal)
     bool proposal_indexed = false; // ... over the most frequent tokens' indices (Qwen4's --lm-head-draft needs it)
     bool screened_target  = false; // a 5,120-wide FP8 or NVFP4 output head, which DFlash2 screens (RV-41)
+    bool flash_next       = false; // a Qwen4ExpForCausalLM artifact (Qwen3.8-Flash-Next: routed experts offloaded)
 };
 [[nodiscard]] ArtifactHeads artifact_heads(const artifact::Reader& reader);
 

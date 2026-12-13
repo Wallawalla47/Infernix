@@ -554,6 +554,10 @@ ArtifactHeads artifact_heads(const artifact::Reader& reader) {
     if (text == directory.components.end()) { return heads; }
     heads.proposal         = text->second.proposal.has_value() && text->second.proposal->rows > 0;
     heads.proposal_indexed = heads.proposal && text->second.proposal->indexed;
+    if (const auto names = text->second.config.find("architectures");
+        names != text->second.config.end() && names->is_array()) {
+        for (const auto& name : *names) { heads.flash_next = heads.flash_next || name == "Qwen4ExpForCausalLM"; }
+    }
     const auto head        = directory.bindings.find("text/output_head");
     if (head != directory.bindings.end() && head->second.parts.size() == 1 &&
         text->second.config.value("hidden_size", std::uint64_t{0}) == static_cast<std::uint64_t>(ops::kScreenedTopkHidden)) {
@@ -753,14 +757,18 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // ProposalHead::Auto: the head measured fastest for the drafter this start runs. The proposal head where the
     // artifact carries one (Qwen4 needs its indexed form), except under DSpine, which drafts from the full head; under
     // DFlash2 on a 5,120-wide FP8 or NVFP4 head, whose screen decoded 1.7-1.8 % faster than the proposal head over code
-    // and sampled docs at one to eight requests (Qwen3.8-27B NVFP4 and NVFP4-QAD, docs/maintainer/dflash.md); and on
+    // and sampled docs at one to eight requests (Qwen3.8-27B NVFP4 and NVFP4-QAD, docs/maintainer/dflash.md); under
+    // DFlash2 on Qwen3.8-Flash-Next (Dense8, offloaded experts: the proposal head decoded 0.8 % slower over three chat
+    // prompts, 2026-12-13, where Qwen4-35B-A3B's resident experts gained 3.0 % from it); and on
     // the offloaded-expert Qwen3.5 artifacts, whose MTP rounds (Qwen3.5-122B-A10B) gained nothing from it.
     SpeculativeOptions& speculative = options.speculative;
     if (speculative.proposal_head == ProposalHead::Auto) {
         const SpeculativeBackend backend = speculative.backend;
         const bool proposal              = qwen4 ? heads.proposal_indexed : heads.proposal;
         const bool optimized = options.purpose == EnginePurpose::Generation && backend != SpeculativeBackend::None &&
-                               proposal && backend != SpeculativeBackend::DSpine && (qwen4 || !offloaded_experts) &&
+                               proposal && backend != SpeculativeBackend::DSpine &&
+                               (qwen4 ? !(heads.flash_next && backend == SpeculativeBackend::DFlash2)
+                                      : !offloaded_experts) &&
                                !(heads.screened_target && backend == SpeculativeBackend::DFlash2);
         speculative.proposal_head = optimized ? ProposalHead::Optimized : ProposalHead::Full;
         if (options.purpose == EnginePurpose::Generation && backend != SpeculativeBackend::None) {

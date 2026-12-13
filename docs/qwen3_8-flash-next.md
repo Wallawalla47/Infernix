@@ -526,8 +526,10 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
   - `--lm-head-draft` (the 178 MB proposal head) decodes faster than the full head on every
     conversion measured (2026-10-25, the same workload, one request; two on Dense8 docs): Dense8
     (8-bit head) 1.5 %, FP4-Local (BF16 head, as FP8's and the bit-exact conversion's) 3.0 %, IQ3_S
-    1.5 %, each better in every setting. A start that drafts takes it without the option too (`--no-lm-head-draft`:
-    the full head).
+    1.5 %, each better in every setting. Under DFlash2 a start without the option drafts from the full head: on
+    2026-12-13 (Dense8, the merged lean build, three chat prompts greedy to 512 tokens, A B B A, five repetitions a
+    run) the proposal head decoded 0.8 % slower (+0.2 % on the word problem, -1.4 % on the code, -1.3 % on the
+    quadratic). MTP still takes the proposal head without the option (`--no-lm-head-draft`: the full head).
   - Greedy output is the same as without it when one request runs at a time; sampling keeps the
     sampler's distribution. With two or more requests decoding together, rounds decode without
     drafts (as MTP's do without `adaptive-speculation`), except under the default fast path

@@ -814,8 +814,8 @@ void test_option_support() {
     check(!has_flag(default_args(scan, ranked_inkling), "--lm-head-draft"),
           "an Inkling artifact with its ranking leaves the shortlist to the server (ProposalHead::Auto)");
     {
-        // A DFlash2 companion of this model in the library: it is named (--spec auto then drafts with it), and the
-        // shortlist serves its drafts even without DSpark.
+        // A DFlash2 companion of this model in the library: it is named (--spec auto then drafts with it, the server
+        // choosing its drafting head).
         LibraryScan with_companion;
         ScannedDrafter companion;
         companion.path              = "models/Inkling-2-Mini-DFlash2-Infernix.infernix";

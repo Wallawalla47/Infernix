@@ -600,16 +600,20 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     } else {
         spec.draft_model.clear();
     }
-    // The shortlist took DSpark's decode 2.4-5.8 % faster on nine prompts and DFlash2's draft from 2.40 to 0.93 ms
-    // (docs/inkling2-mini.md), the output unchanged: ProposalHead::Auto takes it wherever it can run.
+    // The shortlist took DSpark's decode 2.4-5.8 % faster on nine prompts (docs/inkling2-mini.md), the output
+    // unchanged: ProposalHead::Auto takes it there. Under DFlash2 it cut the draft from 2.40 to 0.93 ms but drafted
+    // worse (235 of 2,760 drafts accepted against the whole head's 305 of 2,320) and decoded 13.2 % slower (2,048 +
+    // 128 tokens, 2026-12-13): the whole head stays DFlash2's default.
     if (spec.proposal_head == ProposalHead::Auto) {
         const bool drafts = spec.backend == SpeculativeBackend::DSpark || spec.backend == SpeculativeBackend::DFlash2;
-        spec.proposal_head = options.purpose == EnginePurpose::Generation && ranking && drafts ? ProposalHead::Optimized
+        const bool dspark = spec.backend == SpeculativeBackend::DSpark;
+        spec.proposal_head = options.purpose == EnginePurpose::Generation && ranking && dspark ? ProposalHead::Optimized
                                                                                                : ProposalHead::Full;
         if (options.purpose == EnginePurpose::Generation && drafts) {
             report(options, spec.proposal_head == ProposalHead::Optimized
                                 ? "Inkling 2: drafting head: the shortlist (--lm-head-draft), measured fastest"
-                                : "Inkling 2: drafting head: the whole vocabulary (the artifact stores no ranking)");
+                            : !ranking ? "Inkling 2: drafting head: the whole vocabulary (the artifact stores no ranking)"
+                                       : "Inkling 2: drafting head: the whole vocabulary, measured fastest for DFlash2");
         }
     }
     refuse_option(options.purpose == EnginePurpose::Generation && spec.proposal_head == ProposalHead::Optimized &&

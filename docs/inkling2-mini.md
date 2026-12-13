@@ -167,8 +167,10 @@ Infernix builds the shortlist at load from the ranking stored in the artifact
 (`proposal/token_rank`). A token outside the list is never drafted; verification still produces it,
 so **the output does not change**. An artifact without a ranking refuses the option, and it needs a
 drafter: a start that runs none (`--spec off`, an artifact without DSpark and no DFlash2 companion,
-`--lossless`) refuses it. Without the option (or `--no-lm-head-draft`) a start that drafts uses the shortlist whenever
-the artifact holds its ranking: it decoded 2.4-5.8 % faster with DSpark and took DFlash2's draft from 2.40 to 0.93 ms.
+`--lossless`) refuses it. Without the option (or `--no-lm-head-draft`) a start that drafts with DSpark uses the
+shortlist whenever the artifact holds its ranking (it decoded 2.4-5.8 % faster); DFlash2 drafts from the whole head,
+because the shortlist, though it took DFlash2's draft from 2.40 to 0.93 ms, decoded 13.2 % slower (2,048 + 128 tokens,
+`--draft-tokens 7`, 235 of 2,760 drafts accepted against 305 of 2,320; 2026-12-13).
 
 On nine English, code, Chinese and other-language prompts (RTX 5090, DSpark `auto`, two runs each) it decoded 2.4 to 5.8 %
 faster than DSpark on the full head on the default route, 2.9 to 4.9 % faster with `--q8-weights` and 2.5 to 4.0 % faster

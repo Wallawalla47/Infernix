@@ -67,7 +67,7 @@ infernix::EngineOptions engine_options(const std::filesystem::path& artifact, bo
     options.max_pending_requests = 16;
     options.context_cache.host_capacity_bytes = std::size_t{2} << 30U;
     options.use_cuda_graph       = graphs;
-    // The whole head unless a case names the shortlist (the Engine's default takes it where the artifact is ranked).
+    // The whole head unless a case names the shortlist (DSpark's default takes it where the artifact is ranked).
     options.speculative.proposal_head = infernix::ProposalHead::Full;
     if (dspark) {
         infernix::test::inkling2::use_drafter(options.speculative);
