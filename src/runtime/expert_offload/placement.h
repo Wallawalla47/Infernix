@@ -133,8 +133,10 @@ struct SettledCpuRates {
 // the link for the whole session: Flash-Next's Dense8 read 9,377 experts/s right after its tier's fill and 18,942
 // 5 s later (decode -26 %, 2026-10-27); the Qwen3.5-122B read 4,923-6,027 against 9,515-12,805 settled (decode -24
 // to -40 %, 2026-10-30). So the rates are read again kRateSettle after the first reading, and again while a reading
-// beats the best experts/s by more than kRateSettleGain, at most kRateSettleReadings readings; the best of each
-// rate stands. `read` takes one reading (nullopt without expert records in RAM); `pause` waits between readings
+// still beats the best experts/s by more than kRateSettleRise, at most kRateSettleReadings readings; the best of each
+// rate stands. Memory can stay slow past one pause: a Flash-Next start read 11,465 then 12,213 experts/s (2026-12-13),
+// where its settled rate was about 20,700, and a rule that stopped below a 10 % gain kept that for the session
+// (decode -9.9 %). A rise of more than 3 % is still recovery; settled readings of one start lie within about 3 %. `read` takes one reading (nullopt without expert records in RAM); `pause` waits between readings
 // (empty: kRateSettle).
 //
 // With a `reference` (a settled reading of an earlier start of this machine and configuration), two readings are taken
@@ -145,18 +147,19 @@ struct SettledCpuRates {
 // two of those starts) or above it (a changed machine), the readings settle as without a reference, the pause first.
 // The session takes this start's best readings either way, never the reference.
 inline constexpr std::chrono::seconds kRateSettle{4};
-inline constexpr int kRateSettleReadings = 3;
-inline constexpr double kRateSettleGain  = 0.10;
+inline constexpr int kRateSettleReadings = 5;
+inline constexpr double kRateSettleGain  = 0.10; // the band within which the readings agree with a reference
+inline constexpr double kRateSettleRise  = 0.03; // a reading still recovering: beats the best by more than this
 [[nodiscard]] inline SettledCpuRates settle_cpu_rates(const std::function<std::optional<CpuRateReading>()>& read,
                                                       const std::function<void()>& pause = {},
                                                       const CpuRateReference* reference = nullptr) {
     SettledCpuRates out;
     bool quiet = false; // some reading was taken on a quiet CPU
-    // One reading: false when there is none; `improved` when it beats the best experts/s by more than the gain.
+    // One reading: false when there is none; `improved` when it beats the best experts/s by more than the rise.
     const auto take = [&](bool& improved) {
         const std::optional<CpuRateReading> reading = read();
         if (!reading) { return false; }
-        improved       = reading->experts > out.experts * (1.0 + kRateSettleGain);
+        improved       = reading->experts > out.experts * (1.0 + kRateSettleRise);
         out.experts    = std::max(out.experts, reading->experts);
         out.columns    = std::max(out.columns, reading->columns);
         out.note       = reading->note;

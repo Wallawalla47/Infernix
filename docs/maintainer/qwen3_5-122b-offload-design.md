@@ -1142,8 +1142,9 @@ measured share 63-68/256; greedy outputs equal in all 10 pairs):
 **A slow first reading.** The other 1,536 pair's rule run started right after another session's tens-of-GiB runs
 ended: its single reading in the full layout found 4,923 experts/s, kept half its misses on the link and decoded
 52.4 tok/s. The share rule would have taken 107/256 from that reading. The engine now measures in both layouts
-until the readings settle (§11.3's pause, again while a reading beats the best by 10 %, at most three), and the
-best stands. The rule is `placement.h` `settle_cpu_rates`, which Flash-Next's Program takes in both its layouts too
+until the readings settle (§11.3's pause, again while a reading beats the best by 10 %, at most three; since
+2026-12-13 by 3 %, at most five, after a Flash-Next start stopped at a 6.5 % rise still well short of its settled
+rate), and the best stands. The rule is `placement.h` `settle_cpu_rates`, which Flash-Next's Program takes in both its layouts too
 (2026-10-31); the busy warning stays only when every reading was busy.
 
 ---
