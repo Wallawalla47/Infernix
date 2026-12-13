@@ -168,7 +168,7 @@ checkpoints: `python -m tools.convert` ([weight conversion](docs/weight-conversi
 
 ### Qwen4-35B-A3B
 
-The NVFP4 artifacts keep every routed expert resident in VRAM; the FP8 one keeps its experts in RAM behind a VRAM
+The NVFP4 artifacts keep every routed expert resident in VRAM; the FP8 ones keep their experts in RAM behind a VRAM
 expert cache. The PLE n-gram table is a volume read from an NVMe drive ([guide](docs/qwen4-35b-a3b.md)). Every
 artifact bundles the MTP and DFlash2 drafters, the vision tower and a proposal head for `--lm-head-draft`.
 
@@ -177,6 +177,7 @@ artifact bundles the MTP and DFlash2 drafters, the vision tower and a proposal h
 | **[Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix)** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | **Recommended.** RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits: 272 tok/s plain and about 980 tok/s drafted on a word problem; holds the FP8 n-gram volume |
 | [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | the same | Every weight exactly as RadixArk stores it (213 and about 845 tok/s); holds the lossless BF16 P12 n-gram volume |
 | [Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Qwen's official FP8 weights bit-exact; its 30 GiB of FP8 experts live in RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next's do ([guide](docs/qwen4-35b-a3b.md#experts-in-ram)): about 250 tok/s drafted on sampled real text at one lane; holds its own FP8 n-gram volume |
+| [Swift-Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix) | [ukisai/Swift-Qwen4-35B-A3B-FP8](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-FP8) | UkisAI's fine-tune that thinks in fewer tokens, bit-exact and run as the FP8 artifact (experts in RAM); smoke-tested, quality and speed not measured; carries no n-gram volume (Swift's table is Qwen's: use the FP8 artifact's) |
 
 ### Qwen3.8-Flash-Next
 
