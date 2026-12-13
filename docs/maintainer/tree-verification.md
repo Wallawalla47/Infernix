@@ -587,7 +587,7 @@ count `tree_rounds`, `tree_side_rounds` and `tree_side_accepted_tokens`.
 
 ## Inkling 2 trees
 
-Inkling 2 Mini (`models/inkling2/program/program.cpp`, "trees, one row") verifies n-gram trees (`--ngram-tree-nodes N`
+Inkling 2 Mini (`models/inkling2/program/tree_program.cpp`, "trees, one row" in `program_impl.h`) verifies n-gram trees (`--ngram-tree-nodes N`
 with `--ngram-draft-tokens`) and DFlash2 trees (`--draft-tree-nodes N`, the first entry, with `--spec dflash2`) in
 one-request rounds. Its attention has no tree form (a column's conv taps, sliding window and pages follow its own
 path), so each root-to-leaf path verifies as a row of its own, as on Qwen4, but on a lane of its own:

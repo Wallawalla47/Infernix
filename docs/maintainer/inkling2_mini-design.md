@@ -542,7 +542,7 @@ per visit:  [attention mixer] → [projection q,k,v,r,gate,sink(,taps)] → [att
 |---|---|---|
 | Config, binding, read-only model | `src/models/inkling2/config.*`, `load.*`, `model.h`, `weights.h` | parses `text_config.loop_config`, `mtp_config`, `vision_config`; rejects configs the Ops do not cover |
 | Native parameters, fixed calls | `src/models/inkling2/execution/` | built: `parameters.*` (the native operands), `forward.*` (one call: embed, the 48 visits with the pass restarts and messages, the head; the StateImage layout), `dspark.*`, `vision.*` (the tower, [§15](#15-vision)), `lossless.*` (`--lossless`: one scored window, [lossless route §3a](lossless-route.md#3a-the-route)) |
-| Program | `src/models/inkling2/program/` | planning, stores, transactions, graphs, prefix binding; implements `runtime::EngineProgramContract` |
+| Program | `src/models/inkling2/program/` | planning, stores, transactions, graphs, prefix binding; implements `runtime::EngineProgramContract`. `program.h` the Program, `program_impl.h` its `ProgramImpl` (state, small members); the larger members by section: `program_setup.cpp` (construction), `admission.cpp`, `execution.cpp` (prefill timing, calls, images, `--lossless`), `score.cpp`, `pause_replay.cpp`, `kv_pages.cpp`, `prefix_program.cpp` (with `prefix_cache.*`), `ram_pressure.cpp`, `dspark_program.cpp`, `rows_program.cpp`, `tree_program.cpp`, `ngram_copies.cpp`, `constraint.cpp`, `dynamic_ablation.cpp`, `lanes.cpp` (diagnostics); `program.cpp` the public functions |
 | State layout | `src/models/inkling2/execution/forward.h` (`state_layout`) | StateImage parts ([§7.2](#72-stateimage)) |
 | Frontend | `src/models/inkling2/frontend/` | renderer, output session, image preprocessing (the pre-tokenizer is the shared core's `Inkling` pipeline) |
 | Shared BPE core | `src/text/tokenizer.{h,cpp}` (moved from `qwen3_5/frontend/`) | the byte-level BPE tokenizer with two fixed pipelines (`TokenizerPipeline::Qwen`: NFC and Qwen's split; `Inkling`: no normalizer, the o200k-style split with case classes, `ignore_merges`), each pipeline's description in `tokenizer.json` checked against it. Two explicit consumers justify the move |
@@ -2165,7 +2165,7 @@ Built with `--vision` (images; no video). The semantics, from transformers' `Ink
   are whole. Ops: `ops::linear` (BF16), `layer_norm`, `gelu`, `add_bias`, `vision_pos_embed_add`, the packed attention's
   D64 profile (`softmax_attention.h`, added beside Qwen3.5 Vision's D72), and `inkling2_vision.h`'s QKV bias + rotary
   and layer-scaled residual. An image's rows depend on its patches alone (the same bits in any prompt or batch).
-- **Prefill** (`program/program.cpp`): the Program owns the tower and its buffers (in its device plan: ~10 KB a patch
+- **Prefill** (`program/execution.cpp`): the Program owns the tower and its buffers (in its device plan: ~10 KB a patch
   token, 1.31 GiB at 32,768 image tokens, 0.46 GiB at 10,609, a 4,096-pixel square; the tower's weights 0.63 GB); each
   prompt chunk, right after the embedding and its norm, encodes the images it overlaps (an image across chunks once)
   and copies their rows over its embedding columns, as the reference scatters them after `embed_norm`. Scoring does

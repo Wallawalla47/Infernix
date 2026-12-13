@@ -28,5 +28,20 @@ target_sources(infernix_model_runtime PRIVATE
 # Program: lanes, state, the Forward's calls, sampling and commit behind the common EngineCore.
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/admission.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/constraint.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/dspark_program.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/dynamic_ablation.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/execution.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/kv_pages.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/lanes.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/ngram_copies.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/pause_replay.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/prefix_program.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/program_setup.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/ram_pressure.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/rows_program.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/tree_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefix_cache.cpp"
 )
