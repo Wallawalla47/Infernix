@@ -156,6 +156,20 @@ Do not bring RDC back:
   were 257 MiB of the 393 MiB `infernix-serve.exe`, and the device link of the Ops archive took 87 s and 4.4 GiB
   (over 46 GB under CUDA 13.5 with `-lineinfo`, nmorgowicz/Infernix `01a687ae`).
 
+One small archive is the exception: `infernix_ops_relocatable` (`infernix_cuda_relocatable_archive`) compiles the
+units whose families list them under it with separable compilation and its own device link, because whole-program
+ptxas compiles their kernels measurably worse from the same PTX (RTX 5090, 2026-12-13): the GDN chunked recurrence
+(IMAD for its address arithmetic, 1-6 % slower), Inkling 2's prompt attention (an accumulator spilled in the main
+loop, 4.6-7 %), the HcMix Q8 prefill GEMM (5.8 %) and QSA's shared-key prompt kernel (2-10 %). Relocatable ptxas gives
+them main's allocation back; the archive adds 7.4 MiB to `infernix-serve.exe` and links in seconds. None of its units
+may use `setmaxnreg`. A unit joins it only on a measured kernel loss that no source change (a launch bound, below)
+recovers.
+
+Whole-program ptxas also allocates fewer registers than relocatable ptxas when a kernel declares no minimum blocks an
+SM; the offloaded MoE pass kernels, the split-K attention merges, the 27B GDN norm-gating, Inkling's gate exit and
+the wide expert quantize declare theirs in `__launch_bounds__` (one block, or two for the GGML gate/up types that fit
+two in 128 registers) and so keep the allocation relocatable compilation gave them.
+
 The f16-accumulate split-register launches are still declared `extern template` in `f16acc_mma.cuh` and defined
 once in `f16acc_split_registers.cu`, so the routes' units do not each compile them. Both CUDA archive targets
 take `-lineinfo` only with `-DINFERNIX_CUDA_LINEINFO=ON` (off by default since 2026-11-15): the line tables and the

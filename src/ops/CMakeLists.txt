@@ -3,6 +3,12 @@ add_library(infernix_ops STATIC)
 infernix_internal_includes(infernix_ops)
 infernix_cuda_archive(infernix_ops)
 target_link_libraries(infernix_ops PUBLIC infernix_core)
+# Units listed by their families under infernix_ops_relocatable: same options, relocatable device code.
+add_library(infernix_ops_relocatable STATIC)
+infernix_internal_includes(infernix_ops_relocatable)
+infernix_cuda_relocatable_archive(infernix_ops_relocatable)
+target_link_libraries(infernix_ops_relocatable PUBLIC infernix_core)
+target_link_libraries(infernix_ops PUBLIC infernix_ops_relocatable)
 # The kernel images' RAM estimate follows the build's image size (launcher/kernel_images.cu): one source's definition,
 # so switching the option recompiles every CUDA source for the flag itself and nothing else for this.
 if(INFERNIX_CUDA_LINEINFO)

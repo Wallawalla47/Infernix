@@ -16,6 +16,16 @@ function(infernix_cuda_archive target)
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${INFERNIX_CUDA_LINEINFO_FLAG}>)
 endfunction()
 
+# The few units whose kernels ptxas compiles measurably better as relocatable code (build-system.md, "CUDA
+# compilation boundaries"): separable compilation with the archive's own device link, so they still need no link
+# step of the consumer and their __device__ symbols stay their own.
+function(infernix_cuda_relocatable_archive target)
+  set_target_properties(${target} PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${INFERNIX_CUDA_LINEINFO_FLAG}>)
+endfunction()
+
 
 # Runtime DLL staging for the apps and tests.
 #
