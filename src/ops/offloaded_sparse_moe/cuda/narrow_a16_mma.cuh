@@ -311,7 +311,7 @@ std::size_t nmma16_down_shared_bytes(int columns) {
 }
 
 template <class G>
-__global__ void __launch_bounds__(kNmma16Threads) down_nmma16_kernel(Nmma16Args a) {
+__global__ void __launch_bounds__(kNmma16Threads, 1) down_nmma16_kernel(Nmma16Args a) { // 1: see gate_up_nmma_ggml
     using S = Nmma16Shape<G>;
     extern __shared__ __align__(16) unsigned char nmma16_shared[];
     auto& sm = *reinterpret_cast<Nmma16DownShared<G>*>(nmma16_shared);

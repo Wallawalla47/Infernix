@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(kPlanThreads)
 // wide_expert.h at geometry G: row p (the entry's dispatch index) holds H / 2 code bytes then H / 16 scale bytes
 // (Flash-Next: 1,280 and 160).
 template <class G>
-__global__ void __launch_bounds__(kQuantizeThreads)
+__global__ void __launch_bounds__(kQuantizeThreads, 1) // 1: see ggml_expert.cuh
     quantize_kernel(const std::uint16_t* __restrict__ x, int top_k, MoeDispatch dispatch,
                     const ExpertScales* __restrict__ scales, const std::int32_t* __restrict__ tiles,
                     const std::int32_t* __restrict__ pass_tiles, int passes, std::uint8_t* __restrict__ plane) {

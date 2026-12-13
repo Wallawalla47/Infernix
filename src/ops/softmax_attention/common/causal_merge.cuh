@@ -39,7 +39,7 @@ causal_merge_natural_statistics(const float* partial_m, const float* partial_l, 
 }
 
 template <class Geometry, int DChunk, bool MultiBatch, bool Masked, bool InverseRotation>
-__launch_bounds__(256) __global__
+__launch_bounds__(256, 1) __global__ // 1: see offloaded_sparse_moe/cuda/ggml_expert.cuh
     void causal_natural_merge_kernel(const float* partial_acc, const float* partial_m,
                                      const float* partial_l, const std::int32_t* positions,
                                      const std::int32_t* valid_columns, std::int32_t tokens,

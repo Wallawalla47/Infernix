@@ -1288,7 +1288,7 @@ __global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) mlp_entry_wide_ker
 // Activated (GateExitArgs::fg_activated): fg holds tanh(f) and tanh(g), so the gate only blends; the tanhs, two a value
 // (half this kernel's time, 2026-12-09), are then spread over the forget-gain projection's CTAs.
 template <bool Wide, bool Activated>
-__global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs a) {
+__global__ void __launch_bounds__(kThreads, 1) gate_exit_kernel(const GateExitArgs a) { // 1: see ggml_expert.cuh
     __shared__ float s1[1][kWarpsH];
     __shared__ float s2[kWarpsH];
     const int block = static_cast<int>(blockIdx.x);

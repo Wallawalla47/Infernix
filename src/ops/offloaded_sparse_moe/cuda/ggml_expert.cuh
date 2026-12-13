@@ -282,8 +282,10 @@ __device__ __forceinline__ void gate_up_nmma_task(NmmaGateUpShared<GU>& sm, cons
     if (threadIdx.x == 0) { asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(a.job_ctas + job) : "memory"); }
 }
 
+// The pass kernels declare one block an SM: without it whole-program ptxas holds them to ~64 registers (168 needed by the
+// IQ3_S gate/up) and they ran 20-68 % slower; with it they keep the allocation relocatable compilation gave them.
 template <QType GU>
-__global__ void __launch_bounds__(kNmmaThreads) gate_up_nmma_ggml(NmmaPassArgs a) {
+__global__ void __launch_bounds__(kNmmaThreads, 1) gate_up_nmma_ggml(NmmaPassArgs a) {
     extern __shared__ __align__(16) unsigned char nmma_shared[];
     pdl::trigger_dependents();
     gate_up_nmma_task<GU>(*reinterpret_cast<NmmaGateUpShared<GU>*>(nmma_shared), a, a.job_base + static_cast<int>(blockIdx.y),
@@ -392,7 +394,7 @@ __device__ __forceinline__ void down_nmma_task(NmmaDownShared<D>& sm, const Nmma
 }
 
 template <QType D>
-__global__ void __launch_bounds__(kNmmaThreads) down_nmma_ggml(NmmaPassArgs a) {
+__global__ void __launch_bounds__(kNmmaThreads, 1) down_nmma_ggml(NmmaPassArgs a) {
     extern __shared__ __align__(16) unsigned char nmma_shared[];
     down_nmma_task<D>(*reinterpret_cast<NmmaDownShared<D>*>(nmma_shared), a, a.job_base + static_cast<int>(blockIdx.y),
                       static_cast<int>(blockIdx.x));

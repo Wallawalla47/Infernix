@@ -14,7 +14,7 @@ namespace {
 // applied after the dots; h is independently rounded from the full normalized input. D is the
 // hidden size and H the head count (27B: 5120 and 48; 35B-A3B: 2048 and 32).
 template <int D, int H, int Tile, int Threads>
-__global__ __launch_bounds__(Threads) void gdn_norm_gating_simt(
+__global__ __launch_bounds__(Threads, 1) void gdn_norm_gating_simt( // 1: see offloaded_sparse_moe/cuda/ggml_expert.cuh
     const __nv_bfloat16* x, const __nv_bfloat16* nw, const __nv_bfloat16* aw,
     const __nv_bfloat16* bw, const float* alog, const float* bias, __nv_bfloat16* h, float* g,
     float* beta, int tokens, float eps) {

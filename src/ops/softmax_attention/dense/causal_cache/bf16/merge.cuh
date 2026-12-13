@@ -45,7 +45,7 @@ bf16_kv_merge_statistics(const float* partial_m, const float* partial_l, int q_h
 // up to 8 % (four or eight rows of eight columns at 1.3K keys), so it keeps the plain pass
 // (RTX 5090, 2026-11-06). Both give the same bits.
 template <typename Geometry, class Schedule, bool MultiBatch, bool Masked, bool Gather>
-__launch_bounds__(Schedule::kThreads) __global__
+__launch_bounds__(Schedule::kThreads, 1) __global__ // 1: see offloaded_sparse_moe/cuda/ggml_expert.cuh
     void bf16_kv_merge_kernel(const float* partial_acc, const float* partial_m,
                               const float* partial_l, const std::int32_t* positions,
                               const std::int32_t* valid_columns, std::int32_t tokens,

@@ -148,7 +148,7 @@ template <class G>
 std::size_t gate_up_nmma4_shared_bytes(int columns) { return static_cast<std::size_t>(Nmma4GateUpLayout<G>::bytes(columns)); }
 
 template <class G>
-__global__ void __launch_bounds__(kNmma4GuThreads) gate_up_nmma4_kernel(Nmma4Args a, int columns) {
+__global__ void __launch_bounds__(kNmma4GuThreads, 1) gate_up_nmma4_kernel(Nmma4Args a, int columns) { // 1: see ggml_expert.cuh
     using S = Nmma4Shape<G>;
     using L = Nmma4GateUpLayout<G>;
     extern __shared__ __align__(16) unsigned char nmma4_gu_shared[];
@@ -296,7 +296,7 @@ std::size_t nmma4_down_shared_bytes(int columns) {
 }
 
 template <class G>
-__global__ void __launch_bounds__(kNmma4Threads) down_nmma4_kernel(Nmma4Args a) {
+__global__ void __launch_bounds__(kNmma4Threads, 1) down_nmma4_kernel(Nmma4Args a) { // 1: see ggml_expert.cuh
     using S = Nmma4Shape<G>;
     extern __shared__ __align__(16) unsigned char nmma4_shared[];
     auto& sm = *reinterpret_cast<Nmma4DownShared<G>*>(nmma4_shared);
