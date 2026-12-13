@@ -575,6 +575,8 @@ PreparedRequest GenerationService::prepare_continuation(
 
 void GenerationService::resolve_media_sources(std::vector<ContentPart>& parts,
                                               std::function<bool()> is_cancelled) const {
+    // Without vision each question's preparation refuses the media (vision_disabled) before reading anything.
+    if (!options_.enable_vision) { return; }
     const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     std::size_t remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
     for (ContentPart& part : parts) {
