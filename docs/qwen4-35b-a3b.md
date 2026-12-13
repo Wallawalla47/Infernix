@@ -659,7 +659,13 @@ becomes `<t seconds><|vision_start|>...<|vision_end|>` inside the template's own
 The artifact renders Qwen's compat chat template, which encodes conversations as the release's reference encoder
 (`encoding_qwen4.py`) does: the same text and ids for every thinking control, preserved reasoning, tools and tool
 results. Reasoning effort maps none to thinking off, minimal and low to low, medium and high to high, and xhigh and max
-to xhigh. The template closes reasoning tightly, `<think>reasoning</think>answer` with no line breaks around the marker
+to xhigh. With thinking off the model can miss an earlier turn. Told "Remember the secret word PINEAPPLE. Reply with
+exactly: NOTE", answering "NOTE" and then asked "What was the secret word? Reply with just the word.", the NVFP4
+Dense8 artifact gave the word in 1 of 16 such conversations (16 words, greedy, `reasoning_effort: none`) and in all 16
+with `low` (RTX 5090, 2026-12-13); with a longer reply and another turn before the question, it gave it in all 16 with
+thinking off too. The prompt is the reference encoder's and other engines report the same (Hugging Face
+`Qwen/Qwen4-35B-A3B` discussion #121: 11 of 16 greedy), so it is the model's behaviour: where a conversation relies on
+its earlier turns, use `low` or above. The template closes reasoning tightly, `<think>reasoning</think>answer` with no line breaks around the marker
 (the encoder trims both sides), and Infernix reads that close from the template when it loads: a reached thinking budget
 commits Qwen's early-close guidance, or `--thinking-budget-message`, followed by `</think>` alone (a message that ends
 with `</think>`, with or without line breaks around it, has it replaced by the bare marker), and a constrained turn
