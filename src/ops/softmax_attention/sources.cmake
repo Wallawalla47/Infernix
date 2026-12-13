@@ -8,6 +8,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/bf16/plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/tiled_launch.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/common/causal_cache_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/int8/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/int8/grouped_h24kv4.cu"
